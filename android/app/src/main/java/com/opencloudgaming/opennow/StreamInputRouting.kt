@@ -245,16 +245,6 @@ object NativeStreamInputRouter {
         backAsEscape = enabled
     }
     @Volatile
-    private var externalMousePointerCaptureEnabled = false
-
-    fun setExternalMousePointerCaptureEnabled(enabled: Boolean) {
-        externalMousePointerCaptureEnabled = enabled
-    }
-
-    fun isExternalMousePointerCaptureEnabled(): Boolean =
-        externalMousePointerCaptureEnabled
-
-    @Volatile
     private var touchMouseEnabled = false
     @Volatile
     private var mouseDirectClick = false

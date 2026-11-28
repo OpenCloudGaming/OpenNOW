@@ -683,7 +683,9 @@ class NativeStreamClient(
                 override fun onFirstFrameRendered() {
                     firstVideoFrameWatchdog.markRendered()
                     NativeInputDiagnostics.add("video renderer first frame codec=${this@NativeStreamClient.settings.codec}")
-                    scope.launch { onFirstVideoFrameRendered() }
+                    scope.launch {
+                        if (renderer === rendererView && rendererView.acceptingFrames) onFirstVideoFrameRendered()
+                    }
                 }
 
                 override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {

@@ -8,6 +8,11 @@ internal enum class GameAvailability {
     Patching,
 }
 
+// Some catalog responses mark every title as upgrade-only, including titles with no paid tier.
+// For those titles, leave the playability decision to CloudMatch when the user launches the game.
+internal fun GameInfo.requiresMembershipUpgrade(): Boolean =
+    playabilityState == "UNPLAYABLE_DUE_TO_UPGRADE" && hasPremiumMembershipMarker()
+
 internal fun gameAvailability(raw: String?): GameAvailability {
     val status = raw.orEmpty().trim().lowercase(Locale.ROOT)
     return when {

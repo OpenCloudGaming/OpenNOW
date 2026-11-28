@@ -172,21 +172,26 @@ internal class StreamSessionRecoveryTracker {
 internal enum class StreamSessionRecoveryDisposition {
     ReclaimAllocatedSession,
     ReportEndedSession,
+    ReportRecoveryExhausted,
 }
 
+private const val MAX_STREAM_SESSION_RECOVERY_ATTEMPTS = 3
+
 /**
- * Automatic recovery is deliberately pinned to the allocated session. The attempt count is kept
- * for diagnostics, but it must never become permission to stop that session and create a new one.
+ * Retry the allocated session within a bounded budget. The cloud session can still be resumed
+ * manually when automatic recovery ends.
  */
 internal fun streamSessionRecoveryDisposition(
     recoveryAttempt: Int,
     probedStatus: Int?,
 ): StreamSessionRecoveryDisposition {
     require(recoveryAttempt > 0)
-    return if (probedStatus != null && isTerminalSessionStatus(probedStatus)) {
-        StreamSessionRecoveryDisposition.ReportEndedSession
-    } else {
-        StreamSessionRecoveryDisposition.ReclaimAllocatedSession
+    return when {
+        probedStatus != null && isTerminalSessionStatus(probedStatus) ->
+            StreamSessionRecoveryDisposition.ReportEndedSession
+        recoveryAttempt > MAX_STREAM_SESSION_RECOVERY_ATTEMPTS ->
+            StreamSessionRecoveryDisposition.ReportRecoveryExhausted
+        else -> StreamSessionRecoveryDisposition.ReclaimAllocatedSession
     }
 }
 
@@ -2410,6 +2415,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         settingsStore.update { it.copy(stretchStreamToFit = enabled) }
     }
 
+    internal fun setMouseButtonDragEnabled(enabled: Boolean) {
+        settingsStore.update { it.copy(androidTouch = it.androidTouch.copy(mouseButtonDragEnabled = enabled)) }
+    }
+
     private fun keepLockedAppearance(next: AppSettings, current: AppSettings): AppSettings =
         if (androidTvProfile || monetizationPreferences.customizationUnlocked) next else next.withAppearanceFrom(current)
 
@@ -3355,6 +3364,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         initialSettings: StreamSettings,
         resumedSession: Boolean = false,
     ) {
+        streamSessionRecoveryTracker.reset()
         _state.update { it.copy(resumedStreamSession = resumedSession, streamVideoRecoveryReason = null) }
         if (!sessionReportFinalizedForStop && diagnosticStreamHistory.capture().samples.isNotEmpty()) {
             retainMeasuredStream(streamSessionReportAccumulator?.finish(System.currentTimeMillis()))
@@ -4036,6 +4046,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         openNowApplication.releaseCachedArtworkForStream()
     }
 
+    internal fun markStreamVideoRecovered() {
+        if (state.value.isNativeStreamReady()) streamSessionRecoveryTracker.reset()
+    }
+
     fun setAndroidPictureInPictureActive(active: Boolean) {
         _state.update { current ->
             if (current.androidPictureInPictureActive == active) current else current.copy(androidPictureInPictureActive = active)
@@ -4294,6 +4308,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         )
                         throw TerminalSessionStatusException(ended.status, ended)
                     }
+                    StreamSessionRecoveryDisposition.ReportRecoveryExhausted -> {
+                        recordDebugEvent("recovery", "Automatic stream recovery exhausted; retaining the cloud session")
+                        error(getApplication<Application>().getString(R.string.stream_recovery_exhausted))
+                    }
                     StreamSessionRecoveryDisposition.ReclaimAllocatedSession -> {
                         if (recoveryAttempt > 1) {
                             recordDebugEvent(
@@ -4346,7 +4364,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     )?.takeIf { it.matchesStreamGeometry(currentSettings) }
                     ?: error("The running session could not be found anymore, so recovery was not possible.")
                 recordDebugEvent("recovery", "Claiming recovery candidate ${fallbackCandidate.debugSummary()}")
-                claimActiveSessionOrContinuePolling(
+                val readySession = claimActiveSessionOrContinuePolling(
                     token = token,
                     active = fallbackCandidate,
                     settings = currentSettings,
@@ -4355,13 +4373,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     // Other recovery keeps its existing refresh-only behavior for ready sessions.
                     recoveryMode = !resumeNvstAttachment,
                 )
-            }.onSuccess { readySession ->
+                readySession to fallbackCandidate
+            }.onSuccess { (readySession, claimedSession) ->
                 val anchoredSession = readySession.withSessionTimerAnchor()
                 recordDebugEvent("recovery", "Recovery claim ready ${anchoredSession.debugSummary()}")
                 _state.update {
                     it.copy(
                         streamSession = anchoredSession,
-                        activeSession = anchoredSession.toActiveRecoverySession(active, currentSettings),
+                        activeSession = anchoredSession.toActiveRecoverySession(claimedSession, currentSettings),
                         activeStreamSettings = currentSettings,
                         streamStatus = "connecting",
                         launchPhase = "Reconnecting stream",
@@ -4375,11 +4394,15 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 if (error is CancellationException) return@onFailure
                 recordDebugEvent("recovery", "Recovery failed error=${error.debugMessage()}")
                 val normalizedError = normalizeLaunchError(error, game?.title)
+                val forgetActiveSession = shouldForgetActiveSessionAfterResumeFailure(error)
                 _state.update {
                     it.copy(
                         error = normalizedError,
                         pendingGfnMembershipActivation = isMissingGfnPlanError(error),
                         streamStatus = "idle",
+                        activeSession = it.activeSession?.takeUnless {
+                            forgetActiveSession && it.sessionId == previousSession.sessionId
+                        },
                         activeStreamSettings = null,
                         streamReturnPage = null,
                         launchPhase = "",
@@ -4986,16 +5009,16 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 catalogLoadFailed = true
                 _state.update { current ->
                     val hasUsableGames =
-                        cachedMain != null ||
-                        cachedLibrary != null ||
-                        cachedCatalog != null ||
+                        !cachedMain.isNullOrEmpty() ||
+                        !cachedLibrary.isNullOrEmpty() ||
+                        !cachedCatalog?.games.isNullOrEmpty() ||
                         current.games.isNotEmpty() ||
                         current.libraryGames.isNotEmpty() ||
                         current.catalogResult.games.isNotEmpty()
                     current.copy(
                         loadingGames = false,
                         catalogQueryLoading = false,
-                        error = if (hasUsableGames) null else error.message ?: "Failed to load games",
+                        error = if (hasUsableGames) null else catalogLoadErrorMessage(error, "Failed to load games"),
                     )
                 }
                 recordDebugEvent("catalog", "Catalog load failed error=${error.debugMessage()}")
@@ -5157,7 +5180,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 _state.update { current ->
                     if (matchesQuery(current)) {
                         current.copy(
-                            error = if (cachedCatalog != null) null else error.message ?: "Catalog refresh failed",
+                            error = if (cachedCatalog?.games?.isNotEmpty() == true) null
+                                else catalogLoadErrorMessage(error, "Catalog refresh failed"),
                             loadingGames = false,
                             catalogQueryLoading = false,
                         )
@@ -5168,6 +5192,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
+
+    private fun catalogLoadErrorMessage(error: Throwable, fallback: String): String =
+        if (error is GfnGraphQlUnauthorizedException) {
+            getApplication<Application>().getString(R.string.catalog_sign_in_rejected)
+        } else {
+            error.message ?: fallback
+        }
 
     private fun showPrintedWasteSelector(game: GameInfo) {
         recordDebugEvent("queue", "Loading PrintedWaste selector game=${game.title}")

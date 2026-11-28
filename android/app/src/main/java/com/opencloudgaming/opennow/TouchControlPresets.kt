@@ -88,6 +88,7 @@ internal fun newTouchPreset(
 internal fun AndroidTouchSettings.applyingTouchPreset(preset: TouchControlPreset): AndroidTouchSettings =
     preset.controls.normalizedPresetControls().copy(
         enabled = enabled, mousePad = mousePad, mouseDirectClick = mouseDirectClick,
+        mouseButtonDragEnabled = mouseButtonDragEnabled,
         experimentalSlideDirectClick = experimentalSlideDirectClick,
         mouseWithTouchController = mouseWithTouchController,
         nativeTouchMode = nativeTouchMode, nativeTouchOptedIn = nativeTouchOptedIn,

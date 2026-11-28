@@ -15,12 +15,14 @@ import org.objectweb.asm.Opcodes;
 public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes {
     public static final String TEXTURE_HELPER = "org/webrtc/SurfaceTextureHelper";
     public static final String EGL_THREAD = "org/webrtc/EglThread";
+    public static final String EGL14_CONNECTION = "org/webrtc/EglBase14Impl$EglConnection";
     public static final String DECODER = "org/webrtc/AndroidVideoDecoder";
     private final String owner;
     private int sizeMethods;
     private int rotationMethods;
     private int threadConstructors;
     private int helperInitializations;
+    private int contextComparisons;
 
     public WebRtcTextureDelivery(ClassVisitor next, String owner) {
         super(ASM9, next);
@@ -39,6 +41,12 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             }
         }
         MethodVisitor next = super.visitMethod(access, name, desc, signature, exceptions);
+        if (owner.equals(EGL14_CONNECTION)) {
+            if (name.equals("makeCurrent") && desc.equals("(Landroid/opengl/EGLSurface;)V")) {
+                return compareCurrentContextByHandle(next);
+            }
+            return next;
+        }
         return new MethodVisitor(ASM9, next) {
             @Override
             public void visitFieldInsn(int opcode, String target, String field, String descriptor) {
@@ -110,14 +118,16 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
 
     @Override
     public void visitEnd() {
-        if (threadConstructors != (owner.equals(DECODER) ? 0 : 1)
+        if (threadConstructors != (owner.equals(EGL_THREAD) || owner.equals(TEXTURE_HELPER) ? 1 : 0)
                 || helperInitializations != (owner.equals(DECODER) ? 1 : 0)
+                || contextComparisons != (owner.equals(EGL14_CONNECTION) ? 1 : 0)
                 || ((owner.equals(TEXTURE_HELPER) || owner.equals(DECODER))
                 && (sizeMethods != 1 || rotationMethods != 1))) {
             throw new IllegalStateException("WebRTC texture API changed; review texture delivery tuning: "
                     + owner + " size=" + sizeMethods + " rotation=" + rotationMethods
                     + " threadConstructors=" + threadConstructors
-                    + " helperInitializations=" + helperInitializations);
+                    + " helperInitializations=" + helperInitializations
+                    + " contextComparisons=" + contextComparisons);
         }
         if (owner.equals(TEXTURE_HELPER)) {
             // Only AndroidVideoDecoder uses these entry points. Preserve upstream setters
@@ -126,6 +136,34 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             addCachedSetter("opennowSetFrameRotation", "setFrameRotation", "Rotation", 1);
         }
         super.visitEnd();
+    }
+
+    private MethodVisitor compareCurrentContextByHandle(MethodVisitor next) {
+        return new MethodVisitor(ASM9, next) {
+            private boolean comparingContext;
+
+            @Override
+            public void visitFieldInsn(int opcode, String target, String field, String descriptor) {
+                super.visitFieldInsn(opcode, target, field, descriptor);
+                comparingContext = opcode == GETFIELD && target.equals(EGL14_CONNECTION)
+                        && field.equals("eglContext") && descriptor.equals("Landroid/opengl/EGLContext;");
+            }
+
+            @Override
+            public void visitJumpInsn(int opcode, Label label) {
+                if (comparingContext && opcode == IF_ACMPNE) {
+                    // Android gives eglGetCurrentContext() a fresh Java wrapper for the same
+                    // native handle. Leave the separate currentSurface comparison in place.
+                    contextComparisons++;
+                    super.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+                    super.visitJumpInsn(IFEQ, label);
+                } else {
+                    super.visitJumpInsn(opcode, label);
+                }
+                comparingContext = false;
+            }
+        };
     }
 
     private void addCachedSetter(String methodName, String originalName, String prefix, int args) {

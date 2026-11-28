@@ -2,9 +2,21 @@ package com.opencloudgaming.opennow
 
 import java.util.Locale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GameAvailabilityTest {
+    @Test
+    fun upgradeActionRequiresAnUpgradeStatusAndAPaidTier() {
+        val upgrade = game().copy(playabilityState = "UNPLAYABLE_DUE_TO_UPGRADE")
+        assertFalse(upgrade.requiresMembershipUpgrade())
+        assertFalse(upgrade.copy(membershipTierLabel = "Free").requiresMembershipUpgrade())
+        assertTrue(upgrade.copy(membershipTierLabel = "Premium").requiresMembershipUpgrade())
+        assertTrue(upgrade.copy(membershipTierLabel = "Ultimate").requiresMembershipUpgrade())
+        assertFalse(game().copy(membershipTierLabel = "Ultimate").requiresMembershipUpgrade())
+    }
+
     @Test
     fun recognizesProviderMaintenanceAndUpdateStates() {
         for (state in listOf("MAINTENANCE", "offline", " UNDER_MAINTENANCE ")) {

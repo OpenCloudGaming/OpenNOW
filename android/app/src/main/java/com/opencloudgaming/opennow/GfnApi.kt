@@ -51,6 +51,7 @@ import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.Closeable
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.BindException
 import java.net.InetSocketAddress
@@ -959,14 +960,19 @@ internal fun gfnGraphQlAppsFallbackUrl(
         .build()
 }
 
+internal class GfnGraphQlUnauthorizedException : IOException("GeForce NOW GraphQL returned HTTP 401")
+
 private suspend fun OkHttpClient.awaitGfnGraphQlText(request: Request): Pair<Int, String> {
     val primary = awaitText(request)
+    if (primary.first == 401) throw GfnGraphQlUnauthorizedException()
     val fallbackUrl = gfnGraphQlAppsFallbackUrl(
         primaryUrl = request.url,
         statusCode = primary.first,
         responseBody = primary.second,
     ) ?: return primary
-    return awaitText(request.newBuilder().url(fallbackUrl).build())
+    val fallback = awaitText(request.newBuilder().url(fallbackUrl).build())
+    if (fallback.first == 401) throw GfnGraphQlUnauthorizedException()
+    return fallback
 }
 
 private fun bearerAuthorization(token: String): String = "Bearer $token"

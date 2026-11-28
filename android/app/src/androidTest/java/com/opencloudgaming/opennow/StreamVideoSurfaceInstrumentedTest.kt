@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import android.graphics.Color
+import android.opengl.EGL14
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -30,6 +34,49 @@ import org.webrtc.VideoFrame
 
 class StreamVideoSurfaceInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun repeatedMakeCurrentSkipsTheEglLockForTheBoundContextAndSurface() {
+        val connection = EglBase.EglConnection.createEgl14(EglBase.CONFIG_PIXEL_BUFFER)
+        val egl = EglBase.create(connection)
+        val secondSurface = EglBase.create(connection)
+        connection.release()
+        val lockHeld = CountDownLatch(1)
+        val madeCurrent = CountDownLatch(1)
+        val otherEglWorker = FutureTask {
+            synchronized(EglBase.lock) {
+                lockHeld.countDown()
+                madeCurrent.await(3, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            egl.createPbufferSurface(8, 8)
+            egl.makeCurrent()
+            val context = EGL14.eglGetCurrentContext()
+            val originalSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+            assertEquals(context, EGL14.eglGetCurrentContext())
+
+            Thread(otherEglWorker, "test-shared-egl-lock").start()
+            assertTrue(lockHeld.await(3, TimeUnit.SECONDS))
+            egl.makeCurrent()
+            madeCurrent.countDown()
+            assertTrue("Repeated makeCurrent waited for the shared EGL lock", otherEglWorker.get(3, TimeUnit.SECONDS))
+
+            secondSurface.createPbufferSurface(16, 16)
+            secondSurface.makeCurrent()
+            assertEquals(context, EGL14.eglGetCurrentContext())
+            assertFalse(originalSurface == EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW))
+
+            egl.detachCurrent()
+            assertEquals(EGL14.EGL_NO_CONTEXT, EGL14.eglGetCurrentContext())
+            egl.makeCurrent()
+            assertEquals(context, EGL14.eglGetCurrentContext())
+            assertEquals(originalSurface, EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW))
+        } finally {
+            madeCurrent.countDown()
+            secondSurface.release()
+            egl.release()
+        }
+    }
 
     @Test fun stretchFillsTheViewportAcrossDecodedAspectChangesAndCanBeTurnedOff() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()

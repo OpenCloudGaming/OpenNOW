@@ -27,7 +27,7 @@ class StreamSessionRecoveryTrackerTest {
     }
 
     @Test
-    fun repeatedRecoveryNeverAuthorizesAReplacementSession() {
+    fun repeatedRecoveryStopsAfterThreeAttemptsWithoutReplacingTheSession() {
         assertEquals(
             StreamSessionRecoveryDisposition.ReclaimAllocatedSession,
             streamSessionRecoveryDisposition(recoveryAttempt = 1, probedStatus = null),
@@ -38,7 +38,15 @@ class StreamSessionRecoveryTrackerTest {
         )
         assertEquals(
             StreamSessionRecoveryDisposition.ReclaimAllocatedSession,
-            streamSessionRecoveryDisposition(recoveryAttempt = 20, probedStatus = 6),
+            streamSessionRecoveryDisposition(recoveryAttempt = 3, probedStatus = 6),
+        )
+        assertEquals(
+            StreamSessionRecoveryDisposition.ReportRecoveryExhausted,
+            streamSessionRecoveryDisposition(recoveryAttempt = 4, probedStatus = 2),
+        )
+        assertEquals(
+            StreamSessionRecoveryDisposition.ReportRecoveryExhausted,
+            streamSessionRecoveryDisposition(recoveryAttempt = 4, probedStatus = null),
         )
     }
 

@@ -4754,9 +4754,6 @@ internal fun OwnershipStatusRow(game: GameInfo, compact: Boolean) {
 
 private const val GFN_MEMBERSHIP_MANAGE_URL = "https://www.nvidia.com/en-us/account/gfn/manage/"
 
-internal fun GameInfo.requiresMembershipUpgrade(): Boolean =
-    playabilityState == "UNPLAYABLE_DUE_TO_UPGRADE"
-
 internal fun playOrUpgrade(game: GameInfo, context: Context, onPlay: (GameInfo) -> Unit) {
     if (game.requiresMembershipUpgrade()) openMembershipUpgrade(context) else onPlay(game)
 }

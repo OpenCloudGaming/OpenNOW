@@ -678,6 +678,7 @@
     "stream_slide_direct_click_experimental": "Slide + Direct click",
     "stream_slide_direct_click_description": "With Finger mouse and Direct click enabled, slide to move the cursor. Double-tap quickly in the same area to click at that screen position. Single taps do nothing. Two-finger scrolling still works. Keyboard & mouse overlay buttons continue to handle clicks.",
     "stream_touch_mouse_sensitivity": "Touch cursor sensitivity",
+    "stream_mouse_button_drag": "Aim while dragging on-screen mouse buttons",
     "stream_touch_mouse_sensitivity_description": "Controls how far the cursor or camera moves when you drag a finger. Lower values give finer aim; higher values turn faster. Applies to Finger mouse, including keyboard & mouse controls. Direct click and native touch use the touched position instead.",
     "controls_show_to_move": "Show on-screen controls first",
     "controls_section_input": "Input mode",
@@ -742,6 +743,7 @@
     "stream_menu_shortcut_reset": "Reset"
   },
   "androidStreamVideo": {
+    "stream_recovery_exhausted": "OpenNOW could not reconnect after several attempts. Try resuming the cloud session from Home.",
     "stream_screenshot": "Screenshot",
     "stream_screenshot_saving": "Saving screenshot…",
     "stream_screenshot_saved": "Screenshot saved to your recording folder.",
@@ -822,6 +824,7 @@
     "boosteroid_library_failed": "Could not update the Library."
   },
   "androidSetup": {
+    "catalog_sign_in_rejected": "GeForce NOW rejected your sign-in. Sign out and back in to reload games.",
     "stream_statusbar_metric_clock": "Clock",
     "stream_statusbar_metric_wifi_ssid": "Wi-Fi name (SSID)",
     "setup_play_metric_clock_preview": "14:35",

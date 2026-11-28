@@ -126,16 +126,39 @@ class TouchOverlayModeInstrumentedTest {
         }
     }
 
+    @Test fun disablingMouseButtonDragKeepsButtonPressAndRelease() {
+        val input = RecordingInput()
+        showKeyboardOverlay(input, mouseButtonDragEnabled = false)
+        val left = buttonCenter("LMB")
+        val right = buttonCenter("RMB")
+
+        compose.onRoot().performTouchInput {
+            down(left)
+            moveTo(left - Offset(80f, 10f))
+            up()
+            down(right)
+            moveTo(right - Offset(80f, 10f))
+            up()
+        }
+
+        compose.runOnIdle {
+            assertEquals(listOf("mouse1:true", "mouse1:false", "mouse3:true", "mouse3:false"), input.calls)
+        }
+    }
+
     private fun buttonCenter(label: String): Offset =
         compose.onNodeWithText(label).fetchSemanticsNode().boundsInRoot.center
 
-    private fun showKeyboardOverlay(input: RecordingInput) {
+    private fun showKeyboardOverlay(input: RecordingInput, mouseButtonDragEnabled: Boolean = true) {
         compose.setContent {
             OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
                 TouchOverlay(
                     client = input,
                     mouseOutput = input,
-                    touch = AndroidTouchSettings(keyboardModeEnabled = true),
+                    touch = AndroidTouchSettings(
+                        keyboardModeEnabled = true,
+                        mouseButtonDragEnabled = mouseButtonDragEnabled,
+                    ),
                     onButtonTone = {},
                     layoutEditing = false,
                     onSaveAllOffsets = {},

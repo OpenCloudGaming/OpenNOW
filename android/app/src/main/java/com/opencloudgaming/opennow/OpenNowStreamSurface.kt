@@ -8,7 +8,6 @@ import android.os.Build
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PointerIcon
-import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -347,6 +346,11 @@ internal fun StreamScreen(
         streamOverlayOpen = streamOverlayOpen,
         pointerLockEnabled = state.settings.externalMousePointerLock,
     )
+    DisposableEffect(activity, externalMousePointerCaptureActive) {
+        val host = activity as? MainActivity
+        host?.setExternalMousePointerCaptureEnabled(externalMousePointerCaptureActive)
+        onDispose { host?.setExternalMousePointerCaptureEnabled(false) }
+    }
     val handleStreamBack = {
         when {
             streamGuideOpen && streamGuideStep == StreamGuideStep.OpenControls -> openControls("guide-back")
@@ -389,6 +393,7 @@ internal fun StreamScreen(
                 viewModel.recoverStreamSession(it)
             },
             onFirstVideoFrameRendered = {
+                viewModel.markStreamVideoRecovered()
                 markInitialVideoFrameRendered()
             },
             onStats = {
@@ -535,16 +540,12 @@ internal fun StreamScreen(
 
     val latestStreamUiState by rememberUpdatedState(state)
     DisposableEffect(Unit) {
-        val decor = activity?.window?.decorView
         NativeStreamInputRouter.attach(client)
         NativeStreamInputRouter.setAndroidTvProfile(tvProfile)
         onDispose {
             NativeInputDiagnostics.addRetained("stream.screen.dispose",
                 "stream screen disposed page=${latestStreamUiState.page} status=${latestStreamUiState.streamStatus} " +
                     "changingConfigurations=${activity?.isChangingConfigurations} finishing=${activity?.isFinishing}")
-            if (Build.VERSION.SDK_INT >= 26) {
-                decor?.let(AndroidPointerCapture::release)
-            }
             NativeStreamInputRouter.clearUiTouchPassthroughBounds()
             NativeStreamInputRouter.clearStreamPanelTouchPassthroughBounds()
             NativeStreamInputRouter.setControllerKeyboardHandler(null)
@@ -913,7 +914,6 @@ internal fun StreamScreen(
                     ?: session.negotiatedStreamProfile?.resolution,
                 serverFinalSelectedResolution = session.monitorSnapshot?.finalSelectedResolution,
                 hideExternalMousePointer = shouldHideExternalMousePointer(streamReady, streamOverlayOpen),
-                captureExternalMousePointer = externalMousePointerCaptureActive,
                 touchMouseEnabled =
                     touchMouseActive,
                 pinchZoomEnabled = streamPinchZoomEnabled(
@@ -921,7 +921,6 @@ internal fun StreamScreen(
                     touchControllerVisible = touchControlsVisible,
                 ),
                 externalMouseRoot = activity?.window?.decorView,
-                onMouseCaptureInput = { (activity as? MainActivity)?.enforceStreamSystemUiFromInput() },
                 stretchToFit = stretchToFit,
                 vibrationEnabled = state.settings.vibrationEnabled,
                 hapticsOutput = state.settings.hapticsOutput,
@@ -1695,11 +1694,9 @@ private fun StreamVideoSurface(
     serverNegotiatedResolution: String?,
     serverFinalSelectedResolution: String?,
     hideExternalMousePointer: Boolean,
-    captureExternalMousePointer: Boolean,
     touchMouseEnabled: Boolean,
     pinchZoomEnabled: Boolean,
     externalMouseRoot: android.view.View?,
-    onMouseCaptureInput: () -> Unit,
     stretchToFit: Boolean,
     vibrationEnabled: Boolean,
     hapticsOutput: HapticsOutputPreference,
@@ -1708,7 +1705,6 @@ private fun StreamVideoSurface(
     val rootView = LocalView.current
     val configuration = LocalConfiguration.current
     val pointerRootView = externalMouseRoot ?: rootView
-    val currentOnMouseCaptureInput by rememberUpdatedState(onMouseCaptureInput)
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var zoomOffset by remember { mutableStateOf(Offset.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1783,15 +1779,9 @@ private fun StreamVideoSurface(
     LaunchedEffect(streamAspectRatio) {
         NativeStreamInputRouter.setRenderingAspectRatio(streamAspectRatio)
     }
-    DisposableEffect(client, rootView, pointerRootView, captureExternalMousePointer) {
-        NativeStreamInputRouter.setExternalMousePointerCaptureEnabled(captureExternalMousePointer)
-        pointerRootView.configureAndroidMousePointerCapture(captureExternalMousePointer, { currentOnMouseCaptureInput() }) { event ->
-            client.dispatchMotion(event)
-        }
+    DisposableEffect(client, pointerRootView) {
         onDispose {
             NativeStreamInputRouter.setPresentationTransform(1f, 0f, 0f)
-            NativeStreamInputRouter.setExternalMousePointerCaptureEnabled(false)
-            pointerRootView.clearAndroidMousePointerCapture()
         }
     }
     // The host cursor is already in the stream. Hiding Android's duplicate is independent of
@@ -1853,9 +1843,6 @@ private fun StreamVideoSurface(
                     renderer.updateStretchToFit(stretchToFit)
                     renderer.isFocusable = false
                     renderer.isFocusableInTouchMode = false
-                    pointerRootView.configureAndroidMousePointerCapture(captureExternalMousePointer, { currentOnMouseCaptureInput() }) { event ->
-                        client.dispatchMotion(event)
-                    }
                     if (hideExternalMousePointer) {
                         pointerRootView.hideAndroidPointerTree()
                         renderer.hideAndroidPointerTree()
@@ -1958,16 +1945,6 @@ private fun androidNullPointerIcon(view: android.view.View): PointerIcon? =
     } else {
         null
     }
-
-private fun View.configureAndroidMousePointerCapture(enabled: Boolean, onCaptureInput: () -> Unit = {}, onMotion: (MotionEvent) -> Boolean) {
-    if (Build.VERSION.SDK_INT < 26) return
-    AndroidPointerCapture.configure(this, enabled, onCaptureInput, onMotion)
-}
-
-private fun View.clearAndroidMousePointerCapture() {
-    if (Build.VERSION.SDK_INT < 26) return
-    AndroidPointerCapture.clear(this)
-}
 
 private fun android.view.View.hideAndroidPointerTree() {
     if (Build.VERSION.SDK_INT < 24) return

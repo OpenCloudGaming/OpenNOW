@@ -294,9 +294,41 @@ class StreamResolutionTest {
         )
 
         assertEquals(
-            "The cloud server selected 1366x768 instead of the requested 1680x720. This was a server/session negotiation decision, not a change to your saved setting.",
+            "The cloud server selected 1366x768 during session negotiation.",
             activeStreamModeCauseAssessment(status, null).summary,
         )
+    }
+
+    @Test
+    fun providerEchoOfAdjustedProfileDoesNotLookLikeAFallback() {
+        val requested = StreamSettings(resolution = "1280x720", aspectRatio = "16:9", maxBitrateMbps = 7)
+        val status = requireNotNull(activeStreamModeStatus(
+            requestedSettings = requested,
+            transportSettings = requested.copy(resolution = "1376x640", aspectRatio = "19.5:9", maxBitrateMbps = 9),
+            decodedResolution = "1376x640",
+            serverNegotiatedResolution = "1376x640",
+        ))
+
+        assertEquals(null, status.resolutionSource)
+        val report = activeStreamModeDeveloperReport(status, null)
+        assertEquals("Stream profile difference: Max bitrate 7 Mbps to 9 Mbps", report.title)
+        assertFalse(report.description.contains("cloud server selected"))
+    }
+
+    @Test
+    fun resumedProfileAndLaterOutputModeHaveSeparateCauses() {
+        val requested = StreamSettings(resolution = "1280x720", aspectRatio = "16:9", fps = 30)
+        val status = requireNotNull(activeStreamModeStatus(
+            requestedSettings = requested,
+            transportSettings = requested.copy(resolution = "1376x640", aspectRatio = "19.5:9", fps = 60),
+            decodedResolution = "1138x640",
+            serverNegotiatedResolution = "1376x640",
+            resumedSession = true,
+        ))
+
+        val summary = activeStreamModeCauseAssessment(status, null).summary
+        assertTrue(summary.contains("resumed an existing cloud session"))
+        assertTrue(summary.contains("decoded stream changed to 1138x640"))
     }
 
     @Test

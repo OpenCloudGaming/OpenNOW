@@ -478,6 +478,7 @@ data class AndroidTouchSettings(
     val rightOffsetXDp: Float = 0f,
     val rightOffsetYDp: Float = 0f,
     val mouseDirectClick: Boolean = false,
+    val mouseButtonDragEnabled: Boolean = true,
     /** Opt-in: relative slides and completed double taps for absolute clicks. */
     val experimentalSlideDirectClick: Boolean = false,
     val nativeTouchMode: NativeTouchMode = NativeTouchMode.Auto,
@@ -908,7 +909,7 @@ internal fun activeStreamModeStatus(
     // notification or bug report. A decoded frame (or explicit final selection) is authoritative.
     val displayedPixels = decodedPixels ?: finalSelectedPixels ?: requestedPixels
     val resolutionSource = when {
-        displayedPixels == requestedPixels -> null
+        displayedPixels == requestedPixels || displayedPixels == streamResolutionPixels(transportSettings) -> null
         finalSelectedPixels == displayedPixels ||
             (decodedPixels != null && negotiatedPixels == displayedPixels) ->
             StreamResolutionChangeSource.ServerNegotiatedFallback

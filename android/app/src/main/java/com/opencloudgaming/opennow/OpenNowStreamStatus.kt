@@ -738,7 +738,7 @@ internal fun activeStreamModeDisplayChanges(status: ActiveStreamModeStatus): Lis
         if (requested.maxBitrateMbps != actual.maxBitrateMbps) {
             add(
                 ActiveStreamModeDisplayChange(
-                    "Bitrate",
+                    "Max bitrate",
                     "${requested.maxBitrateMbps} Mbps",
                     "${actual.maxBitrateMbps} Mbps",
                     ActiveStreamModeChangeKind.Bitrate,
@@ -806,7 +806,7 @@ internal fun activeStreamModeCauseAssessment(
     } ?: "a safer live profile"
     val recordedReason = recoveryReason?.trim()?.takeIf(String::isNotEmpty)
     val lowerReason = recordedReason?.lowercase(Locale.US).orEmpty()
-    val summary = when {
+    val profileSummary = when {
         "did not negotiate" in lowerReason ->
             "WebRTC could not negotiate the requested $requestedCodec codec for this connection, so OpenNOW retried the local video transport with $actualCodec."
         "video offer" in lowerReason ->
@@ -817,18 +817,22 @@ internal fun activeStreamModeCauseAssessment(
             "The device decoder stopped producing video frames during startup. OpenNOW applied $saferProfileSummary while keeping the same cloud session."
         "decoded at" in lowerReason ->
             "The decoder produced an unexpected output size for the requested stream mode, so OpenNOW tried the $actualCodec transport profile. Recorded detail: $recordedReason"
-        status.resolutionSource == StreamResolutionChangeSource.ServerNegotiatedFallback ->
-            "The cloud server selected ${status.displayedResolution} instead of the requested ${status.requestedResolution}. This was a server/session negotiation decision, not a change to your saved setting."
-        status.resolutionSource == StreamResolutionChangeSource.ProviderOrGameModeChange ->
-            "The decoded stream changed to ${status.displayedResolution} after startup without matching the server's initial mode. This points to a game or cloud-provider output-mode change."
         status.profileChangeSource == ActiveStreamProfileChangeSource.ResumedSession ->
             "OpenNOW resumed an existing cloud session using its previous stream settings. Start a new session to request your saved profile."
         recordedReason != null ->
             "OpenNOW recorded this recovery reason: $recordedReason"
-        else ->
-            "The active stream profile differs from the requested profile. No video recovery event was recorded."
+        status.profileChangeSource == ActiveStreamProfileChangeSource.LocalProfileAdjustment ->
+            "OpenNOW used a different profile for this connection. No video recovery event was recorded."
+        else -> null
     }
-    return ActiveStreamModeCauseAssessment(summary)
+    val resolutionSummary = when (status.resolutionSource) {
+        StreamResolutionChangeSource.ServerNegotiatedFallback ->
+            "The cloud server selected ${status.displayedResolution} during session negotiation."
+        StreamResolutionChangeSource.ProviderOrGameModeChange ->
+            "The decoded stream changed to ${status.displayedResolution} after startup without matching the server's initial mode. This points to a game or cloud-provider output-mode change."
+        null -> null
+    }
+    return ActiveStreamModeCauseAssessment(listOfNotNull(profileSummary, resolutionSummary).joinToString(" "))
 }
 
 internal data class ActiveStreamModeDeveloperReport(

@@ -15,13 +15,19 @@ class TouchControlPresetsTest {
         val settings = AppSettings(touchControlPresets = listOf(preset))
         val restored = OpenNowJson.decodeFromString<AppSettings>(OpenNowJson.encodeToString(settings)).normalizedForAndroid()
         assertEquals(listOf(preset), restored.touchControlPresets)
-        val current = AndroidTouchSettings(enabled = false, nativeTouchMode = NativeTouchMode.Off, mousePad = false)
+        val current = AndroidTouchSettings(
+            enabled = false,
+            nativeTouchMode = NativeTouchMode.Off,
+            mousePad = false,
+            mouseButtonDragEnabled = false,
+        )
         val loaded = current.applyingTouchPreset(restored.touchControlPresets.single())
         assertEquals(controls.buttonAppearances, loaded.buttonAppearances)
         assertEquals(controls.offsets, loaded.offsets)
         assertEquals(controls.touchSkinTint, loaded.touchSkinTint)
         assertFalse(loaded.enabled)
         assertFalse(loaded.mousePad)
+        assertFalse(loaded.mouseButtonDragEnabled)
         assertEquals(NativeTouchMode.Off, loaded.nativeTouchMode)
     }
 

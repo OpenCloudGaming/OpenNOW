@@ -14,6 +14,7 @@ public abstract class WebRtcTextureDeliveryFactory
         String name = data.getClassName().replace('.', '/');
         return name.equals(WebRtcTextureDelivery.TEXTURE_HELPER)
                 || name.equals(WebRtcTextureDelivery.EGL_THREAD)
+                || name.equals(WebRtcTextureDelivery.EGL14_CONNECTION)
                 || name.equals(WebRtcTextureDelivery.DECODER);
     }
 

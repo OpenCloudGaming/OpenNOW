@@ -2850,6 +2850,9 @@
                 "mouseDirectClick": {
                     "type": "boolean"
                 },
+                "mouseButtonDragEnabled": {
+                    "type": "boolean"
+                },
                 "experimentalSlideDirectClick": {
                     "type": "boolean"
                 },

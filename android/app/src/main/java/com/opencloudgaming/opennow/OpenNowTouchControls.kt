@@ -203,7 +203,7 @@ internal fun TouchOverlay(
                     if (touch.keyboardModeEnabled) {
                         KeyboardTouchControls(
                             client = client,
-                            mouseOutput = mouseOutput,
+                            buttonDragOutput = mouseOutput.takeIf { touch.mouseButtonDragEnabled },
                             layoutScale = layoutScale,
                             buttonScale = buttonScale,
                             stickScale = stickScale,
@@ -312,7 +312,7 @@ internal fun keyboardStickKeyCodes(x: Float, y: Float): Set<Int> {
 @Composable
 private fun BoxScope.KeyboardTouchControls(
     client: TouchOverlayInput,
-    mouseOutput: TouchMouseOutput,
+    buttonDragOutput: TouchMouseOutput?,
     layoutScale: Float,
     buttonScale: Float,
     stickScale: Float,
@@ -384,7 +384,7 @@ private fun BoxScope.KeyboardTouchControls(
                 onEdit = { editButton?.invoke(button.appearanceKey()) },
                 modifier = Modifier.align(Alignment.BottomEnd),
             ) {
-                KeyboardCatalogButton(button, option, client, mouseOutput, buttonSize, onButtonTone)
+                KeyboardCatalogButton(button, option, client, buttonDragOutput, buttonSize, onButtonTone)
             }
         }
     }
@@ -449,7 +449,7 @@ private fun KeyboardCatalogButton(
     button: KeyboardOverlayButton,
     option: KeyboardButtonOption,
     client: TouchOverlayInput,
-    mouseOutput: TouchMouseOutput,
+    buttonDragOutput: TouchMouseOutput?,
     size: Dp,
     onPressTone: () -> Unit,
 ) {
@@ -477,7 +477,7 @@ private fun KeyboardCatalogButton(
                 currentOnPressedChange,
                 LocalTouchButtonAppearances.current[appearanceKey]?.toggle == true,
                 LocalTouchInputEnabled.current,
-                mouseDragOutput = mouseOutput.takeIf { option.mouseButton != null },
+                mouseDragOutput = buttonDragOutput.takeIf { option.mouseButton != null },
             ),
         contentAlignment = Alignment.Center,
     ) {

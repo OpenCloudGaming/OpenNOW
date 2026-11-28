@@ -63,7 +63,9 @@ class MainActivity : ComponentActivity() {
     private var streamDisplayRefreshFps = 60
     private var streamSystemUiEnforcerJob: Job? = null
     private var lastStreamSystemUiInputReapplyMs = 0L
-    private var externalMousePointerCaptureRequestPending = false
+    private var externalMousePointerCaptureEnabled = false
+    private var pendingExternalMousePointerCapture: Runnable? = null
+    private var nextExternalMousePointerCaptureRequestMs = 0L
     private var defaultRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     private var phoneStreamOrientationLocked = false
     private var spaceUiOrientationLocked = false
@@ -339,53 +341,56 @@ class MainActivity : ComponentActivity() {
     private fun requestExternalMousePointerCaptureIfNeeded(event: MotionEvent) =
         requestExternalMousePointerCaptureIfNeeded(source = event.source, deviceId = event.deviceId)
 
+    internal fun setExternalMousePointerCaptureEnabled(enabled: Boolean) {
+        if (externalMousePointerCaptureEnabled == enabled) return
+        externalMousePointerCaptureEnabled = enabled
+        if (enabled) requestExternalMousePointerCaptureIfNeeded() else cancelExternalMousePointerCapture()
+    }
+
     private fun requestExternalMousePointerCaptureIfNeeded(source: Int? = null, deviceId: Int? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        // Android 8–11 make a synchronous InputManager call. Only request capture on
+        // those versions when an actual mouse event needs it.
+        if (deviceId == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (pendingExternalMousePointerCapture != null ||
+            SystemClock.uptimeMillis() < nextExternalMousePointerCaptureRequestMs
+        ) return
         val decorView = window?.decorView ?: return
-        if (
-            !shouldRequestAndroidMousePointerCapture(
+        fun canRequest(): Boolean =
+            decorView.isAttachedToWindow && shouldRequestAndroidMousePointerCapture(
                 streamActive = streamSystemUiActive,
-                captureEnabled = NativeStreamInputRouter.isExternalMousePointerCaptureEnabled(),
+                captureEnabled = externalMousePointerCaptureEnabled,
                 windowFocused = decorView.hasWindowFocus(),
                 hasPointerCapture = AndroidPointerCapture.hasCapture(decorView),
                 mouseLikePointer = true,
-            ) || externalMousePointerCaptureRequestPending
-        ) {
-            return
-        }
-        fun hasExternalMouse(): Boolean = if (deviceId != null) {
-            isPhysicalMouseDevice(InputDevice.getDevice(deviceId))
+            )
+        if (!canRequest()) return
+        fun hasPhysicalPointer(): Boolean = if (deviceId != null) {
+            // The event was already classified as mouse-like. Allow built-in trackpads
+            // to request capture from input as well as USB and Bluetooth mice.
+            InputDevice.getDevice(deviceId)?.isVirtual == false
         } else {
             connectedPhysicalKeyboardMouse().mouseConnected
         }
-        if (!hasExternalMouse()) return
-        externalMousePointerCaptureRequestPending = true
         val requestOrigin = if (source != null && deviceId != null) {
             "source=$source device=$deviceId"
         } else {
-            "window-focus"
+            "stream-ready-or-window-focus"
         }
-        decorView.post {
-            externalMousePointerCaptureRequestPending = false
-            if (!hasExternalMouse()) return@post
-            if (
-                !shouldRequestAndroidMousePointerCapture(
-                    streamActive = streamSystemUiActive,
-                    captureEnabled = NativeStreamInputRouter.isExternalMousePointerCaptureEnabled(),
-                    windowFocused = decorView.hasWindowFocus(),
-                    hasPointerCapture = AndroidPointerCapture.hasCapture(decorView),
-                    mouseLikePointer = true,
-                )
-            ) {
-                return@post
-            }
+        val request = Runnable {
+            pendingExternalMousePointerCapture = null
+            if (!canRequest() || !hasPhysicalPointer()) return@Runnable
             decorView.isFocusable = true
             decorView.isFocusableInTouchMode = true
             decorView.requestFocus()
             // Compose/SurfaceView can move focus to a descendant after capture starts. Refresh the
             // listener across the current tree so the focused child keeps forwarding deltas.
             AndroidPointerCapture.installRecursively(decorView, ::dispatchCapturedStreamPointer)
-            runCatching { AndroidPointerCapture.request(decorView) }
+            val result = runCatching { AndroidPointerCapture.request(decorView) }
+            // A grant arrives asynchronously. Keep high-rate motion from retrying while
+            // that grant is in flight or the system is declining the request.
+            nextExternalMousePointerCaptureRequestMs = SystemClock.uptimeMillis() + POINTER_CAPTURE_RETRY_INTERVAL_MS
+            result
                 .onSuccess {
                     NativeInputDiagnostics.addRetained(
                         key = "mouse.pointer-capture",
@@ -398,6 +403,30 @@ class MainActivity : ComponentActivity() {
                         message = "external mouse pointer capture request failed origin=$requestOrigin error=${error.javaClass.simpleName}",
                     )
                 }
+        }
+        pendingExternalMousePointerCapture = request
+        if (!decorView.post(request)) pendingExternalMousePointerCapture = null
+    }
+
+    private fun cancelPendingExternalMousePointerCapture() {
+        val decorView = window.peekDecorView()
+        pendingExternalMousePointerCapture?.let { decorView?.removeCallbacks(it) }
+        pendingExternalMousePointerCapture = null
+        nextExternalMousePointerCaptureRequestMs = 0L
+    }
+
+    private fun cancelExternalMousePointerCapture() {
+        cancelPendingExternalMousePointerCapture()
+        val decorView = window.peekDecorView()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            decorView != null && AndroidPointerCapture.hasCapture(decorView)
+        ) {
+            runCatching { AndroidPointerCapture.release(decorView) }.onFailure { error ->
+                NativeInputDiagnostics.addRetained(
+                    key = "mouse.pointer-capture",
+                    message = "external mouse pointer capture release failed error=${error.javaClass.simpleName}",
+                )
+            }
         }
     }
 
@@ -447,6 +476,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        externalMousePointerCaptureEnabled = false
+        cancelExternalMousePointerCapture()
         if (isFinishing) {
             queueStatusNotifier.cancel()
             // Keep the foreground service alive long enough for onTaskRemoved()
@@ -463,6 +494,7 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         mascotActivity.updateFocused(hasFocus)
         if (!hasFocus) {
+            cancelPendingExternalMousePointerCapture()
             // Pixel desktop and other freeform environments can intercept a shortcut after its
             // DOWN event (for example Alt+Tab), so no matching UP reaches this window.
             NativeStreamInputRouter.releaseInputForLifecycle("window-focus-lost")
@@ -478,13 +510,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
         super.onPointerCaptureChanged(hasCapture)
+        if (hasCapture && (!streamSystemUiActive || !externalMousePointerCaptureEnabled || !hasWindowFocus())) {
+            cancelExternalMousePointerCapture()
+        }
         if (!streamSystemUiActive && !hasCapture) return
         val decorView = window?.decorView
         NativeInputDiagnostics.addRetained(
             key = "mouse.pointer-capture-state",
             message = "external mouse pointer capture changed granted=$hasCapture " +
                 "streamActive=$streamSystemUiActive " +
-                "enabled=${NativeStreamInputRouter.isExternalMousePointerCaptureEnabled()} " +
+                "enabled=$externalMousePointerCaptureEnabled " +
                 "windowFocused=${decorView?.hasWindowFocus() == true}",
         )
     }
@@ -511,11 +546,10 @@ class MainActivity : ComponentActivity() {
             val decorView = window.decorView
             if (active) {
                 AndroidPointerCapture.installRecursively(decorView, ::dispatchCapturedStreamPointer)
+                requestExternalMousePointerCaptureIfNeeded()
             } else {
                 AndroidPointerCapture.clearRecursively(decorView)
-            }
-            if (!active) {
-                runCatching { AndroidPointerCapture.release(decorView) }
+                cancelExternalMousePointerCapture()
             }
         }
 
@@ -528,7 +562,9 @@ class MainActivity : ComponentActivity() {
      * Bluetooth mouse can be captured successfully while its events never reach the stream view.
      */
     private fun dispatchCapturedStreamPointer(event: MotionEvent): Boolean {
-        if (!shouldRouteCapturedAndroidMousePointer(streamSystemUiActive, event.isMouseLikePointerEvent())) {
+        if (!externalMousePointerCaptureEnabled ||
+            !shouldRouteCapturedAndroidMousePointer(streamSystemUiActive, event.isMouseLikePointerEvent())
+        ) {
             return false
         }
         NativeInputDiagnostics.retainThrottled(
@@ -640,7 +676,7 @@ class MainActivity : ComponentActivity() {
                         streamActive = streamSystemUiActive,
                         panelExpanded = streamPanelExpanded,
                         navigationBarsVisible = navigationBarsVisible,
-                        pointerLockEnabled = NativeStreamInputRouter.isExternalMousePointerCaptureEnabled(),
+                        pointerLockEnabled = externalMousePointerCaptureEnabled,
                     )
                 ) {
                     // Keep the immersive fallback without repeatedly walking the complete View
@@ -835,6 +871,7 @@ class MainActivity : ComponentActivity() {
         private const val MAIN_ACTIVITY_LOG_TAG = "OpenNOWMainActivity"
         private const val STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS = 500L
         private const val STREAM_SYSTEM_UI_INPUT_REAPPLY_MS = 250L
+        private const val POINTER_CAPTURE_RETRY_INTERVAL_MS = 1_000L
         private const val MIN_PIP_ASPECT_RATIO = 1f / 2.39f
         private const val MAX_PIP_ASPECT_RATIO = 2.39f
     }
