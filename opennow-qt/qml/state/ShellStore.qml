@@ -863,7 +863,7 @@ QtObject {
     property bool currentStreamInputPaused: false
     property bool streamInputStateKnown: false
     readonly property bool ready: CoreClient.state === "ready"
-    readonly property bool signedIn: authSession !== null
+    readonly property bool signedIn: Boolean(authSession)
     readonly property string sessionStatus: activeSession
         ? String(activeSession.phase || activeSession.status || "requesting") : "idle"
     readonly property string streamerStatus: streamer ? String(streamer.status || "unknown") : "stopped"
