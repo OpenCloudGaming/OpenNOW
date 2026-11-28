@@ -6,11 +6,13 @@ import OpenNOW
 Item {
     id: root
 
-    // Marquee slides from the CMS panels document:
+    // Game and marketing slides from the catalog.
     // {kind:"game"|"marketing", title, body, image, game?, actionLabel?}
     property var slides: []
     property int currentSlide: 0
     property int selectedAction: -1
+    property string gameLabel: qsTr("Featured")
+    property bool autoAdvance: true
 
     signal playRequested(var game)
     signal detailsRequested(var game)
@@ -34,7 +36,7 @@ Item {
         id: advanceTimer
         interval: 6000
         repeat: true
-        running: root.visible && slides.length > 1 && !AppController.reducedMotion && !heroHover.hovered
+        running: root.autoAdvance && root.visible && Qt.application.state === Qt.ApplicationActive && slides.length > 1 && !AppController.reducedMotion && !heroHover.hovered
         onTriggered: root.nextSlide()
     }
 
@@ -123,11 +125,11 @@ Item {
     Column {
         x: 24
         y: 24
-        width: Math.min(520, Math.max(300, root.width * 0.42))
+        width: Math.min(root.width - 48, Math.max(240, Math.min(520, root.width * 0.46)))
         spacing: 10
 
         Text {
-            text: root.slide && root.slide.kind === "marketing" ? qsTr("GEFORCE NOW") : qsTr("FEATURED")
+            text: root.slide && root.slide.kind === "marketing" ? qsTr("GEFORCE NOW") : root.gameLabel
             color: DesktopTokens.mint
             font.family: Theme.monoFont
             font.pixelSize: DesktopTokens.microSize
@@ -230,20 +232,31 @@ Item {
 
     Row {
         x: 24
-        y: parent.height - 20
-        spacing: 6
+        y: parent.height - 26
+        spacing: 0
         visible: root.slides.length > 1
         Repeater {
             model: root.slides.length
-            Rectangle {
+            AbstractButton {
+                id: slideButton
                 required property int index
-                width: index === root.currentSlide ? 18 : 6
-                height: 6
-                radius: 3
-                color: index === root.currentSlide ? DesktopTokens.mint : Qt.rgba(1, 1, 1, 0.28)
-                Behavior on width { NumberAnimation { duration: AppController.reducedMotion ? 0 : 180; easing.type: Easing.OutCubic } }
+                width: DesktopTokens.px(26)
+                height: DesktopTokens.px(24)
+                hoverEnabled: true
+                Accessible.name: String(root.slides[index].title || "")
+                onClicked: root.currentSlide = index
+                background: Rectangle {
+                    anchors.centerIn: parent
+                    width: slideButton.index === root.currentSlide ? 18 : 6
+                    height: 6
+                    radius: 3
+                    color: slideButton.index === root.currentSlide ? DesktopTokens.mint
+                        : slideButton.hovered || slideButton.activeFocus ? "#CCFFFFFF" : "#52FFFFFF"
+                    Behavior on width {
+                        NumberAnimation { duration: AppController.reducedMotion ? 0 : 180; easing.type: Easing.OutCubic }
+                    }
+                }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: root.currentSlide = index }
             }
         }
     }

@@ -200,6 +200,49 @@ FocusScope {
         function onActiveFocusItemChanged() { Qt.callLater(root.revealFocusedControl) }
     }
 
+    component GameActionItem: MenuItem {
+        id: menuItem
+        implicitHeight: DesktopTokens.px(36)
+        leftPadding: DesktopTokens.px(checkable ? 30 : 12)
+        rightPadding: DesktopTokens.px(12)
+        hoverEnabled: true
+        indicator: DesktopSettingsIcon {
+            x: DesktopTokens.px(10)
+            anchors.verticalCenter: parent.verticalCenter
+            width: DesktopTokens.px(13)
+            height: width
+            visible: menuItem.checkable && menuItem.checked
+            glyph: "check"
+            ink: DesktopTokens.focus
+        }
+        background: Rectangle {
+            radius: DesktopTokens.px(7)
+            color: menuItem.highlighted || menuItem.hovered ? DesktopTokens.raisedStrong : "transparent"
+        }
+        contentItem: Text {
+            text: menuItem.text
+            font.family: DesktopTokens.bodyFont
+            font.pixelSize: DesktopTokens.captionSize
+            color: DesktopTokens.text
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
+
+    component GameActionMenu: Menu {
+        width: DesktopTokens.px(216)
+        x: parent ? parent.width - width : 0
+        y: parent ? parent.height + DesktopTokens.px(6) : 0
+        padding: DesktopTokens.px(5)
+        margins: DesktopTokens.px(8)
+        popupType: Popup.Item
+        background: Rectangle {
+            radius: DesktopTokens.px(12)
+            color: DesktopTokens.panel
+            border.color: DesktopTokens.seam
+        }
+    }
+
     function tune() { AppController.navigate("settings-streaming") }
     readonly property var summaryCards: [
         {glyph:"monitor", title:resolutionText + " · " + fpsText, detail:codecText + " · " + String(streamSettings.colorQuality || "8bit_420").replace("_", " ")},
@@ -465,7 +508,7 @@ FocusScope {
                                 Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: DesktopTokens.px(52)
                                 font.pixelSize: DesktopTokens.captionSize
                                 leftPadding: DesktopTokens.px(14); rightPadding: DesktopTokens.px(14)
-                                primary: true; glyph: "desktop-play.svg"; text: ShellStore.selectedGameActionLabel(); shortcutText: qsTr("ENTER"); shortcutSequence: "Enter"
+                                primary: true; glyph: "desktop-play.svg"; text: ShellStore.selectedGameActionLabel()
                                 enabled: root.game !== null && !ShellStore.cloudMutationBusy && ShellStore.launchInspectRequestId === ""
                                 onClicked: root.playRequested()
                             }
@@ -482,21 +525,21 @@ FocusScope {
                                 themedGlyph: "folder"; leftPadding: 0; rightPadding: 0
                                 Accessible.name: qsTr("Collections")
                                 ToolTip.visible: hovered; ToolTip.text: Accessible.name
-                                onClicked: collectionMenu.popup()
-                                Menu {
+                                onClicked: collectionMenu.open()
+                                GameActionMenu {
                                     id: collectionMenu
-                                    MenuItem { text: qsTr("Pin to Home"); checkable: true; checked: root.game && ShellStore.isFavorite(root.game); onTriggered: if (root.game) ShellStore.toggleFavorite(root.game) }
+                                    GameActionItem { text: qsTr("Pin to Home"); checkable: true; checked: root.game && ShellStore.isFavorite(root.game); onTriggered: if (root.game) ShellStore.toggleFavorite(root.game) }
                                 }
                             }
                             DesktopButton {
                                 Layout.preferredWidth: DesktopTokens.px(52); Layout.preferredHeight: DesktopTokens.px(52)
                                 themedGlyph: "more"; leftPadding: 0; rightPadding: 0
                                 Accessible.name: qsTr("More game actions")
-                                onClicked: moreMenu.popup()
-                                Menu {
+                                onClicked: moreMenu.open()
+                                GameActionMenu {
                                     id: moreMenu
-                                    MenuItem { text: qsTr("Stream settings"); onTriggered: root.tune() }
-                                    MenuItem { text: qsTr("Close details"); onTriggered: root.closeRequested() }
+                                    GameActionItem { text: qsTr("Stream settings"); onTriggered: root.tune() }
+                                    GameActionItem { text: qsTr("Close details"); onTriggered: root.closeRequested() }
                                 }
                             }
                         }

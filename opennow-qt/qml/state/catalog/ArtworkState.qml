@@ -57,7 +57,7 @@ QtObject {
             const urls = Object.assign({}, artworkUrls)
             delete urls[source]
             artworkUrls = urls
-            scheduleArtworkRetry(source, true)
+            scheduleArtworkRetry(source, true, "decode")
         } else {
             if (!artworkRetrySources[source]) return
             const retries = Object.assign({}, artworkRetrySources)
@@ -66,11 +66,11 @@ QtObject {
         }
     }
 
-    function scheduleArtworkRetry(source, loadFailed) {
+    function scheduleArtworkRetry(source, loadFailed, reason) {
         if (!artworkInterests[source]) return
         const retries = Object.assign({}, artworkRetrySources)
         const failures = Math.min(7, (retries[source] ? retries[source].failures : 0) + 1)
-        retries[source] = {failures: failures,
+        retries[source] = {failures: failures, reason: reason || (retries[source] && retries[source].reason) || "",
             loadFailed: loadFailed === true || !!(retries[source] && retries[source].loadFailed),
             nextAt: Date.now() + Math.min(1800000, 30000 * Math.pow(2, failures - 1))}
         artworkRetrySources = retries
@@ -133,7 +133,7 @@ QtObject {
             artworkRetrySources = retries
         }
         if (failed || (result && result.cached === false)) {
-            scheduleArtworkRetry(source)
+            scheduleArtworkRetry(source, false, result ? result.fallbackReason : "")
         }
         return true
     }
@@ -154,7 +154,7 @@ QtObject {
         }
         const retries = Object.assign({}, artworkRetrySources)
         if (payload.cached === false) {
-            scheduleArtworkRetry(source)
+            scheduleArtworkRetry(source, false, payload.fallbackReason)
         } else if (!retries[source] || !retries[source].loadFailed) {
             delete retries[source]
             artworkRetrySources = retries

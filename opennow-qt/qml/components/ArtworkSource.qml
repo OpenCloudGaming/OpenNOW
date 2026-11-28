@@ -11,6 +11,8 @@ QtObject {
     readonly property bool failed: active && Boolean(ShellStore.artworkRetrySources
         && ShellStore.artworkRetrySources[sourceUrl])
 
+    readonly property string failureReason: failed ? String(ShellStore.artworkRetrySources[sourceUrl].reason || "") : ""
+
     function reportImageStatus(status, imageSource) {
         if (active && (status === Image.Error || status === Image.Ready))
             ShellStore.reportArtworkLoad(sourceUrl, String(imageSource), status === Image.Error)

@@ -449,6 +449,13 @@ fn worker_loop(state: Arc<SharedState>, receiver: Arc<Mutex<mpsc::Receiver<Downl
             }
             Err(reason) => {
                 state.record_failure(&job.key);
+                let host = url::Url::parse(&job.source_url).ok();
+                let source = match host.as_ref().and_then(|url| url.host_str()) {
+                    Some("img.nvidiagrid.net") => "nvidia",
+                    Some("cdn.cloudflare.steamstatic.com") => "steam",
+                    _ => "other",
+                };
+                eprintln!("artwork: source={source} outcome={reason}");
                 json!({
                     "version":CACHE_VERSION,
                     "sourceUrl":job.source_url,
@@ -481,7 +488,13 @@ fn download(state: &SharedState, job: &DownloadJob) -> Result<CachedObject, &'st
         .send()
         .map_err(|_| "network-error")?;
     if !response.status().is_success() {
-        return Err("http-error");
+        return Err(match response.status().as_u16() {
+            403 => "http-forbidden",
+            404 => "http-not-found",
+            429 => "http-rate-limited",
+            500..=599 => "http-upstream-error",
+            _ => "http-error",
+        });
     }
     if validate_response_url(response.url(), state.limits.allow_private_network).is_err() {
         return Err("unsafe-redirect");

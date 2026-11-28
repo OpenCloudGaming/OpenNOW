@@ -5,6 +5,8 @@ import OpenNOW
 Item {
     id: root
     property string artwork: ""
+    property string fallbackArtwork: ""
+    property bool usingFallback: false
     property string fallbackTitle: ""
     property color fallbackColor: Theme.cartSteam
     property real cornerRadius: 34
@@ -12,7 +14,12 @@ Item {
 
     property bool loadStarted: false
     readonly property string normalizedArtwork: DesktopTokens.decodeArtworkUrl(root.artwork)
-    onNormalizedArtworkChanged: if (!visible) loadStarted = false
+    onNormalizedArtworkChanged: {
+        usingFallback = false
+        if (!visible)
+            loadStarted = false
+    }
+    onFallbackArtworkChanged: usingFallback = false
     // Retained popups keep their resolved artwork between opens, avoiding a
     // fallback flash and another image fade every time visibility changes.
     onVisibleChanged: if (visible) loadStarted = true
@@ -21,9 +28,15 @@ Item {
 
     ArtworkSource {
         id: artworkSource
-        sourceUrl: root.normalizedArtwork
+        sourceUrl: root.normalizedArtwork === "" || root.usingFallback
+            ? root.fallbackArtwork : root.normalizedArtwork
         active: root.loadStarted
         requestActive: root.visible
+        onFailureReasonChanged: {
+            if (root.fallbackArtwork !== "" && sourceUrl === root.normalizedArtwork
+                    && ["http-not-found", "unsupported-content", "decode"].includes(failureReason))
+                root.usingFallback = true
+        }
     }
 
     Rectangle {
@@ -36,7 +49,7 @@ Item {
         anchors.centerIn: parent
         width: Math.max(0, parent.width - 20)
         visible: root.fallbackTitle !== "" && !image.hasArtwork
-            && (root.normalizedArtwork === "" || artworkSource.failed || image.status === Image.Error)
+            && (artworkSource.sourceUrl === "" || artworkSource.failed || image.status === Image.Error)
         text: root.fallbackTitle
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
@@ -85,7 +98,9 @@ Item {
                 if (status === Image.Ready) readySource = source
                 artworkSource.reportImageStatus(status, source)
             }
-            fillMode: Image.PreserveAspectCrop
+            fillMode: artworkSource.sourceUrl === root.fallbackArtwork
+                && root.fallbackArtwork !== "" && !root.fallbackArtwork.includes("/library_600x900.jpg")
+                ? Image.PreserveAspectFit : Image.PreserveAspectCrop
             sourceSize: DesktopTokens.artworkSourceSize(width, height, Screen.devicePixelRatio)
             asynchronous: true
             cache: true

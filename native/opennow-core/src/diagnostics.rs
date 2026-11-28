@@ -3,8 +3,9 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENTRY_LIMIT: usize = 1_200;
 const LOG_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
@@ -252,11 +253,49 @@ struct Entry {
     detail: String,
 }
 
+const MASTER_SOURCES: &[(&str, &str, u64)] = &[
+    ("previous.log", "core", 250_000),
+    ("current.log", "core", 750_000),
+    ("qt-native.log.previous", "qt", 150_000),
+    ("qt-native.log", "qt", 350_000),
+    ("native-streamer.log.previous", "streamer", 150_000),
+    ("native-streamer.previous.log", "streamer", 150_000),
+    ("native-streamer.log", "streamer", 550_000),
+    ("core-process.log.previous", "process", 150_000),
+    ("core-process.log", "process", 250_000),
+];
+
+type LogStamp = Option<(u64, SystemTime)>;
+
+pub struct MasterLogWorker {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for MasterLogWorker {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn trace_timestamp(value: &str) -> Option<i64> {
+    value.parse().ok().or_else(|| {
+        let iso = value.strip_suffix('Z').unwrap_or(value);
+        chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .map(|time| time.and_utc().timestamp_millis())
+    })
+}
+
 pub struct DiagnosticsService {
     directory: PathBuf,
     current_path: PathBuf,
     previous_path: PathBuf,
     entries: Mutex<VecDeque<Entry>>,
+    master_sources: Mutex<Vec<LogStamp>>,
 }
 
 impl DiagnosticsService {
@@ -270,9 +309,82 @@ impl DiagnosticsService {
             current_path,
             previous_path,
             entries: Mutex::new(VecDeque::with_capacity(ENTRY_LIMIT)),
+            master_sources: Mutex::new(Vec::new()),
         };
         service.rotate_log(0)?;
         Ok(service)
+    }
+
+    pub fn watch_master_log(self: &Arc<Self>) -> io::Result<MasterLogWorker> {
+        let (stop, signal) = mpsc::channel();
+        let service = Arc::clone(self);
+        let worker = thread::Builder::new()
+            .name("opennow-diagnostics".to_owned())
+            .spawn(move || {
+                loop {
+                    let _ = service.refresh_master_log();
+                    if signal.recv_timeout(Duration::from_secs(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        let _ = service.refresh_master_log();
+                        break;
+                    }
+                }
+            })?;
+        Ok(MasterLogWorker {
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    fn refresh_master_log(&self) -> io::Result<()> {
+        let mut previous = self
+            .master_sources
+            .lock()
+            .expect("master diagnostics poisoned");
+        let stamps = MASTER_SOURCES
+            .iter()
+            .map(|(name, _, _)| {
+                let metadata = self.directory.join(name).metadata().ok()?;
+                Some((metadata.len(), metadata.modified().ok()?))
+            })
+            .collect::<Vec<_>>();
+        let path = self.directory.join("master.log");
+        if *previous == stamps && path.is_file() {
+            return Ok(());
+        }
+
+        let mut traces = Vec::new();
+        for (name, area, budget) in MASTER_SOURCES {
+            let Ok(tail) = log_tail(&self.directory.join(name), *budget) else {
+                continue;
+            };
+            // Ignore an incomplete append while another process owns the open file.
+            let complete = tail.rsplit_once('\n').map_or("", |(lines, _)| lines);
+            for line in complete.lines() {
+                let Some((timestamp, detail)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Some(at_ms) = trace_timestamp(timestamp) else {
+                    continue;
+                };
+                traces.push((at_ms, area, runtime_failure_reason(detail)));
+            }
+        }
+        traces.sort_by_key(|(at_ms, area, _)| (*at_ms, *area));
+        let mut output = String::from(
+            "OpenNOW combined diagnostics · UTC epoch milliseconds
+",
+        );
+        for (at_ms, area, detail) in traces {
+            use std::fmt::Write as _;
+            let _ = writeln!(output, "{at_ms} [{area}] {detail}");
+        }
+        let temporary = path.with_extension("log.tmp");
+        fs::write(&temporary, output)?;
+        fs::rename(&temporary, &path)?;
+        *previous = stamps;
+        Ok(())
     }
 
     fn rotate_log(&self, incoming_bytes: u64) -> io::Result<()> {
@@ -347,13 +459,13 @@ impl DiagnosticsService {
         drop(entries);
         // The in-app diagnostics screen uses this same bounded entry contract.
         // Read adjacent embedded-runtime traces only on an explicit snapshot request.
-        for name in ["qt-native.log", "native-streamer.log"] {
+        for name in ["qt-native.log", "native-streamer.log", "core-process.log"] {
             if let Ok(tail) = native_log_tail(&self.directory.join(name)) {
                 for line in tail.lines().rev().take(60) {
                     let Some((timestamp, detail)) = line.split_once(' ') else {
                         continue;
                     };
-                    let Ok(at_ms) = timestamp.parse::<u128>() else {
+                    let Some(at_ms) = trace_timestamp(timestamp) else {
                         continue;
                     };
                     values.push(json!({
@@ -387,6 +499,7 @@ impl DiagnosticsService {
 
     pub fn export_with_runtime(&self, runtime: Option<&Value>) -> io::Result<Value> {
         fs::create_dir_all(&self.directory)?;
+        let master_available = self.refresh_master_log().is_ok();
         let path = self
             .directory
             .join(format!("opennow-diagnostics-{}.txt", now_ms()));
@@ -423,6 +536,8 @@ impl DiagnosticsService {
             "native-streamer.previous.log",
             "qt-native.log",
             "qt-native.log.previous",
+            "core-process.log",
+            "core-process.log.previous",
         ] {
             if let Ok(tail) = native_log_tail(&self.directory.join(name)) {
                 output.push_str(&format!(
@@ -437,7 +552,8 @@ impl DiagnosticsService {
             "path": path.to_string_lossy(),
             "sizeBytes": output.len(),
             "redacted": true,
-            "runtimeSnapshotIncluded": runtime.is_some()
+            "runtimeSnapshotIncluded": runtime.is_some(),
+            "masterLogPath": master_available.then(|| self.directory.join("master.log"))
         }))
     }
 
@@ -612,6 +728,47 @@ fn redact_lines(value: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn combined_log_merges_live_and_rotated_sources_and_redacts_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Arc::new(DiagnosticsService::new(directory.path()).unwrap());
+        let worker = service.watch_master_log().unwrap();
+        fs::write(
+            &service.previous_path,
+            "1000 [rpc] core.hello: outcome=ok\n",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("native-streamer.log"),
+            "1970-01-01T00:00:02.000Z connected https://private.example/session\n",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("qt-native.log"),
+            "3000 qt-native first frame\n4000 incomplete",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("core-process.log"),
+            "1970-01-01T00:00:04.500Z artwork: source=steam outcome=http-not-found\n",
+        )
+        .unwrap();
+        drop(worker);
+
+        let exported = service.export().unwrap();
+        let log = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
+        let entries = log.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                "1000 [core] [rpc] core.hello: outcome=ok",
+                "2000 [streamer] connected [redacted]",
+                "3000 [qt] qt-native first frame",
+                "4500 [process] artwork: source=steam outcome=http-not-found",
+            ]
+        );
+    }
 
     fn exported_rpc_sections(service: &DiagnosticsService) -> (String, String) {
         let exported = service.export().unwrap();
