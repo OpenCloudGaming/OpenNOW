@@ -174,8 +174,13 @@ QtObject {
         return wide === primary ? "" : wide
     }
 
+    function heroFallbackUrl(game, primary) {
+        const candidates = game ? [game.keyArtUrl, game.screenshotUrl, game.boxArtUrl, game.imageUrl] : []
+        return candidates.map(decodeArtworkUrl).find(url => url !== "" && url !== primary) || ""
+    }
+
     function decodeArtworkUrl(url) {
-        return String(url || "").split(";f=webp").join(";f=jpg")
+        return String(url || "").trim().split(";f=webp").join(";f=jpg")
     }
 
     function artworkSourceSize(width, height, pixelRatio) {

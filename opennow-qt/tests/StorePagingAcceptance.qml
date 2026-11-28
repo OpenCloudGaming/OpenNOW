@@ -19,7 +19,7 @@ QtObject {
         function logShellDiagnostic(message) {} // No filesystem writes from the isolated mock.
         function request(method, params, timeout) {
             const id = "store-test-" + (++sequence)
-            requests.push({id:id, method:method, params:params})
+            requests.push({id:id, method:method, params:params, timeout:timeout})
             return id
         }
         function cancel(id) { requestFailed(id, "cancelled", "Cancelled"); return true }
@@ -73,10 +73,54 @@ QtObject {
         ShellStore.releaseArtwork(artworkSources[0])
         check(ShellStore.artworkInterests[artworkSources[0]] === 1, "shared artwork interest lost")
         for (const source of artworkSources) ShellStore.releaseArtwork(source)
+        client.responseReceived(client.requests[beforeArtwork + 1].id, {status:"pending"})
         const afterArtwork = client.requests.length
         ShellStore.retryVisibleArtwork(Date.now() + 3600000)
         check(client.requests.length === afterArtwork && Object.keys(ShellStore.artworkRetrySources).length === 0,
             "hidden artwork kept retrying")
+        const queued = ["one", "two", "hidden", "four"].map(label => "https://artwork.test/startup-" + label)
+        for (const source of queued) {
+            ShellStore.retainArtwork(source)
+            ShellStore.requestArtwork(source)
+        }
+        check(client.requests.length === afterArtwork + 2,
+            "the startup cover burst consumed more than two background RPC slots")
+        check(client.requests[afterArtwork].timeout >= 8000,
+            "a disk-cache lookup would expire during ordinary startup work")
+        ShellStore.releaseArtwork(queued[2])
+        client.requestFailed(client.requests[afterArtwork].id, "deadline_exceeded", "Core request timed out")
+        const timeout = ShellStore.artworkRetrySources[queued[0]]
+        check(timeout?.reason === "deadline_exceeded" && timeout.nextAt <= Date.now() + 1500,
+            "a transport timeout backed off like an artwork download failure")
+        ShellStore.retryVisibleArtwork(Date.now())
+        check(client.requests.length === afterArtwork + 3 && client.requests[afterArtwork + 2].params.sourceUrl === queued[3],
+            "a freed artwork slot did not advance to the next visible cover")
+        for (const source of [queued[0], queued[1], queued[3]]) ShellStore.releaseArtwork(source)
+        client.responseReceived(client.requests[afterArtwork + 1].id, {status:"pending"})
+        client.responseReceived(client.requests[afterArtwork + 2].id, {status:"pending"})
+        ShellStore.retryVisibleArtwork(Date.now() + 3600000)
+        const pendingSource = "https://artwork.test/pending"
+        ShellStore.retainArtwork(pendingSource)
+        const initial = ShellStore.requestArtwork(pendingSource)
+        client.responseReceived(initial, {status:"pending"})
+        check(ShellStore.requestArtwork(pendingSource) === "", "queued artwork requested again")
+        ShellStore.retryVisibleArtwork(Date.now() + 16000)
+        const recovery = client.requests[client.requests.length - 1]
+        check(recovery.id !== initial && recovery.params.sourceUrl === pendingSource,
+            "a missed artwork completion did not trigger a lookup")
+        const file = String(ArtworkEvictionUrls.recovered)
+        ShellStore.acceptArtworkResult({sourceUrl:pendingSource, cached:true, artworkUrl:file, revision:"old"})
+        client.responseReceived(recovery.id, {status:"pending"})
+        check(!ShellStore.artworkPending[pendingSource] && ShellStore.artworkUrl(pendingSource) === file,
+            "an early artwork event was overwritten by its pending response")
+        ShellStore.reportArtworkLoad(pendingSource, file, true)
+        ShellStore.retryVisibleArtwork(Date.now())
+        const repair = client.requests[client.requests.length - 1]
+        check(repair.id !== recovery.id && repair.params.rejectedRevision === "old",
+            "a decoder rejection did not request repair of the exact cached revision")
+        client.responseReceived(repair.id, {cached:true, artworkUrl:file, revision:"new"})
+        ShellStore.reportArtworkLoad(pendingSource, file, false)
+        ShellStore.releaseArtwork(pendingSource)
         check(screen.catalogPrice(game("unpriced")) === "", "invented Available price label")
         for (const store of ["STEAM", "EPIC", "XBOX", "UPLAY", "EA_APP", "GOG", "BATTLENET", "GAIJIN", "NVIDIA"])
             check(DesktopTokens.storeIconUrl(store).endsWith(".svg"), "missing store icon " + store)
@@ -378,6 +422,12 @@ QtObject {
         homeHost.width = 380
         check(home.focusIndex < home.homeTileCount,
             "shrinking Home left keyboard selection beyond the visible cards")
+        check(home.libraryGames.length > 0
+            && home.libraryGames.every(game => !home.jumpGames.some(recent => recent.id === game.id)),
+            "Home did not fill its library shelf with games outside the visible recent row")
+        home.moveVertical(1)
+        check(home.focusZone === 3, "Home navigation skipped the library shelf")
+        homeHost.width = 300
         const owner = ShellStore.catalogOwnerState
         ShellStore.ensureNewlyAdded()
         const rotation = owner.newlyAddedRequestId
@@ -387,8 +437,17 @@ QtObject {
         client.responseReceived(rotation, {section:"newlyAdded",items:editions})
         const weekly = namedChild(home, "desktopHomeNewGames")
         check(weekly.visible && weekly.slideGame.id === editions[0].id, "Home did not render the weekly feed")
+        const actions = namedChild(weekly, "heroActions")
+        const pager = namedChild(weekly, "heroPager")
+        actions.forceLayout()
+        check(pager.y - actions.y - actions.height >= DesktopTokens.px(12),
+            "the compact hero did not leave space between its actions and progress indicators")
+        weekly.slideProgress = 0.5
         weekly.nextSlide()
-        check(weekly.slideGame.id === editions[1].id, "Home did not advance the weekly hero")
+        check(weekly.slideGame.id === editions[1].id && weekly.slideProgress === 0,
+            "Home did not advance the weekly hero and reset progress")
+        weekly.nextSlide()
+        check(weekly.slideGame.id === editions[0].id, "the weekly hero did not wrap")
         home.destroy()
         homeHost.destroy()
         ShellStore.catalogGames = originalLibrary
@@ -526,7 +585,8 @@ QtObject {
                     phase = 4
                 } else if (phase === 4) {
                     if (image.status !== Image.Ready) return
-                    check(String(image.source) === recovered, "reacquired artwork did not display the replacement PNG")
+                    check(String(image.source) === String(Qt.resolvedUrl(recovered)),
+                        "reacquired artwork did not display the replacement PNG")
                     check(!ShellStore.artworkRetrySources[source], "successful artwork kept retry work")
                     ShellStore.reportArtworkLoad(source, cached, true)
                     check(ShellStore.artworkUrl(source) === recovered, "stale image error invalidated recovered artwork")

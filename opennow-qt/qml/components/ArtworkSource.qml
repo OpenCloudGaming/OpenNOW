@@ -12,6 +12,10 @@ QtObject {
         && ShellStore.artworkRetrySources[sourceUrl])
 
     readonly property string failureReason: failed ? String(ShellStore.artworkRetrySources[sourceUrl].reason || "") : ""
+    readonly property bool canUseFallback: failed && (
+        ["http-not-found", "http-forbidden", "unsupported-content", "too-large"].includes(failureReason)
+        || (["decode", "http-upstream-error", "network-error"].includes(failureReason)
+            && ShellStore.artworkRetrySources[sourceUrl].failures > 1))
 
     function reportImageStatus(status, imageSource) {
         if (active && (status === Image.Error || status === Image.Ready))

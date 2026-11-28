@@ -32,9 +32,8 @@ Item {
             ? root.fallbackArtwork : root.normalizedArtwork
         active: root.loadStarted
         requestActive: root.visible
-        onFailureReasonChanged: {
-            if (root.fallbackArtwork !== "" && sourceUrl === root.normalizedArtwork
-                    && ["http-not-found", "unsupported-content", "decode"].includes(failureReason))
+        onCanUseFallbackChanged: {
+            if (canUseFallback && root.fallbackArtwork !== "" && sourceUrl === root.normalizedArtwork)
                 root.usingFallback = true
         }
     }

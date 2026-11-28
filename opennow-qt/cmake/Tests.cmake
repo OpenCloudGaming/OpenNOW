@@ -91,7 +91,9 @@ if(BUILD_TESTING)
         -input "${CMAKE_CURRENT_SOURCE_DIR}/tests/qml-updater")
     set_tests_properties(opennow-updatefailure-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 30)
-    qt_add_executable(opennow-queueselector-tests tests/tst_queueselector.cpp)
+    qt_add_executable(opennow-queueselector-tests tests/tst_queueselector.cpp
+        src/input/WindowWheelRegion.cpp src/input/WindowWheelRegion.h)
+    target_include_directories(opennow-queueselector-tests PRIVATE src)
     target_link_libraries(opennow-queueselector-tests PRIVATE Qt6::QuickTest Qt6::Quick)
     target_compile_definitions(opennow-queueselector-tests PRIVATE
         OPENNOW_QML_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml")
@@ -507,7 +509,7 @@ if(BUILD_TESTING)
     set_tests_properties(opennow-streamcolor-tests PROPERTIES TIMEOUT 60)
     qt_add_resources(opennow-qt "region-ping-acceptance"
         PREFIX "/acceptance" BASE tests FILES tests/CatalogSyncAcceptance.qml tests/LibraryErrorAcceptance.qml tests/OwnershipAcceptance.qml tests/CommandSearchAcceptance.qml tests/GameDetailsLayoutAcceptance.qml tests/PushInvalidationAcceptance.qml
-        tests/GameLabelsAcceptance.qml tests/GameDlssAcceptance.qml)
+        tests/GameLabelsAcceptance.qml)
     foreach(details_size normal short)
         if(details_size STREQUAL "normal")
             set(details_width 1440)
@@ -527,10 +529,6 @@ if(BUILD_TESTING)
             endforeach()
         endforeach()
     endforeach()
-    add_test(NAME qml-game-details-dlss-1600 COMMAND opennow-qt
-        --smoke-test --allow-multiple-instances --desktop --route home --reduced-motion
-        --smoke-game-dlss --smoke-width 1600 --smoke-height 900)
-    set_tests_properties(qml-game-details-dlss-1600 PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
     foreach(report_motion normal reduced)
         set(report_motion_args)
         if(report_motion STREQUAL "reduced")
@@ -543,6 +541,12 @@ if(BUILD_TESTING)
         set_tests_properties(qml-desktop-session-report-focus-${report_motion} PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
     endforeach()
+    add_test(NAME qml-desktop-session-report-compact COMMAND opennow-qt
+        --smoke-test --allow-multiple-instances --desktop --route home --reduced-motion
+        --smoke-game-details-layout --details-owned --details-session-report
+        --smoke-width 960 --smoke-height 540)
+    set_tests_properties(qml-desktop-session-report-compact PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
     foreach(labels_width 960 1600)
         if(labels_width EQUAL 960)
             set(labels_height 600)

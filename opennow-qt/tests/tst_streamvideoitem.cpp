@@ -567,6 +567,14 @@ private slots:
             item->togglePointerLock();
             QVERIFY(item->m_macPointer->locked());
             item->applyRemoteCursor(QByteArray::fromHex("0001"));
+            QVERIFY(item->macPointerLockEnabled());
+            QVERIFY(!item->relativeMouse());
+            QVERIFY(item->captureActive());
+            QVERIFY(!item->m_macPointer->locked());
+            QVERIFY(pointer.associated);
+            QVERIFY(!pointer.hidden);
+            QCOMPARE(item->cursor().shape(), Qt::ArrowCursor);
+            item->applyRemoteCursor(QByteArray::fromHex("0000"));
             QVERIFY(item->m_macPointer->locked());
             overlay->setVisible(true);
             overlay->forceActiveFocus();
@@ -750,14 +758,21 @@ private slots:
         QVERIFY(pointer.associated);
         QCOMPARE(pointer.hideCount, 0);
         QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
+        item.togglePointerLock();
+        QVERIFY(item.m_macPointer->locked());
         session.composition(false);
         QTRY_VERIFY(!item.m_serverCursorComposited);
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.m_macPointer->locked());
+        QCOMPARE(pointer.hideCount, 0);
+        QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
         item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
         session.composition(true);
         QTRY_VERIFY(item.m_serverCursorComposited);
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
-        item.togglePointerLock();
+        QVERIFY(!item.m_macPointer->locked());
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
         QVERIFY(item.m_macPointer->locked());
         QVERIFY(!pointer.associated);
         QCOMPARE(pointer.hideCount, 1);
@@ -835,7 +850,7 @@ private slots:
         QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
     }
 
-    void acceptedTransportControlsMacCaptureDefault_data()
+    void macPointerLockFollowsRemoteCursorAcrossTransports_data()
     {
         QTest::addColumn<QString>("transport");
         QTest::addColumn<bool>("fullscreen");
@@ -845,7 +860,7 @@ private slots:
         QTest::newRow("nvst-fullscreen") << QStringLiteral("nvst") << true;
     }
 
-    void acceptedTransportControlsMacCaptureDefault()
+    void macPointerLockFollowsRemoteCursorAcrossTransports()
     {
         QFETCH(QString, transport);
         QFETCH(bool, fullscreen);
@@ -895,12 +910,22 @@ private slots:
         QVERIFY(item.m_macPointer->locked());
         QVERIFY(!pointer.associated);
         QCOMPARE(pointer.hideCount, 1);
-        item.applyRemoteCursor(QByteArray::fromHex("0001"));
-        QVERIFY(item.m_macPointer->locked());
         QVERIFY(pointer.motion);
         const auto move = pointer.motion;
         move(QPointF(-12, 34));
         QCOMPARE(CursorSession::motions, QList<QPoint>{QPoint(-12, 34)});
+        item.applyRemoteCursor(QByteArray::fromHex("0001"));
+        QVERIFY(item.captureActive());
+        QVERIFY(!item.m_macPointer->locked());
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(pointer.associated);
+        QCOMPARE(pointer.hideCount, 0);
+        QMouseEvent absoluteMove(QEvent::MouseMove, QPointF(120, 100), QPointF(120, 100),
+                                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        CursorSession::absoluteMotions.clear();
+        item.mouseMoveEvent(&absoluteMove);
+        QCOMPARE(CursorSession::absoluteMotions.size(), 1);
+        QCOMPARE(CursorSession::motions.size(), 1);
         QKeyEvent unlock(QEvent::KeyPress, Qt::Key_F8, Qt::NoModifier);
         item.keyPressEvent(&unlock);
         QVERIFY(unlock.isAccepted());

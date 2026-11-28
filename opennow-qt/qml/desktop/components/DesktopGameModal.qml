@@ -40,8 +40,6 @@ FocusScope {
         return ShellStore.selectedLaunchDecision.status === "ready"
     }
     readonly property var features: DesktopTokens.gameFeatures(root.game)
-    property bool dlssExpanded: false
-    DesktopGameDlss { id: dlssInfo; game: root.game }
     readonly property bool lockedByMembership: ShellStore.gameLockedByMembership(root.game)
     readonly property string lastPlayedText: {
         const game = root.game
@@ -63,20 +61,6 @@ FocusScope {
             ? fromStores
             : (game.variants || []).map(variant => variant && variant.store).filter(Boolean)
         return stores.length ? stores.join(" · ") : qsTr("—")
-    }
-    readonly property bool isOwned: root.selectedVariant
-        && ["MANUAL", "PLATFORM_SYNC"].indexOf(root.selectedVariant.libraryStatus) >= 0
-    readonly property string ownershipText: {
-        const game = root.game
-        const variant = root.selectedVariant
-        const store = variant && variant.store
-            ? String(variant.store)
-            : ((game && game.availableStores && game.availableStores[0]) || "")
-        if (store && root.isOwned)
-            return qsTr("OWNED ON %1").arg(store.toUpperCase())
-        if (store)
-            return store.toUpperCase()
-        return root.isOwned ? qsTr("IN LIBRARY") : qsTr("NOT OWNED")
     }
     readonly property string membershipText: {
         const sub = ShellStore.subscription
@@ -258,7 +242,7 @@ FocusScope {
         return value ? qsTr("Selected region") : qsTr("Automatic region")
     }
     Rectangle {
-        anchors.fill: parent; color: "#A6040D10"; opacity: reveal.progress
+        anchors.fill: parent; color: "#C7040D10"; opacity: reveal.progress
         MouseArea {
             anchors.fill: parent; acceptedButtons: Qt.AllButtons
             hoverEnabled: true; preventStealing: true
@@ -299,6 +283,7 @@ FocusScope {
                         Math.min(DesktopTokens.px(280), root.maximumDialogHeight * 0.38))
                     RoundedArtwork {
                         anchors.fill: parent; artwork: DesktopTokens.artworkUrl(root.game, true)
+                        fallbackArtwork: DesktopTokens.heroFallbackUrl(root.game, artwork)
                         cornerRadius: DesktopTokens.px(24); scrimStart: 0.1; fallbackColor: Theme.shell
                     }
                     Rectangle {
@@ -313,30 +298,25 @@ FocusScope {
                         x: DesktopTokens.px(24); anchors.bottom: parent.bottom; anchors.bottomMargin: DesktopTokens.px(24)
                         width: parent.width - DesktopTokens.px(48); spacing: DesktopTokens.px(8)
                         Text {
+                            objectName: "gameDetailsTitle"
                             width: parent.width; text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game")
                             color: Theme.label; font.family: Theme.displayFont
                             font.pixelSize: DesktopTokens.px(34); font.weight: Font.Black
                             wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
                         }
-                        Flow {
-                            width: parent.width; spacing: DesktopTokens.px(10)
-                            Rectangle {
-                                width: Math.min(parent.width, ownedText.implicitWidth + DesktopTokens.px(20))
-                                height: DesktopTokens.px(26); radius: DesktopTokens.px(13); color: DesktopTokens.raisedStrong
-                                Text { id: ownedText; anchors.centerIn: parent; width: parent.width - DesktopTokens.px(20); elide: Text.ElideRight; text: root.ownershipText; color: Theme.label; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Bold }
-                            }
-                            Text {
-                                width: Math.min(implicitWidth, parent.width)
-                                wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
-                                text: [root.game && (root.game.publisherName || root.game.publisher) || "", root.lastPlayedText, root.game && root.game.hoursPlayed ? qsTr("%1 h").arg(root.game.hoursPlayed) : ""].filter(Boolean).join(" · ")
-                                color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize
-                            }
-                        }
-                        DesktopGameDlssChips {
+                        Text {
+                            objectName: "gameDetailsPublisher"
                             width: parent.width
-                            info: dlssInfo
-                            expanded: root.dlssExpanded
-                            onToggleRequested: root.dlssExpanded = !root.dlssExpanded
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            text: [root.game && (root.game.publisherName || root.game.publisher) || "",
+                                root.lastPlayedText, root.game && root.game.hoursPlayed
+                                    ? qsTr("%1 h").arg(root.game.hoursPlayed) : ""].filter(Boolean).join(" · ")
+                            color: Theme.textMuted
+                            font.family: Theme.bodyFont
+                            font.pixelSize: DesktopTokens.captionSize
                         }
                     }
                 }
@@ -349,11 +329,6 @@ FocusScope {
                         x: DesktopTokens.px(24)
                         width: parent.width - DesktopTokens.px(48)
                         spacing: DesktopTokens.px(20)
-                        DesktopGameDlssPanel {
-                            width: parent.width
-                            info: dlssInfo
-                            visible: root.dlssExpanded && (dlssInfo.listed || dlssInfo.notListed)
-                        }
                         Column {
                             objectName: "gameDetailsReadiness"
                             width: parent.width

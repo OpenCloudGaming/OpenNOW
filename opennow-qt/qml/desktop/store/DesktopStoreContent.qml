@@ -618,13 +618,14 @@ FocusScope {
 
         DesktopGameCarousel {
             id: hero
+            objectName: "desktopStoreFeatured"
             x: 24
             y: 18
             width: root.railInnerWidth
-            height: 260
             visible: slides.length > 0
             slides: root.marqueeSlides()
-            autoAdvance: AppController.route === "store"
+            autoAdvance: AppController.route === "store" && !content.moving
+                && content.contentY < y + height
             selectedAction: root.focusZone === "hero" && AppController.inputMode !== "pointer" ? root.focusIndex : -1
             onActionPointed: index => root.pointZone("hero", index)
             onPlayRequested: game => root.playRequested(game)
@@ -647,7 +648,7 @@ FocusScope {
         Flow {
             id: chips
             x: 24
-            y: hero.visible || heroPlaceholder.visible ? 292 : 18
+            y: hero.visible || heroPlaceholder.visible ? hero.y + hero.height + 14 : 18
             width: root.railInnerWidth
             spacing: 8
 

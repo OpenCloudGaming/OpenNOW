@@ -424,12 +424,19 @@ FocusScope {
         interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
         clip: true
-        ScrollIndicator.vertical: ScrollIndicator {}
+        ScrollBar.vertical: ScrollBar {
+            parent: root
+            x: root.width - width - 7
+            y: scroll.y
+            height: scroll.height
+            width: 9
+            policy: root.active && scroll.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+        }
         function reveal(item) {
             const top = item.mapToItem(content, 0, 0).y - 10
             const bottom = top + item.height + 20
             if (top < contentY) contentY = Math.max(0, top)
-            else if (bottom > contentY + height) contentY = Math.min(contentHeight - height, bottom - height)
+            else if (bottom > contentY + height) contentY = Math.min(Math.max(0, contentHeight - height), bottom - height)
         }
 
         Column {

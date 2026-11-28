@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls
 import OpenNOW
 
 FocusScope {
@@ -25,7 +26,7 @@ FocusScope {
     Accessible.role: Accessible.Pane
     Accessible.name: pageTitle
 
-    readonly property var games: ShellStore.catalogGames || []
+    readonly property var games: (ShellStore.catalogGames || []).filter(game => !ShellStore.isHidden(game))
     readonly property bool catalogLoading: ShellStore.catalogInitialLoading
     readonly property var heroSlides: ShellStore.newlyAddedGames.map(game => ({
         kind: "game",
@@ -37,14 +38,13 @@ FocusScope {
     readonly property var jumpGames: root.games.filter(game => Boolean(game.lastPlayed))
         .sort((left, right) => String(right.lastPlayed).localeCompare(String(left.lastPlayed)))
         .slice(0, root.homeTileCount)
-    readonly property var favoriteGames: {
-        const list = []
-        for (let i = 0; i < root.games.length; ++i) {
-            if (ShellStore.isFavorite(root.games[i]))
-                list.push(root.games[i])
-        }
-        return list
+    readonly property var favoriteGames: root.games.filter(game => ShellStore.isFavorite(game))
+        .slice(0, root.homeTileCount)
+    readonly property var libraryGames: {
+        const shown = new Set(root.jumpGames.concat(root.favoriteGames).map(game => ShellStore.gameIdentity(game)))
+        return root.games.filter(game => !shown.has(ShellStore.gameIdentity(game))).slice(0, root.homeTileCount)
     }
+    readonly property var rows: [heroRow, jumpRail, favoriteRail, libraryRail]
     readonly property int railGap: 14
     readonly property int railInnerWidth: Math.max(200, contentFlick.width - 48)
     readonly property int homeTileCount: {
@@ -57,42 +57,81 @@ FocusScope {
     readonly property int homeTileHeight: Math.round(root.homeTileWidth * 168 / 112)
 
     function zoneGames(zone) {
-        return zone === 1 ? root.jumpGames : root.favoriteGames.slice(0, root.homeTileCount)
+        const row = root.rows[zone]
+        return row && row.games ? row.games : []
     }
 
-    component HomePosters: Row {
+    component GameShelf: Column {
         id: rail
         required property int zone
-        readonly property var games: root.zoneGames(zone)
-        y: 30
+        required property string title
+        required property var games
+        property bool loading: false
+        property string libraryAction: qsTr("See all  ›")
+        visible: games.length > 0 || loading
         width: parent.width
-        spacing: root.railGap
+        spacing: 8
 
-        Repeater {
-            model: root.homeTileCount
-            Loader {
-                id: slot
-                required property int index
-                readonly property var game: rail.games[index] || null
-                visible: game !== null || root.catalogLoading
-                z: item ? item.z : 0
-                width: root.homeTileWidth
-                height: root.homeTileHeight
-                sourceComponent: game ? poster : root.catalogLoading ? skeleton : null
+        Item {
+            width: parent.width
+            height: Math.max(shelfTitle.implicitHeight, seeAll.implicitHeight)
+            Text {
+                id: shelfTitle
+                width: Math.max(0, seeAll.x - 12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: rail.title
+                elide: Text.ElideRight
+                color: DesktopTokens.text
+                font.family: Theme.displayFont
+                font.pixelSize: DesktopTokens.headingSize
+                font.weight: Font.Black
+            }
+            Text {
+                id: seeAll
+                x: parent.width - width
+                anchors.verticalCenter: parent.verticalCenter
+                text: rail.libraryAction
+                color: seeAllHover.hovered ? DesktopTokens.text : DesktopTokens.textMuted
+                font.family: Theme.bodyFont
+                font.pixelSize: DesktopTokens.smallSize
+                font.weight: Font.Bold
+                Accessible.role: Accessible.Link
+                Accessible.onPressAction: root.routeRequested("library")
+                HoverHandler { id: seeAllHover; cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: root.routeRequested("library") }
+            }
+        }
 
-                Component {
-                    id: skeleton
-                    DesktopPosterSkeleton {}
-                }
-                Component {
-                    id: poster
-                    DesktopHomePoster {
-                        game: slot.game
-                        tileWidth: root.homeTileWidth
-                        tileHeight: root.homeTileHeight
-                        current: root.focusZone === rail.zone && root.focusIndex === slot.index
-                        onActivated: root.openGame(slot.game)
-                        onPlayRequested: root.playRequested(slot.game)
+        Row {
+            width: parent.width
+            spacing: root.railGap
+
+            Repeater {
+                model: rail.loading ? root.homeTileCount : rail.games.length
+                Loader {
+                    id: slot
+                    required property int index
+                    readonly property var game: rail.games[index] || null
+                    visible: game !== null || rail.loading
+                    z: item ? item.z : 0
+                    width: root.homeTileWidth
+                    height: root.homeTileHeight
+                    sourceComponent: game ? poster : rail.loading ? skeleton : null
+
+                    Component {
+                        id: skeleton
+                        DesktopPosterSkeleton {}
+                    }
+                    Component {
+                        id: poster
+                        DesktopHomePoster {
+                            game: slot.game
+                            tileWidth: root.homeTileWidth
+                            tileHeight: root.homeTileHeight
+                            current: root.focusZone === rail.zone && root.focusIndex === slot.index
+                            onActivated: root.openGame(slot.game)
+                            onPlayRequested: root.playRequested(slot.game)
+                        }
                     }
                 }
             }
@@ -100,14 +139,14 @@ FocusScope {
     }
 
     function setSelection(zone, index) {
-        root.focusZone = Math.max(0, Math.min(2, zone))
+        root.focusZone = Math.max(0, Math.min(root.rows.length - 1, zone))
         const count = root.focusZone === 0 ? (heroRow.visible ? 2 : 0) : root.zoneGames(root.focusZone).length
         root.focusIndex = Math.max(0, Math.min(Math.max(0, count - 1), index))
         root.ensureSelectionVisible()
     }
 
     function ensureSelectionVisible() {
-        const row = root.focusZone === 0 ? heroRow : root.focusZone === 1 ? jumpRail : playingRail
+        const row = root.rows[root.focusZone]
         const top = row.y + homeColumn.y
         const bottom = top + row.height
         const maximum = Math.max(0, contentFlick.contentHeight - contentFlick.height)
@@ -126,10 +165,10 @@ FocusScope {
 
     function moveVertical(delta) {
         let nextZone = root.focusZone + delta
-        while (nextZone >= 0 && nextZone <= 2
+        while (nextZone >= 0 && nextZone < root.rows.length
                 && !(nextZone === 0 ? heroRow.visible : root.zoneGames(nextZone).length))
             nextZone += delta
-        if (nextZone < 0 || nextZone > 2)
+        if (nextZone < 0 || nextZone >= root.rows.length)
             return
         let nextIndex = root.focusIndex
         if (nextZone === 0)
@@ -186,13 +225,14 @@ FocusScope {
         flickDeceleration: 5200
         maximumFlickVelocity: 2200
         Accessible.role: Accessible.Pane
+        ScrollBar.vertical: ScrollBar {}
 
         Column {
             id: homeColumn
             x: 24
             y: 18
             width: contentFlick.width - 48
-            spacing: 18
+            spacing: 24
 
             DesktopGameCarousel {
                 id: heroRow
@@ -201,45 +241,37 @@ FocusScope {
                 width: parent.width
                 slides: root.heroSlides
                 gameLabel: qsTr("New on GeForce NOW")
-                autoAdvance: root.active
+                autoAdvance: root.active && !contentFlick.moving
+                    && contentFlick.contentY < y + homeColumn.y + height
                 selectedAction: root.focusZone === 0 && AppController.inputMode !== "pointer" ? root.focusIndex : -1
                 onPlayRequested: game => root.playRequested(game)
                 onDetailsRequested: game => root.openGame(game)
             }
 
-            Item {
+            GameShelf {
                 id: jumpRail
-                visible: root.jumpGames.length > 0 || root.catalogLoading
-                width: parent.width
-                height: 30 + root.homeTileHeight
-                Text { text: qsTr("Jump back in"); color: DesktopTokens.text; font.family: Theme.displayFont; font.pixelSize: 16; font.weight: Font.Black; font.letterSpacing: -0.2 }
-                Text {
-                    id: seeJumpLabel
-                    anchors.right: parent.right; y: 1
-                    text: root.games.length > 0 ? qsTr("See all %1  ›").arg(root.games.length) : qsTr("See all  ›")
-                    color: seeJump.hovered ? DesktopTokens.text : DesktopTokens.textMuted
-                    font.family: Theme.bodyFont; font.pixelSize: 11; font.weight: Font.Bold
-                    HoverHandler { id: seeJump; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: root.routeRequested("library") }
-                }
-                HomePosters { zone: 1 }
+                objectName: "desktopHomeRecent"
+                zone: 1
+                title: qsTr("Jump back in")
+                games: root.jumpGames
+                libraryAction: qsTr("See all %1  ›").arg(root.games.length)
             }
 
-            Item {
-                id: playingRail
-                visible: root.favoriteGames.length > 0 || root.catalogLoading
-                width: parent.width
-                height: 30 + root.homeTileHeight
-                Text { text: qsTr("Favourites"); color: DesktopTokens.text; font.family: Theme.displayFont; font.pixelSize: 16; font.weight: Font.Black; font.letterSpacing: -0.2 }
-                Text {
-                    anchors.right: parent.right; y: 1
-                    text: qsTr("See all  ›")
-                    color: seeFavorites.hovered ? DesktopTokens.text : DesktopTokens.textMuted
-                    font.family: Theme.bodyFont; font.pixelSize: 11; font.weight: Font.Bold
-                    HoverHandler { id: seeFavorites; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: root.routeRequested("library") }
-                }
-                HomePosters { zone: 2 }
+            GameShelf {
+                id: favoriteRail
+                objectName: "desktopHomeFavorites"
+                zone: 2
+                title: qsTr("Favourites")
+                games: root.favoriteGames
+            }
+
+            GameShelf {
+                id: libraryRail
+                objectName: "desktopHomeLibrary"
+                zone: 3
+                title: qsTr("Your library")
+                games: root.libraryGames
+                loading: root.catalogLoading
             }
         }
     }

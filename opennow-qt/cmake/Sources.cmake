@@ -95,6 +95,8 @@ qt_add_executable(opennow-qt
     src/input/SonySnapshotWire.h
     src/input/InputModeTracker.cpp
     src/input/InputModeTracker.h
+    src/input/WindowWheelRegion.cpp
+    src/input/WindowWheelRegion.h
     src/localization/Localization.cpp
     src/localization/Localization.h
     src/media/ThumbnailGenerator.cpp
