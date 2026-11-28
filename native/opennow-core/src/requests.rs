@@ -7,6 +7,29 @@ use std::time::Duration;
 
 const MAX_ACTIVE: usize = 8;
 const MAX_BACKGROUND: usize = 4;
+const MAX_ARTWORK: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestClass {
+    Control,
+    Background,
+    Artwork,
+}
+
+impl RequestClass {
+    fn for_method(method: &str) -> Self {
+        if method == "artwork.resolve" {
+            Self::Artwork
+        } else if method.starts_with("catalog.")
+            || method == "network.regions.ping"
+            || method == "queue.servers.list"
+        {
+            Self::Background
+        } else {
+            Self::Control
+        }
+    }
+}
 
 #[derive(Default)]
 struct RequestState {
@@ -86,22 +109,38 @@ impl Cancellation {
 }
 
 #[derive(Default)]
-pub struct Requests(Mutex<HashMap<String, (bool, Cancellation)>>);
+pub struct Requests(Mutex<HashMap<String, (RequestClass, Cancellation)>>);
 impl Requests {
     pub fn admit(self: &Arc<Self>, id: &str, method: &str) -> Option<Permit> {
-        let background = method.starts_with("catalog.")
-            || method.starts_with("artwork.")
-            || method == "network.regions.ping"
-            || method == "queue.servers.list";
+        let class = RequestClass::for_method(method);
         let mut active = self.0.lock().expect("request state poisoned");
-        if active.contains_key(id)
-            || active.len() >= MAX_ACTIVE
-            || (background && active.values().filter(|(bg, _)| *bg).count() >= MAX_BACKGROUND)
-        {
+        if active.contains_key(id) {
+            return None;
+        }
+        // These lookups consult the disk index and queue misses onto a
+        // separate download pool. They can finish while provider RPCs wait on
+        // the network, without consuming reserved session or catalog capacity.
+        let artwork = active
+            .values()
+            .filter(|(class, _)| *class == RequestClass::Artwork)
+            .count();
+        let at_capacity = match class {
+            RequestClass::Artwork => artwork >= MAX_ARTWORK,
+            RequestClass::Control => active.len() - artwork >= MAX_ACTIVE,
+            RequestClass::Background => {
+                active.len() - artwork >= MAX_ACTIVE
+                    || active
+                        .values()
+                        .filter(|(class, _)| *class == RequestClass::Background)
+                        .count()
+                        >= MAX_BACKGROUND
+            }
+        };
+        if at_capacity {
             return None;
         }
         let token = Cancellation::default();
-        active.insert(id.into(), (background, token.clone()));
+        active.insert(id.into(), (class, token.clone()));
         Some(Permit {
             owner: self.clone(),
             id: id.into(),
@@ -297,6 +336,39 @@ mod tests {
         permits.clear();
         assert!(requests.admit("new", "catalog.store.local").is_some());
     }
+
+    #[test]
+    fn artwork_resolves_while_catalog_and_control_are_at_capacity() {
+        let requests = Arc::new(Requests::default());
+        let mut artwork = Vec::new();
+        for id in 0..MAX_ARTWORK {
+            artwork.push(
+                requests
+                    .admit(&format!("artwork-{id}"), "artwork.resolve")
+                    .unwrap(),
+            );
+        }
+        assert!(requests.admit("extra-artwork", "artwork.resolve").is_none());
+
+        let mut requests_in_flight = Vec::new();
+        for id in 0..MAX_ACTIVE {
+            let method = if id < MAX_BACKGROUND {
+                "catalog.store.local"
+            } else {
+                "session.poll"
+            };
+            requests_in_flight.push(requests.admit(&id.to_string(), method).unwrap());
+        }
+        assert!(
+            requests
+                .admit("extra-catalog", "catalog.store.local")
+                .is_none()
+        );
+        assert!(requests.admit("extra-control", "session.poll").is_none());
+        artwork.pop();
+        assert!(requests.admit("next-cover", "artwork.resolve").is_some());
+    }
+
     #[test]
     fn unknown_cancels_do_not_accumulate_and_scopes_restore() {
         let requests = Arc::new(Requests::default());

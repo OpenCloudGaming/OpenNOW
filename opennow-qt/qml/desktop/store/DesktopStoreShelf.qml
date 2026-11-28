@@ -90,9 +90,11 @@ Item {
     readonly property int tileWidth: Math.max(DesktopTokens.libraryArtWidth, Math.floor((width - railGap * (columnCount - 1)) / columnCount))
     readonly property int tileHeight: Math.round(tileWidth * 198 / 132) + DesktopTokens.storeCardInfoHeight
 
-    height: root.empty ? 0 : DesktopTokens.px(31) + tileHeight
+    readonly property int headerHeight: root.title !== "" || root.eyebrow !== "" || root.showSeeAll ? DesktopTokens.px(31) : 0
+    height: root.empty ? 0 : headerHeight + tileHeight
 
     Row {
+        visible: root.headerHeight > 0
         x: 0
         y: 0
         width: Math.max(0, headerActions.visible ? headerActions.x - DesktopTokens.px(12) : parent.width)
@@ -152,7 +154,7 @@ Item {
     }
 
     Row {
-        y: DesktopTokens.px(31)
+        y: root.headerHeight
         width: parent.width
         spacing: root.railGap
 
@@ -181,7 +183,6 @@ Item {
                 discount: String(itemGame && itemGame.storeDiscount || "")
                 owned: Boolean(itemGame && (itemGame.storeOwned || itemGame.isInLibrary))
                 freeToPlay: Boolean(itemGame && itemGame.storeFree)
-                fallbackColor: root.fallbackFor(itemGame, index)
                 onPointed: root.gamePointed(index)
                 onActivated: game => root.gameActivated(game)
             }
@@ -195,14 +196,4 @@ Item {
         color: DesktopTokens.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.monoSize
     }
 
-    function fallbackFor(game, index) {
-        const stores = game && game.availableStores || []
-        const name = stores.length ? String(stores[0]).toUpperCase() : ""
-        if (name.indexOf("EPIC") >= 0) return Theme.cartEpic
-        if (name.indexOf("UBISOFT") >= 0) return Theme.cartUbisoft
-        if (name.indexOf("XBOX") >= 0) return Theme.cartXbox
-        if (name.indexOf("GOG") >= 0) return Theme.cartGog
-        if (name.indexOf("BATTLE") >= 0) return Theme.cartBattlenet
-        return index % 2 ? Theme.cartSteam : Theme.glassStrong
-    }
 }

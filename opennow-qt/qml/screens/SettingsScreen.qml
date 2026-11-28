@@ -222,9 +222,7 @@ FocusScope {
             const frameGenerationDisplayChoices = [0].concat(ShellStore.frameGenerationDisplayChoices())
             const hdrAvailable = HdrOutput.supported && ShellStore.hdrDecoderAvailable()
             const hdrTierOk = ShellStore.tenBitAllowedByMembership()
-            const hdrDescription = !hdrTierOk ? qsTr("HDR10 requires a Performance or Ultimate membership.")
-                : HdrOutput.supported && !ShellStore.hdrDecoderAvailable()
-                ? qsTr("HDR requires a supported 10-bit H.265 or AV1 hardware decoder.") : HdrOutput.status
+            const hdrDescription = ShellStore.settingsOwnerState.hdrCapabilityDescription(HdrOutput.supported, HdrOutput.status)
             return [
                 {t:"Codec", d:"Auto prefers AV1, then H.265, then H.264", v:root.titleCase(settings.codec || "auto"), key:"codec", values:codecValues, labels:codecLabels, segmentLabels:codecLabels, control:"segments", selectedIndex:codecValues.indexOf(String(settings.codec || "auto")), disabledValues:disabledCodecs},
                 choice("Fallback codec", "Used when the preferred codec isn't offered by the rig", "fallbackCodec", ["auto","h264","h265"], ["Auto","H.264","H.265"], "dropdown", disabledCodecs),
@@ -304,6 +302,7 @@ FocusScope {
                 qsTr("Choose one device as Player 1 if a controller appears twice. Selection lasts until app restart; select again after reconnecting."),
                 "controllerInputSource", [0].concat(ControllerInput.availableControllers.map(controller => Number(controller.instanceId))),
                 [qsTr("All controllers (multiplayer)")].concat(ControllerInput.availableControllers.map(controller => qsTr("Device %1 · %2").arg(controller.slot).arg(controller.name)))))
+            rows.push(toggle(qsTr("Swap A and B in games"), qsTr("Reverse the A and B inputs sent to the game."), "swapControllerAB"))
             rows.push(toggle("Gyroscope", "Forward motion data to the rig", "enableGyroscopeControls"))
             rows.push(toggle(qsTr("Clipboard paste"), qsTr("Paste local text into the stream with Ctrl+V (Command+V on macOS). Up to 64 KiB per paste. No automatic clipboard sync."), "clipboardPaste"))
             for (const setting of [

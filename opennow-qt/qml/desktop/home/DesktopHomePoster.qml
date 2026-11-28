@@ -17,7 +17,6 @@ Item {
 
     signal activated()
     signal playRequested()
-    signal pointed()
 
     function activateAt(position) {
         const play = overlay.playButton
@@ -44,6 +43,7 @@ Item {
     RoundedArtwork {
         anchors.fill: parent
         artwork: root.artwork
+        fallbackArtwork: DesktopTokens.posterFallbackUrl(root.game)
         fallbackTitle: String(root.game && root.game.title || "")
         fallbackColor: "#171B27"
         cornerRadius: 12
@@ -89,17 +89,10 @@ Item {
 
     } // visual; hit-test handlers remain outside the transformed item
 
-    DesktopGameLabelTip {
-        anchors.fill: parent
-        game: root.game
-        requested: root.highlighted
-    }
-
     HoverHandler {
         id: hoverHandler
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
         cursorShape: Qt.PointingHandCursor
-        onHoveredChanged: if (hovered) root.pointed()
     }
 
     TapHandler {

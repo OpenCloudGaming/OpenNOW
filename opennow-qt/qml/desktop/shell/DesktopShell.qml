@@ -7,9 +7,7 @@ FocusScope {
     default property alias contentData: contentHost.data
     property string route: "home"
     readonly property bool settingsPage: route.indexOf("settings") === 0 || route === "controllers"
-    readonly property bool catalogPage: route === "home" || route === "library" || route === "store"
     readonly property int headerHeight: settingsPage ? DesktopTokens.px(60) : DesktopTokens.topBarHeight
-    readonly property int footerHeight: DesktopTokens.px(40)
     property string title: qsTr("Home")
     property string subtitle: qsTr("Your library")
     property bool searchVisible: !settingsPage && route !== "friends"
@@ -41,23 +39,6 @@ FocusScope {
         ShellStore.setSetting("desktopRailCollapsed", collapsed)
     }
 
-    function regionStatusText() {
-        const selected = String(ShellStore.selectedRegion || "")
-        if (selected === "")
-            return qsTr("AUTO REGION")
-        const regions = ShellStore.regions || []
-        for (let i = 0; i < regions.length; ++i) {
-            if (regions[i].name === selected || regions[i].url === selected) {
-                const ping = ShellStore.regionPingResults ? ShellStore.regionPingResults[regions[i].url] : undefined
-                const name = String(regions[i].name || selected)
-                if (ping === undefined || ping === null || ping === "")
-                    return name.toUpperCase()
-                return name.toUpperCase() + " · " + ping + " ms"
-            }
-        }
-        return selected.toUpperCase()
-    }
-
     function activeSessionPrompt() {
         const session = ShellStore.resumableSession
         if (!session)
@@ -68,7 +49,8 @@ FocusScope {
             : qsTr("Active session running · Resume?")
     }
 
-    DesktopBackdrop { anchors.fill: parent }
+    Rectangle { anchors.fill: parent; color: DesktopTokens.shell; visible: root.settingsPage }
+    DesktopBackdrop { anchors.fill: parent; visible: !root.settingsPage }
 
     Item {
         id: main
@@ -78,6 +60,7 @@ FocusScope {
 
         Rectangle {
             id: header
+            z: 1
             width: parent.width; height: root.headerHeight
             readonly property real availableWidth: Math.max(0, width - DesktopTokens.px(48))
             color: DesktopTokens.topBar
@@ -86,7 +69,8 @@ FocusScope {
                 id: heading
                 objectName: "desktopHeaderHeading"
                 x: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter
-                width: Math.max(0, (search.visible ? search.x : activeSessionButton.visible ? activeSessionButton.x : parent.width - DesktopTokens.px(14)) - x - DesktopTokens.px(10))
+                width: Math.max(0, (updateChip.visible ? updateChip.x : search.visible ? search.x
+                    : activeSessionButton.visible ? activeSessionButton.x : parent.width - DesktopTokens.px(14)) - x - DesktopTokens.px(10))
                 height: headerTitle.implicitHeight
                 Text {
                     id: headerTitle
@@ -99,11 +83,28 @@ FocusScope {
                 Text {
                     x: headerTitle.width + DesktopTokens.px(10)
                     width: Math.max(0, parent.width - x)
-                    visible: width >= DesktopTokens.px(90)
+                    visible: !root.settingsPage && width >= DesktopTokens.px(90)
                     anchors.baseline: headerTitle.baseline
                     text: root.subtitle; elide: Text.ElideRight
                     color: DesktopTokens.textMuted; font.family: DesktopTokens.monoFont
                     font.pixelSize: DesktopTokens.captionSize; font.weight: Font.DemiBold; font.letterSpacing: 0.45
+                }
+            }
+            DesktopUpdateChip {
+                id: updateChip
+                z: 1
+                anchors.right: search.visible ? search.left : activeSessionButton.visible ? activeSessionButton.left : parent.right
+                anchors.rightMargin: DesktopTokens.px(search.visible || activeSessionButton.visible ? 10 : 24)
+                anchors.verticalCenter: parent.verticalCenter
+                visible: attention !== "" && header.width >= DesktopTokens.px(660)
+                panelOpen: updatePanel.opened
+                onClicked: updatePanel.opened ? updatePanel.close() : updatePanel.open()
+                onVisibleChanged: if (!visible) updatePanel.close()
+                DesktopUpdatePanel {
+                    id: updatePanel
+                    x: updateChip.width - width
+                    y: updateChip.height + DesktopTokens.px(8)
+                    onSettingsRequested: root.routeRequested("settings-updates")
                 }
             }
             TextField {
@@ -168,57 +169,11 @@ FocusScope {
             id: contentHost
             x: 0; y: root.headerHeight
             width: parent.width
-            height: parent.height - root.headerHeight - root.footerHeight
+            height: parent.height - root.headerHeight
             clip: true
         }
 
-        Rectangle {
-            id: footer
-            anchors.bottom: parent.bottom
-            width: parent.width
-            height: root.footerHeight
-            color: DesktopTokens.statusBar
-            clip: true
-            readonly property bool compactHints: width < DesktopTokens.px(1050)
-            Rectangle { width: parent.width; height: 1; color: DesktopTokens.seam }
-            Row { id: shortcutHints; x: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter; spacing: DesktopTokens.px(footer.compactHints ? 14 : 20)
-                DesktopKeyHint { visible: root.catalogPage && footer.width >= DesktopTokens.px(680); compact: footer.compactHints; keyText: qsTr("Arrows"); shortcut: "Arrows"; label: qsTr("Move") }
-                DesktopKeyHint { visible: root.catalogPage; compact: footer.compactHints; keyText: qsTr("Enter"); shortcut: "Enter"; label: qsTr("Play") }
-                DesktopKeyHint { visible: root.catalogPage && footer.width >= DesktopTokens.px(760); compact: footer.compactHints; keyText: "/"; label: qsTr("Search") }
-                DesktopKeyHint { compact: footer.compactHints; keyText: qsTr("Ctrl K"); shortcut: "Ctrl K"; label: qsTr("Commands") }
-                DesktopKeyHint { visible: footer.width >= DesktopTokens.px(450); compact: footer.compactHints; keyText: "?"; label: qsTr("All shortcuts") }
-            }
-            DesktopUpdateChip {
-                id: updateChip
-                anchors.right: sessionStatus.visible ? sessionStatus.left : parent.right
-                anchors.rightMargin: DesktopTokens.px(sessionStatus.visible ? 14 : 24)
-                anchors.verticalCenter: parent.verticalCenter
-                panelOpen: updatePanel.opened
-                onClicked: updatePanel.opened ? updatePanel.close() : updatePanel.open()
-                onVisibleChanged: if (!visible) updatePanel.close()
-                DesktopUpdatePanel {
-                    id: updatePanel
-                    x: updateChip.width - width
-                    y: -height - DesktopTokens.px(8)
-                    onSettingsRequested: root.routeRequested("settings-updates")
-                }
-            }
-            Row { id: sessionStatus; anchors.right: parent.right; anchors.rightMargin: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter; spacing: DesktopTokens.px(10)
-                visible: footer.width - DesktopTokens.px(24) - implicitWidth
-                    - (updateChip.visible ? updateChip.width + DesktopTokens.px(14) : 0)
-                    >= shortcutHints.x + shortcutHints.width + DesktopTokens.px(16)
-                Text {
-                    objectName: "desktopRemainingPlaytime"
-                    visible: text !== ""
-                    text: ShellStore.remainingPlaytimeHours === null ? ""
-                        : qsTr("%1 h playtime left").arg(ShellStore.remainingPlaytimeHours.toFixed(1)).toUpperCase()
-                    color: DesktopTokens.textBody; font.family: DesktopTokens.monoFont; font.pixelSize: DesktopTokens.px(11); font.weight: Font.DemiBold; font.letterSpacing: 0.4
-                }
-                Rectangle { visible: ShellStore.remainingPlaytimeHours !== null; width: 1; height: DesktopTokens.px(16); color: DesktopTokens.seam }
-                Rectangle { width: 8; height: 8; radius: 4; color: DesktopTokens.green }
-                Text { text: root.regionStatusText(); color: DesktopTokens.textBody; font.family: DesktopTokens.monoFont; font.pixelSize: DesktopTokens.px(11); font.weight: Font.DemiBold; font.letterSpacing: 0.4 }
-            }
-        }
+
     }
 
     Rectangle {

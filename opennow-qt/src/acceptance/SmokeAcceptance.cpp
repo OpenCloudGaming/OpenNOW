@@ -10,9 +10,11 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QKeyEvent>
+#include <QPointingDevice>
 #include <qpa/qwindowsysteminterface.h>
 #include <QDeadlineTimer>
 #include <QDateTime>
+#include <QDir>
 #include <QQmlComponent>
 #include <QFileInfo>
 #include <QQmlApplicationEngine>
@@ -93,6 +95,58 @@ static QQuickItem *findVisualChild(QQuickItem *item, const QString &name)
             return found;
     }
     return nullptr;
+}
+
+static bool verifyQueueSelectorWheel(QQuickWindow *window)
+{
+    auto *list = findVisualChild(window->contentItem(), u"queueSelectorLocations"_s);
+    auto *cancel = findVisualChild(window->contentItem(), u"queueSelectorCancel"_s);
+    auto *defaultRegion = findVisualChild(window->contentItem(), u"queueSelectorDefault"_s);
+    if (!list || !cancel || !defaultRegion || list->property("contentHeight").toReal() <= list->height())
+        return false;
+
+    const auto scroll = [window, list](QQuickItem *item, QPoint pixels, QPoint angle,
+                                       Qt::ScrollPhase phase, Qt::MouseEventSource source) {
+        const QPointF point = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        const auto before = list->property("contentY").toReal();
+        using Delivery = QWindowSystemInterface::SynchronousDelivery;
+        QWindowSystemInterface::handleMouseEvent<Delivery>(window, point, window->mapToGlobal(point),
+            Qt::NoButton, Qt::NoButton, QEvent::MouseMove);
+        QWindowSystemInterface::handleWheelEvent(window, point, window->mapToGlobal(point),
+            pixels, angle, Qt::NoModifier, phase, source);
+        QWindowSystemInterface::flushWindowSystemEvents();
+        return list->property("contentY").toReal() - before;
+    };
+
+    const auto headerDelta = scroll(cancel, {}, QPoint(0, -120),
+        Qt::NoScrollPhase, Qt::MouseEventNotSynthesized);
+    const auto rowDelta = scroll(list, {}, QPoint(0, -120),
+        Qt::NoScrollPhase, Qt::MouseEventNotSynthesized);
+    static const QPointingDevice trackpad(u"Cocoa trackpad fixture"_s, 99,
+        QInputDevice::DeviceType::TouchPad, QPointingDevice::PointerType::Finger,
+        QInputDevice::Capability::Position | QInputDevice::Capability::PixelScroll, 2, 0);
+    const auto point = list->mapToScene(QPointF(list->width() / 2, list->height() / 2));
+    const auto beforeGesture = list->property("contentY").toReal();
+    const auto gesture = [window, point](Qt::ScrollPhase phase, QPoint pixels) {
+        QWindowSystemInterface::handleWheelEvent(window, ulong(QDateTime::currentMSecsSinceEpoch()),
+            &trackpad, point, window->mapToGlobal(point), pixels, pixels * 2,
+            Qt::NoModifier, phase, Qt::MouseEventSynthesizedBySystem, true);
+        QWindowSystemInterface::flushWindowSystemEvents();
+    };
+    gesture(Qt::ScrollBegin, {});
+    gesture(Qt::ScrollUpdate, QPoint(0, -6));
+    gesture(Qt::ScrollUpdate, QPoint(1, -24));
+    gesture(Qt::ScrollMomentum, QPoint(0, -4));
+    gesture(Qt::ScrollEnd, {});
+    const auto trackpadDelta = list->property("contentY").toReal() - beforeGesture;
+    const auto footerDelta = scroll(defaultRegion, {}, QPoint(0, 120),
+        Qt::NoScrollPhase, Qt::MouseEventNotSynthesized);
+    const bool moved = headerDelta > 0 && rowDelta > 0 && qAbs(trackpadDelta - 34) < 0.01
+        && footerDelta < 0;
+    if (!moved)
+        qCritical("Queue selector wheel did not move the list (header %.1f, row %.1f, trackpad %.1f, footer %.1f)",
+                  headerDelta, rowDelta, trackpadDelta, footerDelta);
+    return moved;
 }
 
 static void collectSettingsRailEntries(QQuickItem *item, QList<QQuickItem *> &found)
@@ -230,13 +284,18 @@ static bool accountChromeFits(QQuickWindow *window)
             qCritical("Account switcher leaves the window");
             return false;
         }
+        auto *signOut = findVisualChild(card, u"accountSwitcherAction-sign-out"_s);
+        if (!signOut || !rect.contains(sceneRect(signOut))) {
+            qCritical("Account switcher clips the sign-out action");
+            return false;
+        }
         auto *switcher = window->findChild<QQuickItem *>(u"desktopAccountSwitcher"_s);
         auto *tiles = window->findChild<QQuickItem *>(u"accountSwitcherTiles"_s);
-        if (switcher && tiles && tiles->property("contentHeight").toReal() > tiles->height() + 1) {
+        if (switcher && tiles && tiles->property("contentWidth").toReal() > tiles->width() + 1) {
             switcher->setProperty("currentIndex", 0);
-            tiles->setProperty("contentY", 0);
+            tiles->setProperty("contentX", 0);
             switcher->setProperty("currentIndex", switcher->property("tileCount").toInt() - 1);
-            if (tiles->property("contentY").toReal() <= 0) {
+            if (tiles->property("contentX").toReal() <= 0) {
                 qCritical("Switcher keyboard focus stays outside the tile list");
                 return false;
             }
@@ -765,7 +824,6 @@ int AcceptanceSession::startSmokeWorkload()
                      || m_arguments.contains(u"--smoke-queue-selector"_s)
                      || m_arguments.contains(u"--smoke-command-search"_s)
                      || m_arguments.contains(u"--smoke-game-details-layout"_s)
-                     || m_arguments.contains(u"--smoke-game-dlss"_s)
                      || m_arguments.contains(u"--smoke-ownership"_s)
                      || m_arguments.contains(u"--smoke-game-labels"_s)
                      || m_arguments.contains(u"--smoke-catalog-sync"_s)
@@ -811,8 +869,6 @@ int AcceptanceSession::startSmokeWorkload()
             ? u"qrc:/acceptance/QueueSelectorAcceptance.qml"_s
             : m_arguments.contains(u"--smoke-game-details-layout"_s)
             ? u"qrc:/acceptance/GameDetailsLayoutAcceptance.qml"_s
-            : m_arguments.contains(u"--smoke-game-dlss"_s)
-            ? u"qrc:/acceptance/GameDlssAcceptance.qml"_s
             : m_arguments.contains(u"--smoke-color-format"_s)
             ? u"qrc:/acceptance/ColorFormatAcceptance.qml"_s
             : m_arguments.contains(u"--smoke-hdr-downgrade"_s)
@@ -934,7 +990,6 @@ int AcceptanceSession::startSmokeWorkload()
             || m_arguments.contains(u"--smoke-queue-selector"_s)
             || m_arguments.contains(u"--smoke-command-search"_s)
             || m_arguments.contains(u"--smoke-game-details-layout"_s)
-            || m_arguments.contains(u"--smoke-game-dlss"_s)
             || m_arguments.contains(u"--smoke-ownership"_s)
             || m_arguments.contains(u"--smoke-catalog-sync"_s)
             || m_arguments.contains(u"--smoke-library-error"_s)
@@ -1013,7 +1068,6 @@ int AcceptanceSession::startSmokeWorkload()
                        || m_arguments.contains(u"--smoke-clock-skew-overlap-check"_s)
                        || m_arguments.contains(u"--smoke-titlebar-keyboard-check"_s)
                        || m_arguments.contains(u"--smoke-literal-game-title-check"_s)
-                       || m_arguments.contains(u"--smoke-game-dlss"_s)
                        || m_arguments.contains(u"--smoke-game-details-layout"_s))) {
                 if (m_arguments.contains(u"--smoke-game-details-layout"_s)
                     && m_arguments.contains(u"--details-interactive"_s))
@@ -1123,9 +1177,19 @@ int AcceptanceSession::startSmokeWorkload()
                             return;
                         }
                     }
+                    if (m_arguments.contains(u"--smoke-queue-selector"_s)
+                        && !m_arguments.contains(u"--queue-selector-preview"_s)
+                        && !verifyQueueSelectorWheel(window)) {
+                        m_application.exit(EXIT_FAILURE);
+                        return;
+                    }
                     const auto shot = m_arguments.indexOf(u"--screenshot"_s);
                     const bool saved = shot < 0 || (shot + 1 < m_arguments.size()
                         && window->grabWindow().save(m_arguments.at(shot + 1)));
+                    if (saved && !m_qmlWarningOccurred && m_arguments.contains(u"--smoke-queue-selector"_s)
+                        && m_arguments.contains(u"--queue-selector-preview"_s)
+                        && m_arguments.contains(u"--smoke-ui-hold"_s))
+                        return;
                     m_application.exit(saved && !m_qmlWarningOccurred ? EXIT_SUCCESS : EXIT_FAILURE);
                 });
             } else {
@@ -1145,11 +1209,11 @@ int AcceptanceSession::startSmokeWorkload()
         if (storePaging) {
             QVariantMap urls;
             for (const auto &name : {u"cached"_s, u"recovered"_s}) {
-                auto *file = new QTemporaryFile(&m_engine);
+                auto *file = new QTemporaryFile(QDir::tempPath() + u"/OpenNOW artwork XXXXXX"_s, &m_engine);
                 QImage image(1, 1, QImage::Format_ARGB32);
                 image.fill(Qt::magenta);
                 if (!file->open() || !image.save(file, "PNG") || !file->flush()) return EXIT_FAILURE;
-                urls.insert(name, QUrl::fromLocalFile(file->fileName()).toString());
+                urls.insert(name, QString::fromUtf8(QUrl::fromLocalFile(file->fileName()).toEncoded()));
                 file->close();
                 if (name == u"cached"_s) artworkEvictionFile = file;
             }

@@ -1,10 +1,16 @@
+#include "input/WindowWheelRegion.h"
+
 #include <QFontDatabase>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFont>
 #include <QGuiApplication>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQmlPropertyMap>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QWheelEvent>
 #include <QtQuickTest/quicktest.h>
 
 class QueueSelectorTestSetup final : public QObject
@@ -14,6 +20,16 @@ class QueueSelectorTestSetup final : public QObject
 
 public:
     QUrl openedUrl() const { return m_openedUrl; }
+
+    Q_INVOKABLE void scrollTrackpad(QQuickItem *item, int pixels)
+    {
+        const QPointF local = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        const QPointF global = item->window()->mapToGlobal(local.toPoint());
+        QWheelEvent event(local, global, QPoint(0, pixels), QPoint(0, pixels),
+                          Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false,
+                          Qt::MouseEventNotSynthesized, &m_trackpad);
+        QCoreApplication::sendEvent(item->window(), &event);
+    }
 
 signals:
     void openedUrlChanged();
@@ -35,6 +51,7 @@ public slots:
         qmlRegisterSingletonType(QUrl::fromLocalFile(source + "/components/InputPromptIcons.qml"), "OpenNOW", 1, 0, "InputPromptIcons");
         qmlRegisterType(QUrl::fromLocalFile(source + "/state/account/QueueSelectorState.qml"), "OpenNOW", 1, 0, "QueueSelectorState");
         qmlRegisterType(QUrl::fromLocalFile(source + "/desktop/components/DesktopQueueSelector.qml"), "OpenNOW", 1, 0, "DesktopQueueSelector");
+        qmlRegisterType<WindowWheelRegion>("OpenNOW", 1, 0, "WindowWheelRegion");
         qmlRegisterType(QUrl::fromLocalFile(source + "/components/KeyboardGlyph.qml"), "OpenNOW", 1, 0, "KeyboardGlyph");
         for (const auto *name : {"DesktopSettingsButton", "DesktopSettingsIcon"}) {
             qmlRegisterType(QUrl::fromLocalFile(source + "/desktop/settings/controls/" + name + ".qml"), "OpenNOW", 1, 0, name);
@@ -64,6 +81,8 @@ public slots:
 
 private:
     QUrl m_openedUrl;
+    QPointingDevice m_trackpad{QStringLiteral("Test trackpad"), 99, QInputDevice::DeviceType::TouchPad,
+                              QPointingDevice::PointerType::Finger, QInputDevice::Capability::Position, 2, 0};
     QQmlPropertyMap m_shell;
     QQmlPropertyMap m_controller;
 };

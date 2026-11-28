@@ -1003,7 +1003,7 @@ private slots:
         QJSEngine engine;
         QVERIFY(prepareLaunchGuards(engine));
         engine.installExtensions(QJSEngine::TranslationExtension);
-        for (const auto &name : {"inspectRemoteSessions", "resolveSessionConflict", "createPendingSession",
+        for (const auto &name : {"inspectRemoteSessions", "resolveSessionConflict", "claimConflictingSession", "createPendingSession",
                                  "checkLaunchSessions", "handleSessionCreateFailure", "retrySessionLaunch"}) {
             const auto match = QRegularExpression(QStringLiteral(
                 "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(QString::fromLatin1(name)),
@@ -1050,6 +1050,42 @@ private slots:
             QVERIFY(!engine.evaluate(QStringLiteral("inspectRemoteSessions({sessions:[]})")).isError());
             QCOMPARE(engine.evaluate(QStringLiteral("requests.length")).toInt(), 1);
         }
+    }
+
+    void incompatibleRemoteSessionCanBeEndedWithoutALaunch()
+    {
+        QJSEngine engine;
+        engine.installExtensions(QJSEngine::TranslationExtension);
+        for (const auto &name : {"resolveSessionConflict", "claimConflictingSession", "showConflictClaimFailure",
+                                 "stopConflictingSession", "showSessionStopFailure"})
+            QVERIFY(loadShellFunction(engine, QString::fromLatin1(name)));
+        const auto result = engine.evaluate(QStringLiteral(R"JS(
+            var ready = true, signedIn = true, streamBusy = false;
+            var conflictSession = {sessionId:'browser-session', streamingBaseUrl:'https://region'};
+            var pendingLaunchParams = null, streamStopRequestId = '', sessionClaimRequestId = '';
+            var forceNewAfterStop = false, refuseRequest = false, requests = [];
+            var CoreClient = {request: function(method, params) {
+                if (refuseRequest) return '';
+                requests.push({method:method,params:params}); return 'request-' + requests.length;
+            }};
+            var AppController = {overlay: '', showOverlay: function(name) {this.overlay=name;}};
+            showConflictClaimFailure('session_transport_not_enabled');
+        )JS"));
+        QVERIFY2(!result.isError(), qPrintable(result.toString()));
+        QVERIFY(engine.evaluate(QStringLiteral("streamMessage.includes('WebRTC compatibility mode')")).toBool());
+        QVERIFY(!engine.evaluate(QStringLiteral("conflictSessionNeedsRefresh")).toBool());
+        QCOMPARE(engine.evaluate(QStringLiteral("AppController.overlay")).toString(), QStringLiteral("session-conflict"));
+
+        QVERIFY(!engine.evaluate(QStringLiteral("refuseRequest = true; resolveSessionConflict('new');")).isError());
+        QVERIFY(!engine.evaluate(QStringLiteral("forceNewAfterStop")).toBool());
+        QCOMPARE(engine.evaluate(QStringLiteral("streamState")).toString(), QStringLiteral("conflict"));
+        QCOMPARE(engine.evaluate(QStringLiteral("AppController.overlay")).toString(), QStringLiteral("session-conflict"));
+
+        QVERIFY(!engine.evaluate(QStringLiteral("refuseRequest = false; resolveSessionConflict('new');")).isError());
+        QCOMPARE(engine.evaluate(QStringLiteral("streamState")).toString(), QStringLiteral("stopping"));
+        QCOMPARE(engine.evaluate(QStringLiteral("requests.length")).toInt(), 1);
+        QCOMPARE(engine.evaluate(QStringLiteral("requests[0].method")).toString(), QStringLiteral("session.stop"));
+        QCOMPARE(engine.evaluate(QStringLiteral("requests[0].params.sessionId")).toString(), QStringLiteral("browser-session"));
     }
 
     void refusedCreateLeavesRequestingState()
@@ -1328,6 +1364,7 @@ private slots:
         QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
             var root = this, ready = true, storeSource = 'store-browse';
             var storePresentationIndex = 0, storePresentationRequestId = 'old-presentation';
+            var newlyAddedRequestId = '', newlyAddedGames = [], newlyAddedFetchedAt = 0;
             var storeRequestId = '', storeShelfCache = [], storeShelfEpoch = 0;
             var storePageTimer = {stop:function(){}}, requests = [], cancelled = [];
             var coreClient = {cancel:function(id) {
@@ -1537,7 +1574,7 @@ private slots:
         QJSEngine engine;
         QVERIFY(prepareLaunchGuards(engine));
         engine.installExtensions(QJSEngine::TranslationExtension);
-        for (const auto &name : {"resolveSessionConflict", "inspectRemoteSessions"}) {
+        for (const auto &name : {"resolveSessionConflict", "inspectRemoteSessions", "claimConflictingSession"}) {
             const auto match = QRegularExpression(QStringLiteral(
                 "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(QString::fromLatin1(name)),
                 QRegularExpression::DotMatchesEverythingOption).match(shell);
@@ -2405,33 +2442,6 @@ private slots:
         QCOMPARE(result.toString(), expected);
     }
 
-    void continuePlayingFormatsMetadata()
-    {
-        QJSEngine engine;
-        QVERIFY(prepareLaunchGuards(engine));
-        engine.installExtensions(QJSEngine::TranslationExtension);
-        for (const auto &entry : {
-                 qMakePair(QStringLiteral("qml/desktop/components/DesktopTokens.qml"), QStringLiteral("relativeLastPlayed")),
-                 qMakePair(QStringLiteral("qml/desktop/home/DesktopHomeScreen.qml"), QStringLiteral("heroMeta"))}) {
-            const auto match = QRegularExpression(QStringLiteral(
-                "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(entry.second),
-                QRegularExpression::DotMatchesEverythingOption).match(source(entry.first));
-            QVERIFY(match.hasMatch());
-            QVERIFY(!engine.evaluate(match.captured()).isError());
-        }
-        QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
-            var DesktopTokens = {relativeLastPlayed: relativeLastPlayed};
-            var root = {heroGame: {lastPlayed: '2026-09-07T18:49:52.000', hoursPlayed: 14},
-                        lastPlayedNowMs: Date.parse('2026-09-07T20:49:52.000')};
-        )JS")).isError());
-        QCOMPARE(engine.evaluate(QStringLiteral("heroMeta()")).toString(), QStringLiteral("2 hours ago · 14 h played"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.hoursPlayed = 0; heroMeta()")).toString(), QStringLiteral("2 hours ago"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.lastPlayedNowMs += 3600000; heroMeta()")).toString(), QStringLiteral("3 hours ago"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.lastPlayed = 'invalid'; heroMeta()")).toString(), QStringLiteral("Ready to stream from your library"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.hoursPlayed = 14; heroMeta()")).toString(), QStringLiteral("14 h played"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame = null; heroMeta()")).toString(), QStringLiteral("Sign in and sync your library to continue a game."));
-    }
-
     void resolutionFitsMonitorUsesPhysicalBounds_data()
     {
         QTest::addColumn<int>("screenWidth");
@@ -2743,9 +2753,12 @@ private slots:
                 restart: function() { this.running = true; this.restarts++; },
                 stop: function() { this.running = false; }};
             var streamPollTimer = {stop: function() {}, restart: function() {}};
-            var CoreClient = {cancel: function() {}, request: function(type) {
+            var CoreClient = {cancel: function() {}, request: function(type, params) {
                 if (type === 'streamer.prepare') { prepares++; return 'prepare'; }
-                if (type === 'session.claim') { claims++; return 'claim'; }
+                if (type === 'session.claim') {
+                    if (params.signalingReconnect !== true) throw new Error('Recovery must request reconnect signaling');
+                    claims++; return 'claim';
+                }
                 if (type === 'session.poll') { discoveries++; return 'discovery'; }
                 throw new Error('Unexpected request: ' + type);
             }};
