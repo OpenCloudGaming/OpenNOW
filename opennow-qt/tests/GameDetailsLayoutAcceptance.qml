@@ -101,6 +101,7 @@ OwnershipAcceptance {
             selected.variants.push({id:"789",store:"XBOX",libraryStatus:"NOT_OWNED",librarySelected:false,gfnStatus:"AVAILABLE",playStatus:"UNKNOWN"})
         }
         selected.availableStores = selected.variants.map(variant => variant.store)
+        selected.lastPlayed = "2026-09-07T18:49:52Z"
         owner.catalogGames = [selected]
         owner.catalogState = "ready"
         owner.catalogComplete = true

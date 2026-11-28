@@ -28,6 +28,7 @@ QtObject {
     readonly property color rail: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.90)
     readonly property color topBar: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.66)
     readonly property color statusBar: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.78)
+    readonly property color panel: Theme.lightMode ? "#F7F9FC" : "#151B27"
     readonly property color surface: Theme.glass
     readonly property color raised: Theme.lightMode ? Qt.rgba(0.04, 0.06, 0.10, 0.08) : "#14FFFFFF"
     readonly property color raisedStrong: Theme.lightMode ? Qt.rgba(0.04, 0.06, 0.10, 0.12) : "#1FFFFFFF"
@@ -145,9 +146,6 @@ QtObject {
         if (key === "dlss") return qsTr("DLSS")
         return ""
     }
-    function featureTip(key) {
-        return key === "dlss" ? qsTr("DLSS — per NVIDIA's DLSS games list") : featureLabel(key)
-    }
     function genreLabel(value) {
         return String(value).toLowerCase().replace(/_/g, " ").replace(/\b\w/g, letter => letter.toUpperCase())
     }
@@ -164,6 +162,16 @@ QtObject {
                 && /\/(?:KEY_ART|KEY_IMAGE|(?:MARQUEE_)?HERO_IMAGE|TV_BANNER|FEATURE_IMAGE|SCREENSHOTS?)(?:[_./;?]|$)/i.test(raw))
             return ""
         return decodeArtworkUrl(raw)
+    }
+
+    function posterFallbackUrl(game) {
+        if (!game)
+            return ""
+        const primary = artworkUrl(game, false)
+        if (/\/library_600x900_2x\.jpg(?:[?#]|$)/i.test(primary))
+            return primary.replace(/\/library_600x900_2x\.jpg/i, "/library_600x900.jpg")
+        const wide = decodeArtworkUrl(game.keyArtUrl || game.heroImageUrl || game.screenshotUrl || game.imageUrl)
+        return wide === primary ? "" : wide
     }
 
     function decodeArtworkUrl(url) {

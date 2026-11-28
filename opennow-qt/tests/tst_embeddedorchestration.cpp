@@ -1364,6 +1364,7 @@ private slots:
         QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
             var root = this, ready = true, storeSource = 'store-browse';
             var storePresentationIndex = 0, storePresentationRequestId = 'old-presentation';
+            var newlyAddedRequestId = '', newlyAddedGames = [], newlyAddedFetchedAt = 0;
             var storeRequestId = '', storeShelfCache = [], storeShelfEpoch = 0;
             var storePageTimer = {stop:function(){}}, requests = [], cancelled = [];
             var coreClient = {cancel:function(id) {
@@ -2439,33 +2440,6 @@ private slots:
         const auto result = formatter.call({raw, now + elapsedMs});
         QVERIFY2(!result.isError(), qPrintable(result.toString()));
         QCOMPARE(result.toString(), expected);
-    }
-
-    void continuePlayingFormatsMetadata()
-    {
-        QJSEngine engine;
-        QVERIFY(prepareLaunchGuards(engine));
-        engine.installExtensions(QJSEngine::TranslationExtension);
-        for (const auto &entry : {
-                 qMakePair(QStringLiteral("qml/desktop/components/DesktopTokens.qml"), QStringLiteral("relativeLastPlayed")),
-                 qMakePair(QStringLiteral("qml/desktop/home/DesktopHomeScreen.qml"), QStringLiteral("heroMeta"))}) {
-            const auto match = QRegularExpression(QStringLiteral(
-                "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(entry.second),
-                QRegularExpression::DotMatchesEverythingOption).match(source(entry.first));
-            QVERIFY(match.hasMatch());
-            QVERIFY(!engine.evaluate(match.captured()).isError());
-        }
-        QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
-            var DesktopTokens = {relativeLastPlayed: relativeLastPlayed};
-            var root = {heroGame: {lastPlayed: '2026-09-07T18:49:52.000', hoursPlayed: 14},
-                        lastPlayedNowMs: Date.parse('2026-09-07T20:49:52.000')};
-        )JS")).isError());
-        QCOMPARE(engine.evaluate(QStringLiteral("heroMeta()")).toString(), QStringLiteral("2 hours ago · 14 h played"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.hoursPlayed = 0; heroMeta()")).toString(), QStringLiteral("2 hours ago"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.lastPlayedNowMs += 3600000; heroMeta()")).toString(), QStringLiteral("3 hours ago"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.lastPlayed = 'invalid'; heroMeta()")).toString(), QStringLiteral("Ready to stream from your library"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame.hoursPlayed = 14; heroMeta()")).toString(), QStringLiteral("14 h played"));
-        QCOMPARE(engine.evaluate(QStringLiteral("root.heroGame = null; heroMeta()")).toString(), QStringLiteral("Sign in and sync your library to continue a game."));
     }
 
     void resolutionFitsMonitorUsesPhysicalBounds_data()

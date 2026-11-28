@@ -442,6 +442,11 @@ Useful development switches are `--route <name>`, `--overlay <name>`,
 `--reduced-motion`, `--core <path>` and `--screenshot <png-path>`. The test suite
 opens every route and overlay with QML warnings treated as failures.
 
+The diagnostics directory contains a redacted \`master.log\` with timestamp-ordered
+core RPC, Qt, native streamer, and child-process traces. It refreshes during the
+run and on export, with bounded history from each source. The diagnostics export
+also includes a structured runtime snapshot.
+
 The desktop free-tier queue selector compares PrintedWaste queue estimates with
 local TCP latency before a new NVIDIA launch. The choice is session-local; “Use
 default region” preserves the saved region. “Don't show again” persists the opt-out,

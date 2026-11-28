@@ -289,47 +289,6 @@ FocusScope {
                 onClicked: root.activeFilter = modelData.key
             }
         }
-        Button {
-            objectName: "libraryIconGuide"
-            height: 40
-            implicitHeight: 40
-            implicitWidth: guideRow.implicitWidth + 28
-            padding: 0
-            focusPolicy: Qt.NoFocus
-            hoverEnabled: true
-            background: Rectangle {
-                radius: 11
-                color: parent.hovered ? "#0FFFFFFF" : "transparent"
-                border.width: 1
-                border.color: DesktopTokens.seam
-            }
-            contentItem: Item {
-                implicitWidth: guideRow.implicitWidth
-                implicitHeight: 40
-                Row {
-                    id: guideRow
-                    anchors.centerIn: parent
-                    spacing: 8
-                    Image {
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: !Theme.lightMode
-                        width: 14
-                        height: 14
-                        source: "qrc:/qt/qml/OpenNOW/res/icons/desktop-info.svg"
-                        sourceSize: Qt.size(32, 32)
-                    }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Icon guide")
-                        color: Theme.focus
-                        font.family: DesktopTokens.bodyFont
-                        font.pixelSize: 14
-                        font.weight: Font.Bold
-                    }
-                }
-            }
-            onClicked: AppController.showOverlay("desktop-icon-guide")
-        }
     }
     Text {
         id: libraryHint
@@ -472,7 +431,6 @@ FocusScope {
                 width: parent.width; height: 36; radius: 9
                 color: playHover.hovered ? "#FFFFFF" : "#F2FFFFFF"
                 Text { x: 12; anchors.verticalCenter: parent.verticalCenter; text: "▶  " + qsTr("Play"); color: "#0B0F1A"; font.family: DesktopTokens.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Black }
-                KeyboardGlyph { anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; shortcut: "Enter"; keySize: 20; ink: "#0B0F1A"; Accessible.name: qsTr("Enter") }
                 HoverHandler { id: playHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: root.activateContext("play") }
             }

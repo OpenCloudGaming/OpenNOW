@@ -687,12 +687,13 @@ impl GfnService {
         params: &Value,
         settings: &Value,
     ) -> Result<Value, ServiceError> {
-        self.authenticated_read(|session, generation| {
+        let requested = params["section"].as_str().unwrap_or("");
+        let result = self.authenticated_read(|session, generation| {
             let revision = self.catalog_revision.load(std::sync::atomic::Ordering::Acquire);
-            let section = params["section"].as_str().unwrap_or("");
+            let section = if requested == "newlyAdded" { "panels" } else { requested };
             if !matches!(section, "marquee" | "panels" | "filters") {
                 return Err(ServiceError::invalid(
-                    "Store presentation requires marquee, panels or filters",
+                    "Store presentation requires marquee, panels, filters or newlyAdded",
                 ));
             }
             let client =
@@ -748,22 +749,9 @@ impl GfnService {
                                 .json(&json!({"query":query,"variables":variables})),
                             "GFN storefront query failed",
                         )?;
-                        if !response.status().is_success() {
-                            return Err(ServiceError::response(
-                                "GFN storefront query failed",
-                                response,
-                            ));
-                        }
-                        let payload = response.json::<Value>().map_err(|error| {
-                            ServiceError::network("Invalid GFN storefront response", error)
-                        })?;
-                        if let Some(message) = graphql_error_message(&payload) {
-                            return Err(ServiceError {
-                                code: "graphql_error",
-                                message,
-                            });
-                        }
-                        payload
+                        catalog_payload_with_budget(
+                            response, Some(token), crate::store_catalog_page::PANEL_CACHE_BUDGET,
+                        )?
                     } else {
                         fetch_panels_document(
                             &self.store_cache.requests,
@@ -782,27 +770,85 @@ impl GfnService {
                         "marquee" => parse_store_marquee(&payload, &empty_index),
                         _ => parse_store_definitions(&payload),
                     };
-                    // Optional chrome must not enlarge the games response or restart the core.
-                    // An oversized/failed section is reported independently by the shell.
-                    crate::store_catalog_page::bounded_result(
-                        json!({"section":section,"items":items,"sortOrders":payload["data"]["sortOrderDefinitions"]}),
-                    )
+                    Ok(json!({"section":section,"items":items,"sortOrders":payload["data"]["sortOrderDefinitions"]}))
                 },
             )?;
-            if section == "panels" && params["metadataOnly"] == true {
-                for panel in result["items"].as_array_mut().into_iter().flatten() {
-                    for section in panel["sections"].as_array_mut().into_iter().flatten() {
-                        let count = section["games"].as_array().map_or(0, Vec::len);
-                        section["totalCount"] = json!(count);
-                        section["games"] = json!([]);
-                    }
-                }
+            if requested == "newlyAdded" || (section == "panels" && params["metadataOnly"] == true) {
+                result = store_panel_projection(result, requested);
             }
             self.check_catalog_revision(revision)?;
             result["catalogRevision"] = json!(revision);
-            Ok(result)
-        })
+            crate::store_catalog_page::bounded_result(result)
+        });
+        if requested != "newlyAdded" {
+            return result;
+        }
+        match result {
+            Ok(ref value)
+                if value["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()) =>
+            {
+                return result;
+            }
+            Err(ref error)
+                if matches!(
+                    error.code,
+                    "cancelled" | "stale_account" | "http_unauthorized"
+                ) =>
+            {
+                return result;
+            }
+            _ => {}
+        }
+        // A panel can be unavailable for a provider or between weekly rollouts.
+        // Ask for the same provider-defined Last added sort Android uses.
+        let recent = self.store_catalog(&json!({"limit":8,"sortId":"last_added"}), settings)?;
+        let games = recent["games"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|game| game["heroImageUrl"].is_string())
+            .collect::<Vec<_>>();
+        Ok(json!({"section":requested,"items":games,"catalogRevision":recent["catalogRevision"]}))
     }
+}
+
+fn store_panel_projection(mut result: Value, section: &str) -> Value {
+    if section == "newlyAdded" {
+        // The Android client uses the editorial GFN Thursday section for its Home hero.
+        let is_thursday = |shelf: &&Value| {
+            shelf["title"]
+                .as_str()
+                .is_some_and(|title| title.eq_ignore_ascii_case("GFN Thursday"))
+                || shelf["id"].as_str().is_some_and(|id| {
+                    id.starts_with("section-cbc43218-6ad6-4ff3-8538-bc84f90c796c-")
+                })
+        };
+        let games = result["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|panel| panel["sections"].as_array().into_iter().flatten())
+            .find(is_thursday)
+            .and_then(|shelf| shelf["games"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|game| game["heroImageUrl"].is_string())
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>();
+        result["items"] = json!(games);
+        result["section"] = json!(section);
+    } else {
+        for panel in result["items"].as_array_mut().into_iter().flatten() {
+            for shelf in panel["sections"].as_array_mut().into_iter().flatten() {
+                shelf["totalCount"] = json!(shelf["games"].as_array().map_or(0, Vec::len));
+                shelf["games"] = json!([]);
+            }
+        }
+    }
+    result
 }
 
 pub(super) fn app_to_game(app: &Value) -> Option<Value> {
@@ -882,17 +928,14 @@ pub(super) fn app_to_game(app: &Value) -> Option<Value> {
         .collect::<Vec<_>>();
     let genres = string_array(&app["genres"]);
     let controls = string_array(&app["supportedControls"]);
-    let image_url = first_image(
-        &app["images"],
-        &[
-            "GAME_BOX_ART",
-            "KEY_IMAGE",
-            "KEY_ART",
-            "HERO_IMAGE",
-            "TV_BANNER",
-        ],
-        900,
-    );
+    let box_art_url = first_image(&app["images"], &["GAME_BOX_ART"], 900);
+    let image_url = box_art_url.clone().or_else(|| {
+        first_image(
+            &app["images"],
+            &["KEY_IMAGE", "KEY_ART", "HERO_IMAGE", "TV_BANNER"],
+            900,
+        )
+    });
     let hero_image_url = first_image(
         &app["images"],
         &[
@@ -903,7 +946,7 @@ pub(super) fn app_to_game(app: &Value) -> Option<Value> {
             "KEY_IMAGE",
             "KEY_ART",
         ],
-        1200,
+        1920,
     );
     let key_art_url = first_image(&app["images"], &["KEY_ART", "KEY_IMAGE"], 900);
     let screenshots = image_values(&app["images"]["SCREENSHOTS"], 1200);
@@ -936,6 +979,7 @@ pub(super) fn app_to_game(app: &Value) -> Option<Value> {
         "publisherName":publisher,
         "genres":genres,
         "supportedControls":controls,
+        "boxArtUrl":box_art_url,
         "imageUrl":image_url,
         "heroImageUrl":hero_image_url,
         "keyArtUrl":key_art_url,
@@ -989,6 +1033,14 @@ pub(crate) fn catalog_payload(
     response: Response,
     token: Option<&str>,
 ) -> Result<Value, ServiceError> {
+    catalog_payload_with_budget(response, token, 4 * 1024 * 1024)
+}
+
+fn catalog_payload_with_budget(
+    response: Response,
+    token: Option<&str>,
+    max_bytes: usize,
+) -> Result<Value, ServiceError> {
     if !response.status().is_success() {
         let status = response.status();
         let mut bytes = Vec::new();
@@ -1035,13 +1087,13 @@ pub(crate) fn catalog_payload(
     }
     let mut bytes = Vec::new();
     response
-        .take(4 * 1024 * 1024 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ServiceError {
             code: "network_error",
             message: "Catalog response could not be read".into(),
         })?;
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > max_bytes {
         return Err(ServiceError {
             code: "catalog_response_too_large",
             message: "Catalog response exceeds the receive budget".into(),

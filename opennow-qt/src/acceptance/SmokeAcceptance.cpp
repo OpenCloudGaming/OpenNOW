@@ -230,13 +230,18 @@ static bool accountChromeFits(QQuickWindow *window)
             qCritical("Account switcher leaves the window");
             return false;
         }
+        auto *signOut = findVisualChild(card, u"accountSwitcherAction-sign-out"_s);
+        if (!signOut || !rect.contains(sceneRect(signOut))) {
+            qCritical("Account switcher clips the sign-out action");
+            return false;
+        }
         auto *switcher = window->findChild<QQuickItem *>(u"desktopAccountSwitcher"_s);
         auto *tiles = window->findChild<QQuickItem *>(u"accountSwitcherTiles"_s);
-        if (switcher && tiles && tiles->property("contentHeight").toReal() > tiles->height() + 1) {
+        if (switcher && tiles && tiles->property("contentWidth").toReal() > tiles->width() + 1) {
             switcher->setProperty("currentIndex", 0);
-            tiles->setProperty("contentY", 0);
+            tiles->setProperty("contentX", 0);
             switcher->setProperty("currentIndex", switcher->property("tileCount").toInt() - 1);
-            if (tiles->property("contentY").toReal() <= 0) {
+            if (tiles->property("contentX").toReal() <= 0) {
                 qCritical("Switcher keyboard focus stays outside the tile list");
                 return false;
             }

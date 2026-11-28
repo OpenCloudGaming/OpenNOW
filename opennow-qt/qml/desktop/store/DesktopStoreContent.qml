@@ -616,7 +616,7 @@ FocusScope {
         }
         onMovementStarted: scrollAnimation.stop()
 
-        DesktopStoreHero {
+        DesktopGameCarousel {
             id: hero
             x: 24
             y: 18
@@ -624,7 +624,8 @@ FocusScope {
             height: 260
             visible: slides.length > 0
             slides: root.marqueeSlides()
-            selectedAction: root.focusZone === "hero" ? root.focusIndex : -1
+            autoAdvance: AppController.route === "store"
+            selectedAction: root.focusZone === "hero" && AppController.inputMode !== "pointer" ? root.focusIndex : -1
             onActionPointed: index => root.pointZone("hero", index)
             onPlayRequested: game => root.playRequested(game)
             onDetailsRequested: game => root.gameSelected(game)

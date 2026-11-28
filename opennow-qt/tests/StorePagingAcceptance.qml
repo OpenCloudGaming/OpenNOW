@@ -265,15 +265,10 @@ QtObject {
         check(heading.width > 0 && heading.x + heading.width <= searchField.x
             && searchField.x + searchField.width <= resumeButton.x,
             "header did not adapt to a narrower viewport")
-        const playtime = namedChild(shell, "desktopRemainingPlaytime")
-        const originalSubscription = ShellStore.subscription
-        ShellStore.subscription = {membershipTier:"PERFORMANCE", isUnlimited:false, remainingHours:42.25}
-        check(playtime.text === "42.3 H PLAYTIME LEFT", "remaining playtime was not shown: " + playtime.text)
-        ShellStore.subscription = {membershipTier:"PERFORMANCE", isUnlimited:false, remainingHours:null}
-        check(playtime.text === "", "unknown remaining playtime was shown")
-        ShellStore.subscription = {membershipTier:"ULTIMATE", isUnlimited:true, remainingHours:12}
-        check(playtime.text === "", "unlimited subscription showed a playtime budget")
-        ShellStore.subscription = originalSubscription
+        check(namedChild(shell, "desktopRemainingPlaytime") === null, "the removed status footer is still present")
+        shell.route = "settings-stream"
+        check(!namedChild(shell, "desktopBackdrop").visible, "Settings still displays game artwork")
+        shell.route = "home"
         const sidebar = namedChild(shell, "desktopSidebar")
         const railScrim = namedChild(shell, "desktopRailScrim")
         check(!railScrim.visible, "pinned sidebar covered the page with a dismissal scrim")
@@ -299,6 +294,13 @@ QtObject {
                 const longGame = game("layout")
                 longGame.title = "A much longer game title: Complete Ultimate Edition"
                 const card = cardComponent.createObject(screen, {game:longGame, owned:true})
+                const originalMode = AppController.inputMode
+                AppController.inputMode = "pointer"
+                card.selected = true
+                check(!card.highlighted, "Store highlighted the last selected card outside its pointer target")
+                AppController.inputMode = "keyboard"
+                check(card.highlighted, "Store lost keyboard focus styling")
+                AppController.inputMode = originalMode
                 const title = namedChild(card, "storeCardTitle")
                 const metadata = namedChild(card, "storeCardMetadata")
                 check(title.color.toString() === Theme.label.toString(), "Store caption ignores theme")
@@ -358,10 +360,10 @@ QtObject {
         const originalLibrary = ShellStore.catalogGames
         const originalCatalogState = ShellStore.catalogState
         const homeGames = []
-        for (let i = 0; i < 14; ++i) homeGames.push(game("home-" + i))
+        for (let i = 0; i < 14; ++i) homeGames.push(Object.assign(game("home-" + i), {lastPlayed:"2026-09-07T18:49:52Z"}))
         ShellStore.catalogGames = []
         ShellStore.catalogState = "loading"
-        const homeHost = hostComponent.createObject(screen, {width:600,height:500,visible:false})
+        const homeHost = hostComponent.createObject(screen, {width:600,height:500})
         const home = homeComponent.createObject(homeHost, {active:false})
         check(home !== null, "the Home navigation fixture did not load")
         check(home.catalogLoading, "Home did not show its initial loading state")
@@ -376,6 +378,17 @@ QtObject {
         homeHost.width = 380
         check(home.focusIndex < home.homeTileCount,
             "shrinking Home left keyboard selection beyond the visible cards")
+        const owner = ShellStore.catalogOwnerState
+        ShellStore.ensureNewlyAdded()
+        const rotation = owner.newlyAddedRequestId
+        check(client.requests.find(r => r.id === rotation).params.section === "newlyAdded",
+            "Home did not request the weekly game feed")
+        const editions = [game("weekly-a"), game("weekly-b")]
+        client.responseReceived(rotation, {section:"newlyAdded",items:editions})
+        const weekly = namedChild(home, "desktopHomeNewGames")
+        check(weekly.visible && weekly.slideGame.id === editions[0].id, "Home did not render the weekly feed")
+        weekly.nextSlide()
+        check(weekly.slideGame.id === editions[1].id, "Home did not advance the weekly hero")
         home.destroy()
         homeHost.destroy()
         ShellStore.catalogGames = originalLibrary
@@ -385,7 +398,11 @@ QtObject {
         const poster = "https://img.nvidiagrid.net/apps/game/GAME_BOX_ART_1.jpg;f=jpg;w=900"
         check(DesktopTokens.artworkUrl({imageUrl:hero, heroImageUrl:hero}, false) === ""
             && DesktopTokens.artworkUrl({imageUrl:hero, heroImageUrl:hero}, true) === hero,
-            "legacy wide artwork was not kept out of portrait cards")
+            "legacy wide artwork was not kept out of the portrait crop")
+        check(DesktopTokens.posterFallbackUrl({imageUrl:hero}) === hero,
+            "legacy landscape artwork disappeared instead of serving as a fitted fallback")
+        check(DesktopTokens.posterFallbackUrl({imageUrl:"https://cdn.cloudflare.steamstatic.com/steam/apps/42/library_600x900_2x.jpg"})
+            .endsWith("/library_600x900.jpg"), "Steam has no standard-size cover fallback")
         check(DesktopTokens.artworkUrl({imageUrl:poster, heroImageUrl:hero}, false) === poster,
             "portrait box art was not selected")
         const retina = DesktopTokens.artworkSourceSize(132, 198, 2)

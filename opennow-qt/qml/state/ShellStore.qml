@@ -299,6 +299,7 @@ QtObject {
     readonly property bool storeLoading: catalogOwner.storeLoading
     readonly property bool storeInitialLoading: catalogOwner.storeInitialLoading
     property alias storePageTimer: catalogOwner.storePageTimer
+    property alias newlyAddedGames: catalogOwner.newlyAddedGames
     property alias storeMarquee: catalogOwner.storeMarquee
     property alias storePanels: catalogOwner.storePanels
     property alias storeFilterGroups: catalogOwner.storeFilterGroups
@@ -1305,6 +1306,8 @@ QtObject {
     function reloadCatalogForSession() {
         return catalogOwner.reloadCatalogForSession()
     }
+
+    function ensureNewlyAdded() { catalogOwner.ensureNewlyAdded() }
 
     function ensureStore(searchQuery, filters) {
         return catalogOwner.ensureStore(searchQuery, filters)
