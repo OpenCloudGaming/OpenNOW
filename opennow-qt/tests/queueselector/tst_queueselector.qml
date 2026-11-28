@@ -197,6 +197,33 @@ TestCase {
         dialog.selectedZoneId = "NP-PAR-01"
         verify(!dialog.higherLatency)
     }
+    function test_wheelScrollAndSingleClick() {
+        verify(state.begin("Game"))
+        const moreLocations = Array.from({length: 14}, (_, index) => Object.assign({}, sampleLocations[0], {
+            zoneId: "NP-FIXTURE-" + index
+        }))
+        core.responseReceived(state.requestId, {locations:moreLocations, recommendedZoneId:moreLocations[0].zoneId})
+        tryCompare(dialog, "opened", true)
+        const list = findChild(dialog, "queueSelectorLocations")
+        waitForRendering(list)
+        verify(list.contentHeight > list.height)
+        const start = list.contentY
+        mouseWheel(testCase, 1, 1, 0, -240)
+        compare(list.contentY, start)
+        mouseWheel(list, list.width / 2, list.height / 2, 0, -240)
+        tryVerify(() => list.contentY > start)
+        const afterWheel = list.contentY
+        UrlCapture.scrollTrackpad(list, -33)
+        tryVerify(() => list.contentY >= afterWheel + 32)
+        const option = list.itemAt(list.width / 2, list.contentY + list.height / 2)
+        verify(option)
+        verify(option.modelData.zoneId !== dialog.selectedZoneId)
+        mouseClick(option)
+        compare(dialog.selectedZoneId, option.modelData.zoneId)
+        mouseClick(findChild(dialog, "queueSelectorPlay"))
+        compare(selections.count, 1)
+        compare(selections.signalArguments[0][0].zoneId, option.modelData.zoneId)
+    }
     function test_attributionLink() {
         load()
         mouseClick(findChild(dialog, "queueSelectorCredit"))

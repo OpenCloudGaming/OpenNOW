@@ -1612,6 +1612,7 @@
       "hdrOutputDisabledLinux": "HDR is temporarily disabled on Linux.",
       "hdrOutputUnavailable": "HDR unavailable on this display. Enable HDR in your operating system and use a supported GPU and compositor.",
       "hdrDecoderUnavailable": "HDR requires a supported 10-bit H.265 or AV1 hardware decoder.",
+      "hdrDriverOutputUnavailable": "HDR output is unavailable on this video backend. 10-bit SDR is supported.",
       "hdrGamesWithoutHdr": "Games without HDR stream in SDR; you get a short note the first time.",
       "hdrFrameGenerationUnavailable": "Unavailable with HDR",
       "codec": "Codec",

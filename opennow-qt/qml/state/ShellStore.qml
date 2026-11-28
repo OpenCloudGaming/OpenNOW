@@ -2845,8 +2845,8 @@ QtObject {
         return artworkOwner.requestArtwork(sourceUrl, retryDue)
     }
 
-    function finishArtworkRequest(requestId, result, failed) {
-        return artworkOwner.finishArtworkRequest(requestId, result, failed)
+    function finishArtworkRequest(requestId, result, failed, failureCode) {
+        return artworkOwner.finishArtworkRequest(requestId, result, failed, failureCode)
     }
 
     function acceptArtworkResult(payload) {
@@ -4651,7 +4651,7 @@ QtObject {
                 catalogOwner.failStorePresentation(message)
                 return
             }
-            if (root.finishArtworkRequest(requestId, null, true))
+            if (root.finishArtworkRequest(requestId, null, true, code))
                 return
             if (requestId === root.remoteSessionDiscoveryRequestId) {
                 root.remoteSessionDiscoveryRequestId = ""
