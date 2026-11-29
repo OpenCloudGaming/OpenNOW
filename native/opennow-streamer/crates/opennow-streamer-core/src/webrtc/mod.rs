@@ -385,6 +385,11 @@ impl Worker {
             .protocol
             .peer_info(self.stream.width, self.stream.height);
         signaling.send(peer_info)?;
+        opennow_streamer_protocol::log::log_line(
+            "INFO",
+            "webrtc-signaling",
+            "WebSocket upgraded; awaiting server offer",
+        );
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let mut candidates = Vec::new();
         let offer = loop {
@@ -392,6 +397,11 @@ impl Worker {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                opennow_streamer_protocol::log::log_line(
+                    "WARN",
+                    "webrtc-signaling",
+                    "WebSocket opened but no server offer arrived before the startup deadline",
+                );
                 return Err(Failure::signaling("Timed out waiting for the WebRTC offer"));
             }
             match signaling.poll()? {
