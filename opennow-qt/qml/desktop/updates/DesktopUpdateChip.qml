@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import OpenNOW
 
-// Status-bar chip. Hidden while there is nothing to act on.
+// Header chip. Hidden while there is nothing to act on.
 AbstractButton {
     id: root
     objectName: "desktopUpdateChip"

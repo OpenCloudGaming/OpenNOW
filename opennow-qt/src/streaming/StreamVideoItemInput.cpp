@@ -1182,9 +1182,17 @@ void StreamVideoItem::resetRemoteCursor()
     m_remoteCursorVisible = false;
     m_serverCursorComposited = s_nativeRuntime ? s_nativeRuntime->serverCursorComposited() : true;
     m_remoteCursor = QCursor();
-    setRelativeMouse(m_usesMacPointerCapture ? m_macPointerLockEnabled
+    setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
         : m_manualRelativeMouse.value_or(s_nativeRuntime && s_nativeRuntime->defaultRelativeMouse()));
     updateLocalCursor();
+}
+
+bool StreamVideoItem::macRelativeMouseForRemoteCursor() const
+{
+    // When the host hands off cursor drawing before sending a shape, keep a
+    // local arrow available. A subsequent hidden cursor starts relative input.
+    return m_macPointerLockEnabled
+        && (m_remoteCursorKnown ? !m_remoteCursorVisible : m_serverCursorComposited);
 }
 
 bool StreamVideoItem::macPointerLockEnabled() const
@@ -1198,7 +1206,7 @@ void StreamVideoItem::setMacPointerLockEnabled(bool enabled)
     m_macPointerLockEnabled = enabled;
     if (m_usesMacPointerCapture) {
         releaseInput();
-        setRelativeMouse(enabled);
+        setRelativeMouse(macRelativeMouseForRemoteCursor());
         syncCaptureState();
     }
     emit macPointerLockEnabledChanged();
@@ -1227,7 +1235,7 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     const auto metadata = remoteCursorMetadata(bytes);
     m_remoteCursorKnown = true;
     m_remoteCursorVisible = !hidden;
-    setRelativeMouse(m_usesMacPointerCapture ? m_macPointerLockEnabled
+    setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
                                            : m_manualRelativeMouse.value_or(hidden));
     updateLocalCursor();
     if (hidden) return;

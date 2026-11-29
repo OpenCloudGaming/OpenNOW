@@ -1741,7 +1741,7 @@ impl GfnService {
                 .then_with(|| right["height"].as_i64().cmp(&left["height"].as_i64()))
                 .then_with(|| right["fps"].as_i64().cmp(&left["fps"].as_i64()))
         });
-        let membership = data["membershipTier"].as_str().unwrap_or("FREE");
+        let membership = data["membershipTier"].as_str().filter(|value| !value.trim().is_empty());
         let storage_addon = data["addons"].as_array().into_iter().flatten().find(|addon| {
             addon["type"].as_str() == Some("STORAGE")
                 && addon["subType"].as_str() == Some("PERMANENT_STORAGE")
@@ -2163,14 +2163,17 @@ impl GfnService {
         let mut routing = crate::store_requests::lock(&self.session_routing)?;
         let _operation = crate::store_requests::lock(&self.auth_operation)?;
         let (session, generation) = self.session_snapshot_locked()?;
-        let params = self.owned_session_params(params, &routing, &session, generation, true)?;
+        let mut owned = self.owned_session_params(params, &routing, &session, generation, true)?;
         let active = self.cloudmatch.active()["session"].clone();
-        if !active.is_null() && active["sessionId"] != params["sessionId"] {
+        if !active.is_null() && active["sessionId"] != owned["sessionId"] {
             return Err(session_owner_error());
+        }
+        if !active.is_null() && params["signalingReconnect"] == true {
+            owned["signalingReconnect"] = json!(true);
         }
         let result = scoped_result(
             self.cloudmatch
-                .claim(&params, settings, &session, &self.device_id)?,
+                .claim(&owned, settings, &session, &self.device_id)?,
             &session,
             generation,
         );
@@ -2888,7 +2891,7 @@ impl GfnService {
             display_name,
             email,
             avatar_url,
-            membership_tier: "FREE".to_owned(),
+            membership_tier: String::new(),
         })
     }
 
@@ -3487,7 +3490,7 @@ fn fetch_panels_document(
 }
 
 fn marquee_hero_image(item: &Value) -> Option<String> {
-    first_image(&item["images"], &["MARQUEE_HERO_IMAGE", "HERO_IMAGE"], 1600)
+    first_image(&item["images"], &["MARQUEE_HERO_IMAGE", "HERO_IMAGE"], 1920)
 }
 
 fn parse_store_marquee(payload: &Value, browse_by_id: &HashMap<String, Value>) -> Vec<Value> {
@@ -3891,7 +3894,7 @@ fn user_from_jwt(token: &str) -> Option<AuthUser> {
         display_name,
         email,
         avatar_url,
-        membership_tier: payload["gfn_tier"].as_str().unwrap_or("FREE").to_owned(),
+        membership_tier: payload["gfn_tier"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -5511,6 +5514,7 @@ pub(crate) mod tests {
             jwt_user(r#"{"sub":"1","email":"player@example.com","preferred_username":"Zortos"}"#);
         let identity = bug_report_identity(&named, &nvidia);
         assert_eq!(identity["reporter"], "Zortos");
+        assert!(named.membership_tier.is_empty());
         assert_eq!(identity["reporterBasis"], "username");
         assert_eq!(identity["alliancePartner"], false);
 

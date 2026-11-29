@@ -34,6 +34,7 @@ ItemDelegate {
             id: art
             x: root.artGutter; y: root.artGutter; width: root.artWidth; height: root.artHeight
             artwork: DesktopTokens.artworkUrl(root.game, false)
+            fallbackArtwork: DesktopTokens.posterFallbackUrl(root.game)
             fallbackTitle: String(root.game && root.game.title || "")
             cornerRadius: 12
             scrimStart: root.cardLifted || root.showPlay ? 0.3 : 1
@@ -76,14 +77,6 @@ ItemDelegate {
             Text { width: parent.width; text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game"); color: DesktopTokens.textHigh; elide: Text.ElideRight; font.family: DesktopTokens.bodyFont; font.pixelSize: 12; font.weight: Font.Bold }
             Text { width: parent.width; text: root.game && root.game.price ? String(root.game.price) : qsTr("Available"); color: DesktopTokens.textMuted; elide: Text.ElideRight; font.family: DesktopTokens.monoFont; font.pixelSize: 10; font.weight: Font.DemiBold }
         }
-    }
-    DesktopGameLabelTip {
-        x: root.artGutter
-        y: root.artGutter
-        width: root.artWidth
-        height: root.artHeight
-        game: root.game
-        requested: root.hovered || (root.activeFocus && AppController.inputMode !== "pointer")
     }
     TapHandler {
         acceptedButtons: Qt.RightButton

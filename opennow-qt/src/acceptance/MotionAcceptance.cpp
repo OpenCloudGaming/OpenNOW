@@ -404,15 +404,13 @@ void startMotionAcceptance(QQuickWindow *window, AppController *controller,
             // Queue the coalesced scale update immediately before a console
             // route destroys DesktopApp, without giving the event loop a turn.
             desktop->setWidth(desktop->width() - 1);
-            // Also queue focus from sign-in, palette and guide transitions in
+            // Also queue focus from sign-in and palette transitions in
             // this same event turn. Those requests must die with this surface,
             // without calling methods on its destroyed QML wrapper.
             controller->navigate(QStringLiteral("sign-in"));
             controller->navigate(QStringLiteral("home"));
             desktop->setProperty("commandOpen", true);
             desktop->setProperty("commandOpen", false);
-            controller->showOverlay(QStringLiteral("desktop-icon-guide"));
-            controller->showOverlay(QString{});
             controller->navigate(QStringLiteral("media"));
             if (!require(!find("desktopApp"), "console route retained the desktop instance")) return;
         }

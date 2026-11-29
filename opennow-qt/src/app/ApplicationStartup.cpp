@@ -9,6 +9,7 @@
 #include "core/CoreClient.h"
 #include "input/InputModeTracker.h"
 #include "input/SonySnapshotWire.h"
+#include "input/WindowWheelRegion.h"
 #include "localization/Localization.h"
 #include "streaming/rendering/LinuxVulkanGraphics.h"
 #include "streaming/rendering/HdrOutput.h"
@@ -343,6 +344,7 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     });
     qmlRegisterType<HdrChromeEffect>("OpenNOW", 1, 0, "HdrChromeEffect");
     qmlRegisterType<WindowTheme>("OpenNOW", 1, 0, "WindowTheme");
+    qmlRegisterType<WindowWheelRegion>("OpenNOW", 1, 0, "WindowWheelRegion");
     qmlRegisterType<QTimer>("OpenNOW", 1, 0, "NativeTimer");
     qmlRegisterUncreatableType<MacAwdlController>("OpenNOW", 1, 0, "MacAwdlController",
                                                 u"Use the application-owned MacAwdl instance"_s);

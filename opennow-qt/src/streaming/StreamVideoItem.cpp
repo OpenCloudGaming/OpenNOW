@@ -86,7 +86,8 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
     connect(this, &QQuickItem::visibleChanged, this, &StreamVideoItem::updateSwapGate,
             Qt::UniqueConnection);
     if (s_nativeRuntime) {
-        m_relativeMouse = m_usesMacPointerCapture ? m_macPointerLockEnabled
+        m_serverCursorComposited = s_nativeRuntime->serverCursorComposited();
+        m_relativeMouse = m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
                                                 : s_nativeRuntime->defaultRelativeMouse();
         m_decodedVideoSize = s_nativeRuntime->decodedDisplaySize();
         refreshVideoSize();
@@ -96,10 +97,10 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
             m_decodedVideoSize = size;
             refreshVideoSize();
         });
-        m_serverCursorComposited = s_nativeRuntime->serverCursorComposited();
         connect(s_nativeRuntime, &NativeStreamRuntime::cursorCaptureChanged, this,
                 [this](bool composited) {
             m_serverCursorComposited = composited;
+            if (m_usesMacPointerCapture) setRelativeMouse(macRelativeMouseForRemoteCursor());
             updateLocalCursor();
         });
         connect(s_nativeRuntime, &NativeStreamRuntime::cursorStateReset,
