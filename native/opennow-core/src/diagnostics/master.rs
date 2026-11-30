@@ -37,6 +37,33 @@ impl Stamp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutputStamp {
+    metadata: Stamp,
+    tail: [u8; ANCHOR_BYTES],
+}
+
+impl OutputStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let metadata = Stamp::read(file.metadata()?)?;
+        // A same-size edit can share our last write's timestamp on Linux.
+        // Validate the header and the end of the generated log with fixed-size reads.
+        let mut header = [0; HEADER.len()];
+        file.read_exact(&mut header)?;
+        if header != *HEADER.as_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "master log header changed",
+            ));
+        }
+        let mut tail = [0; ANCHOR_BYTES];
+        file.seek(SeekFrom::End(-(ANCHOR_BYTES as i64)))?;
+        file.read_exact(&mut tail)?;
+        Ok(Self { metadata, tail })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Cursor {
     stamp: Option<Stamp>,
@@ -154,14 +181,14 @@ struct Trace {
 #[derive(Default)]
 pub(super) struct MasterLog {
     cursors: Vec<Cursor>,
-    output: Option<Stamp>,
+    output: Option<OutputStamp>,
     latest_timestamp: Option<i64>,
 }
 
 impl MasterLog {
     pub(super) fn refresh(&mut self, directory: &Path) -> io::Result<PathBuf> {
         let path = directory.join("master.log");
-        let output = path.metadata().and_then(Stamp::read).ok();
+        let output = OutputStamp::read(&path).ok();
         let mut sources: Vec<_> = SOURCES
             .iter()
             .map(|(name, area, archived)| Source::open(&directory.join(name), area, *archived))
@@ -218,7 +245,7 @@ impl MasterLog {
             if !append {
                 fs::rename(&temporary, &path)?;
             }
-            self.output = Some(Stamp::read(path.metadata()?)?);
+            self.output = Some(OutputStamp::read(&path)?);
             self.latest_timestamp = traces.last().and_then(|trace| trace.timestamp);
         }
         self.cursors = cursors;

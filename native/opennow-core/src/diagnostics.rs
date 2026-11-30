@@ -803,7 +803,20 @@ mod tests {
         assert!(!contents.contains("original"));
         assert!(contents.contains("2 [core] longer replacement"));
 
-        fs::write(&master, "x".repeat(contents.len())).unwrap();
+        let modified = fs::metadata(&master).unwrap().modified().unwrap();
+        let last_line_start = contents.trim_end_matches('\n').rfind('\n').unwrap() + 1;
+        let edited = format!(
+            "{}{}",
+            &contents[..last_line_start],
+            "x".repeat(contents.len() - last_line_start)
+        );
+        fs::write(&master, edited).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&master)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         service.refresh_master_log().unwrap();
         assert_eq!(fs::read_to_string(master).unwrap(), contents);
     }
