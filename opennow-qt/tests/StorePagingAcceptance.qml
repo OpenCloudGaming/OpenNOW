@@ -1,25 +1,25 @@
 import QtQuick
 import OpenNOW
+import OpenNOW.Acceptance 1.0
 
 QtObject {
+    property QtObject productionBoundary: null
     property Component paletteComponent: Component { DesktopCommandPalette {} }
     property Component hostComponent: Component { Item {} }
     property Component shellComponent: Component { DesktopShell {} }
     property Component cardComponent: Component { DesktopStoreCard {} }
     property Component shelfComponent: Component { DesktopStoreShelf {} }
-    property QtObject client: QtObject {
+    property Component homeComponent: Component { DesktopHomeScreen {} }
+    property AcceptanceCoreClient client: AcceptanceCoreClient {
         property string state: "ready"
         property string lastError: ""
         property int sequence: 0
         property var requests: []
-        signal responseReceived(string requestId, var result)
-        signal requestFailed(string requestId, string code, string message)
-        signal eventReceived(string name, var payload)
         function markUiReady() {}
         function logShellDiagnostic(message) {} // No filesystem writes from the isolated mock.
         function request(method, params, timeout) {
             const id = "store-test-" + (++sequence)
-            requests.push({id:id, method:method, params:params})
+            requests.push({id:id, method:method, params:params, timeout:timeout})
             return id
         }
         function cancel(id) { requestFailed(id, "cancelled", "Cancelled"); return true }
@@ -41,6 +41,19 @@ QtObject {
         return {games:games, totalCount:2500, nextCursor:cursor, hasNextPage:more}
     }
     function run(screen, status, retry, emptyStatus) {
+        function preservesJsonArrays(boundary) {
+            let preserved = false
+            function observeResponse(id, result) {
+                if (id === "verify-json-boundary") preserved = Array.isArray(result.games)
+            }
+            boundary.responseReceived.connect(observeResponse)
+            boundary.responseReceived("verify-json-boundary", {games:[game("boundary")]})
+            boundary.responseReceived.disconnect(observeResponse)
+            return preserved
+        }
+        check(productionBoundary !== null && preservesJsonArrays(productionBoundary),
+            "CoreClient's JSON response did not preserve arrays")
+        check(preservesJsonArrays(client), "the mock did not preserve CoreClient's JSON array response boundary")
         const artworkSources = []
         for (let i = 0; i < 6; ++i) {
             const source = "https://artwork.test/" + i
@@ -60,10 +73,54 @@ QtObject {
         ShellStore.releaseArtwork(artworkSources[0])
         check(ShellStore.artworkInterests[artworkSources[0]] === 1, "shared artwork interest lost")
         for (const source of artworkSources) ShellStore.releaseArtwork(source)
+        client.responseReceived(client.requests[beforeArtwork + 1].id, {status:"pending"})
         const afterArtwork = client.requests.length
         ShellStore.retryVisibleArtwork(Date.now() + 3600000)
         check(client.requests.length === afterArtwork && Object.keys(ShellStore.artworkRetrySources).length === 0,
             "hidden artwork kept retrying")
+        const queued = ["one", "two", "hidden", "four"].map(label => "https://artwork.test/startup-" + label)
+        for (const source of queued) {
+            ShellStore.retainArtwork(source)
+            ShellStore.requestArtwork(source)
+        }
+        check(client.requests.length === afterArtwork + 2,
+            "the startup cover burst consumed more than two background RPC slots")
+        check(client.requests[afterArtwork].timeout >= 8000,
+            "a disk-cache lookup would expire during ordinary startup work")
+        ShellStore.releaseArtwork(queued[2])
+        client.requestFailed(client.requests[afterArtwork].id, "deadline_exceeded", "Core request timed out")
+        const timeout = ShellStore.artworkRetrySources[queued[0]]
+        check(timeout?.reason === "deadline_exceeded" && timeout.nextAt <= Date.now() + 1500,
+            "a transport timeout backed off like an artwork download failure")
+        ShellStore.retryVisibleArtwork(Date.now())
+        check(client.requests.length === afterArtwork + 3 && client.requests[afterArtwork + 2].params.sourceUrl === queued[3],
+            "a freed artwork slot did not advance to the next visible cover")
+        for (const source of [queued[0], queued[1], queued[3]]) ShellStore.releaseArtwork(source)
+        client.responseReceived(client.requests[afterArtwork + 1].id, {status:"pending"})
+        client.responseReceived(client.requests[afterArtwork + 2].id, {status:"pending"})
+        ShellStore.retryVisibleArtwork(Date.now() + 3600000)
+        const pendingSource = "https://artwork.test/pending"
+        ShellStore.retainArtwork(pendingSource)
+        const initial = ShellStore.requestArtwork(pendingSource)
+        client.responseReceived(initial, {status:"pending"})
+        check(ShellStore.requestArtwork(pendingSource) === "", "queued artwork requested again")
+        ShellStore.retryVisibleArtwork(Date.now() + 16000)
+        const recovery = client.requests[client.requests.length - 1]
+        check(recovery.id !== initial && recovery.params.sourceUrl === pendingSource,
+            "a missed artwork completion did not trigger a lookup")
+        const file = String(ArtworkEvictionUrls.recovered)
+        ShellStore.acceptArtworkResult({sourceUrl:pendingSource, cached:true, artworkUrl:file, revision:"old"})
+        client.responseReceived(recovery.id, {status:"pending"})
+        check(!ShellStore.artworkPending[pendingSource] && ShellStore.artworkUrl(pendingSource) === file,
+            "an early artwork event was overwritten by its pending response")
+        ShellStore.reportArtworkLoad(pendingSource, file, true)
+        ShellStore.retryVisibleArtwork(Date.now())
+        const repair = client.requests[client.requests.length - 1]
+        check(repair.id !== recovery.id && repair.params.rejectedRevision === "old",
+            "a decoder rejection did not request repair of the exact cached revision")
+        client.responseReceived(repair.id, {cached:true, artworkUrl:file, revision:"new"})
+        ShellStore.reportArtworkLoad(pendingSource, file, false)
+        ShellStore.releaseArtwork(pendingSource)
         check(screen.catalogPrice(game("unpriced")) === "", "invented Available price label")
         for (const store of ["STEAM", "EPIC", "XBOX", "UPLAY", "EA_APP", "GOG", "BATTLENET", "GAIJIN", "NVIDIA"])
             check(DesktopTokens.storeIconUrl(store).endsWith(".svg"), "missing store icon " + store)
@@ -74,9 +131,18 @@ QtObject {
         const first = ShellStore.storeRequestId
         check(client.requests.find(r => r.id === first).params.limit === 40, "unbounded page requested")
         check(client.requests.find(r => r.id === first).method === "catalog.store.local", "Store did not use its local index")
+        const storeSkeleton = namedChild(screen, "storeLoadingSkeleton")
+        check(storeSkeleton && storeSkeleton.awaitingGames && storeSkeleton.height > 0,
+            "the initial Store load has no poster skeleton")
         client.responseReceived(first, page([game("a"),game("b")], "cursor-one", true))
-        check(ShellStore.storeGames.length === 2 && !ShellStore.storeLoading && ShellStore.storeHasMore, "Store automatically continued instead of waiting for demand")
+        check(!storeSkeleton.awaitingGames && storeSkeleton.height === 0, "the Store kept its skeleton after results")
+        check(ShellStore.storeGames.length === 2 && !ShellStore.storeLoading && ShellStore.storeHasMore,
+            "Store automatically continued instead of waiting for demand (games=" + ShellStore.storeGames.length
+            + ", loading=" + ShellStore.storeLoading + ", more=" + ShellStore.storeHasMore
+            + ", error=" + ShellStore.storeError + ")")
         check(status.text.indexOf("2") >= 0, "progress not visible")
+        const retainedShelf = namedChild(screen, "storeShelf-new")
+        check(retainedShelf !== null, "the first Store shelf was not created")
         ShellStore.requestStorePage()
         const second = ShellStore.storeRequestId
         check(client.requests.find(r => r.id === second).params.cursor === "cursor-one", "cursor not forwarded")
@@ -87,6 +153,8 @@ QtObject {
         check(client.requests.find(r => r.id === retryId).params.cursor === "cursor-one", "retry skipped failed page")
         client.responseReceived(retryId, page([game("b"),game("c")], "cursor-two", true))
         check(ShellStore.storeGames.length === 3, "overlapping pages not deduplicated")
+        check(namedChild(screen, "storeShelf-new") === retainedShelf,
+            "appending a catalog page destroyed an existing shelf and its interaction state")
         ShellStore.requestStorePage()
         client.responseReceived(ShellStore.storeRequestId, page([], "", false))
         check(!ShellStore.storeHasMore && !ShellStore.storeLoading && ShellStore.storeGames.length === 3, "final page did not settle")
@@ -241,15 +309,10 @@ QtObject {
         check(heading.width > 0 && heading.x + heading.width <= searchField.x
             && searchField.x + searchField.width <= resumeButton.x,
             "header did not adapt to a narrower viewport")
-        const playtime = namedChild(shell, "desktopRemainingPlaytime")
-        const originalSubscription = ShellStore.subscription
-        ShellStore.subscription = {membershipTier:"PERFORMANCE", isUnlimited:false, remainingHours:42.25}
-        check(playtime.text === "42.3 H PLAYTIME LEFT", "remaining playtime was not shown: " + playtime.text)
-        ShellStore.subscription = {membershipTier:"PERFORMANCE", isUnlimited:false, remainingHours:null}
-        check(playtime.text === "", "unknown remaining playtime was shown")
-        ShellStore.subscription = {membershipTier:"ULTIMATE", isUnlimited:true, remainingHours:12}
-        check(playtime.text === "", "unlimited subscription showed a playtime budget")
-        ShellStore.subscription = originalSubscription
+        check(namedChild(shell, "desktopRemainingPlaytime") === null, "the removed status footer is still present")
+        shell.route = "settings-stream"
+        check(!namedChild(shell, "desktopBackdrop").visible, "Settings still displays game artwork")
+        shell.route = "home"
         const sidebar = namedChild(shell, "desktopSidebar")
         const railScrim = namedChild(shell, "desktopRailScrim")
         check(!railScrim.visible, "pinned sidebar covered the page with a dismissal scrim")
@@ -275,6 +338,13 @@ QtObject {
                 const longGame = game("layout")
                 longGame.title = "A much longer game title: Complete Ultimate Edition"
                 const card = cardComponent.createObject(screen, {game:longGame, owned:true})
+                const originalMode = AppController.inputMode
+                AppController.inputMode = "pointer"
+                card.selected = true
+                check(!card.highlighted, "Store highlighted the last selected card outside its pointer target")
+                AppController.inputMode = "keyboard"
+                check(card.highlighted, "Store lost keyboard focus styling")
+                AppController.inputMode = originalMode
                 const title = namedChild(card, "storeCardTitle")
                 const metadata = namedChild(card, "storeCardMetadata")
                 check(title.color.toString() === Theme.label.toString(), "Store caption ignores theme")
@@ -288,6 +358,8 @@ QtObject {
         DesktopTokens.uiScale = originalScale
 
         const shelf = shelfComponent.createObject(screen, {width:600,materialized:false,categoryId:"shelf:0:0",totalCount:90})
+        const unloadedShelfHeight = shelf.height
+        check(shelf.awaitingGames && unloadedShelfHeight > 0, "offscreen shelf collapsed before its games loaded")
         const hiddenRequestCount = client.requests.length
         shelf.requestVisible()
         check(client.requests.length === hiddenRequestCount, "offscreen shelf requested games")
@@ -302,6 +374,8 @@ QtObject {
         shelf.materialized = true
         shelf.requestVisible()
         client.responseReceived(shelf.requestId, {games:[ranked]})
+        check(!shelf.awaitingGames && shelf.height === unloadedShelfHeight,
+            "loading a shelf changed its reserved height")
         const loadedShelfRequests = client.requests.length
         shelf.materialized = false
         check(shelf.localGames.length === 0, "hidden shelf retained visual model")
@@ -324,6 +398,77 @@ QtObject {
         shelf.games = [ranked]
         check(shelf.tileWidth < 160, "short final row stretched its posters")
         shelf.destroy()
+
+        // A pinned/scaled sidebar can leave fewer than five posters' worth of
+        // room. Rows and keyboard navigation must use the same visible bounds.
+        const originalLibrary = ShellStore.catalogGames
+        const originalCatalogState = ShellStore.catalogState
+        const homeGames = []
+        for (let i = 0; i < 14; ++i) homeGames.push(Object.assign(game("home-" + i), {lastPlayed:"2026-09-07T18:49:52Z"}))
+        ShellStore.catalogGames = []
+        ShellStore.catalogState = "loading"
+        const homeHost = hostComponent.createObject(screen, {width:600,height:500})
+        const home = homeComponent.createObject(homeHost, {active:false})
+        check(home !== null, "the Home navigation fixture did not load")
+        check(home.catalogLoading, "Home did not show its initial loading state")
+        ShellStore.catalogGames = homeGames
+        check(!home.catalogLoading, "Home kept its skeleton after the first library page")
+        check(home.homeTileWidth * home.homeTileCount + home.railGap * (home.homeTileCount - 1)
+            <= home.railInnerWidth, "Home forced clipped posters into a narrow content column")
+        home.setSelection(1, 0)
+        for (let i = 0; i < 20; ++i) home.moveHorizontal(1)
+        check(home.focusIndex === home.homeTileCount - 1,
+            "Home keyboard navigation moved to a card that was not displayed")
+        homeHost.width = 380
+        check(home.focusIndex < home.homeTileCount,
+            "shrinking Home left keyboard selection beyond the visible cards")
+        check(home.libraryGames.length > 0
+            && home.libraryGames.every(game => !home.jumpGames.some(recent => recent.id === game.id)),
+            "Home did not fill its library shelf with games outside the visible recent row")
+        home.moveVertical(1)
+        check(home.focusZone === 3, "Home navigation skipped the library shelf")
+        homeHost.width = 300
+        const owner = ShellStore.catalogOwnerState
+        ShellStore.ensureNewlyAdded()
+        const rotation = owner.newlyAddedRequestId
+        check(client.requests.find(r => r.id === rotation).params.section === "newlyAdded",
+            "Home did not request the weekly game feed")
+        const editions = [game("weekly-a"), game("weekly-b")]
+        client.responseReceived(rotation, {section:"newlyAdded",items:editions})
+        const weekly = namedChild(home, "desktopHomeNewGames")
+        check(weekly.visible && weekly.slideGame.id === editions[0].id, "Home did not render the weekly feed")
+        const actions = namedChild(weekly, "heroActions")
+        const pager = namedChild(weekly, "heroPager")
+        actions.forceLayout()
+        check(pager.y - actions.y - actions.height >= DesktopTokens.px(12),
+            "the compact hero did not leave space between its actions and progress indicators")
+        weekly.slideProgress = 0.5
+        weekly.nextSlide()
+        check(weekly.slideGame.id === editions[1].id && weekly.slideProgress === 0,
+            "Home did not advance the weekly hero and reset progress")
+        weekly.nextSlide()
+        check(weekly.slideGame.id === editions[0].id, "the weekly hero did not wrap")
+        home.destroy()
+        homeHost.destroy()
+        ShellStore.catalogGames = originalLibrary
+        ShellStore.catalogState = originalCatalogState
+
+        const hero = "https://img.nvidiagrid.net/apps/game/TV_BANNER_1.jpg;f=jpg;w=900"
+        const poster = "https://img.nvidiagrid.net/apps/game/GAME_BOX_ART_1.jpg;f=jpg;w=900"
+        check(DesktopTokens.artworkUrl({imageUrl:hero, heroImageUrl:hero}, false) === ""
+            && DesktopTokens.artworkUrl({imageUrl:hero, heroImageUrl:hero}, true) === hero,
+            "legacy wide artwork was not kept out of the portrait crop")
+        check(DesktopTokens.posterFallbackUrl({imageUrl:hero}) === hero,
+            "legacy landscape artwork disappeared instead of serving as a fitted fallback")
+        check(DesktopTokens.posterFallbackUrl({imageUrl:"https://cdn.cloudflare.steamstatic.com/steam/apps/42/library_600x900_2x.jpg"})
+            .endsWith("/library_600x900.jpg"), "Steam has no standard-size cover fallback")
+        check(DesktopTokens.artworkUrl({imageUrl:poster, heroImageUrl:hero}, false) === poster,
+            "portrait box art was not selected")
+        const retina = DesktopTokens.artworkSourceSize(132, 198, 2)
+        const resized = DesktopTokens.artworkSourceSize(136, 202, 2)
+        check(retina.width >= 264 && retina.height >= 396
+            && resized.width === retina.width && resized.height === retina.height,
+            "posters did not account for Retina pixels or re-decoded during a small resize")
 
         // An account switch cancels both channels, and late results cannot leak.
         ShellStore.retryStore()
@@ -395,7 +540,8 @@ QtObject {
                 } else if (phase === 1) {
                     if (!state.evicted) return
                     card.destroy()
-                    card = component.createObject(state, {artwork:source, width:43, height:43, scrimStart:1})
+                    // Cross a source-size bucket so Qt cannot reuse the decoded texture.
+                    card = component.createObject(state, {artwork:source, width:95, height:95, scrimStart:1})
                     errorDeadline = Date.now() + 300
                     phase = 2
                 } else if (phase === 2) {
@@ -439,7 +585,8 @@ QtObject {
                     phase = 4
                 } else if (phase === 4) {
                     if (image.status !== Image.Ready) return
-                    check(String(image.source) === recovered, "reacquired artwork did not display the replacement PNG")
+                    check(String(image.source) === String(Qt.resolvedUrl(recovered)),
+                        "reacquired artwork did not display the replacement PNG")
                     check(!ShellStore.artworkRetrySources[source], "successful artwork kept retry work")
                     ShellStore.reportArtworkLoad(source, cached, true)
                     check(ShellStore.artworkUrl(source) === recovered, "stale image error invalidated recovered artwork")

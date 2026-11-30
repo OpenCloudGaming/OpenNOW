@@ -103,6 +103,20 @@ FocusScope {
         return result
     }
     readonly property var games: filteredGames()
+    readonly property bool waitingForGames: root.games.length === 0
+        && (root.activeFilter === "cloud-favorites" ? ShellStore.remoteFavoritesState === "loading"
+            : ShellStore.catalogInitialLoading)
+    readonly property var filters: [
+        {key:"all", label:qsTr("All"), count:root.countWhere(function(game) { return !root.isHiddenGame(game) })},
+        {key:"cloud-favorites", label:qsTr("GeForce NOW favorites"), count:ShellStore.remoteFavorites.length},
+        {key:"ready", label:qsTr("Available versions"), count:root.countWhere(root.isReady)},
+        {key:"rtx", label:"RTX", count:root.countWhere(root.hasRtx)},
+        {key:"controller", label:qsTr("Controller"), count:root.countWhere(root.hasController)},
+        {key:"steam", label:"Steam", count:root.countStore("steam")},
+        {key:"epic", label:"Epic", count:root.countStore("epic")},
+        {key:"gog", label:"GOG", count:root.countStore("gog")},
+        {key:"hidden", label:qsTr("Hidden"), count:root.countHidden()}
+    ]
     readonly property real tileScale: Math.max(0.75, Math.min(1.5, Number(ShellStore.settings.posterSizeScale || 1.05))) / 1.05
     readonly property int libraryColumns: Math.max(1, Math.floor((grid.width + 10) / (156 * tileScale)))
     readonly property int libraryCellW: Math.max(1, Math.floor(grid.width / libraryColumns))
@@ -210,21 +224,15 @@ FocusScope {
         width: parent.width - 48
         spacing: 8
         Repeater {
-            model: [
-                {key:"all", label:qsTr("All"), count:root.countWhere(function(game) { return !root.isHiddenGame(game) })},
-                {key:"cloud-favorites", label:qsTr("GeForce NOW favorites"), count:ShellStore.remoteFavorites.length},
-                {key:"ready", label:qsTr("Available versions"), count:root.countWhere(root.isReady)},
-                {key:"rtx", label:"RTX", count:root.countWhere(root.hasRtx)},
-                {key:"controller", label:qsTr("Controller"), count:root.countWhere(root.hasController)},
-                {key:"steam", label:"Steam", count:root.countStore("steam")},
-                {key:"epic", label:"Epic", count:root.countStore("epic")},
-                {key:"gog", label:"GOG", count:root.countStore("gog")},
-                {key:"hidden", label:qsTr("Hidden"), count:root.countHidden()}
-            ]
+            // Count changes must update labels without destroying focused or
+            // hovered controls while the library refreshes.
+            model: root.filters.length
             delegate: Button {
                 id: filterButton
-                required property var modelData
-                visible: modelData.key !== "hidden" || root.countHidden() > 0
+                required property int index
+                readonly property var modelData: root.filters[index]
+                objectName: "libraryFilter-" + modelData.key
+                visible: modelData.key !== "hidden" || modelData.count > 0
                 height: 40
                 implicitHeight: 40
                 implicitWidth: Math.max(84, chipRow.implicitWidth + 28)
@@ -281,47 +289,6 @@ FocusScope {
                 onClicked: root.activeFilter = modelData.key
             }
         }
-        Button {
-            objectName: "libraryIconGuide"
-            height: 40
-            implicitHeight: 40
-            implicitWidth: guideRow.implicitWidth + 28
-            padding: 0
-            focusPolicy: Qt.NoFocus
-            hoverEnabled: true
-            background: Rectangle {
-                radius: 11
-                color: parent.hovered ? "#0FFFFFFF" : "transparent"
-                border.width: 1
-                border.color: DesktopTokens.seam
-            }
-            contentItem: Item {
-                implicitWidth: guideRow.implicitWidth
-                implicitHeight: 40
-                Row {
-                    id: guideRow
-                    anchors.centerIn: parent
-                    spacing: 8
-                    Image {
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: !Theme.lightMode
-                        width: 14
-                        height: 14
-                        source: "qrc:/qt/qml/OpenNOW/res/icons/desktop-info.svg"
-                        sourceSize: Qt.size(32, 32)
-                    }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Icon guide")
-                        color: Theme.focus
-                        font.family: DesktopTokens.bodyFont
-                        font.pixelSize: 14
-                        font.weight: Font.Bold
-                    }
-                }
-            }
-            onClicked: AppController.showOverlay("desktop-icon-guide")
-        }
     }
     Text {
         id: libraryHint
@@ -351,6 +318,7 @@ FocusScope {
         model: root.games
         focus: true
         boundsBehavior: Flickable.StopAtBounds
+        Accessible.description: root.waitingForGames ? qsTr("Loading…") : ""
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         delegate: DesktopPoster {
             required property var modelData
@@ -374,11 +342,30 @@ FocusScope {
         }
     }
 
+    Item {
+        objectName: "libraryLoadingSkeleton"
+        anchors.fill: grid
+        clip: true
+        visible: root.waitingForGames
+
+        Repeater {
+            model: root.waitingForGames ? root.libraryColumns * Math.min(4,
+                Math.ceil(Math.max(0, grid.height) / Math.max(1, root.libraryCellH))) : 0
+            DesktopPosterSkeleton {
+                required property int index
+                x: (index % root.libraryColumns) * root.libraryCellW + 6
+                y: Math.floor(index / root.libraryColumns) * root.libraryCellH + 6
+                width: Math.max(1, root.libraryCellW - 12)
+                height: Math.max(1, root.libraryCellH - 12)
+            }
+        }
+    }
+
     Column {
         anchors.centerIn: grid
         width: Math.min(grid.width - 48, 460)
         spacing: 12
-        visible: root.games.length === 0
+        visible: root.games.length === 0 && !root.waitingForGames
         Text {
             width: parent.width
             text: root.collection ? qsTr("No games in this view") : qsTr("No games found")
@@ -444,7 +431,6 @@ FocusScope {
                 width: parent.width; height: 36; radius: 9
                 color: playHover.hovered ? "#FFFFFF" : "#F2FFFFFF"
                 Text { x: 12; anchors.verticalCenter: parent.verticalCenter; text: "▶  " + qsTr("Play"); color: "#0B0F1A"; font.family: DesktopTokens.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Black }
-                KeyboardGlyph { anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; shortcut: "Enter"; keySize: 20; ink: "#0B0F1A"; Accessible.name: qsTr("Enter") }
                 HoverHandler { id: playHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: root.activateContext("play") }
             }

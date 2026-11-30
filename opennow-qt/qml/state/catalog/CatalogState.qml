@@ -16,6 +16,7 @@ QtObject {
     property int catalogTotalCount: 0
     property string catalogState: "idle"
     readonly property bool catalogBusy: catalogState === "loading" || catalogState === "refreshing"
+    readonly property bool catalogInitialLoading: catalogGames.length === 0 && (catalogState === "idle" || catalogBusy)
     property string catalogSource: "public"
     property string catalogRequestId: ""
     property bool catalogComplete: false
@@ -407,6 +408,8 @@ QtObject {
     property bool storeLastPageCached: false
     property string storeRequestId: ""
     readonly property bool storeLoading: storeRequestId !== "" || storePageTimer.running
+    readonly property bool storeInitialLoading: storeGames.length === 0
+        && (storeState === "idle" || storeState === "loading" || storeState === "refreshing")
     property Timer storePageTimer: Timer {
         interval: root.storeLastPageCached ? 1 : 75
         onTriggered: root.requestStorePage()
@@ -419,6 +422,34 @@ QtObject {
     property var storeFilterGroups: []
     property var storeShelfCache: []
     property int storeShelfEpoch: 0
+
+    property var newlyAddedGames: []
+    property string newlyAddedRequestId: ""
+    property double newlyAddedFetchedAt: 0
+
+    function ensureNewlyAdded() {
+        if (!ready || !signedIn || newlyAddedRequestId !== ""
+                || (newlyAddedFetchedAt && Date.now() - newlyAddedFetchedAt < 15 * 60 * 1000))
+            return
+        newlyAddedRequestId = coreClient.request("catalog.store.presentation", {section:"newlyAdded"}, 30000)
+    }
+
+    property Connections newlyAddedResponses: Connections {
+        target: root.coreClient
+        function onResponseReceived(id, result) {
+            if (id === "" || id !== root.newlyAddedRequestId)
+                return
+            root.newlyAddedRequestId = ""
+            if (result.section === "newlyAdded") {
+                root.newlyAddedGames = result.items || []
+                root.newlyAddedFetchedAt = Date.now()
+            }
+        }
+        function onRequestFailed(id, code, message) {
+            if (id === root.newlyAddedRequestId)
+                root.newlyAddedRequestId = ""
+        }
+    }
 
     function cachedStoreShelf(category, limit) {
         const entries = storeShelfCache.slice()
@@ -683,6 +714,12 @@ QtObject {
     }
 
     function reloadStoreForSession() {
+        const homeRequest = newlyAddedRequestId
+        newlyAddedRequestId = ""
+        if (homeRequest)
+            coreClient.cancel(homeRequest)
+        newlyAddedGames = []
+        newlyAddedFetchedAt = 0
         resetStoreShelves()
         cancelStoreRequests()
         storeBrowseCache = null

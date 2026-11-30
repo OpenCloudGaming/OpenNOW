@@ -94,6 +94,7 @@ struct DownloadJob {
 struct CachedObject {
     file_url: String,
     file_path: String,
+    revision: String,
 }
 
 enum ScheduleResult {
@@ -185,13 +186,14 @@ impl ArtworkCache {
             self.state.limits.allow_private_network,
         )?;
         let key = cache_key(&source_url);
-        if let Some(cached) = self.state.lookup(&key) {
+        if let Some(cached) = self.state.lookup(&key, params["rejectedRevision"].as_str()) {
             return Ok(json!({
                 "version":CACHE_VERSION,
                 "status":"ready",
                 "sourceUrl":source_url,
                 "artworkUrl":cached.file_url,
                 "filePath":cached.file_path,
+                "revision":cached.revision,
                 "cached":true
             }));
         }
@@ -308,7 +310,7 @@ impl SharedState {
                         extension,
                         size_bytes: metadata.len(),
                         last_access_ms: previous
-                            .map(|entry| entry.last_access_ms)
+                            .map(|entry| entry.last_access_ms.max(modified_ms(&metadata)))
                             .unwrap_or_else(|| modified_ms(&metadata)),
                     },
                 );
@@ -320,19 +322,28 @@ impl SharedState {
         self.persist_locked(&mut index_state);
     }
 
-    fn lookup(&self, key: &str) -> Option<CachedObject> {
+    fn lookup(&self, key: &str, rejected_revision: Option<&str>) -> Option<CachedObject> {
         let objects_dir = self.objects_dir.as_ref()?;
         let mut index_state = self.index.lock().expect("artwork index poisoned");
         let entry = index_state.index.entries.get(key)?.clone();
         let path = objects_dir.join(object_name(key, &entry.extension));
-        let metadata = fs::metadata(&path).ok();
-        if !metadata.as_ref().is_some_and(|value| {
+        let metadata = fs::metadata(&path).ok().filter(|value| {
             value.is_file()
                 && value.len() == entry.size_bytes
                 && value.len() <= self.limits.max_object_bytes
-        }) {
+        });
+        let Some(metadata) = metadata else {
             index_state.index.entries.remove(key);
             index_state.dirty = true;
+            return None;
+        };
+        let revision = object_revision(&metadata);
+        if rejected_revision.is_some_and(|rejected| rejected == revision) {
+            // An image decoder rejected this exact file. A late error for an
+            // older revision must not invalidate a replacement already on disk.
+            index_state.index.entries.remove(key);
+            index_state.dirty = true;
+            let _ = fs::remove_file(&path);
             return None;
         }
         if let Some(entry) = index_state.index.entries.get_mut(key) {
@@ -345,6 +356,7 @@ impl SharedState {
         Some(CachedObject {
             file_url: Url::from_file_path(&path).ok()?.to_string(),
             file_path: path.to_string_lossy().into_owned(),
+            revision,
         })
     }
 
@@ -364,6 +376,7 @@ impl SharedState {
             return Err(io::Error::other("cache limit could not be enforced"));
         }
         let path = objects_dir.join(object_name(key, extension));
+        let revision = object_revision(&fs::metadata(temporary)?);
         fs::rename(temporary, &path)?;
         index_state.index.entries.insert(
             key.to_owned(),
@@ -374,12 +387,17 @@ impl SharedState {
             },
         );
         index_state.dirty = true;
-        self.persist_locked(&mut index_state);
+        // Objects are durable already. Startup reconciles the index against
+        // files, so a burst of downloads need not fsync the whole index per hit.
+        if index_state.last_flush.elapsed() >= INDEX_FLUSH_INTERVAL {
+            self.persist_locked(&mut index_state);
+        }
         Ok(CachedObject {
             file_url: Url::from_file_path(&path)
                 .map_err(|_| io::Error::other("cache path is not a file URL"))?
                 .to_string(),
             file_path: path.to_string_lossy().into_owned(),
+            revision,
         })
     }
 
@@ -444,11 +462,19 @@ fn worker_loop(state: Arc<SharedState>, receiver: Arc<Mutex<mpsc::Receiver<Downl
                     "sourceUrl":job.source_url,
                     "artworkUrl":cached.file_url,
                     "filePath":cached.file_path,
+                    "revision":cached.revision,
                     "cached":true
                 })
             }
             Err(reason) => {
                 state.record_failure(&job.key);
+                let host = url::Url::parse(&job.source_url).ok();
+                let source = match host.as_ref().and_then(|url| url.host_str()) {
+                    Some("img.nvidiagrid.net") => "nvidia",
+                    Some("cdn.cloudflare.steamstatic.com") => "steam",
+                    _ => "other",
+                };
+                eprintln!("artwork: source={source} outcome={reason}");
                 json!({
                     "version":CACHE_VERSION,
                     "sourceUrl":job.source_url,
@@ -481,7 +507,13 @@ fn download(state: &SharedState, job: &DownloadJob) -> Result<CachedObject, &'st
         .send()
         .map_err(|_| "network-error")?;
     if !response.status().is_success() {
-        return Err("http-error");
+        return Err(match response.status().as_u16() {
+            403 => "http-forbidden",
+            404 => "http-not-found",
+            429 => "http-rate-limited",
+            500..=599 => "http-upstream-error",
+            _ => "http-error",
+        });
     }
     if validate_response_url(response.url(), state.limits.allow_private_network).is_err() {
         return Err("unsafe-redirect");
@@ -772,6 +804,15 @@ fn prune_to_limits(
         && entries.saturating_add(incoming_entries) <= state.limits.max_entries
 }
 
+fn object_revision(metadata: &fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    format!("{}-{}", modified.as_nanos(), metadata.len())
+}
+
 fn modified_ms(metadata: &fs::Metadata) -> u64 {
     metadata
         .modified()
@@ -953,6 +994,33 @@ mod tests {
     }
 
     #[test]
+    fn rejected_revision_is_replaced_without_evicting_the_replacement() {
+        let root = temporary_directory("rejected-revision");
+        let (source_url, requests) = serve_once(jpeg(128), "image/jpeg");
+        let objects_dir = root.join("artwork-cache/v1/objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let path = objects_dir.join(object_name(&cache_key(&source_url), "jpg"));
+        fs::write(&path, jpeg(64)).unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let cache = ArtworkCache::with_limits(&root, event_tx, test_limits(1024, 512));
+        let request = json!({"sourceUrl":source_url});
+        let hit = cache.resolve(&request, &json!({})).unwrap();
+        assert_eq!(hit["status"], "ready");
+        let rejected = json!({"sourceUrl":source_url, "rejectedRevision":hit["revision"]});
+        let pending = cache.resolve(&rejected, &json!({})).unwrap();
+        assert_eq!(pending["status"], "pending");
+        let repaired = wait_for_event(&event_rx)["payload"].clone();
+        assert_eq!(repaired["cached"], true);
+        assert_ne!(repaired["revision"], hit["revision"]);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 128);
+        let late = cache.resolve(&rejected, &json!({})).unwrap();
+        assert_eq!(late["revision"], repaired["revision"]);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        drop(cache);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn oversized_download_emits_safe_remote_fallback() {
         let root = temporary_directory("oversized");
         let (source_url, _) = serve_once(jpeg(256), "image/jpeg");
@@ -992,8 +1060,8 @@ mod tests {
             .resolve(&json!({"sourceUrl":second_url}), &json!({}))
             .unwrap();
         wait_for_event(&event_rx);
-        assert!(cache.state.lookup(&cache_key(&first_url)).is_none());
-        assert!(cache.state.lookup(&cache_key(&second_url)).is_some());
+        assert!(cache.state.lookup(&cache_key(&first_url), None).is_none());
+        assert!(cache.state.lookup(&cache_key(&second_url), None).is_some());
         let index = cache.state.index.lock().unwrap();
         assert_eq!(index.index.entries.len(), 1);
         assert!(

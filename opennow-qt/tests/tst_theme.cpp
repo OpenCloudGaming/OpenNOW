@@ -15,6 +15,7 @@ public:
     Q_INVOKABLE QString artworkUrl(const QString &source) const { return source; }
     Q_INVOKABLE bool isFavorite(const QVariant &) const { return false; }
     Q_INVOKABLE bool isCloudFavorite(const QVariant &) const { return false; }
+    Q_INVOKABLE bool gameLockedByMembership(const QVariant &) const { return false; }
     Q_INVOKABLE QString selectedGameActionLabel() const { return QStringLiteral("Play"); }
     Q_INVOKABLE QString readinessNotice(const QVariant &) const { return {}; }
     Q_INVOKABLE QString source(const QString &text, int) const { return text; }
@@ -31,6 +32,7 @@ class ThemeTestSetup final : public QObject
 public slots:
     void applicationAvailable()
     {
+        qputenv("QT_QUICK_CONTROLS_STYLE", "Basic");
         const auto source = QStringLiteral(OPENNOW_QML_SOURCE_DIR);
         QFontDatabase::addApplicationFont(source + "/../res/fonts/Nunito-Variable.ttf");
         QFontDatabase::addApplicationFont(source + "/../res/fonts/IBMPlexMono-Medium.ttf");
@@ -38,7 +40,8 @@ public slots:
         qmlRegisterType(QUrl::fromLocalFile(source + "/state/settings/SettingsState.qml"), "OpenNOW.ThemeTests", 1, 0, "SettingsState");
         for (const auto &entry : {std::pair{"Theme", "theme/Theme.qml"},
                                  {"DesktopTokens", "desktop/components/DesktopTokens.qml"},
-                                 {"InputPromptIcons", "components/InputPromptIcons.qml"}}) {
+                                 {"InputPromptIcons", "components/InputPromptIcons.qml"},
+                                 {"ConsoleStores", "components/ConsoleStores.qml"}}) {
             qmlRegisterSingletonType(QUrl::fromLocalFile(source + "/" + entry.second), "OpenNOW", 1, 0, entry.first);
         }
         for (const auto &entry : {std::pair{"DesktopSessionStarting", "desktop/stream/DesktopSessionStarting.qml"},
@@ -68,6 +71,7 @@ public slots:
         m_shell.insert("activeSession", QVariantMap{{"queuePosition", 21}});
         m_shell.insert("streamer", QVariantMap{});
         m_shell.insert("subscription", QVariantMap{});
+        m_shell.insert("remainingPlaytimeHours", QVariant::fromValue(static_cast<QObject *>(nullptr)));
         m_shell.insert("authSession", QVariantMap{});
         m_shell.insert("socialCapabilities", QVariantMap{});
         m_shell.insert("regions", QVariantList{});

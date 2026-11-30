@@ -37,7 +37,7 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        color: "#A6000000"
+        color: "#D9000000"
         opacity: reveal.progress
         TapHandler { onTapped: root.cancelRequested() }
     }
@@ -50,7 +50,7 @@ FocusScope {
         width: Math.min(520, root.width - 48)
         height: 268
         radius: 28
-        color: "#F50E1018"
+        color: "#0E1018"
         border.width: 1
         border.color: DesktopTokens.seam
 

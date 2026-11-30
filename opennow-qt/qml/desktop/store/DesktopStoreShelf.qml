@@ -14,13 +14,17 @@ Item {
     property bool materialized: true
     property string categoryId: ""
     property int totalCount: 0
+    property int placeholderCount: 0
     property var localGames: []
     property string requestId: ""
     property string loadError: ""
     property int loadedLimit: 0
     property int requestedLimit: 0
     readonly property var displayGames: categoryId ? localGames : games
-    readonly property bool empty: root.displayGames.length === 0 && root.loadError === ""
+    readonly property bool reserved: root.placeholderCount > 0 || (root.categoryId !== "" && root.totalCount > 0)
+    readonly property bool empty: !root.reserved && root.displayGames.length === 0 && root.loadError === ""
+    readonly property bool awaitingGames: root.reserved && root.displayGames.length === 0
+        && root.loadedLimit === 0 && root.loadError === ""
     visible: !root.empty
     function cancelRequest() {
         loadDelay.stop()
@@ -80,14 +84,17 @@ Item {
 
     readonly property int railGap: DesktopTokens.px(14)
     readonly property int columnCount: Math.max(1, Math.floor((width + railGap) / (DesktopTokens.libraryArtWidth + railGap)))
-    readonly property int tileCount: Math.max(1, Math.min(60, (root.categoryId ? root.totalCount : root.games.length) || 1, columnCount))
+    readonly property int tileCount: Math.max(1, Math.min(60, (root.placeholderCount
+        || (root.categoryId ? root.totalCount : root.games.length)) || 1, columnCount))
     // A short final page keeps the same poster size as a full row.
     readonly property int tileWidth: Math.max(DesktopTokens.libraryArtWidth, Math.floor((width - railGap * (columnCount - 1)) / columnCount))
     readonly property int tileHeight: Math.round(tileWidth * 198 / 132) + DesktopTokens.storeCardInfoHeight
 
-    height: root.empty ? 0 : DesktopTokens.px(31) + tileHeight
+    readonly property int headerHeight: root.title !== "" || root.eyebrow !== "" || root.showSeeAll ? DesktopTokens.px(31) : 0
+    height: root.empty ? 0 : headerHeight + tileHeight
 
     Row {
+        visible: root.headerHeight > 0
         x: 0
         y: 0
         width: Math.max(0, headerActions.visible ? headerActions.x - DesktopTokens.px(12) : parent.width)
@@ -147,9 +154,19 @@ Item {
     }
 
     Row {
-        y: DesktopTokens.px(31)
+        y: root.headerHeight
         width: parent.width
         spacing: root.railGap
+
+        Repeater {
+            model: root.materialized && root.awaitingGames ? root.tileCount : 0
+            DesktopPosterSkeleton {
+                width: root.tileWidth
+                height: root.tileHeight
+                captionHeight: DesktopTokens.storeCardInfoHeight
+                cornerRadius: DesktopTokens.px(12)
+            }
+        }
 
         Repeater {
             model: root.materialized ? Math.min(root.displayGames.length, root.tileCount) : 0
@@ -166,7 +183,6 @@ Item {
                 discount: String(itemGame && itemGame.storeDiscount || "")
                 owned: Boolean(itemGame && (itemGame.storeOwned || itemGame.isInLibrary))
                 freeToPlay: Boolean(itemGame && itemGame.storeFree)
-                fallbackColor: root.fallbackFor(itemGame, index)
                 onPointed: root.gamePointed(index)
                 onActivated: game => root.gameActivated(game)
             }
@@ -180,14 +196,4 @@ Item {
         color: DesktopTokens.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.monoSize
     }
 
-    function fallbackFor(game, index) {
-        const stores = game && game.availableStores || []
-        const name = stores.length ? String(stores[0]).toUpperCase() : ""
-        if (name.indexOf("EPIC") >= 0) return Theme.cartEpic
-        if (name.indexOf("UBISOFT") >= 0) return Theme.cartUbisoft
-        if (name.indexOf("XBOX") >= 0) return Theme.cartXbox
-        if (name.indexOf("GOG") >= 0) return Theme.cartGog
-        if (name.indexOf("BATTLE") >= 0) return Theme.cartBattlenet
-        return index % 2 ? Theme.cartSteam : Theme.glassStrong
-    }
 }

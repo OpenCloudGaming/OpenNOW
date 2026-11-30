@@ -71,7 +71,7 @@ jobs:
           commit: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}
       - name: Install Flatpak tools and SDK
         run: |
-          sudo apt-get update
+          sudo bash .github/scripts/update-ubuntu-apt.sh
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive -y flathub \

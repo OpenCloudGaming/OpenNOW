@@ -80,8 +80,8 @@ void appendCoreDiagnostics(const QList<QByteArray> &lines)
     }
 
     constexpr qint64 maximumLogBytes = 2 * 1024 * 1024;
-    const auto path = directory.filePath(u"native-streamer.log"_s);
-    const auto previousPath = directory.filePath(u"native-streamer.previous.log"_s);
+    const auto path = directory.filePath(u"core-process.log"_s);
+    const auto previousPath = directory.filePath(u"core-process.log.previous"_s);
     qsizetype incomingBytes = 0;
     for (const auto &line : lines) {
         incomingBytes += line.size() + 40;
