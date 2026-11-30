@@ -738,7 +738,8 @@ impl PipeWireSink {
                 config.sample_rate as usize * config.channels as usize * PIPEWIRE_LEAD_MS
                     / 1000
             ],
-            max_queued: config.sample_rate as usize * config.channels as usize
+            max_queued: config.sample_rate as usize
+                * config.channels as usize
                 * PIPEWIRE_MAX_QUEUED_MS
                 / 1000,
             trimming_since: None,
@@ -1556,12 +1557,21 @@ mod tests {
         assert_eq!(queued(&sink), 40);
         sink.max_queued = 32;
         let start = Instant::now();
-        sink.write(&[0.25; 4], &|| false).expect("backlog past the cap");
+        sink.write(&[0.25; 4], &|| false)
+            .expect("backlog past the cap");
         assert_eq!(queued(&sink), 40, "audio past the cap must be dropped");
-        assert!(start.elapsed() < Duration::from_millis(50), "dropping must not block");
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "dropping must not block"
+        );
         sink.max_queued = usize::MAX;
-        sink.write(&[0.25; 4], &|| false).expect("backlog above the lead");
-        assert_eq!(queued(&sink), 40, "dropping continues until the pipe is back at the lead");
+        sink.write(&[0.25; 4], &|| false)
+            .expect("backlog above the lead");
+        assert_eq!(
+            queued(&sink),
+            40,
+            "dropping continues until the pipe is back at the lead"
+        );
         std::thread::sleep(AUDIO_WRITE_TIMEOUT);
         assert!(
             matches!(
