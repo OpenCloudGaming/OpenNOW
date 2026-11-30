@@ -62,7 +62,7 @@ struct AppCore {
     settings: Mutex<SettingsStore>,
     gfn: Arc<GfnService>,
     streamer: StreamerService,
-    diagnostics: diagnostics::DiagnosticsService,
+    diagnostics: Arc<diagnostics::DiagnosticsService>,
     media: media::MediaService,
     updater: updater::UpdaterService,
     push: Mutex<push_registry::PushRegistry>,
@@ -139,8 +139,10 @@ fn run() -> Result<(), String> {
         ),
         gfn,
         streamer: StreamerService::new(),
-        diagnostics: diagnostics::DiagnosticsService::new(&data_dir)
-            .map_err(|error| format!("Could not initialize diagnostics: {error}"))?,
+        diagnostics: Arc::new(
+            diagnostics::DiagnosticsService::new(&data_dir)
+                .map_err(|error| format!("Could not initialize diagnostics: {error}"))?,
+        ),
         media: media::MediaService::new()
             .map_err(|error| format!("Could not initialize media library: {error}"))?,
         updater: updater::UpdaterService::new(&data_dir)
@@ -164,6 +166,19 @@ fn run() -> Result<(), String> {
         core.analytics.wipe();
         core.reports.clear_pending();
     }
+    let _master_log = core.diagnostics.watch_master_log().map_err(|error| {
+        eprintln!("diagnostics: could not start the combined log: {error}");
+    });
+    core.diagnostics.record(
+        "app",
+        "start",
+        format!(
+            "version={} os={} arch={}",
+            version::APPLICATION_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     let analytics_finished = core.analytics.start()?;
     reconcile_push(&core);
     let requests = Arc::new(requests::Requests::default());
@@ -221,13 +236,27 @@ fn run() -> Result<(), String> {
                     (value, event)
                 })
             });
-            let outcome = match &result {
+            let mut outcome = match &result {
                 Ok(_) => "outcome=ok".to_owned(),
                 Err((code, message)) => match upstream_http_status(message) {
                     Some(status) => format!("outcome={code} httpStatus={status}"),
                     None => format!("outcome={code}"),
                 },
             };
+            if method == "catalog.store.presentation"
+                && let Some(section @ ("panels" | "marquee" | "filters" | "newlyAdded")) = params["section"].as_str()
+            {
+                outcome.push_str(&format!(" section={section}"));
+            }
+            if (method.starts_with("session.") || method.starts_with("catalog.")
+                || method.starts_with("network.") || method == "account.subscription.get"
+                || method.starts_with("streamer.") || method.starts_with("auth."))
+                && let Err((code, message)) = &result
+                && code != "cancelled"
+            {
+                outcome.push_str(" reason=");
+                outcome.push_str(&diagnostics::runtime_failure_reason(message));
+            }
             worker_core.diagnostics.record(
                 "rpc",
                 &method,
@@ -259,6 +288,7 @@ fn run() -> Result<(), String> {
         }).map_err(|error| error.to_string())?;
     }
     core.analytics.shutdown(&analytics_finished);
+    core.diagnostics.record("app", "stop", "core input closed");
     Ok(())
 }
 
@@ -1725,6 +1755,7 @@ mod acceptance_tests {
         for (code, outcome) in [
             ("cancelled", "cleaned"),
             ("invalid_request", "cleaned"),
+            ("session_allocation_recovery_required", "cleaned"),
             ("session_cleanup_pending", "failed"),
             ("session_provenance_unavailable", "failed"),
         ] {

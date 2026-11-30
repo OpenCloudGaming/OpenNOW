@@ -1,6 +1,9 @@
 //! Bounded, account/provider-scoped Store responses persisted across core restarts.
-//! Only successful protocol-sized results are cached; credentials never enter files.
-use crate::{gfn::ServiceError, store_catalog_page::RESULT_BUDGET};
+//! Only successful bounded results are cached; credentials never enter files.
+use crate::{
+    gfn::ServiceError,
+    store_catalog_page::{PANEL_CACHE_BUDGET, RESULT_BUDGET},
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -200,7 +203,12 @@ impl StoreCache {
         value["freshness"] = serde_json::json!("fresh");
         value["status"] = serde_json::json!("success");
         value["error"] = Value::Null;
-        let value = crate::store_catalog_page::bounded_result(value)?;
+        let budget = if value["section"] == "panels" {
+            PANEL_CACHE_BUDGET
+        } else {
+            RESULT_BUDGET
+        };
+        let value = crate::store_catalog_page::bounded_value(value, budget)?;
         let current = self.epoch.lock().expect("Store cache poisoned");
         if epoch == *current {
             // Cache failures must not turn a successful catalog fetch into an
@@ -273,13 +281,16 @@ impl StoreCache {
             return None;
         }
         let mut bytes = Vec::new();
-        file.take(RESULT_BUDGET as u64 + 1)
+        file.take(PANEL_CACHE_BUDGET as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() > RESULT_BUDGET {
+        if bytes.len() > PANEL_CACHE_BUDGET {
             return None;
         }
         let value: Value = serde_json::from_slice(&bytes).ok()?;
+        if bytes.len() > RESULT_BUDGET && value["section"] != "panels" {
+            return None;
+        }
         // Versioned directory + bounded structural validation before crossing IPC.
         let page = value["games"].is_array()
             && value["hasNextPage"].is_boolean()
@@ -390,6 +401,40 @@ mod tests {
             .unwrap();
         assert_eq!(hit["games"][0]["id"], "saved");
         assert_eq!(hit["cacheHit"], true);
+        fs::remove_dir_all(cache.root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn oversized_panels_can_be_indexed_without_oversized_store_pages() {
+        let cache = cache();
+        let scope = json!("desktop-fixture");
+        cache
+            .load_or_fetch(&scope, &json!(["page", 100, "", ""]), false, || {
+                Ok(page("browse"))
+            })
+            .unwrap();
+        let panel_games = (0..24)
+            .map(|index| {
+                json!({
+                    "id":format!("weekly-{index}"), "title":format!("Weekly game {index}"),
+                    "description":"x".repeat(36_000)
+                })
+            })
+            .collect::<Vec<_>>();
+        let panel = json!({"section":"panels","items":[{"sections":[
+            {"title":"GFN Thursday","games":panel_games}
+        ]}]});
+        let key = json!(["presentation", "panels"]);
+        assert!(serde_json::to_vec(&panel).unwrap().len() > RESULT_BUDGET);
+        cache
+            .load_or_fetch(&scope, &key, false, || Ok(panel))
+            .unwrap();
+        let shelf = cache
+            .local_query(&scope, &json!({"categoryId":"shelf:0:0","limit":8}))
+            .unwrap();
+        assert_eq!(shelf["count"], 8);
+        assert_eq!(shelf["games"][0]["id"], "weekly-0");
+        assert!(serde_json::to_vec(&shelf).unwrap().len() <= RESULT_BUDGET);
         fs::remove_dir_all(cache.root.parent().unwrap()).unwrap();
     }
 

@@ -5,13 +5,21 @@ import OpenNOW
 Item {
     id: root
     property string artwork: ""
+    property string fallbackArtwork: ""
+    property bool usingFallback: false
+    property string fallbackTitle: ""
     property color fallbackColor: Theme.cartSteam
     property real cornerRadius: 34
     property real scrimStart: 0.28
 
     property bool loadStarted: false
     readonly property string normalizedArtwork: DesktopTokens.decodeArtworkUrl(root.artwork)
-    onNormalizedArtworkChanged: if (!visible) loadStarted = false
+    onNormalizedArtworkChanged: {
+        usingFallback = false
+        if (!visible)
+            loadStarted = false
+    }
+    onFallbackArtworkChanged: usingFallback = false
     // Retained popups keep their resolved artwork between opens, avoiding a
     // fallback flash and another image fade every time visibility changes.
     onVisibleChanged: if (visible) loadStarted = true
@@ -20,9 +28,38 @@ Item {
 
     ArtworkSource {
         id: artworkSource
-        sourceUrl: root.normalizedArtwork
+        sourceUrl: root.normalizedArtwork === "" || root.usingFallback
+            ? root.fallbackArtwork : root.normalizedArtwork
         active: root.loadStarted
         requestActive: root.visible
+        onCanUseFallbackChanged: {
+            if (canUseFallback && root.fallbackArtwork !== "" && sourceUrl === root.normalizedArtwork)
+                root.usingFallback = true
+        }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        radius: root.cornerRadius
+        color: root.fallbackColor
+    }
+
+    Text {
+        anchors.centerIn: parent
+        width: Math.max(0, parent.width - 20)
+        visible: root.fallbackTitle !== "" && !image.hasArtwork
+            && (artworkSource.sourceUrl === "" || artworkSource.failed || image.status === Image.Error)
+        text: root.fallbackTitle
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        maximumLineCount: 3
+        elide: Text.ElideRight
+        horizontalAlignment: Text.AlignHCenter
+        color: "#F6F7FB"
+        font.family: Theme.bodyFont
+        font.pixelSize: DesktopTokens.captionSize
+        font.weight: Font.DemiBold
+        Accessible.ignored: true
     }
 
     Rectangle {
@@ -31,12 +68,16 @@ Item {
         radius: root.cornerRadius
         color: "white"
         visible: false
-        layer.enabled: true
+        layer.enabled: artworkLayer.visible
     }
 
     Item {
+        id: artworkLayer
         anchors.fill: parent
-        layer.enabled: true
+        visible: opacity > 0
+        opacity: image.hasArtwork ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: AppController.reducedMotion ? 0 : Theme.heroDuration } }
+        layer.enabled: visible
         layer.smooth: true
         layer.effect: MultiEffect {
             maskEnabled: true
@@ -45,17 +86,25 @@ Item {
             maskSpreadAtMin: 0.2
         }
 
-        Rectangle { anchors.fill: parent; color: root.fallbackColor }
         Image {
+            id: image
+            property url readySource: ""
+            readonly property bool hasArtwork: status === Image.Ready
+                || (status === Image.Loading && readySource.toString() === source.toString())
             anchors.fill: parent
             source: artworkSource.resolvedUrl
-            onStatusChanged: artworkSource.reportImageStatus(status, source)
-            fillMode: Image.PreserveAspectCrop
-            sourceSize: Qt.size(Math.ceil(width), Math.ceil(height))
+            onStatusChanged: {
+                if (status === Image.Ready) readySource = source
+                artworkSource.reportImageStatus(status, source)
+            }
+            fillMode: artworkSource.sourceUrl === root.fallbackArtwork
+                && root.fallbackArtwork !== "" && !root.fallbackArtwork.includes("/library_600x900.jpg")
+                ? Image.PreserveAspectFit : Image.PreserveAspectCrop
+            sourceSize: DesktopTokens.artworkSourceSize(width, height, Screen.devicePixelRatio)
             asynchronous: true
             cache: true
-            opacity: status === Image.Ready ? 1 : 0
-            Behavior on opacity { NumberAnimation { duration: Theme.heroDuration } }
+            retainWhileLoading: true
+            visible: hasArtwork
         }
         Rectangle {
             anchors.fill: parent

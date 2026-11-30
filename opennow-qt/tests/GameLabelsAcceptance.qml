@@ -12,17 +12,6 @@ QtObject {
         return collect(host, "desktopGameLabels", []).find(item => item.game && item.game.id === id && item.visible)
     }
     function child(item, name) { return collect(item, name, [])[0] }
-    function effectiveVisible(item) {
-        for (let node = item; node; node = node.parent)
-            if (node.visible === false || node.opacity === 0) return false
-        return true
-    }
-    function visibleTexts(item, found) {
-        found = found || []
-        if (typeof item.text === "string" && effectiveVisible(item)) found.push(item)
-        for (const nested of item.children || []) visibleTexts(nested, found)
-        return found
-    }
     function polish(item) {
         for (const nested of item.children || []) polish(nested)
         if (typeof item.forceLayout === "function") item.forceLayout()
@@ -78,10 +67,6 @@ QtObject {
             "a game with three catalog features and DLSS does not list all four in fixed order")
         check(DesktopTokens.gameFeatures(Object.assign({}, upscaled, {dlss:null})).indexOf("dlss") < 0,
             "a game the DLSS list does not match shows DLSS")
-        check(DesktopTokens.featureTip("dlss") === "DLSS — per NVIDIA's DLSS games list"
-            && DesktopTokens.featureTip("rtx") === DesktopTokens.featureLabel("rtx"),
-            "the DLSS tooltip does not name its source")
-
         ShellStore.authSession = {user:{userId:"labels-user", displayName:"Labels fixture"}, provider:{idpId:"fixture", code:"NVIDIA"}}
         check(lockedFor("FREE"), "a Free account is not locked out of a paid game")
         check(!lockedFor("PERFORMANCE") && !lockedFor("ULTIMATE"), "a paid account is locked out")
@@ -146,59 +131,18 @@ QtObject {
         ShellStore.subscription = {membershipTier:"ULTIMATE"}
         check(!child(lockedLabels, "desktopGameLock").visible, "the lock stayed after the tier changed")
 
-        const tipAnchor = collect(host, "desktopGameLabelTipAnchor", []).find(item => item.game && item.game.id === "labels-crowded" && item.visible)
-        check(tipAnchor, "the crowded tile has no label tip")
-        const tipLoader = child(tipAnchor, "desktopGameLabelTipLoader")
-        tipAnchor.shown = true
-        check(tipLoader.active, "the label tip did not open")
-        const tile = tipAnchor.parent
-        tile.visible = false
-        check(!tipAnchor.shown && !tipLoader.active, "the label tip stayed open after its tile was hidden")
-        tile.visible = true
-        check(!tipAnchor.shown, "the label tip reopened without a new hover")
-        tipAnchor.shown = true
-        tile.enabled = false
-        check(!tipAnchor.shown && !tipLoader.active, "the label tip stayed open after its tile was disabled")
-        tile.enabled = true
-
         const upscaledLabels = labelsFor(host, "labels-dlss")
         check(upscaledLabels, "the DLSS tile labels were not rendered")
         const dlssMark = child(upscaledLabels, "desktopGameFeature-dlss")
         check(dlssMark && dlssMark.visible && dlssMark.status === Image.Ready, "game.dlss did not draw the DLSS mark")
         check(upscaledLabels.summary.indexOf("DLSS") >= 0, "DLSS is missing from the accessible description")
 
-        const dlssAnchor = collect(host, "desktopGameLabelTipAnchor", [])
-            .find(item => item.game && item.game.id === "labels-dlss" && item.visible)
-        check(dlssAnchor, "the DLSS tile has no label tip")
-        const dlssRows = () => visibleTexts(host).filter(item => item.text === DesktopTokens.featureTip("dlss"))
-        check(dlssRows().length === 0, "the DLSS row is painted before its tip opened")
-        const dlssLoader = child(dlssAnchor, "desktopGameLabelTipLoader")
-        dlssAnchor.shown = true
-        check(dlssLoader.active, "the label tip did not open on the DLSS tile")
-        const painted = dlssRows()
-        check(painted.length === 1, "the DLSS tile tip does not paint the DLSS row exactly once (found " + painted.length + ")")
-        dlssAnchor.shown = false
-
         const plainLabels = collect(host, "desktopGameLabels", []).find(item => item.game && item.game.id === "labels-plain")
         check(plainLabels && !plainLabels.visible, "a game without catalog labels draws an empty pill")
 
-        check(AppController.showOverlay("desktop-icon-guide"), "the icon guide overlay is not registered")
-        const guide = collect(host, "desktopIconGuide", [])[0]
-        check(guide && guide.opened, "the icon guide did not open")
-        const listed = DesktopTokens.gameFeatureKeys.filter(key => child(guide, "desktopIconGuideFeature-" + key))
-        check(JSON.stringify(listed) === JSON.stringify(["rtx", "hdr", "reflex", "dlss"]),
-            "the icon guide does not list exactly the backed features")
-        const dlssEntry = child(guide, "desktopIconGuideFeature-dlss")
-        check(dlssEntry.label === "DLSS" && dlssEntry.detail.indexOf("NVIDIA's DLSS games list") >= 0
-            && child(guide, "desktopIconGuideFeature-rtx").detail === "",
-            "the icon guide does not say DLSS comes from NVIDIA's list")
-        const close = child(guide, "desktopIconGuideClose")
-        guide.restoreFocus()
-        check(close.activeFocus, "the icon guide did not take focus")
-        check(guide.handleKey(Qt.Key_Tab) && close.activeFocus, "Tab left the icon guide")
-        check(guide.handleKey(Qt.Key_Backtab) && close.activeFocus, "Shift+Tab left the icon guide")
-        check(guide.handleKey(Qt.Key_Escape) && AppController.overlay === "", "Escape did not close the icon guide")
-        check(!guide.opened, "the icon guide did not close")
+        check(collect(host, "desktopGameLabelTipAnchor", []).length === 0,
+            "desktop cards still create floating hover panels")
+        check(!AppController.showOverlay("desktop-icon-guide"), "the removed icon guide is still routable")
         return true
     }
 }

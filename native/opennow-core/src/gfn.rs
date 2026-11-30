@@ -38,7 +38,7 @@ mod routing_tests;
 #[cfg(test)]
 mod store_launch_tests;
 
-const DEFAULT_IDP_ID: &str = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg";
+pub(crate) const DEFAULT_IDP_ID: &str = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg";
 const DEFAULT_STREAMING_URL: &str = "https://prod.cloudmatchbeta.nvidiagrid.net/";
 // Alliance `prod.*` discovery endpoints are geo-steered: they resolve to the
 // nearest regional PoP from inside the partner footprint (via VPN or local
@@ -1741,7 +1741,7 @@ impl GfnService {
                 .then_with(|| right["height"].as_i64().cmp(&left["height"].as_i64()))
                 .then_with(|| right["fps"].as_i64().cmp(&left["fps"].as_i64()))
         });
-        let membership = data["membershipTier"].as_str().unwrap_or("FREE");
+        let membership = data["membershipTier"].as_str().filter(|value| !value.trim().is_empty());
         let storage_addon = data["addons"].as_array().into_iter().flatten().find(|addon| {
             addon["type"].as_str() == Some("STORAGE")
                 && addon["subType"].as_str() == Some("PERMANENT_STORAGE")
@@ -2163,14 +2163,17 @@ impl GfnService {
         let mut routing = crate::store_requests::lock(&self.session_routing)?;
         let _operation = crate::store_requests::lock(&self.auth_operation)?;
         let (session, generation) = self.session_snapshot_locked()?;
-        let params = self.owned_session_params(params, &routing, &session, generation, true)?;
+        let mut owned = self.owned_session_params(params, &routing, &session, generation, true)?;
         let active = self.cloudmatch.active()["session"].clone();
-        if !active.is_null() && active["sessionId"] != params["sessionId"] {
+        if !active.is_null() && active["sessionId"] != owned["sessionId"] {
             return Err(session_owner_error());
+        }
+        if !active.is_null() && params["signalingReconnect"] == true {
+            owned["signalingReconnect"] = json!(true);
         }
         let result = scoped_result(
             self.cloudmatch
-                .claim(&params, settings, &session, &self.device_id)?,
+                .claim(&owned, settings, &session, &self.device_id)?,
             &session,
             generation,
         );
@@ -2888,7 +2891,7 @@ impl GfnService {
             display_name,
             email,
             avatar_url,
-            membership_tier: "FREE".to_owned(),
+            membership_tier: String::new(),
         })
     }
 
@@ -3293,7 +3296,7 @@ fn public_game_to_info(item: &Value) -> Option<Value> {
         })
         .unwrap_or_else(|| "Unknown".to_owned());
     let image_url = steam_id.as_ref().map(|value| {
-        format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{value}/header.jpg")
+        format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{value}/library_600x900_2x.jpg")
     });
     let hero_image_url = steam_id.as_ref().map(|value| {
         format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{value}/library_hero.jpg")
@@ -3340,13 +3343,38 @@ fn image_values(value: &Value, width: u32) -> Vec<String> {
             let trimmed = value.trim();
             if trimmed.is_empty() {
                 None
-            } else if trimmed.contains("img.nvidiagrid.net") {
-                Some(format!("{trimmed};f=jpg;w={width}"))
             } else {
-                Some(trimmed.to_owned())
+                Some(sized_artwork_url(trimmed, width))
             }
         })
         .collect()
+}
+
+fn sized_artwork_url(source: &str, width: u32) -> String {
+    let Ok(mut url) = url::Url::parse(source) else {
+        return source.to_owned();
+    };
+    if url.host_str() != Some("img.nvidiagrid.net") {
+        return source.to_owned();
+    }
+    let path = url.path();
+    let Some((directory, file)) = path.rsplit_once('/') else {
+        return source.to_owned();
+    };
+    let mut parts = file.split(';');
+    let mut sized = format!("{directory}/{}", parts.next().unwrap_or_default());
+    for part in parts {
+        let key = part.split('=').next().unwrap_or_default();
+        if !matches!(key, "f" | "w" | "h" | "dpr") {
+            sized.push(';');
+            sized.push_str(part);
+        }
+    }
+    // JPEG is available in every supported Qt package. Keep the CDN's
+    // output dimensions independent of any older modifiers on the source.
+    sized.push_str(&format!(";f=jpg;w={width}"));
+    url.set_path(&sized);
+    url.into()
 }
 
 fn first_image(images: &Value, keys: &[&str], width: u32) -> Option<String> {
@@ -3462,7 +3490,7 @@ fn fetch_panels_document(
 }
 
 fn marquee_hero_image(item: &Value) -> Option<String> {
-    first_image(&item["images"], &["MARQUEE_HERO_IMAGE", "HERO_IMAGE"], 1600)
+    first_image(&item["images"], &["MARQUEE_HERO_IMAGE", "HERO_IMAGE"], 1920)
 }
 
 fn parse_store_marquee(payload: &Value, browse_by_id: &HashMap<String, Value>) -> Vec<Value> {
@@ -3866,7 +3894,7 @@ fn user_from_jwt(token: &str) -> Option<AuthUser> {
         display_name,
         email,
         avatar_url,
-        membership_tier: payload["gfn_tier"].as_str().unwrap_or("FREE").to_owned(),
+        membership_tier: payload["gfn_tier"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -5318,7 +5346,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn public_catalog_mapping_matches_electron_contract() {
+    fn public_catalog_mapping_preserves_launch_identity_and_uses_portrait_art() {
         let game = public_game_to_info(&json!({
             "id":"ignored", "title":"Portal 2", "status":"AVAILABLE",
             "steamUrl":"https://store.steampowered.com/app/620/Portal_2/", "store":"Steam"
@@ -5331,9 +5359,22 @@ pub(crate) mod tests {
             game["imageUrl"]
                 .as_str()
                 .unwrap()
-                .contains("/620/header.jpg")
+                .contains("/620/library_600x900_2x.jpg")
         );
         assert!(public_game_to_info(&json!({"title":"Gone", "status":"MAINTENANCE"})).is_none());
+    }
+
+    #[test]
+    fn nvidia_artwork_replaces_old_resize_options_and_keeps_query_parameters() {
+        let source = "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;w=90;h=120;dpr=1;f=webp?locale=en";
+        let resized = sized_artwork_url(source, 900);
+        assert_eq!(
+            resized,
+            "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;f=jpg;w=900?locale=en"
+        );
+        assert_eq!(sized_artwork_url(&resized, 900), resized);
+        let external = "https://example.com/img.nvidiagrid.net/GAME_BOX_ART.jpg;w=90";
+        assert_eq!(sized_artwork_url(external, 900), external);
     }
 
     #[test]
@@ -5473,6 +5514,7 @@ pub(crate) mod tests {
             jwt_user(r#"{"sub":"1","email":"player@example.com","preferred_username":"Zortos"}"#);
         let identity = bug_report_identity(&named, &nvidia);
         assert_eq!(identity["reporter"], "Zortos");
+        assert!(named.membership_tier.is_empty());
         assert_eq!(identity["reporterBasis"], "username");
         assert_eq!(identity["alliancePartner"], false);
 

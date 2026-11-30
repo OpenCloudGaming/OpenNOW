@@ -222,9 +222,7 @@ FocusScope {
             const frameGenerationDisplayChoices = [0].concat(ShellStore.frameGenerationDisplayChoices())
             const hdrAvailable = HdrOutput.supported && ShellStore.hdrDecoderAvailable()
             const hdrTierOk = ShellStore.tenBitAllowedByMembership()
-            const hdrDescription = !hdrTierOk ? qsTr("HDR10 requires a Performance or Ultimate membership.")
-                : HdrOutput.supported && !ShellStore.hdrDecoderAvailable()
-                ? qsTr("HDR requires a supported 10-bit H.265 or AV1 hardware decoder.") : HdrOutput.status
+            const hdrDescription = ShellStore.settingsOwnerState.hdrCapabilityDescription(HdrOutput.supported, HdrOutput.status)
             return [
                 {t:"Codec", d:"Auto prefers AV1, then H.265, then H.264", v:root.titleCase(settings.codec || "auto"), key:"codec", values:codecValues, labels:codecLabels, segmentLabels:codecLabels, control:"segments", selectedIndex:codecValues.indexOf(String(settings.codec || "auto")), disabledValues:disabledCodecs},
                 choice("Fallback codec", "Used when the preferred codec isn't offered by the rig", "fallbackCodec", ["auto","h264","h265"], ["Auto","H.264","H.265"], "dropdown", disabledCodecs),
@@ -233,7 +231,7 @@ FocusScope {
                 {t:"Max bitrate", d:"Maximum requested stream bitrate", v:Number(settings.maxBitrateMbps || 75) + " Mbps", key:"maxBitrateMbps", values:[0.22,1,5,10,25,50,75,100,150,200], labels:["0.22 Mbps","1 Mbps","5 Mbps","10 Mbps","25 Mbps","50 Mbps","75 Mbps","100 Mbps","150 Mbps","200 Mbps"], control:"slider", sliderPercent:Number(settings.maxBitrateMbps || 75) / 200},
                 toggle(qsTr("Save bandwidth"), qsTr("Lets the server trade resolution and image quality for a steadier frame rate when your connection cannot sustain the selected profile. Off requests no dynamic adjustment. Applies to new sessions."), "saveBandwidth"),
                 {t:qsTr("Frame generation capability test"), d:ShellStore.frameGenerationTestDescription(), v:FrameGenerationBenchmark.running ? qsTr("Testing…") : qsTr("Run test"), action:"frame-generation-test"},
-                {t:qsTr("Framegen on GitHub"), d:qsTr("Block-matching interpolation. Framegen design credit under MIT. No model weights are bundled."), v:"↗", action:"framegen-github"},
+                {t:qsTr("FlyHigh engine on GitHub"), d:qsTr("Experimental FlyHigh integration is currently unavailable. Motion interpolation is available after a passing capability test."), v:"↗", action:"framegen-github"},
                 {t:qsTr("Frame generation (Experimental)"), d:ShellStore.frameGenerationDescription() + " " + ShellStore.frameGenerationEngineNotice(), v:[qsTr("Off"),qsTr("Multiplier"),qsTr("Target FPS"),qsTr("Display")][Math.max(0, ShellStore.frameGenerationModes().indexOf(ShellStore.frameGenerationMode()))], key:"frameGenerationMode", values:ShellStore.frameGenerationModes(), labels:[qsTr("Off"),qsTr("Multiplier"),qsTr("Target FPS"),qsTr("Display")], control:"segments", selectedIndex:Math.max(0, ShellStore.frameGenerationModes().indexOf(ShellStore.frameGenerationMode())), disabledValues:ShellStore.frameGenerationUnlocked() ? [] : ShellStore.frameGenerationModes(), info:!ShellStore.frameGenerationUnlocked()},
                 ...(ShellStore.frameGenerationMode() === "multiplier" ? [{t:qsTr("Multiplier"), d:ShellStore.frameGenerationMultiplierDescription(), v:ShellStore.frameGenerationRequestedFactor() >= 2 ? ShellStore.frameGenerationRequestedFactor() + "×" : qsTr("Off"), key:"frameGeneration", values:["2x","3x","4x"], labels:[qsTr("2×"),qsTr("3×"),qsTr("4×")], control:"segments", selectedIndex:["2x","3x","4x"].indexOf(String(settings.frameGeneration || "off")), disabledValues:ShellStore.frameGenerationLockedValues()}] : []),
                 ...(ShellStore.frameGenerationMode() === "target" ? [{t:qsTr("Output rate"), d:ShellStore.frameGenerationTargetDescription(), v:Number(settings.frameGenerationTargetFps || 0) > 0 ? String(settings.frameGenerationTargetFps) : qsTr("Off"), key:"frameGenerationTargetFps", values:frameGenerationTargets.map(option => option.value), labels:frameGenerationTargets.map(option => option.label), control:"segments", selectedIndex:frameGenerationTargets.findIndex(option => option.value === Number(settings.frameGenerationTargetFps || 0)), disabledValues:frameGenerationTargets.filter(option => !option.enabled).map(option => option.value)}] : []),
@@ -304,6 +302,7 @@ FocusScope {
                 qsTr("Choose one device as Player 1 if a controller appears twice. Selection lasts until app restart; select again after reconnecting."),
                 "controllerInputSource", [0].concat(ControllerInput.availableControllers.map(controller => Number(controller.instanceId))),
                 [qsTr("All controllers (multiplayer)")].concat(ControllerInput.availableControllers.map(controller => qsTr("Device %1 · %2").arg(controller.slot).arg(controller.name)))))
+            rows.push(toggle(qsTr("Swap A and B in games"), qsTr("Reverse the A and B inputs sent to the game."), "swapControllerAB"))
             rows.push(toggle("Gyroscope", "Forward motion data to the rig", "enableGyroscopeControls"))
             rows.push(toggle(qsTr("Clipboard paste"), qsTr("Paste local text into the stream with Ctrl+V (Command+V on macOS). Up to 64 KiB per paste. No automatic clipboard sync."), "clipboardPaste"))
             for (const setting of [
@@ -605,7 +604,7 @@ FocusScope {
         } else if (row.action === "frame-generation-test") {
             ShellStore.runFrameGenerationTest()
         } else if (row.action === "framegen-github") {
-            AppController.openExternalUrl("https://github.com/MONZikWasTaken/Framegen")
+            AppController.openExternalUrl("https://github.com/getflyhigh/flyhigh-engine")
         } else if (row.action === "refresh-regions") {
             ShellStore.refreshRegions()
         } else if (row.action === "refresh-streamer-capabilities") {

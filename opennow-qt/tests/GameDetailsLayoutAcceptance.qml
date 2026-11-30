@@ -93,6 +93,7 @@ OwnershipAcceptance {
         const selected = game(owned ? 0 : 1)
         selected.title = owned ? "Single-store game" : "A multi-store game with a longer title"
         selected.publisherName = owned ? "Example publisher" : "Example publisher with a longer name"
+        selected.dlss = owned ? null : {frameGeneration: 2}
         selected.heroImageUrl = "qrc:/qt/qml/OpenNOW/res/brand/desktop-renew.jpg"
         if (owned) {
             selected.variants = selected.variants.slice(0, 1)
@@ -101,6 +102,7 @@ OwnershipAcceptance {
             selected.variants.push({id:"789",store:"XBOX",libraryStatus:"NOT_OWNED",librarySelected:false,gfnStatus:"AVAILABLE",playStatus:"UNKNOWN"})
         }
         selected.availableStores = selected.variants.map(variant => variant.store)
+        selected.lastPlayed = "2026-09-07T18:49:52Z"
         owner.catalogGames = [selected]
         owner.catalogState = "ready"
         owner.catalogComplete = true
@@ -109,8 +111,10 @@ OwnershipAcceptance {
         AppController.navigate("game-detail")
         if (reportFocusCheck) {
             modal = find(host, "desktopGameModal")
+            const backend = "VideoToolbox AV1/Metal with a longer backend description"
             ShellStore.lastSessionReport = {gameTitle:selected.title, durationMs:120000,
-                decoderErrors:0, outputErrors:0, drops:{}}
+                mediaBackend:host.Window.window.height === 540 ? (backend + " ").repeat(8) : backend,
+                transport:"NVST", decoderErrors:null, outputErrors:null, drops:{audioPacketDropCount:12345678}}
             AppController.showOverlay("session-report")
             return true
         }
@@ -132,6 +136,14 @@ OwnershipAcceptance {
             return 0
         }
         if (phase === 0) {
+            const title = find(modal, "gameDetailsTitle")
+            const publisher = find(modal, "gameDetailsPublisher")
+            check(title && publisher && publisher.text.startsWith(modal.game.publisherName + " · "),
+                "the details header does not lead with the publisher")
+            check(Math.abs(title.mapToItem(modal, 0, 0).x - publisher.mapToItem(modal, 0, 0).x) <= 1,
+                "the publisher and game title do not share a left edge")
+            check(!find(modal, "gameDlssChips") && !find(modal, "gameDlssPanel"),
+                "the game prompt still shows DLSS comparisons")
             inside(primary, scroll)
             inside(find(modal, "gameDetailsClose"), modal)
             const body = find(modal, "gameDetailsBody")
@@ -241,6 +253,30 @@ OwnershipAcceptance {
                   "the desktop session report is not displayed")
             check(!loader.enabled, "the report left the background route enabled")
             const done = find(report, "sessionReportDoneButton")
+            const panel = find(report, "sessionReportPanel")
+            const notice = find(report, "sessionReportErrorStatus")
+            const reportScroll = find(report, "sessionReportScroll")
+            polishLayout(panel)
+            check(panel.color.a === 1, "the report panel lets the previous screen show through")
+            inside(notice, panel)
+            inside(done, panel)
+            inside(find(report, "sessionReportDiagnosticsButton"), panel)
+            function verifyMetricBounds(item) {
+                if (item.objectName === "sessionReportMetricValue") {
+                    inside(item, item.parent.parent)
+                    check(item.contentWidth <= item.width + 1, "the report metric overflows its column")
+                }
+                for (const child of item.children || []) verifyMetricBounds(child)
+            }
+            verifyMetricBounds(reportScroll)
+            if (window.height === 540) {
+                check(reportScroll.interactive, "the compact report metrics cannot scroll (body "
+                    + reportScroll.height + ", content " + reportScroll.contentHeight + ")")
+                const footerPosition = notice.mapToItem(panel, 0, 0)
+                reportScroll.contentY = reportScroll.contentHeight - reportScroll.height
+                check(notice.mapToItem(panel, 0, 0).y === footerPosition.y,
+                    "scrolling the metrics moved the error status")
+            }
             check(done.activeFocus, "the queued game modal callback stole report focus")
             if (phase === 2)
                 find(report, "sessionReportDiagnosticsButton").forceActiveFocus()

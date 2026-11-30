@@ -472,7 +472,7 @@ QtObject {
         settingsReadProtected = protectedKeys
     }
 
-    function codecNamesFromCapabilities(capabilities, hdrOnly) {
+    function codecNamesFromCapabilities(capabilities, requirement) {
         const result = []
         const backends = capabilities && capabilities.videoBackends
             ? capabilities.videoBackends : []
@@ -489,11 +489,16 @@ QtObject {
             for (let codecIndex = 0; codecIndex < codecs.length; ++codecIndex) {
                 const codec = codecs[codecIndex]
                 const name = String(codec.codec || "").toLowerCase()
-                if (hdrOnly && (["h265", "av1"].indexOf(name) < 0
-                        || (codec.hdrSupported !== undefined && codec.hdrSupported !== true)
-                        || (Array.isArray(codec.colorQualities)
-                            ? codec.colorQualities.indexOf("10bit_420") < 0 : codec.hdrSupported !== true)))
-                    continue
+                if (requirement) {
+                    if (["h265", "av1"].indexOf(name) < 0) continue
+                    const hasFormats = Array.isArray(codec.colorQualities)
+                    const hasTenBit = hasFormats && codec.colorQualities.indexOf("10bit_420") >= 0
+                    if (requirement === "hdr" && ((hasFormats ? !hasTenBit : codec.hdrSupported !== true)
+                            || (codec.hdrSupported !== undefined && codec.hdrSupported !== true)))
+                        continue
+                    if (requirement === "hdr-output-rejected" && (!hasTenBit || codec.hdrSupported !== false))
+                        continue
+                }
                 if (codec.available && ["h264", "h265", "av1"].indexOf(name) >= 0
                         && result.indexOf(name) < 0)
                     result.push(name)
@@ -543,7 +548,17 @@ QtObject {
 
     function hdrDecoderAvailable() {
         return nativeRuntimeReady && settings.decoderPreference !== "software"
-            && codecNamesFromCapabilities(nativeRuntimeCapabilities, true).length > 0
+            && codecNamesFromCapabilities(nativeRuntimeCapabilities, "hdr").length > 0
+    }
+
+    function hdrCapabilityDescription(outputSupported, outputStatus) {
+        if (!tenBitAllowedByMembership())
+            return qsTr("HDR10 requires a Performance or Ultimate membership.")
+        if (!outputSupported || hdrDecoderAvailable()) return outputStatus
+        if (nativeRuntimeReady && !softwareDecodeRequested
+                && codecNamesFromCapabilities(nativeRuntimeCapabilities, "hdr-output-rejected").length > 0)
+            return qsTr("HDR output is unavailable on this video backend. 10-bit SDR is supported.")
+        return qsTr("HDR requires a supported 10-bit H.265 or AV1 hardware decoder.")
     }
 
     // ---- Frame generation: levels, target FPS, display refresh and capability profiles ----
@@ -630,6 +645,9 @@ QtObject {
     function ensureFrameGenerationGpu() {
         if (frameGenerationGpu === "") frameGenerationGpu = String(FrameGenerationBenchmark.gpuName() || "")
     }
+    // The saved profile is keyed by the GPU name. Until that name is known the
+    // profile is invisible and a saved 4× comes up as off.
+    Component.onCompleted: ensureFrameGenerationGpu()
     // The measured cost depends on the engine, the GPU and the stream resolution only;
     // whether a level fits is decided live from the selected frame rate and the display.
     function frameGenerationProfileKey() {
@@ -827,7 +845,7 @@ QtObject {
         }
     }
     function frameGenerationEngineNotice() {
-        return qsTr("Experimental block-matching interpolation can produce artifacts on thin edges and fast motion.")
+        return qsTr("Experimental motion interpolation can show artifacts. Run the capability test for your GPU, resolution, and frame rate. FlyHigh is currently unavailable.")
     }
     // Description of the mode control: what will run for the selected mode.
     function frameGenerationDescription() {
@@ -1078,6 +1096,7 @@ QtObject {
             ["16:10 WIDESCREEN", [["800p","1280x800"],["900p","1440x900"],["1050p","1680x1050"],["1200p","1920x1200"],["1600p","2560x1600"],["3.5K","3456x2160"],["2400p","3840x2400"]]],
             ["21:9 ULTRAWIDE", [["UW 720p","1680x720"],["UW 1080p","2560x1080"],["UW 1440p","3440x1440"],["UW 1600p","3840x1600"],["UW 1800p","3840x1800"],["UW 2160p","5120x2160"]]],
             ["32:9 SUPER ULTRAWIDE", [["Dual 1080p","3840x1080"],["Dual 1440p","5120x1440"]]],
+            ["CUSTOM ULTRAWIDE", [["3640×1080","3640x1080"]]],
             ["4:3 STANDARD", [["768p","1024x768"],["834p","1112x834"],["1200p","1600x1200"]]],
             ["5:4 STANDARD", [["1024p","1280x1024"]]]
         ]

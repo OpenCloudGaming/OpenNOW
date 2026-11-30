@@ -595,6 +595,14 @@ private slots:
             item->togglePointerLock();
             QVERIFY(item->m_macPointer->locked());
             item->applyRemoteCursor(QByteArray::fromHex("0001"));
+            QVERIFY(item->macPointerLockEnabled());
+            QVERIFY(!item->relativeMouse());
+            QVERIFY(item->captureActive());
+            QVERIFY(!item->m_macPointer->locked());
+            QVERIFY(pointer.associated);
+            QVERIFY(!pointer.hidden);
+            QCOMPARE(item->cursor().shape(), Qt::ArrowCursor);
+            item->applyRemoteCursor(QByteArray::fromHex("0000"));
             QVERIFY(item->m_macPointer->locked());
             overlay->setVisible(true);
             overlay->forceActiveFocus();
@@ -778,14 +786,21 @@ private slots:
         QVERIFY(pointer.associated);
         QCOMPARE(pointer.hideCount, 0);
         QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
+        item.togglePointerLock();
+        QVERIFY(item.m_macPointer->locked());
         session.composition(false);
         QTRY_VERIFY(!item.m_serverCursorComposited);
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.m_macPointer->locked());
+        QCOMPARE(pointer.hideCount, 0);
+        QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
         item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
         session.composition(true);
         QTRY_VERIFY(item.m_serverCursorComposited);
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
-        item.togglePointerLock();
+        QVERIFY(!item.m_macPointer->locked());
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
         QVERIFY(item.m_macPointer->locked());
         QVERIFY(!pointer.associated);
         QCOMPARE(pointer.hideCount, 1);
@@ -863,7 +878,7 @@ private slots:
         QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
     }
 
-    void acceptedTransportControlsMacCaptureDefault_data()
+    void macPointerLockFollowsRemoteCursorAcrossTransports_data()
     {
         QTest::addColumn<QString>("transport");
         QTest::addColumn<bool>("fullscreen");
@@ -873,7 +888,7 @@ private slots:
         QTest::newRow("nvst-fullscreen") << QStringLiteral("nvst") << true;
     }
 
-    void acceptedTransportControlsMacCaptureDefault()
+    void macPointerLockFollowsRemoteCursorAcrossTransports()
     {
         QFETCH(QString, transport);
         QFETCH(bool, fullscreen);
@@ -923,12 +938,22 @@ private slots:
         QVERIFY(item.m_macPointer->locked());
         QVERIFY(!pointer.associated);
         QCOMPARE(pointer.hideCount, 1);
-        item.applyRemoteCursor(QByteArray::fromHex("0001"));
-        QVERIFY(item.m_macPointer->locked());
         QVERIFY(pointer.motion);
         const auto move = pointer.motion;
         move(QPointF(-12, 34));
         QCOMPARE(CursorSession::motions, QList<QPoint>{QPoint(-12, 34)});
+        item.applyRemoteCursor(QByteArray::fromHex("0001"));
+        QVERIFY(item.captureActive());
+        QVERIFY(!item.m_macPointer->locked());
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(pointer.associated);
+        QCOMPARE(pointer.hideCount, 0);
+        QMouseEvent absoluteMove(QEvent::MouseMove, QPointF(120, 100), QPointF(120, 100),
+                                Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        CursorSession::absoluteMotions.clear();
+        item.mouseMoveEvent(&absoluteMove);
+        QCOMPARE(CursorSession::absoluteMotions.size(), 1);
+        QCOMPARE(CursorSession::motions.size(), 1);
         QKeyEvent unlock(QEvent::KeyPress, Qt::Key_F8, Qt::NoModifier);
         item.keyPressEvent(&unlock);
         QVERIFY(unlock.isAccepted());
@@ -1570,6 +1595,8 @@ private slots:
                                                 << quint32(0x11) << quint16(0xa2);
         QTest::newRow("no-scan-synthetic-altgr") << int(Qt::Key_AltGr) << quint32(0)
                                                << quint32(0) << quint16(0xa5);
+        QTest::newRow("german-circumflex-physical-position") << int(Qt::Key_AsciiCircum)
+            << quint32(0x29) << quint32(0xdc) << quint16(0xc0);
     }
 
     void windowsModifierScanCodesPreserveSides()
@@ -2555,8 +2582,9 @@ private slots:
         row("french-q", "fr-FR", Qt::Key_Q, 0, 30, 0x51);
         row("french-m", "fr-FR", Qt::Key_M, 0, 39, 0x4d);
         row("french-e-acute", "fr-FR", Qt::Key_Eacute, 0, 3, 0x32);
-        row("spanish-enye", "es-ES", Qt::Key_Ntilde, 0, 39, 0xc0);
-        row("latin-american-dead-acute", "es-MX", Qt::Key_Dead_Acute, 0, 26, 0xba);
+        row("spanish-enye", "es-ES", Qt::Key_Ntilde, 0, 39, 0xba);
+        row("latin-american-enye", "es-MX", Qt::Key_Ntilde, 0, 39, 0xba);
+        row("latin-american-dead-acute", "es-MX", Qt::Key_Dead_Acute, 0, 26, 0xdb);
         row("italian-e-grave", "it-IT", Qt::Key_Egrave, 0, 26, 0xba);
         row("portuguese-cedilla", "pt-PT", Qt::Key_Ccedilla, 0, 39, 0xc0);
         row("brazilian-cedilla", "pt-BR", Qt::Key_Ccedilla, 0, 39, 0xba);
@@ -2573,7 +2601,7 @@ private slots:
         row("japanese-at", "ja-JP", Qt::Key_At, 0, 26, 0xc0);
         row("japanese-canonical-id", "ja-106", Qt::Key_At, 0, 26, 0xc0);
         row("japanese-legacy-id", "Japanese106", Qt::Key_At, 0, 26, 0xc0);
-        row("spanish-canonical-id", "es-ES_tradnl", Qt::Key_Ntilde, 0, 39, 0xc0);
+        row("spanish-canonical-id", "es-ES_tradnl", Qt::Key_Ntilde, 0, 39, 0xba);
         row("japanese-yen", "ja-JP", Qt::Key_yen, 0, 124, 0xdc);
         row("japanese-ro", "ja-JP", Qt::Key_Backslash, 0, 89, 0xe2);
         row("japanese-convert", "ja-JP", Qt::Key_Henkan, 0, 92, 0x1c);
@@ -2598,6 +2626,7 @@ private slots:
     {
         linuxPhysicalKeysFollowTheRequestedKeyboardLayout();
     }
+#endif
 
     void regionalLayoutLookupIsBoundedAndNormalizesLocaleNames()
     {
@@ -2610,13 +2639,26 @@ private slots:
         QCOMPARE(PhysicalKeyMap::layoutFor("ja-106"), PhysicalKeyMap::layoutFor("ja-JP"));
         QCOMPARE(PhysicalKeyMap::layoutFor("Japanese106"), PhysicalKeyMap::layoutFor("ja-JP"));
         QCOMPARE(PhysicalKeyMap::layoutFor("JA_106"), PhysicalKeyMap::layoutFor("ja-JP"));
-        QCOMPARE(PhysicalKeyMap::layoutFor("es-ES_tradnl"), PhysicalKeyMap::layoutFor("es-ES"));
+        QCOMPARE(PhysicalKeyMap::layoutFor("es"), PhysicalKeyMap::layoutFor("es-ES"));
+        QCOMPARE(PhysicalKeyMap::layoutFor("ES_es_TRADNL"), PhysicalKeyMap::layoutFor("es-ES"));
         QVERIFY(!PhysicalKeyMap::layoutFor("unknown"));
         QCOMPARE(PhysicalKeyMap::virtualKey(nullptr, 26), quint16(0));
         QCOMPARE(PhysicalKeyMap::virtualKey(swedish, 128), quint16(0));
         QCOMPARE(PhysicalKeyMap::virtualKey(swedish, 0xffffffff), quint16(0));
         QCOMPARE(PhysicalKeyMap::evdevCodeFromNativeScanCode(0), quint32(0));
         QCOMPARE(PhysicalKeyMap::evdevCodeFromNativeScanCode(7), quint32(0));
+    }
+
+    void spanishLayoutsUseUsPositions()
+    {
+        const auto *usPositions = PhysicalKeyMap::layoutFor("en-US");
+        QVERIFY(usPositions);
+        for (const auto locale : {"es-ES_tradnl", "es-MX"}) {
+            const auto *spanish = PhysicalKeyMap::layoutFor(locale);
+            QVERIFY(spanish);
+            QVERIFY(spanish->virtualKeys == usPositions->virtualKeys);
+            QCOMPARE(PhysicalKeyMap::virtualKey(spanish, 39), quint16(0xba));
+        }
     }
 
     void internationalExtraKeyIsLimitedToBrazilianAndJapaneseLayouts()
@@ -2629,6 +2671,7 @@ private slots:
         }
     }
 
+#if defined(Q_OS_LINUX)
     void linuxAltGrAndLayoutChangesPreserveKeyLifetimes_data()
     {
         QTest::addColumn<bool>("fullscreen");

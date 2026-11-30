@@ -368,11 +368,15 @@ impl Decoder {
                     break;
                 }
             }
-        } else {
-            if self.process_output(decoded_frames, event_queue)? == OutputPoll::Produced {
-                produced += 1;
+        } else if self.input_credits == 0 {
+            // Synchronous transforms grant input only after their pending output
+            // has been drained. Feeding input sooner can return MF_E_NOTACCEPTING
+            // and send a healthy decoder through the device-loss path.
+            match self.process_output(decoded_frames, event_queue)? {
+                OutputPoll::Produced => produced += 1,
+                OutputPoll::NeedsInput => self.input_credits = 1,
+                OutputPoll::FormatChanged => {}
             }
-            self.input_credits = 1;
         }
         Ok(produced)
     }
@@ -404,7 +408,7 @@ impl Decoder {
                 self.select_video_output_type()?;
                 let updated = self.validate_output()?;
                 let _ = event_queue.push(BackendEvent::VideoFormatChanged(updated));
-                return Ok(OutputPoll::Produced);
+                return Ok(OutputPoll::FormatChanged);
             }
             return Err(error.to_string());
         }
@@ -502,6 +506,7 @@ fn activation_string(activation: &IMFActivate, key: &::windows::core::GUID) -> O
 enum OutputPoll {
     Produced,
     NeedsInput,
+    FormatChanged,
 }
 
 impl Drop for Decoder {

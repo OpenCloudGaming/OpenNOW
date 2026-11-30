@@ -158,6 +158,35 @@ impl UnresolvedAllocation {
             && self.provider_code.len() <= 1024
             && self.session_id.as_deref().is_none_or(valid_session_id)
     }
+
+    fn matches(&self, auth: &AuthSession, device_id: &str) -> bool {
+        self.owner.0 == auth.provider.idp_id
+            && self.owner.1 == auth.user.user_id
+            && self.provider_code == auth.provider.code
+            && self.device_id == device_id
+            && self.provider_base == crate::gfn::effective_provider_url(&auth.provider)
+    }
+
+    fn verified_base(&self, auth: &AuthSession) -> Option<Url> {
+        let base = trusted_cloudmatch_base(&self.allocation_base).ok()?;
+        if trusted_cloudmatch_base(&self.provider_base).ok().as_ref() == Some(&base) {
+            return Some(base);
+        }
+        // The free-tier queue selector can allocate in a zone omitted from
+        // serverInfo. Use the same canonical NVIDIA origin check as creation.
+        if auth.provider.idp_id == crate::gfn::DEFAULT_IDP_ID
+            && auth.provider.code.eq_ignore_ascii_case("NVIDIA")
+            && base
+                .host_str()
+                .and_then(|host| host.strip_suffix(".cloudmatchbeta.nvidiagrid.net"))
+                .and_then(|zone| crate::queue_servers::zone_url(&zone.to_ascii_uppercase()))
+                .as_deref()
+                == Some(base.as_str())
+        {
+            return Some(base);
+        }
+        None
+    }
 }
 
 struct VerifiedCleanup {
@@ -375,7 +404,10 @@ impl CloudMatchService {
             {
                 return Err(allocation_in_progress());
             }
-            return Err(unresolved_allocation());
+            return Err(ServiceError {
+                code: "session_allocation_recovery_required",
+                ..unresolved_allocation()
+            });
         }
         Ok(CreateAdmission {
             service: self,
@@ -424,12 +456,13 @@ impl CloudMatchService {
         }
         crate::requests::check()?;
         session_params["networkTestSessionId"] = json!(network_test["sessionId"].as_str());
-        let body = build_create_body(&app_id, &session_params, settings, device_id);
+        let mut body = build_create_body(&app_id, &session_params, settings, device_id);
         let mut url = base
             .join("v2/session")
             .map_err(|_| invalid("Invalid CloudMatch session URL"))?;
         crate::language::append_session_preferences(&mut url, settings);
-        let headers = cloudmatch_headers(token, device_id)?;
+        let mut headers = cloudmatch_headers(token, device_id)?;
+        apply_session_client_identity(auth, &mut body, &mut headers);
         let unresolved = UnresolvedAllocation {
             owner: (auth.provider.idp_id.clone(), auth.user.user_id.clone()),
             provider_code: auth.provider.code.clone(),
@@ -1213,7 +1246,20 @@ impl CloudMatchService {
         let requested =
             recovery_region.map_or_else(|| requested_streaming_base(params, settings, auth), Ok)?;
         let headers = cloudmatch_headers(session_token(auth), device_id)?;
+        let unresolved = self
+            .unresolved
+            .lock()
+            .expect("CloudMatch unresolved state poisoned")
+            .clone()
+            .filter(|record| record.matches(auth, device_id));
         let mut bases = vec![requested.clone()];
+        if let Some(base) = unresolved
+            .as_ref()
+            .and_then(|record| record.verified_base(auth))
+            && base != requested
+        {
+            bases.push(base);
+        }
         let server_info_url = requested
             .join("v2/serverInfo")
             .map_err(|_| invalid("Invalid server-info URL"))?;
@@ -1282,16 +1328,7 @@ impl CloudMatchService {
                     .collect()
             })?;
         let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
-        let unresolved = self
-            .unresolved
-            .lock()
-            .expect("CloudMatch unresolved state poisoned")
-            .clone();
         if let Some(record) = unresolved
-            && record.owner == owner
-            && record.provider_code == auth.provider.code
-            && record.provider_base == crate::gfn::effective_provider_url(&auth.provider)
-            && record.device_id == device_id
             && complete
             && record.session_id.as_ref().map_or_else(
                 || sessions.is_empty(),
@@ -1511,14 +1548,16 @@ impl CloudMatchService {
             {
                 resume_session["transportMode"] = active.info["transportMode"].clone();
             }
-            let body = build_resume_body(&app_id, &resume_session, settings, device_id);
+            let mut body = build_resume_body(&app_id, &resume_session, settings, device_id);
+            let mut resume_headers = headers.clone();
+            apply_session_client_identity(auth, &mut body, &mut resume_headers);
             #[cfg(test)]
             let url = self.fixture_url(url);
             crate::requests::check()?;
             check()?;
             let response = client
                 .put(url)
-                .headers(headers.clone())
+                .headers(resume_headers)
                 .json(&body)
                 .send()
                 .map_err(|error| network("Session claim failed", error))?;
@@ -1539,6 +1578,9 @@ impl CloudMatchService {
         }
         if layout_applied {
             info["keyboardLayout"] = json!(crate::language::session_keyboard_layout(settings));
+        }
+        if webrtc && params["signalingReconnect"] == true {
+            info["signalingReconnect"] = json!(true);
         }
         info["resumePending"] = json!(true);
         info["phase"] = json!("resuming");
@@ -2529,6 +2571,9 @@ fn preserve_session_profile(info: &mut Value, previous: &Value) {
     }
     if previous["transportMode"] == "webrtc" {
         info["transportMode"] = json!("webrtc");
+        if previous["signalingReconnect"] == true {
+            info["signalingReconnect"] = json!(true);
+        }
         select_webrtc_endpoint(info);
         for key in ["resolution", "width", "height", "fps"] {
             if info["negotiatedStreamProfile"][key].is_null() && !profile[key].is_null() {
@@ -2651,6 +2696,28 @@ fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, Service
     insert_header(&mut headers, "x-device-id", device_id)?;
     insert_header(&mut headers, "x-nv-client-identity", &user_agent)?;
     Ok(headers)
+}
+
+fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: &mut HeaderMap) {
+    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) {
+        return;
+    }
+
+    // A native client identity can provision an RTSPS-only seat even when the
+    // request body asks for WebRTC. Match the desktop browser profile used by
+    // Android for NVIDIA WebRTC CREATE and RESUME.
+    const DESKTOP_BROWSER_USER_AGENT: HeaderValue = HeaderValue::from_static(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    );
+    body["sessionRequestData"]["clientPlatformName"] = json!("browser");
+    headers.insert(USER_AGENT, DESKTOP_BROWSER_USER_AGENT);
+    headers.insert("x-nv-client-identity", DESKTOP_BROWSER_USER_AGENT);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert("nv-browser-type", HeaderValue::from_static("CHROME"));
+    headers.insert("nv-client-streamer", HeaderValue::from_static("WEBRTC"));
+    headers.insert("nv-client-type", HeaderValue::from_static("BROWSER"));
+    headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+    headers.insert("nv-device-make", HeaderValue::from_static("UNKNOWN"));
 }
 
 fn insert_header(
@@ -3580,13 +3647,13 @@ mod tests {
         );
         assert_eq!(
             service.admit_create().err().unwrap().code,
-            "session_allocation_unresolved"
+            "session_allocation_recovery_required"
         );
         drop(service);
         let restarted = CloudMatchService::with_cleanup_path(Client::new(), path);
         assert_eq!(
             restarted.admit_create().err().unwrap().code,
-            "session_allocation_unresolved"
+            "session_allocation_recovery_required"
         );
         assert_eq!(
             restarted.finish_create("unrelated", true).unwrap_err().code,
@@ -3687,12 +3754,12 @@ mod tests {
             assert!(service.active()["session"].is_null());
             assert_eq!(
                 service.admit_create().err().unwrap().code,
-                "session_allocation_unresolved"
+                "session_allocation_recovery_required"
             );
             let restarted = CloudMatchService::with_cleanup_path(Client::new(), path);
             assert_eq!(
                 restarted.admit_create().err().unwrap().code,
-                "session_allocation_unresolved"
+                "session_allocation_recovery_required"
             );
         }
     }
@@ -3709,20 +3776,29 @@ mod tests {
             "wrong-device",
             "wrong-provider",
             "forged-route",
+            "queue-absent",
+            "queue-present",
+            "queue-unreachable",
+            "queue-non-nvidia",
             "partial",
             "malformed",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("pending-session-cleanup.json");
-            let auth = conflict_auth();
+            let mut auth = conflict_auth();
+            if scenario.starts_with("queue-") && scenario != "queue-non-nvidia" {
+                auth.provider.idp_id = crate::gfn::DEFAULT_IDP_ID.into();
+            }
             let record = UnresolvedAllocation {
                 owner: (auth.provider.idp_id.clone(), auth.user.user_id.clone()),
                 provider_code: auth.provider.code.clone(),
                 provider_base: crate::gfn::effective_provider_url(&auth.provider),
-                allocation_base: if scenario == "forged-route" {
-                    "https://attacker.example".into()
-                } else {
-                    DEFAULT_STREAMING_BASE.trim_end_matches('/').into()
+                allocation_base: match scenario {
+                    "forged-route" => "https://attacker.example".into(),
+                    scenario if scenario.starts_with("queue-") => {
+                        "https://np-usw-01.cloudmatchbeta.nvidiagrid.net".into()
+                    }
+                    _ => DEFAULT_STREAMING_BASE.trim_end_matches('/').into(),
                 },
                 device_id: "device".into(),
                 session_id: scenario.starts_with("known-").then(|| "seat".into()),
@@ -3732,23 +3808,36 @@ mod tests {
                 "other-seat" | "known-absent-among-other-seats" => {
                     json!([{"sessionId":"unrelated-seat","status":3}])
                 }
-                "known-present" => json!([{"sessionId":"seat","status":3}]),
+                "known-present" | "queue-present" => json!([{"sessionId":"seat","status":3}]),
                 "malformed" => json!([{"sessionId":"missing-status"}]),
                 _ => json!([]),
             };
-            let (base, server) = session_server(
-                vec![
-                    (
-                        if scenario == "partial" { 503 } else { 200 },
-                        json!({"metaData":[]}),
-                    ),
-                    (
-                        200,
-                        json!({"requestStatus":{"statusCode":1},"sessions":sessions}),
-                    ),
-                ],
-                |_| {},
-            );
+            let mut replies = vec![
+                (
+                    if scenario == "partial" { 503 } else { 200 },
+                    json!({"metaData":[]}),
+                ),
+                (
+                    200,
+                    json!({"requestStatus":{"statusCode":1},"sessions":sessions}),
+                ),
+            ];
+            if scenario.starts_with("queue-") && scenario != "queue-non-nvidia" {
+                replies.push((
+                    if scenario == "queue-unreachable" {
+                        503
+                    } else {
+                        200
+                    },
+                    json!({"requestStatus":{"statusCode":1},"sessions":[]}),
+                ));
+            }
+            let expected_requests = replies.len();
+            let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_count = request_count.clone();
+            let (base, server) = session_server(replies, move |_| {
+                server_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
             let mut service = CloudMatchService::with_cleanup_path(Client::new(), path.clone());
             service.set_test_control_base(base);
             let mut current = auth.clone();
@@ -3768,14 +3857,22 @@ mod tests {
                     "device"
                 },
             );
-            if matches!(scenario, "partial" | "malformed") {
+            if matches!(scenario, "partial" | "malformed" | "queue-unreachable") {
                 assert_eq!(result.unwrap_err().code, "session_discovery_failed");
             } else {
                 result.unwrap();
             }
+            assert_eq!(
+                request_count.load(std::sync::atomic::Ordering::Relaxed),
+                expected_requests,
+                "{scenario}"
+            );
             let received = server.join().unwrap();
             assert!(received.iter().all(|request| request.starts_with("GET ")));
-            let resolved = matches!(scenario, "absent" | "known-absent-among-other-seats");
+            let resolved = matches!(
+                scenario,
+                "absent" | "known-absent-among-other-seats" | "queue-absent"
+            );
             assert_eq!(service.admit_create().is_ok(), resolved, "{scenario}");
             assert_eq!(
                 !path.with_file_name("unresolved-allocation.json").exists(),
@@ -3943,6 +4040,14 @@ mod tests {
         replies: Vec<(u16, Value)>,
         on_request: impl Fn(usize) + Send + 'static,
     ) -> (Url, thread::JoinHandle<Vec<String>>) {
+        session_server_with_capture(replies, on_request, false)
+    }
+
+    fn session_server_with_capture(
+        replies: Vec<(u16, Value)>,
+        on_request: impl Fn(usize) + Send + 'static,
+        capture_details: bool,
+    ) -> (Url, thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -3956,11 +4061,15 @@ mod tests {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                requests.push(line.trim().to_owned());
+                let mut request = line;
+                let mut line = String::new();
                 let mut length = 0;
                 loop {
                     line.clear();
                     assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if capture_details {
+                        request.push_str(&line);
+                    }
                     if line == "\r\n" {
                         break;
                     }
@@ -3968,7 +4077,14 @@ mod tests {
                         length = value.trim().parse().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                if capture_details {
+                    request.push_str(std::str::from_utf8(&payload).unwrap());
+                    requests.push(request);
+                } else {
+                    requests.push(request.trim().to_owned());
+                }
                 on_request(index);
                 let body = body.to_string();
                 write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -4291,7 +4407,7 @@ mod tests {
         assert!(service.fresh.lock().unwrap().is_none());
         assert_eq!(
             service.admit_create().err().unwrap().code,
-            "session_allocation_unresolved"
+            "session_allocation_recovery_required"
         );
         let mut service = CloudMatchService::new(client.clone());
         assert!(
@@ -4333,7 +4449,10 @@ mod tests {
             assert!(service.allocation_admission.try_lock().is_ok());
             assert!(service.fresh.lock().unwrap().is_none());
             if code == "session_allocation_unresolved" {
-                assert_eq!(service.admit_create().err().unwrap().code, code);
+                assert_eq!(
+                    service.admit_create().err().unwrap().code,
+                    "session_allocation_recovery_required"
+                );
                 assert_eq!(service.finish_create("", false).unwrap_err().code, code);
                 service = CloudMatchService::new(client.clone());
             } else {
@@ -5231,6 +5350,28 @@ mod tests {
         );
     }
 
+    fn assert_browser_identity(request: &str, browser: bool) {
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains(if browser {
+            "\r\nnv-client-type: browser"
+        } else {
+            "\r\nnv-client-type: native"
+        }));
+        assert!(headers.contains(if browser {
+            "\r\nnv-client-streamer: webrtc"
+        } else {
+            "\r\nnv-client-streamer: nvidia-classic"
+        }));
+        if browser {
+            assert!(headers.contains("\r\nnv-device-os: windows"));
+            assert!(headers.contains("\r\nx-device-id: device"));
+            assert!(headers.contains("\r\nuser-agent: mozilla/5.0 (windows"));
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["sessionRequestData"]["clientPlatformName"], "browser");
+        }
+    }
+
     #[test]
     fn automatic_alliance_transport_and_manual_overrides_select_the_allocation() {
         for (provider, mode, webrtc) in [
@@ -5243,7 +5384,7 @@ mod tests {
             ("ALLIANCE", "on", true),
             ("NVIDIA", "off", false),
         ] {
-            let (base, server) = session_server(
+            let (base, server) = session_server_with_capture(
                 vec![(
                     200,
                     json!({"requestStatus":{"statusCode":1},"session":{
@@ -5252,6 +5393,7 @@ mod tests {
                     }}),
                 )],
                 |_| {},
+                true,
             );
             let client = Client::new();
             let mut service = CloudMatchService::new(client.clone());
@@ -5268,6 +5410,7 @@ mod tests {
             let requests = server.join().unwrap();
             assert_eq!(requests.len(), 1);
             assert!(requests[0].starts_with("POST "));
+            assert_browser_identity(&requests[0], webrtc && provider == "NVIDIA");
             assert_eq!(
                 created["session"]["transportMode"],
                 if webrtc { "webrtc" } else { "nvst" },
@@ -5438,25 +5581,27 @@ mod tests {
             drop(original);
             let ready = json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"A","status":3,
             "connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}]}});
-            let (base, server) = session_server(
+            let (base, server) = session_server_with_capture(
                 vec![
                     (200, ready.clone()),
                     (200, json!({"requestStatus":{"statusCode":1}})),
                     (200, ready),
                 ],
                 |_| {},
+                true,
             );
             let mut restored = CloudMatchService::with_cleanup_path(Client::new(), path);
             restored.set_test_control_base(base);
             let claimed = restored
                 .claim(
-                    &json!({"sessionId":"A"}),
+                    &json!({"sessionId":"A","signalingReconnect":true}),
                     &json!({"allianceWebrtcCompatibility":false,"codec":"av1"}),
                     &auth,
                     "device",
                 )
                 .unwrap();
             assert_eq!(claimed["session"]["transportMode"], "webrtc");
+            assert_eq!(claimed["session"]["signalingReconnect"], true);
             assert_eq!(
                 claimed["session"]["negotiatedStreamProfile"]["codec"],
                 "H264"
@@ -5466,6 +5611,7 @@ mod tests {
                 .unwrap();
             assert_eq!(polled["session"]["resumePending"], false);
             assert_eq!(polled["session"]["transportMode"], "webrtc");
+            assert_eq!(polled["session"]["signalingReconnect"], true);
             assert_eq!(
                 polled["session"]["negotiatedStreamProfile"]["resolution"],
                 "1280x720"
@@ -5477,7 +5623,12 @@ mod tests {
             other.provider.idp_id = "other-partner".into();
             assert!(restored.retained_webrtc_allocation("A", &other).is_none());
             assert!(restored.retained_webrtc_allocation("B", &auth).is_none());
-            assert_eq!(server.join().unwrap().len(), 3);
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].starts_with("PUT "));
+            assert_browser_identity(&requests[0], false);
+            assert_browser_identity(&requests[1], provider == "NVIDIA");
+            assert_browser_identity(&requests[2], false);
         }
     }
 
@@ -5517,6 +5668,7 @@ mod tests {
                 let claimed = result.unwrap();
                 assert_eq!(claimed["session"]["transportMode"], "webrtc");
                 assert_eq!(claimed["session"]["resumePending"], true);
+                assert!(claimed["session"]["signalingReconnect"].is_null());
                 let requests = server.join().unwrap();
                 assert_eq!(requests.len(), 2);
                 assert!(requests[1].starts_with("PUT "));
