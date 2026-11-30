@@ -134,7 +134,7 @@ jobs:
       - name: Install native build dependencies
         shell: bash
         run: |
-          sudo apt-get update
+          sudo bash .github/scripts/update-ubuntu-apt.sh
           sudo apt-get install -y clang libclang-dev libasound2-dev libdbus-1-dev libdrm-dev libpulse-dev libsecret-1-dev \
             libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-good1.0-0 libva-dev libvulkan-dev libx11-dev \
             libwayland-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev \
