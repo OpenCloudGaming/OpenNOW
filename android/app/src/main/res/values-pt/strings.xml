@@ -1423,4 +1423,12 @@
         <item quantity="many">há %d anos</item>
         <item quantity="other">há %d anos</item>
     </plurals>
+    <string name="game_touch_layouts">Disposições táteis</string>
+    <string name="game_touch_layout_default">Disposição predefinida</string>
+    <string name="game_touch_layout_new">Nova disposição</string>
+    <string name="game_touch_layout_name">Nome da disposição</string>
+    <string name="game_touch_layout_new_hint">Começa com uma cópia de «%1$s». As alterações à cópia são guardadas para este jogo.</string>
+    <string name="game_touch_layout_delete_selected">Eliminar disposição selecionada</string>
+    <string name="game_touch_layout_delete_title">Eliminar «%1$s»?</string>
+    <string name="game_touch_layout_delete_hint">Este jogo voltará a usar a disposição predefinida.</string>
 </resources>

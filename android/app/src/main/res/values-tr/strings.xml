@@ -1416,4 +1416,12 @@
         <item quantity="one">%d yıl önce</item>
         <item quantity="other">%d yıl önce</item>
     </plurals>
+    <string name="game_touch_layouts">Dokunmatik düzenler</string>
+    <string name="game_touch_layout_default">Varsayılan düzen</string>
+    <string name="game_touch_layout_new">Yeni düzen</string>
+    <string name="game_touch_layout_name">Düzen adı</string>
+    <string name="game_touch_layout_new_hint">“%1$s” düzeninin bir kopyasıyla başla. Kopyadaki değişiklikler bu oyun için kaydedilir.</string>
+    <string name="game_touch_layout_delete_selected">Seçili düzeni sil</string>
+    <string name="game_touch_layout_delete_title">“%1$s” silinsin mi?</string>
+    <string name="game_touch_layout_delete_hint">Bu oyun varsayılan düzene geri dönecek.</string>
 </resources>

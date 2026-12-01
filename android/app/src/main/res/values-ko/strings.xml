@@ -1409,4 +1409,12 @@
     <plurals name="catalog_last_played_years_ago">
         <item quantity="other">%d년 전</item>
     </plurals>
+    <string name="game_touch_layouts">터치 레이아웃</string>
+    <string name="game_touch_layout_default">기본 레이아웃</string>
+    <string name="game_touch_layout_new">새 레이아웃</string>
+    <string name="game_touch_layout_name">레이아웃 이름</string>
+    <string name="game_touch_layout_new_hint">‘%1$s’ 레이아웃의 복사본으로 시작합니다. 복사본의 변경 사항은 이 게임에 저장됩니다.</string>
+    <string name="game_touch_layout_delete_selected">선택한 레이아웃 삭제</string>
+    <string name="game_touch_layout_delete_title">‘%1$s’을(를) 삭제할까요?</string>
+    <string name="game_touch_layout_delete_hint">이 게임은 기본 레이아웃으로 돌아갑니다.</string>
 </resources>

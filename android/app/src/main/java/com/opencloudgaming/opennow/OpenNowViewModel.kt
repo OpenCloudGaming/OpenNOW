@@ -1857,7 +1857,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     @Composable
     internal fun BoosteroidStream(state: OpenNowUiState) {
-        boosteroid?.Stream(state)
+        boosteroid?.Stream(state, this)
     }
 
     fun openStreamSettings() {
@@ -2402,7 +2402,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateSettings(next: AppSettings) {
         val current = settingsStore.settings.value
-        val allowed = keepLockedAppearance(next, current)
+        val allowed = keepLockedAppearance(next.copy(gameTouchLayouts = current.gameTouchLayouts), current)
         if (boosteroid?.active == true) {
             if (allowed.stream != screenState.value.settings.stream) boosteroid.updateStreamSettings(allowed.stream)
             settingsStore.replace(allowed.copy(stream = current.stream, streamPreset = current.streamPreset))
@@ -2417,6 +2417,30 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun setMouseButtonDragEnabled(enabled: Boolean) {
         settingsStore.update { it.copy(androidTouch = it.androidTouch.copy(mouseButtonDragEnabled = enabled)) }
+    }
+
+    internal fun createGameTouchLayout(gameKey: String, name: String) {
+        settingsStore.update { it.createGameTouchLayout(gameKey, name) }
+    }
+
+    internal fun selectGameTouchLayout(gameKey: String, layoutId: String?) {
+        settingsStore.update { it.selectGameTouchLayout(gameKey, layoutId) }
+    }
+
+    internal fun deleteGameTouchLayout(gameKey: String, layoutId: String) {
+        settingsStore.update { it.deleteGameTouchLayout(gameKey, layoutId) }
+    }
+
+    internal fun updateTouchLayout(
+        gameKey: String?,
+        layoutId: String?,
+        transform: (AndroidTouchSettings) -> AndroidTouchSettings,
+    ) {
+        settingsStore.update { it.updateTouchLayout(gameKey, layoutId, transform) }
+    }
+
+    internal fun updateTouchPresets(presets: List<TouchControlPreset>) {
+        settingsStore.update { it.copy(touchControlPresets = presets) }
     }
 
     private fun keepLockedAppearance(next: AppSettings, current: AppSettings): AppSettings =
@@ -4511,7 +4535,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val input = NativeInputDiagnostics.capture()
         val cpu = ProcessCpuDiagnostics.capture()
         val latest = latestStreamRuntimeStats
-        val touch = snapshot.settings.androidTouch
+        val activeTouchLayout = snapshot.settings.gameTouchLayouts[snapshot.streamGame?.touchLayoutKey()]?.selected
+        val touch = snapshot.settings.touchSettingsFor(activeTouchLayout)
         val storage = snapshot.subscriptionInfo?.storageAddon
         val reportAccumulator = streamSessionReportAccumulator
         val scoreReport = reportAccumulator?.finish(now) ?: lastDiagnosticSessionReport

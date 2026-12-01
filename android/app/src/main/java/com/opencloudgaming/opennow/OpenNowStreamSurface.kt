@@ -121,6 +121,12 @@ internal fun StreamScreen(
     val gyroscopeAvailable = remember(context) { hasMobileGyroscope(context) }
     val session = state.streamSession
     val game = state.streamGame
+    val gameLayoutKey = game?.touchLayoutKey()
+    val gameLayouts = state.settings.gameTouchLayouts[gameLayoutKey]
+    val activeTouchLayout = gameLayouts?.selected
+    val touchSettings = remember(state.settings.androidTouch, activeTouchLayout) {
+        state.settings.touchSettingsFor(activeTouchLayout)
+    }
     val sessionStartBatteryPercent = rememberSessionStartBatteryPercent(session?.sessionId)
     var streamState by remember { mutableStateOf("Preparing") }
     var initialVideoFrameRendered by remember(session?.sessionId) { mutableStateOf(false) }
@@ -133,7 +139,7 @@ internal fun StreamScreen(
     var keyboardValue by remember(session?.sessionId) { mutableStateOf(TextFieldValue()) }
     var keyboardSyncedText by remember(session?.sessionId) { mutableStateOf<String?>(null) }
     var audioMuted by remember { mutableStateOf(false) }
-    var touchLayoutEditing by remember { mutableStateOf(false) }
+    var touchLayoutEditing by remember(gameLayoutKey, activeTouchLayout?.id) { mutableStateOf(false) }
     var statusBarDragging by remember(session?.sessionId) { mutableStateOf(false) }
     var streamGuideOpen by remember(session?.sessionId) { mutableStateOf(false) }
     var streamGuideStep by remember(session?.sessionId) { mutableStateOf(StreamGuideStep.OpenControls) }
@@ -316,6 +322,7 @@ internal fun StreamScreen(
         // gesture into the game or retarget its trailing event into the newly opened menu.
         NativeStreamInputRouter.setStreamUiActive(true)
         keyboardOpen = false
+        touchLayoutEditing = false
         exitConfirmOpen = false
         physicalControllerPromptOpen = false
         inputModePromptOpen = null
@@ -363,6 +370,7 @@ internal fun StreamScreen(
             keyboardOpen -> keyboardOpen = false
             inputModePromptOpen != null -> inputModePromptOpen = null
             physicalControllerPromptOpen -> physicalControllerPromptOpen = false
+            touchLayoutEditing -> touchLayoutEditing = false
             controlsOpen -> controlsOpen = false
             statusBarDragging -> {
                 statusBarDragging = false
@@ -990,7 +998,7 @@ internal fun StreamScreen(
             }
             MobileGyroscopeAim(
                 client = client,
-                settings = state.settings.androidTouch,
+                settings = touchSettings,
                 active = streamReady && touchControlsVisible && !streamOverlayOpen && !keyboardModeEnabled,
             )
             if (networkNotice != null || activeStreamMode != null) {
@@ -1018,54 +1026,23 @@ internal fun StreamScreen(
                 }
             }
             if (touchControlsVisible) {
-                TouchOverlay(
+                StreamTouchLayoutOverlay(
                     client = client,
                     mouseOutput = remember(client) { NativeTouchMouseOutput(client) },
                     inputEnabled = streamReady && !streamOverlayOpen,
                     inputResetKey = streamState,
-                    touch = state.settings.androidTouch.copy(
+                    touch = touchSettings.copy(
                         enabled = true,
                         keyboardModeEnabled = keyboardModeEnabled,
                     ),
+                    gameKey = gameLayoutKey,
+                    layoutId = activeTouchLayout?.id,
+                    viewModel = viewModel,
                     // FLAG_IGNORE_GLOBAL_SETTING stopped working in Android 13, so the on-screen
                     // buttons went silent on any device with system touch feedback off. Drive the
                     // vibrator directly instead — see OpenNowHaptics.
                     onButtonTone = { openNowHaptics?.play(HapticCue.Activate) },
                     layoutEditing = touchLayoutEditing,
-                    onButtonAppearanceChange = { button, appearance ->
-                        viewModel.updateSettings(state.settings.copy(
-                            androidTouch = state.settings.androidTouch.withButtonAppearance(button, appearance),
-                        ))
-                    },
-                    onKeyboardStickVisibleChange = { visible ->
-                        viewModel.updateSettings(state.settings.copy(
-                            androidTouch = state.settings.androidTouch.withControlVisible(TouchControlGroup.LeftStick, visible),
-                        ))
-                    },
-                    onKeyboardStickScaleChange = { scale ->
-                        viewModel.updateSettings(state.settings.copy(
-                            androidTouch = state.settings.androidTouch.copy(leftStickScale = scale),
-                        ))
-                    },
-                    onKeyboardButtonAdd = { actionId ->
-                        newKeyboardOverlayButton(actionId)?.let { button ->
-                            viewModel.updateSettings(state.settings.copy(
-                                androidTouch = state.settings.androidTouch.withKeyboardButtonAdded(button),
-                            ))
-                        }
-                    },
-                    onKeyboardButtonRemove = { buttonId ->
-                        viewModel.updateSettings(state.settings.copy(
-                            androidTouch = state.settings.androidTouch.withKeyboardButtonRemoved(buttonId),
-                        ))
-                    },
-                    onSaveAllOffsets = { allOffsets ->
-                        var touch = state.settings.androidTouch
-                        allOffsets.forEach { (key, offset) ->
-                            touch = touch.withOffset(key, offset.x, offset.y)
-                        }
-                        viewModel.updateSettings(state.settings.copy(androidTouch = touch))
-                    },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -1474,11 +1451,9 @@ internal fun StreamScreen(
                         client.updatePhysicalInputSettings(physicalInput)
                         viewModel.updateSettings(state.settings.copy(physicalInput = physicalInput))
                     },
-                    onTouchPresetsChange = { presets ->
-                        viewModel.updateSettings(state.settings.copy(touchControlPresets = presets))
-                    },
+                    onTouchPresetsChange = viewModel::updateTouchPresets,
                     onTouchSettingsChange = { touch ->
-                        viewModel.updateSettings(state.settings.copy(androidTouch = touch))
+                        viewModel.updateTouchLayout(gameLayoutKey, activeTouchLayout?.id) { touch }
                     },
                     onBugReportSubmit = { title, description, knownIssueOverrideKey, details, files ->
                         viewModel.submitBugReport(title, description, knownIssueOverrideKey, details, files)
@@ -1488,6 +1463,12 @@ internal fun StreamScreen(
                     onOpenUpdate = viewModel::performAndroidUpdatePrimaryAction,
                     onButtonTone = playButtonTone,
                     highlightDone = streamGuideOpen && streamGuideStep == StreamGuideStep.PressDone,
+                    touchSettings = touchSettings,
+                    gameLayouts = if (gameLayoutKey == null || tvProfile) null else ({
+                        key(gameLayoutKey) {
+                            GameTouchLayoutPicker(gameLayoutKey, game.title, gameLayouts, viewModel)
+                        }
+                    }),
                     onClose = {
                         controlsOpen = false
                         if (streamGuideOpen && streamGuideStep == StreamGuideStep.PressDone) {

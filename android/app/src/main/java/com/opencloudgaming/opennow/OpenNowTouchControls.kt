@@ -129,14 +129,14 @@ internal fun TouchOverlay(
     val stickScale = touch.stickScale * if (touch.keyboardModeEnabled) 1f else 1.25f
     val defaultOffsets = remember { AndroidTouchSettings().offsets }
 
-    val localOffsets = remember(touch.offsets) {
-        androidx.compose.runtime.mutableStateMapOf<String, TouchOffset>().apply {
-            putAll(touch.offsets)
-        }
+    val localOffsets = remember(layoutEditing) {
+        androidx.compose.runtime.mutableStateMapOf<String, TouchOffset>()
     }
 
+    fun getStoredOffset(key: String): TouchOffset? = localOffsets[key] ?: touch.offsets[key]
+
     fun getLocalOffset(key: String): TouchOffset {
-        val saved = localOffsets[key]
+        val saved = getStoredOffset(key)
         if (saved != null) return saved
         defaultOffsets[key]?.let { return it }
         val baseKey = key.substringBeforeLast("_")
@@ -151,12 +151,11 @@ internal fun TouchOverlay(
         localOffsets[key] = TouchOffset(x, y)
     }
 
-    val currentLocalOffsets by rememberUpdatedState(localOffsets.toMap())
     val currentOnSaveAllOffsets by rememberUpdatedState(onSaveAllOffsets)
     DisposableEffect(layoutEditing) {
         onDispose {
-            if (layoutEditing) {
-                currentOnSaveAllOffsets(currentLocalOffsets)
+            if (layoutEditing && localOffsets.isNotEmpty()) {
+                currentOnSaveAllOffsets(localOffsets.toMap())
             }
         }
     }
@@ -219,7 +218,7 @@ internal fun TouchOverlay(
                             onStickVisibleChange = onKeyboardStickVisibleChange,
                             onStickScaleChange = onKeyboardStickScaleChange,
                             getLocalOffset = getOrientationLocalOffset,
-                            getStoredOffset = { key -> localOffsets[key + suffix] },
+                            getStoredOffset = { key -> getStoredOffset(key + suffix) },
                             onLocalOffsetChange = onOrientationLocalOffsetChange,
                             onButtonTone = onButtonTone,
                             onKeyboardButtonAdd = onKeyboardButtonAdd,

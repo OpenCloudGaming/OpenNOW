@@ -1430,4 +1430,12 @@
         <item quantity="many">%d лет назад</item>
         <item quantity="other">%d года назад</item>
     </plurals>
+    <string name="game_touch_layouts">Сенсорные раскладки</string>
+    <string name="game_touch_layout_default">Раскладка по умолчанию</string>
+    <string name="game_touch_layout_new">Новая раскладка</string>
+    <string name="game_touch_layout_name">Название раскладки</string>
+    <string name="game_touch_layout_new_hint">Создайте копию раскладки «%1$s». Изменения копии сохраняются для этой игры.</string>
+    <string name="game_touch_layout_delete_selected">Удалить выбранную раскладку</string>
+    <string name="game_touch_layout_delete_title">Удалить «%1$s»?</string>
+    <string name="game_touch_layout_delete_hint">Эта игра вернётся к раскладке по умолчанию.</string>
 </resources>

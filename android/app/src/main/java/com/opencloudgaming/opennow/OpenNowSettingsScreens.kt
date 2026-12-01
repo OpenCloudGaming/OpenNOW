@@ -439,7 +439,7 @@ internal fun SettingsScreen(
                 presets = state.settings.touchControlPresets,
                 gyroscopeAvailable = remember { hasMobileGyroscope(touchSettingsContext) },
                 onChange = { viewModel.updateSettings(state.settings.copy(androidTouch = it)) },
-                onPresetsChange = { viewModel.updateSettings(state.settings.copy(touchControlPresets = it)) },
+                onPresetsChange = viewModel::updateTouchPresets,
                 onBack = { selectedCategory = null },
                 modifier = Modifier.fillMaxSize(),
             )

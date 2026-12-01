@@ -1423,4 +1423,12 @@
         <item quantity="few">acum %d ani</item>
         <item quantity="other">acum %d de ani</item>
     </plurals>
+    <string name="game_touch_layouts">Aspecte tactile</string>
+    <string name="game_touch_layout_default">Aspect implicit</string>
+    <string name="game_touch_layout_new">Aspect nou</string>
+    <string name="game_touch_layout_name">Numele aspectului</string>
+    <string name="game_touch_layout_new_hint">Începe cu o copie a aspectului „%1$s”. Modificările copiei se salvează pentru acest joc.</string>
+    <string name="game_touch_layout_delete_selected">Șterge aspectul selectat</string>
+    <string name="game_touch_layout_delete_title">Ștergi „%1$s”?</string>
+    <string name="game_touch_layout_delete_hint">Acest joc va reveni la aspectul implicit.</string>
 </resources>

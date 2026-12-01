@@ -1416,4 +1416,12 @@
         <item quantity="one">%d jaar geleden</item>
         <item quantity="other">%d jaar geleden</item>
     </plurals>
+    <string name="game_touch_layouts">Aanraakindelingen</string>
+    <string name="game_touch_layout_default">Standaardindeling</string>
+    <string name="game_touch_layout_new">Nieuwe indeling</string>
+    <string name="game_touch_layout_name">Naam van de indeling</string>
+    <string name="game_touch_layout_new_hint">Begin met een kopie van ‘%1$s’. Wijzigingen aan de kopie worden voor deze game opgeslagen.</string>
+    <string name="game_touch_layout_delete_selected">Geselecteerde indeling verwijderen</string>
+    <string name="game_touch_layout_delete_title">‘%1$s’ verwijderen?</string>
+    <string name="game_touch_layout_delete_hint">Deze game schakelt terug naar de standaardindeling.</string>
 </resources>

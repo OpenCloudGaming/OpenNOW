@@ -22,6 +22,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -31,6 +32,55 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+
+@Composable
+internal fun StreamTouchLayoutOverlay(
+    client: TouchOverlayInput,
+    mouseOutput: TouchMouseOutput,
+    touch: AndroidTouchSettings,
+    gameKey: String?,
+    layoutId: String?,
+    viewModel: OpenNowViewModel,
+    onButtonTone: () -> Unit,
+    layoutEditing: Boolean,
+    inputEnabled: Boolean,
+    inputResetKey: Any = Unit,
+    modifier: Modifier = Modifier,
+) {
+    // The editor's pending offsets belong to the layout that was open when the drag started.
+    key(gameKey, layoutId) {
+        TouchOverlay(
+            client = client,
+            mouseOutput = mouseOutput,
+            touch = touch,
+            onButtonTone = onButtonTone,
+            layoutEditing = layoutEditing,
+            onSaveAllOffsets = { offsets ->
+                viewModel.updateTouchLayout(gameKey, layoutId) { it.copy(offsets = it.offsets + offsets) }
+            },
+            onButtonAppearanceChange = { button, appearance ->
+                viewModel.updateTouchLayout(gameKey, layoutId) { it.withButtonAppearance(button, appearance) }
+            },
+            onKeyboardButtonAdd = { actionId ->
+                newKeyboardOverlayButton(actionId)?.let { button ->
+                    viewModel.updateTouchLayout(gameKey, layoutId) { it.withKeyboardButtonAdded(button) }
+                }
+            },
+            onKeyboardButtonRemove = { buttonId ->
+                viewModel.updateTouchLayout(gameKey, layoutId) { it.withKeyboardButtonRemoved(buttonId) }
+            },
+            onKeyboardStickVisibleChange = { visible ->
+                viewModel.updateTouchLayout(gameKey, layoutId) { it.withControlVisible(TouchControlGroup.LeftStick, visible) }
+            },
+            onKeyboardStickScaleChange = { scale ->
+                viewModel.updateTouchLayout(gameKey, layoutId) { it.copy(leftStickScale = scale) }
+            },
+            inputEnabled = inputEnabled,
+            inputResetKey = inputResetKey,
+            modifier = modifier,
+        )
+    }
+}
 
 /** Editor chrome can be moved away from any control, including controls in the middle. */
 @Composable

@@ -1430,4 +1430,12 @@
         <item quantity="many">%d lat temu</item>
         <item quantity="other">%d roku temu</item>
     </plurals>
+    <string name="game_touch_layouts">Układy dotykowe</string>
+    <string name="game_touch_layout_default">Układ domyślny</string>
+    <string name="game_touch_layout_new">Nowy układ</string>
+    <string name="game_touch_layout_name">Nazwa układu</string>
+    <string name="game_touch_layout_new_hint">Zacznij od kopii układu „%1$s”. Zmiany w kopii zostaną zapisane dla tej gry.</string>
+    <string name="game_touch_layout_delete_selected">Usuń wybrany układ</string>
+    <string name="game_touch_layout_delete_title">Usunąć „%1$s”?</string>
+    <string name="game_touch_layout_delete_hint">Ta gra powróci do układu domyślnego.</string>
 </resources>

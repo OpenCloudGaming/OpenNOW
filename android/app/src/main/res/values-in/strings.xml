@@ -1421,4 +1421,12 @@
     <string name="bug_report_consent_body">Tinjau yang akan dikirim, lalu setujui untuk membuka formulir.</string>
     <string name="bug_report_terms_consent">Saya memahami unggahan dan menyetujui ketentuan pelaporan bug. Laporan kasar, spam, atau sengaja palsu dapat mengakibatkan larangan pelaporan.</string>
     <string name="bug_report_warnings_acknowledgement">Ya, saya membaca peringatan dan memahami permintaan saya mungkin diabaikan</string>
+    <string name="game_touch_layouts">Layout sentuh</string>
+    <string name="game_touch_layout_default">Layout default</string>
+    <string name="game_touch_layout_new">Layout baru</string>
+    <string name="game_touch_layout_name">Nama layout</string>
+    <string name="game_touch_layout_new_hint">Mulai dengan salinan dari “%1$s”. Perubahan pada salinan disimpan untuk game ini.</string>
+    <string name="game_touch_layout_delete_selected">Hapus layout yang dipilih</string>
+    <string name="game_touch_layout_delete_title">Hapus “%1$s”?</string>
+    <string name="game_touch_layout_delete_hint">Game ini akan kembali menggunakan layout default.</string>
 </resources>

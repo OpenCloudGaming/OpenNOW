@@ -37,6 +37,64 @@ class OnScreenControlsSettingsInstrumentedTest {
         }
     }
 
+    @Test fun gameLayoutsCanBeCreatedSwitchedAndDeletedInStreamSettings() {
+        var settings by mutableStateOf(AppSettings())
+        val gameKey = "gfn:test"
+        compose.setContent {
+            val layouts = settings.gameTouchLayouts[gameKey] ?: GameTouchLayouts()
+            val active = settings.touchSettingsFor(layouts.selected)
+            OpenNowTheme(settings, physicalControllerConnected = false) {
+                OnScreenControlsSettings(
+                    touch = active,
+                    stream = settings.stream,
+                    onTouchMouseSensitivityChange = {},
+                    presets = emptyList(),
+                    gyroscopeAvailable = false,
+                    onChange = {},
+                    onPresetsChange = {},
+                    onBack = {},
+                    livePreview = true,
+                    gameLayouts = {
+                        GameTouchLayoutPicker(
+                            gameTitle = "Test game",
+                            layouts = layouts,
+                            onSelect = { settings = settings.selectGameTouchLayout(gameKey, it) },
+                            onCreate = { settings = settings.createGameTouchLayout(gameKey, it) },
+                            onDelete = { settings = settings.deleteGameTouchLayout(gameKey, it) },
+                        )
+                    },
+                )
+            }
+        }
+
+        val inDialog = hasAnyAncestor(isDialog())
+        fun openLayouts() = compose.onNode(hasText("Touch layouts") and !inDialog).performClick()
+        fun option(label: String) = compose.onNode(hasText(label) and inDialog)
+        fun create(name: String) {
+            openLayouts()
+            option("New layout").performClick()
+            compose.onNode(hasSetTextAction() and inDialog).performTextInput(name)
+            option("Save").performClick()
+        }
+
+        create("Racing")
+        create("Menus")
+        openLayouts()
+        option("Menus").assertIsSelected()
+        option("Racing").performClick()
+        openLayouts()
+        option("Racing").assertIsSelected()
+        option("Default layout").performClick()
+        openLayouts()
+        option("Default layout").assertIsSelected()
+        option("Menus").performClick()
+        openLayouts()
+        option("Delete selected layout").performClick()
+        option("Delete").performClick()
+        option("Default layout").assertIsSelected()
+        option("Menus").assertDoesNotExist()
+    }
+
     private fun show(
         initial: AndroidTouchSettings = AndroidTouchSettings(),
         fontScale: Float = 1f,

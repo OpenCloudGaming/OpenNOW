@@ -11,6 +11,7 @@ import com.opencloudgaming.opennow.BOOSTEROID_PROVIDER_CODE
 import com.opencloudgaming.opennow.BoosteroidIntegration
 import com.opencloudgaming.opennow.BoosteroidPresentation
 import com.opencloudgaming.opennow.OpenNowUiState
+import com.opencloudgaming.opennow.OpenNowViewModel
 import com.opencloudgaming.opennow.SavedAccount
 import com.opencloudgaming.opennow.streamResolutionPixels
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +58,7 @@ private data class BoosteroidUiState(
 )
 
 internal data class BoosteroidLaunch(
+    val appId: Int,
     val title: String?,
     val settings: StreamSettings,
     val session: BoosteroidSession? = null,
@@ -307,7 +309,7 @@ internal class BoosteroidController(
         val token = token() ?: return
         if (state.value.launch != null || state.value.stopping) return
         recoveryAttempted = false
-        launch(game.title, boosteroidStreamSettings(settings)) {
+        launch(id, game.title, boosteroidStreamSettings(settings)) {
             val active = sessions.getActiveSessions(token).firstOrNull()
             if (active != null) {
                 _state.update { it.copy(activeSession = active) }
@@ -325,23 +327,25 @@ internal class BoosteroidController(
         if (state.value.launch != null || state.value.stopping) return
         recoveryAttempted = false
         val title = (state.value.store + state.value.library).firstOrNull { it.launchAppId == active.appId.toString() }?.title
-        launch(title, boosteroidStreamSettings(settings)) { sessions.claimSession(token, active) }
+        launch(active.appId, title, boosteroidStreamSettings(settings)) { sessions.claimSession(token, active) }
     }
 
     private fun launch(
+        appId: Int,
         title: String?,
         settings: StreamSettings,
         start: suspend () -> BoosteroidSession?,
     ) {
         val token = token() ?: return
-        _state.update { it.copy(launch = BoosteroidLaunch(title, settings), connected = false, error = null, selectedGame = null) }
+        val launch = BoosteroidLaunch(appId, title, settings)
+        _state.update { it.copy(launch = launch, connected = false, error = null, selectedGame = null) }
         launchJob = scope.launch {
             boosteroidResult {
                 val result = withTimeoutOrNull(240_000L) {
                     var session = start() ?: return@withTimeoutOrNull LaunchResult(null)
                     while (!session.isReadyForStream()) {
                         val pending = session
-                        _state.update { it.copy(launch = BoosteroidLaunch(title, settings, pending)) }
+                        _state.update { it.copy(launch = launch.copy(session = pending)) }
                         delay(2_000L)
                         session = sessions.pollSession(token, pending.sessionId)
                     }
@@ -349,7 +353,7 @@ internal class BoosteroidController(
                 } ?: error("Boosteroid launch timed out.")
                 result.session
             }.onSuccess { session ->
-                _state.update { it.copy(launch = session?.let { BoosteroidLaunch(title, settings, it) }) }
+                _state.update { it.copy(launch = session?.let { launch.copy(session = it) }) }
             }.onFailure { error ->
                 sessions.closePendingLaunches()
                 if (error is BoosteroidApiException && error.statusCode == 401) {
@@ -372,7 +376,7 @@ internal class BoosteroidController(
         }
         recoveryAttempted = true
         val settings = if (fallback) launch.settings.androidSafeVideoFallback() else launch.settings
-        launch(launch.title, settings) {
+        launch(launch.appId, launch.title, settings) {
             val active = sessions.getActiveSessions(token).firstOrNull { it.sessionId == session.sessionId }
                 ?: error("The Boosteroid session ended.")
             sessions.claimSession(token, active)
@@ -414,7 +418,7 @@ internal class BoosteroidController(
     }
 
     @Composable
-    override fun Stream(state: OpenNowUiState) {
+    override fun Stream(state: OpenNowUiState, viewModel: OpenNowViewModel) {
         val screen by this.state.collectAsStateWithLifecycle()
         val launch = screen.launch
         val session = launch?.session
@@ -423,7 +427,8 @@ internal class BoosteroidController(
                 launch = launch,
                 session = session,
                 tv = state.androidTvProfile,
-                touchSettings = state.settings.androidTouch,
+                settings = state.settings,
+                viewModel = viewModel,
                 stretchToFit = state.settings.stretchStreamToFit,
                 model = this,
                 onFirstFrame = {

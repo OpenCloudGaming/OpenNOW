@@ -1409,4 +1409,12 @@
     <plurals name="catalog_last_played_years_ago">
         <item quantity="other">%d年前</item>
     </plurals>
+    <string name="game_touch_layouts">触控布局</string>
+    <string name="game_touch_layout_default">默认布局</string>
+    <string name="game_touch_layout_new">新建布局</string>
+    <string name="game_touch_layout_name">布局名称</string>
+    <string name="game_touch_layout_new_hint">复制「%1$s」作为起点。对此副本的更改将为此游戏保存。</string>
+    <string name="game_touch_layout_delete_selected">删除所选布局</string>
+    <string name="game_touch_layout_delete_title">删除「%1$s」？</string>
+    <string name="game_touch_layout_delete_hint">此游戏将恢复使用默认布局。</string>
 </resources>

@@ -86,14 +86,7 @@ internal fun newTouchPreset(
 
 /** Applying a layout must not change input mode or hide an active overlay. */
 internal fun AndroidTouchSettings.applyingTouchPreset(preset: TouchControlPreset): AndroidTouchSettings =
-    preset.controls.normalizedPresetControls().copy(
-        enabled = enabled, mousePad = mousePad, mouseDirectClick = mouseDirectClick,
-        mouseButtonDragEnabled = mouseButtonDragEnabled,
-        experimentalSlideDirectClick = experimentalSlideDirectClick,
-        mouseWithTouchController = mouseWithTouchController,
-        nativeTouchMode = nativeTouchMode, nativeTouchOptedIn = nativeTouchOptedIn,
-        keyboardModeEnabled = keyboardModeEnabled, keyboardButtons = keyboardButtons,
-    )
+    preset.controls.normalizedPresetControls().withInputPreferencesFrom(this).copy(keyboardButtons = keyboardButtons)
 
 internal fun exportTouchPreset(preset: TouchControlPreset): String {
     val shared = SharedTouchPreset(

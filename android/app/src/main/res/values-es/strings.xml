@@ -1423,4 +1423,12 @@
         <item quantity="many">hace %d años</item>
         <item quantity="other">hace %d años</item>
     </plurals>
+    <string name="game_touch_layouts">Diseños táctiles</string>
+    <string name="game_touch_layout_default">Diseño predeterminado</string>
+    <string name="game_touch_layout_new">Nuevo diseño</string>
+    <string name="game_touch_layout_name">Nombre del diseño</string>
+    <string name="game_touch_layout_new_hint">Empieza con una copia de «%1$s». Los cambios de la copia se guardan para este juego.</string>
+    <string name="game_touch_layout_delete_selected">Eliminar el diseño seleccionado</string>
+    <string name="game_touch_layout_delete_title">¿Eliminar «%1$s»?</string>
+    <string name="game_touch_layout_delete_hint">Este juego volverá al diseño predeterminado.</string>
 </resources>

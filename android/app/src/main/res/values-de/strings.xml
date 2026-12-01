@@ -1416,4 +1416,12 @@
         <item quantity="one">vor %d Jahr</item>
         <item quantity="other">vor %d Jahren</item>
     </plurals>
+    <string name="game_touch_layouts">Touch-Layouts</string>
+    <string name="game_touch_layout_default">Standardlayout</string>
+    <string name="game_touch_layout_new">Neues Layout</string>
+    <string name="game_touch_layout_name">Layoutname</string>
+    <string name="game_touch_layout_new_hint">Beginne mit einer Kopie von „%1$s“. Änderungen an der Kopie werden für dieses Spiel gespeichert.</string>
+    <string name="game_touch_layout_delete_selected">Ausgewähltes Layout löschen</string>
+    <string name="game_touch_layout_delete_title">„%1$s“ löschen?</string>
+    <string name="game_touch_layout_delete_hint">Dieses Spiel verwendet anschließend wieder das Standardlayout.</string>
 </resources>

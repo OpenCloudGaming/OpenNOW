@@ -1409,4 +1409,12 @@
     <plurals name="catalog_last_played_years_ago">
         <item quantity="other">%d年前</item>
     </plurals>
+    <string name="game_touch_layouts">タッチレイアウト</string>
+    <string name="game_touch_layout_default">既定のレイアウト</string>
+    <string name="game_touch_layout_new">新規レイアウト</string>
+    <string name="game_touch_layout_name">レイアウト名</string>
+    <string name="game_touch_layout_new_hint">「%1$s」をコピーして作成します。コピーへの変更はこのゲーム用に保存されます。</string>
+    <string name="game_touch_layout_delete_selected">選択中のレイアウトを削除</string>
+    <string name="game_touch_layout_delete_title">「%1$s」を削除しますか？</string>
+    <string name="game_touch_layout_delete_hint">このゲームは既定のレイアウトに戻ります。</string>
 </resources>

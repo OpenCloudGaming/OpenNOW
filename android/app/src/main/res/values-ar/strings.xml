@@ -1444,4 +1444,12 @@
         <item quantity="many">قبل %d سنة</item>
         <item quantity="other">قبل %d سنة</item>
     </plurals>
+    <string name="game_touch_layouts">تخطيطات اللمس</string>
+    <string name="game_touch_layout_default">التخطيط الافتراضي</string>
+    <string name="game_touch_layout_new">تخطيط جديد</string>
+    <string name="game_touch_layout_name">اسم التخطيط</string>
+    <string name="game_touch_layout_new_hint">ابدأ بنسخة من «%1$s». تُحفظ تعديلات النسخة لهذه اللعبة.</string>
+    <string name="game_touch_layout_delete_selected">حذف التخطيط المحدد</string>
+    <string name="game_touch_layout_delete_title">هل تريد حذف «%1$s»؟</string>
+    <string name="game_touch_layout_delete_hint">ستعود هذه اللعبة إلى التخطيط الافتراضي.</string>
 </resources>

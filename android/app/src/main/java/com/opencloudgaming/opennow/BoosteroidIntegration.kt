@@ -57,7 +57,7 @@ internal interface BoosteroidIntegration {
     fun releaseInput()
 
     @Composable
-    fun Stream(state: OpenNowUiState)
+    fun Stream(state: OpenNowUiState, viewModel: OpenNowViewModel)
 }
 
 /** The shared UI can show provider data without putting it into NVIDIA's auth or session state. */

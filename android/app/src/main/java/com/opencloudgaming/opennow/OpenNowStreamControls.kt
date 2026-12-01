@@ -811,6 +811,8 @@ internal fun StreamControlsPanel(
     onOpenUpdate: () -> Unit,
     onButtonTone: () -> Unit,
     highlightDone: Boolean = false,
+    touchSettings: AndroidTouchSettings = settings.androidTouch,
+    gameLayouts: (@Composable () -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val doneFocusRequester = remember { FocusRequester() }
@@ -879,7 +881,7 @@ internal fun StreamControlsPanel(
         ) { currentPage ->
         if (currentPage == StreamControlsPage.TouchControls) {
             OnScreenControlsSettings(
-                touch = settings.androidTouch,
+                touch = touchSettings,
                 stream = settings.stream,
                 onTouchMouseSensitivityChange = onTouchMouseSensitivityChange,
                 presets = settings.touchControlPresets,
@@ -892,6 +894,7 @@ internal fun StreamControlsPanel(
                 gamepadLayoutActive = touchControlsVisible && !keyboardOverlayActive && !controllerMouseEmulationEnabled,
                 onVisibilityChange = { onButtonTone(); onTouchControlsToggle() },
                 onModeChange = { onButtonTone(); onKeyboardModeToggle(it) },
+                gameLayouts = gameLayouts,
                 onEditLayout = {
                     onButtonTone()
                     if (!touchLayoutEditing) onTouchLayoutEditingToggle()
@@ -1149,7 +1152,7 @@ internal fun StreamControlsPanel(
                                 checked = settings.androidTouch.mouseWithTouchController,
                                 onCheckedChange = { enabled ->
                                     onButtonTone()
-                                    onTouchSettingsChange(settings.androidTouch.copy(mouseWithTouchController = enabled))
+                                    onTouchSettingsChange(touchSettings.copy(mouseWithTouchController = enabled))
                                 },
                                 value = onOffLabel(settings.androidTouch.mouseWithTouchController),
                                 description = stringResource(R.string.stream_mouse_with_touch_controller_description),

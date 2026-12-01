@@ -739,6 +739,7 @@ data class AppSettings(
     /** One-time upgrade from the old 0% touch-stick default; later explicit choices are retained. */
     val touchJoystickDefaultVersion: Int = 0,
     val touchControlPresets: List<TouchControlPreset> = emptyList(),
+    val gameTouchLayouts: Map<String, GameTouchLayouts> = emptyMap(),
     val androidStreamGuideDismissed: Boolean = false,
     val androidPhysicalControllerPromptDismissed: Boolean = false,
     val discordRichPresence: Boolean = false,

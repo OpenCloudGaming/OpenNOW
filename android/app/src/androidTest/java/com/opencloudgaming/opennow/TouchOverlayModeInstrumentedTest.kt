@@ -22,8 +22,10 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
@@ -144,6 +146,45 @@ class TouchOverlayModeInstrumentedTest {
         compose.runOnIdle {
             assertEquals(listOf("mouse1:true", "mouse1:false", "mouse3:true", "mouse3:false"), input.calls)
         }
+    }
+
+    @Test fun editingASavedLayoutKeepsPendingDragsWhenOtherControlsChange() {
+        val input = RecordingInput()
+        val gameKey = "gfn:test"
+        var settings by mutableStateOf(AppSettings(androidTouch = AndroidTouchSettings(keyboardModeEnabled = true))
+            .createGameTouchLayout(gameKey, "Custom"))
+        val layoutId = settings.gameTouchLayouts.getValue(gameKey).selected!!.id
+        var editing by mutableStateOf(true)
+        compose.setContent {
+            val layout = settings.gameTouchLayouts.getValue(gameKey).selected
+            OpenNowTheme(settings, physicalControllerConnected = false) {
+                TouchOverlay(
+                    client = input,
+                    mouseOutput = input,
+                    touch = settings.touchSettingsFor(layout),
+                    layoutEditing = editing,
+                    onButtonTone = {},
+                    onSaveAllOffsets = { offsets ->
+                        settings = settings.updateTouchLayout(gameKey, layoutId) { it.copy(offsets = it.offsets + offsets) }
+                    },
+                    onButtonAppearanceChange = { _, _ -> },
+                )
+            }
+        }
+
+        val before = buttonCenter("LMB")
+        compose.onRoot().performTouchInput { swipe(before, before - Offset(100f, 40f), 500) }
+        val moved = buttonCenter("LMB")
+        assertTrue(moved.x < before.x - 40f)
+        compose.runOnIdle {
+            settings = settings.updateTouchLayout(gameKey, layoutId) { it.withOffset("face_landscape", 4f, 5f) }
+            editing = false
+        }
+        assertEquals(moved.x, buttonCenter("LMB").x, 1f)
+        compose.runOnIdle { settings = settings.selectGameTouchLayout(gameKey, null) }
+        assertEquals(before.x, buttonCenter("LMB").x, 1f)
+        compose.runOnIdle { settings = settings.selectGameTouchLayout(gameKey, layoutId) }
+        assertEquals(moved.x, buttonCenter("LMB").x, 1f)
     }
 
     private fun buttonCenter(label: String): Offset =

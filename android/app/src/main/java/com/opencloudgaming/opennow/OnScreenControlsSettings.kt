@@ -65,6 +65,7 @@ internal fun OnScreenControlsSettings(
     onVisibilityChange: (Boolean) -> Unit = { onChange(touch.copy(enabled = it)) },
     onModeChange: (Boolean) -> Unit = { onChange(touch.copy(keyboardModeEnabled = it)) },
     onEditLayout: (() -> Unit)? = null,
+    gameLayouts: (@Composable () -> Unit)? = null,
     headerActions: @Composable RowScope.() -> Unit = {},
     additionalSettings: @Composable () -> Unit = {},
     notice: @Composable () -> Unit = {},
@@ -143,6 +144,7 @@ internal fun OnScreenControlsSettings(
                                 item {
                                     ControlSwitchRow(stringResource(R.string.controls_show), controlsVisible, onVisibilityChange)
                                 }
+                                if (gameLayouts != null) item { gameLayouts() }
                                 item {
                                     ControlSection(stringResource(R.string.controls_section_input)) {
                                         ControlNavigationRow(

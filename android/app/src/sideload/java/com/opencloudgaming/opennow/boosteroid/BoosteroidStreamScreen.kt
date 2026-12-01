@@ -42,22 +42,28 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.opencloudgaming.opennow.AndroidTouchSettings
+import com.opencloudgaming.opennow.AppSettings
+import com.opencloudgaming.opennow.BOOSTEROID_GAME_PREFIX
+import com.opencloudgaming.opennow.GameTouchLayoutPicker
+import com.opencloudgaming.opennow.OpenNowViewModel
 import com.opencloudgaming.opennow.R
 import com.opencloudgaming.opennow.StreamKeyboardBar
 import com.opencloudgaming.opennow.StreamRuntimeStats
 import com.opencloudgaming.opennow.TouchMouseState
-import com.opencloudgaming.opennow.TouchOverlay
+import com.opencloudgaming.opennow.StreamTouchLayoutOverlay
+import com.opencloudgaming.opennow.TouchLayoutEditorPanel
 import com.opencloudgaming.opennow.parseResolutionPixelsOrNull
 import com.opencloudgaming.opennow.rememberPhysicalControllerConnected
 import com.opencloudgaming.opennow.streamResolutionPixels
+import com.opencloudgaming.opennow.touchSettingsFor
 
 @Composable
 internal fun BoosteroidStreamScreen(
     launch: BoosteroidLaunch,
     session: BoosteroidSession,
     tv: Boolean,
-    touchSettings: AndroidTouchSettings,
+    settings: AppSettings,
+    viewModel: OpenNowViewModel,
     stretchToFit: Boolean,
     model: BoosteroidController,
     onFirstFrame: () -> Unit,
@@ -66,10 +72,19 @@ internal fun BoosteroidStreamScreen(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controllerConnected = rememberPhysicalControllerConnected(enabled = true)
+    val gameKey = "$BOOSTEROID_GAME_PREFIX${launch.appId}"
+    val gameLayouts = settings.gameTouchLayouts[gameKey]
+    val activeTouchLayout = gameLayouts?.selected
+    val touchSettings = remember(settings.androidTouch, activeTouchLayout) {
+        settings.touchSettingsFor(activeTouchLayout)
+    }
     var menuOpen by remember(session) { mutableStateOf(false) }
     var keyboardOpen by remember(session) { mutableStateOf(false) }
     var keyboardText by remember(session) { mutableStateOf(TextFieldValue()) }
-    var touchControls by remember(session, controllerConnected) { mutableStateOf(!tv && !controllerConnected) }
+    var touchControls by remember(session, controllerConnected) {
+        mutableStateOf(!tv && !controllerConnected && settings.androidTouch.enabled)
+    }
+    var touchLayoutEditing by remember(session, activeTouchLayout?.id) { mutableStateOf(false) }
     var muted by remember(session) { mutableStateOf(false) }
     var firstFrame by remember(session) { mutableStateOf(false) }
     var cursor by remember(session) { mutableStateOf<StreamRemoteCursorState?>(null) }
@@ -90,10 +105,11 @@ internal fun BoosteroidStreamScreen(
     }
     val touchMouse = remember(client) { TouchMouseState() }
     LaunchedEffect(stretchToFit) { touchMouse.reset(client) }
-    val menuVisible = menuOpen || keyboardOpen
+    val menuVisible = menuOpen || keyboardOpen || touchLayoutEditing
     BackHandler {
         when {
             keyboardOpen -> keyboardOpen = false
+            touchLayoutEditing -> touchLayoutEditing = false
             menuOpen -> menuOpen = false
             else -> menuOpen = true
         }
@@ -154,15 +170,23 @@ internal fun BoosteroidStreamScreen(
             cursor?.takeIf { firstFrame && it.absolute && it.visible && !menuVisible }?.let {
                 BoosteroidCursor(it, aspect, stretchToFit)
             }
-            if (firstFrame && touchControls && !menuVisible) {
-                TouchOverlay(
+            if (firstFrame && (touchControls || touchLayoutEditing) && !menuOpen && !keyboardOpen) {
+                StreamTouchLayoutOverlay(
                     client = client,
                     mouseOutput = client,
-                    touch = touchSettings,
+                    touch = touchSettings.copy(enabled = true),
+                    gameKey = gameKey,
+                    layoutId = activeTouchLayout?.id,
+                    viewModel = viewModel,
                     onButtonTone = {},
-                    layoutEditing = false,
-                    onSaveAllOffsets = {},
-                    onButtonAppearanceChange = { _, _ -> },
+                    layoutEditing = touchLayoutEditing,
+                    inputEnabled = !menuVisible,
+                )
+            }
+            if (touchLayoutEditing) {
+                TouchLayoutEditorPanel(
+                    onDone = { touchLayoutEditing = false },
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
             if (keyboardOpen) {
@@ -219,6 +243,11 @@ internal fun BoosteroidStreamScreen(
                         TextButton(onClick = { touchControls = !touchControls }) {
                             Text(stringResource(if (touchControls) R.string.boosteroid_hide_controls else R.string.boosteroid_controls))
                         }
+                        if (!tv && firstFrame && touchControls) {
+                            TextButton(onClick = { menuOpen = false; touchLayoutEditing = true }) {
+                                Text(stringResource(R.string.controls_edit_layout))
+                            }
+                        }
                         TextButton(onClick = {
                             muted = !muted
                             client?.setAudioMuted(muted)
@@ -233,6 +262,7 @@ internal fun BoosteroidStreamScreen(
                         }
                         TextButton(onClick = model::stop) { Text(stringResource(R.string.boosteroid_end_session)) }
                     }
+                    if (!tv) GameTouchLayoutPicker(gameKey, launch.title, gameLayouts, viewModel)
                 }
             }
         }

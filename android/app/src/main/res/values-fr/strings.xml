@@ -1423,4 +1423,12 @@
         <item quantity="many">il y a %d ans</item>
         <item quantity="other">il y a %d ans</item>
     </plurals>
+    <string name="game_touch_layouts">Dispositions tactiles</string>
+    <string name="game_touch_layout_default">Disposition par défaut</string>
+    <string name="game_touch_layout_new">Nouvelle disposition</string>
+    <string name="game_touch_layout_name">Nom de la disposition</string>
+    <string name="game_touch_layout_new_hint">Commencez avec une copie de « %1$s ». Les modifications de la copie sont enregistrées pour ce jeu.</string>
+    <string name="game_touch_layout_delete_selected">Supprimer la disposition sélectionnée</string>
+    <string name="game_touch_layout_delete_title">Supprimer « %1$s » ?</string>
+    <string name="game_touch_layout_delete_hint">Ce jeu utilisera de nouveau la disposition par défaut.</string>
 </resources>
