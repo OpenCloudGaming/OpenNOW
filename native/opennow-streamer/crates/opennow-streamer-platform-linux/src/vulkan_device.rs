@@ -207,7 +207,7 @@ pub(crate) fn physical_device_allowed(device_type: ash::vk::PhysicalDeviceType) 
         )
 }
 
-#[cfg(feature = "vulkan")]
+#[cfg(all(feature = "vulkan", any(feature = "ffmpeg", test)))]
 fn has_video_decode_queue(queue_families: &[ash::vk::QueueFamilyProperties]) -> bool {
     queue_families.iter().any(|family| {
         family
@@ -219,7 +219,7 @@ fn has_video_decode_queue(queue_families: &[ash::vk::QueueFamilyProperties]) -> 
 /// Whether any Vulkan device has a video decode queue family. FFmpeg's Vulkan
 /// hwdevice setup is not safe to reach without one (see the check in
 /// `implementation::create`), so Vulkan Video is skipped before it runs.
-#[cfg(feature = "vulkan")]
+#[cfg(all(feature = "ffmpeg", feature = "vulkan"))]
 pub(crate) fn any_video_decode_queue() -> bool {
     use std::sync::OnceLock;
     static RESULT: OnceLock<bool> = OnceLock::new();
