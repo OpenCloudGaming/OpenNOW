@@ -27,8 +27,9 @@ The handset and tablet Store and Library request a compact Native Advanced ad wh
 visible. Space UI has a top Library ad and inline ads in the Library and expanded Discover grid.
 Inline slots fall after complete rows at least 30 games apart and stay collapsed until filled.
 Catalog requests are limited to two concurrent loads and ads scroll with the content.
-Set the shared **Store** ad unit's media type to **Image** in AdMob. Release builds request OpenNOW's
-live units after Google's consent SDK allows it. Debug builds default to Google's sample units.
+Top cards share the **Store** ad unit, and inline catalog cards use a separate native ad unit.
+Set both units' media type to **Image** in AdMob. Release builds request OpenNOW's live units after
+Google's consent SDK allows it. Debug builds default to Google's sample units.
 Use `./gradlew :app:assembleDebug -PadMobLive=true` when a debug APK needs the live units.
 Configure the app's consent messages in AdMob's **Privacy & messaging** before shipping.
 Catalog ads prefetch and can appear while users scroll. The Store and Library can show ads while a

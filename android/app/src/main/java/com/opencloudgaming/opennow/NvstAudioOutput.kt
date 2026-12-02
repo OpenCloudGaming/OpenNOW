@@ -5,8 +5,12 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+
+private const val NVST_AUDIO_PENDING_LIMIT_BYTES = 19_200
+private const val NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS = 5_000L
 
 /** Android's Opus decoder; partial writes retain PCM within a bounded 100 ms queue. */
 internal class NvstAudioOutput(
@@ -18,6 +22,10 @@ internal class NvstAudioOutput(
     private val info = MediaCodec.BufferInfo()
     private val pending = java.util.ArrayDeque<ByteBuffer>()
     private var pendingBytes = 0
+    private var peakPendingBytes = 0
+    private var droppedPcmBytes = 0L
+    private var droppedOpusPackets = 0L
+    private var lastPressureLoggedAtMs = -NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS
     private var appliedMute: Boolean? = null
 
     init {
@@ -64,9 +72,8 @@ internal class NvstAudioOutput(
             codec.getInputBuffer(index)!!.apply { clear(); put(bytes) }
             codec.queueInputBuffer(index, 0, size, ptsUs, 0)
         } else {
-            NativeInputDiagnostics.retainThrottled("nvst.audio-input", 1_000) {
-                "NVST audio decoder input unavailable; packet dropped"
-            }
+            droppedOpusPackets++
+            recordPressure("decoder-input-unavailable")
         }
         drain()
     }
@@ -92,13 +99,22 @@ internal class NvstAudioOutput(
                     if (pending.isEmpty()) writePcm(pcm)
                     if (pcm.hasRemaining()) {
                         // A stalled output cannot retain unbounded audio or block the video worker.
-                        while (pending.isNotEmpty() && pendingBytes + pcm.remaining() > 19200) {
-                            pendingBytes -= pending.removeFirst().remaining()
+                        val previousDroppedBytes = droppedPcmBytes
+                        while (pending.isNotEmpty() && pendingBytes + pcm.remaining() > NVST_AUDIO_PENDING_LIMIT_BYTES) {
+                            val droppedBytes = pending.removeFirst().remaining()
+                            pendingBytes -= droppedBytes
+                            droppedPcmBytes += droppedBytes
                         }
-                        if (pcm.remaining() <= 19200) {
+                        if (pcm.remaining() <= NVST_AUDIO_PENDING_LIMIT_BYTES) {
                             val retained = ByteBuffer.allocateDirect(pcm.remaining()).apply { put(pcm); flip() }
                             pendingBytes += retained.remaining()
+                            peakPendingBytes = maxOf(peakPendingBytes, pendingBytes)
                             pending.addLast(retained)
+                        } else {
+                            droppedPcmBytes += pcm.remaining()
+                        }
+                        if (droppedPcmBytes != previousDroppedBytes) {
+                            recordPressure("pcm-queue-overflow")
                         }
                     }
                 }
@@ -122,9 +138,27 @@ internal class NvstAudioOutput(
             check(it >= 0) { "NVST audio output write failed: $it" }
         }
 
+    private fun recordPressure(event: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPressureLoggedAtMs < NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS) return
+        lastPressureLoggedAtMs = now
+        NativeInputDiagnostics.retain("nvst.audio-pressure", diagnosticSummary(event))
+    }
+
+    private fun diagnosticSummary(event: String): String =
+        "NVST audio event=$event droppedOpusPackets=$droppedOpusPackets " +
+            "droppedPcmBytes=$droppedPcmBytes pendingPcmBytes=$pendingBytes peakPendingPcmBytes=$peakPendingBytes"
+
     fun close() {
-        try { codec.stop() } finally {
-            try { codec.release() } finally { track.release() }
+        try {
+            NativeInputDiagnostics.addRetained(
+                "nvst.audio-summary",
+                "${diagnosticSummary("close")} trackUnderruns=${track.underrunCount}",
+            )
+        } finally {
+            try { codec.stop() } finally {
+                try { codec.release() } finally { track.release() }
+            }
         }
     }
 }

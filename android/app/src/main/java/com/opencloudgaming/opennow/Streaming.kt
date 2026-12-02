@@ -1194,9 +1194,9 @@ class NativeStreamClient(
             recordControllerKey(event, receivedAtMs, ready = true, routed = true, handled = handled)
             if (handled) return true
         } else if (controllerInput) {
-            // Numbered/unknown buttons can miss the gamepad router entirely. Preserve their
-            // scan codes too; otherwise the very buttons requiring a compatibility fix vanish.
-            recordControllerKey(event, receivedAtMs, ready = true, routed = false, handled = false)
+            val consume = NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(controllerInput, event.keyCode)
+            recordControllerKey(event, receivedAtMs, ready = true, routed = false, handled = consume)
+            if (consume) return true
         }
         val hardwareKeyboard = event.isHardwareKeyboardSource()
         val remappedKeyCode = if (hardwareKeyboard) physicalInputSettings.keyboardKeyCode(event.keyCode) else event.keyCode
@@ -1369,15 +1369,14 @@ class NativeStreamClient(
             return immediate?.let(::sendNativeTouchBatch) ?: true
         }
 
-        // A final pending position must reach the ordered channel before the lift/cancel edge.
+        // Offer the final pending position before the edge on the same ordered channel.
         val pendingMove = synchronized(nativeTouchMoveLock) {
             nativeTouchMoveFlushJob?.cancel()
             nativeTouchMoveFlushJob = null
             nativeTouchMoveLimiter.flush(SystemClock.elapsedRealtime())
         }
-        // The pending absolute position is sent before the edge below on the same ordered channel,
-        // so the host cannot observe a lift before the last drag position.
-        if (pendingMove != null && !sendNativeTouchBatch(pendingMove)) return false
+        // A failed MOVE must not suppress a lift or cancel. The edge carries its own position.
+        pendingMove?.let(::sendNativeTouchBatch)
         return sendNativeTouchBatch(touches)
     }
 

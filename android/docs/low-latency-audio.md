@@ -77,7 +77,7 @@ idle draining, worker error propagation, and joined shutdown. The Android
 network packet and repeated codec/track creation and release. Neither test proves
 the audible NTE/gamepad symptom is resolved. Retest that game with the reported
 controller, compare connected/disconnected playback, and check retained
-`nvst.audio-worker`, `nvst.audio-input`, and `nvst.audio-failure` diagnostics.
+`nvst.audio-worker`, `nvst.audio-pressure`, `nvst.audio-summary`, and `nvst.audio-failure` diagnostics.
 
 Validation: 193 Rust tests passed (one existing test ignored), all 1,454 Android
 unit tests passed, and the four-ABI debug APK built. The Android 17 arm64 emulator

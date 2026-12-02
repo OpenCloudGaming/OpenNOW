@@ -36,7 +36,9 @@ val buildingPlayReleaseBundle =
 
 val liveAdsInDebug = providers.gradleProperty("adMobLive").map(String::toBooleanStrict).orElse(false).get()
 val liveAdMobAppId = "ca-app-pub-7122298728977161~1479293036"
-val liveCatalogAdUnit = "ca-app-pub-7122298728977161/6903384802"
+val liveCatalogTopAdUnit = "ca-app-pub-7122298728977161/6903384802"
+val liveCatalogInlineAdUnit = "ca-app-pub-7122298728977161/1978231300"
+val testCatalogAdUnit = "ca-app-pub-3940256099942544/2247696110"
 val liveColoursAdUnit = "ca-app-pub-7122298728977161/7896458732"
 
 android {
@@ -50,8 +52,8 @@ android {
         // target changes are audited; LAN access is permission-gated at its feature boundary.
         //noinspection EditedTargetSdkVersion
         targetSdk = 37
-        versionCode = 210
-        versionName = "2.5.4"
+        versionCode = 212
+        versionName = "2.5.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())
@@ -69,17 +71,20 @@ android {
         debug {
             isMinifyEnabled = false
             val appId = if (liveAdsInDebug) liveAdMobAppId else "ca-app-pub-3940256099942544~3347511713"
-            val catalogUnit = if (liveAdsInDebug) liveCatalogAdUnit else "ca-app-pub-3940256099942544/2247696110"
+            val topCatalogUnit = if (liveAdsInDebug) liveCatalogTopAdUnit else testCatalogAdUnit
+            val inlineCatalogUnit = if (liveAdsInDebug) liveCatalogInlineAdUnit else testCatalogAdUnit
             val coloursUnit = if (liveAdsInDebug) liveColoursAdUnit else "ca-app-pub-3940256099942544/5224354917"
             manifestPlaceholders["storeAdMobAppId"] = appId
-            buildConfigField("String", "STORE_NATIVE_AD_UNIT_ID", "\"$catalogUnit\"")
+            buildConfigField("String", "CATALOG_TOP_NATIVE_AD_UNIT_ID", "\"$topCatalogUnit\"")
+            buildConfigField("String", "CATALOG_INLINE_NATIVE_AD_UNIT_ID", "\"$inlineCatalogUnit\"")
             buildConfigField("String", "COLOURS_REWARDED_AD_UNIT_ID", "\"$coloursUnit\"")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             manifestPlaceholders["storeAdMobAppId"] = liveAdMobAppId
-            buildConfigField("String", "STORE_NATIVE_AD_UNIT_ID", "\"$liveCatalogAdUnit\"")
+            buildConfigField("String", "CATALOG_TOP_NATIVE_AD_UNIT_ID", "\"$liveCatalogTopAdUnit\"")
+            buildConfigField("String", "CATALOG_INLINE_NATIVE_AD_UNIT_ID", "\"$liveCatalogInlineAdUnit\"")
             buildConfigField("String", "COLOURS_REWARDED_AD_UNIT_ID", "\"$liveColoursAdUnit\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

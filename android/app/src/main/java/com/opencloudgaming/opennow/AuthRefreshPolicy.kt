@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,3 +30,28 @@ internal fun refreshCredentialsRejected(failures: List<Exception>): Boolean =
 internal fun AuthSession?.isSameAuthAccount(expected: AuthSession): Boolean =
     this != null && user.userId == expected.user.userId &&
         provider.idpId == expected.provider.idpId && provider.code == expected.provider.code
+
+internal fun AuthSession.gfnRequestToken(): String = tokens.idToken ?: tokens.accessToken
+
+internal suspend fun <T> retryGfnCatalogUnauthorized(
+    session: AuthSession,
+    refresh: suspend (AuthSession) -> AuthSession?,
+    request: suspend (String) -> T,
+): T {
+    val token = session.gfnRequestToken()
+    try {
+        return request(token)
+    } catch (rejected: GfnGraphQlUnauthorizedException) {
+        val refreshed = try {
+            refresh(session)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            throw rejected
+        }
+        if (refreshed == null || !refreshed.isSameAuthAccount(session)) throw rejected
+        val newToken = refreshed.gfnRequestToken()
+        if (newToken == token) throw rejected
+        return request(newToken)
+    }
+}

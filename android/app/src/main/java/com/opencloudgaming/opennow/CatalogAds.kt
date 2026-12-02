@@ -144,7 +144,7 @@ private suspend fun keepTopCatalogAdLoaded(
 ) {
     while (true) {
         snapshotFlow(isVisiblePage).first { it }
-        val ad = requestCatalogNativeAd(access, isVisiblePage)
+        val ad = requestCatalogNativeAd(access, BuildConfig.CATALOG_TOP_NATIVE_AD_UNIT_ID, isVisiblePage)
         if (ad == null) {
             delay(CATALOG_AD_RETRY_DELAY)
             continue
@@ -198,7 +198,9 @@ internal fun rememberCatalogNativeAds(
                 }
                 while (true) {
                     snapshotFlow { !grid.isScrollInProgress && wanted.any { slots[it] == null } }.first { it }
-                    val ad = requestCatalogNativeAd(access) { wanted.any { slots[it] == null } }
+                    val ad = requestCatalogNativeAd(access, BuildConfig.CATALOG_INLINE_NATIVE_AD_UNIT_ID) {
+                        wanted.any { slots[it] == null }
+                    }
                     if (ad == null) {
                         delay(CATALOG_AD_RETRY_DELAY)
                         continue
@@ -293,7 +295,11 @@ internal fun CatalogAdRow(ad: NativeAd?, compact: Boolean, modifier: Modifier = 
     CatalogNativeAdCard(ad, compact, row)
 }
 
-private suspend fun requestCatalogNativeAd(access: CatalogAdAccess, isWanted: () -> Boolean): NativeAd? {
+private suspend fun requestCatalogNativeAd(
+    access: CatalogAdAccess,
+    adUnitId: String,
+    isWanted: () -> Boolean,
+): NativeAd? {
     val activity = access.activity
     val lifecycle = activity.lifecycle
     lifecycle.withResumed {}
@@ -310,7 +316,7 @@ private suspend fun requestCatalogNativeAd(access: CatalogAdAccess, isWanted: ()
             // even if the placement disappears, so rapid navigation cannot pile up requests.
             val completed = withContext(NonCancellable) {
                 withTimeoutOrNull(GOOGLE_AD_LOAD_TIMEOUT) {
-                    loaded = loadCatalogNativeAd(app) {
+                    loaded = loadCatalogNativeAd(app, adUnitId) {
                         requestContext.isActive && lifecycle.currentState == Lifecycle.State.RESUMED &&
                             access.canShowAds && isWanted()
                     }
@@ -329,13 +335,14 @@ private suspend fun requestCatalogNativeAd(access: CatalogAdAccess, isWanted: ()
 
 private suspend fun loadCatalogNativeAd(
     app: Context,
+    adUnitId: String,
     canRequest: () -> Boolean,
 ): NativeAd? = suspendCancellableCoroutine { result ->
     CoroutineScope(result.context).launch(Dispatchers.IO) {
         try {
-            val loader = AdLoader.Builder(app, BuildConfig.STORE_NATIVE_AD_UNIT_ID)
+            val loader = AdLoader.Builder(app, adUnitId)
                 .forNativeAd { ad ->
-                    // Catalog placements use the image-only unit to avoid video work while browsing.
+                    // Catalog placements use image-only units to avoid video work while browsing.
                     if (ad.mediaContent?.hasVideoContent() == true || ad.headline.isNullOrBlank()) {
                         Log.d(CATALOG_ADS_TAG, "Native creative does not fit the image placement")
                         ad.destroy()

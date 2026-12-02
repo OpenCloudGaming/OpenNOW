@@ -1,4 +1,15 @@
 {
+    "212": {
+    "version": "2.5.6",
+    "notes": [
+      "Per-game controller settings",
+      "Controller input matching fixes",
+      "KB & Mouse passthrough fixes",
+      "Direct click fixes",
+      "Optimizations",
+      "401 Fixes"
+    ]
+  },
   "210": {
     "version": "2.5.4",
     "notes": [

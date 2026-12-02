@@ -135,6 +135,19 @@ class InputEncoderGamepadTest {
     }
 
     @Test
+    fun consumesUnmappedNumberedControllerButtonsBeforeAndroidCanFallBackToA() {
+        for (keyCode in KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16) {
+            assertFalse(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertTrue(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(true, keyCode))
+            assertFalse(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(false, keyCode))
+        }
+        for (keyCode in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_L2)) {
+            assertTrue(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertFalse(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(true, keyCode))
+        }
+    }
+
+    @Test
     fun buildsSteamMenuAsGuideHeldWithA() {
         assertEquals(GamepadButtonMapping.GUIDE, SteamMenuChord.buttons(aPressed = false))
         assertEquals(

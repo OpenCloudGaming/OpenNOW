@@ -324,7 +324,6 @@ internal val TopBarCompactControlHeight = 30.dp
 internal const val DEVICE_LOGIN_SIDE_BY_SIDE_MIN_WIDTH_DP = 520
 internal const val COMPACT_STREAM_DEVICE_STATUS_REFRESH_MS = 5_000L
 internal const val QUEUE_POSITION_VISUAL_SETTLE_MS = 1100L
-internal const val ACTIVE_STREAM_MODE_NOTICE_DURATION_MS = 8_000L
 internal const val STREAM_NETWORK_NOTICE_DURATION_MS = 12_000L
 internal val UiAccent.color: Color
     get() = when (this) {

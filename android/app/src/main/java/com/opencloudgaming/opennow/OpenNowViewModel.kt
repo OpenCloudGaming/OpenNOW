@@ -242,6 +242,7 @@ private data class PendingActiveSessionLaunch(
     val launchAppId: String,
     val baseUrl: String,
     val settings: StreamSettings,
+    val requestedSettings: StreamSettings,
     val accountLinked: Boolean,
     val activeSession: ActiveSessionInfo,
     val returnPage: AppPage,
@@ -540,7 +541,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private val diagnosticHistoryStore = openNowApplication.diagnosticHistoryStore
     private val queueAdReportMutex = Mutex()
     private val accountConnectorRefreshMutex = Mutex()
-    private val runtimeResolutionNoticeKeys = mutableSetOf<String>()
+    private val runtimeResolutionRefreshKeys = mutableSetOf<String>()
+    private var lastLoggedStreamMode: ActiveStreamModeStatus? = null
     private val debugEventsLock = Any()
     private val debugEvents = ArrayDeque<DebugLogEvent>()
     private val authRestoreMutex = Mutex()
@@ -1381,9 +1383,6 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-
-    fun submitBugReport(title: String, description: String) =
-        submitBugReport(title, description, knownIssueOverrideKey = null)
 
     internal fun submitBugReport(
         title: String,
@@ -2277,11 +2276,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         gameDetailsJob = viewModelScope.launch {
             val details = try {
                 withContext(Dispatchers.IO) {
-                    catalogRepository.hydrateGameDetails(
-                        token = auth.tokens.idToken ?: auth.tokens.accessToken,
-                        providerStreamingBaseUrl = effectiveStreamingBaseUrl(auth),
-                        game = game,
-                    )
+                    withGfnCatalogAuth(auth) { token ->
+                        catalogRepository.hydrateGameDetails(
+                            token = token,
+                            providerStreamingBaseUrl = effectiveStreamingBaseUrl(auth),
+                            game = game,
+                        )
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -2692,14 +2693,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 serverInfoRepository.regions(token, session.provider.streamingServiceUrl)
             }
             val fetchedSubscription = subscription.await()
-            val enrichedSession = persistSubscriptionTier(session, fetchedSubscription)
+            persistSubscriptionTier(session, fetchedSubscription)
             val fetchedRegions = regions.await()
             _state.update { current ->
                 current.copy(
-                    authSession = current.authSession
-                        ?.takeIf { it.user.userId == enrichedSession.user.userId }
-                        ?.let { enrichedSession }
-                        ?: current.authSession,
+                    authSession = current.authSession?.let { active ->
+                        if (active.isSameAuthAccount(session)) active.withSubscriptionTier(fetchedSubscription) else active
+                    },
                     savedAccounts = savedAccountsSnapshot(),
                     subscriptionInfo = fetchedSubscription
                         ?: current.subscriptionInfo
@@ -2780,10 +2780,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 refreshLibrary = refresh@{
                     try {
                         val currentSession = state.value.authSession ?: return@refresh
-                        val token = accountConnectorAuthToken(currentSession)
                         if (isCurrentScope()) {
                             val library = withContext(Dispatchers.IO) {
-                                catalogRepository.fetchLibraryGames(token, baseUrl, isCurrentScope).also {
+                                withGfnCatalogAuth(currentSession) { token ->
+                                    catalogRepository.fetchLibraryGames(token, baseUrl, isCurrentScope)
+                                }.also {
                                     if (isCurrentScope()) catalogCacheStore.saveLibraryGames(session.user.userId, baseUrl, it)
                                 }
                             }
@@ -3124,12 +3125,6 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 eligibleSettings = requestedSettings,
                 initialSettings = settings,
             )
-            if (settings != requestedSettings) {
-                recordDebugEvent(
-                    "launch",
-                    "Adjusted stream settings requested=${requestedSettings.debugSummary()} effective=${settings.debugSummary()}",
-                )
-            }
             var baseUrl = streamingBaseUrlOverride ?: effectiveStreamingBaseUrl()
             val manuallySelectedServer = manuallySelectedServerForReport(
                 streamingBaseUrlOverride = streamingBaseUrlOverride,
@@ -3233,6 +3228,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         launchAppId = launchAppId,
                         baseUrl = baseUrl,
                         settings = settings,
+                        requestedSettings = requestedSettings,
                         accountLinked = accountLinked,
                         activeSession = activeConflict,
                         returnPage = returnPage,
@@ -3389,6 +3385,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         resumedSession: Boolean = false,
     ) {
         streamSessionRecoveryTracker.reset()
+        lastLoggedStreamMode = null
+        runtimeResolutionRefreshKeys.clear()
         _state.update { it.copy(resumedStreamSession = resumedSession, streamVideoRecoveryReason = null) }
         if (!sessionReportFinalizedForStop && diagnosticStreamHistory.capture().samples.isNotEmpty()) {
             retainMeasuredStream(streamSessionReportAccumulator?.finish(System.currentTimeMillis()))
@@ -3403,6 +3401,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             eligibleSettings = eligibleSettings,
             initialSettings = initialSettings,
             resumedSession = resumedSession,
+        )
+        recordDebugEvent(
+            "launch",
+            "Launch profile requested=${eligibleSettings.debugSummary()} initial=${initialSettings.debugSummary()} " +
+                "resumed=$resumedSession",
         )
         streamSessionReportAccumulator = null
         streamRuntimeDiagnosticsSampler.reset()
@@ -3806,7 +3809,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             prepareSessionReport(
                 gameTitle = gameForActiveSession(pending.activeSession)?.title ?: pending.game.title,
                 selectedSettings = state.value.settings.stream,
-                eligibleSettings = streamSettingsBeforeDeviceAdjustment(),
+                eligibleSettings = pending.requestedSettings,
                 initialSettings = resumeSettings,
                 resumedSession = true,
             )
@@ -3925,6 +3928,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             androidTvProfile = androidTvProfile,
         )
     }
+
+    internal fun requestedStreamSettingsForActiveSession(transportSettings: StreamSettings): StreamSettings =
+        streamReportLaunchProfile?.eligibleSettings ?: transportSettings
 
     private suspend fun resolveFallbackLaunchAppId(
         token: String,
@@ -4104,8 +4110,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             accumulator.recordNetwork(diagnostics)
             if (includeDevice) {
-                val requestedSettings = streamSettingsBeforeDeviceAdjustment()
-                val transportSettings = state.value.activeStreamSettings ?: requestedSettings
+                val transportSettings = state.value.activeStreamSettings ?: return@sampleIfDue
+                val requestedSettings = requestedStreamSettingsForActiveSession(transportSettings)
                 recordDebugEvent(
                     "runtime",
                     "stats requestedMaxBitrateMbps=${requestedSettings.maxBitrateMbps} transportMaxBitrateMbps=${transportSettings.maxBitrateMbps} " +
@@ -4143,41 +4149,29 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    internal fun recordActiveStreamMode(status: ActiveStreamModeStatus) {
+    internal fun recordActiveStreamMode(status: ActiveStreamModeStatus, recoveryReason: String?) {
         ensureSessionReportAccumulator()
         streamSessionReportAccumulator?.recordActiveMode(status)
+        if (lastLoggedStreamMode != status) {
+            lastLoggedStreamMode = status
+            recordDebugEvent("stream", "Active stream mode ${status.diagnosticSummary(recoveryReason)}")
+        }
+        if (status.resolutionSource == null) return
         val current = state.value
         val currentSettings = current.activeStreamSettings ?: effectiveStreamSettings()
-        val noticeKey = listOf(
-            current.streamGame?.id ?: current.activeSession?.appId?.toString() ?: current.streamSession?.sessionId.orEmpty(),
+        val refreshKey = listOf(
+            current.streamSession?.sessionId.orEmpty(),
             streamSettingsSessionSignature(currentSettings),
             status.displayedResolution,
             status.requestedResolution,
             status.serverNegotiatedResolution.orEmpty(),
             status.serverFinalSelectedResolution.orEmpty(),
-            status.resolutionSource?.name.orEmpty(),
+            status.resolutionSource.name,
             status.safeVideoRecoveryActive.toString(),
             status.profileChangeSource?.name.orEmpty(),
             status.transportCodec.name,
         ).joinToString("|")
-        if (!runtimeResolutionNoticeKeys.add(noticeKey)) return
-        val resolutionSource = when (status.resolutionSource) {
-            StreamResolutionChangeSource.ServerNegotiatedFallback -> "Server negotiated fallback"
-            StreamResolutionChangeSource.ProviderOrGameModeChange -> "Provider/game runtime mode changed"
-            null -> "Client transport profile changed"
-        }
-        val recovery = if (status.safeVideoRecoveryActive) {
-            " clientRecovery=safe-${status.transportCodec.name}"
-        } else {
-            " profileSource=${status.profileChangeSource?.name ?: "server"}"
-        }
-        recordDebugEvent(
-            "stream",
-            "$resolutionSource displayed=${status.displayedResolution} requested=${status.requestedResolution} " +
-                "server=${status.serverNegotiatedResolution.orEmpty()} final=${status.serverFinalSelectedResolution.orEmpty()}" +
-                "$recovery; keeping connected transport=${currentSettings.debugSummary()}",
-        )
-        if (status.resolutionSource != null) {
+        if (runtimeResolutionRefreshKeys.add(refreshKey)) {
             refreshRuntimeSessionSnapshot(status)
         }
     }
@@ -4827,13 +4821,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     subscriptionRepository.fetchSubscription(token, session.user.userId, vpcId)
                 }.getOrNull()
             }
-            val enrichedSession = persistSubscriptionTier(session, sub)
+            persistSubscriptionTier(session, sub)
             _state.update { current ->
                 current.copy(
-                    authSession = current.authSession
-                        ?.takeIf { it.user.userId == enrichedSession.user.userId }
-                        ?.let { enrichedSession }
-                        ?: current.authSession,
+                    authSession = current.authSession?.let { active ->
+                        if (active.isSameAuthAccount(session)) active.withSubscriptionTier(sub) else active
+                    },
                     savedAccounts = savedAccountsSnapshot(),
                     subscriptionInfo = sub ?: SubscriptionInfo(membershipTier = ""),
                 )
@@ -4882,24 +4875,26 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     val previewFirstPage = !initialNewlyAddedQuery && !androidTvProfile &&
                         state.value.let { it.games.isEmpty() && it.catalogResult.games.isEmpty() }
                     val catalogDeferred = async(Dispatchers.IO) {
-                        catalogRepository.browseCatalog(
-                            token = token,
-                            providerStreamingBaseUrl = baseUrl,
-                            searchQuery = initialCatalogSearch,
-                            sortId = initialCatalogSortId,
-                            filterIds = initialCatalogFilterIds,
-                            maxPages = catalogPageLimit(
-                                androidTvProfile = androidTvProfile,
-                                filterIds = initialCatalogFilterIds,
+                        withGfnCatalogAuth(session) { token ->
+                            catalogRepository.browseCatalog(
+                                token = token,
+                                providerStreamingBaseUrl = baseUrl,
                                 searchQuery = initialCatalogSearch,
-                            ),
-                            includeSupplementalPublicVariants = includeSupplementalPublicVariants,
-                            onFirstPage = if (previewFirstPage) {
-                                { firstPage -> if (isActive) publishStoreCatalog(firstPage, onlyWhenEmpty = true) }
-                            } else {
-                                null
-                            },
-                        ).also { catalog ->
+                                sortId = initialCatalogSortId,
+                                filterIds = initialCatalogFilterIds,
+                                maxPages = catalogPageLimit(
+                                    androidTvProfile = androidTvProfile,
+                                    filterIds = initialCatalogFilterIds,
+                                    searchQuery = initialCatalogSearch,
+                                ),
+                                includeSupplementalPublicVariants = includeSupplementalPublicVariants,
+                                onFirstPage = if (previewFirstPage) {
+                                    { firstPage -> if (isActive) publishStoreCatalog(firstPage, onlyWhenEmpty = true) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }.also { catalog ->
                             if (isActive && !initialNewlyAddedQuery) publishStoreCatalog(catalog)
                         }
                     }
@@ -4912,7 +4907,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         async(Dispatchers.IO) {
                             try {
                                 Result.success(
-                                    catalogRepository.fetchMainGames(token, baseUrl, includeSupplementalPublicVariants),
+                                    withGfnCatalogAuth(session) { token ->
+                                        catalogRepository.fetchMainGames(token, baseUrl, includeSupplementalPublicVariants)
+                                    },
                                 )
                             } catch (error: CancellationException) {
                                 throw error
@@ -4922,7 +4919,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     val libraryDeferred = async(Dispatchers.IO) {
-                        catalogRepository.fetchLibraryGames(token, baseUrl, libraryScopeIsCurrent)
+                        withGfnCatalogAuth(session) { token ->
+                            catalogRepository.fetchLibraryGames(token, baseUrl, libraryScopeIsCurrent)
+                        }
                             .also { library ->
                                 _state.update { current ->
                                     if (libraryScopeIsCurrent()) {
@@ -4945,15 +4944,17 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         initialNewlyAddedQuery -> providerCatalog
                         else -> try {
                             withContext(Dispatchers.IO) {
-                                catalogRepository.browseCatalog(
-                                    token = token,
-                                    providerStreamingBaseUrl = baseUrl,
-                                    searchQuery = "",
-                                    sortId = NEWLY_ADDED_CATALOG_SORT_ID,
-                                    filterIds = emptyList(),
-                                    maxPages = 1,
-                                    includeSupplementalPublicVariants = false,
-                                )
+                                withGfnCatalogAuth(session) { token ->
+                                    catalogRepository.browseCatalog(
+                                        token = token,
+                                        providerStreamingBaseUrl = baseUrl,
+                                        searchQuery = "",
+                                        sortId = NEWLY_ADDED_CATALOG_SORT_ID,
+                                        filterIds = emptyList(),
+                                        maxPages = 1,
+                                        includeSupplementalPublicVariants = false,
+                                    )
+                                }
                             }
                         } catch (error: CancellationException) {
                             throw error
@@ -5118,46 +5119,49 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 withContext(Dispatchers.IO) {
                     coroutineScope {
-                        val token = auth.tokens.idToken ?: auth.tokens.accessToken
                         val providerCatalogDeferred = async {
-                            catalogRepository.browseCatalog(
-                                token = token,
-                                providerStreamingBaseUrl = baseUrl,
-                                searchQuery = searchQuery,
-                                sortId = sortId,
-                                filterIds = filterIds,
-                                maxPages = catalogPageLimit(
-                                    androidTvProfile = androidTvProfile,
-                                    filterIds = filterIds,
+                            withGfnCatalogAuth(auth) { token ->
+                                catalogRepository.browseCatalog(
+                                    token = token,
+                                    providerStreamingBaseUrl = baseUrl,
                                     searchQuery = searchQuery,
-                                ),
-                                includeSupplementalPublicVariants = !androidTvProfile,
-                                onFirstPage = if (previewFirstPage) {
-                                    { firstPage ->
-                                        if (isActive) _state.update { current ->
-                                            if (matchesQuery(current) && current.games.isEmpty()) {
-                                                current.copy(
-                                                    catalogResult = firstPage,
-                                                    catalogQueryLoading = false,
-                                                    games = firstPage.games,
-                                                )
-                                            } else current
+                                    sortId = sortId,
+                                    filterIds = filterIds,
+                                    maxPages = catalogPageLimit(
+                                        androidTvProfile = androidTvProfile,
+                                        filterIds = filterIds,
+                                        searchQuery = searchQuery,
+                                    ),
+                                    includeSupplementalPublicVariants = !androidTvProfile,
+                                    onFirstPage = if (previewFirstPage) {
+                                        { firstPage ->
+                                            if (isActive) _state.update { current ->
+                                                if (matchesQuery(current) && current.games.isEmpty()) {
+                                                    current.copy(
+                                                        catalogResult = firstPage,
+                                                        catalogQueryLoading = false,
+                                                        games = firstPage.games,
+                                                    )
+                                                } else current
+                                            }
                                         }
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
+                                    } else {
+                                        null
+                                    },
+                                )
+                            }
                         }
                         val gfnThursdayDeferred: Deferred<Result<List<GameInfo>>>? = if (newlyAddedQuery) {
                             async {
                                 try {
                                     Result.success(
-                                        catalogRepository.fetchGfnThursdayGames(
-                                            token = token,
-                                            providerStreamingBaseUrl = baseUrl,
-                                            includeSupplementalPublicVariants = !androidTvProfile,
-                                        ),
+                                        withGfnCatalogAuth(auth) { token ->
+                                            catalogRepository.fetchGfnThursdayGames(
+                                                token = token,
+                                                providerStreamingBaseUrl = baseUrl,
+                                                includeSupplementalPublicVariants = !androidTvProfile,
+                                            )
+                                        },
                                     )
                                 } catch (error: CancellationException) {
                                     throw error
@@ -5226,6 +5230,37 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    private suspend fun <T> withGfnCatalogAuth(
+        session: AuthSession,
+        request: suspend (String) -> T,
+    ): T {
+        val current = state.value.authSession?.takeIf { it.isSameAuthAccount(session) }
+            ?: throw CancellationException("The signed-in account changed")
+        return retryGfnCatalogUnauthorized(current, refresh = { rejected ->
+            val refreshed = try {
+                authRepository.restore(removeExpiredSessionOnFailure = false, rejectedSession = rejected)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                recordDebugEvent("auth", "Catalog sign-in refresh failed error=${error.debugMessage()}")
+                throw error
+            }
+            if (refreshed != null) {
+                _state.update { currentState ->
+                    val active = authStore.activeSession()
+                    if (currentState.authSession.isSameAuthAccount(rejected) && active.isSameAuthAccount(rejected)) {
+                        currentState.copy(authSession = active, savedAccounts = savedAccountsSnapshot())
+                    } else currentState
+                }
+            }
+            val active = authStore.activeSession()
+            if (!state.value.authSession.isSameAuthAccount(rejected) || !active.isSameAuthAccount(rejected)) {
+                throw CancellationException("The signed-in account changed")
+            }
+            active.takeIf { refreshed != null }
+        }, request = request)
     }
 
     private fun catalogLoadErrorMessage(error: Throwable, fallback: String): String =
@@ -5692,10 +5727,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return if (user.membershipTier == tier) this else copy(user = user.copy(membershipTier = tier))
     }
 
-    private fun persistSubscriptionTier(session: AuthSession, subscription: SubscriptionInfo?): AuthSession {
-        val enriched = session.withSubscriptionTier(subscription)
-        if (enriched != session) authStore.upsertSession(enriched)
-        return enriched
+    private fun persistSubscriptionTier(session: AuthSession, subscription: SubscriptionInfo?) {
+        val saved = authStore.activeSession()?.takeIf { it.isSameAuthAccount(session) } ?: return
+        val enriched = saved.withSubscriptionTier(subscription)
+        if (enriched != saved) authStore.updateSessionIfUnchanged(saved, enriched)
     }
 
     private fun savedAccountsSnapshot(): List<SavedAccount> =

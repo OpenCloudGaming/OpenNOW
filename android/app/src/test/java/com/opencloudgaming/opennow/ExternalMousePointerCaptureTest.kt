@@ -15,6 +15,7 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = false,
+                directClickEnabled = false,
             ),
         )
     }
@@ -33,6 +34,7 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = true,
+                directClickEnabled = false,
             ),
         )
         assertFalse(
@@ -40,6 +42,7 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = true,
                 pointerLockEnabled = true,
+                directClickEnabled = false,
             ),
         )
         assertFalse(
@@ -47,6 +50,19 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = false,
+                directClickEnabled = false,
+            ),
+        )
+    }
+
+    @Test
+    fun directClickKeepsAbsoluteMouseCoordinatesEvenWhenMouseLockIsOn() {
+        assertFalse(
+            shouldEnableExternalMousePointerCapture(
+                streamReady = true,
+                streamOverlayOpen = false,
+                pointerLockEnabled = true,
+                directClickEnabled = true,
             ),
         )
     }

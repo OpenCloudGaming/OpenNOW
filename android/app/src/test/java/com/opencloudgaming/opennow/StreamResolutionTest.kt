@@ -243,10 +243,10 @@ class StreamResolutionTest {
             "WebRTC could not negotiate the requested AV1 codec for this connection, so OpenNOW retried the local video transport with H264.",
             status?.let { activeStreamModeCauseAssessment(it, reason).summary },
         )
-        val report = status?.let { activeStreamModeDeveloperReport(it, reason) }
-        assertEquals("Automatic stream change: Codec AV1 to H264", report?.title)
-        assertTrue(report?.description.orEmpty().contains("- Codec: AV1 -> H264"))
-        assertTrue(report?.description.orEmpty().contains("Recorded recovery event:"))
+        val diagnostics = status?.diagnosticSummary(reason).orEmpty()
+        assertTrue(diagnostics.contains("profileSource=VideoRecovery"))
+        assertTrue(diagnostics.contains("Codec AV1 -> H264"))
+        assertTrue(diagnostics.contains("Color"))
     }
 
     @Test
@@ -260,11 +260,10 @@ class StreamResolutionTest {
         ))
         assertFalse(status.safeVideoRecoveryActive)
         assertEquals(ActiveStreamProfileChangeSource.ResumedSession, status.profileChangeSource)
-        val report = activeStreamModeDeveloperReport(status, null)
-        assertEquals("Resumed stream profile: FPS 360 to 60", report.title)
-        assertTrue(report.description.contains("existing cloud session"))
-        assertFalse(report.description.contains("stopped progressing"))
-        assertFalse(report.description.contains("Recorded recovery event"))
+        val diagnostics = status.diagnosticSummary(null)
+        assertTrue(diagnostics.contains("FPS 360 -> 60"))
+        assertTrue(diagnostics.contains("existing cloud session"))
+        assertFalse(diagnostics.contains("stopped progressing"))
     }
 
     @Test
@@ -310,9 +309,9 @@ class StreamResolutionTest {
         ))
 
         assertEquals(null, status.resolutionSource)
-        val report = activeStreamModeDeveloperReport(status, null)
-        assertEquals("Stream profile difference: Max bitrate 7 Mbps to 9 Mbps", report.title)
-        assertFalse(report.description.contains("cloud server selected"))
+        val diagnostics = status.diagnosticSummary(null)
+        assertTrue(diagnostics.contains("Max bitrate 7 Mbps -> 9 Mbps"))
+        assertFalse(diagnostics.contains("cloud server selected"))
     }
 
     @Test

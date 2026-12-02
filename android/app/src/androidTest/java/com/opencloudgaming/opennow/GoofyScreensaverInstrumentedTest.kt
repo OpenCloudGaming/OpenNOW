@@ -2,7 +2,6 @@ package com.opencloudgaming.opennow
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -14,10 +13,9 @@ class GoofyScreensaverInstrumentedTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun avatarPlaysTheSceneAndAnyKeyDismissesThePreview() {
+    fun sceneShowsDialogueAndCountsCatches() {
         compose.mainClock.autoAdvance = false
-        compose.setContent { MaterialTheme { DeveloperPanel() } }
-        compose.onNodeWithContentDescription("Play goofy screensaver").performClick()
+        compose.setContent { MaterialTheme { GoofyScreensaverScene() } }
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
         compose.mainClock.advanceTimeBy(1_800)
@@ -40,29 +38,18 @@ class GoofyScreensaverInstrumentedTest {
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
         compose.onNodeWithText("× 2", useUnmergedTree = true).assertExists()
-        compose.onNode(isDialog()).performKeyInput { pressKey(Key.DirectionRight) }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNode(isDialog()).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Play goofy screensaver").assertExists()
-        compose.onNodeWithContentDescription("Play goofy screensaver").performClick()
-        compose.mainClock.advanceTimeByFrame()
-        compose.waitForIdle()
-        compose.onNodeWithText("× 0", useUnmergedTree = true).assertExists()
     }
 
     @Test
-    fun tappingClosesThePreview() {
-        compose.mainClock.autoAdvance = false
+    fun developerCreditsOnlyOfferGitHubActions() {
         compose.setContent { MaterialTheme { DeveloperPanel() } }
-        compose.onNodeWithContentDescription("Play goofy screensaver").performClick()
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNode(isDialog()).performTouchInput { click(center) }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onAllNodes(hasClickAction()).assertCountEquals(2)
+        compose.onAllNodes(hasClickAction() and hasText("GitHub")).assertCountEquals(2)
+        compose.onNodeWithText("Tap the avatar to play the screensaver").assertDoesNotExist()
     }
 
     private fun capture(name: String) {
-        val bitmap = compose.onNode(isDialog()).captureToImage().asAndroidBitmap()
+        val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         File(context.getExternalFilesDir(null), name).outputStream().use {
             bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
