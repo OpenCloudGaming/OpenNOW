@@ -68,6 +68,7 @@ QtObject {
         ShellStore.streamInputPauseRequestId = "fixture-blocked"
         ShellStore.pendingLaunchParams = null
         ShellStore.activeSession = {sessionId: "quit-session", phase: "ready", status: 2}
+        checkDiscordPresence()
         ShellStore.streamState = "streaming"
         ShellStore.streamer = {status: "streaming"}
         ShellStore.streamerStopExpected = false
@@ -80,6 +81,32 @@ QtObject {
         client.allocationsSettled = false
         steps.start()
         console.info("SESSION_QUIT_READY")
+    }
+    function checkDiscordPresence() {
+        const initialSettings = ShellStore.settings
+        const before = client.calls.length
+        ShellStore.syncDiscordPresence()
+        ShellStore.syncDiscordPresence()
+        check(client.calls.length === before, "a poll cleared Discord when presence was already off")
+
+        ShellStore.settings = Object.assign({}, initialSettings, {discordRichPresence:true})
+        ShellStore.syncDiscordPresence()
+        const sync = client.calls[before]
+        check(sync && sync.method === "discord.activity.sync", "presence did not start")
+        ShellStore.settings = initialSettings
+        ShellStore.syncDiscordPresence()
+        client.responseReceived(sync.id, {})
+        const clear = client.calls[before + 1]
+        check(clear && clear.method === "discord.activity.clear", "disabling presence lost the clear while sync was pending")
+        client.requestFailed(clear.id, "deadline_exceeded", "Core request timed out")
+        check(client.calls.length === before + 2, "a failed clear retried immediately")
+
+        ShellStore.syncDiscordPresence()
+        const retry = client.calls[before + 2]
+        check(retry && retry.method === "discord.activity.clear", "a subsequent poll did not retry a failed clear")
+        client.responseReceived(retry.id, {})
+        ShellStore.syncDiscordPresence()
+        check(client.calls.length === before + 3, "a poll repeated a completed clear")
     }
     function checkCloseGuard(message) {
         const visibility = window.visibility
