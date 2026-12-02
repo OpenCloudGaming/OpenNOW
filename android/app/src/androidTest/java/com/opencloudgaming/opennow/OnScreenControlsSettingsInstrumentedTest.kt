@@ -199,6 +199,24 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("2.50×").assertIsDisplayed()
     }
 
+    @Test fun keyboardMouseButtonDragCanBeDisabledAndReenabled() {
+        var saved = AndroidTouchSettings(keyboardModeEnabled = true)
+        show(initial = saved, onChange = { saved = it })
+        compose.onNodeWithText("Keyboard & mouse buttons").performClick()
+        val label = "Aim while dragging on-screen mouse buttons"
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
+        val toggle = compose.onNode(isToggleable() and hasAnySibling(hasText(label)), useUnmergedTree = true)
+
+        toggle.assertIsOn().performClick()
+        toggle.assertIsOff()
+        compose.runOnIdle {
+            assertFalse(saved.mouseButtonDragEnabled)
+            assertTrue(saved.keyboardModeEnabled)
+        }
+        toggle.performClick().assertIsOn()
+        compose.runOnIdle { assertTrue(saved.mouseButtonDragEnabled) }
+    }
+
     @Test fun keyboardButtonCanBeAddedResizedAndRemovedFromSettingsWithLargeText() {
         var saved = AndroidTouchSettings()
         show(fontScale = 1.5f, onChange = { saved = it })

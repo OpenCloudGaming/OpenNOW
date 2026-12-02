@@ -191,6 +191,13 @@ internal fun OnScreenControlsSettings(
                                         onClick = { pickerOpen = true }, enabled = touch.keyboardButtons.size < MAX_KEYBOARD_OVERLAY_BUTTONS,
                                     )
                                 }
+                                item {
+                                    ControlSwitchRow(
+                                        label = stringResource(R.string.stream_mouse_button_drag),
+                                        checked = touch.mouseButtonDragEnabled,
+                                        onCheckedChange = { onChange(touch.copy(mouseButtonDragEnabled = it)) },
+                                    )
+                                }
                                 if (onEditLayout != null) item {
                                     ControlActionRow(
                                         stringResource(R.string.controls_edit_layout), stringResource(R.string.controls_open), onEditLayout,
