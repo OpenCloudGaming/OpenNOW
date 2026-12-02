@@ -441,11 +441,12 @@ QtObject {
         const pager = namedChild(weekly, "heroPager")
         actions.forceLayout()
         check(pager.y - actions.y - actions.height >= DesktopTokens.px(12),
-            "the compact hero did not leave space between its actions and progress indicators")
-        weekly.slideProgress = 0.5
-        weekly.nextSlide()
-        check(weekly.slideGame.id === editions[1].id && weekly.slideProgress === 0,
-            "Home did not advance the weekly hero and reset progress")
+            "the compact hero did not leave space between its actions and slide indicators")
+        const advanceTimer = Array.from(weekly.resources).find(resource => resource.objectName === "heroAdvanceTimer")
+        check(advanceTimer && advanceTimer.interval === 6000 && advanceTimer.repeat,
+            "Home does not use a six-second timer to rotate the weekly hero")
+        advanceTimer.triggered()
+        check(weekly.slideGame.id === editions[1].id, "the timer did not advance the weekly hero")
         weekly.nextSlide()
         check(weekly.slideGame.id === editions[0].id, "the weekly hero did not wrap")
         home.destroy()
