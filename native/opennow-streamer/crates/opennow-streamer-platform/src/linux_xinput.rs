@@ -612,17 +612,18 @@ enum FallbackMotion {
     Start,
 }
 
-impl FallbackMotion {
-    /// Button changes sampled together with queued raw motion wait until that motion has been
-    /// processed. The queued movement happened before the sampled button state, so sending the
-    /// change first would reverse their order for the server.
-    fn defers_button_changes(self) -> bool {
-        self == Self::RawQueued
-    }
+/// What one fallback sample does with the movement and with button changes.
+#[derive(Debug, PartialEq)]
+struct FallbackStep {
+    motion: FallbackMotion,
+    /// Sampled button changes wait until queued raw motion has been processed. That motion
+    /// happened before the sampled button state, so sending a change first would reverse their
+    /// order for the server. This holds whether or not earlier raw motion was already handled.
+    defer_buttons: bool,
 }
 
-fn fallback_motion(motion_seen: bool, raw_motion_queued: bool, tracking: bool) -> FallbackMotion {
-    if motion_seen {
+fn fallback_step(motion_seen: bool, raw_motion_queued: bool, tracking: bool) -> FallbackStep {
+    let motion = if motion_seen {
         FallbackMotion::RawCarried
     } else if raw_motion_queued {
         FallbackMotion::RawQueued
@@ -630,6 +631,10 @@ fn fallback_motion(motion_seen: bool, raw_motion_queued: bool, tracking: bool) -
         FallbackMotion::Pointer
     } else {
         FallbackMotion::Start
+    };
+    FallbackStep {
+        motion,
+        defer_buttons: raw_motion_queued,
     }
 }
 
@@ -720,12 +725,12 @@ unsafe fn reconcile_pressed_buttons(
     // ordered before any button change below. The position delta is pointer-accelerated; it is
     // only a stand-in while raw motion is not delivered.
     let queued = unsafe { raw_motion_queued(xlib, display, opcode) };
-    let motion = fallback_motion(
+    let step = fallback_step(
         fallback.motion_seen,
         queued,
         fallback.last_position.is_some(),
     );
-    match motion {
+    match step.motion {
         FallbackMotion::RawCarried => {
             // Raw events carry no pointer coordinates, so the pointer movement made between the
             // last raw event and this sample cannot be established and the position is simply
@@ -774,7 +779,7 @@ unsafe fn reconcile_pressed_buttons(
             }
         }
     }
-    if motion.defers_button_changes() {
+    if step.defer_buttons {
         // The loop drains the queued raw events next and samples again afterwards.
         return;
     }
@@ -868,24 +873,20 @@ mod tests {
 
     #[test]
     fn fallback_motion_only_defers_to_raw_motion() {
-        use super::{FallbackMotion, fallback_motion};
+        use super::{FallbackMotion, FallbackStep, fallback_step};
+        let step = |motion, defer_buttons| FallbackStep {
+            motion,
+            defer_buttons,
+        };
         // Movement raw motion already carried, or that raw motion will carry, is never sent as
         // a pointer delta; anything else is, so a pending button event cannot swallow it.
-        assert_eq!(fallback_motion(true, false, true), FallbackMotion::RawCarried);
-        assert_eq!(fallback_motion(true, true, true), FallbackMotion::RawCarried);
-        assert_eq!(fallback_motion(false, true, true), FallbackMotion::RawQueued);
-        // Only queued raw motion holds back button changes, so a release cannot overtake the
-        // movement that preceded it.
-        assert!(FallbackMotion::RawQueued.defers_button_changes());
-        for motion in [
-            FallbackMotion::RawCarried,
-            FallbackMotion::Pointer,
-            FallbackMotion::Start,
-        ] {
-            assert!(!motion.defers_button_changes());
-        }
-        assert_eq!(fallback_motion(false, false, true), FallbackMotion::Pointer);
-        assert_eq!(fallback_motion(false, false, false), FallbackMotion::Start);
+        assert_eq!(fallback_step(true, false, true), step(FallbackMotion::RawCarried, false));
+        assert_eq!(fallback_step(false, true, true), step(FallbackMotion::RawQueued, true));
+        assert_eq!(fallback_step(false, false, true), step(FallbackMotion::Pointer, false));
+        assert_eq!(fallback_step(false, false, false), step(FallbackMotion::Start, false));
+        // Queued raw motion holds back button changes even when earlier raw motion was already
+        // handled, so a release cannot overtake the movement that preceded it.
+        assert_eq!(fallback_step(true, true, true), step(FallbackMotion::RawCarried, true));
     }
 
     #[test]

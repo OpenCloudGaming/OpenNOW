@@ -148,6 +148,13 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     return EXIT_FAILURE;
 #endif
 #endif
+#if defined(Q_OS_FREEBSD) && !(QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>))
+    // Embedded video is presented through Qt's Vulkan device and Qt's default OpenGL backend
+    // cannot present it, so refuse to start instead of failing every stream session.
+    qCritical("OpenNOW on FreeBSD requires a Qt build with Vulkan support. Rebuild Qt (qt6-base) "
+              "with Vulkan enabled.");
+    return EXIT_FAILURE;
+#endif
     const int flyHighSelfTest = application.arguments().indexOf(u"--flyhigh-selftest"_s);
     if (flyHighSelfTest >= 0 && flyHighSelfTest + 1 < application.arguments().size())
         return FrameGenerationBenchmark::flyHighSelfTest(application.arguments().at(flyHighSelfTest + 1));
