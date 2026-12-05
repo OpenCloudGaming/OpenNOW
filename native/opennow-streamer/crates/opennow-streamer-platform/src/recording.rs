@@ -181,8 +181,24 @@ pub fn record_matroska(
 /// [`publish_by_claiming_the_name`].
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 fn publish_without_replacing(part: &Path, output: &Path) -> std::io::Result<()> {
+    publish_without_replacing_with(part, output, |path| std::fs::remove_file(path))
+}
+
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn publish_without_replacing_with(
+    part: &Path,
+    output: &Path,
+    remove_part: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     match std::fs::hard_link(part, output) {
-        Ok(()) => std::fs::remove_file(part),
+        Ok(()) => {
+            // The hard link is the commit: the recording now exists under its final name.
+            // Dropping the partial name is only cleanup, so failing to do it must not turn a
+            // published recording into an error (the caller would report it as failed). A stale
+            // partial name is a second name for the same file.
+            let _ = remove_part(part);
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
         Err(_) => publish_by_claiming_the_name(part, output),
     }
@@ -1512,6 +1528,22 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
         assert_eq!(std::fs::read(&part).unwrap(), b"later prefix");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_published_recording_is_not_an_error_when_the_partial_name_cannot_be_removed() {
+        let directory = recording_test_directory("recording-link-commit");
+        let part = directory.join(".capture.mkv.part");
+        let output = directory.join("capture.mkv");
+        std::fs::write(&part, b"finished recording").unwrap();
+        publish_without_replacing_with(&part, &output, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"finished recording");
+        // Only the cleanup failed; the data is intact under both names.
+        assert_eq!(std::fs::read(&part).unwrap(), b"finished recording");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
