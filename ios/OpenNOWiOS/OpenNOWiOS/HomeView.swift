@@ -1950,8 +1950,9 @@ private struct ComingNextCarousel: View {
     @State private var selectedPage = 0
     @State private var pageProgress: CGFloat = 0
     @State private var focusedGameID: String?
-    @FocusState private var focusedPageIndicator: Int?
-    @State private var legacyFocusedPageIndicator: Int?
+    @FocusState private var isPagePickerFocused: Bool
+    @State private var isLegacyPagePickerFocused = false
+    @State private var isPagePickerPresented = false
     @State private var voiceOverRunning = false
     @State private var isVisible = true
 
@@ -1969,8 +1970,9 @@ private struct ComingNextCarousel: View {
             !coveredByStream &&
             isVisible &&
             focusedGameID == nil &&
-            focusedPageIndicator == nil &&
-            legacyFocusedPageIndicator == nil &&
+            !isPagePickerFocused &&
+            !isLegacyPagePickerFocused &&
+            !isPagePickerPresented &&
             scenePhase == .active &&
             !reduceMotion &&
             !dynamicTypeSize.isAccessibilitySize &&
@@ -1998,9 +2000,14 @@ private struct ComingNextCarousel: View {
 
             if dynamicTypeSize.isAccessibilitySize {
                 if games.indices.contains(selectedPage) {
-                    let game = games[selectedPage]
-                    heroCard(game)
-                        .id(game.id)
+                    HStack {
+                        let game = games[selectedPage]
+                        heroCard(game)
+                            .id(game.id)
+                        if games.count > 1 {
+                            pagePicker
+                        }
+                    }
                 }
             } else {
                 TabView(selection: $selectedPage) {
@@ -2014,17 +2021,11 @@ private struct ComingNextCarousel: View {
                 .frame(height: 218)
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .accessibilityLabel("New games added")
-            }
-
-            if games.count > 1 {
-                ViewThatFits(in: .horizontal) {
-                    progressIndicator
-                    ScrollView(.horizontal) { progressIndicator }
-                        .scrollIndicators(.hidden)
+                .overlay(alignment: .trailing) {
+                    if games.count > 1 {
+                        pagePicker.padding(.trailing, 6)
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Featured games, page \(selectedPage + 1) of \(games.count)")
             }
         }
         .onAppear {
@@ -2071,7 +2072,7 @@ private struct ComingNextCarousel: View {
     }
 
     private func heroCard(_ game: CloudGame) -> some View {
-        ComingNextHeroCard(game: game, onOpenDetails: { onOpenDetails(game) }) { focused in
+        ComingNextHeroCard(game: game, showsPagePicker: games.count > 1, onOpenDetails: { onOpenDetails(game) }) { focused in
             if focused {
                 focusedGameID = game.id
             } else if focusedGameID == game.id {
@@ -2080,44 +2081,47 @@ private struct ComingNextCarousel: View {
         }
     }
 
-    private var progressIndicator: some View {
-        HStack(spacing: 4) {
-            ForEach(games.indices, id: \.self) { index in
-                Button {
-                    selectPage(index)
-                } label: {
+    private var pagePicker: some View {
+        Button {
+            isPagePickerPresented = true
+        } label: {
+            VStack(spacing: 5) {
+                ForEach(games.indices, id: \.self) { index in
+                    let length: CGFloat = index == selectedPage ? 21 : 5
                     ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.28))
+                        Capsule().fill(.white.opacity(0.46))
                         if index == selectedPage {
-                            HeroPageProgressFill(progress: pageProgress)
-                                .fill(Color.primary)
+                            HeroPageProgressFill(progress: pageProgress).fill(.white)
                         }
                     }
-                    .frame(width: index == selectedPage ? 28 : 6, height: 6)
-                    .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: selectedPage)
-                    .minimumHitTarget()
-                    .background {
-                        if focusedPageIndicator == index || legacyFocusedPageIndicator == index {
-                            RoundedRectangle(cornerRadius: OpenNOWRadius.sm)
-                                .fill(.quaternary)
-                        }
-                    }
+                    .frame(width: length, height: 5)
+                    .rotationEffect(.degrees(90))
+                    .frame(width: 5, height: length)
                 }
-                .buttonStyle(.plain)
-                .controllerFocusableCompat(
-                    fallbackActivation: { selectPage(index) },
-                    onLegacyFocusChange: { focused in
-                        if focused {
-                            legacyFocusedPageIndicator = index
-                        } else if legacyFocusedPageIndicator == index {
-                            legacyFocusedPageIndicator = nil
-                        }
-                    }
-                )
-                .focused($focusedPageIndicator, equals: index)
-                .accessibilityLabel("Show \(games[index].title)")
-                .accessibilityAddTraits(index == selectedPage ? .isSelected : [])
+            }
+            .padding(.vertical, 9)
+            .padding(.horizontal, 8)
+            .background(.black.opacity(0.72), in: Capsule())
+            .overlay {
+                if isPagePickerFocused || isLegacyPagePickerFocused {
+                    Capsule().strokeBorder(.white, lineWidth: 1)
+                }
+            }
+            .minimumHitTarget()
+        }
+        .buttonStyle(.plain)
+        .controllerFocusableCompat(
+            fallbackActivation: { isPagePickerPresented = true },
+            onLegacyFocusChange: { isLegacyPagePickerFocused = $0 }
+        )
+        .focused($isPagePickerFocused)
+        .accessibilityLabel("Featured games")
+        .accessibilityValue("Page \(selectedPage + 1) of \(games.count)")
+        .confirmationDialog("Featured Games", isPresented: $isPagePickerPresented, titleVisibility: .visible) {
+            ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
+                Button(game.title) {
+                    selectPage(index)
+                }
             }
         }
     }
@@ -2146,6 +2150,7 @@ private struct ComingNextHeroCard: View {
     @State private var isLegacyFocused = false
 
     let game: CloudGame
+    let showsPagePicker: Bool
     let onOpenDetails: () -> Void
     let onFocusChange: (Bool) -> Void
 
@@ -2226,6 +2231,7 @@ private struct ComingNextHeroCard: View {
                 }
             }
             .padding(16)
+            .padding(.trailing, showsPagePicker ? 32 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18))

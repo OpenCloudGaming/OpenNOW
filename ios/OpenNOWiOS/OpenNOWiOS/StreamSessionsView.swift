@@ -4,10 +4,6 @@ struct StreamSessionsView: View {
     @ObservedObject var history: StreamSessionHistoryStore
 
     var body: some View {
-        NavigationStack { content }
-    }
-
-    private var content: some View {
         Group {
             if history.records.isEmpty {
                 VStack(spacing: 12) {
@@ -40,7 +36,7 @@ struct StreamSessionsView: View {
                 }
             }
         }
-        .navigationTitle("Sessions")
+        .navigationTitle("Session History")
         .toolbar { if !history.records.isEmpty { EditButton() } }
     }
 

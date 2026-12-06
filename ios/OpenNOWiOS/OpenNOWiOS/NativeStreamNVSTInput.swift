@@ -37,6 +37,10 @@ struct NativeStreamNVSTInput {
         case 3, 4:
             guard bytes.count == 18 else { throw InputError.malformed }
             packet = NvstRemoteInput.keyboard(virtualKey: word(4), modifiers: word(6), isPressed: type == 3)
+        case 5:
+            guard bytes.count == 26 else { throw InputError.malformed }
+            packet = NvstRemoteInput.absoluteMouseMove(x: word(4), y: word(6),
+                viewportWidth: word(10), viewportHeight: word(12))
         case 7:
             guard bytes.count == 22 else { throw InputError.malformed }
             packet = NvstRemoteInput.mouseMove(deltaX: Int16(bitPattern: word(4)), deltaY: Int16(bitPattern: word(6)), flags: word(8))

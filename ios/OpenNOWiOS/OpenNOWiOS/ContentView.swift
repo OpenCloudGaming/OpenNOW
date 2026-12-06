@@ -195,7 +195,6 @@ struct MainTabView: View {
         case home
         case browse
         case library
-        case sessions
         case settings
 
         var title: String {
@@ -203,7 +202,6 @@ struct MainTabView: View {
             case .home: return "Home"
             case .browse: return "Browse"
             case .library: return "Library"
-            case .sessions: return "Sessions"
             case .settings: return "Settings"
             }
         }
@@ -213,7 +211,6 @@ struct MainTabView: View {
             case .home: return "house.fill"
             case .browse: return "square.grid.2x2.fill"
             case .library: return "books.vertical.fill"
-            case .sessions: return "clock.arrow.circlepath"
             case .settings: return "slider.horizontal.3"
             }
         }
@@ -355,6 +352,22 @@ struct MainTabView: View {
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
+        .confirmationDialog(
+            "Choose Input",
+            isPresented: Binding(
+                get: { store.pendingLaunchInputChoice != nil },
+                set: { if !$0 { store.cancelLaunchInputChoice() } }
+            ),
+            titleVisibility: .visible,
+            presenting: store.pendingLaunchInputChoice
+        ) { choice in
+            ForEach(choice.modes, id: \.self) { mode in
+                Button(mode.title) { store.chooseLaunchInputMode(mode) }
+            }
+            Button("Cancel", role: .cancel, action: store.cancelLaunchInputChoice)
+        } message: { choice in
+            Text("Choose how to play \(choice.gameTitle).")
+        }
         // The report is presented over the tab surface rather than the streamer, so it survives
         // the streamer being torn down and never competes with the video layer for the screen.
         // `Text(verbatim:)` because the title is composed from a game name at runtime. Passing a
@@ -476,7 +489,6 @@ struct MainTabView: View {
         case .home: HomeView()
         case .browse: BrowseView()
         case .library: LibraryView()
-        case .sessions: StreamSessionsView(history: store.sessionHistory)
         case .settings: SettingsView()
         }
     }
@@ -779,9 +791,19 @@ private struct JumpBackStatusBanner: View {
                         Text(title)
                             .font(.caption.bold())
                             .lineLimit(1)
-                        Text(subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Group {
+                            if store.sessionAvailability == .available,
+                               let session = store.activeSession, session.status == 1,
+                               let queuePosition = session.queuePosition, queuePosition > 1 {
+                                Text("Queue #\(queuePosition)")
+                                    .monospacedDigit()
+                                    .numericQueueTransition(value: queuePosition, reduceMotion: reduceMotion)
+                            } else {
+                                Text(subtitle)
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.up")
@@ -840,25 +862,6 @@ private struct JumpBackStatusBanner: View {
         } message: { target in
             Text(target.message)
         }
-    }
-}
-
-extension View {
-    @ViewBuilder
-    func numericTextTransition(value: Int) -> some View {
-        if #available(iOS 17, tvOS 17, *) {
-            self
-                .contentTransition(.numericText())
-                .animation(.spring(response: 0.32, dampingFraction: 0.82), value: value)
-        } else {
-            self
-                .animation(.spring(response: 0.32, dampingFraction: 0.82), value: value)
-        }
-    }
-
-    @ViewBuilder
-    func numericQueueTransition(value: Int) -> some View {
-        numericTextTransition(value: value)
     }
 }
 

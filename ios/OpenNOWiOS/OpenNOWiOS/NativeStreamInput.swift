@@ -61,8 +61,32 @@ final class NativeStreamRumbleDiagnostics {
 
 protocol NativeStreamInputSink: AnyObject {
     func sendReliableInput(_ data: Data)
+    func sendReliableInputBatch(_ packets: [Data])
     func sendPartiallyReliableInput(_ data: Data)
     func logInputEvent(_ message: String)
+}
+
+extension NativeStreamInputSink {
+    func sendReliableInputBatch(_ packets: [Data]) {
+        packets.forEach(sendReliableInput)
+    }
+}
+
+struct NativeStreamAbsolutePointerPosition: Equatable {
+    let x: UInt16
+    let y: UInt16
+    let width: UInt16
+    let height: UInt16
+
+    init?(point: CGPoint, streamSize: CGSize) {
+        guard (1...CGFloat(UInt16.max)).contains(streamSize.width),
+              (1...CGFloat(UInt16.max)).contains(streamSize.height),
+              point.x.isFinite, point.y.isFinite else { return nil }
+        width = UInt16(streamSize.width.rounded())
+        height = UInt16(streamSize.height.rounded())
+        x = UInt16(min(max(point.x.rounded(), 0), CGFloat(width)))
+        y = UInt16(min(max(point.y.rounded(), 0), CGFloat(height)))
+    }
 }
 
 struct NativeStreamKeyboardMapping: Equatable {
@@ -160,6 +184,7 @@ final class NativeStreamInputEncoder {
         static let heartbeat: UInt32 = 2
         static let keyDown: UInt32 = 3
         static let keyUp: UInt32 = 4
+        static let mouseAbsolute: UInt32 = 5
         static let mouseRelative: UInt32 = 7
         static let mouseButtonDown: UInt32 = 8
         static let mouseButtonUp: UInt32 = 9
@@ -206,6 +231,17 @@ final class NativeStreamInputEncoder {
         Self.writeUInt16BE(0, to: &bytes, at: 8)
         Self.writeUInt32BE(0, to: &bytes, at: 10)
         Self.writeUInt64BE(Self.timestampUs(), to: &bytes, at: 14)
+        return wrapMouseMove(Data(bytes))
+    }
+
+    func encodeMouseAbsolute(_ position: NativeStreamAbsolutePointerPosition) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 26)
+        Self.writeUInt32LE(EventType.mouseAbsolute, to: &bytes, at: 0)
+        Self.writeUInt16BE(position.x, to: &bytes, at: 4)
+        Self.writeUInt16BE(position.y, to: &bytes, at: 6)
+        Self.writeUInt16BE(position.width, to: &bytes, at: 10)
+        Self.writeUInt16BE(position.height, to: &bytes, at: 12)
+        Self.writeUInt64BE(Self.timestampUs(), to: &bytes, at: 18)
         return wrapMouseMove(Data(bytes))
     }
 
@@ -699,6 +735,8 @@ final class NativeStreamInputBridge {
     private var lastHapticsAdvertisementAt: TimeInterval = -.infinity
     private var mouseAccumulator = CGPoint.zero
     private var mouseFlushScheduled = false
+    private var touchMouseAccumulator = CGPoint.zero
+    private var touchMouseFlushScheduled = false
     private var mouseSensitivity: CGFloat = 1
     private var mouseScrollSensitivity: CGFloat = 30
     private var mouseAccelerationLevel = 1
@@ -810,6 +848,7 @@ final class NativeStreamInputBridge {
             updateEmulatedMouseButton(0, pressed: false)
             updateEmulatedMouseButton(1, pressed: false)
             mouseAccumulator = .zero
+            cancelTouchMouseMotion()
             mouseEmulationScrollRemainder = 0
         }
         if !active {
@@ -914,6 +953,7 @@ final class NativeStreamInputBridge {
         lastGamepadStates.removeAll(keepingCapacity: true)
         virtualControllerEnabled = false
         resetVirtualControllerState()
+        cancelTouchMouseMotion()
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         gamepadKeepaliveTimer?.invalidate()
@@ -936,7 +976,40 @@ final class NativeStreamInputBridge {
     func sendTouchMouseMove(dx: CGFloat, dy: CGFloat) {
         // Preserve the established touch baseline while applying the same
         // sensitivity and acceleration curve as a physical relative mouse.
-        coalesceMouse(dx: dx * 1.35, dy: dy * 1.35)
+        let adjusted = adjustedMouseDelta(dx: dx * 1.35, dy: dy * 1.35)
+        guard adjusted.x.isFinite, adjusted.y.isFinite else { return }
+        let maximumBurst = CGFloat(Int16.max) * 16
+        touchMouseAccumulator.x = min(max(touchMouseAccumulator.x + adjusted.x, -maximumBurst), maximumBurst)
+        touchMouseAccumulator.y = min(max(touchMouseAccumulator.y + adjusted.y, -maximumBurst), maximumBurst)
+        guard !touchMouseFlushScheduled else { return }
+        touchMouseFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.006) { [weak self] in
+            guard let self else { return }
+            self.touchMouseFlushScheduled = false
+            let packets = self.takeTouchMouseMotionPackets()
+            if !packets.isEmpty { self.sink?.sendReliableInputBatch(packets) }
+        }
+    }
+
+    func cancelTouchMouseMotion() {
+        touchMouseAccumulator = .zero
+    }
+
+    func sendTouchMousePosition(_ position: NativeStreamAbsolutePointerPosition, buttonDown: Bool? = nil) {
+        if let buttonDown {
+            var packets = takeTouchMouseMotionPackets()
+            packets.append(encoder.encodeMouseAbsolute(position))
+            packets.append(encoder.encodeMouseButton(button: 1, pressed: buttonDown))
+            sink?.sendReliableInputBatch(packets)
+        } else {
+            sink?.sendReliableInput(encoder.encodeMouseAbsolute(position))
+        }
+    }
+
+    func sendTouchMouseButton(pressed: Bool) {
+        var packets = takeTouchMouseMotionPackets()
+        packets.append(encoder.encodeMouseButton(button: 1, pressed: pressed))
+        sink?.sendReliableInputBatch(packets)
     }
 
     /// Sends one batch of finger updates. Reliable, because a dropped lift leaves a finger stuck
@@ -1380,6 +1453,24 @@ final class NativeStreamInputBridge {
             guard dx != 0 || dy != 0 else { return }
             self.sink?.sendPartiallyReliableInput(self.encoder.encodeMouseMove(dx: dx, dy: dy))
         }
+    }
+
+    private func takeTouchMouseMotionPackets() -> [Data] {
+        // Relative deltas must be delivered in order before a button edge. Retain subpixel
+        // movement for slow drags and split large deltas into the event's signed 16-bit fields.
+        var dx = Int(touchMouseAccumulator.x)
+        var dy = Int(touchMouseAccumulator.y)
+        touchMouseAccumulator.x -= CGFloat(dx)
+        touchMouseAccumulator.y -= CGFloat(dy)
+        var packets: [Data] = []
+        while dx != 0 || dy != 0 {
+            let x = Int(Int16(clamping: dx))
+            let y = Int(Int16(clamping: dy))
+            packets.append(encoder.encodeMouseMove(dx: x, dy: y))
+            dx -= x
+            dy -= y
+        }
+        return packets
     }
 
     private func adjustedMouseDelta(dx: CGFloat, dy: CGFloat) -> CGPoint {
@@ -1866,6 +1957,9 @@ final class NativeStreamInputBridge {
     func attach() {}
     func detach() {}
     func sendTouchMouseMove(dx: CGFloat, dy: CGFloat) {}
+    func cancelTouchMouseMotion() {}
+    func sendTouchMousePosition(_ position: NativeStreamAbsolutePointerPosition, buttonDown: Bool? = nil) {}
+    func sendTouchMouseButton(pressed: Bool) {}
     @discardableResult
     func sendNativeTouch(_ records: [NativeTouchRecord]) -> Bool { false }
     func sendMouseButton(_ button: Int, pressed: Bool) {}

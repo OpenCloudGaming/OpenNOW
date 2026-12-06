@@ -21,7 +21,6 @@ struct PrintedWasteZone: Identifiable, Equatable {
     var pingMs: Int?
     var isMeasuring: Bool
     let regionSuffix: String
-    let gpuTier: String?
     var lastUpdated: TimeInterval? = nil
 
     init(
@@ -34,8 +33,7 @@ struct PrintedWasteZone: Identifiable, Equatable {
         zoneUrl: String,
         pingMs: Int?,
         isMeasuring: Bool,
-        regionSuffix: String,
-        gpuTier: String? = nil
+        regionSuffix: String
     ) {
         self.id = id
         self.title = title ?? id
@@ -47,7 +45,6 @@ struct PrintedWasteZone: Identifiable, Equatable {
         self.pingMs = pingMs
         self.isMeasuring = isMeasuring
         self.regionSuffix = regionSuffix
-        self.gpuTier = gpuTier
     }
 }
 
@@ -74,9 +71,28 @@ private struct PrintedWasteLocation: Identifiable {
     let title: String
     let primary: PrintedWasteZone
     let zoneIDs: Set<String>
-    let alternateCount: Int
-    let gpuTier: String?
     var id: String { title }
+}
+
+struct PrintedWastePingCache {
+    private var readings: [String: (pingMs: Int, timestamp: Date)] = [:]
+    private let lifetime: TimeInterval = 300
+
+    func ping(for route: String, at now: Date) -> Int? {
+        guard let reading = readings[route], (0..<lifetime).contains(now.timeIntervalSince(reading.timestamp)) else {
+            return nil
+        }
+        return reading.pingMs
+    }
+
+    mutating func record(_ measurements: [String: Int?], at now: Date) {
+        readings = readings.filter { (0..<lifetime).contains(now.timeIntervalSince($0.value.timestamp)) }
+        for (route, ping) in measurements {
+            if let ping {
+                readings[route] = (ping, now)
+            }
+        }
+    }
 }
 
 private extension String {
@@ -172,6 +188,8 @@ func printedWasteRegionalURL(zoneId: String, title: String?, regions: [StreamReg
 }
 
 struct PrintedWasteQueueView: View {
+    @MainActor private static var pingCache = PrintedWastePingCache()
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openNowAccent) private var accent
     @EnvironmentObject private var store: OpenNOWStore
@@ -243,9 +261,7 @@ struct PrintedWasteQueueView: View {
             return PrintedWasteLocation(
                 title: title,
                 primary: primary,
-                zoneIDs: Set(variants.map(\.id)),
-                alternateCount: variants.count - 1,
-                gpuTier: variants.contains { $0.gpuTier == "RTX 5080" } ? "RTX 5080" : variants.compactMap(\.gpuTier).first
+                zoneIDs: Set(variants.map(\.id))
             )
         }
         return Dictionary(grouping: locations, by: { $0.primary.regionLabel })
@@ -329,7 +345,7 @@ struct PrintedWasteQueueView: View {
                     PrintedWasteZone(id: id, title: title, region: region, regionLabel: region,
                         queuePosition: queue, etaMs: Double(queue) * 60000,
                         zoneUrl: "https://\(id.lowercased()).cloudmatchbeta.nvidiagrid.net",
-                        pingMs: ping, isMeasuring: false, regionSuffix: "", gpuTier: "RTX 4080")
+                        pingMs: ping, isMeasuring: false, regionSuffix: "")
                 }
                 regionGroups = groupedZones(zones)
                 isLoading = false
@@ -422,20 +438,22 @@ struct PrintedWasteQueueView: View {
         Section(group.region) {
             ForEach(group.locations) { location in
                 let selectedAtLocation = selected.flatMap { location.zoneIDs.contains($0.id) ? $0 : nil }
+                let isRecommended = recommended.map { location.zoneIDs.contains($0.id) } ?? false
                 Button {
                     selectedZoneId = location.primary.id
                     routingPreference = .manual
                 } label: {
                     ZoneRow(
                         zone: selectedAtLocation ?? location.primary,
-                        title: location.title, alternateCount: location.alternateCount,
-                        gpuTier: location.gpuTier,
+                        title: location.title,
                         isSelected: selectedAtLocation != nil,
-                        isAuto: recommended.map { location.zoneIDs.contains($0.id) } ?? false
+                        isRecommended: isRecommended
                     )
                 }
+                .buttonStyle(.plain)
                 .accessibilityAddTraits(selectedAtLocation != nil ? .isSelected : [])
                 .accessibilityHint("Select this location manually")
+                .listRowBackground(isRecommended ? accent.color.opacity(0.12) : nil)
             }
         }
     }
@@ -488,7 +506,7 @@ struct PrintedWasteQueueView: View {
                 throw NSError(domain: "PrintedWaste", code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "GeForce NOW regional routes are unavailable. Try again shortly."])
             }
-            let previousZonesById = Dictionary(uniqueKeysWithValues: zones.map { ($0.id, $0) })
+            let sampleTime = Date()
             let nukedZones = Set(mapping.data.compactMap { entry in
                 entry.value.nuked == true ? entry.key : nil
             })
@@ -520,11 +538,9 @@ struct PrintedWasteQueueView: View {
                         queuePosition: zone.QueuePosition,
                         etaMs: zone.eta,
                         zoneUrl: routingURL,
-                        pingMs: previousZonesById[zoneId]?.pingMs,
+                        pingMs: Self.pingCache.ping(for: routingURL, at: sampleTime),
                         isMeasuring: true,
-                        regionSuffix: suffix,
-                        gpuTier: mapping.data[zoneId]?.is5080Server == true ? "RTX 5080" :
-                            (mapping.data[zoneId]?.is4080Server == true ? "RTX 4080" : nil)
+                        regionSuffix: suffix
                     )
                     selectable.lastUpdated = zone.LastUpdated
                     return selectable
@@ -584,10 +600,13 @@ struct PrintedWasteQueueView: View {
                 return results
             }
             guard !Task.isCancelled, generation == loadGeneration else { return }
+            let sampleTime = Date()
+            Self.pingCache.record(results, at: sampleTime)
             var updated = zones
             for index in updated.indices {
-                if let result = results[updated[index].zoneUrl] {
-                    updated[index].pingMs = result
+                let route = updated[index].zoneUrl
+                if results.keys.contains(route) {
+                    updated[index].pingMs = Self.pingCache.ping(for: route, at: sampleTime)
                     updated[index].isMeasuring = false
                 }
             }
@@ -688,10 +707,8 @@ private struct ZoneRow: View {
     @Environment(\.openNowAccent) private var accent
     let zone: PrintedWasteZone
     let title: String
-    let alternateCount: Int
-    let gpuTier: String?
     let isSelected: Bool
-    let isAuto: Bool
+    let isRecommended: Bool
 
     var body: some View {
         HStack(spacing: 12) {
@@ -699,13 +716,15 @@ private struct ZoneRow: View {
                 Text(title)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { metadata }
-                        .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 4) { metadata }
+                if isRecommended {
+                    Label("Recommended", systemImage: "star.fill")
+                        .labelStyle(.titleAndIcon)
+                        .font(.footnote.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                queueLabel
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 if dynamicTypeSize.isAccessibilitySize {
                     connectionMetrics
                 }
@@ -731,15 +750,12 @@ private struct ZoneRow: View {
     }
 
     @ViewBuilder
-    private var metadata: some View {
+    private var queueLabel: some View {
         if zone.queuePosition >= 0 {
             Text("Queue \(zone.queuePosition)")
         } else {
             Text("Queue unavailable")
         }
-        if let gpuTier { Text(gpuTier) }
-        if alternateCount > 0 { Text("\(alternateCount + 1) servers") }
-        if isAuto { Text("Recommended") }
     }
 
     private var connectionMetrics: some View {
@@ -765,10 +781,10 @@ private struct ZoneRow: View {
                 Image(systemName: glyph).font(.caption2)
             }
             Group {
-                if zone.isMeasuring {
-                    Text("Testing")
-                } else if let pingMs = zone.pingMs {
+                if let pingMs = zone.pingMs {
                     Text("\(pingMs) ms").monospacedDigit()
+                } else if zone.isMeasuring {
+                    Text("Testing")
                 } else {
                     Text("Latency unavailable")
                 }
@@ -858,8 +874,6 @@ private struct PrintedWasteMappingResponse: Decodable {
 private struct PrintedWasteMappingEntry: Decodable {
     let title: String?
     let region: String?
-    let is4080Server: Bool?
-    let is5080Server: Bool?
     let nuked: Bool?
 }
 

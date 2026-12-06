@@ -1084,6 +1084,12 @@ struct PendingLaunchRequest: Equatable {
     let launchOption: GameLaunchOption?
 }
 
+struct PendingLaunchInputChoice: Identifiable, Sendable {
+    let id: UUID
+    let gameTitle: String
+    let modes: [LaunchInputMode]
+}
+
 /// A launch that would end a session already running on another game.
 struct LaunchConflict: Identifiable, Equatable {
     let runningGame: CloudGame
@@ -4949,7 +4955,8 @@ actor GFNAPIClient {
         streamingBaseUrl: String,
         vpcId: String,
         settings: AppSettings,
-        deviceId: String
+        deviceId: String,
+        touchProvisioned: Bool? = nil
     ) async throws -> ActiveSession {
         var pending = ActiveSession(
             id: candidate.id, game: game, startedAt: .now, status: candidate.status,
@@ -4960,6 +4967,7 @@ actor GFNAPIClient {
         )
         pending.sessionControlBaseUrl = candidate.sessionControlBaseUrl
         pending.allocatedAppId = candidate.appId
+        pending.touchProvisioned = touchProvisioned
         let hydrated = try await pollSession(session: session, activeSession: pending, settings: settings)
         return mergeQueueSessionState(previous: pending, next: hydrated)
     }
@@ -6652,6 +6660,7 @@ final class OpenNOWStore: ObservableObject {
 
     /// A launch that is waiting on the user to confirm ending the session it would replace.
     @Published private(set) var pendingLaunchConflict: LaunchConflict?
+    @Published private(set) var pendingLaunchInputChoice: PendingLaunchInputChoice?
     @Published private(set) var pendingTerminationConfirmation: SessionTerminationConfirmation?
 
     /// The last failure, classified. `lastError` still carries the same text for anything that
@@ -6676,9 +6685,11 @@ final class OpenNOWStore: ObservableObject {
     private var sessionOperationGeneration = UUID()
     private var streamPresentationGeneration = UUID()
     private var sessionPollTask: Task<Void, Never>?
+    private var sessionPollID: UUID?
     private var sessionReconciliationTask: Task<Void, Never>?
     private var endedSessionIDs: [String] = []
     private var launchTask: Task<Void, Never>?
+    private var launchInputReply: CheckedContinuation<LaunchInputMode?, Never>?
     private var sessionReportAccumulator: StreamSessionReportAccumulator?
     private var sessionReportSessionId: String?
     private var queueTrendSessionId: String?
@@ -7077,6 +7088,7 @@ final class OpenNOWStore: ObservableObject {
     #if DEBUG
     func installDebugQueuePreview(position: Int, isSettingUp: Bool = false) {
         sessionAvailability = .available
+        settings.queueLiveActivitiesEnabled = true
         if activeSession?.id == "debug-queue-preview" {
             activeSession?.queuePosition = max(1, position)
             activeSession?.status = isSettingUp ? 2 : 1
@@ -7135,26 +7147,11 @@ final class OpenNOWStore: ObservableObject {
         updateQueueTrend(for: activeSession)
         activeStreamSettings = settings
         syncTrackedSessionSurface()
-        settings.queueLiveActivitiesEnabled = true
         isBootstrapping = false
         showStreamLoading = true
         queueOverlayVisible = true
         defaults.removeObject(forKey: activeSessionSnapshotKey)
         defaults.removeObject(forKey: activeStreamSettingsKey)
-        Task {
-            await QueueLiveActivityManager.shared.sync(
-                sessionId: "debug-queue-preview",
-                gameTitle: game.title,
-                storeName: "Steam",
-                state: QueueActivityAttributes.ContentState(
-                    phase: .queued,
-                    headline: "In queue",
-                    detail: position == 1 ? "A cloud rig is nearly ready" : "Queue #\(max(1, position))",
-                    queueLabel: position == 1 ? "Soon" : "Q\(max(1, position))",
-                    queuePosition: max(1, position)
-                )
-            )
-        }
     }
 
     static var debugStorePreviewGames: [CloudGame] {
@@ -7449,6 +7446,7 @@ final class OpenNOWStore: ObservableObject {
         catalogHydrationTask?.cancel()
         catalogHydrationTask = nil
         sessionOperationGeneration = UUID()
+        cancelLaunchInputChoice()
         reopenToken = UUID()
         catalogSearchTask?.cancel()
         catalogSearchTask = nil
@@ -7880,6 +7878,7 @@ final class OpenNOWStore: ObservableObject {
 
             var started: ActiveSession
             if let readyCandidate {
+                preserveLaunchInput(for: readyCandidate.id, in: &launchSettings)
                 started = try await api.claimSession(
                     session: refreshed,
                     candidate: readyCandidate,
@@ -7887,9 +7886,11 @@ final class OpenNOWStore: ObservableObject {
                     streamingBaseUrl: baseUrl,
                     vpcId: cachedVpcId,
                     settings: launchSettings,
-                    deviceId: deviceId
+                    deviceId: deviceId,
+                    touchProvisionedOverride: activeSession?.id == readyCandidate.id ? activeSession?.touchProvisioned : nil
                 )
             } else if let launchingCandidate {
+                preserveLaunchInput(for: launchingCandidate.id, in: &launchSettings)
                 started = try await api.resumeQueuedSession(
                     session: refreshed,
                     candidate: launchingCandidate,
@@ -7897,13 +7898,32 @@ final class OpenNOWStore: ObservableObject {
                     streamingBaseUrl: baseUrl,
                     vpcId: cachedVpcId,
                     settings: launchSettings,
-                    deviceId: deviceId
+                    deviceId: deviceId,
+                    touchProvisioned: activeSession?.id == launchingCandidate.id ? activeSession?.touchProvisioned : nil
                 )
             } else {
-                if let staleLaunchCandidate {
-                    if staleLaunchCandidate.status == 1 {
-                        throw CloudMatchSessionLimitError(sessions: [staleLaunchCandidate], code: nil)
+                if let staleLaunchCandidate, staleLaunchCandidate.status == 1 {
+                    throw CloudMatchSessionLimitError(sessions: [staleLaunchCandidate], code: nil)
+                }
+                let inputModes = NativeTouchSupport.launchInputModes(
+                    game: game, launchOption: effectiveLaunchOption, settings: launchSettings
+                )
+                if !inputModes.isEmpty {
+                    guard let inputMode = await requestLaunchInputChoice(gameTitle: game.title, modes: inputModes) else {
+                        guard generation == authGeneration, operation == sessionOperationGeneration else { return }
+                        showStreamLoading = false
+                        queueOverlayVisible = false
+                        syncTrackedSessionSurface()
+                        return
                     }
+                    try Task.checkCancellation()
+                    guard generation == authGeneration, operation == sessionOperationGeneration else { throw CancellationError() }
+                    launchSettings = inputMode.applying(to: launchSettings)
+                } else if launchSettings.touch.nativeTouchMode == .automatic,
+                          !NativeTouchSupport.launchOptionSupportsTouch(effectiveLaunchOption, game: game) {
+                    launchSettings.touch.nativeTouchMode = .never
+                }
+                if let staleLaunchCandidate {
                     try await api.stopRemoteSession(
                         session: refreshed,
                         candidate: staleLaunchCandidate,
@@ -7946,10 +7966,12 @@ final class OpenNOWStore: ObservableObject {
                     if !blockingSessions.isEmpty { resumableSessions = blockingSessions }
                     if let queued = compatibleRemoteSessions(blockingSessions, settings: launchSettings, session: refreshed)
                         .first(where: { $0.appId == launchAppId && $0.status == 1 }) {
+                        preserveLaunchInput(for: queued.id, in: &launchSettings)
                         started = try await api.resumeQueuedSession(
                             session: refreshed, candidate: queued, game: game,
                             streamingBaseUrl: baseUrl, vpcId: cachedVpcId,
-                            settings: launchSettings, deviceId: deviceId
+                            settings: launchSettings, deviceId: deviceId,
+                            touchProvisioned: activeSession?.id == queued.id ? activeSession?.touchProvisioned : nil
                         )
                     } else {
                         throw limit
@@ -7976,6 +7998,48 @@ final class OpenNOWStore: ObservableObject {
             syncTrackedSessionSurface()
             report(error, context: .launch)
         }
+    }
+
+    private func preserveLaunchInput(for sessionID: String, in launchSettings: inout AppSettings) {
+        guard activeSession?.id == sessionID, let activeStreamSettings else { return }
+        launchSettings.touch = activeStreamSettings.touch
+        launchSettings.streamerPreferences.touchControllerVisible = activeStreamSettings.streamerPreferences.touchControllerVisible
+        launchSettings.fingerMouseEnabled = activeStreamSettings.fingerMouseEnabled
+    }
+
+    private func requestLaunchInputChoice(gameTitle: String, modes: [LaunchInputMode]) async -> LaunchInputMode? {
+        let choice = PendingLaunchInputChoice(id: UUID(), gameTitle: gameTitle, modes: modes)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                guard !Task.isCancelled else {
+                    reply.resume(returning: nil)
+                    return
+                }
+                launchInputReply = reply
+                pendingLaunchInputChoice = choice
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard self?.pendingLaunchInputChoice?.id == choice.id else { return }
+                self?.cancelLaunchInputChoice()
+            }
+        }
+    }
+
+    func chooseLaunchInputMode(_ mode: LaunchInputMode) {
+        guard pendingLaunchInputChoice?.modes.contains(mode) == true else { return }
+        finishLaunchInputChoice(mode)
+    }
+
+    func cancelLaunchInputChoice() {
+        finishLaunchInputChoice(nil)
+    }
+
+    private func finishLaunchInputChoice(_ mode: LaunchInputMode?) {
+        let reply = launchInputReply
+        launchInputReply = nil
+        pendingLaunchInputChoice = nil
+        reply?.resume(returning: mode)
     }
 
     func scheduleLaunch(game: CloudGame, zoneUrl: String? = nil, launchOption: GameLaunchOption? = nil) {
@@ -8591,6 +8655,7 @@ final class OpenNOWStore: ObservableObject {
         sessionReconciliationTask?.cancel()
         sessionReconciliationTask = nil
         sessionOperationGeneration = UUID()
+        cancelLaunchInputChoice()
         reopenToken = UUID()
         isLaunchingSession = false
         finalizeSessionReport(reason: reason)
@@ -8918,6 +8983,9 @@ final class OpenNOWStore: ObservableObject {
         next.metal4Enabled = updated.metal4Enabled
         next.metalFXUpscalingEnabled = updated.metalFXUpscalingEnabled
         next.touch = updated.touch
+        if updated.touch.nativeTouchMode == activeStreamSettings?.touch.nativeTouchMode {
+            next.touch.nativeTouchMode = settings.touch.nativeTouchMode
+        }
         next.mouseSensitivity = updated.mouseSensitivity
         next.mouseScrollSensitivity = updated.mouseScrollSensitivity
         next.controllerMouseEmulation = updated.controllerMouseEmulation
@@ -8928,6 +8996,7 @@ final class OpenNOWStore: ObservableObject {
             active.controllerRumbleStrength = next.controllerRumbleStrength
             active.controllerShortcuts = next.controllerShortcuts
             active.hideStreamButtons = next.hideStreamButtons
+            active.touch = updated.touch
             if active != original {
                 activeStreamSettings = active
                 syncTrackedSessionSurface()
@@ -9084,7 +9153,9 @@ final class OpenNOWStore: ObservableObject {
     private func restoreActiveSessionSurface(_ session: ActiveSession) {
         guard !isEndingSession else { return }
         guard activeSession?.id == session.id else { return }
-        if streamSession == nil && isReadyForStreamer(session) {
+        let hasQueuePoll = sessionPollTask?.isCancelled == false
+        // The in-flight poll owns the first handoff when a queue becomes ready.
+        if !hasQueuePoll && streamSession == nil && isReadyForStreamer(session) {
             reopenStreamer()
             return
         }
@@ -9093,7 +9164,7 @@ final class OpenNOWStore: ObservableObject {
             showStreamLoading = true
             queueOverlayVisible = true
         }
-        if sessionPollTask == nil {
+        if !hasQueuePoll {
             startSessionTasks()
         } else {
             syncTrackedSessionSurface()
@@ -9323,7 +9394,12 @@ final class OpenNOWStore: ObservableObject {
     }
 
     func updateStreamerPreferences(_ preferences: StreamerPreferences) {
+        let previousVisibility = activeStreamSettings?.streamerPreferences.touchControllerVisible
+        let savedVisibility = settings.streamerPreferences.touchControllerVisible
         settings.streamerPreferences = preferences
+        if preferences.touchControllerVisible == previousVisibility {
+            settings.streamerPreferences.touchControllerVisible = savedVisibility
+        }
         if activeStreamSettings != nil {
             activeStreamSettings?.streamerPreferences = preferences
             syncTrackedSessionSurface()
@@ -9658,8 +9734,17 @@ final class OpenNOWStore: ObservableObject {
         // derived from `activeSession.startedAt` on demand instead, and the surfaces that show it
         // ticking use `Text(_:style: .timer)`, which the system animates locally.
 
+        let pollID = UUID()
+        sessionPollID = pollID
         sessionPollTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.sessionPollID == pollID {
+                    self.sessionPollID = nil
+                    self.sessionPollTask = nil
+                    self.endSessionPollBackgroundTask()
+                }
+            }
             let generation = self.authGeneration
             var previousStatus = self.activeSession?.status
             var consecutivePollFailures = 0
@@ -9719,6 +9804,7 @@ final class OpenNOWStore: ObservableObject {
                     if readyPollStreak >= requiredReadyPollStreak
                         && readyHoldElapsed >= requiredReadyHoldSeconds
                         && !loggedReadyForStreamer
+                        && self.currentScenePhase == .active
                     {
                         if !self.supportsEmbeddedStreamer {
                             self.logger.notice(
@@ -9734,16 +9820,18 @@ final class OpenNOWStore: ObservableObject {
                         }
                         let handoffSession = await self.prepareSessionForStreamer(polled)
                         guard !Task.isCancelled, operation == self.sessionOperationGeneration else { break }
-                        self.logger.notice(
-                            "Session ready for streamer handoff id=\(handoffSession.id, privacy: .public) status=\(handoffSession.status) readyStreak=\(readyPollStreak) readyHoldSeconds=\(Int(readyHoldElapsed)). Presenting iOS streamer."
-                        )
-                        if self.activeSession?.id == handoffSession.id {
-                            self.activeSession = handoffSession
+                        if self.currentScenePhase == .active {
+                            self.logger.notice(
+                                "Session ready for streamer handoff id=\(handoffSession.id, privacy: .public) status=\(handoffSession.status) readyStreak=\(readyPollStreak) readyHoldSeconds=\(Int(readyHoldElapsed)). Presenting iOS streamer."
+                            )
+                            if self.activeSession?.id == handoffSession.id {
+                                self.activeSession = handoffSession
+                            }
+                            self.setStreamSession(handoffSession, reason: "sessionPollTask.handoffReady")
+                            self.recordDebugEvent("stream", "Session ready for streamer handoff status=\(handoffSession.status)")
+                            loggedReadyForStreamer = true
+                            self.sessionPollTask?.cancel()
                         }
-                        self.setStreamSession(handoffSession, reason: "sessionPollTask.handoffReady")
-                        self.recordDebugEvent("stream", "Session ready for streamer handoff status=\(handoffSession.status)")
-                        loggedReadyForStreamer = true
-                        self.sessionPollTask?.cancel()
                     } else if !readyForStreamer {
                         loggedReadyForStreamer = false
                         dismissedOverlayAfterReady = false
@@ -9792,9 +9880,9 @@ final class OpenNOWStore: ObservableObject {
                         dismissedOverlayAfterReady = true
                     }
                 } catch where OpenNOWErrorPresenter.isCancellation(error) {
-                    // The loop is being torn down, or a poll was superseded. Neither is a failure,
-                    // and both used to end the session on a banner reading "cancelled".
-                    break
+                    // A request can be canceled by iOS independently of the poll task.
+                    guard !Task.isCancelled, generation == self.authGeneration,
+                          operation == self.sessionOperationGeneration else { break }
                 } catch where (error as NSError).domain == "OpenNOW.Queue" {
                     guard !Task.isCancelled, operation == self.sessionOperationGeneration else { break }
                     self.logger.notice("CloudMatch ended the queue request. Clearing the local session.")
@@ -9827,7 +9915,6 @@ final class OpenNOWStore: ObservableObject {
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
-            self.endSessionPollBackgroundTask()
         }
     }
 
@@ -10162,13 +10249,17 @@ final class OpenNOWStore: ObservableObject {
             persistActiveSession(active)
             persistActiveStreamSettings(active == nil ? nil : activeStreamSettings)
         }
-        let state = settings.queueLiveActivitiesEnabled ? active.flatMap(queueActivityState(for:)) : nil
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
+            let active = self.activeSession
+            let activityEnabled = self.settings.queueLiveActivitiesEnabled
             await QueueLiveActivityManager.shared.sync(
                 sessionId: active?.id,
                 gameTitle: active?.game.title,
-                storeName: active.map { queueActivityStoreName(for: $0) },
-                state: state
+                storeName: active.map { self.queueActivityStoreName(for: $0) },
+                state: activityEnabled ? active.flatMap { self.queueActivityState(for: $0) } : nil,
+                keepsUnverifiedActivity: activityEnabled && self.streamSession == nil && self.sessionAvailability != .available,
+                canStartActivity: self.currentScenePhase == .active
             )
         }
     }
@@ -10226,7 +10317,8 @@ final class OpenNOWStore: ObservableObject {
         if isInQueuePhase(session) {
             let detail: String
             let queueLabel: String
-            if let queue = session.queuePosition {
+            let position = displayQueuePosition ?? session.queuePosition
+            if let queue = position {
                 if let estimate = queueTrend.estimate() {
                     detail = estimate.label
                 } else if case .holding = queueTrend.trend() {
@@ -10241,10 +10333,10 @@ final class OpenNOWStore: ObservableObject {
             }
             return QueueActivityAttributes.ContentState(
                 phase: .queued,
-                headline: session.queuePosition == 1 ? "You're next" : "In queue",
+                headline: position == 1 ? "You're next" : "In queue",
                 detail: detail,
                 queueLabel: queueLabel,
-                queuePosition: session.queuePosition,
+                queuePosition: position,
                 progress: queueTrend.progress(),
                 waitStartedAt: session.startedAt
             )

@@ -98,6 +98,14 @@ enum NativeStreamPresetControl: String, CaseIterable, Identifiable {
         default: return nil
         }
     }
+
+    var part: NativeStreamControllerPart {
+        switch self {
+        case .lt, .lb, .rb, .rt, .back, .start: return .shoulder
+        case .up, .left, .right, .down: return .direction
+        default: return .cap
+        }
+    }
 }
 
 /// Screenshot-style layout, using the same input controls and editable geometry as other presets.
@@ -130,6 +138,7 @@ struct NativeStreamPresetControls: View {
                 }
             }
         }
+        .environment(\.touchControllerSkin, NativeStreamControllerSkin(settings: settings))
     }
 
     @ViewBuilder
@@ -141,15 +150,16 @@ struct NativeStreamPresetControls: View {
                     .fill(Color.white.opacity(0.70), style: FillStyle(eoFill: true))
                     .frame(width: buttonSize * 0.32, height: buttonSize * 0.32)
                     .frame(width: buttonSize * 0.78, height: buttonSize * 0.78)
-                    .background(Color.black.opacity(0.18), in: Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.42), lineWidth: 1))
+                    .background {
+                        NativeStreamControllerCapArtwork(label: "")
+                    }
             }
             .buttonStyle(.plain).accessibilityLabel("Open stream controls")
         case .leftStick, .rightStick:
             NativeStreamVirtualStickView(
                 label: control == .leftStick ? "Left" : "Right", size: stickSize,
                 deadZone: settings.joystickDeadZone, followsFinger: settings.joystickMode == .dynamic,
-                outlineStyle: true, gripDots: true, concentricRings: true,
+                gripDots: true, concentricRings: true,
                 changed: { x, y in inputBridge.setVirtualStick(control == .leftStick ? .left : .right, x: x, y: y) },
                 pressed: { _ in }
             )
@@ -158,7 +168,7 @@ struct NativeStreamPresetControls: View {
                 label: control.label(for: settings.controllerPreset), systemImage: control.symbol, size: buttonSize,
                 width: control == .back || control == .start ? buttonSize : nil,
                 height: control == .back || control == .start ? buttonSize * 0.5 : nil,
-                outlineStyle: true,
+                part: control.part,
                 pressed: { pressed in
                     if control == .lt || control == .rt {
                         inputBridge.setVirtualTrigger(control == .lt ? .left : .right, value: pressed ? 1 : 0)
@@ -237,6 +247,12 @@ struct NativeStreamTouchLayoutPreview: View {
                     Button(settings.controllerPreset.label) {
                         settings.controllerPreset = settings.controllerPreset == .xbox ? .geForceNOW : .xbox
                     }
+                    Picker("Skin", selection: $settings.controllerSkin) {
+                        ForEach(TouchControllerStyle.allCases) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+                    .pickerStyle(.menu)
                     Button(editing ? "Done" : "Edit") { editing.toggle() }
                     Button("Reset") { layout = .standard }
                 }

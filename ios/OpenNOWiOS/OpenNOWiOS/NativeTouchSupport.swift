@@ -1,6 +1,28 @@
 import CoreGraphics
 import Foundation
 
+enum LaunchInputMode: CaseIterable, Hashable, Sendable {
+    case nativeTouch
+    case controller
+    case fingerMouse
+
+    var title: String {
+        switch self {
+        case .nativeTouch: return String(localized: "Native Touch")
+        case .controller: return String(localized: "Controller")
+        case .fingerMouse: return String(localized: "Finger Mouse")
+        }
+    }
+
+    func applying(to settings: AppSettings) -> AppSettings {
+        var sessionSettings = settings
+        sessionSettings.touch.nativeTouchMode = self == .nativeTouch ? .always : .never
+        sessionSettings.streamerPreferences.touchControllerVisible = self == .controller
+        sessionSettings.fingerMouseEnabled = self == .fingerMouse
+        return sessionSettings
+    }
+}
+
 /// Which games get native touch.
 ///
 /// GeForce NOW ships no per-game touch layouts. The games that "support touch" are simply the ones
@@ -35,6 +57,20 @@ enum NativeTouchSupport {
         case .always: return true
         case .automatic: return catalogClaimsTouchSupport(game)
         }
+    }
+
+    static func launchOptionSupportsTouch(_ launchOption: GameLaunchOption?, game: CloudGame) -> Bool {
+        launchOption?.supportedControls.map { controls in
+            controls.contains { $0.caseInsensitiveCompare(supportedControlTouchscreen) == .orderedSame }
+        } ?? catalogClaimsTouchSupport(game)
+    }
+
+    static func launchInputModes(game: CloudGame, launchOption: GameLaunchOption?, settings: AppSettings) -> [LaunchInputMode] {
+        let allowsTouch = settings.touch.nativeTouchMode == .always
+            || (settings.touch.nativeTouchMode == .automatic && launchOptionSupportsTouch(launchOption, game: game))
+        let preservesVideoPolicy = !StreamSettingsResolver.requiresDesktopColorProvisioning(for: settings)
+            || settings.experimentalDesktop444TouchEnabled
+        return allowsTouch && preservesVideoPolicy ? LaunchInputMode.allCases : []
     }
 
     /// An explicit Always choice must provision touch even with a keyboard/mouse attached.

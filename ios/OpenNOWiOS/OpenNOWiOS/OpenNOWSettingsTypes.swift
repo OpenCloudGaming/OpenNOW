@@ -459,9 +459,41 @@ enum TouchAimMode: String, Codable, CaseIterable, Identifiable {
 enum TouchControllerStyle: String, Codable, CaseIterable, Identifiable {
     case solid
     case outline
+    case neon
+    case frost
+    case contrast
+    case retro
+    case arcade
 
     var id: String { rawValue }
-    var label: String { self == .solid ? "Solid" : "Outline" }
+    var label: String {
+        switch self {
+        case .solid: return "Classic"
+        case .outline: return "Outline"
+        case .neon: return "Neon"
+        case .frost: return "Frost"
+        case .contrast: return "High Contrast"
+        case .retro: return "Retro"
+        case .arcade: return "Arcade"
+        }
+    }
+
+    var next: Self {
+        let choices = Self.allCases
+        return choices[((choices.firstIndex(of: self) ?? 0) + 1) % choices.count]
+    }
+}
+
+enum TouchControllerTint: String, Codable, CaseIterable, Identifiable {
+    case skinDefault, white, cyan, green, magenta, violet, red
+
+    var id: String { rawValue }
+    var label: String { self == .skinDefault ? "Skin Default" : rawValue.capitalized }
+
+    var next: Self {
+        let choices = Self.allCases
+        return choices[((choices.firstIndex(of: self) ?? 0) + 1) % choices.count]
+    }
 }
 
 // MARK: - Catalog backdrop
@@ -584,6 +616,17 @@ struct TouchSettings: Codable, Equatable {
     var joystickDeadZone: Double = 0
     var touchpadSensitivity: Double = 1
     var style: TouchControllerStyle = .solid
+    /// Older independent presets used their own outlined rendering regardless of `style`.
+    var skinOverride: TouchControllerStyle?
+    var skinTint: TouchControllerTint = .skinDefault
+    var buttonFillOpacity: Double = 1
+    var stickKnobScale: Double = 1
+    var showsButtonLabels = true
+
+    var controllerSkin: TouchControllerStyle {
+        get { skinOverride ?? (controllerPreset.usesIndependentControls ? .outline : style) }
+        set { skinOverride = newValue }
+    }
 
     /// Finger-mouse taps click where the finger lands rather than moving a cursor first.
     var mouseDirectClick: Bool = false
@@ -619,6 +662,11 @@ struct TouchSettings: Codable, Equatable {
         joystickDeadZone = try c.decodeIfPresent(Double.self, forKey: .joystickDeadZone) ?? 0
         touchpadSensitivity = try c.decodeIfPresent(Double.self, forKey: .touchpadSensitivity) ?? 1
         style = try c.decodeIfPresent(TouchControllerStyle.self, forKey: .style) ?? .solid
+        skinOverride = try? c.decodeIfPresent(TouchControllerStyle.self, forKey: .skinOverride)
+        skinTint = (try? c.decodeIfPresent(TouchControllerTint.self, forKey: .skinTint)) ?? .skinDefault
+        buttonFillOpacity = try c.decodeIfPresent(Double.self, forKey: .buttonFillOpacity) ?? 1
+        stickKnobScale = try c.decodeIfPresent(Double.self, forKey: .stickKnobScale) ?? 1
+        showsButtonLabels = try c.decodeIfPresent(Bool.self, forKey: .showsButtonLabels) ?? true
         mouseDirectClick = try c.decodeIfPresent(Bool.self, forKey: .mouseDirectClick) ?? false
         edgePadding = try c.decodeIfPresent(Double.self, forKey: .edgePadding) ?? 14
         bottomPadding = try c.decodeIfPresent(Double.self, forKey: .bottomPadding) ?? 10
@@ -634,6 +682,8 @@ struct TouchSettings: Codable, Equatable {
         nativeTouchJitterThreshold = min(max(nativeTouchJitterThreshold, 0), 24)
         joystickDeadZone = min(max(joystickDeadZone, 0), 0.3)
         touchpadSensitivity = min(max(touchpadSensitivity, 0.5), 2.0)
+        buttonFillOpacity = buttonFillOpacity.isFinite ? min(max(buttonFillOpacity, 0), 1) : 1
+        stickKnobScale = stickKnobScale.isFinite ? min(max(stickKnobScale, 0.65), 1.4) : 1
         edgePadding = min(max(edgePadding, 0), 72)
         bottomPadding = min(max(bottomPadding, 0), 120)
         leftOffsetX = min(max(leftOffsetX, -220), 220)

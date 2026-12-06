@@ -7,8 +7,18 @@ import OSLog
 final class QueueLiveActivityManager {
     static let shared = QueueLiveActivityManager()
 
+    private struct Snapshot {
+        let sessionId: String?
+        let gameTitle: String?
+        let storeName: String?
+        let state: QueueActivityAttributes.ContentState?
+        let keepsUnverifiedActivity: Bool
+        let canStartActivity: Bool
+    }
+
     private let logger = Logger(subsystem: "OpenNOWiOS", category: "QueueLiveActivity")
-    private var revision = UUID()
+    private var pendingSnapshot: Snapshot?
+    private var isApplyingSnapshot = false
 
     private init() {}
 
@@ -16,14 +26,37 @@ final class QueueLiveActivityManager {
         sessionId: String?,
         gameTitle: String?,
         storeName: String?,
-        state: QueueActivityAttributes.ContentState?
+        state: QueueActivityAttributes.ContentState?,
+        keepsUnverifiedActivity: Bool = false,
+        canStartActivity: Bool = true
     ) async {
-        let requestedRevision = UUID()
-        revision = requestedRevision
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        pendingSnapshot = Snapshot(sessionId: sessionId, gameTitle: gameTitle, storeName: storeName, state: state,
+                                   keepsUnverifiedActivity: keepsUnverifiedActivity, canStartActivity: canStartActivity)
+        guard !isApplyingSnapshot else { return }
+        isApplyingSnapshot = true
+        defer { isApplyingSnapshot = false }
+        while let snapshot = pendingSnapshot {
+            pendingSnapshot = nil
+            await apply(snapshot)
+        }
+    }
 
+    private func apply(_ snapshot: Snapshot) async {
         let activities = Activity<QueueActivityAttributes>.activities
-        guard let sessionId, let gameTitle, let state else {
+        guard let sessionId = snapshot.sessionId else {
+            await endAll(activities: activities)
+            return
+        }
+        let matching = activities.first {
+            $0.attributes.sessionId == sessionId && ($0.activityState == .active || $0.activityState == .stale)
+        }
+        if snapshot.keepsUnverifiedActivity, snapshot.state == nil {
+            // An interrupted poll leaves the last verified state visible until its stale date.
+            // Starting a replacement in the background would require an ActivityKit push.
+            await endAll(activities: activities.filter { $0.id != matching?.id })
+            return
+        }
+        guard let gameTitle = snapshot.gameTitle, let state = snapshot.state else {
             await endAll(activities: activities)
             return
         }
@@ -31,30 +64,26 @@ final class QueueLiveActivityManager {
         let now = Date()
         let content = ActivityContent(
             state: state,
-            staleDate: now.addingTimeInterval(300)
+            staleDate: now.addingTimeInterval(60)
         )
 
-        if let existing = activities.first(where: { $0.attributes.sessionId == sessionId }) {
-            // The UI clock runs in WidgetKit. Keep the activity fresh without sending the same
-            // state on every provider poll.
+        if let existing = matching {
+            // Renew the stale date every 15 seconds when polling confirms the same state.
             if existing.content.state != state
-                || existing.content.staleDate.map({ $0.timeIntervalSince(now) <= 240 }) != false {
+                || existing.content.staleDate.map({ $0.timeIntervalSince(now) <= 45 }) != false {
                 await existing.update(content)
             }
-            guard revision == requestedRevision else { return }
-            for activity in activities where activity.id != existing.id {
-                guard revision == requestedRevision else { return }
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
+            if pendingSnapshot == nil { await endAll(activities: activities.filter { $0.id != existing.id }) }
             return
         }
 
         await endAll(activities: activities)
-        guard revision == requestedRevision else { return }
+        guard pendingSnapshot == nil, snapshot.canStartActivity,
+              ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         do {
             _ = try Activity.request(
-                attributes: QueueActivityAttributes(sessionId: sessionId, gameTitle: gameTitle, storeName: storeName),
+                attributes: QueueActivityAttributes(sessionId: sessionId, gameTitle: gameTitle, storeName: snapshot.storeName),
                 content: content
             )
         } catch {
@@ -63,8 +92,7 @@ final class QueueLiveActivityManager {
     }
 
     func endAll() async {
-        revision = UUID()
-        await endAll(activities: Activity<QueueActivityAttributes>.activities)
+        await sync(sessionId: nil, gameTitle: nil, storeName: nil, state: nil)
     }
 
     private func endAll(activities: [Activity<QueueActivityAttributes>]) async {
@@ -86,7 +114,9 @@ final class QueueLiveActivityManager {
         sessionId: String?,
         gameTitle: String?,
         storeName: String?,
-        state: QueueActivityAttributes.ContentState?
+        state: QueueActivityAttributes.ContentState?,
+        keepsUnverifiedActivity: Bool = false,
+        canStartActivity: Bool = true
     ) async {
     }
 

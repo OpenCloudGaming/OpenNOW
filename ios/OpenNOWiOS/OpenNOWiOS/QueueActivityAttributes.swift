@@ -127,6 +127,10 @@ struct QueueActivityPresentation {
 
     var canResume: Bool { !isStale && state.phase == .ready }
 
+    var elapsedWaitStart: Date? {
+        state.phase == .ready ? nil : state.waitStartedAt
+    }
+
     var queuePosition: Int? {
         guard !isStale, state.phase == .queued, let position = state.queuePosition, position > 0 else {
             return nil

@@ -1017,7 +1017,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
             PrintedWasteZone(
                 id: id, title: id, region: "US", regionLabel: "North America",
                 queuePosition: queue, etaMs: nil, zoneUrl: "https://example.com/\(id)",
-                pingMs: ping, isMeasuring: false, regionSuffix: "US", gpuTier: nil
+                pingMs: ping, isMeasuring: false, regionSuffix: "US"
             )
         }
         let slower = zone("NP-A", queue: 1, ping: 160)
@@ -1183,6 +1183,31 @@ final class OpenNOWiOSParityTests: XCTestCase {
                           NativeStreamPresetControl.a.layoutID(for: .geForceNOW))
         XCTAssertEqual(NativeStreamPresetControl.a.layoutID(for: .geForceNOW), "geForceNOW.a",
                        "Existing saved positions must retain their keys")
+    }
+
+    func testControllerSkinPreservesLegacyPresetAppearanceAndPersistsOverrides() throws {
+        let legacy = Data(#"{"controllerPreset":"xbox","style":"solid","joystickDeadZone":0.12}"#.utf8)
+        var settings = try JSONDecoder().decode(TouchSettings.self, from: legacy)
+        XCTAssertEqual(settings.controllerSkin, .outline)
+        XCTAssertEqual(settings.skinTint, .skinDefault)
+        XCTAssertEqual(settings.buttonFillOpacity, 1)
+        XCTAssertEqual(settings.stickKnobScale, 1)
+        XCTAssertTrue(settings.showsButtonLabels)
+
+        settings.controllerSkin = .neon
+        settings.skinTint = .magenta
+        settings.buttonFillOpacity = -5
+        settings.stickKnobScale = 3
+        settings.showsButtonLabels = false
+        let data = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(TouchSettings.self, from: data)
+        XCTAssertEqual(restored.controllerSkin, .neon)
+        XCTAssertEqual(restored.skinTint, .magenta)
+        XCTAssertEqual(restored.buttonFillOpacity, 0)
+        XCTAssertEqual(restored.stickKnobScale, 1.4)
+        XCTAssertFalse(restored.showsButtonLabels)
+        XCTAssertEqual(restored.controllerPreset, .xbox)
+        XCTAssertEqual(restored.joystickDeadZone, 0.12)
     }
 
     @MainActor
@@ -1460,6 +1485,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
                         "Stream Overlay must show the Connection, Video, and Device controls on the same page")
                     links = []
                 case .diagnostics: links = [(0, 1, 8, "Decoders"), (1, 1, 8, "Network Log")]
+                case .sessions: links = [(0, 1, 1, "Session History")]
                 default: links = []
                 }
                 for (row, section, rows, linkedTitle) in links {
@@ -1517,12 +1543,14 @@ final class OpenNOWiOSParityTests: XCTestCase {
                     [controller] + controller.children.flatMap(controllers)
                 }
                 let tabs = try XCTUnwrap(controllers(host).compactMap { $0 as? UITabBarController }.first)
-                if #available(iOS 18.0, *), tabs.tabs.count > row {
+                if #available(iOS 18.0, *), !tabs.tabs.isEmpty {
+                    XCTAssertEqual(tabs.tabs.count, 4)
+                    let destination = try XCTUnwrap(tabs.tabs.indices.contains(row) ? tabs.tabs[row] : nil)
                     let previous = tabs.selectedTab
-                    let destination = tabs.tabs[row]
                     tabs.selectedTab = destination
                     tabs.delegate?.tabBarController?(tabs, didSelectTab: destination, previousTab: previous)
                 } else {
+                    XCTAssertEqual(tabs.viewControllers?.count, 4)
                     let destination = try XCTUnwrap(tabs.viewControllers?[row])
                     tabs.selectedIndex = row
                     tabs.delegate?.tabBarController?(tabs, didSelect: destination)
@@ -1532,11 +1560,12 @@ final class OpenNOWiOSParityTests: XCTestCase {
             }
             let sidebar = try XCTUnwrap(descendants(host.view).compactMap { $0 as? UICollectionView }
                 .first {
-                    $0.numberOfSections > 0 && $0.numberOfItems(inSection: 0) == 5
+                    $0.numberOfSections > 0 && $0.numberOfItems(inSection: 0) == 4
                         && $0.convert($0.bounds, to: host.view).minX < host.view.bounds.width * 0.25
                         && $0.bounds.width < host.view.bounds.width * 0.5
                 })
-            let index = IndexPath(item: row, section: 0)
+            let index = try XCTUnwrap((0..<sidebar.numberOfItems(inSection: 0)).contains(row)
+                ? IndexPath(item: row, section: 0) : nil)
             sidebar.delegate?.collectionView?(sidebar, didSelectItemAt: index)
             sidebar.selectItem(at: index, animated: false, scrollPosition: [])
             try await settle()
@@ -1568,9 +1597,6 @@ final class OpenNOWiOSParityTests: XCTestCase {
         }
         try await settle()
         XCTAssertEqual(host.traitCollection.horizontalSizeClass, compact ? .compact : .regular)
-        try await selectSidebarRow(3)
-        XCTAssertTrue(titles().contains("Sessions"), "Sessions must open its actual history page: \(titles())")
-        try await selectSidebarRow(0)
         if !compact {
             store.pendingSettingsRoute = .input
             try await settle()
@@ -1580,7 +1606,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         }
         for route in [SettingsRouteTarget.general, .stream, .input, .interface, .account] {
             NSLog("[SettingsNavigationTest] opening settings for %@", String(describing: route))
-            try await selectSidebarRow(4)
+            try await selectSidebarRow(3)
             let settingsTitles = ["Settings", "General", "Stream", "Input", "Interface", "Account"]
             XCTAssertTrue(titles().contains(where: settingsTitles.contains),
                           "Selection must open the actual Settings view: \(titles())")
@@ -1608,7 +1634,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
 
         // The regular detail is newly mounted, so Settings starts on its category list.
         if !compact {
-            try await selectSidebarRow(4)
+            try await selectSidebarRow(3)
             XCTAssertTrue(titles().contains("Settings"), "The Settings landing page must reopen: \(titles())")
             try await selectSettingsRow(IndexPath(item: 4, section: 2), expectedRows: 6)
             XCTAssertTrue(titles().contains("Advanced"), "Advanced settings must open: \(titles())")
@@ -1709,6 +1735,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
             XCTAssertFalse(presentation.canResume)
             XCTAssertNil(presentation.queuePosition)
             XCTAssertNil(presentation.progress)
+            XCTAssertEqual(presentation.elapsedWaitStart, phase == .ready ? nil : state.waitStartedAt)
             XCTAssertEqual(presentation.phaseLabel, "Check session")
             XCTAssertEqual(presentation.destination(sessionId: "old-seat")?.absoluteString, "opennow://")
             XCTAssertFalse(presentation.headline.contains("Ready"))
@@ -1743,6 +1770,32 @@ final class OpenNOWiOSParityTests: XCTestCase {
         store.handleIncomingURL(link)
         XCTAssertTrue(store.sessionManagementPresented)
         XCTAssertEqual(store.activeSession?.id, "debug-queue-preview")
+    }
+
+    @MainActor
+    func testReadyLiveActivityReusesTheExistingQueuePoll() throws {
+        let store = OpenNOWStore()
+        store.settings = .default
+        store.settings.queueReadySound = false
+        store.installDebugQueuePreview(position: 1)
+        defer { store.handleEndedSession(id: "debug-queue-preview") }
+
+        store.jumpBackToSession()
+        store.minimizeQueueOverlay()
+        var ready = try XCTUnwrap(store.activeSession)
+        ready.status = 3
+        ready.queuePosition = nil
+        ready.signalingServer = "host.example.invalid"
+        store.applyPolledSession(ready)
+        XCTAssertTrue(store.canReopenStreamer)
+        let state = QueueActivityAttributes.ContentState(phase: .ready, headline: "Ready to play",
+            detail: "", queueLabel: "Ready", queuePosition: nil)
+        let link = try XCTUnwrap(QueueActivityPresentation(state: state, isStale: false).destination(sessionId: ready.id))
+
+        store.handleIncomingURL(link)
+
+        XCTAssertTrue(store.queueOverlayVisible)
+        XCTAssertNil(store.streamSession)
     }
 
     @MainActor
@@ -2004,7 +2057,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
                 headline: phase == .ready ? "Ready to play" : phase == .waiting ? "Preparing your rig" : "In queue",
                 detail: phase == .ready ? "Your cloud rig is ready" : "Waiting for a cloud rig",
                 queueLabel: "Queue", queuePosition: phase == .queued ? 24 : nil,
-                progress: phase == .queued ? 0.4 : nil)
+                progress: phase == .queued ? 0.4 : nil,
+                waitStartedAt: Date().addingTimeInterval(-123))
             let card = LockScreenQueueLiveActivityView(
                 attributes: QueueActivityAttributes(sessionId: "snapshot", gameTitle: "Cyberpunk 2077", storeName: "Steam"),
                 presentation: QueueActivityPresentation(state: state, isStale: stale))
@@ -4522,6 +4576,40 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(sink.reliablePackets.count, 1)
     }
 
+    func testFingerMousePositionsAndEdgesUseOrderedReliableInput() throws {
+        let bridge = NativeStreamInputBridge()
+        let sink = RecordingNativeStreamInputSink()
+        bridge.sink = sink
+        bridge.configure(protocolVersion: 3, partiallyReliableGamepadMask: 0)
+        let position = try XCTUnwrap(NativeStreamAbsolutePointerPosition(
+            point: CGPoint(x: 320, y: 180), streamSize: CGSize(width: 1280, height: 720)
+        ))
+
+        bridge.sendTouchMouseMove(dx: 5, dy: 7)
+        bridge.sendTouchMousePosition(position, buttonDown: true)
+        bridge.sendTouchMousePosition(position, buttonDown: false)
+        XCTAssertTrue(sink.partiallyReliablePackets.isEmpty)
+        guard sink.reliablePackets.count == 5, sink.reliablePackets.allSatisfy({ $0.count >= 13 }) else {
+            return XCTFail("Expected relative movement, position, press, position, and release")
+        }
+        XCTAssertEqual(sink.reliablePackets.map { $0[$0[9] == 0x21 ? 12 : 10] }, [7, 5, 8, 5, 9])
+
+        let absolute = sink.reliablePackets[1]
+        XCTAssertEqual(Array(absolute.dropFirst(9).prefix(17)),
+            [0x21, 0, 26, 5, 0, 0, 0, 1, 64, 0, 180, 0, 0, 5, 0, 2, 208])
+        let outputs = try NativeStreamNVSTInput.translate(absolute, timestamp: 10, sequence: 3)
+        guard case let .control(command)? = outputs.first else { return XCTFail("Missing native absolute input") }
+        let expected = NvstRemoteInput.absoluteMouseMove(x: 320, y: 180, viewportWidth: 1280, viewportHeight: 720)
+        XCTAssertEqual(command.payload,
+            NvstRemoteInput.framed(expected, framing: .enveloped, sequence: 3, timestampMicroseconds: 10))
+
+        bridge.sendTouchMouseMove(dx: 20, dy: 10)
+        bridge.cancelTouchMouseMotion()
+        bridge.sendTouchMouseButton(pressed: true)
+        XCTAssertEqual(sink.reliablePackets.count, 6)
+        XCTAssertEqual(sink.reliablePackets.last?.dropFirst(10).first, 8)
+    }
+
     func testVirtualControllerMergesIntoPrimaryPhysicalControllerLikeAndroid() {
         let physical = NativeStreamGamepadState(
             controllerId: 2,
@@ -4682,6 +4770,36 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(GFNAppLaunchMode.default.rawValue, 1)
         XCTAssertEqual(GFNAppLaunchMode.gamepadFriendly.rawValue, 2)
         XCTAssertEqual(GFNAppLaunchMode.touchFriendly.rawValue, 3)
+    }
+
+    func testLaunchInputChoiceOverridesOnlyTheSessionInputProfile() {
+        let game = Self.makeGame(title: "Touch-capable title", controls: ["TOUCHSCREEN"])
+        let controllerVariant = GameLaunchOption(storefront: "Steam", appId: "123", supportedControls: ["GAMEPAD"])
+        var settings = AppSettings.default
+        settings.preferredColorQuality = StreamColorQuality.eightBit420.rawValue
+        settings.touch.nativeTouchMode = .automatic
+        settings.touch.mouseDirectClick = true
+
+        XCTAssertEqual(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings),
+            [.nativeTouch, .controller, .fingerMouse])
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: controllerVariant, settings: settings).isEmpty)
+        let touch = LaunchInputMode.nativeTouch.applying(to: settings)
+        let controller = LaunchInputMode.controller.applying(to: settings)
+        let mouse = LaunchInputMode.fingerMouse.applying(to: settings)
+        XCTAssertEqual(StreamDeviceProfile.resolve(game: game, settings: touch, keyboardMouseConnected: true), .touch)
+        XCTAssertEqual(StreamDeviceProfile.resolve(game: game, settings: controller, keyboardMouseConnected: false), .desktop)
+        XCTAssertTrue(controller.streamerPreferences.touchControllerVisible)
+        XCTAssertFalse(mouse.streamerPreferences.touchControllerVisible)
+        XCTAssertTrue(mouse.fingerMouseEnabled)
+        XCTAssertTrue(mouse.touch.mouseDirectClick)
+        XCTAssertEqual(settings.touch.nativeTouchMode, .automatic)
+        XCTAssertEqual(mouse.preferredColorQuality, settings.preferredColorQuality)
+
+        settings.preferredColorQuality = StreamColorQuality.tenBit444.rawValue
+        settings.experimentalNativeNVSTEnabled = true
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings).isEmpty)
+        settings.experimentalDesktop444TouchEnabled = true
+        XCTAssertFalse(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings).isEmpty)
     }
 
     func testTouchLaunchModeIgnoresTheRequestedVideoProfile() {
@@ -6501,6 +6619,24 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(launch.preferredFPS, saved.preferredFPS)
         XCTAssertEqual(launch.maxBitrateMbps, saved.maxBitrateMbps)
         XCTAssertEqual(launch.preferredResolution, "1920x1000")
+    }
+
+    func testPrintedWastePingCacheKeepsLastSuccessfulMeasurementUntilExpiry() {
+        let measuredAt = Date(timeIntervalSince1970: 1_000)
+        let firstRoute = "https://first.example"
+        let secondRoute = "https://second.example"
+        var cache = PrintedWastePingCache()
+
+        cache.record([firstRoute: 28, secondRoute: 54], at: measuredAt)
+        let refreshedAt = measuredAt.addingTimeInterval(30)
+        cache.record([firstRoute: nil, secondRoute: 47], at: refreshedAt)
+
+        XCTAssertEqual(cache.ping(for: firstRoute, at: refreshedAt), 28)
+        XCTAssertEqual(cache.ping(for: secondRoute, at: refreshedAt), 47)
+        let expiredAt = measuredAt.addingTimeInterval(300)
+        XCTAssertNil(cache.ping(for: firstRoute, at: expiredAt))
+        XCTAssertEqual(cache.ping(for: secondRoute, at: expiredAt), 47)
+        XCTAssertNil(cache.ping(for: secondRoute, at: measuredAt))
     }
 
     func testPrintedWasteEqualScoresPreferLowerPingLikeAndroid() {

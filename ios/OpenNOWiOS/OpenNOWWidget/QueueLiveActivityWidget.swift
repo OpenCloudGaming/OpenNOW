@@ -26,13 +26,13 @@ struct QueueLiveActivityWidget: Widget {
                         .padding(.top, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    QueueValueText(presentation: presentation, compact: false)
+                    QueueActivityTrailingReadout(presentation: presentation)
                         .padding(.trailing, 8)
                         .padding(.top, 4)
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 3) {
-                        Text(verbatim: context.attributes.gameTitle)
+                        QueueActivityTitle(gameTitle: context.attributes.gameTitle)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -40,6 +40,7 @@ struct QueueLiveActivityWidget: Widget {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(palette.accent)
                             .lineLimit(1)
+                            .unredacted()
                     }
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
@@ -84,10 +85,16 @@ private struct QueueCompactIslandRegion: View {
             QueueStatusEmblem(presentation: presentation, diameter: 18)
                 .padding(.leading, 4)
                 .padding(.trailing, 2)
-                .accessibilityLabel(showsPosition ? presentation.phaseLabel : presentation.accessibilityValue)
+                .accessibilityLabel(Text(verbatim: presentation.phaseLabel))
         } else if showsPosition {
             QueueValueText(presentation: presentation, compact: true)
                 .padding(.leading, 2)
+                .padding(.trailing, 4)
+        } else if let since = presentation.elapsedWaitStart, !presentation.isStale {
+            QueueActivityElapsedTime(since: since, showsIcon: false)
+                .padding(.trailing, 4)
+        } else {
+            QueueValueText(presentation: presentation, compact: true)
                 .padding(.trailing, 4)
         }
     }
@@ -97,26 +104,19 @@ private struct QueueActivityPalette {
     let presentation: QueueActivityPresentation
 
     var accent: Color {
-        if presentation.isStale { return Color(red: 1, green: 0.83, blue: 0.51) }
-        switch presentation.state.phase {
-        case .queued: return Color(red: 0.55, green: 0.89, blue: 1)
-        case .waiting: return Color(red: 0.84, green: 0.76, blue: 1)
-        case .ready: return Color(red: 0.61, green: 1, blue: 0.76)
+        if presentation.isStale || presentation.state.phase == .waiting {
+            return Color(red: 1, green: 0.83, blue: 0.51)
         }
+        return Color(red: 0.61, green: 1, blue: 0.76)
     }
 
     var background: Color {
-        if presentation.isStale { return Color(red: 0.16, green: 0.21, blue: 0.28) }
-        switch presentation.state.phase {
-        case .queued: return Color(red: 0.06, green: 0.23, blue: 0.38)
-        case .waiting: return Color(red: 0.23, green: 0.16, blue: 0.40)
-        case .ready: return Color(red: 0.05, green: 0.29, blue: 0.24)
-        }
+        Color(red: 0.07, green: 0.10, blue: 0.09)
     }
-
 }
 
 struct LockScreenQueueLiveActivityView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let attributes: QueueActivityAttributes
     let presentation: QueueActivityPresentation
 
@@ -124,23 +124,18 @@ struct LockScreenQueueLiveActivityView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                QueueStatusEmblem(presentation: presentation, diameter: 42)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: attributes.gameTitle)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(verbatim: presentation.headline)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    identity
+                    QueueActivityTrailingReadout(presentation: presentation)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .layoutPriority(1)
-                Spacer(minLength: 0)
-                QueueValueText(presentation: presentation, compact: false)
+            } else {
+                HStack(spacing: 12) {
+                    identity
+                    Spacer(minLength: 0)
+                    QueueActivityTrailingReadout(presentation: presentation)
+                }
             }
 
             QueueProgressStatus(presentation: presentation)
@@ -148,13 +143,46 @@ struct LockScreenQueueLiveActivityView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.background)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "OpenNOW. \(attributes.gameTitle). \(presentation.headline)"))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("OpenNOW")
         .accessibilityValue(Text(verbatim: presentation.accessibilityValue))
         .accessibilityHint(presentation.isStale ? "Opens OpenNOW to check the session" : "Opens your session in OpenNOW")
     }
 
+    private var identity: some View {
+        HStack(spacing: 12) {
+            QueueStatusEmblem(presentation: presentation, diameter: 38)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                QueueActivityTitle(gameTitle: attributes.gameTitle)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(verbatim: presentation.headline)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(2)
+                    .unredacted()
+            }
+        }
+        .layoutPriority(1)
+    }
+}
+
+private struct QueueActivityTitle: View {
+    @Environment(\.redactionReasons) private var redactionReasons
+    let gameTitle: String
+
+    var body: some View {
+        if redactionReasons.contains(.privacy) {
+            Text("OpenNOW").unredacted()
+        } else {
+            Text(verbatim: gameTitle)
+                .privacySensitive()
+        }
+    }
 }
 
 private struct QueueStatusEmblem: View {
@@ -186,22 +214,10 @@ private struct QueueProgressStatus: View {
     var body: some View {
         Group {
             if let progress = presentation.progress, !presentation.canResume {
-                HStack(spacing: 10) {
-                    Text(presentation.state.phase == .queued ? "Queue movement" : "Setup progress")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .lineLimit(1)
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
-                        .tint(accent)
-                    Text(progress, format: .percent.precision(.fractionLength(0)))
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(accent)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(presentation.state.phase == .queued ? "Measured queue movement" : "Setup progress")
-                .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .tint(accent)
+                    .accessibilityLabel(presentation.state.phase == .queued ? "Measured queue movement" : "Setup progress")
             }
         }
     }
@@ -226,20 +242,48 @@ private struct QueueActivityFooter: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(QueueActivityPalette(presentation: presentation).accent)
                     .fixedSize()
-            } else if !presentation.isStale, let since = presentation.state.waitStartedAt {
-                Spacer(minLength: 0)
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                    Text(since, style: .timer)
-                        .monospacedDigit()
-                }
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.8))
-                .fixedSize()
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Elapsed wait")
             }
         }
+        .unredacted()
+    }
+}
+
+private struct QueueActivityTrailingReadout: View {
+    let presentation: QueueActivityPresentation
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            QueueValueText(presentation: presentation, compact: false)
+            if let since = presentation.elapsedWaitStart {
+                QueueActivityElapsedTime(since: since)
+            }
+        }
+        .layoutPriority(1)
+    }
+}
+
+private struct QueueActivityElapsedTime: View {
+    @ScaledMetric(relativeTo: .caption2) private var timerWidth = 48
+    let since: Date
+    var showsIcon = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(timerInterval: since...Date.distantFuture, countsDown: false, showsHours: false)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .frame(width: timerWidth, alignment: .trailing)
+
+            if showsIcon {
+                Image(systemName: "clock")
+                    .accessibilityLabel("Elapsed wait")
+            }
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(.white.opacity(0.85))
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .unredacted()
     }
 }
 
@@ -274,6 +318,7 @@ private struct QueueValueText: View {
         .lineLimit(1)
         .minimumScaleFactor(0.8)
         .accessibilityLabel(Text(verbatim: presentation.accessibilityValue))
+        .unredacted()
     }
 }
 
@@ -298,6 +343,7 @@ struct QueueMinimalIndicator: View {
         .foregroundStyle(QueueActivityPalette(presentation: presentation).accent)
         .frame(width: 28, height: 28)
         .accessibilityLabel(Text(verbatim: presentation.accessibilityValue))
+        .unredacted()
     }
 }
 
@@ -317,7 +363,8 @@ private struct QueueActivityPreview: View {
                     detail: phase == .ready ? "Your cloud rig is ready" : phase == .waiting ? "Setting up your cloud rig" : "Waiting for a cloud rig",
                     queueLabel: "Queue",
                     queuePosition: phase == .queued ? 24 : nil,
-                    progress: progress
+                    progress: progress,
+                    waitStartedAt: Date().addingTimeInterval(-123)
                 ),
                 isStale: isStale
             )

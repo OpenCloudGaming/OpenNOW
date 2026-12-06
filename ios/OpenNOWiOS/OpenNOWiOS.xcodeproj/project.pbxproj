@@ -15,6 +15,7 @@
 		4A9F701B95F642B4B396FF48 /* StreamSessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12734E3A4AF1481E9CA7E9E4; };
 		DC2C1BC3FB56423B96FF2C69 /* StreamSessionHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BEF4FE1193044C9B24243CB; };
 		8E278E5098934E5AB52375FC /* NativeStreamGeForceNOWControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1DC3C28C7F44DC86ADCDC8; };
+		812AA6D5075347A1BE3E0101 /* NativeStreamControllerSkin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 812AA6D5075347A1BE3E0102; };
 		BB0000000000000000000081 /* NativeStreamMetal4Presentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000091; };
 		EF1590000000000000000001 /* NativeStreamControllerHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF1590000000000000000011; };
 		EF1580000000000000000001 /* NativeStreamGameSirRumbler.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF1580000000000000000011; };
@@ -221,6 +222,7 @@
 		12734E3A4AF1481E9CA7E9E4 /* StreamSessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamSessionsView.swift; sourceTree = "<group>"; };
 		6BEF4FE1193044C9B24243CB /* StreamSessionHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamSessionHistory.swift; sourceTree = "<group>"; };
 		5A1DC3C28C7F44DC86ADCDC8 /* NativeStreamGeForceNOWControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamGeForceNOWControls.swift; sourceTree = "<group>"; };
+		812AA6D5075347A1BE3E0102 /* NativeStreamControllerSkin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamControllerSkin.swift; sourceTree = "<group>"; };
 		BB0000000000000000000091 /* NativeStreamMetal4Presentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamMetal4Presentation.swift; sourceTree = "<group>"; };
 		EF1590000000000000000011 /* NativeStreamControllerHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamControllerHUD.swift; sourceTree = "<group>"; };
 		EF1580000000000000000011 /* NativeStreamGameSirRumbler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamGameSirRumbler.swift; sourceTree = "<group>"; };
@@ -541,6 +543,7 @@
 				12734E3A4AF1481E9CA7E9E4 /* StreamSessionsView.swift */,
 				6BEF4FE1193044C9B24243CB /* StreamSessionHistory.swift */,
 				5A1DC3C28C7F44DC86ADCDC8 /* NativeStreamGeForceNOWControls.swift */,
+				812AA6D5075347A1BE3E0102 /* NativeStreamControllerSkin.swift */,
 				A16E9C000000000000000002 /* NativeStreamVirtualStick.swift */,
 				BB000000000000000000001F /* NativeStreamAudioDevice.swift */,
 				A27000000000000000000011 /* GameDetailsPresentation.swift */,
@@ -864,6 +867,7 @@
 				4A9F701B95F642B4B396FF48 /* StreamSessionsView.swift in Sources */,
 				DC2C1BC3FB56423B96FF2C69 /* StreamSessionHistory.swift in Sources */,
 				8E278E5098934E5AB52375FC /* NativeStreamGeForceNOWControls.swift in Sources */,
+				812AA6D5075347A1BE3E0101 /* NativeStreamControllerSkin.swift in Sources */,
 				A16E9C000000000000000001 /* NativeStreamVirtualStick.swift in Sources */,
 				BB000000000000000000000F /* NativeStreamAudioDevice.swift in Sources */,
 				A27000000000000000000001 /* GameDetailsPresentation.swift in Sources */,

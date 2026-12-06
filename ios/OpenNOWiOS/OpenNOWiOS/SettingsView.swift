@@ -1092,9 +1092,10 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
     private var inputTouchControllerSection: some View {
+        #if !os(tvOS)
         Section {
-            #if !os(tvOS)
             Toggle("Touch Controller", isOn: $store.settings.streamerPreferences.touchControllerVisible)
 
             if store.settings.streamerPreferences.touchControllerVisible {
@@ -1128,13 +1129,6 @@ struct SettingsView: View {
                     Text("The center gamepad opens stream controls.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                if !store.settings.touch.controllerPreset.usesIndependentControls {
-                    Picker("Style", selection: $store.settings.touch.style) {
-                        ForEach(TouchControllerStyle.allCases) { style in
-                            Text(style.label).tag(style)
-                        }
-                    }
-                }
                 Picker("Joystick", selection: $store.settings.touch.joystickMode) {
                     ForEach(TouchJoystickMode.allCases) { mode in
                         Text(mode.label).tag(mode)
@@ -1147,6 +1141,13 @@ struct SettingsView: View {
                     step: 0.01,
                     format: { String(format: "%.0f%%", $0 * 100) }
                 )
+            }
+        }
+        if store.settings.streamerPreferences.touchControllerVisible {
+            #if os(iOS) && canImport(WebRTC)
+            NativeStreamControllerAppearanceSettings(settings: $store.settings.touch)
+            #endif
+            Section {
                 touchLayoutSlider("Layout Scale", keyPath: \.scale, range: 0.6...1.4, step: 0.05)
                 touchLayoutSlider("Button Size", keyPath: \.buttonScale, range: 0.65...1.5, step: 0.05)
                 touchLayoutSlider("Stick Size", keyPath: \.stickScale, range: 0.65...1.5, step: 0.05)
@@ -1196,14 +1197,13 @@ struct SettingsView: View {
                 Button("Reset Default Touch Layout", role: .destructive) {
                     showingTouchLayoutResetConfirmation = true
                 }
-            }
-
-            #endif
-        } footer: {
-            if store.settings.streamerPreferences.touchControllerVisible {
-                Text("These settings adjust the default layout. Use Edit Layout in a game to move individual controls. Native touch takes priority in supported games.")
+            } header: {
+                Text("Layout")
+            } footer: {
+                Text("Use Edit Layout during a stream to move controls.")
             }
         }
+        #endif
     }
 
     #if os(iOS)
@@ -1444,6 +1444,7 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
     private var interfaceSoundSessionSection: some View {
         Section {
             Toggle("Session Counter", isOn: $store.settings.sessionCounterEnabled)
@@ -1452,6 +1453,13 @@ struct SettingsView: View {
             #if !os(tvOS)
             Toggle("Queue Live Activities", isOn: $store.settings.queueLiveActivitiesEnabled)
             #endif
+        }
+        Section {
+            NavigationLink {
+                StreamSessionsView(history: store.sessionHistory)
+            } label: {
+                Label("Session History", systemImage: "clock.arrow.circlepath")
+            }
         }
     }
 

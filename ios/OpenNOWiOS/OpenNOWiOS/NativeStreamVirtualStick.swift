@@ -141,6 +141,7 @@ private struct NativeStreamVirtualStickTouchSurface: UIViewRepresentable {
 }
 
 struct NativeStreamVirtualStickView: View {
+    @Environment(\.touchControllerSkin) private var skin
     let label: String
     let size: CGFloat
     /// Fraction of travel ignored around centre. Rests at 0 — a resting thumb on a stick with no
@@ -149,7 +150,6 @@ struct NativeStreamVirtualStickView: View {
     /// `.dynamic` re-centres the stick under wherever the thumb lands rather than pinning it to
     /// the drawn circle, which is what most touch shooters expect.
     var followsFinger: Bool = false
-    var outlineStyle: Bool = false
     var gripDots = false
     var concentricRings = false
     let changed: (CGFloat, CGFloat) -> Void
@@ -157,19 +157,18 @@ struct NativeStreamVirtualStickView: View {
 
     @State private var knobOffset = CGSize.zero
     var body: some View {
+        let knobSize = size * (concentricRings ? 0.41 : 0.48) * skin.knobScale
         ZStack {
-            Circle()
-                .fill(outlineStyle ? AnyShapeStyle(Color.black.opacity(0.18)) : AnyShapeStyle(.ultraThinMaterial))
-                .overlay(Circle().stroke(Color.white.opacity(outlineStyle ? 0.42 : 0.22), lineWidth: outlineStyle ? 1.5 : 1))
+            NativeStreamControllerStickTrack()
             if concentricRings {
                 Circle()
                     .stroke(Color(white: 0.25).opacity(0.70), lineWidth: 1.5)
                     .frame(width: size * 0.68, height: size * 0.68)
             }
             Circle()
-                .fill(Color.white.opacity(gripDots ? 0.70 : outlineStyle ? 0.14 : 0.30))
-                .overlay(Circle().strokeBorder(Color.white.opacity(outlineStyle && !gripDots ? 0.55 : 0), lineWidth: 1.5))
-                .frame(width: size * (concentricRings ? 0.41 : 0.48), height: size * (concentricRings ? 0.41 : 0.48))
+                .fill(gripDots && skin.style == .outline ? skin.accent.opacity(0.70) : skin.knobFill)
+                .overlay(Circle().strokeBorder(skin.trackBorder, lineWidth: skin.style == .outline && !gripDots ? 1.5 : 0))
+                .frame(width: knobSize, height: knobSize)
                 .overlay {
                     if gripDots {
                         Canvas { context, bounds in
@@ -187,7 +186,7 @@ struct NativeStreamVirtualStickView: View {
                             }
                         }
                         .frame(width: size * 0.18, height: size * 0.18)
-                    } else {
+                    } else if skin.showsLabels {
                         Text(label).font(.caption2.bold()).foregroundStyle(.white)
                     }
                 }

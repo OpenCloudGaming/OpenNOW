@@ -63,11 +63,29 @@ struct QueueStatusLine: View {
             .foregroundStyle(accent.color)
             .accessibilityHidden(true)
 
-            Text(status.title)
-                .monospacedDigit()
+            if case .position(let position) = status {
+                Text(status.title)
+                    .monospacedDigit()
+                    .numericQueueTransition(value: position, reduceMotion: reduceMotion || scenePhase != .active)
+            } else {
+                Text(status.title)
+            }
         }
         .font(.body.weight(.semibold))
         .foregroundStyle(.secondary)
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func numericQueueTransition(value: Int, reduceMotion: Bool) -> some View {
+        if #available(iOS 17.0, tvOS 17.0, *), !reduceMotion {
+            self
+                .contentTransition(.numericText(value: Double(value)))
+                .animation(.easeInOut(duration: 0.24), value: value)
+        } else {
+            self
+        }
     }
 }
 

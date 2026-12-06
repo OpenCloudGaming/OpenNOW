@@ -55,7 +55,18 @@ protocol NativeStreamNVSTTransport: AnyObject, Sendable {
     func start() async throws
     func close() async
     func send(_ data: Data) async -> Bool
+    func sendReliableBatch(_ packets: [Data]) async -> Int
     func setAudioMuted(_ muted: Bool) async
+}
+
+extension NativeStreamNVSTTransport {
+    func sendReliableBatch(_ packets: [Data]) async -> Int {
+        var sent = 0
+        for packet in packets {
+            if await send(packet) { sent += 1 }
+        }
+        return sent
+    }
 }
 
 @available(iOS 17.0, *)
@@ -364,6 +375,12 @@ actor NativeStreamNVST: NativeStreamNVSTTransport {
             }
             return sent
         } catch { return false }
+    }
+
+    func sendReliableBatch(_ packets: [Data]) -> Int {
+        packets.reduce(into: 0) { sent, packet in
+            if send(packet) { sent += 1 }
+        }
     }
 
     private func requestKeyframe() {
