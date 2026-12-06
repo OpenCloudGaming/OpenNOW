@@ -2085,7 +2085,7 @@ private struct ComingNextCarousel: View {
         Button {
             isPagePickerPresented = true
         } label: {
-            VStack(spacing: 5) {
+            HStack(spacing: 5) {
                 ForEach(games.indices, id: \.self) { index in
                     let length: CGFloat = index == selectedPage ? 21 : 5
                     ZStack(alignment: .leading) {
@@ -2095,8 +2095,6 @@ private struct ComingNextCarousel: View {
                         }
                     }
                     .frame(width: length, height: 5)
-                    .rotationEffect(.degrees(90))
-                    .frame(width: 5, height: length)
                 }
             }
             .padding(.vertical, 9)
