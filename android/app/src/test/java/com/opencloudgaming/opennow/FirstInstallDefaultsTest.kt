@@ -98,6 +98,19 @@ class FirstInstallDefaultsTest {
         }
     }
 
+    @Test
+    fun savedGameLanguageSurvivesRecommendedProfileAndReachesSessionRequest() {
+        val initial = firstInstallSettings(false)
+        for (language in listOf("pt_BR", "pt_PT", "en_US")) {
+            val saved = initial.copy(stream = initial.stream.copy(gameLanguage = language))
+            val loaded = loadAndroidSettings(OpenNowJson.encodeToString(saved), playStoreRelease = false)
+            val recommended = StreamSettings(gameLanguage = "en_GB").withUserStreamOptionsFrom(loaded.stream)
+
+            assertEquals(language, recommended.gameLanguage)
+            assertTrue(cloudMatchSessionRequestUrl("https://example.invalid", recommended).endsWith("languageCode=$language"))
+        }
+    }
+
     @Test fun oldSavedStreamsWithoutOutputChoiceFollowBuildDefaults() {
         val old = OpenNowJson.decodeFromString<StreamSettings>("""{"colorQuality":"8bit_420"}""")
         assertEquals(StreamVideoOutput.Default, old.videoOutput)

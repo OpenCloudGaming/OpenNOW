@@ -791,7 +791,12 @@ private fun SettingsContent(
                 }
                 AndroidUpdatePanel(state = state, viewModel = viewModel)
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_language), "language", "locale", "english", "system default", "app language") {
+    val gameLanguageLabel = stringResource(R.string.settings_game_language)
+    CategorySettingsSection(
+        selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_language),
+        "language", "locale", "english", "system default", "app language", "game language",
+        "Portuguese", "Português", gameLanguageLabel,
+    ) {
                 val appLocale = currentAndroidAppLocale(context)
                 val systemDefaultLabel = stringResource(R.string.app_language_system_default)
                 val languageOptions = listOf(
@@ -823,6 +828,14 @@ private fun SettingsContent(
                     },
                 ) { languageTag ->
                     setAndroidAppLanguage(context, languageTag)
+                }
+                if (!boosteroidActive) {
+                    ChoiceOptionRow(
+                        label = gameLanguageLabel,
+                        options = gameLanguageOptions,
+                        selectedValue = settings.stream.gameLanguage,
+                        onSelect = viewModel::updateGameLanguage,
+                    )
                 }
             }
     CategorySettingsSection(selectedCategory, SettingsCategory.Advanced, searchQuery, stringResource(R.string.settings_nerd_mode), "advanced", "advanced options", "nerd", "experimental", "diagnostics") {
@@ -1279,9 +1292,6 @@ private fun SettingsContent(
                     color = SettingsTextMuted,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                ChoiceOptionRow(stringResource(R.string.settings_game_language), gameLanguageOptions, settings.stream.gameLanguage) {
-                    viewModel.updateStreamSettings { s -> s.copy(gameLanguage = it) }
-                }
                 SettingSwitch(stringResource(R.string.settings_clipboard_paste), settings.clipboardPaste) { enabled -> viewModel.updateSettings(settings.copy(clipboardPaste = enabled)) }
             }
     CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_physical_input), "input", "physical", "bluetooth", "controller", "gamepad", "keyboard", "dead zone", "swap", "wasd", "arrows") {

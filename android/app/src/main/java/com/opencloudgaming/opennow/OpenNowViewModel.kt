@@ -2881,6 +2881,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateGameLanguage(language: String) {
+        if (boosteroid?.active == true) return
+        settingsStore.update { current -> current.copy(stream = current.stream.copy(gameLanguage = language)) }
+    }
+
     fun updateStreamSettings(transform: (StreamSettings) -> StreamSettings) {
         if (boosteroid?.active == true) return boosteroid.updateStreamSettings(transform(screenState.value.settings.stream))
         val snapshot = state.value

@@ -247,6 +247,7 @@ data class StreamSettings(
 
 internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): StreamSettings =
     copy(
+        gameLanguage = source.gameLanguage,
         microphoneMode = source.microphoneMode,
         videoOutput = source.videoOutput,
         microphoneDeviceId = source.microphoneDeviceId,
