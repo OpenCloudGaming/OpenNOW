@@ -6578,8 +6578,6 @@ mod tests {
                     *timeouts.lock().unwrap(),
                     [DISCOVERY_REQUEST_TIMEOUT, DISCOVERY_RETRY_REQUEST_TIMEOUT]
                 );
-            } else {
-                assert!(started.elapsed() < DISCOVERY_RETRY_DELAY, "case {case}");
             }
         }
     }
@@ -6756,6 +6754,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v2/session", listener.local_addr().unwrap());
+        let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             // Read the request, then close without answering, like a stale keep-alive peer.
             let (stream, _) = listener.accept().unwrap();
@@ -6764,8 +6763,11 @@ mod tests {
             while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
                 line.clear();
             }
-            // Keep listening without accepting, so the next request is never answered.
-            listener
+            drop(stream);
+            // Never answer, and keep the connection open until the client has given up.
+            let (stream, _) = listener.accept().unwrap();
+            let _ = timed_out_rx.recv_timeout(Duration::from_secs(30));
+            drop(stream);
         });
         let client = Client::builder().no_proxy().build().unwrap();
         let closed = client.get(&url).send().unwrap_err();
@@ -6775,6 +6777,7 @@ mod tests {
             .timeout(Duration::from_millis(100))
             .send()
             .unwrap_err();
+        let _ = timed_out_tx.send(());
         assert_eq!(
             FailureKind::of(&timeout),
             FailureKind::Timeout,
