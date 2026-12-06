@@ -260,46 +260,27 @@ fn forward_server_features(announce: &str, describe: &str) -> String {
     set_session_attributes(announce, pending)
 }
 
-/// Largest `drc.upperQpThreshold` the official client treats as still being on
-/// the H.264/H.265 QP scale (0..=51).
+/// Last `drc.upperQpThreshold` the official client treats as the H.264/H.265 QP
+/// scale (0..=51).
 const H26X_SCALE_UPPER_QP_LIMIT: u32 = 49;
-/// Smallest stream, in pixels, that gets the top AV1 adaptive QP limit: the
-/// 3440x1440 minimum of level 3 in the official client's resolution-level
-/// table.
-///
-/// The official client compares pixel counts, not width and height, and so does
-/// this client: 2560x1600 (4,096,000 px) gets 180, while 3840x1600 (6,144,000
-/// px) and 3200x1800 (5,760,000 px, narrower than 3440) get 200. No live
-/// session at these sizes has been checked.
+/// The 3440x1440 minimum of level 3 in the official client's resolution-level
+/// table. Like the official client, this compares pixel counts, so 3200x1800
+/// gets the top AV1 adaptive QP limit.
 const AV1_HIGH_RES_PIXELS: u64 = 3440 * 1440;
 
-/// Moves the host's dynamic quality controls onto the AV1 QP scale.
+/// Moves the host's dynamic quality controls (DRC, DFC, GRC) onto the AV1 QP
+/// scale, as the official client's "Applying default AV1 QP settings" step
+/// (libBifrost2) does when the codec is AV1 and `drc.upperQpThreshold <= 49`.
 ///
-/// DRC, DFC and GRC compare the encoder's QP against thresholds that the
-/// server offers on the H.264/H.265 scale (0..=51, e.g. `drc.upperQpThreshold`
-/// 39). AV1 QP runs 0..=255, so against those thresholds every AV1 frame looks
-/// badly over-quantized and the host keeps stepping quality down. With the
-/// save-bandwidth dynamic streaming policy, 10-bit AV1 sessions ended with
-/// `0x800e8605` 7-20 s after PLAY and 8-bit AV1 received 70-99 fps instead of
-/// 120; see "AV1 QP scale" in `docs/streamer-comparison/rtsp-negotiation.md`.
+/// DESCRIBE offers these thresholds on the H.264/H.265 scale (0..=51), but AV1
+/// QP runs 0..=255, so the host sees every AV1 frame as over-quantized and
+/// keeps stepping quality down: with save-bandwidth on, 10-bit AV1 sessions
+/// ended with `0x800e8605` and 8-bit AV1 received 70-99 of 120 fps. See "AV1 QP
+/// scale" in `docs/streamer-comparison/rtsp-negotiation.md`.
 ///
-/// The official client rewrites these thresholds in its "Applying default AV1
-/// QP settings" step (libBifrost2), when the codec is AV1 and
-/// `drc.upperQpThreshold <= 49`. Its config setters name the 18 bytes it
-/// writes:
-/// - `drc`/`grc`: `minQpHeadroom` 20, `lowerQpThreshold` 100,
-///   `upperQpThreshold` 200;
-/// - `dfc`: `qpMaxUpperLimit` 200, `qpLowerLimit` 100, `minQpHeadroom` 20;
-/// - `drc`/`grc.minAdaptiveQpThreshold` and `dfc.qpMinUpperLimit`: 200 from
-///   `AV1_HIGH_RES_PIXELS` up, else 180;
-/// - every `qpMaxResThresholdAdj` multiplied by 5 (byte arithmetic), every
-///   `qpCodecThresholdAdj` 0.
-///
-/// All 18 are sent even when one equals the DESCRIBE offer: the official
-/// routine writes them unconditionally, re-sending an offered value does not
-/// change it, and the full set keeps the applied scale visible in ANNOUNCE and
-/// in the log. None of them is in the server-negotiated list that
-/// `omit_server_announce_attributes` drops when it matches DESCRIBE.
+/// All 18 values are sent even when one equals the DESCRIBE offer, as the
+/// official routine writes them unconditionally. None of them is in the list
+/// that `omit_server_announce_attributes` drops when it matches DESCRIBE.
 fn av1_qp_settings(announce: &str, describe: &str) -> String {
     if offered_u32(announce, "vqos[0].bitStreamFormat") != Some(2) {
         return announce.to_owned();
@@ -321,49 +302,32 @@ fn av1_qp_settings(announce: &str, describe: &str) -> String {
     } else {
         180
     };
+    // `drc` and `grc` take the same fields and values; `dfc` names its own.
+    let drc_grc = [
+        ("minQpHeadroom", 20),
+        ("lowerQpThreshold", 100),
+        ("upperQpThreshold", 200),
+        ("minAdaptiveQpThreshold", adaptive),
+        ("qpCodecThresholdAdj", 0),
+    ];
+    let dfc = [
+        ("qpMaxUpperLimit", 200),
+        ("qpMinUpperLimit", adaptive),
+        ("qpLowerLimit", 100),
+        ("qpCodecThresholdAdj", 0),
+        ("minQpHeadroom", 20),
+    ];
     let mut pending: Vec<(String, String)> = Vec::new();
-    for (control, fixed) in [
-        (
-            "drc",
-            [
-                ("minQpHeadroom", 20),
-                ("lowerQpThreshold", 100),
-                ("upperQpThreshold", 200),
-                ("minAdaptiveQpThreshold", adaptive),
-                ("qpCodecThresholdAdj", 0),
-            ],
-        ),
-        (
-            "dfc",
-            [
-                ("qpMaxUpperLimit", 200),
-                ("qpMinUpperLimit", adaptive),
-                ("qpLowerLimit", 100),
-                ("qpCodecThresholdAdj", 0),
-                ("minQpHeadroom", 20),
-            ],
-        ),
-        (
-            "grc",
-            [
-                ("minQpHeadroom", 20),
-                ("lowerQpThreshold", 100),
-                ("upperQpThreshold", 200),
-                ("minAdaptiveQpThreshold", adaptive),
-                ("qpCodecThresholdAdj", 0),
-            ],
-        ),
-    ] {
+    for (control, fixed) in [("drc", drc_grc), ("dfc", dfc), ("grc", drc_grc)] {
         for (field, value) in fixed {
             pending.push((format!("vqos[0].{control}.{field}"), value.to_string()));
         }
         // The official client scales its own merged config value. This client
-        // only knows the value DESCRIBE offers, so it scales that one and sends
-        // nothing when none is offered, leaving the server's default in place.
+        // scales only a value DESCRIBE offers, leaving the server's default.
         let name = format!("vqos[0].{control}.qpMaxResThresholdAdj");
         if let Some(base) = offered_in(describe, &name, 0..=u32::from(u8::MAX)) {
-            // Byte arithmetic on purpose: 60 * 5 = 300 wraps to 44, as the
-            // official client's u8 field does. Mirror it, do not clamp it.
+            // Byte arithmetic on purpose, as in the official u8 field: 60 * 5
+            // wraps to 44. Do not clamp it.
             let scaled = u8::try_from(base).unwrap_or(u8::MAX).wrapping_mul(5);
             pending.push((name, scaled.to_string()));
         }
