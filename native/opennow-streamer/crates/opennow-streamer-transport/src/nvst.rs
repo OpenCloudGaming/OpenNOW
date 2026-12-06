@@ -2621,6 +2621,8 @@ struct RtpPacket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RtpPacketOrigin {
     Authenticated,
+    /// An untagged retransmission: the server stamps it with a new RTP timestamp.
+    Retransmitted,
     RecoveredData,
 }
 
@@ -2674,7 +2676,7 @@ impl SrtpReceiver {
             index,
             header,
             plaintext: datagram.to_vec(),
-            origin: RtpPacketOrigin::Authenticated,
+            origin: RtpPacketOrigin::Retransmitted,
         })
     }
 
@@ -4227,6 +4229,22 @@ impl FecBlock {
     }
 
     fn finish(mut self, shard_len: usize) -> Result<(Vec<RtpPacket>, usize), NvstDropReason> {
+        // Copies keep the frame's own timestamp, also for the packets rebuilt from them.
+        let own = self
+            .shards
+            .iter()
+            .flatten()
+            .find(|packet| packet.origin != RtpPacketOrigin::Retransmitted)
+            .map(|packet| packet.header.timestamp);
+        for packet in self
+            .shards
+            .iter_mut()
+            .flatten()
+            .filter(|packet| packet.origin == RtpPacketOrigin::Retransmitted)
+        {
+            packet.header.timestamp = own.unwrap_or(packet.header.timestamp);
+            packet.plaintext[4..8].copy_from_slice(&packet.header.timestamp.to_be_bytes());
+        }
         let missing_data = self.shards[..self.layout.data_shards]
             .iter()
             .filter(|shard| shard.is_none())
@@ -4434,9 +4452,7 @@ impl FecReorderBuffer {
     }
 
     /// The frame after the head gap, once the gap has waited the usual 52 ms but is still held
-    /// for its retransmission. On a long path a retransmission can miss 52 ms by a few
-    /// milliseconds; the recovery frame requested at 52 ms cannot arrive before 52 ms plus a
-    /// round trip, so holding the gap that long costs nothing when the retransmission is lost.
+    /// for its retransmission.
     fn overdue(&self, now: Instant) -> Option<u32> {
         let (&base, head) = self.blocks.first_key_value()?;
         let between_blocks = self
@@ -4449,7 +4465,7 @@ impl FecReorderBuffer {
         };
         let lost_head = !between_blocks || head.layout.block_index > 0;
         (now.saturating_duration_since(since) >= MJOLNIR_REORDER_DEQUEUE_TIMEOUT)
-            .then_some(head.layout.frame_index + u32::from(lost_head))
+            .then_some(head.layout.frame_index.saturating_add(u32::from(lost_head)))
     }
 
     /// Whether the head gap should stop waiting because a complete frame that ends the loss
@@ -4931,7 +4947,9 @@ impl NvstVideoReceiver {
         }
     }
 
-    /// An unprotected answer to one of this receiver's NACKs, on the bound SSRC.
+    /// An unprotected answer to one of this receiver's NACKs, on the bound SSRC. This is not
+    /// authentication: a sender that can use the server's address, port and SSRC gets one packet
+    /// into the stream for each index NACKed in the last 500 ms that the replay window allows.
     fn unprotected_retransmission(&mut self, datagram: &[u8], now: Instant) -> Option<RtpPacket> {
         let header = RtpHeader::parse(datagram).ok()?;
         if self.bound_ssrc.is_some_and(|ssrc| ssrc != header.ssrc) {
@@ -5094,8 +5112,8 @@ impl NvstVideoReceiver {
 
     /// Holds a gap until its retransmission can arrive, while frame types are known. The
     /// recovery frame is still requested at the usual time (`anticipate`, or the open episode's
-    /// request), and a complete recovery frame queued behind the gap ends the wait, so holding
-    /// longer does not delay recovery.
+    /// request), and a complete recovery frame queued behind the gap ends the wait. One whose
+    /// first packet was lost is not recognised (the type is read from it): its gap is held on.
     fn retransmission_grace(&self) -> Duration {
         if !self.frame_invalidation.frame_types_known() {
             return Duration::ZERO;

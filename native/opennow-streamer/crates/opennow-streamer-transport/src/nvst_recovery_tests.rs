@@ -1167,11 +1167,25 @@ fn a_retransmission_that_misses_the_usual_wait_is_used() {
     // At the usual give-up the recovery frame is requested, but the gap stays open.
     assert!(stream.poll(MJOLNIR_REORDER_DEQUEUE_TIMEOUT + ms(1)).is_empty());
     assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
-    let [_, retransmitted] = typed_fec_frame(2, 1, 0x41);
-    assert_eq!(
-        stream.frames(retransmitted, ms(70)),
-        [(2, false, true), (3, false, true)]
-    );
+    assert_eq!(stream.feedback.take_nack(stream.origin + ms(1), None), Some((7, 7)));
+    // The server's answer comes without SRTP and with a new RTP timestamp. (Real packets are
+    // long enough to be taken for a tagged one; this one is padded to be.)
+    let [_, mut retransmitted] = typed_fec_frame(2, 1, 0x41);
+    retransmitted[4..8].copy_from_slice(&[0xff; 4]);
+    retransmitted.extend([0; 16]);
+    let events = stream
+        .receiver
+        .process_datagram(peer(), &retransmitted, stream.origin + ms(70));
+    let stamps: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            NvstReceiveEvent::Frame(frame) => Some(frame.timestamp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stamps, [0x0102_0304; 2], "frames keep their own timestamp");
+    assert_eq!(delivered(events), [(2, false, true), (3, false, true)]);
+    assert_eq!(stream.receiver.unprotected_retransmissions, 1);
     // The server's answer reaches the decoder as an ordinary keyframe.
     assert_eq!(stream.fec_frame(4, 2, ms(90)), [(4, true, true)]);
     assert_eq!(stream.receiver.packet_gap_recoveries, 0);
@@ -1277,4 +1291,15 @@ fn an_i_frame_behind_a_fresh_gap_does_not_cut_the_retransmission_short() {
         stream.frames(retransmitted, ms(40)),
         [(2, false, true), (3, true, true)]
     );
+}
+
+#[test]
+fn the_frame_after_the_last_frame_index_does_not_overflow() {
+    let now = Instant::now();
+    let mut buffer = FecReorderBuffer::new(1_200);
+    let last = 3 * u64::from(u32::MAX);
+    buffer.push_shard(last, 2, 1, now);
+    buffer.push_shard(last + 3, 2, 1, now);
+    let usual = now + MJOLNIR_REORDER_DEQUEUE_TIMEOUT;
+    assert_eq!(buffer.overdue(usual), Some(u32::MAX));
 }
