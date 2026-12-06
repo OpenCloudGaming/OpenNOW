@@ -219,6 +219,7 @@ private:
     void updateCursorConfinement();
     void updateSwapGate();
     void syncSwapGate();
+    void syncGuiStallProbe();
     [[nodiscard]] QString currentSwapGateSource() const;
     void pushSwapGate();
     [[nodiscard]] static QRect cursorConfinementRect(const QRect &viewport, bool rawRelative);

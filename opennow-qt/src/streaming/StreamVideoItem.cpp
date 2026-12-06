@@ -77,7 +77,6 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
         s_nativeRuntime->logRenderDiagnostic(QStringLiteral("gui-stall ms=%1 frame-generation=%2x")
             .arg(double(gap - 10'000'000) / 1e6, 0, 'f', 1).arg(m_frameGenerationFactor));
     });
-    m_guiStallProbe.start();
     m_senderFrameTimer.setSingleShot(true);
     m_senderFrameTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_senderFrameTimer, &QChronoTimer::timeout, this, [this] {
@@ -381,16 +380,28 @@ void StreamVideoItem::pushSwapGate()
 void StreamVideoItem::updateSwapGate()
 {
     const auto source = currentSwapGateSource();
-    if (source == m_swapGateSource) return;
-    m_swapGateSource = source;
-    if (!source.isEmpty()) m_senderFrameTimer.stop();
-    pushSwapGate();
+    if (source != m_swapGateSource) {
+        m_swapGateSource = source;
+        if (!source.isEmpty()) m_senderFrameTimer.stop();
+        pushSwapGate();
+    }
+    syncGuiStallProbe();
 }
 
 void StreamVideoItem::syncSwapGate()
 {
     m_swapGateSource = currentSwapGateSource();
+    syncGuiStallProbe();
     pushSwapGate();
+}
+
+void StreamVideoItem::syncGuiStallProbe()
+{
+    const bool active = window() && m_swapGateSource.isEmpty() && m_renderCallback && s_nativeRuntime;
+    if (active == m_guiStallProbe.isActive()) return;
+    m_guiStallLastNs = 0;
+    if (active) m_guiStallProbe.start();
+    else m_guiStallProbe.stop();
 }
 
 int StreamVideoItem::upscalingSharpness() const
