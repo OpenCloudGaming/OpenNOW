@@ -750,5 +750,4 @@ mod tests {
             assert_eq!(announced(&body, name).as_deref(), Some(value), "{name}");
         }
     }
-
 }
