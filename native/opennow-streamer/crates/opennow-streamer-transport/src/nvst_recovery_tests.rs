@@ -1294,6 +1294,21 @@ fn an_i_frame_behind_a_fresh_gap_does_not_cut_the_retransmission_short() {
 }
 
 #[test]
+fn the_extra_wait_ends_before_a_release_would_overflow_the_media_queue() {
+    let ms = Duration::from_millis;
+    let mut stream = TypedStream::new();
+    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
+    stream.damaged_fec_frame(2, ms(0));
+    for frame in 3..=8 {
+        let at = ms(u64::from(frame - 2) * 10);
+        assert!(stream.fec_frame(frame, 1, at).is_empty());
+    }
+    // A ninth frame held behind the gap would not fit: give up at 70 ms, not 220 ms.
+    let [first, _] = typed_fec_frame(9, 1, 0x41);
+    assert_eq!(gaps(&stream.push(first, ms(70))), [(7, 7)]);
+}
+
+#[test]
 fn the_frame_after_the_last_frame_index_does_not_overflow() {
     let now = Instant::now();
     let mut buffer = FecReorderBuffer::new(1_200);

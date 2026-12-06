@@ -234,6 +234,9 @@ const RETRANSMISSION_WAIT: Duration = Duration::from_millis(220);
 /// How long after its NACK a packet may still arrive as an unprotected retransmission.
 const RETRANSMISSION_ACCEPT_WINDOW: Duration = Duration::from_millis(500);
 const MAX_RETRANSMISSION_REQUESTS: usize = 4_096;
+/// The core crate's media channel holds 8 frames (`ENCODED_MEDIA_QUEUE_CAPACITY`); a frame
+/// that does not fit costs a keyframe.
+const MAX_HELD_FRAMES: usize = 8;
 // The replay filter must be at least as deep as the reorder/NACK window. The old 64-packet bitmap
 // rejected valid retransmissions after roughly 10 ms on a high-bitrate stream, guaranteeing that
 // every NACK eventually degraded into a keyframe reset.
@@ -4451,6 +4454,21 @@ impl FecReorderBuffer {
         result
     }
 
+    /// How long the head gap is held. The extra wait for its retransmission lasts only while the
+    /// frames it would release at once fit the smallest media queue behind the receiver.
+    fn hold(&self) -> Duration {
+        let held_frames = self
+            .blocks
+            .values()
+            .filter(|block| block.layout.block_index == block.layout.last_block_index)
+            .count();
+        if held_frames < MAX_HELD_FRAMES {
+            MJOLNIR_REORDER_DEQUEUE_TIMEOUT + self.grace
+        } else {
+            MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+        }
+    }
+
     /// The frame after the head gap, once the gap has waited the usual 52 ms but is still held
     /// for its retransmission.
     fn overdue(&self, now: Instant) -> Option<u32> {
@@ -4546,7 +4564,7 @@ impl FecReorderBuffer {
                 && base > expected
             {
                 let waited = now.saturating_duration_since(head.arrived_at);
-                if waited < MJOLNIR_REORDER_DEQUEUE_TIMEOUT + self.grace
+                if waited < self.hold()
                     && base.saturating_sub(expected) < MAX_REORDER_WINDOW as u64
                     && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                     && !self.recovery_frame_ready(waited)
@@ -4620,7 +4638,7 @@ impl FecReorderBuffer {
                 .last_key_value()
                 .map_or(0, |(&last_base, _)| last_base.saturating_sub(base));
             let waited = now.saturating_duration_since(stalled_since);
-            if waited < MJOLNIR_REORDER_DEQUEUE_TIMEOUT + self.grace
+            if waited < self.hold()
                 && block_span < MAX_REORDER_WINDOW as u64
                 && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                 && !self.recovery_frame_ready(waited)
