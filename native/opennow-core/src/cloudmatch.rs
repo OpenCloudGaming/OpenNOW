@@ -6461,7 +6461,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_sessions_retry_transient_failures_and_record_the_sweep() {
+    fn remote_sessions_retry_transient_failures_over_http() {
         let sessions = || (200, json!({"requestStatus":{"statusCode":1},"sessions":[]}));
         let info = |base: &str| {
             let metadata = json!([
