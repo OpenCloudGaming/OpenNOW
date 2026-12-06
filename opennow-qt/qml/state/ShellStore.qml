@@ -636,10 +636,17 @@ QtObject {
             })
             root.selectedLaunchDecision = result.decision || ({status:"metadata_unconfirmed", message:""})
             if (root.selectedLaunchDecision.status !== "ready") {
-                root.streamState = "error"
                 root.streamMessage = root.selectedLaunchDecision.message || qsTr("Availability could not be confirmed. Refresh and try again.")
                 root.lastError = root.streamMessage
                 root.pendingLaunchParams = null
+                if (stage === "stop" && root.conflictSession && String(root.conflictSession.sessionId) === seatId) {
+                    if (storeOriginated)
+                        root.invalidateStoreLaunch()
+                    root.streamState = "conflict"
+                    AppController.showOverlay("session-conflict")
+                    return
+                }
+                root.streamState = "error"
                 if (storeOriginated)
                     root.failStoreLaunch(root.selectedLaunchDecision)
                 else
