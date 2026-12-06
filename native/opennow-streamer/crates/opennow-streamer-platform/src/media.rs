@@ -1472,8 +1472,9 @@ impl MediaSession {
             return Err("negotiated 10-bit embedded Linux decode requires Vulkan Video or VAAPI P010 import".to_owned());
         }
         config.vulkan_device = vulkan_device;
-        let session = opennow_streamer_platform_linux::LinuxSession::start(config)
-            .map_err(|error| error.to_string())?;
+        let (session, output_ready) =
+            opennow_streamer_platform_linux::LinuxSession::start_with_output_notifications(config)
+                .map_err(|error| error.to_string())?;
         let shared = Arc::new(SharedPipeline {
             video: Arc::new(VideoQueue::new(video_queue_capacity(stream.fps))),
             audio: Arc::new(BoundedQueue::new(AUDIO_QUEUE_CAPACITY)),
@@ -1518,7 +1519,13 @@ impl MediaSession {
         let linux_monitor = match thread::Builder::new()
             .name("opennow-embedded-linux-frame-publisher".to_owned())
             .spawn(move || {
-                run_embedded_linux_monitor(monitor_shared, frames, producer, monitor_label)
+                run_embedded_linux_monitor(
+                    monitor_shared,
+                    frames,
+                    producer,
+                    monitor_label,
+                    output_ready,
+                )
             }) {
             Ok(worker) => worker,
             Err(error) => {
@@ -2791,6 +2798,16 @@ impl MediaControl {
         if already_stopped {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self
+            .shared
+            .linux_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            session.notify_output();
+        }
         self.cut_recording(RecordingCutReason::Interrupted);
         self.shared.replay_tap.stop();
         self.shared.output.stop_microphone();
@@ -3551,19 +3568,29 @@ fn run_embedded_linux_monitor(
     publisher: crate::GraphicsFramePublisher,
     producer: crate::LinuxGpuFrameProducer,
     backend_label: &'static str,
+    output_ready: Receiver<()>,
 ) {
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    const DECODE_REPORT_INTERVAL: Duration = Duration::from_secs(1);
     let mut playback_started = false;
     let mut last_decode_timings_report = Instant::now();
     let mut reported_color = None;
-    while !shared.stopped.load(Ordering::Acquire) {
-        let report_decode_timings = last_decode_timings_report.elapsed() >= Duration::from_secs(1);
+    loop {
+        let wait = DECODE_REPORT_INTERVAL.saturating_sub(last_decode_timings_report.elapsed());
+        if output_ready.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+            break;
+        }
+        let report_decode_timings = last_decode_timings_report.elapsed() >= DECODE_REPORT_INTERVAL;
         let (frame, events, decode_timings) = {
             let session = shared
                 .linux_session
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if shared.stopped.load(Ordering::Acquire) {
+                break;
+            }
             let Some(session) = session.as_ref() else {
                 return;
             };
@@ -3726,7 +3753,6 @@ fn run_embedded_linux_monitor(
                 | opennow_streamer_platform_linux::BackendEvent::AudioSelected(_) => {}
             }
         }
-        thread::sleep(Duration::from_millis(2));
     }
     stop_linux_session(&shared);
 }
@@ -3898,12 +3924,12 @@ fn request_linux_keyframe(shared: &SharedPipeline, reason: &str) {
 
 #[cfg(target_os = "linux")]
 fn stop_linux_session(shared: &SharedPipeline) {
-    if let Some(mut session) = shared
+    let session = shared
         .linux_session
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .take()
-    {
+        .take();
+    if let Some(mut session) = session {
         let _ = session.stop();
     }
 }
