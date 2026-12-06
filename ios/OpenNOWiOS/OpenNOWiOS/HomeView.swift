@@ -1943,6 +1943,10 @@ private struct CatalogPosterRail: View {
 
 private struct ComingNextCarousel: View {
     private let advanceInterval: TimeInterval = 6
+    private let pageInsets = EdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
+    private let indicatorSize: CGFloat = 5
+    private let activeIndicatorWidth: CGFloat = 21
+    private let indicatorSpacing: CGFloat = 5
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1962,6 +1966,12 @@ private struct ComingNextCarousel: View {
 
     private var gameIDs: [String] {
         games.map(\.id)
+    }
+
+    private var pagePickerWidth: CGFloat {
+        guard games.count > 1 else { return 0 }
+        let indicatorsWidth = activeIndicatorWidth + CGFloat(games.count - 1) * (indicatorSize + indicatorSpacing)
+        return max(OpenNOWSpacing.hitTarget, indicatorsWidth + 2 * OpenNOWSpacing.sm)
     }
 
     private var shouldAutoAdvance: Bool {
@@ -2013,17 +2023,18 @@ private struct ComingNextCarousel: View {
                 TabView(selection: $selectedPage) {
                     ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
                         heroCard(game)
-                            .padding(.horizontal, 2)
-                            .padding(.vertical, 4)
+                            .padding(pageInsets)
                             .tag(index)
                     }
                 }
                 .frame(height: 218)
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .accessibilityLabel("New games added")
-                .overlay(alignment: .trailing) {
+                .overlay(alignment: .bottomTrailing) {
                     if games.count > 1 {
-                        pagePicker.padding(.trailing, 6)
+                        pagePicker
+                            .padding(.trailing, pageInsets.trailing + OpenNOWSpacing.lg)
+                            .padding(.bottom, OpenNOWSpacing.lg)
                     }
                 }
             }
@@ -2072,7 +2083,7 @@ private struct ComingNextCarousel: View {
     }
 
     private func heroCard(_ game: CloudGame) -> some View {
-        ComingNextHeroCard(game: game, showsPagePicker: games.count > 1, onOpenDetails: { onOpenDetails(game) }) { focused in
+        ComingNextHeroCard(game: game, pagePickerWidth: pagePickerWidth, onOpenDetails: { onOpenDetails(game) }) { focused in
             if focused {
                 focusedGameID = game.id
             } else if focusedGameID == game.id {
@@ -2085,20 +2096,20 @@ private struct ComingNextCarousel: View {
         Button {
             isPagePickerPresented = true
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: indicatorSpacing) {
                 ForEach(games.indices, id: \.self) { index in
-                    let length: CGFloat = index == selectedPage ? 21 : 5
+                    let length = index == selectedPage ? activeIndicatorWidth : indicatorSize
                     ZStack(alignment: .leading) {
                         Capsule().fill(.white.opacity(0.46))
                         if index == selectedPage {
                             HeroPageProgressFill(progress: pageProgress).fill(.white)
                         }
                     }
-                    .frame(width: length, height: 5)
+                    .frame(width: length, height: indicatorSize)
                 }
             }
             .padding(.vertical, 9)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, OpenNOWSpacing.sm)
             .background(.black.opacity(0.72), in: Capsule())
             .overlay {
                 if isPagePickerFocused || isLegacyPagePickerFocused {
@@ -2148,7 +2159,7 @@ private struct ComingNextHeroCard: View {
     @State private var isLegacyFocused = false
 
     let game: CloudGame
-    let showsPagePicker: Bool
+    let pagePickerWidth: CGFloat
     let onOpenDetails: () -> Void
     let onFocusChange: (Bool) -> Void
 
@@ -2228,8 +2239,8 @@ private struct ComingNextHeroCard: View {
                         .lineLimit(1)
                 }
             }
-            .padding(16)
-            .padding(.trailing, showsPagePicker ? 32 : 0)
+            .padding(OpenNOWSpacing.lg)
+            .padding(.trailing, pagePickerWidth > 0 ? pagePickerWidth + OpenNOWSpacing.sm : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18))
