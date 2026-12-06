@@ -2666,7 +2666,9 @@ impl SrtpReceiver {
         index: u64,
     ) -> Result<RtpPacket, NvstDropReason> {
         self.replay.check(index)?;
-        header.payload(datagram).map_err(NvstDropReason::MalformedRtp)?;
+        header
+            .payload(datagram)
+            .map_err(NvstDropReason::MalformedRtp)?;
         self.replay.commit(index);
         Ok(RtpPacket {
             index,
@@ -4437,7 +4439,9 @@ impl FecReorderBuffer {
     /// round trip, so holding the gap that long costs nothing when the retransmission is lost.
     fn overdue(&self, now: Instant) -> Option<u32> {
         let (&base, head) = self.blocks.first_key_value()?;
-        let between_blocks = self.completed_through.is_some_and(|expected| base > expected);
+        let between_blocks = self
+            .completed_through
+            .is_some_and(|expected| base > expected);
         let since = if between_blocks {
             head.arrived_at
         } else {
@@ -4470,7 +4474,11 @@ impl FecReorderBuffer {
             if layout.block_index == layout.last_block_index {
                 return true;
             }
-            awaited = Some((layout.frame_index, layout.block_index + 1, block.base_index + block.shards.len() as u64));
+            awaited = Some((
+                layout.frame_index,
+                layout.block_index + 1,
+                block.base_index + block.shards.len() as u64,
+            ));
         }
         false
     }
@@ -4529,8 +4537,8 @@ impl FecReorderBuffer {
                 {
                     // In the extra wait the request has expired. A new one could not be
                     // answered in time and would only have the packets sent twice.
-                    result.nack = (waited < MJOLNIR_REORDER_DEQUEUE_TIMEOUT)
-                        .then_some((expected, base - 1));
+                    result.nack =
+                        (waited < MJOLNIR_REORDER_DEQUEUE_TIMEOUT).then_some((expected, base - 1));
                     break;
                 }
                 if result.recovery.is_some() || !result.ready.is_empty() {
@@ -4929,7 +4937,11 @@ impl NvstVideoReceiver {
         if self.bound_ssrc.is_some_and(|ssrc| ssrc != header.ssrc) {
             return None;
         }
-        let index = self.srtp.replay.guess_packet_index(header.sequence_number).ok()?;
+        let index = self
+            .srtp
+            .replay
+            .guess_packet_index(header.sequence_number)
+            .ok()?;
         if !self.config.feedback.take_retransmission_request(index, now) {
             return None;
         }
