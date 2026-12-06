@@ -224,11 +224,25 @@ pub struct LinuxSession {
 
 impl LinuxSession {
     pub fn start(config: SessionConfig) -> Result<Self> {
+        Self::start_inner(config, None)
+    }
+
+    pub fn start_with_output_notifications(
+        config: SessionConfig,
+    ) -> Result<(Self, mpsc::Receiver<()>)> {
+        let (ready, output) = mpsc::sync_channel(1);
+        Self::start_inner(config, Some(ready)).map(|session| (session, output))
+    }
+
+    fn start_inner(config: SessionConfig, ready: Option<mpsc::SyncSender<()>>) -> Result<Self> {
         config.validate()?;
         let state = Arc::new(Mutex::new(LifecycleState::Starting));
         let video_commands = Arc::new(BoundedQueue::new(config.encoded_queue_depth));
-        let decoded_frames = Arc::new(BoundedQueue::new(config.decoded_queue_depth));
-        let events = Arc::new(BoundedQueue::new(64));
+        let decoded_frames = Arc::new(BoundedQueue::with_output_notification(
+            config.decoded_queue_depth,
+            ready.clone(),
+        ));
+        let events = Arc::new(BoundedQueue::with_output_notification(64, ready));
         let (startup_tx, startup_rx) = mpsc::sync_channel(1);
         let decode_timings = DecodeTimingProbe::default();
         let video_close_error = Arc::new(Mutex::new(None));
@@ -447,6 +461,10 @@ impl LinuxSession {
 
     pub fn try_recv_event(&self) -> Option<BackendEvent> {
         self.events.try_pop()
+    }
+
+    pub fn notify_output(&self) {
+        self.decoded_frames.notify_output();
     }
 
     pub fn stop(&mut self) -> Result<()> {
