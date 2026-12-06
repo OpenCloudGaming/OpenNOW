@@ -7919,8 +7919,8 @@ final class OpenNOWStore: ObservableObject {
                     try Task.checkCancellation()
                     guard generation == authGeneration, operation == sessionOperationGeneration else { throw CancellationError() }
                     launchSettings = inputMode.applying(to: launchSettings)
-                } else if launchSettings.touch.nativeTouchMode == .automatic,
-                          !NativeTouchSupport.launchOptionSupportsTouch(effectiveLaunchOption, game: game) {
+                } else {
+                    // This host is starting in Controller mode. Keep the player's overlay preference.
                     launchSettings.touch.nativeTouchMode = .never
                 }
                 if let staleLaunchCandidate {

@@ -4779,22 +4779,31 @@ final class OpenNOWiOSParityTests: XCTestCase {
         settings.preferredColorQuality = StreamColorQuality.eightBit420.rawValue
         settings.touch.nativeTouchMode = .automatic
         settings.touch.mouseDirectClick = true
+        settings.fingerMouseEnabled = true
 
         XCTAssertEqual(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings),
-            [.nativeTouch, .controller, .fingerMouse])
+            [.nativeTouch, .controller])
         XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: controllerVariant, settings: settings).isEmpty)
         let touch = LaunchInputMode.nativeTouch.applying(to: settings)
         let controller = LaunchInputMode.controller.applying(to: settings)
-        let mouse = LaunchInputMode.fingerMouse.applying(to: settings)
         XCTAssertEqual(StreamDeviceProfile.resolve(game: game, settings: touch, keyboardMouseConnected: true), .touch)
         XCTAssertEqual(StreamDeviceProfile.resolve(game: game, settings: controller, keyboardMouseConnected: false), .desktop)
+        XCTAssertFalse(touch.streamerPreferences.touchControllerVisible)
         XCTAssertTrue(controller.streamerPreferences.touchControllerVisible)
-        XCTAssertFalse(mouse.streamerPreferences.touchControllerVisible)
-        XCTAssertTrue(mouse.fingerMouseEnabled)
-        XCTAssertTrue(mouse.touch.mouseDirectClick)
+        XCTAssertTrue(controller.fingerMouseEnabled)
+        XCTAssertTrue(touch.fingerMouseEnabled)
+        XCTAssertTrue(controller.touch.mouseDirectClick)
         XCTAssertEqual(settings.touch.nativeTouchMode, .automatic)
-        XCTAssertEqual(mouse.preferredColorQuality, settings.preferredColorQuality)
+        XCTAssertEqual(controller.preferredColorQuality, settings.preferredColorQuality)
 
+        settings.fingerMouseEnabled = false
+        XCTAssertFalse(LaunchInputMode.controller.applying(to: settings).fingerMouseEnabled)
+        settings.touch.nativeTouchMode = .always
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: controllerVariant, settings: settings).isEmpty)
+        settings.touch.nativeTouchMode = .never
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings).isEmpty)
+
+        settings.touch.nativeTouchMode = .automatic
         settings.preferredColorQuality = StreamColorQuality.tenBit444.rawValue
         settings.experimentalNativeNVSTEnabled = true
         XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings).isEmpty)
@@ -5194,6 +5203,33 @@ final class OpenNOWiOSParityTests: XCTestCase {
         settings.streamerPreferences.touchControllerVisible = false
         let initiallyHidden = makeTouchControlsCoordinator(settings: settings)
         XCTAssertFalse(initiallyHidden.shouldShowTouchControlsVisibilityButton, "Do not add a button when the controller was disabled before the stream")
+    }
+
+    @MainActor
+    func testFingerMouseRunsAlongsideTheOnScreenController() {
+        var settings = LaunchInputMode.controller.applying(to: .default)
+        settings.streamTutorialCompleted = true
+        settings.touch.mouseDirectClick = false
+        var directClickEnabled = false
+        let coordinator = makeTouchControlsCoordinator(settings: settings, onSettingsChange: {
+            directClickEnabled = $0.touch.mouseDirectClick
+        })
+
+        XCTAssertTrue(coordinator.shouldShowVirtualController)
+        XCTAssertTrue(coordinator.fingerMouseCaptureEnabled)
+        coordinator.setFingerMouseEnabled(false)
+        XCTAssertTrue(coordinator.shouldShowVirtualController)
+        XCTAssertFalse(coordinator.fingerMouseCaptureEnabled)
+        coordinator.updateLiveSettings { $0.touch.mouseDirectClick = true }
+        coordinator.setFingerMouseEnabled(true)
+        XCTAssertTrue(coordinator.shouldShowVirtualController)
+        XCTAssertTrue(coordinator.fingerMouseCaptureEnabled)
+        XCTAssertTrue(directClickEnabled)
+
+        let nativeTouch = makeTouchControlsCoordinator(settings: LaunchInputMode.nativeTouch.applying(to: settings))
+        nativeTouch.setFingerMouseEnabled(false)
+        nativeTouch.setFingerMouseEnabled(true)
+        XCTAssertFalse(nativeTouch.fingerMouseCaptureEnabled)
     }
 
     @MainActor

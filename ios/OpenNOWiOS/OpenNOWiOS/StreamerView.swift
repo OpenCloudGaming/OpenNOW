@@ -672,6 +672,7 @@ struct StreamerView: View {
                     inputEnabled: coordinator.fingerMouseCaptureEnabled,
                     nativeTouchEnabled: coordinator.nativeTouchCaptureEnabled,
                     directClickEnabled: coordinator.liveSettings.touch.mouseDirectClick,
+                    pinchZoomEnabled: !coordinator.shouldShowVirtualController,
                     geometry: { [weak coordinator] in
                         coordinator?.currentTouchGeometry() ?? NativeStreamTouchGeometry()
                     },
@@ -2292,21 +2293,23 @@ struct NativeStreamControlsPanel: View {
             }
 
             NativeStreamPanelSection(title: "Pointer") {
-                NativeStreamToggleRow(
-                    title: "Finger mouse",
-                    isOn: Binding(
-                        get: { coordinator.fingerMouseRouteSelected },
-                        set: { coordinator.setFingerMouseEnabled($0) }
-                    )
-                )
-                if coordinator.fingerMouseRouteSelected {
+                if !coordinator.nativeTouchActive {
                     NativeStreamToggleRow(
-                        title: "Tap clicks where you touch",
+                        title: "Finger mouse",
                         isOn: Binding(
-                            get: { coordinator.liveSettings.touch.mouseDirectClick },
-                            set: { value in coordinator.updateLiveSettings { $0.touch.mouseDirectClick = value } }
+                            get: { coordinator.fingerMouseEnabled },
+                            set: { coordinator.setFingerMouseEnabled($0) }
                         )
                     )
+                    if coordinator.fingerMouseEnabled {
+                        NativeStreamToggleRow(
+                            title: "Tap clicks where you touch",
+                            isOn: Binding(
+                                get: { coordinator.liveSettings.touch.mouseDirectClick },
+                                set: { value in coordinator.updateLiveSettings { $0.touch.mouseDirectClick = value } }
+                            )
+                        )
+                    }
                 }
                 NativeStreamToggleRow(
                     title: "Controller mouse mode",
@@ -3432,12 +3435,8 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         nativeTouchActive && canCaptureScreenTouches
     }
 
-    fileprivate var fingerMouseRouteSelected: Bool {
-        fingerMouseEnabled && !nativeTouchActive && !shouldShowVirtualController
-    }
-
-    fileprivate var fingerMouseCaptureEnabled: Bool {
-        fingerMouseRouteSelected && canCaptureScreenTouches
+    var fingerMouseCaptureEnabled: Bool {
+        fingerMouseEnabled && !nativeTouchActive && canCaptureScreenTouches
     }
 
     private var canCaptureScreenTouches: Bool {
@@ -3557,8 +3556,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
            ) {
             return ResolvedTouchMode.nativeTouchUnavailable.label
         }
-        // The resolved state, not the stored preference: with the controller wanted but suppressed
-        // by a connected gamepad, the fingers are still driving the cursor.
         if shouldShowVirtualController {
             return ResolvedTouchMode.virtualGamepad.label
         }
@@ -3629,15 +3626,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     func setFingerMouseEnabled(_ enabled: Bool) {
-        if enabled && !fingerMouseRouteSelected {
-            let hidesController = shouldShowVirtualController
-            if !hidesController && fingerMouseEnabled == enabled {
-                // The saved toggle was already on. Refresh the view for the route change itself.
-                objectWillChange.send()
-            }
-            streamInputMode = .keyboardMouse
-            if hidesController { setTouchControllerVisible(false) }
-        }
         guard fingerMouseEnabled != enabled else { return }
         fingerMouseEnabled = enabled
         onFingerMouseEnabledChange(enabled)
@@ -3651,7 +3639,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     fileprivate func applyFingerMouseZoom(_ scaleChange: CGFloat, _ pan: CGSize) {
-        guard fingerMouseCaptureEnabled else { return }
+        guard fingerMouseCaptureEnabled, !shouldShowVirtualController else { return }
         let normalizedScaleChange = min(max(scaleChange, 0.82), 1.22)
         let nextScale = min(max(streamZoomScale * normalizedScaleChange, 1), 3)
         streamZoomScale = nextScale
@@ -7782,6 +7770,7 @@ private struct NativeStreamTouchCaptureView: UIViewRepresentable {
     let inputEnabled: Bool
     let nativeTouchEnabled: Bool
     let directClickEnabled: Bool
+    let pinchZoomEnabled: Bool
     let geometry: () -> NativeStreamTouchGeometry
     let onZoomGesture: (CGFloat, CGSize) -> Void
 
@@ -7793,6 +7782,7 @@ private struct NativeStreamTouchCaptureView: UIViewRepresentable {
         view.nativeTouchEnabled = nativeTouchEnabled
         view.inputEnabled = inputEnabled
         view.directClickEnabled = directClickEnabled
+        view.pinchZoomEnabled = pinchZoomEnabled
         return view
     }
 
@@ -7803,6 +7793,7 @@ private struct NativeStreamTouchCaptureView: UIViewRepresentable {
         uiView.nativeTouchEnabled = nativeTouchEnabled
         uiView.inputEnabled = inputEnabled
         uiView.directClickEnabled = directClickEnabled
+        uiView.pinchZoomEnabled = pinchZoomEnabled
     }
 
     static func dismantleUIView(_ uiView: NativeStreamTouchView, coordinator: ()) {
@@ -7846,6 +7837,16 @@ private final class NativeStreamTouchView: UIView {
         didSet {
             guard directClickEnabled != oldValue else { return }
             cancelTouchInteraction()
+            updateAccessibilityPresentation()
+        }
+    }
+
+    var pinchZoomEnabled = true {
+        didSet {
+            guard pinchZoomEnabled != oldValue else { return }
+            if !pinchZoomEnabled, pinchActive {
+                cancelTouchInteraction()
+            }
             updateAccessibilityPresentation()
         }
     }
@@ -7902,8 +7903,11 @@ private final class NativeStreamTouchView: UIView {
             accessibilityHint = "Touch is sent to the game directly."
         } else if inputEnabled {
             accessibilityHint = directClickEnabled
-                ? "Tap or drag where you want to click. Pinch with two fingers to zoom."
-                : "Drag to move the pointer, tap to click, or pinch with two fingers to zoom."
+                ? "Tap or drag where you want to click."
+                : "Drag to move the pointer or tap to click."
+            if pinchZoomEnabled {
+                accessibilityHint = (accessibilityHint ?? "") + " Pinch with two fingers to zoom."
+            }
         } else {
             accessibilityHint = nil
         }
@@ -7917,7 +7921,7 @@ private final class NativeStreamTouchView: UIView {
         }
         guard inputEnabled else { return }
         becomeFirstResponder()
-        let liveTouches = activeTouches(in: event, fallback: touches)
+        let liveTouches = pinchZoomEnabled ? activeTouches(in: event, fallback: touches) : []
         if liveTouches.count >= 2 {
             if pinchActive {
                 updatePinch(using: liveTouches)
@@ -7943,7 +7947,7 @@ private final class NativeStreamTouchView: UIView {
             return
         }
         guard inputEnabled else { return }
-        let liveTouches = activeTouches(in: event, fallback: touches)
+        let liveTouches = pinchZoomEnabled ? activeTouches(in: event, fallback: touches) : []
         if liveTouches.count >= 2 {
             if pinchActive {
                 updatePinch(using: liveTouches)

@@ -4,13 +4,11 @@ import Foundation
 enum LaunchInputMode: CaseIterable, Hashable, Sendable {
     case nativeTouch
     case controller
-    case fingerMouse
 
     var title: String {
         switch self {
         case .nativeTouch: return String(localized: "Native Touch")
         case .controller: return String(localized: "Controller")
-        case .fingerMouse: return String(localized: "Finger Mouse")
         }
     }
 
@@ -18,7 +16,6 @@ enum LaunchInputMode: CaseIterable, Hashable, Sendable {
         var sessionSettings = settings
         sessionSettings.touch.nativeTouchMode = self == .nativeTouch ? .always : .never
         sessionSettings.streamerPreferences.touchControllerVisible = self == .controller
-        sessionSettings.fingerMouseEnabled = self == .fingerMouse
         return sessionSettings
     }
 }
@@ -66,8 +63,8 @@ enum NativeTouchSupport {
     }
 
     static func launchInputModes(game: CloudGame, launchOption: GameLaunchOption?, settings: AppSettings) -> [LaunchInputMode] {
-        let allowsTouch = settings.touch.nativeTouchMode == .always
-            || (settings.touch.nativeTouchMode == .automatic && launchOptionSupportsTouch(launchOption, game: game))
+        let allowsTouch = settings.touch.nativeTouchMode != .never
+            && launchOptionSupportsTouch(launchOption, game: game)
         let preservesVideoPolicy = !StreamSettingsResolver.requiresDesktopColorProvisioning(for: settings)
             || settings.experimentalDesktop444TouchEnabled
         return allowsTouch && preservesVideoPolicy ? LaunchInputMode.allCases : []

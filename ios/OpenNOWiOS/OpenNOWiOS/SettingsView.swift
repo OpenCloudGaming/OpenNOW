@@ -1054,18 +1054,14 @@ struct SettingsView: View {
     private var inputTouchSection: some View {
         Section {
             #if !os(tvOS)
-            Picker("Touch Mode", selection: $store.settings.touch.nativeTouchMode) {
-                ForEach(NativeTouchMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
+            Toggle("Offer Native Touch", isOn: Binding(
+                get: { store.settings.touch.nativeTouchMode != .never },
+                set: { store.settings.touch.nativeTouchMode = $0 ? .automatic : .never }
+            ))
 
             if StreamSettingsResolver.requiresDesktopColorProvisioning(for: store.settings) {
                 Toggle("Native Touch with 4:4:4 (Experimental)",
                        isOn: $store.settings.experimentalDesktop444TouchEnabled)
-                Text("Choose Always and start a new session. If the host sends 4:2:0, turn this off and start a new session to restore 4:4:4.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
 
             if store.settings.touch.nativeTouchMode != .never {
@@ -1088,7 +1084,7 @@ struct SettingsView: View {
         } header: {
             Text("Native Touch")
         } footer: {
-            Text("Automatic uses native touch in supported games. Always requests it for every game and may need a new session.")
+            Text("Choose Native Touch or Controller when launching a supported game.")
         }
     }
 
