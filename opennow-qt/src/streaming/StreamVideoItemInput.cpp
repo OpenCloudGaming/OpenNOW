@@ -822,10 +822,9 @@ void StreamVideoItem::wheelEvent(QWheelEvent *event)
         event->ignore();
         return;
     }
-    if (!m_rawInputActive) {
+    const auto delta = event->angleDelta();
+    if (!m_rawInputActive && !delta.isNull()) {
         if (!m_relativeMouse) submitAbsoluteMouse(event->position());
-        const auto delta = event->pixelDelta().isNull() ? event->angleDelta()
-                                                        : event->pixelDelta();
         s_nativeRuntime->submitMouseWheel(
             static_cast<qint16>(std::clamp(delta.x(), -32768, 32767)),
             static_cast<qint16>(std::clamp(delta.y(), -32768, 32767)));
@@ -1176,8 +1175,9 @@ void StreamVideoItem::updateLocalCursor()
         unsetCursor();
         return;
     }
-    if (m_relativeMouse || (m_serverCursorComposited && !m_usesMacPointerCapture
-                           && m_manualRelativeMouse != false)) {
+    const bool manualAbsolute = m_usesMacPointerCapture ? !m_macPointerLockEnabled
+                                                       : m_manualRelativeMouse == false;
+    if (m_relativeMouse || (m_serverCursorComposited && !manualAbsolute)) {
         setCursor(Qt::BlankCursor);
         return;
     }
