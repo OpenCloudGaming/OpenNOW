@@ -3182,7 +3182,7 @@ fn request_failure(context: &str, error: reqwest::Error) -> (ServiceError, Failu
 enum FailureKind {
     /// Waited out its timeout, so a retry of it alone needs no pause.
     Timeout,
-    /// A transient HTTP status or another transport failure.
+    /// A transient HTTP status or another transport failure, such as a body cut short.
     Transient,
     /// Any other status, an invalid or rejected body, or a request never sent.
     Final,
@@ -3196,7 +3196,10 @@ impl FailureKind {
     fn of(error: &reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::Timeout
-        } else if error.is_decode() {
+        } else if std::error::Error::source(error)
+            .is_some_and(|cause| cause.is::<serde_json::Error>())
+        {
+            // An answer that arrived whole and is not JSON. A body cut short is a transport failure.
             Self::Final
         } else {
             Self::Transient
@@ -6528,19 +6531,22 @@ mod tests {
 
     #[test]
     fn failure_kind_tells_closed_connections_from_timeouts() {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v2/session", listener.local_addr().unwrap());
         let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            // Read the request, then close without answering, like a stale keep-alive peer.
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
-                line.clear();
+            // Read the request, then close: first without answering, like a stale keep-alive
+            // peer, then partway through the body.
+            for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{"] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                (&stream).write_all(reply.as_bytes()).unwrap();
             }
-            drop(stream);
             // Never answer, and keep the connection open until the client has given up.
             let (stream, _) = listener.accept().unwrap();
             let _ = timed_out_rx.recv_timeout(Duration::from_secs(30));
@@ -6552,6 +6558,11 @@ mod tests {
             FailureKind::of(&closed),
             FailureKind::Transient,
             "{closed:?}"
+        );
+        let cut_short = client.get(&url).send().unwrap().json::<Value>();
+        assert_eq!(
+            FailureKind::of(&cut_short.unwrap_err()),
+            FailureKind::Transient
         );
         let timeout = client
             .get(&url)
