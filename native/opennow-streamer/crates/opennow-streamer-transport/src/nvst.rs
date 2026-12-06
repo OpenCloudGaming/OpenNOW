@@ -1347,8 +1347,7 @@ impl NvstFeedbackState {
                     now.saturating_duration_since(last_sent) >= retry_interval
                 })
         };
-        // A gap not requested yet goes before retries. Otherwise, with more gaps open than
-        // reports fit in a tick, retries of the first gaps would delay requests for the rest.
+        // A gap not requested yet goes before retries, which could otherwise fill every tick.
         let anchor = *pending
             .iter()
             .filter(|(_, packet)| eligible(packet))
@@ -4087,10 +4086,6 @@ impl FecBlock {
         }
     }
 
-    fn end_index(&self) -> u64 {
-        self.base_index + (self.layout.data_shards + self.layout.parity_shards) as u64
-    }
-
     fn matches(&self, layout: FecPacketLayout, packet_index: u64) -> bool {
         self.layout.frame_index == layout.frame_index
             && self.layout.block_index == layout.block_index
@@ -4373,7 +4368,7 @@ impl FecReorderBuffer {
                 block.stalled_since = Some(now);
                 nacks.append(&mut block.missing_runs_to_complete());
             }
-            expected = Some(block.end_index());
+            expected = Some(block.base_index + block.shards.len() as u64);
         }
         if let Some(expected) = expected
             && new_base > expected
@@ -4405,11 +4400,7 @@ impl FecReorderBuffer {
             dropped: None,
             fec_repaired: 0,
         };
-        loop {
-            let Some((&base, head)) = self.blocks.first_key_value() else {
-                break;
-            };
-
+        while let Some((&base, head)) = self.blocks.first_key_value() {
             if let Some(expected) = self.completed_through
                 && base > expected
             {
@@ -4436,7 +4427,8 @@ impl FecReorderBuffer {
                     .blocks
                     .remove(&base)
                     .expect("head FEC block is present");
-                let completed_through = completed.end_index();
+                let completed_through =
+                    base + (completed.layout.data_shards + completed.layout.parity_shards) as u64;
                 // Only reconstruction can fail. Healthy blocks move their RTP
                 // buffers straight to assembly without copying the video payload.
                 let repair_backup = completed.missing_data_range().map(|_| completed.clone());
@@ -4503,7 +4495,8 @@ impl FecReorderBuffer {
                 first_missing_index,
                 last_missing_index,
             });
-            self.completed_through = Some(failed.end_index());
+            self.completed_through =
+                Some(base + (failed.layout.data_shards + failed.layout.parity_shards) as u64);
             // Emit any complete successors after the assembler has been marked discontinuous.
         }
         result
