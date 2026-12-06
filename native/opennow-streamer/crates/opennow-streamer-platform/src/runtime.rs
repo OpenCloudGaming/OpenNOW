@@ -245,7 +245,11 @@ impl MediaRuntime {
                         || (matches!(requested, "software" | "ffmpeg")
                             && backend.backend == "ffmpeg"))
             });
-        #[cfg(not(any(target_os = "windows", target_os = "macos", any(target_os = "linux", target_os = "freebsd"))))]
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            any(target_os = "linux", target_os = "freebsd")
+        )))]
         let supported = requested == "auto";
         if supported {
             Ok(())
@@ -464,7 +468,11 @@ impl MediaRuntime {
         {
             opennow_streamer_platform_macos::probe_h265_hdr_444_hardware()
         }
-        #[cfg(not(any(target_os = "windows", any(target_os = "linux", target_os = "freebsd"), target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd"),
+            target_os = "macos"
+        )))]
         false
     }
 

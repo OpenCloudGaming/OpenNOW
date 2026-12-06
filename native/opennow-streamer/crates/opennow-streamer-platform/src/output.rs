@@ -1670,8 +1670,10 @@ impl SoftwareOutput {
         } else {
             NativeSurface::new(canvas.window())
         };
-        let capture_input = cfg!(any(target_os = "windows", any(target_os = "linux", target_os = "freebsd")))
-            && external_renderer
+        let capture_input = cfg!(any(
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd")
+        )) && external_renderer
             && native_input_capture_enabled();
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let raw_input = if capture_input && video.current_video_driver() == "x11" {
@@ -3204,7 +3206,10 @@ fn aspect_fit(source_width: u32, source_height: u32, width: u32, height: u32) ->
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "hardware-only"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "hardware-only"
+    ))]
     #[test]
     fn hardware_only_rejects_sdl_fallback_before_initialization() {
         let result = super::SoftwareOutput::initialize(
@@ -3512,8 +3517,7 @@ mod tests {
 
     #[test]
     fn external_mouse_buttons_follow_the_raw_input_owner() {
-        let mut capture =
-            SdlInputCapture::new(true, true, true, StreamShortcutBindings::default());
+        let mut capture = SdlInputCapture::new(true, true, true, StreamShortcutBindings::default());
         // Windows raw input always owns buttons; the Linux XInput2 thread only in relative mode.
         capture.relative_mouse = false;
         assert_eq!(

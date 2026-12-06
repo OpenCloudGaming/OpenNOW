@@ -275,7 +275,10 @@ mod platform {
     }
 }
 
-#[cfg(all(test, any(target_os = "windows", any(target_os = "linux", target_os = "freebsd"))))]
+#[cfg(all(
+    test,
+    any(target_os = "windows", any(target_os = "linux", target_os = "freebsd"))
+))]
 mod tests {
     use super::*;
 
@@ -539,7 +542,11 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "windows", any(target_os = "linux", target_os = "freebsd"), target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "windows",
+    any(target_os = "linux", target_os = "freebsd"),
+    target_os = "macos"
+)))]
 mod platform {
     use super::*;
 

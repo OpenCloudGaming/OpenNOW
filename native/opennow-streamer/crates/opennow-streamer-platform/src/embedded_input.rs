@@ -202,7 +202,11 @@ const fn x11_raw_capture_enabled(active: bool, relative_mouse: bool, x11_window:
     raw_capture_enabled(active, relative_mouse) && x11_window != 0
 }
 
-#[cfg(any(any(target_os = "linux", target_os = "freebsd"), target_os = "windows", test))]
+#[cfg(any(
+    any(target_os = "linux", target_os = "freebsd"),
+    target_os = "windows",
+    test
+))]
 const fn raw_capture_enabled(active: bool, relative_mouse: bool) -> bool {
     active && relative_mouse
 }

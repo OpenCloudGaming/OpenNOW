@@ -1636,10 +1636,16 @@ mod tests {
         assert_eq!(clock.queued_samples(start), 0);
         clock.record_written(start, 2_000);
         assert_eq!(clock.queued_samples(start), 2_000);
-        assert_eq!(clock.queued_samples(start + Duration::from_millis(400)), 1_200);
+        assert_eq!(
+            clock.queued_samples(start + Duration::from_millis(400)),
+            1_200
+        );
         // Writes queue behind what is already playing.
         clock.record_written(start + Duration::from_millis(400), 2_000);
-        assert_eq!(clock.queued_samples(start + Duration::from_millis(400)), 3_200);
+        assert_eq!(
+            clock.queued_samples(start + Duration::from_millis(400)),
+            3_200
+        );
         // Once drained the queue is empty, and the next write starts from that moment.
         assert_eq!(clock.queued_samples(start + Duration::from_secs(5)), 0);
         clock.record_written(start + Duration::from_secs(5), 1_000);
@@ -1801,7 +1807,7 @@ mod tests {
             &|| false,
             &mut PlayoutClock::new(48_000, 2),
         )
-            .expect("muted PCM");
+        .expect("muted PCM");
         config
             .muted
             .store(false, std::sync::atomic::Ordering::Release);
@@ -1813,7 +1819,7 @@ mod tests {
             &|| false,
             &mut PlayoutClock::new(48_000, 2),
         )
-            .expect("audible PCM");
+        .expect("audible PCM");
         assert!(bytes[..24].iter().all(|value| *value == 0));
         let expected: Vec<_> = samples.into_iter().flat_map(f32::to_ne_bytes).collect();
         assert_eq!(&bytes[24..], expected);

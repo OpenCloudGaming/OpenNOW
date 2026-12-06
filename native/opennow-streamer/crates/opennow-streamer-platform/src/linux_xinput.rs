@@ -481,9 +481,8 @@ unsafe fn query_pointer(
     }
     let mut down = HashSet::new();
     if !buttons.mask.is_null() {
-        let mask = unsafe {
-            std::slice::from_raw_parts(buttons.mask, buttons.mask_len.max(0) as usize)
-        };
+        let mask =
+            unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len.max(0) as usize) };
         // X button number -> the stream's button number, matching process_button.
         for (detail, mapped) in [(1_usize, 1_u8), (2, 2), (3, 3), (8, 4), (9, 5)] {
             if mask
@@ -517,7 +516,11 @@ impl CaptureBounds {
 
     /// The bounds of `window` (a child of the root) clipped to the screen, or the whole screen
     /// when the window is unknown or too small to recenter inside.
-    fn of_window(window: Option<(f64, f64, f64, f64)>, screen_width: f64, screen_height: f64) -> Self {
+    fn of_window(
+        window: Option<(f64, f64, f64, f64)>,
+        screen_width: f64,
+        screen_height: f64,
+    ) -> Self {
         let screen = Self {
             left: 0.0,
             top: 0.0,
@@ -543,7 +546,10 @@ impl CaptureBounds {
     }
 
     fn center(&self) -> (f64, f64) {
-        ((self.left + self.right) / 2.0, (self.top + self.bottom) / 2.0)
+        (
+            (self.left + self.right) / 2.0,
+            (self.top + self.bottom) / 2.0,
+        )
     }
 
     /// Whether the pointer is close enough to an edge that further movement would be clipped.
@@ -584,7 +590,12 @@ unsafe fn capture_bounds(
             )
         } != 0
         {
-            geometry = Some((f64::from(x), f64::from(y), f64::from(width), f64::from(height)));
+            geometry = Some((
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            ));
         }
     }
     CaptureBounds::of_window(geometry, screen_width, screen_height)
@@ -911,19 +922,40 @@ mod tests {
         };
         // Movement raw motion already carried, or that raw motion will carry, is never sent as
         // a pointer delta; anything else is, so a pending button event cannot swallow it.
-        assert_eq!(fallback_step(true, none, true), step(FallbackMotion::RawCarried, false));
-        assert_eq!(fallback_step(false, motion, true), step(FallbackMotion::RawQueued, true));
-        assert_eq!(fallback_step(false, none, true), step(FallbackMotion::Pointer, false));
-        assert_eq!(fallback_step(false, none, false), step(FallbackMotion::Start, false));
+        assert_eq!(
+            fallback_step(true, none, true),
+            step(FallbackMotion::RawCarried, false)
+        );
+        assert_eq!(
+            fallback_step(false, motion, true),
+            step(FallbackMotion::RawQueued, true)
+        );
+        assert_eq!(
+            fallback_step(false, none, true),
+            step(FallbackMotion::Pointer, false)
+        );
+        assert_eq!(
+            fallback_step(false, none, false),
+            step(FallbackMotion::Start, false)
+        );
         // Queued raw motion holds back button changes even when earlier raw motion was already
         // handled, so a release cannot overtake the movement that preceded it.
-        assert_eq!(fallback_step(true, motion, true), step(FallbackMotion::RawCarried, true));
+        assert_eq!(
+            fallback_step(true, motion, true),
+            step(FallbackMotion::RawCarried, true)
+        );
         // Queued raw button transitions hold back sampled button changes too: with a left
         // release then a right press queued, the sample sees only the right button down, and
         // acting on it would press right before left is released. They say nothing about
         // movement, so the pointer delta is still sent.
-        assert_eq!(fallback_step(false, buttons, true), step(FallbackMotion::Pointer, true));
-        assert_eq!(fallback_step(true, buttons, true), step(FallbackMotion::RawCarried, true));
+        assert_eq!(
+            fallback_step(false, buttons, true),
+            step(FallbackMotion::Pointer, true)
+        );
+        assert_eq!(
+            fallback_step(true, buttons, true),
+            step(FallbackMotion::RawCarried, true)
+        );
     }
 
     #[test]

@@ -1060,8 +1060,11 @@ impl MediaSession {
         use_hardware: bool,
         stream: MediaStreamConfig,
         #[cfg(target_os = "windows")] windows_bridge: Arc<WindowsBridge>,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_selection: LinuxVideoSelection,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<AtomicBool>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        linux_selection: LinuxVideoSelection,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<
+            AtomicBool,
+        >,
     ) -> Result<Self, String> {
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let _ = &stream;
@@ -1344,8 +1347,11 @@ impl MediaSession {
         host_commands: Sender<HostCommand>,
         config: MediaSessionConfig<'_>,
         frames: crate::GraphicsFramePublisher,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_selection: LinuxVideoSelection,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] vulkan_device: Option<Arc<crate::SharedVulkanDevice>>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        linux_selection: LinuxVideoSelection,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] vulkan_device: Option<
+            Arc<crate::SharedVulkanDevice>,
+        >,
     ) -> Result<Self, String> {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
@@ -1960,7 +1966,9 @@ impl MediaSession {
         host_commands: Sender<HostCommand>,
         stream: MediaStreamConfig,
         #[cfg(target_os = "windows")] windows_bridge: Arc<WindowsBridge>,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<AtomicBool>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<
+            AtomicBool,
+        >,
     ) -> Result<Self, String> {
         let shared = Arc::new(SharedPipeline {
             video: Arc::new(VideoQueue::new(video_queue_capacity(stream.fps))),
@@ -4895,7 +4903,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "hardware-only"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "hardware-only"
+    ))]
     #[test]
     fn hardware_only_embedded_startup_rejects_no_decoder_and_software_before_workers() {
         use opennow_streamer_platform_linux::DecoderPreference;

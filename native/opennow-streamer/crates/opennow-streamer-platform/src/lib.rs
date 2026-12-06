@@ -74,7 +74,10 @@ use opennow_streamer_protocol::{
     CodecCapability, GraphicsAdapterCapability, VideoBackendCapability,
 };
 
-const HARDWARE_ONLY: bool = cfg!(all(any(target_os = "linux", target_os = "freebsd"), feature = "hardware-only"));
+const HARDWARE_ONLY: bool = cfg!(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    feature = "hardware-only"
+));
 const HARDWARE_ONLY_ERROR: &str =
     "hardware-only build forbids software video decoding and composition";
 
@@ -296,7 +299,11 @@ pub(crate) fn embedded_video_backends_with_config(
             codec.color_qualities = Some(colors);
         }
     }
-    #[cfg(not(any(any(target_os = "linux", target_os = "freebsd"), target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        any(target_os = "linux", target_os = "freebsd"),
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     let mut backends = Vec::new();
     apply_backend_policy(
         &mut backends,
@@ -548,7 +555,11 @@ fn hardware_backend() -> VideoBackendCapability {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", any(target_os = "linux", target_os = "freebsd"))))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    any(target_os = "linux", target_os = "freebsd")
+)))]
 fn hardware_backend() -> VideoBackendCapability {
     unavailable_backend("unsupported", "other", "Unsupported operating system")
 }
@@ -888,7 +899,11 @@ mod tests {
                 .filter(|codec| codec.codec != "h264")
                 .all(|codec| !codec.available)
         );
-        #[cfg(not(any(target_os = "macos", target_os = "windows", any(target_os = "linux", target_os = "freebsd"))))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd")
+        )))]
         assert!(
             backends
                 .iter()
