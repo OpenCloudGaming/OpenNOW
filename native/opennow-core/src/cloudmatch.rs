@@ -6575,7 +6575,7 @@ mod tests {
             assert_eq!(result.map_err(|error| error.code), expected, "case {case}");
             assert_eq!(calls, expected_calls, "case {case}");
             if calls[0] == 2 {
-                // A timed-out request has already waited, so only other failures pause.
+                // A pass that retries only timed-out requests skips the pause.
                 let timed_out = matches!(first, Err((_, Timeout)));
                 assert_eq!(
                     started.elapsed() >= DISCOVERY_RETRY_DELAY,
@@ -6608,6 +6608,40 @@ mod tests {
         {
             assert!(!kind.is_transient(), "{kind}");
         }
+    }
+
+    #[test]
+    fn discovery_retry_delay_honours_cancellation() {
+        let requests = std::sync::Arc::new(crate::requests::Requests::default());
+        let permit = requests.admit("discovery", "session.remote.list").unwrap();
+        let (fetched_tx, fetched_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let (result, calls) = thread::scope(|scope| {
+            let requests = &requests;
+            scope.spawn(move || {
+                // Cancel once every region has been requested. This usually lands inside the
+                // retry delay; landing just before it must end discovery the same way, so a
+                // slow machine only loses timing margin, never the outcome.
+                for _ in 0..3 {
+                    fetched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                thread::sleep(Duration::from_millis(50));
+                requests.cancel("discovery");
+            });
+            crate::requests::scope(permit.token.clone(), || {
+                discover_counting(Instant::now() + DISCOVERY_TIMEOUT, |index, _, _| {
+                    let _ = fetched_tx.send(());
+                    if index == 0 {
+                        Err(failure(FailureKind::Closed))
+                    } else {
+                        Ok(vec![])
+                    }
+                })
+            })
+        });
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(calls, [1, 1, 1]);
+        assert!(started.elapsed() < DISCOVERY_RETRY_DELAY);
     }
 
     #[test]
