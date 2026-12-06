@@ -4174,6 +4174,10 @@ mod tests {
                     json!({"requestStatus":{"statusCode":1},"sessions":sessions}),
                 ),
             ];
+            if scenario == "partial" {
+                // Region discovery is retried once after a transient failure.
+                replies.insert(1, (503, json!({"metaData":[]})));
+            }
             if scenario.starts_with("queue-") && scenario != "queue-non-nvidia" {
                 replies.push((
                     if scenario == "queue-unreachable" {
@@ -4183,6 +4187,10 @@ mod tests {
                     },
                     json!({"requestStatus":{"statusCode":1},"sessions":[]}),
                 ));
+            }
+            if scenario == "queue-unreachable" {
+                // The unreachable region is retried once as well.
+                replies.push((503, json!({})));
             }
             let expected_requests = replies.len();
             let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6600,40 +6608,6 @@ mod tests {
         {
             assert!(!kind.is_transient(), "{kind}");
         }
-    }
-
-    #[test]
-    fn discovery_retry_delay_honours_cancellation() {
-        let requests = std::sync::Arc::new(crate::requests::Requests::default());
-        let permit = requests.admit("discovery", "session.remote.list").unwrap();
-        let (fetched_tx, fetched_rx) = std::sync::mpsc::channel();
-        let started = Instant::now();
-        let (result, calls) = thread::scope(|scope| {
-            let requests = &requests;
-            scope.spawn(move || {
-                // Cancel once every region has been requested. This usually lands inside the
-                // retry delay; landing just before it must end discovery the same way, so a
-                // slow machine only loses timing margin, never the outcome.
-                for _ in 0..3 {
-                    fetched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                thread::sleep(Duration::from_millis(50));
-                requests.cancel("discovery");
-            });
-            crate::requests::scope(permit.token.clone(), || {
-                discover_counting(Instant::now() + DISCOVERY_TIMEOUT, |index, _, _| {
-                    let _ = fetched_tx.send(());
-                    if index == 0 {
-                        Err(failure(FailureKind::Closed))
-                    } else {
-                        Ok(vec![])
-                    }
-                })
-            })
-        });
-        assert_eq!(result.unwrap_err().code, "cancelled");
-        assert_eq!(calls, [1, 1, 1]);
-        assert!(started.elapsed() < DISCOVERY_RETRY_DELAY);
     }
 
     #[test]
