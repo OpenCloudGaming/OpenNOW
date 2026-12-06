@@ -29,13 +29,14 @@ FocusScope {
         id: setupProgress
         session: root.session
     }
+    readonly property bool waitingInQueue: setupProgress.queued && !connecting && !reconnecting && !stopping
     readonly property string statusText: {
         if (stopping) return qsTr("Closing your session")
         if (failed) return ShellStore.launchConflictDetected
             ? qsTr("Your game is still running") : qsTr("Session could not start")
         if (reconnecting) return qsTr("Reconnecting to your session")
         if (connecting) return qsTr("Connecting to your game")
-        if (setupProgress.queued) return setupProgress.title
+        if (waitingInQueue) return setupProgress.title
         if (phase === "checking") return qsTr("Checking session availability")
         if (phase === "requesting") return qsTr("Requesting your session")
         if (phase === "resuming") return qsTr("Reconnecting to your game")
@@ -151,8 +152,10 @@ FocusScope {
                         color: Theme.mediaAccent
                     }
                     RotationAnimation on rotation {
+                        objectName: "sessionLaunchSpinner"
                         from: 0; to: 360; duration: 1400; loops: Animation.Infinite
-                        running: root.visible && !root.failed && !AppController.reducedMotion
+                        running: root.visible && !root.failed && !root.waitingInQueue
+                            && !AppController.reducedMotion
                     }
                 }
             }
