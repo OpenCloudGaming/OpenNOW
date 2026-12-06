@@ -23,6 +23,7 @@
 #include <QSGSimpleRectNode>
 #include <QSignalSpy>
 #include <QTest>
+#include <QWheelEvent>
 #include <qpa/qwindowsysteminterface.h>
 
 #include <atomic>
@@ -227,6 +228,7 @@ class StreamVideoItemTest final : public QObject
         inline static OpenNowStreamerConfig callbacks;
         inline static QList<QPoint> motions;
         inline static QList<QRect> absoluteMotions;
+        inline static QList<QPoint> wheels;
 
         explicit CursorSession(NativeStreamRuntime::Api api = CursorSession::api()) : runtime(api) {}
 
@@ -258,6 +260,10 @@ class StreamVideoItemTest final : public QObject
                 absoluteMotions.append(QRect(x, y, width, height));
                 return OPENNOW_STREAMER_OK;
             };
+            api.submitMouseWheel = [](const OpenNowStreamer *, std::int16_t x, std::int16_t y) {
+                wheels.append(QPoint(x, y));
+                return OPENNOW_STREAMER_OK;
+            };
             return api;
         }
 
@@ -265,6 +271,7 @@ class StreamVideoItemTest final : public QObject
         {
             motions.clear();
             absoluteMotions.clear();
+            wheels.clear();
             if (!runtime.start()) return false;
             StreamVideoItem::setNativeStreamRuntime(&runtime);
             if (!runtime.send({{QStringLiteral("type"), QStringLiteral("start")},
@@ -299,6 +306,31 @@ class StreamVideoItemTest final : public QObject
     };
 
 private slots:
+    void qtWheelReportsUseAngularUnits()
+    {
+        CursorSession session;
+        QVERIFY(session.start(QStringLiteral("nvst")));
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, session.window.contentItem());
+        item.setRenderCallback({});
+        item.setSize(session.window.size());
+        item.forceActiveFocus();
+        QTRY_VERIFY(item.captureActive());
+        QVERIFY(!item.relativeMouse());
+
+        const auto wheel = [&](QPoint pixels, QPoint angle, Qt::ScrollPhase phase) {
+            const QPointF position(100, 100);
+            QWheelEvent event(position, item.mapToGlobal(position), pixels, angle,
+                              Qt::NoButton, Qt::NoModifier, phase, false);
+            item.wheelEvent(&event);
+            QVERIFY(event.isAccepted());
+        };
+        wheel({}, {0, 120}, Qt::NoScrollPhase);
+        wheel({64, -82}, {12, -18}, Qt::ScrollUpdate);
+        QCOMPARE(CursorSession::wheels, (QList<QPoint>{{0, 120}, {12, -18}}));
+        wheel({}, {}, Qt::ScrollEnd);
+        QCOMPARE(CursorSession::wheels.size(), 2);
+    }
+
     void absoluteMouseReportsDoNotWaitForAFrame_data()
     {
         QTest::addColumn<bool>("fullscreen");
@@ -553,6 +585,7 @@ private slots:
         const QByteArray ready = R"({"id":"mac-capture","type":"ok"})";
         callbacks.response_callback(reinterpret_cast<const std::uint8_t *>(ready.constData()),
                                     ready.size(), callbacks.user_data);
+        const QByteArray handoff = R"({"type":"cursor-capture","startId":"mac-capture","composited":false})";
         QTRY_VERIFY(runtime.inputAllowed());
         QQuickWindow window;
         window.resize(640, 480);
@@ -601,7 +634,9 @@ private slots:
             QVERIFY(!item->m_macPointer->locked());
             QVERIFY(pointer.associated);
             QVERIFY(!pointer.hidden);
-            QCOMPARE(item->cursor().shape(), Qt::ArrowCursor);
+            callbacks.event_callback(reinterpret_cast<const std::uint8_t *>(handoff.constData()),
+                                     handoff.size(), callbacks.user_data);
+            QTRY_COMPARE(item->cursor().shape(), Qt::ArrowCursor);
             item->applyRemoteCursor(QByteArray::fromHex("0000"));
             QVERIFY(item->m_macPointer->locked());
             overlay->setVisible(true);
@@ -796,10 +831,16 @@ private slots:
         QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
         item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
+        item.togglePointerLock();
+        QVERIFY(!item.macPointerLockEnabled());
         session.composition(true);
         QTRY_VERIFY(item.m_serverCursorComposited);
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
         QVERIFY(!item.m_macPointer->locked());
+        item.togglePointerLock();
+        QVERIFY(item.macPointerLockEnabled());
+        QVERIFY(!item.m_macPointer->locked());
+        QCOMPARE(item.cursor().shape(), Qt::BlankCursor);
         item.applyRemoteCursor(QByteArray::fromHex("0000"));
         QVERIFY(item.m_macPointer->locked());
         QVERIFY(!pointer.associated);
@@ -942,12 +983,27 @@ private slots:
         const auto move = pointer.motion;
         move(QPointF(-12, 34));
         QCOMPARE(CursorSession::motions, QList<QPoint>{QPoint(-12, 34)});
-        item.applyRemoteCursor(QByteArray::fromHex("0001"));
+        item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QVERIFY(item.captureActive());
         QVERIFY(!item.m_macPointer->locked());
         QVERIFY(!item.relativeMouse());
         QVERIFY(pointer.associated);
         QCOMPARE(pointer.hideCount, 0);
+        QQuickItem overlay(session.window.contentItem());
+        if (transport == QStringLiteral("nvst")) {
+            QCOMPARE(item.cursor().shape(), Qt::BlankCursor);
+            session.composition(false);
+            QTRY_COMPARE(item.cursor().shape(), Qt::IBeamCursor);
+            session.composition(true);
+            QTRY_COMPARE(item.cursor().shape(), Qt::BlankCursor);
+            overlay.forceActiveFocus();
+            QTRY_VERIFY(!item.captureActive());
+            QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
+            item.forceActiveFocus();
+            QTRY_VERIFY(item.captureActive());
+            QVERIFY(!item.relativeMouse());
+            QCOMPARE(item.cursor().shape(), Qt::BlankCursor);
+        }
         QMouseEvent absoluteMove(QEvent::MouseMove, QPointF(120, 100), QPointF(120, 100),
                                 Qt::NoButton, Qt::NoButton, Qt::NoModifier);
         CursorSession::absoluteMotions.clear();
@@ -966,10 +1022,9 @@ private slots:
         QVERIFY(!item.m_macPointer->locked());
         QVERIFY(pointer.associated);
         QCOMPARE(pointer.hideCount, 0);
-        QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
+        QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
         item.applyRemoteCursor(QByteArray::fromHex("0000"));
         QVERIFY(!item.relativeMouse());
-        QQuickItem overlay(session.window.contentItem());
         overlay.forceActiveFocus();
         QTRY_VERIFY(!item.captureActive());
         QVERIFY(!item.macPointerLockEnabled());
@@ -1375,7 +1430,7 @@ private slots:
                         item.m_remoteCursor = QCursor(Qt::CrossCursor);
                         item.updateLocalCursor();
                         QCOMPARE(item.cursor().shape(), !capture ? Qt::ArrowCursor
-                            : relative || (composited && !mac) ? Qt::BlankCursor : Qt::CrossCursor);
+                            : relative || composited ? Qt::BlankCursor : Qt::CrossCursor);
                     }
                 }
             }
