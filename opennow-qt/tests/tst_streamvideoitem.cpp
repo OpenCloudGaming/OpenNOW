@@ -699,6 +699,32 @@ private slots:
         QCOMPARE(callback->gateSetCount.load(), 2);
     }
 
+    void guiStallProbeOnlyRunsForTheVisibleStream()
+    {
+        CursorSession session;
+        QVERIFY(session.start(QStringLiteral("nvst")));
+        QQuickItem streamHost(session.window.contentItem());
+        streamHost.setVisible(false);
+        StreamVideoItem item(&streamHost);
+        QVERIFY(!item.m_guiStallProbe.isActive());
+
+        streamHost.setVisible(true);
+        QVERIFY(item.m_guiStallProbe.isActive());
+        item.m_guiStallLastNs = 1;
+        streamHost.setVisible(false);
+        QVERIFY(!item.m_guiStallProbe.isActive());
+        QCOMPARE(item.m_guiStallLastNs, 0);
+
+        streamHost.setVisible(true);
+        QVERIFY(item.m_guiStallProbe.isActive());
+        session.window.hide();
+        QTRY_VERIFY(!item.m_guiStallProbe.isActive());
+        session.window.showFullScreen();
+        QTRY_VERIFY(item.m_guiStallProbe.isActive());
+        item.setRenderCallback({});
+        QVERIFY(!item.m_guiStallProbe.isActive());
+    }
+
     void manualPointerLockOutranksServerCursorMessages()
     {
         StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, nullptr);
