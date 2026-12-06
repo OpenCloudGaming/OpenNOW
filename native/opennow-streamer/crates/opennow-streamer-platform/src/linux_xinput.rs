@@ -201,7 +201,7 @@ fn run_xinput_thread(
         {
             unsafe {
                 reconcile_pressed_buttons(
-                    &state, &xlib, &xi, display, root, pointer_id, opcode, &mut drag,
+                    &state, &xlib, &xi, display, root, pointer_id, opcode, &mut drag, true,
                 )
             };
             continue;
@@ -239,10 +239,13 @@ fn run_xinput_thread(
                 if state.enabled.load(Ordering::Acquire) {
                     if !pressed {
                         // Movement the pointer made that raw motion did not carry must be sent
-                        // before this release clears the drag tracking.
+                        // before this release clears the drag tracking. Only the movement: the
+                        // button state sampled now can already include raw button events still
+                        // queued behind this one, and acting on it would reorder them.
                         unsafe {
                             reconcile_pressed_buttons(
                                 &state, &xlib, &xi, display, root, pointer_id, opcode, &mut drag,
+                                false,
                             )
                         };
                     }
@@ -252,7 +255,7 @@ fn run_xinput_thread(
         }
         unsafe {
             reconcile_pressed_buttons(
-                &state, &xlib, &xi, display, root, pointer_id, opcode, &mut drag,
+                &state, &xlib, &xi, display, root, pointer_id, opcode, &mut drag, true,
             )
         };
         if x_revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -616,16 +619,18 @@ enum FallbackMotion {
 #[derive(Debug, PartialEq)]
 struct FallbackStep {
     motion: FallbackMotion,
-    /// Sampled button changes wait until queued raw motion has been processed. That motion
-    /// happened before the sampled button state, so sending a change first would reverse their
-    /// order for the server. This holds whether or not earlier raw motion was already handled.
+    /// Sampled button changes wait until queued raw motion and raw button transitions have been
+    /// processed. The sampled state already includes them, so sending a change first would
+    /// reverse their order for the server, or even invent a chord the user never pressed (a
+    /// queued release of one button followed by a press of another samples as only the second
+    /// held). This holds whether or not earlier raw motion was already handled.
     defer_buttons: bool,
 }
 
-fn fallback_step(motion_seen: bool, raw_motion_queued: bool, tracking: bool) -> FallbackStep {
+fn fallback_step(motion_seen: bool, queued: QueuedRaw, tracking: bool) -> FallbackStep {
     let motion = if motion_seen {
         FallbackMotion::RawCarried
-    } else if raw_motion_queued {
+    } else if queued.motion {
         FallbackMotion::RawQueued
     } else if tracking {
         FallbackMotion::Pointer
@@ -634,60 +639,75 @@ fn fallback_step(motion_seen: bool, raw_motion_queued: bool, tracking: bool) -> 
     };
     FallbackStep {
         motion,
-        defer_buttons: raw_motion_queued,
+        defer_buttons: queued.motion || queued.buttons,
     }
 }
 
-struct RawMotionScan {
+/// Raw events waiting in Xlib's queue that a pointer sample must not overtake.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct QueuedRaw {
+    motion: bool,
+    /// Raw button presses or releases.
+    buttons: bool,
+}
+
+struct RawQueueScan {
     opcode: libc::c_int,
-    found: bool,
+    queued: QueuedRaw,
 }
 
 /// XCheckIfEvent predicate that only looks: it never claims an event, so the queue is untouched.
-unsafe extern "C" fn scan_for_raw_motion(
+unsafe extern "C" fn scan_raw_queue(
     _display: *mut xlib::Display,
     event: *mut xlib::XEvent,
     arg: *mut libc::c_char,
 ) -> libc::c_int {
-    let scan = unsafe { &mut *arg.cast::<RawMotionScan>() };
+    let scan = unsafe { &mut *arg.cast::<RawQueueScan>() };
     let event = unsafe { &*event };
     if event.get_type() == xlib::GenericEvent {
         let cookie = unsafe { &event.generic_event_cookie };
-        if cookie.extension == scan.opcode && cookie.evtype == xinput2::XI_RawMotion {
-            scan.found = true;
+        if cookie.extension == scan.opcode {
+            match cookie.evtype {
+                xinput2::XI_RawMotion => scan.queued.motion = true,
+                xinput2::XI_RawButtonPress | xinput2::XI_RawButtonRelease => {
+                    scan.queued.buttons = true;
+                }
+                _ => {}
+            }
         }
     }
     0
 }
 
-/// Whether raw motion is waiting in Xlib's event queue. Other queued events (a button release,
-/// say) say nothing about whether the sampled movement will be reported, so only motion counts.
-unsafe fn raw_motion_queued(
+/// Which raw events are waiting in Xlib's event queue. Other queued events say nothing about
+/// whether the sampled movement or button state will be reported, so only these count.
+unsafe fn raw_events_queued(
     xlib: &xlib::Xlib,
     display: *mut xlib::Display,
     opcode: libc::c_int,
-) -> bool {
-    let mut scan = RawMotionScan {
+) -> QueuedRaw {
+    let mut scan = RawQueueScan {
         opcode,
-        found: false,
+        queued: QueuedRaw::default(),
     };
     let mut unused = xlib::XEvent { pad: [0; 24] };
     unsafe {
         (xlib.XCheckIfEvent)(
             display,
             &mut unused,
-            Some(scan_for_raw_motion),
+            Some(scan_raw_queue),
             (&raw mut scan).cast(),
         )
     };
-    scan.found
+    scan.queued
 }
 
 /// Some X servers (seen on FreeBSD) stop delivering raw events while a button is held:
 /// releases and further presses never arrive and the pointer appears frozen in the stream.
 /// While a button is believed held, ask the server for the real button state, send any
 /// missing press or release, and turn pointer movement that produced no raw motion into
-/// mouse deltas.
+/// mouse deltas. `sync_buttons` is false when only that movement is wanted, to send it ahead of
+/// a raw button event that is about to be processed.
 #[allow(clippy::too_many_arguments)]
 unsafe fn reconcile_pressed_buttons(
     state: &XInputState,
@@ -698,6 +718,7 @@ unsafe fn reconcile_pressed_buttons(
     pointer_id: libc::c_int,
     opcode: libc::c_int,
     fallback: &mut DragFallback,
+    sync_buttons: bool,
 ) {
     if state
         .pressed_buttons
@@ -724,7 +745,7 @@ unsafe fn reconcile_pressed_buttons(
     // motion_seen, and otherwise the next sample sends it. Movement is sent first, so it stays
     // ordered before any button change below. The position delta is pointer-accelerated; it is
     // only a stand-in while raw motion is not delivered.
-    let queued = unsafe { raw_motion_queued(xlib, display, opcode) };
+    let queued = unsafe { raw_events_queued(xlib, display, opcode) };
     let step = fallback_step(
         fallback.motion_seen,
         queued,
@@ -779,8 +800,9 @@ unsafe fn reconcile_pressed_buttons(
             }
         }
     }
-    if step.defer_buttons {
-        // The loop drains the queued raw events next and samples again afterwards.
+    if !sync_buttons || step.defer_buttons {
+        // Either only the movement was wanted, or the loop drains the queued raw events next and
+        // samples again afterwards.
         return;
     }
     // A second button pressed while the first is held produces no raw press either.
@@ -873,20 +895,35 @@ mod tests {
 
     #[test]
     fn fallback_motion_only_defers_to_raw_motion() {
-        use super::{FallbackMotion, FallbackStep, fallback_step};
+        use super::{FallbackMotion, FallbackStep, QueuedRaw, fallback_step};
         let step = |motion, defer_buttons| FallbackStep {
             motion,
             defer_buttons,
         };
+        let none = QueuedRaw::default();
+        let motion = QueuedRaw {
+            motion: true,
+            buttons: false,
+        };
+        let buttons = QueuedRaw {
+            motion: false,
+            buttons: true,
+        };
         // Movement raw motion already carried, or that raw motion will carry, is never sent as
         // a pointer delta; anything else is, so a pending button event cannot swallow it.
-        assert_eq!(fallback_step(true, false, true), step(FallbackMotion::RawCarried, false));
-        assert_eq!(fallback_step(false, true, true), step(FallbackMotion::RawQueued, true));
-        assert_eq!(fallback_step(false, false, true), step(FallbackMotion::Pointer, false));
-        assert_eq!(fallback_step(false, false, false), step(FallbackMotion::Start, false));
+        assert_eq!(fallback_step(true, none, true), step(FallbackMotion::RawCarried, false));
+        assert_eq!(fallback_step(false, motion, true), step(FallbackMotion::RawQueued, true));
+        assert_eq!(fallback_step(false, none, true), step(FallbackMotion::Pointer, false));
+        assert_eq!(fallback_step(false, none, false), step(FallbackMotion::Start, false));
         // Queued raw motion holds back button changes even when earlier raw motion was already
         // handled, so a release cannot overtake the movement that preceded it.
-        assert_eq!(fallback_step(true, true, true), step(FallbackMotion::RawCarried, true));
+        assert_eq!(fallback_step(true, motion, true), step(FallbackMotion::RawCarried, true));
+        // Queued raw button transitions hold back sampled button changes too: with a left
+        // release then a right press queued, the sample sees only the right button down, and
+        // acting on it would press right before left is released. They say nothing about
+        // movement, so the pointer delta is still sent.
+        assert_eq!(fallback_step(false, buttons, true), step(FallbackMotion::Pointer, true));
+        assert_eq!(fallback_step(true, buttons, true), step(FallbackMotion::RawCarried, true));
     }
 
     #[test]
