@@ -1160,7 +1160,6 @@ fn a_stalled_block_requests_every_run_it_needs_at_once() {
 fn a_retransmission_that_misses_the_usual_wait_is_used() {
     let ms = Duration::from_millis;
     let mut stream = TypedStream::new();
-    stream.feedback.publish_ping(true, stream.origin, ms(30));
     assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
     stream.damaged_fec_frame(2, ms(0));
     assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
@@ -1168,22 +1167,18 @@ fn a_retransmission_that_misses_the_usual_wait_is_used() {
     assert!(stream.poll(MJOLNIR_REORDER_DEQUEUE_TIMEOUT + ms(1)).is_empty());
     assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
     assert_eq!(stream.feedback.take_nack(stream.origin + ms(1), None), Some((7, 7)));
-    // The server's answer comes without SRTP and with a new RTP timestamp. (Real packets are
-    // long enough to be taken for a tagged one; this one is padded to be.)
+    // The server's answer comes without SRTP and with a new RTP timestamp (padded to tag size).
     let [_, mut retransmitted] = typed_fec_frame(2, 1, 0x41);
     retransmitted[4..8].copy_from_slice(&[0xff; 4]);
     retransmitted.extend([0; 16]);
     let events = stream
         .receiver
         .process_datagram(peer(), &retransmitted, stream.origin + ms(70));
-    let stamps: Vec<u32> = events
-        .iter()
-        .filter_map(|event| match event {
-            NvstReceiveEvent::Frame(frame) => Some(frame.timestamp),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(stamps, [0x0102_0304; 2], "frames keep their own timestamp");
+    for event in &events {
+        if let NvstReceiveEvent::Frame(frame) = event {
+            assert_eq!(frame.timestamp, 0x0102_0304, "frames keep their own timestamp");
+        }
+    }
     assert_eq!(delivered(events), [(2, false, true), (3, false, true)]);
     assert_eq!(stream.receiver.unprotected_retransmissions, 1);
     // The server's answer reaches the decoder as an ordinary keyframe.
@@ -1199,12 +1194,14 @@ fn a_retransmission_that_misses_the_usual_wait_is_used() {
 fn a_gap_without_its_retransmission_is_given_up_after_the_retransmission_wait() {
     let ms = Duration::from_millis;
     let mut stream = TypedStream::new();
-    stream.feedback.publish_ping(true, stream.origin, ms(30));
     assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
     stream.damaged_fec_frame(2, ms(0));
     assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
+    assert_eq!(stream.feedback.take_nack(stream.origin + ms(1), None), Some((7, 7)));
     assert!(stream.poll(ms(53)).is_empty());
     assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
+    // No second NACK: it could not be answered before the extra wait ends.
+    assert_eq!(stream.feedback.take_nack(stream.origin + ms(60), None), None);
     // Only one request per stall goes out ahead of the give-up.
     assert!(stream.poll(RETRANSMISSION_WAIT).is_empty());
     assert_eq!(stream.feedback.frame_invalidation.take(), None);
@@ -1216,37 +1213,6 @@ fn a_gap_without_its_retransmission_is_given_up_after_the_retransmission_wait() 
 }
 
 #[test]
-fn a_gap_while_a_recovery_is_open_waits_for_its_retransmission_too() {
-    let ms = Duration::from_millis;
-    let mut stream = TypedStream::new();
-    stream.feedback.publish_ping(true, stream.origin, ms(30));
-    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
-    stream.damaged_fec_frame(2, ms(0));
-    assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
-    assert_eq!(gaps(&stream.poll(RETRANSMISSION_WAIT + ms(1))), [(7, 7)]);
-    // The recovery frame may itself be the damaged frame, so its gap waits as long. A
-    // complete recovery frame behind the gap would end the wait at once (next test).
-    stream.damaged_fec_frame(4, RETRANSMISSION_WAIT + ms(2));
-    assert!(stream.fec_frame(5, 1, RETRANSMISSION_WAIT + ms(3)).is_empty());
-    assert!(stream.poll(RETRANSMISSION_WAIT * 2 + ms(2)).is_empty());
-    assert_eq!(gaps(&stream.poll(RETRANSMISSION_WAIT * 2 + ms(3))), [(13, 13)]);
-}
-
-#[test]
-fn the_extra_wait_does_not_repeat_the_retransmission_request() {
-    let ms = Duration::from_millis;
-    let mut stream = TypedStream::new();
-    stream.feedback.publish_ping(true, stream.origin, ms(30));
-    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
-    stream.damaged_fec_frame(2, ms(0));
-    assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
-    assert_eq!(stream.feedback.take_nack(stream.origin + ms(1), None), Some((7, 7)));
-    // A second request now could not be answered before the extra wait ends.
-    assert!(stream.poll(ms(60)).is_empty());
-    assert_eq!(stream.feedback.take_nack(stream.origin + ms(60), None), None);
-}
-
-#[test]
 fn a_recovery_frame_behind_a_gap_ends_an_open_episode_at_once() {
     let ms = Duration::from_millis;
     let mut stream = TypedStream::new();
@@ -1254,13 +1220,16 @@ fn a_recovery_frame_behind_a_gap_ends_an_open_episode_at_once() {
     stream.damaged_fec_frame(2, ms(0));
     assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
     assert_eq!(gaps(&stream.poll(RETRANSMISSION_WAIT + ms(1))), [(7, 7)]);
-    // A later frame is damaged too, and the server's recovery frame arrives right behind it.
+    // A later frame is damaged too. The recovery frame may be that one, so its gap is held for
+    // the retransmission as well, until a complete recovery frame is queued behind it.
     stream.damaged_fec_frame(4, RETRANSMISSION_WAIT + ms(8));
-    let [first, last] = typed_fec_frame(5, 2, 0x65);
-    assert!(stream.push(first, RETRANSMISSION_WAIT + ms(9)).is_empty());
-    let events = stream.push(last, RETRANSMISSION_WAIT + ms(9));
+    assert!(stream.fec_frame(5, 1, RETRANSMISSION_WAIT + ms(9)).is_empty());
+    assert!(stream.poll(RETRANSMISSION_WAIT * 2).is_empty());
+    let [first, last] = typed_fec_frame(6, 2, 0x65);
+    assert!(stream.push(first, RETRANSMISSION_WAIT * 2 + ms(1)).is_empty());
+    let events = stream.push(last, RETRANSMISSION_WAIT * 2 + ms(1));
     assert_eq!(gaps(&events), [(13, 13)]);
-    assert_eq!(delivered(events), [(5, true, true)]);
+    assert_eq!(delivered(events), [(6, true, true)]);
     assert_eq!(stream.feedback.frame_invalidation.take(), None);
 }
 
@@ -1268,13 +1237,12 @@ fn a_recovery_frame_behind_a_gap_ends_an_open_episode_at_once() {
 fn a_recovery_frame_that_arrives_inside_the_extra_wait_ends_it() {
     let ms = Duration::from_millis;
     let mut stream = TypedStream::new();
-    stream.feedback.publish_ping(true, stream.origin, ms(50));
     assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
     stream.damaged_fec_frame(2, ms(0));
     assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
     assert!(stream.poll(ms(53)).is_empty());
     assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
-    // The answer comes back sooner than the last ping suggested: 80 ms, not 103 ms.
+    // The recovery frame asked for at 52 ms ends the wait.
     assert_eq!(stream.fec_frame(4, 2, ms(80)), [(4, true, true)]);
     assert_eq!(stream.receiver.packet_gap_recoveries, 1);
 }
