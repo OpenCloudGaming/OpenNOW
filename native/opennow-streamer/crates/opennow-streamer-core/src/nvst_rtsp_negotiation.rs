@@ -524,6 +524,7 @@ mod tests {
             (2560, 1600, "180"),
             (3840, 1600, "200"),
             (3200, 1800, "200"),
+            (65536, 65536, "200"), // 2^32 pixels: the product needs more than 32 bits
         ] {
             let announce = av1_qp_settings(&qp_announce(2, width, height), DESCRIBE_H26X_QP);
             for (name, value) in [
