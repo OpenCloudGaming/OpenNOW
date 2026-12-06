@@ -24,9 +24,10 @@ class PrintedWasteQueuePolicyTest {
             val queue = printedWasteQueueSnapshot(mapOf("NP-FRK-07" to fresh), headers, wallTimeMs, 100)
             val queueTimeMs = queue.nowEpochMs(100)
             assertEquals(serverTimeMs, queueTimeMs)
-            assertEquals(regions.single().url, selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh, mapping, regions, queueTimeMs))
+            assertEquals(regions.single().url, printedWasteZoneOptions(queue, mapping, regions, emptyMap(), queueTimeMs).single().routingUrl)
             assertFalse(isPrintedWasteQueueFresh(retired.LastUpdated, queueTimeMs))
-            assertNull(selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh, mapping.mapValues { it.value.copy(nuked = true) }, regions, queueTimeMs))
+            assertNull(printedWasteZoneOptions(queue, mapping.mapValues { it.value.copy(nuked = true) }, regions,
+                emptyMap(), queueTimeMs).single().routingUrl)
             assertFalse(isPrintedWasteQueueFresh(serverTimeMs / 1000 + 1, queueTimeMs))
         }
     }
@@ -66,7 +67,7 @@ class PrintedWasteQueuePolicyTest {
     @Test fun queueAgeUsesPerServerUnixSecondsWithThirtyMinuteCutoff() {
         assertTrue(isPrintedWasteQueueFresh(now / 1000, now))
         assertTrue(isPrintedWasteQueueFresh(now / 1000 - 1800, now))
-        assertFalse(isPrintedWasteQueueFresh(now / 1000 - 1801, now))
+        assertFalse(isPrintedWasteQueueFresh(now / 1000 - 1800, now + 1))
         assertFalse(isPrintedWasteQueueFresh(1_757_315_021, now))
         assertFalse(isPrintedWasteQueueFresh(0, now))
         assertFalse(isPrintedWasteQueueFresh(Long.MIN_VALUE, now))
@@ -77,10 +78,17 @@ class PrintedWasteQueuePolicyTest {
         val mapping = mapOf("NP-FRK-07" to PrintedWasteServerMappingEntry(title = "EU Central"))
         val regions = listOf(StreamRegion(name = "EU Central", url = "https://eu-central.cloudmatchbeta.nvidiagrid.net/"))
         val fresh = PrintedWasteZone(QueuePosition = 0, LastUpdated = now / 1000 - 1800, Region = "EU")
-        assertEquals(regions.single().url, selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh, mapping, regions, now))
-        assertNull(selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh, mapping, regions, now + 1000))
-        assertNull(selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh.copy(LastUpdated = 0), mapping, regions, now))
-        assertNull(selectablePrintedWasteRegionalUrl("NP-FRK-07", fresh, mapping.mapValues { it.value.copy(nuked = true) }, regions, now))
+        val queue = PrintedWasteQueueSnapshot(mapOf("NP-FRK-07" to fresh), now, 0)
+        assertEquals(regions.single().url, printedWasteZoneOptions(queue, mapping, regions, emptyMap(), now).single().routingUrl)
+        assertNull(recommendedPrintedWasteZone(printedWasteZoneOptions(queue, mapping, regions, emptyMap(), now + 1)))
+        assertNull(recommendedPrintedWasteZone(printedWasteZoneOptions(null, mapping, regions, emptyMap(), now)))
+        assertNull(recommendedPrintedWasteZone(printedWasteZoneOptions(queue,
+            mapping.mapValues { it.value.copy(nuked = true) }, regions, emptyMap(), now)))
+        val failedProbes = mapOf(regions.single().url to null)
+        val unreachable = printedWasteZoneOptions(queue, mapping, regions, failedProbes, now)
+        assertEquals(PrintedWasteUnavailableReason.UnreachableRegionalRoute, unreachable.single().unavailableReason)
+        assertNull(recommendedPrintedWasteZone(unreachable))
+        assertEquals(now + 1, printedWasteQueueExpiryMs(fresh.LastUpdated))
     }
 
     @Test

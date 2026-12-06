@@ -13,6 +13,34 @@ import org.junit.Test
 
 class DiagnosticHistoryStoreTest {
     @Test
+    fun nextProcessRetainsLatestCompleteStreamCheckpointAfterInterruptedWrite() {
+        val directory = Files.createTempDirectory("stream-checkpoint").toFile()
+        try {
+            val writer = StreamDiagnosticCheckpointStore(directory)
+            writer.save(1_000, 5_000, "MediaCodec recovering")
+            writer.save(3_000, 7_000, "MediaCodec failed account=private-account")
+            writer.save(5_000, 9_000, "MediaCodec failed account=private-account")
+            File(directory, "current-stream-checkpoint.stage").writeText("interrupted next write")
+
+            val next = StreamDiagnosticCheckpointStore(directory)
+            next.beginAppRun()
+            val checkpoint = next.previousCheckpoint().orEmpty()
+            assertTrue(checkpoint.contains("uptimeMs=7000"))
+            assertTrue(checkpoint.contains("MediaCodec failed account=[redacted]"))
+            assertFalse(checkpoint.contains("private-account"))
+            assertFalse(checkpoint.contains("interrupted"))
+            next.beginAppRun()
+            assertEquals(checkpoint, next.previousCheckpoint())
+
+            next.save(6_000, 10_000, "a later process")
+            next.beginAppRun()
+            assertTrue(next.previousCheckpoint().orEmpty().contains("a later process"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun lastMeasuredStreamSurvivesNewSnapshotsAndAppRuns() {
         val directory = Files.createTempDirectory("diagnostic-last-stream").toFile()
         val store = DiagnosticHistoryStore(directory) { 2000L }

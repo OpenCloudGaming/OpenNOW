@@ -1450,10 +1450,9 @@ private fun SettingsContent(
                     }
                 }
                 SettingSwitch(stringResource(R.string.stream_panel_finger_mouse), settings.androidTouch.mousePad) { enabled -> viewModel.updateSettings(settings.copy(androidTouch = settings.androidTouch.copy(mousePad = enabled))) }
-                SettingSwitch(
-                    stringResource(R.string.stream_mouse_button_drag),
+                TouchMouseButtonDragSwitch(
                     settings.androidTouch.mouseButtonDragEnabled,
-                    onCheckedChange = viewModel::setMouseButtonDragEnabled,
+                    onDragEnabledChange = viewModel::setMouseButtonDragEnabled,
                 )
                 if (settings.androidTouch.mousePad) {
                     TouchMouseSensitivitySlider(settings.stream) { value ->
@@ -1703,6 +1702,12 @@ private fun SettingsContent(
                     checked = !settings.hideStreamButtons,
                 ) { enabled ->
                     viewModel.updateSettings(settings.copy(hideStreamButtons = !enabled))
+                }
+                SettingSwitch(
+                    label = stringResource(StreamStatusItem.TouchControls.labelRes),
+                    checked = StreamStatusItem.TouchControls.enabledIn(settings),
+                ) { enabled ->
+                    viewModel.updateSettings(StreamStatusItem.TouchControls.setEnabled(settings, enabled))
                 }
                 ChoiceRow("Status bar appearance", StreamStatsStyle.entries.map { it.label }, settings.streamStatsStyle.label) { label ->
                     StreamStatsStyle.entries.firstOrNull { it.label == label }?.let { style ->

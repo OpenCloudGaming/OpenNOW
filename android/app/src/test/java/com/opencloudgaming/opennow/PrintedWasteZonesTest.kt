@@ -116,16 +116,25 @@ class PrintedWasteZonesTest {
         )
 
         assertEquals(
-            "https://us-california-north.cloudmatchbeta.nvidiagrid.net/",
-            printedWasteRegionalUrl("NP-SJC6-06", mapping, regions),
+            listOf("https://us-california-north.cloudmatchbeta.nvidiagrid.net/"),
+            printedWasteRegionalUrls("NP-SJC6-06", mapping, regions),
         )
+        val firstUkRoute = "https://eu-united-kingdom-1.cloudmatchbeta.nvidiagrid.net/"
+        val secondUkRoute = "https://eu-united-kingdom-2.cloudmatchbeta.nvidiagrid.net/"
         assertEquals(
-            "https://eu-united-kingdom-1.cloudmatchbeta.nvidiagrid.net/",
-            printedWasteRegionalUrl("NP-LON-08", mapping, regions),
+            listOf(firstUkRoute, secondUkRoute),
+            printedWasteRegionalUrls("NP-LON-08", mapping, regions),
         )
-        assertEquals("https://ap-india.cloudmatchbeta.nvidiagrid.net/", printedWasteRegionalUrl("NP-BOM-01", mapping, regions))
-        assertNull(printedWasteRegionalUrl("NP-UNKNOWN-01", mapping, regions))
-        assertNull(printedWasteRegionalUrl("NP-SJC6-06", mapping, listOf(StreamRegion("Northern California (USA)", "https://example.com"))))
+        assertEquals(listOf("https://ap-india.cloudmatchbeta.nvidiagrid.net/"), printedWasteRegionalUrls("NP-BOM-01", mapping, regions))
+        assertTrue(printedWasteRegionalUrls("NP-UNKNOWN-01", mapping, regions).isEmpty())
+        assertTrue(printedWasteRegionalUrls("NP-SJC6-06", mapping,
+            listOf(StreamRegion("Northern California (USA)", "https://example.com"))).isEmpty())
+
+        val now = 1_793_190_000_000L
+        val queue = PrintedWasteQueueSnapshot(mapOf("NP-LON-08" to PrintedWasteZone(0, now / 1000, "EU")), now, 0)
+        val pings = mapOf(firstUkRoute to null, secondUkRoute to 15L)
+        val options = printedWasteZoneOptions(queue, mapping, regions, pings, now)
+        assertEquals(secondUkRoute, recommendedPrintedWasteZone(options)?.routingUrl)
     }
 
     @Test

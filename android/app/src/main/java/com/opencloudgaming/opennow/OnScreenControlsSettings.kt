@@ -27,9 +27,11 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.ui.controls.*
 
@@ -191,13 +193,6 @@ internal fun OnScreenControlsSettings(
                                         onClick = { pickerOpen = true }, enabled = touch.keyboardButtons.size < MAX_KEYBOARD_OVERLAY_BUTTONS,
                                     )
                                 }
-                                item {
-                                    ControlSwitchRow(
-                                        label = stringResource(R.string.stream_mouse_button_drag),
-                                        checked = touch.mouseButtonDragEnabled,
-                                        onCheckedChange = { onChange(touch.copy(mouseButtonDragEnabled = it)) },
-                                    )
-                                }
                                 if (onEditLayout != null) item {
                                     ControlActionRow(
                                         stringResource(R.string.controls_edit_layout), stringResource(R.string.controls_open), onEditLayout,
@@ -205,6 +200,11 @@ internal fun OnScreenControlsSettings(
                                         value = if (controlsVisible) null else stringResource(R.string.controls_show_to_move),
                                     )
                                 } else item { Text(stringResource(R.string.controls_position_in_stream), color = rowStyle.supportingColor, style = MaterialTheme.typography.bodySmall) }
+                                item {
+                                    TouchMouseButtonDragSwitch(touch.mouseButtonDragEnabled) { enabled ->
+                                        onChange(touch.copy(mouseButtonDragEnabled = enabled))
+                                    }
+                                }
                                 item {
                                     ControlSwitchRow(
                                         stringResource(R.string.controls_wasd_stick), touch.isControlVisible(TouchControlGroup.LeftStick),
@@ -246,6 +246,10 @@ internal fun OnScreenControlsSettings(
                                     TouchSettingsSlider(stringResource(R.string.stream_panel_opacity), touch.opacity, 0f, 1f, 0.05f) {
                                         onChange(touch.copy(opacity = it))
                                     }
+                                    TouchSettingsSlider(
+                                        stringResource(R.string.touch_button_background_opacity),
+                                        touch.buttonBackgroundOpacity, 0f, 1f, 0.05f,
+                                    ) { onChange(touch.copy(buttonBackgroundOpacity = it)) }
                                 }
                             }
                             TouchSettingsPage.Sizing -> item {
@@ -280,6 +284,15 @@ internal fun OnScreenControlsSettings(
     )
 }
 
+@Composable
+internal fun TouchMouseButtonDragSwitch(dragEnabled: Boolean, onDragEnabledChange: (Boolean) -> Unit) {
+    ControlSwitchRow(
+        label = stringResource(R.string.stream_disable_mouse_button_drag_aiming),
+        checked = !dragEnabled,
+        onCheckedChange = { onDragEnabledChange(!it) },
+    )
+}
+
 /** Browsing or customizing a layout must not change the saved input mode. */
 @Composable
 private fun TouchLayoutSelection(selected: Boolean, onSelect: () -> Unit) {
@@ -311,6 +324,7 @@ private fun AppearanceSettings(touch: AndroidTouchSettings, onChange: (AndroidTo
         style = touch.touchControllerStyle,
         tint = touch.touchSkinTint,
         opacity = touch.opacity,
+        buttonBackgroundOpacity = touch.buttonBackgroundOpacity,
         showLabels = touch.touchButtonLabels,
         modifier = Modifier.padding(vertical = 8.dp),
     )
@@ -494,9 +508,15 @@ private fun SizingSettings(touch: AndroidTouchSettings, onChange: (AndroidTouchS
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_stick_knob_size), touch.stickKnobScale, 0.28f, 0.72f, 0.02f) { value -> onChange(touch.copy(stickKnobScale = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_panel_edge_padding), touch.edgePaddingDp, 0f, 72f, 1f, unit = "dp") { value -> onChange(touch.copy(edgePaddingDp = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_panel_bottom_padding), touch.bottomPaddingDp, 0f, 120f, 1f, unit = "dp") { value -> onChange(touch.copy(bottomPaddingDp = value)) }
-    if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.controls_left_horizontal), touch.leftOffsetXDp, -220f, 220f, 2f, unit = "dp") { value -> onChange(touch.copy(leftOffsetXDp = value)) }
+    if (!touch.keyboardModeEnabled) TouchSettingsSlider(
+        stringResource(R.string.controls_left_horizontal), touch.leftOffsetXDp, -220f, 220f, 2f,
+        unit = "dp", sliderLayoutDirection = LayoutDirection.Ltr,
+    ) { value -> onChange(touch.copy(leftOffsetXDp = value)) }
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.stream_panel_left_position), touch.leftOffsetYDp, -160f, 160f, 2f, unit = "dp") { value -> onChange(touch.copy(leftOffsetYDp = value)) }
-    if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.controls_right_horizontal), touch.rightOffsetXDp, -220f, 220f, 2f, unit = "dp") { value -> onChange(touch.copy(rightOffsetXDp = value)) }
+    if (!touch.keyboardModeEnabled) TouchSettingsSlider(
+        stringResource(R.string.controls_right_horizontal), touch.rightOffsetXDp, -220f, 220f, 2f,
+        unit = "dp", sliderLayoutDirection = LayoutDirection.Ltr,
+    ) { value -> onChange(touch.copy(rightOffsetXDp = value)) }
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.stream_panel_right_position), touch.rightOffsetYDp, -160f, 160f, 2f, unit = "dp") { value -> onChange(touch.copy(rightOffsetYDp = value)) }
 
 }
@@ -510,6 +530,7 @@ private fun TouchSettingsSlider(
     max: Float,
     step: Float,
     unit: String? = null,
+    sliderLayoutDirection: LayoutDirection = LocalLayoutDirection.current,
     onChange: (Float) -> Unit,
 ) {
     val preview = LocalTouchSettingsLivePreview.current
@@ -517,6 +538,7 @@ private fun TouchSettingsSlider(
         label = label, value = value, min = min, max = max, step = step,
         unit = unit, onChange = onChange,
         onChangePreview = onChange.takeIf { preview },
+        sliderLayoutDirection = sliderLayoutDirection,
     )
 }
 

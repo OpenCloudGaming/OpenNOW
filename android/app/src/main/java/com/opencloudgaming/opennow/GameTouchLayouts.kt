@@ -39,10 +39,18 @@ internal fun AppSettings.touchSettingsFor(layout: GameTouchLayout?): AndroidTouc
     layout?.controls?.withInputPreferencesFrom(androidTouch) ?: androidTouch
 
 internal fun AppSettings.createGameTouchLayout(gameKey: String, name: String): AppSettings {
-    val cleanName = cleanLayoutName(name)
-    if (cleanName.isEmpty()) return this
     val profile = gameTouchLayouts[gameKey] ?: GameTouchLayouts()
-    val layout = GameTouchLayout(UUID.randomUUID().toString(), cleanName, touchSettingsFor(profile.selected))
+    return addGameTouchLayout(gameKey, name, touchSettingsFor(profile.selected))
+}
+
+internal fun GameTouchLayout.shareCode(): String =
+    exportTouchPresetJson(TouchControlPreset(id, name, controls.withInputPreferencesFrom(AndroidTouchSettings())))
+
+internal fun AppSettings.addGameTouchLayout(gameKey: String, name: String, controls: AndroidTouchSettings): AppSettings {
+    val cleanName = cleanLayoutName(name)
+    if (gameKey.isBlank() || cleanName.isEmpty()) return this
+    val profile = gameTouchLayouts[gameKey] ?: GameTouchLayouts()
+    val layout = GameTouchLayout(UUID.randomUUID().toString(), cleanName, controls.normalizedTouchControls())
     return withGameTouchLayouts(gameKey, GameTouchLayouts(profile.layouts + layout, layout.id))
 }
 

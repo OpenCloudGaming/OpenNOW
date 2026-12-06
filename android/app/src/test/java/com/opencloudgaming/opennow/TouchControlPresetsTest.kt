@@ -19,7 +19,7 @@ class TouchControlPresetsTest {
             enabled = false,
             nativeTouchMode = NativeTouchMode.Off,
             mousePad = false,
-            mouseButtonDragEnabled = false,
+            mouseButtonDragEnabled = true,
         )
         val loaded = current.applyingTouchPreset(restored.touchControlPresets.single())
         assertEquals(controls.buttonAppearances, loaded.buttonAppearances)
@@ -27,7 +27,7 @@ class TouchControlPresetsTest {
         assertEquals(controls.touchSkinTint, loaded.touchSkinTint)
         assertFalse(loaded.enabled)
         assertFalse(loaded.mousePad)
-        assertFalse(loaded.mouseButtonDragEnabled)
+        assertTrue(loaded.mouseButtonDragEnabled)
         assertEquals(NativeTouchMode.Off, loaded.nativeTouchMode)
     }
 

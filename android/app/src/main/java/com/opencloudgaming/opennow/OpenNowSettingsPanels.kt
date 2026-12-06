@@ -72,9 +72,7 @@ import android.provider.Settings
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.Spacer
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -1799,42 +1797,34 @@ private suspend fun openExternalUrlOrCopy(
 
 @Composable
 internal fun DebugLogsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) {
-    val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
-    var pendingLogText by remember { mutableStateOf("") }
     var diagnosticActionInProgress by remember { mutableStateOf(false) }
     val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) {
-            pendingLogText = ""
             diagnosticActionInProgress = false
             return@rememberLauncherForActivityResult
         }
-        val logText = pendingLogText
-        pendingLogText = ""
+        diagnosticActionInProgress = true
         scope.launch {
             runDiagnosticAction(
                 onFailure = { saveError = it.message ?: "Could not save logs" },
                 onFinished = { diagnosticActionInProgress = false },
             ) {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        output.write(logText.toByteArray(Charsets.UTF_8))
-                    } ?: error("Could not open log file")
-                }
+                viewModel.saveReadableDebugLog(uri)
                 saved = true
                 saveError = null
             }
         }
     }
-    Text(
-        stringResource(R.string.settings_debug_logs_desc),
-        color = SettingsTextMuted,
-    )
     if (state.androidTvProfile) {
+        Text(
+            stringResource(R.string.settings_debug_logs_desc),
+            color = SettingsTextMuted,
+        )
         Button(
             onClick = viewModel::uploadDiagnosticShare,
             modifier = Modifier.fillMaxWidth(),
@@ -1858,7 +1848,7 @@ internal fun DebugLogsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) 
                             onFailure = { saveError = it.message ?: "Could not copy logs" },
                             onFinished = { diagnosticActionInProgress = false },
                         ) {
-                            val logs = boundedLogClipboardText(viewModel.sanitizedDebugLogText())
+                            val logs = boundedLogClipboardText(viewModel.readableDebugLogText())
                             clipboard.copyPlainText(logs)
                             copied = true
                         }
@@ -1878,21 +1868,9 @@ internal fun DebugLogsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) 
                     diagnosticActionInProgress = true
                     saved = false
                     saveError = null
-                    scope.launch {
-                        var waitingForDocument = false
-                        runDiagnosticAction(
-                            onFailure = { saveError = it.message ?: "Could not prepare logs" },
-                            onFinished = {
-                                if (!waitingForDocument) {
-                                    pendingLogText = ""
-                                    diagnosticActionInProgress = false
-                                }
-                            },
-                        ) {
-                            pendingLogText = viewModel.sanitizedDebugLogText()
-                            saveLauncher.launch(viewModel.debugLogFileName())
-                            waitingForDocument = true
-                        }
+                    runCatching { saveLauncher.launch(viewModel.debugLogFileName()) }.onFailure {
+                        saveError = it.message ?: "Could not open log file picker"
+                        diagnosticActionInProgress = false
                     }
                 },
                 enabled = !diagnosticActionInProgress,

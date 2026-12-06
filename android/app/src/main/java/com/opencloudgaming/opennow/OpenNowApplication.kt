@@ -32,6 +32,9 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     internal val authRepository by lazy { GfnAuthRepository(this, authStore, httpClient) }
     internal val localTvConnector by lazy { LocalTvConnector() }
     internal val diagnosticHistoryStore by lazy { DiagnosticHistoryStore(filesDir) }
+    internal val streamDiagnosticCheckpointStore by lazy {
+        StreamDiagnosticCheckpointStore(filesDir.resolve("diagnostic-history"))
+    }
     internal val javaCrashDiagnostics by lazy { JavaCrashDiagnostics(filesDir.resolve("diagnostic-history")) }
 
     override fun onCreate() {
@@ -48,6 +51,10 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
         runCatching { diagnosticHistoryStore.beginAppRun() }
             .onFailure { error ->
                 Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate diagnostic history", error)
+            }
+        runCatching { streamDiagnosticCheckpointStore.beginAppRun() }
+            .onFailure { error ->
+                Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate stream checkpoint", error)
             }
 
         startupScope.launch {

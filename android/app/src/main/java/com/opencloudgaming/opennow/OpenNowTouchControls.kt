@@ -66,10 +66,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -115,6 +117,7 @@ internal fun TouchOverlay(
     modifier: Modifier = Modifier,
 ) {
     var editingButton by remember(layoutEditing) { mutableStateOf<String?>(null) }
+    val editorLayoutDirection = LocalLayoutDirection.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     DisposableEffect(lifecycle) {
@@ -166,11 +169,13 @@ internal fun TouchOverlay(
         }
     }
 
-    val skin = remember(touch.touchControllerStyle, touch.opacity, touch.touchSkinTint) {
-        touchSkinColors(touch.touchControllerStyle, touch.opacity, touchSkinAccent(touch))
+    val skin = remember(touch.touchControllerStyle, touch.opacity, touch.touchSkinTint, touch.buttonBackgroundOpacity) {
+        touchSkinColors(touch.touchControllerStyle, touch.opacity, touchSkinAccent(touch), touch.buttonBackgroundOpacity)
     }
     val skinForm = remember(touch.touchControllerStyle) { touchSkinForm(touch.touchControllerStyle) }
     CompositionLocalProvider(
+        // Control anchors, saved offsets and gameplay directions use physical screen coordinates.
+        LocalLayoutDirection provides LayoutDirection.Ltr,
         LocalTouchControllerStyle provides touch.touchControllerStyle,
         LocalTouchSkin provides skin,
         LocalTouchSkinForm provides skinForm,
@@ -213,6 +218,7 @@ internal fun TouchOverlay(
                             viewportWidth = maxWidth,
                             viewportHeight = maxHeight,
                             layoutEditing = layoutEditing,
+                            editorLayoutDirection = editorLayoutDirection,
                             buttons = touch.keyboardButtons,
                             stickVisible = touch.isControlVisible(TouchControlGroup.LeftStick),
                             onStickVisibleChange = onKeyboardStickVisibleChange,
@@ -322,6 +328,7 @@ private fun BoxScope.KeyboardTouchControls(
     viewportWidth: Dp,
     viewportHeight: Dp,
     layoutEditing: Boolean,
+    editorLayoutDirection: LayoutDirection,
     buttons: List<KeyboardOverlayButton>,
     stickVisible: Boolean,
     onStickVisibleChange: (Boolean) -> Unit,
@@ -368,6 +375,7 @@ private fun BoxScope.KeyboardTouchControls(
             val offset = keyboardButtonViewportOffset(
                 index = layoutIndex,
                 storedOffset = getStoredOffset(positionKey),
+                relativePosition = button.relativePosition,
                 spacingDp = maxOf(buttonSize, footprint).value + gap.value,
                 buttonSizeDp = footprint.value,
                 viewportWidthDp = viewportWidth.value,
@@ -403,19 +411,21 @@ private fun BoxScope.KeyboardTouchControls(
             )
         }
     }
-    if (editingStick && layoutEditing) {
-        TouchStickSizeDialog(leftStickScale, onStickScaleChange,
-            onRemove = { onStickVisibleChange(false); editingStick = false },
-            onDismiss = { editingStick = false })
-    }
-    if (showButtonPicker) {
-        KeyboardButtonPickerDialog(
-            onDismiss = { showButtonPicker = false },
-            onSelect = { actionId ->
-                showButtonPicker = false
-                onKeyboardButtonAdd(actionId)
-            },
-        )
+    CompositionLocalProvider(LocalLayoutDirection provides editorLayoutDirection) {
+        if (editingStick && layoutEditing) {
+            TouchStickSizeDialog(leftStickScale, onStickScaleChange,
+                onRemove = { onStickVisibleChange(false); editingStick = false },
+                onDismiss = { editingStick = false })
+        }
+        if (showButtonPicker) {
+            KeyboardButtonPickerDialog(
+                onDismiss = { showButtonPicker = false },
+                onSelect = { actionId ->
+                    showButtonPicker = false
+                    onKeyboardButtonAdd(actionId)
+                },
+            )
+        }
     }
 }
 
@@ -1799,6 +1809,7 @@ internal fun Modifier.virtualPressInput(
     if (!enabled) return@pointerInput
     val press = TouchButtonPressState(toggle)
     val mouseMotion = mouseDragOutput?.let { MouseMotionAccumulator() }
+    val touchSlop = viewConfiguration.touchSlop
     try {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -1807,6 +1818,8 @@ internal fun Modifier.virtualPressInput(
             mouseMotion?.reset()
             onPressedChange.value(pressedOnDown)
             var completed = false
+            var dragStarted = false
+            var displacement = Offset.Zero
             try {
                 down.consume()
                 while (true) {
@@ -1816,15 +1829,24 @@ internal fun Modifier.virtualPressInput(
                         // Compose reports cancellation as an already-consumed release.
                         completed = !change.isConsumed
                         change.consume()
-                        if (completed && dragOutput != null) {
+                        if (completed && dragStarted && dragOutput != null) {
                             // Deliver the last queued movement while the mouse button is still held.
                             mouseMotion?.sendTouchMouseDelta(0f, 0f, change.uptimeMillis, dragOutput, force = true)
                         }
                         break
                     }
                     if (dragOutput != null) {
-                        val delta = change.position - change.previousPosition
-                        if (delta != Offset.Zero) {
+                        var delta = change.position - change.previousPosition
+                        if (!dragStarted && delta != Offset.Zero) {
+                            // Press immediately, but keep finger jitter out of the mouse stream.
+                            displacement += delta
+                            val distance = displacement.getDistance()
+                            if (distance > touchSlop) {
+                                dragStarted = true
+                                delta = displacement * (1f - touchSlop / distance)
+                            }
+                        }
+                        if (dragStarted && delta != Offset.Zero) {
                             mouseMotion?.sendTouchMouseDelta(delta.x, delta.y, change.uptimeMillis, dragOutput)
                         }
                     }

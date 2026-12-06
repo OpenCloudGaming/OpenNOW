@@ -22,6 +22,7 @@ internal enum class StreamStatusItem(
     @StringRes val previewValueRes: Int?,
 ) {
     Keyboard(R.string.stream_statusbar_metric_keyboard, null),
+    TouchControls(R.string.stream_statusbar_touch_controls_button, null),
     Fps(R.string.stream_statusbar_metric_fps, R.string.setup_play_metric_fps_preview),
     Ping(R.string.stream_statusbar_metric_ping, R.string.setup_play_metric_ping_preview),
     Bitrate(R.string.stream_statusbar_metric_bitrate, R.string.setup_play_metric_bitrate_preview),
@@ -40,6 +41,7 @@ internal enum class StreamStatusItem(
 
     fun enabledIn(settings: AppSettings): Boolean = when (this) {
         Keyboard -> !settings.hideStreamButtons
+        TouchControls -> settings.showTouchControlsStatusButton
         Fps -> settings.streamStatsMetrics.fps
         Ping -> settings.streamStatsMetrics.ping
         Bitrate -> settings.streamStatsMetrics.bitrate
@@ -58,11 +60,10 @@ internal enum class StreamStatusItem(
 
     fun setEnabled(settings: AppSettings, enabled: Boolean): AppSettings {
         if (enabledIn(settings) == enabled) return settings
-        if (this == Keyboard) return settings.copy(hideStreamButtons = !enabled)
-
         val metrics = settings.streamStatsMetrics
         val updatedMetrics = when (this) {
-            Keyboard -> metrics
+            Keyboard -> return settings.copy(hideStreamButtons = !enabled)
+            TouchControls -> return settings.copy(showTouchControlsStatusButton = enabled)
             Fps -> metrics.copy(fps = enabled)
             Ping -> metrics.copy(ping = enabled)
             Bitrate -> metrics.copy(bitrate = enabled)

@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow
 
+import androidx.annotation.StringRes
+
 private val LaunchErrorWhitespaceRegex = Regex("""\s+""")
 
 internal class CloudMatchRequestStatusException(
@@ -46,6 +48,23 @@ internal fun isMissingGfnPlanError(error: Throwable): Boolean =
 
 internal fun isAbandonedQueueError(error: Throwable): Boolean =
     error.cloudMatchRequestStatusException()?.isQueueAbandoned() == true
+
+@StringRes
+internal fun gfnQueueUnavailableMessage(error: Throwable): Int? {
+    val failure = error.cloudMatchRequestStatusException() ?: return null
+    val status = failure.statusDescriptionToken()
+    val code = failure.normalizedUnifiedErrorCode()
+    return when {
+        status.equals("SESSION_QUEUE_LENGTH_EXCEEDED", ignoreCase = true) || code == "0A8C3008" ->
+            R.string.gfn_queue_full
+        status.equals("REQUEST_LIMIT_EXCEEDED_STATUS", ignoreCase = true) || code == "4A8C2028" ->
+            R.string.gfn_queue_rate_limited
+        else -> null
+    }
+}
+
+internal fun shouldStopGfnQueuePolling(error: Throwable): Boolean =
+    isAbandonedQueueError(error) || gfnQueueUnavailableMessage(error) != null
 
 internal fun shouldForgetActiveSessionAfterResumeFailure(error: Throwable): Boolean =
     error.terminalSessionStatusException() != null
@@ -118,7 +137,7 @@ private fun CloudMatchRequestStatusException.normalizedUnifiedErrorCode(): Strin
     val raw = unifiedErrorCode?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val numeric = raw.toLongOrNull()
     return if (numeric != null) {
-        (numeric and 0xFFFF_FFFFL).toString(16).uppercase()
+        (numeric and 0xFFFF_FFFFL).toString(16).uppercase().padStart(8, '0')
     } else {
         raw.removePrefix("0x").removePrefix("0X").uppercase()
     }

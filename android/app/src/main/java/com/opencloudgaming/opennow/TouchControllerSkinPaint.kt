@@ -206,14 +206,15 @@ private fun DrawScope.drawTouchSurface(
 
     if (fill.alpha > 0f) drawPath(pathFor(0f), fill)
 
-    if (form.gloss > 0f) {
+    val gloss = form.gloss * colors.buttonBackgroundOpacity
+    if (gloss > 0f) {
         // Light from above and a little shade underneath is the whole trick behind a domed cap.
         clipPath(pathFor(borderWidth)) {
             drawRect(
                 brush = Brush.verticalGradient(
-                    0f to colors.sheen(form.gloss),
+                    0f to colors.sheen(gloss),
                     0.5f to Color.Transparent,
-                    1f to Color.Black.copy(alpha = (colors.opacity * form.gloss * 0.34f).coerceIn(0f, 1f)),
+                    1f to Color.Black.copy(alpha = (colors.opacity * gloss * 0.34f).coerceIn(0f, 1f)),
                 ),
             )
         }
@@ -757,6 +758,7 @@ internal fun TouchControllerSkinPreview(
     style: TouchControllerStyle,
     tint: ControllerThemeRgb?,
     opacity: Float,
+    buttonBackgroundOpacity: Float,
     showLabels: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -764,8 +766,8 @@ internal fun TouchControllerSkinPreview(
         tint?.let { Color(it.r.coerceIn(0, 255), it.g.coerceIn(0, 255), it.b.coerceIn(0, 255)) }
             ?: defaultTouchSkinAccent(style)
     }
-    val colors = remember(style, opacity, accent) {
-        touchSkinColors(style, opacity.coerceAtLeast(0.6f), accent)
+    val colors = remember(style, opacity, accent, buttonBackgroundOpacity) {
+        touchSkinColors(style, opacity, accent, buttonBackgroundOpacity)
     }
     val form = remember(style) { touchSkinForm(style) }
     CompositionLocalProvider(

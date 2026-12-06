@@ -126,6 +126,21 @@ class LaunchErrorsTest {
     }
 
     @Test
+    fun queueFullAndRateLimitRejectionsStopPolling() {
+        val queueFull = CloudMatchRequestStatusException(62, "SESSION_QUEUE_LENGTH_EXCEEDED 0A8C3008", null)
+        val rateLimit = CloudMatchRequestStatusException(10, null, "1250697256")
+
+        assertTrue(shouldStopGfnQueuePolling(queueFull))
+        assertTrue(shouldStopGfnQueuePolling(IllegalStateException("Poll failed", rateLimit)))
+        assertEquals(R.string.gfn_queue_full, gfnQueueUnavailableMessage(queueFull))
+        assertEquals(R.string.gfn_queue_full,
+            gfnQueueUnavailableMessage(CloudMatchRequestStatusException(62, null, "176959496")))
+        assertEquals(R.string.gfn_queue_rate_limited, gfnQueueUnavailableMessage(rateLimit))
+        assertFalse(shouldStopGfnQueuePolling(CloudMatchRequestStatusException(8, "INTERNAL_ERROR_STATUS", null)))
+        assertFalse(shouldStopGfnQueuePolling(java.io.IOException("Connection reset")))
+    }
+
+    @Test
     fun entitlementWordsInsideAnUnstructuredErrorAreNotMisclassified() {
         val error = IllegalStateException(
             "Diagnostics mentioned ENTITLEMENT_FAILURE_STATUS, but DNS lookup failed",

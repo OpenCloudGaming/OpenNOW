@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppSettingsDefaultsTest {
+    @Test fun mouseButtonDragAimingIsOptInAndSavedChoicesArePreserved() {
+        assertFalse(loadAndroidSettings(null, playStoreRelease = true).androidTouch.mouseButtonDragEnabled)
+        assertFalse(loadAndroidSettings("""{"androidTouch":{}}""", playStoreRelease = true).androidTouch.mouseButtonDragEnabled)
+        assertTrue(loadAndroidSettings("""{"androidTouch":{"mouseButtonDragEnabled":true}}""", playStoreRelease = true)
+            .androidTouch.mouseButtonDragEnabled)
+    }
+
     @Test
     fun streamStatusBarDefaultsToConnectionEssentials() {
         val settings = AppSettings()

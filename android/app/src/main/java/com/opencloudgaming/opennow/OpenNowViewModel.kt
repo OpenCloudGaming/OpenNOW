@@ -539,6 +539,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private val androidUpdateNoticeStore = AndroidUpdateNoticeStore(application)
     private val localTvConnector = openNowApplication.localTvConnector
     private val diagnosticHistoryStore = openNowApplication.diagnosticHistoryStore
+    private val streamDiagnosticCheckpointStore = openNowApplication.streamDiagnosticCheckpointStore
     private val queueAdReportMutex = Mutex()
     private val accountConnectorRefreshMutex = Mutex()
     private val runtimeResolutionRefreshKeys = mutableSetOf<String>()
@@ -719,6 +720,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             startAndroidUpdateAutoChecks()
         }
         startDiagnosticSnapshotPersistence()
+        startStreamDiagnosticCheckpoints()
         primeCatalogFromCache()
         startDeviceCapabilityProbe()
         initialize()
@@ -760,11 +762,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private fun startDiagnosticSnapshotPersistence() {
         viewModelScope.launch {
             state
-                .map { snapshot ->
-                    snapshot.streamStatus != "idle" ||
-                        snapshot.streamSession != null ||
-                        snapshot.activeStreamSettings != null
-                }
+                .map(::hasStreamDiagnosticActivity)
                 .distinctUntilChanged()
                 .collectLatest { streamActive ->
                     persistCurrentDiagnosticSnapshot()
@@ -779,6 +777,52 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
         }
+    }
+
+    private fun hasStreamDiagnosticActivity(snapshot: OpenNowUiState): Boolean =
+        snapshot.streamStatus != "idle" || snapshot.streamSession != null || snapshot.activeStreamSettings != null
+
+    private fun startStreamDiagnosticCheckpoints() {
+        viewModelScope.launch(Dispatchers.IO) {
+            var wasActive = false
+            state.map(::hasStreamDiagnosticActivity).distinctUntilChanged().collectLatest { active ->
+                if (!active && !wasActive) return@collectLatest
+                wasActive = active
+                do {
+                    runCatching { saveStreamDiagnosticCheckpoint() }.onFailure { error ->
+                        Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not save stream checkpoint", error)
+                    }
+                    if (active) delay(STREAM_DIAGNOSTIC_CHECKPOINT_INTERVAL_MS)
+                } while (active)
+            }
+        }
+    }
+
+    private fun saveStreamDiagnosticCheckpoint() {
+        val snapshot = state.value
+        val now = System.currentTimeMillis()
+        val uptimeMs = SystemClock.elapsedRealtime()
+        val events = synchronized(debugEventsLock) { debugEvents.takeLast(8) }
+        val samples = diagnosticStreamHistory.recentSamples(5)
+        val decoderEvents = NativeInputDiagnostics.recentStreamStartupEvents()
+        val body = buildString {
+            appendLine("App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("Game: ${snapshot.streamGame?.title.orEmpty().take(160)} | state=${snapshot.streamStatus} | phase=${snapshot.launchPhase} | queue=${snapshot.queuePosition}")
+            snapshot.activeStreamSettings?.let { appendLine("Profile: ${it.debugSummary()}") }
+            snapshot.error?.let { appendLine("Error: ${it.lineSequence().first().take(360)}") }
+            for (sample in samples) {
+                val stats = sample.stats
+                appendLine("${diagnosticTimestamp(sample.capturedAtEpochMs)} media codec=${stats.codec} res=${stats.resolution} receivedFps=${stats.receivedFps} decodedFps=${stats.decodedFps} fps=${stats.fps} bitrateKbps=${stats.bitrateKbps} pingMs=${stats.pingMs} lossPct=${stats.packetLossPct}")
+            }
+            for (event in events) {
+                appendLine("${diagnosticTimestamp(event.timestampMs)} [${event.category}] ${event.message.take(360)}")
+            }
+            for (event in decoderEvents) {
+                val detail = event.message.lineSequence().first().take(360)
+                appendLine("uptimeMs=${event.elapsedMs} [video] $detail")
+            }
+        }
+        streamDiagnosticCheckpointStore.save(now, uptimeMs, body)
     }
 
     private suspend fun persistCurrentDiagnosticSnapshot() {
@@ -2424,6 +2468,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         settingsStore.update { it.createGameTouchLayout(gameKey, name) }
     }
 
+    internal fun addGameTouchLayout(gameKey: String, name: String, controls: AndroidTouchSettings) {
+        settingsStore.update { it.addGameTouchLayout(gameKey, name, controls) }
+    }
+
     internal fun selectGameTouchLayout(gameKey: String, layoutId: String?) {
         settingsStore.update { it.selectGameTouchLayout(gameKey, layoutId) }
     }
@@ -3869,14 +3917,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     fun launchWithPrintedWaste(zoneUrl: String?) {
         val snapshot = state.value
         val game = snapshot.pendingPrintedWasteGame ?: return
-        val queue = snapshot.printedWasteQueue
-        val queueTimeMs = queue?.nowEpochMs() ?: 0L
-        if (zoneUrl != null && (queue == null || queue.zones.none { (zoneId, zone) ->
-                selectablePrintedWasteRegionalUrl(zoneId, zone, snapshot.printedWasteMapping, snapshot.regions, queueTimeMs) == zoneUrl
-            })) {
-            recordDebugEvent("queue", "PrintedWaste selection rejected: route has no fresh queue data")
-            refreshPrintedWasteQueues()
-            return
+        if (zoneUrl != null) {
+            val options = snapshot.printedWasteOptions()
+            if (options.none { it.routingUrl == zoneUrl }) {
+                if (options.none { it.routingUrl != null }) useDefaultForPrintedWasteMaintenance()
+                else refreshPrintedWasteQueues()
+                return
+            }
         }
         printedWasteLoadJob?.cancel()
         recordDebugEvent("queue", "PrintedWaste selection game=${game.title} zone=${hostForDebug(zoneUrl)} auto=${zoneUrl == null}")
@@ -3889,6 +3936,22 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         play(game, streamingBaseUrlOverride = zoneUrl, skipPrintedWaste = true, skipStoreChoice = true)
+    }
+
+    internal fun onPrintedWasteOptionsExpired(game: GameInfo) {
+        val snapshot = state.value
+        if (snapshot.pendingPrintedWasteGame !== game || snapshot.printedWasteLoading) return
+        if (snapshot.printedWasteOptions().none { it.routingUrl != null }) useDefaultForPrintedWasteMaintenance()
+    }
+
+    private fun OpenNowUiState.printedWasteOptions() = printedWasteZoneOptions(
+        printedWasteQueue, printedWasteMapping, regions, printedWastePings, printedWasteQueue?.nowEpochMs() ?: 0L,
+    )
+
+    private fun useDefaultForPrintedWasteMaintenance() {
+        recordDebugEvent("queue", "PrintedWaste has no selectable servers, using default routing")
+        Toast.makeText(getApplication(), R.string.catalog_queue_maintenance, Toast.LENGTH_LONG).show()
+        launchWithPrintedWaste(null)
     }
 
     private fun effectiveStreamSettings(): StreamSettings {
@@ -4508,7 +4571,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return if (selectedIndex >= 0) copy(selectedVariantIndex = selectedIndex) else this
     }
 
-    private fun currentDebugLogText(): String {
+    private fun currentDebugLogText(readableOnly: Boolean = false): String {
         val snapshot = state.value
         val session = snapshot.streamSession
         val codecReport = snapshot.codecReport
@@ -4534,13 +4597,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val storage = snapshot.subscriptionInfo?.storageAddon
         val reportAccumulator = streamSessionReportAccumulator
         val scoreReport = reportAccumulator?.finish(now) ?: lastDiagnosticSessionReport
-        val scoreData = diagnosticSessionScore(scoreReport,
-            if (reportAccumulator != null) "active" else "completed", snapshot.settings.showSessionReportAfterStream)
         val exitHistory = AndroidProcessExitDiagnostics.snapshot(getApplication())
         val streamConnections = StreamConnectionDiagnostics.snapshot()
         val previousJavaCrash = openNowApplication.javaCrashDiagnostics.previousCrash()
         val assessment = diagnosticFailureAssessment(api, snapshot.error, scoreReport, exitHistory.records, streamConnections)
-        val parser = buildJsonObject {
+        fun parserData() = buildJsonObject {
             put("schemaVersion", 2)
             put("retention", buildJsonObject {
                 put("api", apiSnapshot.retentionJson())
@@ -4551,7 +4612,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     put("evictedSamples", streamHistory.evictedSamples)
                 })
             })
-            put("sessionScore", scoreData)
+            put("sessionScore", diagnosticSessionScore(
+                scoreReport, if (reportAccumulator != null) "active" else "completed", snapshot.settings.showSessionReportAfterStream,
+            ))
             put("failureAssessment", assessment)
             put("streamConnections", streamConnections)
             put("processExitHistory", OpenNowJson.encodeToJsonElement(exitHistory))
@@ -4614,6 +4677,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             appendLine("Provider: ${snapshot.authSession?.provider?.code.orEmpty()} | tier=${snapshot.subscriptionInfo?.membershipTier ?: snapshot.authSession?.user?.membershipTier.orEmpty()}")
             snapshot.error?.let { appendLine("ERROR: $it") }
             if (snapshot.launchPhase.isNotBlank()) appendLine("Launch: ${snapshot.launchPhase} | queue=${snapshot.queuePosition ?: "none"}")
+            exitHistory.records.firstOrNull()?.let {
+                appendLine("Latest prior app exit: ${it.timestamp} | reason=${it.reasonCode} | status=${it.status}")
+            }
             appendLine()
             appendLine("[Device]")
             appendLine(device.debugSummary())
@@ -4685,15 +4751,36 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             appendLine()
             appendLine("[Machine-readable JSON — schema 2]")
         }
-        return renderDiagnosticReport(human, parser, api)
+        if (readableOnly) return diagnosticReadableReport(human)
+        return renderDiagnosticReport(human, parserData(), api)
     }
 
-    fun debugLogText(): String = appendPreviousDiagnosticSnapshot(
-        current = currentDebugLogText(),
-        previous = diagnosticHistoryStore.previousSnapshot()?.let { it.copy(text = sanitizeDiagnosticExport(it.text)) },
-    )
+    private fun debugLogText(readableOnly: Boolean = false): String {
+        val current = currentDebugLogText(readableOnly)
+        val checkpoint = runCatching { streamDiagnosticCheckpointStore.previousCheckpoint() }
+            .getOrNull()
+        val previous = diagnosticHistoryStore.previousSnapshot()?.let {
+            val text = if (readableOnly) diagnosticReadableReport(it.text)
+                else sanitizeDiagnosticExport(it.text)
+            it.copy(text = text)
+        }
+        val withCheckpoint = if (checkpoint == null) current else
+            "$current\n\n[Last retained stream checkpoint from an earlier app run]\n$checkpoint"
+        return appendPreviousDiagnosticSnapshot(withCheckpoint, previous)
+    }
 
     suspend fun sanitizedDebugLogText(): String = withContext(Dispatchers.IO) { debugLogText() }
+
+    suspend fun readableDebugLogText(): String = withContext(Dispatchers.IO) { debugLogText(readableOnly = true) }
+
+    suspend fun saveReadableDebugLog(uri: Uri) = withContext(Dispatchers.IO) {
+        // The system file picker can recreate the caller; generate the text after it returns.
+        val text = debugLogText(readableOnly = true)
+        check(text.isNotBlank()) { "No diagnostics to save" }
+        val resolver = getApplication<Application>().contentResolver
+        resolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use { it.write(text) }
+            ?: error("Could not open log file")
+    }
 
     private suspend fun bugReportLogAttachment(): AndroidBugReportAttachment = withContext(Dispatchers.IO) {
         AndroidBugReportAttachment(
@@ -5306,8 +5393,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             val queue = queueRequest.await()
             val mapping = mappingRequest.await().orEmpty()
             val regions = regionsRequest.await().orEmpty().ifEmpty { cachedRegions }
-            val options = printedWasteZoneOptions(queue, mapping, regions, emptyMap(), queue?.nowEpochMs() ?: 0L)
-            val routes = options.mapNotNull { it.routingUrl }.distinct()
+            val routes = printedWasteZoneOptions(queue, mapping, regions, emptyMap(), queue?.nowEpochMs() ?: 0L)
+                .flatMap { it.routingCandidates }.distinct()
             val pings = printedWasteRepository.pingRegions(routes.map { StreamRegion(name = it, url = it) })
                 .associate { it.url to it.pingMs }
 
@@ -5319,9 +5406,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
 
-            if (options.isEmpty()) {
-                recordDebugEvent("queue", "PrintedWaste returned no NVIDIA servers, using default routing")
-                launchWithPrintedWaste(null)
+            val options = printedWasteZoneOptions(queue, mapping, regions, pings, queue?.nowEpochMs() ?: 0L)
+            if (options.none { it.routingUrl != null }) {
+                useDefaultForPrintedWasteMaintenance()
             } else {
                 recordDebugEvent("queue", "PrintedWaste queue loaded zones=${options.size} usable=${options.count { it.routingUrl != null }}")
                 _state.update {
@@ -5605,8 +5692,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (isAbandonedQueueError(e)) {
-                    recordDebugEvent("queue", "Poll #$pollCount ended because the provider abandoned the queue request")
+                if (shouldStopGfnQueuePolling(e)) {
+                    recordDebugEvent("queue", "Poll #$pollCount stopped after provider rejection: ${e.debugMessage()}")
                     throw e
                 }
                 recordDebugEvent("queue", "Poll #$pollCount failed on ${hostForDebug(pollTarget)}: ${e.message}. Retrying the same host in 2 seconds...")
@@ -5710,7 +5797,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun normalizeLaunchError(error: Throwable, gameTitle: String? = null): String =
-        normalizeLaunchErrorMessage(error, gameTitle)
+        gfnQueueUnavailableMessage(error)?.let { getApplication<Application>().getString(it) }
+            ?: normalizeLaunchErrorMessage(error, gameTitle)
 
     private fun AuthSession.toSavedAccount(): SavedAccount =
         SavedAccount(

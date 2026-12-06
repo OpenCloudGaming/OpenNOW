@@ -19,6 +19,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -30,9 +31,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.LocalSpaceUiPresentation
 import com.opencloudgaming.opennow.rememberSpaceInteraction
@@ -187,6 +190,7 @@ internal fun ControlSliderRow(
     onChangePreview: ((Float) -> Unit)? = null,
     style: ControlRowStyle = controlRowStyle(),
     enabled: Boolean = true,
+    sliderLayoutDirection: LayoutDirection = LocalLayoutDirection.current,
 ) {
     var local by remember(value) { mutableFloatStateOf(value) }
     var descriptionExpanded by remember(label) { mutableStateOf(false) }
@@ -249,25 +253,27 @@ internal fun ControlSliderRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Slider(
-                enabled = enabled,
-                modifier = Modifier
-                    .onFocusChanged { focused = style.focusable && it.isFocused }
-                    .onPreviewKeyEvent {
-                        enabled && handleSliderDpadInput(it, local, min, max, step, focusManager) { next ->
-                            local = quantize(next)
-                            onChange(local)
-                        }
+            CompositionLocalProvider(LocalLayoutDirection provides sliderLayoutDirection) {
+                Slider(
+                    enabled = enabled,
+                    modifier = Modifier
+                        .onFocusChanged { focused = style.focusable && it.isFocused }
+                        .onPreviewKeyEvent {
+                            enabled && handleSliderDpadInput(it, local, min, max, step, focusManager) { next ->
+                                local = quantize(next)
+                                onChange(local)
+                            }
+                        },
+                    interactionSource = hoverInteraction,
+                    value = local,
+                    onValueChange = {
+                        local = quantize(it)
+                        onChangePreview?.invoke(local)
                     },
-                interactionSource = hoverInteraction,
-                value = local,
-                onValueChange = {
-                    local = quantize(it)
-                    onChangePreview?.invoke(local)
-                },
-                onValueChangeFinished = { onChange(local) },
-                valueRange = min..max,
-            )
+                    onValueChangeFinished = { onChange(local) },
+                    valueRange = min..max,
+                )
+            }
             descriptionProvider?.invoke(local)?.let { description ->
                 Spacer(Modifier.height(2.dp))
                 Text(

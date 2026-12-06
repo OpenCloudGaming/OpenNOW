@@ -2025,14 +2025,14 @@
                 "signalingUrl": {
                     "type": "string"
                 },
-                "nativeTransportRequired": {
-                    "type": "boolean"
-                },
                 "rtspsEndpoints": {
                     "type": "array",
                     "items": {
                         "type": "string"
                     }
+                },
+                "nativeTransportRequired": {
+                    "type": "boolean"
                 },
                 "gpuType": {
                     "anyOf": [
@@ -2700,6 +2700,9 @@
                 "opacity": {
                     "type": "number"
                 },
+                "buttonBackgroundOpacity": {
+                    "type": "number"
+                },
                 "scale": {
                     "type": "number"
                 },
@@ -2919,12 +2922,35 @@
                 },
                 "layoutIndex": {
                     "type": "integer"
+                },
+                "relativePosition": {
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/TouchOffset"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [
                 "id",
                 "actionId"
             ],
+            "additionalProperties": true
+        },
+        "TouchOffset": {
+            "type": "object",
+            "properties": {
+                "x": {
+                    "type": "number"
+                },
+                "y": {
+                    "type": "number"
+                }
+            },
+            "required": [],
             "additionalProperties": true
         },
         "TouchExtraButtonCombo": {
@@ -2963,19 +2989,6 @@
                             "LeftAndRightTriggers"
                         ]
                     }
-                }
-            },
-            "required": [],
-            "additionalProperties": true
-        },
-        "TouchOffset": {
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number"
-                },
-                "y": {
-                    "type": "number"
                 }
             },
             "required": [],

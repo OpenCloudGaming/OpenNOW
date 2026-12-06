@@ -41,6 +41,21 @@ class SettingsPersistenceTest {
     }
 
     @Test
+    fun touchControlsShortcutAndButtonBackgroundOpacityKeepExistingDefaultsAndPersist() {
+        val old = OpenNowJson.decodeFromString<AppSettings>("{}")
+        assertFalse(StreamStatusItem.TouchControls.enabledIn(old))
+        assertEquals(1f, old.androidTouch.buttonBackgroundOpacity, 0f)
+
+        val saved = StreamStatusItem.TouchControls.setEnabled(old, true).copy(
+            androidTouch = old.androidTouch.copy(buttonBackgroundOpacity = 0.25f),
+        )
+        val restored = OpenNowJson.decodeFromString<AppSettings>(OpenNowJson.encodeToString(saved))
+            .normalizedForAndroid()
+        assertTrue(StreamStatusItem.TouchControls.enabledIn(restored))
+        assertEquals(0.25f, restored.androidTouch.buttonBackgroundOpacity, 0f)
+    }
+
+    @Test
     fun `system wallpaper normalization disables OpenNOW backgrounds`() {
         val normalized = AppSettings(
             nerdCatalogBackground = true,

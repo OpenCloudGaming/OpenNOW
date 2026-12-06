@@ -39,7 +39,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -87,9 +86,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.IntOffset
-import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -144,6 +142,8 @@ internal fun StreamScreen(
     var streamGuideOpen by remember(session?.sessionId) { mutableStateOf(false) }
     var streamGuideStep by remember(session?.sessionId) { mutableStateOf(StreamGuideStep.OpenControls) }
     var statsVisible by remember(state.settings.showStatsOnLaunch) { mutableStateOf(state.settings.showStatsOnLaunch) }
+    val touchControlsShortcutEnabled = StreamStatusItem.TouchControls.enabledIn(state.settings)
+    var touchControlsHidden by remember(session?.sessionId, statsVisible, touchControlsShortcutEnabled) { mutableStateOf(false) }
     var streamStats by remember { mutableStateOf(StreamRuntimeStats()) }
     var networkNotice by remember(session?.sessionId) { mutableStateOf<StreamNetworkWarning?>(null) }
     var networkNoticeSequence by remember(session?.sessionId) { mutableIntStateOf(0) }
@@ -218,6 +218,9 @@ internal fun StreamScreen(
         physicalMouseConnected = physicalMouseConnected,
         allowWithPhysicalMouse = showTouchControlsWithPhysicalMouse || keyboardModeEnabled,
     ) && !nativeTouchActive && (!nativeTouchProvisionedForSession || keyboardModeEnabled)
+    val touchOverlayVisible = touchControlsVisible && (!touchControlsHidden || touchLayoutEditing)
+    val touchControlsShortcutAvailable = touchControlsShortcutEnabled && touchControlsVisible
+    // Hiding the overlay releases its inputs while keeping the virtual gamepad connected.
     val virtualGamepadVisible = touchControlsVisible && !keyboardModeEnabled
     val touchMouseActive = touchMouseEnabledForStream(
         touch = state.settings.androidTouch,
@@ -595,9 +598,9 @@ internal fun StreamScreen(
     // StreamScreen owns the effective controller/mouse modes even when TouchOverlay is absent.
     // Re-sync on every session so closeTransport(clearInputState=false) cannot carry stale virtual
     // controller presence into a Finger Mouse-only session.
-    LaunchedEffect(client, session?.sessionId, touchControlsVisible, virtualGamepadVisible) {
+    LaunchedEffect(client, session?.sessionId, touchOverlayVisible, virtualGamepadVisible) {
         client.setVirtualControllerVisible(virtualGamepadVisible)
-        NativeStreamInputRouter.setTouchControllerVisible(touchControlsVisible)
+        NativeStreamInputRouter.setTouchControllerVisible(touchOverlayVisible)
     }
 
     LaunchedEffect(streamReady, state.settings.androidStreamGuideDismissed, session?.sessionId) {
@@ -731,8 +734,11 @@ internal fun StreamScreen(
 
     // Also gated on nativeTouchActive: dispatchTouch would take the native branch first anyway, but
     // leaving two input modes both flagged "enabled" is how they end up fighting later.
-    LaunchedEffect(touchMouseActive, keyboardModeEnabled) {
-        NativeStreamInputRouter.setTouchMouseButtonsEnabled(!keyboardModeEnabled)
+    val fingerDirectClickEnabled = touchMouseActive && directClickEnabled
+    LaunchedEffect(touchMouseActive, keyboardModeEnabled, fingerDirectClickEnabled) {
+        // Suppress relative touchpad clicks behind the keyboard overlay. An explicit Direct click
+        // selection still needs to send a mouse press from the stream background.
+        NativeStreamInputRouter.setTouchMouseButtonsEnabled(!keyboardModeEnabled || fingerDirectClickEnabled)
         NativeStreamInputRouter.setTouchMouseEnabled(touchMouseActive)
         client.setTouchMouseEnabled(touchMouseActive)
     }
@@ -749,7 +755,6 @@ internal fun StreamScreen(
         )
     }
     val nativeTouchRoutingEnabled = streamReady && touchInputEnabled && nativeTouchActive
-    val fingerDirectClickEnabled = touchMouseActive && state.settings.androidTouch.mouseDirectClick && !keyboardModeEnabled
     LaunchedEffect(
         session?.sessionId,
         streamReady,
@@ -964,9 +969,13 @@ internal fun StreamScreen(
                     serverLocation = session.reportedServerZone(),
                     keyboardButtonEnabled = !state.settings.hideStreamButtons,
                     onKeyboardOpen = openStreamKeyboard,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .offset { IntOffset(statusX.roundToInt(), statusY.roundToInt()) }
+                    touchControlsHidden = touchControlsHidden,
+                    onTouchControlsToggle = if (touchControlsShortcutAvailable) {
+                        { touchControlsHidden = !touchControlsHidden }
+                    } else null,
+                    touchControlsToggleEnabled = !streamOverlayOpen,
+                    modifier = streamStatusBarPlacement(statusX, statusY)
+                        .then(if (touchControlsShortcutAvailable && !streamOverlayOpen) Modifier.zIndex(1f) else Modifier)
                         .onSizeChanged { statusPillSize = it }
                         .then(if (statusBarDragging) Modifier.pointerInput(
                             state.settings.streamStatsCustomX,
@@ -1013,7 +1022,7 @@ internal fun StreamScreen(
             MobileGyroscopeAim(
                 client = client,
                 settings = touchSettings,
-                active = streamReady && touchControlsVisible && !streamOverlayOpen && !keyboardModeEnabled,
+                active = streamReady && touchOverlayVisible && !streamOverlayOpen && !keyboardModeEnabled,
             )
             networkNotice?.let { notice ->
                 StreamNetworkQualityNotice(
@@ -1023,7 +1032,7 @@ internal fun StreamScreen(
                         .padding(top = (topNoticePadding + if (recordingPhase == StreamRecorderPhase.Recording) 42 else 0).dp),
                 )
             }
-            if (touchControlsVisible) {
+            if (touchOverlayVisible) {
                 StreamTouchLayoutOverlay(
                     client = client,
                     mouseOutput = remember(client) { NativeTouchMouseOutput(client) },
@@ -1242,19 +1251,14 @@ internal fun StreamScreen(
                             streamStatsCustomY = null,
                         ))
                     },
-                    onStatsMetricsChange = { metrics ->
-                        viewModel.updateSettings(state.settings.copy(streamStatsMetrics = metrics))
+                    onStatusBarItemChange = { item, enabled ->
+                        viewModel.updateSettings(item.setEnabled(state.settings, enabled))
                     },
                     onStatsBackgroundEnabledChange = { enabled ->
                         viewModel.updateSettings(state.settings.copy(streamStatsBackgroundEnabled = enabled))
                     },
                     onStatsBackgroundOpacityChange = { opacity ->
                         viewModel.updateSettings(state.settings.copy(streamStatsBackgroundOpacity = opacity))
-                    },
-                    onKeyboardButtonToggle = {
-                        viewModel.updateSettings(
-                            state.settings.copy(hideStreamButtons = !state.settings.hideStreamButtons),
-                        )
                     },
                     onVibrationToggle = {
                         viewModel.updateSettings(state.settings.copy(vibrationEnabled = !state.settings.vibrationEnabled))
@@ -1317,6 +1321,7 @@ internal fun StreamScreen(
                         exitConfirmOpen = true
                     },
                     onKeyboardModeToggle = { enabled ->
+                        touchControlsHidden = false
                         val selectingGamepad = !enabled && !nativeTouchProvisionedForSession
                         if (selectingGamepad) {
                             // Explicitly choosing the gamepad must restore its buttons and sticks
@@ -1340,6 +1345,7 @@ internal fun StreamScreen(
                         )
                     },
                     onTouchControlsToggle = {
+                        touchControlsHidden = false
                         when {
                             nativeTouchProvisionedForSession && !keyboardModeEnabled -> {
                                 Toast.makeText(
@@ -1464,7 +1470,8 @@ internal fun StreamScreen(
                     touchSettings = touchSettings,
                     gameLayouts = if (gameLayoutKey == null || tvProfile) null else ({
                         key(gameLayoutKey) {
-                            GameTouchLayoutPicker(gameLayoutKey, game.title, gameLayouts, viewModel)
+                            GameTouchLayoutPicker(gameLayoutKey, game.title, gameLayouts, touchSettings,
+                                keyboardModeEnabled, viewModel)
                         }
                     }),
                     onClose = {

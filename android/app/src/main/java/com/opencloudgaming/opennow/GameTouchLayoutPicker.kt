@@ -1,6 +1,9 @@
 package com.opencloudgaming.opennow
 
+import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -20,10 +23,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -34,6 +39,8 @@ internal fun GameTouchLayoutPicker(
     gameKey: String,
     gameTitle: String?,
     layouts: GameTouchLayouts?,
+    touchSettings: AndroidTouchSettings,
+    keyboardOverlayActive: Boolean,
     viewModel: OpenNowViewModel,
 ) {
     GameTouchLayoutPicker(
@@ -42,6 +49,8 @@ internal fun GameTouchLayoutPicker(
         onSelect = { viewModel.selectGameTouchLayout(gameKey, it) },
         onCreate = { viewModel.createGameTouchLayout(gameKey, it) },
         onDelete = { viewModel.deleteGameTouchLayout(gameKey, it) },
+        onAdd = { name, controls -> viewModel.addGameTouchLayout(gameKey, name, controls) },
+        hudBase = touchSettings.takeIf { keyboardOverlayActive },
     )
 }
 
@@ -52,11 +61,16 @@ internal fun GameTouchLayoutPicker(
     onSelect: (String?) -> Unit,
     onCreate: (String) -> Unit,
     onDelete: (String) -> Unit,
+    onAdd: ((String, AndroidTouchSettings) -> Unit)? = null,
+    hudBase: AndroidTouchSettings? = null,
 ) {
+    val context = LocalContext.current
     var open by rememberSaveable { mutableStateOf(false) }
     var creating by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
     var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var importing by rememberSaveable { mutableStateOf(false) }
+    var generating by rememberSaveable { mutableStateOf(false) }
     val selected = layouts.selected
     val defaultName = stringResource(R.string.game_touch_layout_default)
     ControlNavigationRow(
@@ -106,6 +120,23 @@ internal fun GameTouchLayoutPicker(
                 TextButton(onClick = { creating = false }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
+        importing && onAdd != null -> ImportGameTouchLayoutDialog(
+            onDismiss = { importing = false },
+            onImport = { preset ->
+                onAdd(preset.name, preset.controls)
+                importing = false
+                open = false
+            },
+        )
+        generating && onAdd != null && hudBase != null && gameTouchHudGeneratorSupported() -> GameTouchHudDialog(
+            gameTitle = gameTitle.orEmpty(),
+            onDismiss = { generating = false },
+            onSave = { layoutName, buttons ->
+                onAdd(layoutName, hudBase.withGeneratedHud(buttons))
+                generating = false
+                open = false
+            },
+        )
         open -> AlertDialog(
             onDismissRequest = { open = false },
             title = { Text(stringResource(R.string.game_touch_layouts)) },
@@ -128,10 +159,38 @@ internal fun GameTouchLayoutPicker(
                             }
                         }
                     }
-                    if (selected != null) {
-                        TextButton(onClick = { deletingId = selected.id }) {
-                            Text(stringResource(R.string.game_touch_layout_delete_selected))
+                    FlowRow {
+                        if (onAdd != null) {
+                            TextButton(onClick = { importing = true }) {
+                                Text(stringResource(R.string.game_touch_layout_import))
+                            }
+                            if (gameTouchHudGeneratorSupported()) {
+                                TextButton(onClick = { generating = true }, enabled = hudBase != null) {
+                                    Text(stringResource(R.string.game_touch_layout_generate))
+                                }
+                            }
                         }
+                        if (selected != null) {
+                            if (onAdd != null) TextButton(onClick = {
+                                val code = selected.shareCode()
+                                if (code.length <= MAX_TOUCH_PRESET_CODE) {
+                                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                                        .putExtra(Intent.EXTRA_TEXT, code)
+                                    context.startActivity(Intent.createChooser(send, null))
+                                } else {
+                                    Toast.makeText(context, R.string.game_touch_layout_share_too_large, Toast.LENGTH_LONG).show()
+                                }
+                            }) {
+                                Text(stringResource(R.string.game_touch_layout_share))
+                            }
+                            TextButton(onClick = { deletingId = selected.id }) {
+                                Text(stringResource(R.string.game_touch_layout_delete_selected))
+                            }
+                        }
+                    }
+                    if (onAdd != null && gameTouchHudGeneratorSupported() && hudBase == null) {
+                        Text(stringResource(R.string.game_touch_layout_generate_keyboard_hint),
+                            style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },
@@ -145,6 +204,39 @@ internal fun GameTouchLayoutPicker(
             },
         )
     }
+}
+
+@Composable
+private fun ImportGameTouchLayoutDialog(onDismiss: () -> Unit, onImport: (TouchControlPreset) -> Unit) {
+    var code by remember { mutableStateOf("") }
+    var invalid by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.game_touch_layout_import)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(stringResource(R.string.game_touch_layout_import_hint))
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = { code = it.take(MAX_TOUCH_PRESET_CODE + 1); invalid = false },
+                    label = { Text(stringResource(R.string.touch_preset_code)) },
+                    isError = invalid,
+                    supportingText = if (invalid) ({ Text(stringResource(R.string.touch_preset_invalid)) }) else null,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = code.isNotBlank(), onClick = {
+                val preset = importTouchPreset(code)
+                if (preset != null) onImport(preset) else invalid = true
+            }) { Text(stringResource(R.string.game_touch_layout_import)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
 }
 
 @Composable

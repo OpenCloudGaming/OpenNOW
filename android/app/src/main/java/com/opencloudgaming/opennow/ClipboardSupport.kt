@@ -13,7 +13,7 @@ internal const val MAX_LOG_CLIPBOARD_CHARS = 96_000
 /**
  * Android sends clipboard contents through Binder. Keep log copies comfortably below the
  * transaction limit while preserving both the report header and the newest diagnostic tail.
- * Export logs remains the lossless path.
+ * Export logs keeps the entire readable report.
  */
 internal fun boundedLogClipboardText(
     value: String,

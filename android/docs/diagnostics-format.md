@@ -1,8 +1,9 @@
 # Android diagnostics format 2
 
-Exports contain a readable report followed by a JSON document between lines containing
-`<parser>` and `</parser>`. JSON is data, not executable code. A previous app run may follow
-with its own block; the first block is always the current run.
+The phone's Export logs and Copy logs actions produce readable text with API request summaries.
+Bug-report attachments and QR uploads include the readable report and full JSON between lines
+containing `<parser>` and `</parser>`. A previous app run may follow with its own block. The
+first JSON block contains the current run.
 
 ```python
 import json
@@ -112,9 +113,13 @@ routine input/debug events is disabled in release builds. Repeated haptics adver
 logged only when state changes or an explicit advertisement is requested.
 
 CPU sampling and stream health checks retain their existing cadence. Only the readable CPU summary
-is aggregated; original samples remain in the parser. Periodic compressed history writes run every 30 seconds during streaming and
-every five minutes while idle, with an immediate snapshot on active/idle transitions. A hard
-process death can therefore lose the most recent periodic interval.
+is aggregated. The full parser retains the original samples. Compressed history writes run
+every 30 seconds during streaming and every five minutes while idle, with an immediate snapshot
+on active/idle transitions. Separately, a small stream checkpoint checks for changes every two
+seconds during launch, playback and recovery. It reuses existing media samples, launch messages,
+and decoder events, then atomically replaces the prior checkpoint off the UI thread. The next app
+run includes the latest complete checkpoint with its own capture time. Process death can still
+occur between writes or while a write is pending. Compare that timestamp with the OS exit.
 
 The last measured stream is also saved separately when it ends. A later queue or launch can clear
 the current session's sample ring without erasing that stream's bounded samples, score, settings,

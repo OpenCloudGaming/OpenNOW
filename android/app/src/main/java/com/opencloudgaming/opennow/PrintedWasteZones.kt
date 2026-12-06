@@ -28,21 +28,21 @@ private fun printedWasteLocationKey(value: String): String =
     value.trim().lowercase(Locale.US).replace(PROVIDER_REGION_SUFFIX, "")
 
 /** Route a chosen location through CloudMatch's advertised regional front door. */
-internal fun printedWasteRegionalUrl(
+internal fun printedWasteRegionalUrls(
     zoneId: String,
     mapping: Map<String, PrintedWasteServerMappingEntry>,
     regions: List<StreamRegion>,
-): String? {
-    if (!isStandardPrintedWasteZone(zoneId)) return null
-    val title = mapping[zoneId]?.title?.trim()?.takeIf(String::isNotEmpty) ?: return null
+): List<String> {
+    if (!isStandardPrintedWasteZone(zoneId)) return emptyList()
+    val title = mapping[zoneId]?.title?.trim()?.takeIf(String::isNotEmpty) ?: return emptyList()
     val location = printedWasteLocationKey(if (title.equals("Mumbai", ignoreCase = true)) "India" else title)
-    return regions.firstNotNullOfOrNull { region ->
-        if (printedWasteLocationKey(region.name) != location) return@firstNotNullOfOrNull null
-        val url = region.url.toHttpUrlOrNull() ?: return@firstNotNullOfOrNull null
+    return regions.mapNotNull { region ->
+        if (printedWasteLocationKey(region.name) != location) return@mapNotNull null
+        val url = region.url.toHttpUrlOrNull() ?: return@mapNotNull null
         val host = url.host.lowercase(Locale.US)
         if (url.scheme != "https" || url.port != 443 || url.encodedPath != "/" ||
             url.query != null || url.fragment != null || host.startsWith("np-") ||
-            !host.endsWith(".cloudmatchbeta.nvidiagrid.net")) return@firstNotNullOfOrNull null
+            !host.endsWith(".cloudmatchbeta.nvidiagrid.net")) return@mapNotNull null
         "https://$host/"
     }
 }
@@ -168,6 +168,7 @@ internal data class PrintedWasteZoneOption(
     val routingUrl: String?,
     val pingMs: Long?,
     val unavailableReason: PrintedWasteUnavailableReason? = null,
+    val routingCandidates: List<String> = emptyList(),
 )
 
 internal fun printedWasteZoneOptions(
@@ -181,13 +182,20 @@ internal fun printedWasteZoneOptions(
     return (zones.keys + mapping.keys).filter(::isStandardPrintedWasteZone).map { zoneId ->
         val zone = zones[zoneId]
         val queueReason = printedWasteQueueUnavailableReason(zone, mapping[zoneId], queueTimeMs)
-        val url = if (queueReason == null) printedWasteRegionalUrl(zoneId, mapping, regions) else null
+        val candidates = if (queueReason == null) printedWasteRegionalUrls(zoneId, mapping, regions) else emptyList()
+        val url = candidates.firstOrNull { it !in pings || pings[it] != null }
+        val reason = queueReason ?: when {
+            candidates.isEmpty() -> PrintedWasteUnavailableReason.MissingRegionalRoute
+            url == null -> PrintedWasteUnavailableReason.UnreachableRegionalRoute
+            else -> null
+        }
         PrintedWasteZoneOption(
             zoneId = zoneId,
             zone = zone,
             routingUrl = url,
             pingMs = url?.let(pings::get),
-            unavailableReason = if (url == null) queueReason ?: PrintedWasteUnavailableReason.MissingRegionalRoute else null,
+            unavailableReason = reason,
+            routingCandidates = candidates,
         )
     }
 }

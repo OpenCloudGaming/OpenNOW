@@ -795,6 +795,29 @@ class SpaceUiInstrumentedTest {
         compose.runOnIdle { assertEquals(1, defaultLaunches) }
     }
 
+    @Test fun queuePickerRequestsAutomaticDefaultOnlyAfterLoadingEndsWithNoUsableServers() {
+        var loading by mutableStateOf(true)
+        var fallbackRequests = 0
+        compose.setContent {
+            SpaceUiTheme {
+                PrintedWasteSelectorContent(
+                    state = OpenNowUiState(printedWasteLoading = loading),
+                    game = games.first(),
+                    onDismiss = {},
+                    onRetry = {},
+                    onLaunch = {},
+                    onSettingsChange = {},
+                    onUnavailable = { fallbackRequests++ },
+                )
+            }
+        }
+        compose.runOnIdle {
+            assertEquals(0, fallbackRequests)
+            loading = false
+        }
+        compose.runOnIdle { assertEquals(1, fallbackRequests) }
+    }
+
     @Test fun settingsActionsUseFullWidthConsoleRows() {
         compose.setContent {
             SpaceUiTheme {

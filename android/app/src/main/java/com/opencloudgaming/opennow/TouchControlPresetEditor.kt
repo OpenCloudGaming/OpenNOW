@@ -58,7 +58,13 @@ internal fun TouchControlPresetEditor(
                     }
                 }
                 Text(stringResource(R.string.touch_themes), style = MaterialTheme.typography.titleSmall)
-                TouchControllerSkinPreview(touch.touchControllerStyle, touch.touchSkinTint, touch.opacity, touch.touchButtonLabels)
+                TouchControllerSkinPreview(
+                    style = touch.touchControllerStyle,
+                    tint = touch.touchSkinTint,
+                    opacity = touch.opacity,
+                    buttonBackgroundOpacity = touch.buttonBackgroundOpacity,
+                    showLabels = touch.touchButtonLabels,
+                )
                 TouchTheme.entries.forEach { theme ->
                     OutlinedButton(onClick = { onTouchChange(theme.apply(touch)); notice = applied }, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(theme.titleRes))

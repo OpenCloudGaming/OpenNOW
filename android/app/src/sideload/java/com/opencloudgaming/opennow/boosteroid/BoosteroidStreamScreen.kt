@@ -262,7 +262,8 @@ internal fun BoosteroidStreamScreen(
                         }
                         TextButton(onClick = model::stop) { Text(stringResource(R.string.boosteroid_end_session)) }
                     }
-                    if (!tv) GameTouchLayoutPicker(gameKey, launch.title, gameLayouts, viewModel)
+                    if (!tv) GameTouchLayoutPicker(gameKey, launch.title, gameLayouts, touchSettings,
+                        touchSettings.keyboardModeEnabled, viewModel)
                 }
             }
         }

@@ -1184,18 +1184,19 @@ class NativeStreamClient(
         // Compose. Consuming them here makes queue/desktop UI look completely unresponsive.
         val inputReady = hasReadyInputChannel()
         val controllerInput = event.isControllerInputDevice()
+        val controllerKeyCode = GamepadButtonMapping.resolveKeyCode(event.keyCode, event.scanCode, controllerInput)
         val receivedAtMs = SystemClock.uptimeMillis()
         if (!inputReady) {
-            if (controllerInput) recordControllerKey(event, receivedAtMs, ready = false, routed = false, handled = false)
+            if (controllerInput) recordControllerKey(event, controllerKeyCode, receivedAtMs, ready = false, routed = false, handled = false)
             return false
         }
-        if (NativeStreamInputRouter.shouldRouteKeyAsGamepad(controllerInput, event.keyCode)) {
-            val handled = dispatchGamepadKey(event)
-            recordControllerKey(event, receivedAtMs, ready = true, routed = true, handled = handled)
+        if (NativeStreamInputRouter.shouldRouteKeyAsGamepad(controllerInput, controllerKeyCode)) {
+            val handled = dispatchGamepadKey(event, controllerKeyCode)
+            recordControllerKey(event, controllerKeyCode, receivedAtMs, ready = true, routed = true, handled = handled)
             if (handled) return true
         } else if (controllerInput) {
             val consume = NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(controllerInput, event.keyCode)
-            recordControllerKey(event, receivedAtMs, ready = true, routed = false, handled = consume)
+            recordControllerKey(event, controllerKeyCode, receivedAtMs, ready = true, routed = false, handled = consume)
             if (consume) return true
         }
         val hardwareKeyboard = event.isHardwareKeyboardSource()
@@ -4275,15 +4276,22 @@ class NativeStreamClient(
         return sent
     }
 
-    private fun recordControllerKey(event: KeyEvent, receivedAtMs: Long, ready: Boolean, routed: Boolean, handled: Boolean) {
+    private fun recordControllerKey(
+        event: KeyEvent,
+        controllerKeyCode: Int,
+        receivedAtMs: Long,
+        ready: Boolean,
+        routed: Boolean,
+        handled: Boolean,
+    ) {
         if (event.repeatCount != 0) return
         NativeInputDiagnostics.controllerSample(
             key = "controller.raw-key.${event.deviceId}.${event.keyCode}.${event.scanCode}.${event.action}.$ready.$routed.$handled",
             history = true,
         ) {
-            val baseMask = GamepadButtonMapping.maskForKeyCode(event.keyCode, controllerActivation = true)
+            val baseMask = GamepadButtonMapping.maskForKeyCode(controllerKeyCode, controllerActivation = true)
             val mappedMask = baseMask?.let(physicalInputSettings::buttonMask)
-            val trigger = when (event.keyCode) {
+            val trigger = when (controllerKeyCode) {
                 KeyEvent.KEYCODE_BUTTON_L2 -> "left"
                 KeyEvent.KEYCODE_BUTTON_R2 -> "right"
                 else -> "none"
@@ -4303,14 +4311,11 @@ class NativeStreamClient(
         }
     }
 
-    private fun dispatchGamepadKey(event: KeyEvent): Boolean {
+    private fun dispatchGamepadKey(event: KeyEvent, keyCode: Int): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val pressed = event.action == KeyEvent.ACTION_DOWN
-        val controllerInputDevice = event.isControllerInputDevice()
-        val mask = GamepadButtonMapping.maskForKeyCode(
-            event.keyCode,
-            controllerActivation = controllerInputDevice,
-        )?.let(physicalInputSettings::buttonMask)
+        val mask = GamepadButtonMapping.maskForKeyCode(keyCode, controllerActivation = true)
+            ?.let(physicalInputSettings::buttonMask)
         if (mask != null) {
             activeControllerId = controllerIdFor(event)
             if (!physicalControllerActive) {
@@ -4333,7 +4338,7 @@ class NativeStreamClient(
             }
             return sent
         }
-        when (event.keyCode) {
+        when (keyCode) {
             KeyEvent.KEYCODE_BUTTON_L2 -> {
                 activeControllerId = controllerIdFor(event)
                 if (!physicalControllerActive) {

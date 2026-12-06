@@ -29,6 +29,9 @@ internal class DiagnosticStreamHistory(private val capacity: Int = DIAGNOSTIC_ST
 
     @Synchronized
     fun capture() = DiagnosticStreamSnapshot(samples.toList(), totalSamples, capacity)
+
+    @Synchronized
+    fun recentSamples(limit: Int): List<DiagnosticStreamSample> = samples.takeLast(limit)
 }
 
 internal fun StreamRuntimeStats.finiteDiagnosticValues(): StreamRuntimeStats = copy(

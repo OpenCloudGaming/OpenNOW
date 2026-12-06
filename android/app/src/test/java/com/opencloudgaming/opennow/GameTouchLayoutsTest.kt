@@ -61,11 +61,11 @@ class GameTouchLayoutsTest {
                 .withOffset("${button.positionKey()}_portrait", 10f, 20f)
                 .withButtonAppearance(button.appearanceKey(), TouchButtonAppearance(label = "Custom"))
         }
-        val global = edited.androidTouch.copy(keyboardModeEnabled = true, mouseButtonDragEnabled = false)
+        val global = edited.androidTouch.copy(keyboardModeEnabled = true, mouseButtonDragEnabled = true)
         val settings = edited.copy(androidTouch = global)
         val active = settings.touchSettingsFor(settings.gameTouchLayouts.getValue(firstKey).selected)
         assertEquals(true, active.keyboardModeEnabled)
-        assertEquals(false, active.mouseButtonDragEnabled)
+        assertEquals(true, active.mouseButtonDragEnabled)
         assertEquals("Custom", active.buttonAppearances[button.appearanceKey()]?.label)
         assertEquals(TouchOffset(10f, 20f), active.getOffset("${button.positionKey()}_portrait"))
         assertEquals(true, active.keyboardButtons.any { it.id == button.id })
@@ -76,5 +76,50 @@ class GameTouchLayoutsTest {
         val restored = loadAndroidSettings("""{"androidTouch":{"opacity":0.4}}""", playStoreRelease = false)
         assertEquals(0.4f, restored.touchSettingsFor(restored.gameTouchLayouts[firstKey]?.selected).opacity)
         assertEquals(emptyMap<String, GameTouchLayouts>(), restored.gameTouchLayouts)
+    }
+
+    @Test fun aSharedLayoutKeepsItsButtonsAndPositionsWhenImportedForAnotherGame() {
+        val source = AppSettings(androidTouch = AndroidTouchSettings(mouseButtonDragEnabled = true))
+            .createGameTouchLayout(firstKey, "Menus")
+        val layout = source.gameTouchLayouts.getValue(firstKey).selected!!
+        val edited = source.updateTouchLayout(firstKey, layout.id) {
+            it.withGeneratedHud(listOf(GeneratedHudButton("Jump", "space", 0.85f, 0.65f)))
+        }
+        val shared = edited.gameTouchLayouts.getValue(firstKey).selected!!
+        val imported = importTouchPreset(shared.shareCode())!!
+        val settings = edited.addGameTouchLayout(secondKey, imported.name, imported.controls)
+        val saved = settings.gameTouchLayouts.getValue(secondKey).selected!!
+
+        assertNotEquals(shared.id, saved.id)
+        assertEquals(shared, settings.gameTouchLayouts.getValue(firstKey).selected)
+        assertEquals("Menus", saved.name)
+        assertEquals(shared.controls.keyboardButtons, saved.controls.keyboardButtons)
+        assertEquals(shared.controls.buttonAppearances, saved.controls.buttonAppearances)
+        assertEquals(false, imported.controls.mouseButtonDragEnabled)
+        assertEquals(true, settings.touchSettingsFor(saved).mouseButtonDragEnabled)
+        val restored = decodeSettingsBackup(encodeSettingsBackup(settings).inputStream())
+        assertEquals(settings.gameTouchLayouts, restored.gameTouchLayouts)
+    }
+
+    @Test fun generatedHudRejectsInvalidBindingsAndUsesEditableScaledPositions() {
+        val hud = parseGeneratedHud("""
+            [
+              {"label":"Jump","actionId":"space","x":0.75,"y":0.5},
+              {"label":"Duplicate","actionId":"letter_a","x":0.75,"y":0.5},
+              {"label":"Bad binding","actionId":"launch_program","x":0.1,"y":0.1},
+              {"label":"Out of bounds","actionId":"letter_b","x":1.1,"y":0.3}
+            ]
+        """.trimIndent())
+        val buttons = AndroidTouchSettings().withGeneratedHud(hud).normalizedTouchControls().keyboardButtons
+        val button = buttons.single()
+        assertEquals("space", button.actionId)
+        assertEquals(TouchOffset(0.75f, 0.5f), button.relativePosition)
+        assertEquals(TouchOffset(-200f, -200f), keyboardButtonViewportOffset(
+            button.layoutIndex, 50f, 48f, 848f, 448f, relativePosition = button.relativePosition,
+        ))
+        val edited = TouchOffset(-7f, -80f)
+        assertEquals(edited, keyboardButtonViewportOffset(
+            button.layoutIndex, 50f, 48f, 848f, 448f, storedOffset = edited, relativePosition = button.relativePosition,
+        ))
     }
 }

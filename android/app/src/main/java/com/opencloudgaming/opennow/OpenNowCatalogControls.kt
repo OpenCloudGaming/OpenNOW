@@ -513,13 +513,15 @@ internal fun PrintedWasteSelector(
     modifier: Modifier = Modifier,
 ) {
     PrintedWasteSelectorContent(state, game, viewModel::dismissPrintedWasteSelector,
-        viewModel::refreshPrintedWasteQueues, viewModel::launchWithPrintedWaste, viewModel::updateSettings, modifier)
+        viewModel::refreshPrintedWasteQueues, viewModel::launchWithPrintedWaste, viewModel::updateSettings, modifier,
+        onUnavailable = { viewModel.onPrintedWasteOptionsExpired(game) })
 }
 
 @Composable
 internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, onDismiss: () -> Unit,
     onRetry: () -> Unit, onLaunch: (String?) -> Unit, onSettingsChange: (AppSettings) -> Unit,
-    modifier: Modifier = Modifier) {
+    modifier: Modifier = Modifier,
+    onUnavailable: () -> Unit = {}) {
     BackHandler(onBack = onDismiss)
     val queue = state.printedWasteQueue
     var queueTimeMs by remember(queue) { mutableStateOf(queue?.nowEpochMs() ?: 0L) }
@@ -531,7 +533,7 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
             // Wake at the next zone's expiry, so an open selector cannot keep a dead choice.
             val nextExpiry = queue.zones.values
                 .filter { isPrintedWasteQueueFresh(it.LastUpdated, now) }
-                .minOfOrNull { (it.LastUpdated + PRINTEDWASTE_MAX_QUEUE_AGE_SECONDS + 1) * 1000 }
+                .minOfOrNull { printedWasteQueueExpiryMs(it.LastUpdated) }
                 ?: break
             delay((nextExpiry - now).coerceIn(1, 60_000))
         }
@@ -540,6 +542,9 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
         printedWasteZoneOptions(queue, state.printedWasteMapping, state.regions, state.printedWastePings, queueTimeMs)
     }
     val autoZone = remember(zones) { recommendedPrintedWasteZone(zones) }
+    LaunchedEffect(game, state.printedWasteLoading, autoZone == null) {
+        if (!state.printedWasteLoading && autoZone == null) onUnavailable()
+    }
     val regionGroups = remember(zones, state.printedWasteMapping) {
         val available = zones.filter { it.routingUrl != null }
         val maxPing = available.mapNotNull { it.pingMs }.maxOrNull()?.coerceAtLeast(1L) ?: 1L
@@ -572,7 +577,7 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
     fun launchIfAvailable(zoneId: String) {
         val current = zones.firstOrNull { it.zoneId == zoneId }
         val url = current?.routingUrl
-        if (queue != null && url != null && isPrintedWasteQueueFresh(current.zone?.LastUpdated ?: 0L, queue.nowEpochMs())) {
+        if (url != null) {
             onLaunch(url)
         } else {
             onRetry()

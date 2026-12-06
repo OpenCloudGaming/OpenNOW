@@ -776,10 +776,9 @@ internal fun StreamControlsPanel(
     onStatusBarDraggingToggle: () -> Unit,
     onStatsStyleCycle: () -> Unit,
     onStatsPositionCycle: () -> Unit,
-    onStatsMetricsChange: (StreamStatsMetrics) -> Unit,
+    onStatusBarItemChange: (StreamStatusItem, Boolean) -> Unit,
     onStatsBackgroundEnabledChange: (Boolean) -> Unit,
     onStatsBackgroundOpacityChange: (Float) -> Unit,
-    onKeyboardButtonToggle: () -> Unit,
     onVibrationToggle: () -> Unit,
     onTouchLayoutEditingToggle: () -> Unit,
     onKeyboardOpen: () -> Unit,
@@ -930,14 +929,14 @@ internal fun StreamControlsPanel(
                     settings = settings,
                     statsVisible = statsVisible,
                     statusBarDragging = statusBarDragging,
+                    touchControlsVisible = touchControlsVisible,
                     onStatsToggle = onStatsToggle,
                     onStatusBarDraggingToggle = onStatusBarDraggingToggle,
                     onStatsStyleCycle = onStatsStyleCycle,
                     onStatsPositionCycle = onStatsPositionCycle,
-                    onStatsMetricsChange = onStatsMetricsChange,
+                    onStatusBarItemChange = onStatusBarItemChange,
                     onStatsBackgroundEnabledChange = onStatsBackgroundEnabledChange,
                     onStatsBackgroundOpacityChange = onStatsBackgroundOpacityChange,
-                    onKeyboardButtonToggle = onKeyboardButtonToggle,
                     onButtonTone = onButtonTone,
                 )
                 StreamControlsPage.TouchControls -> Unit // Rendered as its own scrollable screen above.
@@ -1550,6 +1549,7 @@ internal fun Modifier.streamTouchPassthrough(id: String, inflate: Dp = 8.dp): Mo
 private const val PASSTHROUGH_ID_PANEL = "controls-panel"
 internal const val PASSTHROUGH_ID_KEYBOARD = "keyboard-bar"
 internal const val PASSTHROUGH_ID_STATUS_BAR_KEYBOARD = "status-bar-keyboard"
+internal const val PASSTHROUGH_ID_STATUS_BAR_TOUCH_CONTROLS = "status-bar-touch-controls"
 internal const val PASSTHROUGH_ID_EXIT = "exit-confirmation"
 
 @Composable
@@ -2660,14 +2660,14 @@ private fun LazyListScope.statusBarPageItems(
     settings: AppSettings,
     statsVisible: Boolean,
     statusBarDragging: Boolean,
+    touchControlsVisible: Boolean,
     onStatsToggle: () -> Unit,
     onStatusBarDraggingToggle: () -> Unit,
     onStatsStyleCycle: () -> Unit,
     onStatsPositionCycle: () -> Unit,
-    onStatsMetricsChange: (StreamStatsMetrics) -> Unit,
+    onStatusBarItemChange: (StreamStatusItem, Boolean) -> Unit,
     onStatsBackgroundEnabledChange: (Boolean) -> Unit,
     onStatsBackgroundOpacityChange: (Float) -> Unit,
-    onKeyboardButtonToggle: () -> Unit,
     onButtonTone: () -> Unit,
 ) {
     item {
@@ -2721,7 +2721,9 @@ private fun LazyListScope.statusBarPageItems(
                 onStatusBarDraggingToggle()
             },
             value = onOffLabel(statusBarDragging),
-            enabled = statsVisible && (settings.streamStatsMetrics.enabledCount() > 0 || !settings.hideStreamButtons),
+            enabled = statsVisible && StreamStatusItem.entries.any {
+                it.enabledIn(settings) && (it != StreamStatusItem.TouchControls || touchControlsVisible)
+            },
         )
     }
     item {
@@ -2784,11 +2786,7 @@ private fun LazyListScope.statusBarPageItems(
                         onCheckedChange = { enabled ->
                             onButtonTone()
                             if (item == StreamStatusItem.WifiSsid && enabled) requestWifiNamePermission()
-                            if (item == StreamStatusItem.Keyboard) {
-                                onKeyboardButtonToggle()
-                            } else {
-                                onStatsMetricsChange(item.setEnabled(settings, enabled).streamStatsMetrics)
-                            }
+                            onStatusBarItemChange(item, enabled)
                         },
                         modifier = Modifier.width(itemWidth),
                         style = statusBarMetricStyle,

@@ -37,20 +37,11 @@ internal fun printedWasteQueueSnapshot(
 internal fun isPrintedWasteQueueFresh(lastUpdatedEpochSeconds: Long, nowEpochMs: Long): Boolean {
     val nowSeconds = nowEpochMs / 1000
     return lastUpdatedEpochSeconds > 0 && lastUpdatedEpochSeconds <= nowSeconds &&
-        lastUpdatedEpochSeconds >= nowSeconds - PRINTEDWASTE_MAX_QUEUE_AGE_SECONDS
+        nowEpochMs - lastUpdatedEpochSeconds * 1000 <= PRINTEDWASTE_MAX_QUEUE_AGE_SECONDS * 1000
 }
 
-/** One policy for recommendations, visible choices, pings, and final launch validation. */
-internal fun selectablePrintedWasteRegionalUrl(
-    zoneId: String,
-    zone: PrintedWasteZone,
-    mapping: Map<String, PrintedWasteServerMappingEntry>,
-    regions: List<StreamRegion>,
-    nowEpochMs: Long,
-): String? {
-    if (printedWasteQueueUnavailableReason(zone, mapping[zoneId], nowEpochMs) != null) return null
-    return printedWasteRegionalUrl(zoneId, mapping, regions)
-}
+internal fun printedWasteQueueExpiryMs(lastUpdatedEpochSeconds: Long): Long =
+    (lastUpdatedEpochSeconds + PRINTEDWASTE_MAX_QUEUE_AGE_SECONDS) * 1000 + 1
 
 internal enum class PrintedWasteUnavailableReason {
     MarkedUnavailable,
@@ -59,6 +50,7 @@ internal enum class PrintedWasteUnavailableReason {
     StaleQueueData,
     MissingServerMapping,
     MissingRegionalRoute,
+    UnreachableRegionalRoute,
 }
 
 internal fun printedWasteQueueUnavailableReason(

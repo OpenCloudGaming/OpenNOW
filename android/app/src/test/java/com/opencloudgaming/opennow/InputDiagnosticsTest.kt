@@ -8,6 +8,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InputDiagnosticsTest {
+    @Test
+    fun streamCheckpointKeepsDistinctStartupEventsDuringRepeatedDecoderFailures() {
+        var now = 0L
+        val buffer = InputDiagnosticsBuffer(24, 2) { now++ }
+        buffer.add("media stall keyframe requested")
+        repeat(12) { buffer.add("MediaCodec start failed attempt=$it") }
+        buffer.add("unrelated touch event")
+
+        assertEquals(
+            listOf("media stall keyframe requested", "MediaCodec start failed attempt=11"),
+            buffer.recentStreamStartupEvents().map { it.message },
+        )
+    }
+
     @Test(timeout = 10_000)
     fun stalledLogcatDoesNotBlockProducerAndBacklogIsBounded() {
         val started = CountDownLatch(1)

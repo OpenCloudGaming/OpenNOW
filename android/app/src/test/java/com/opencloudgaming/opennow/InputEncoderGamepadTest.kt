@@ -135,6 +135,23 @@ class InputEncoderGamepadTest {
     }
 
     @Test
+    fun routesUnmappedStickClicksOnlyForControllerDevices() {
+        val unknown = KeyEvent.KEYCODE_UNKNOWN
+        for ((scanCode, expectedMask) in listOf(
+            317 to GamepadButtonMapping.LEFT_THUMB,
+            318 to GamepadButtonMapping.RIGHT_THUMB,
+        )) {
+            val keyCode = GamepadButtonMapping.resolveKeyCode(unknown, scanCode, controllerInputDevice = true)
+            assertTrue(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertEquals(expectedMask, GamepadButtonMapping.maskForKeyCode(keyCode))
+            assertEquals(unknown, GamepadButtonMapping.resolveKeyCode(unknown, scanCode, controllerInputDevice = false))
+        }
+        val mapped = KeyEvent.KEYCODE_BUTTON_A
+        assertEquals(mapped, GamepadButtonMapping.resolveKeyCode(mapped, 317, controllerInputDevice = true))
+        assertEquals(unknown, GamepadButtonMapping.resolveKeyCode(unknown, 319, controllerInputDevice = true))
+    }
+
+    @Test
     fun consumesUnmappedNumberedControllerButtonsBeforeAndroidCanFallBackToA() {
         for (keyCode in KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16) {
             assertFalse(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))

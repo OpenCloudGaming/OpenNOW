@@ -3,6 +3,8 @@ package com.opencloudgaming.opennow
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -58,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -1300,9 +1303,9 @@ private fun SetupStreamExperiencePreview(
 ) {
     val touchChoice = setupTouchMouseChoiceFor(settings)
     val statusAlignment = when (settings.streamStatsPosition) {
-        StreamStatsPosition.Left -> Alignment.TopStart
+        StreamStatsPosition.Left -> AbsoluteAlignment.TopLeft
         StreamStatsPosition.Center -> Alignment.TopCenter
-        StreamStatsPosition.Right -> Alignment.TopEnd
+        StreamStatsPosition.Right -> AbsoluteAlignment.TopRight
     }
     var cursorX by remember(expanded) { mutableStateOf(0.34f) }
     var cursorY by remember(expanded) { mutableStateOf(0.56f) }
@@ -1593,6 +1596,14 @@ private fun SetupFakeStatusLine(settings: AppSettings, expanded: Boolean) {
                 Icon(
                     painter = painterResource(R.drawable.ic_keyboard),
                     contentDescription = stringResource(R.string.stream_panel_cd_keyboard),
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (StreamStatusItem.TouchControls.enabledIn(settings)) {
+                Icon(
+                    imageVector = Icons.Rounded.Visibility,
+                    contentDescription = stringResource(R.string.stream_statusbar_hide_touch_controls),
                     tint = Color.White,
                     modifier = Modifier.size(18.dp),
                 )

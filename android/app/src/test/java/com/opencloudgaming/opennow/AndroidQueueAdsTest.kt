@@ -8,6 +8,40 @@ import org.junit.Test
 
 class AndroidQueueAdsTest {
     @Test
+    fun bannerRequiresAVisibleActiveQueue() {
+        val queued = OpenNowUiState(streamStatus = "queue", launchPhase = "Queue", streamSession = session())
+        assertTrue(canShowQueueBanner(queued))
+        assertTrue(canShowQueueBanner(queued.copy(streamSession = session(queuePosition = null).copy(seatSetupStep = 1))))
+        assertFalse(canShowQueueBanner(queued.copy(streamSession = null)))
+        assertFalse(canShowQueueBanner(queued.copy(streamLaunchMinimized = true)))
+        assertFalse(canShowQueueBanner(queued.copy(androidPictureInPictureActive = true)))
+        assertFalse(canShowQueueBanner(queued.copy(androidTvProfile = true)))
+        assertFalse(canShowQueueBanner(queued.copy(streamStatus = "idle")))
+        assertFalse(canShowQueueBanner(queued.copy(streamStatus = "connecting")))
+        assertFalse(canShowQueueBanner(queued.copy(streamSession = session(status = 2))))
+        assertFalse(canShowQueueBanner(queued.copy(streamSession = session(status = 7))))
+
+        val settingUp = queued.copy(
+            queuePosition = 1,
+            streamSession = session(queuePosition = null).copy(seatSetupStep = 3),
+        )
+        assertFalse(canShowQueueBanner(settingUp))
+    }
+
+    @Test
+    fun bannerYieldsToNvidiaAdsAndReturnsWhenTheyClear() {
+        val queued = OpenNowUiState(streamStatus = "queue", streamSession = session())
+        val sponsor = ad("sponsor")
+        val withSponsor = queued.copy(streamSession = session(adState = SessionAdState(sessionAds = listOf(sponsor))))
+        assertFalse(canShowQueueBanner(withSponsor))
+        assertFalse(canShowQueueBanner(queued.copy(queueAdActiveId = sponsor.adId)))
+        assertFalse(canShowQueueBanner(queued.copy(streamSession = session(adState = SessionAdState(isQueuePaused = true)))))
+
+        val completed = removeSessionAdItem(checkNotNull(withSponsor.streamSession), sponsor.adId)
+        assertTrue(canShowQueueBanner(withSponsor.copy(streamSession = completed)))
+    }
+
+    @Test
     fun mediaSourcesKeepServerOrderAndFallBackToLegacyUrls() {
         val primary = "https://example.com/primary.mp4"
         val alternative = "https://example.com/alternative.mp4"

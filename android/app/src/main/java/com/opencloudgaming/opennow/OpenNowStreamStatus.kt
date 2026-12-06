@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,6 +40,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -72,11 +76,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
@@ -92,13 +98,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.Date
+import kotlin.math.roundToInt
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
 import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
@@ -255,6 +264,10 @@ internal fun StreamKeyboardBar(
 
 internal const val MAX_STREAM_KEYBOARD_TEXT_LENGTH = 4096
 
+/** Saved positions and drag deltas are measured from the physical top-left of the stream. */
+internal fun BoxScope.streamStatusBarPlacement(x: Float, y: Float): Modifier =
+    Modifier.align(AbsoluteAlignment.TopLeft).absoluteOffset { IntOffset(x.roundToInt(), y.roundToInt()) }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun StreamStatsPill(
@@ -270,10 +283,35 @@ internal fun StreamStatsPill(
     keyboardButtonEnabled: Boolean,
     onKeyboardOpen: () -> Unit,
     modifier: Modifier = Modifier,
+    touchControlsHidden: Boolean = false,
+    onTouchControlsToggle: (() -> Unit)? = null,
+    touchControlsToggleEnabled: Boolean = true,
 ) {
-    if (metrics.enabledCount() == 0 && !keyboardButtonEnabled) return
+    if (metrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
     val compact = style == StreamStatsStyle.Compact
     val deviceStatus = rememberCompactStreamDeviceStatus(includeWifiName = metrics.wifiSsid)
+    val touchControlsButton: @Composable () -> Unit = {
+        if (onTouchControlsToggle != null) {
+            StreamStatusButton(
+                icon = if (touchControlsHidden) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                description = if (touchControlsHidden) R.string.stream_statusbar_show_touch_controls
+                    else R.string.stream_statusbar_hide_touch_controls,
+                passthroughId = PASSTHROUGH_ID_STATUS_BAR_TOUCH_CONTROLS,
+                onClick = onTouchControlsToggle,
+                enabled = touchControlsToggleEnabled,
+            )
+        }
+    }
+    val keyboardButton: @Composable () -> Unit = {
+        if (keyboardButtonEnabled) {
+            StreamStatusButton(
+                icon = Icons.Rounded.Keyboard,
+                description = R.string.stream_panel_cd_keyboard,
+                passthroughId = PASSTHROUGH_ID_STATUS_BAR_KEYBOARD,
+                onClick = onKeyboardOpen,
+            )
+        }
+    }
     Surface(
         modifier = modifier
             .padding(OpenNowSpacing.sm)
@@ -290,10 +328,9 @@ internal fun StreamStatsPill(
                 horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                touchControlsButton()
                 StreamStatsMetricItems(streamStats, streamSettings, metrics, deviceStatus, sessionStartBatteryPercent, sessionStartedAtMs, sessionNowMs, serverLocation)
-                if (keyboardButtonEnabled) {
-                    StreamStatusKeyboardButton(onClick = onKeyboardOpen)
-                }
+                keyboardButton()
             }
         } else {
             FlowRow(
@@ -316,29 +353,31 @@ internal fun StreamStatsPill(
                     // Two aligned columns instead of a ragged pair of runs.
                     itemModifier = Modifier.weight(1f),
                 )
-                if (keyboardButtonEnabled) {
-                    StreamStatusKeyboardButton(onClick = onKeyboardOpen)
-                }
+                touchControlsButton()
+                keyboardButton()
             }
         }
     }
 }
 
 @Composable
-private fun StreamStatusKeyboardButton(
+private fun StreamStatusButton(
+    icon: ImageVector,
+    @StringRes description: Int,
+    passthroughId: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Box(
-        modifier = modifier
+        modifier = Modifier
             .size(28.dp)
-            .streamTouchPassthrough(PASSTHROUGH_ID_STATUS_BAR_KEYBOARD, inflate = 8.dp)
-            .clickable(role = Role.Button, onClick = onClick),
+            .streamTouchPassthrough(passthroughId, inflate = 8.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = Icons.Rounded.Keyboard,
-            contentDescription = stringResource(R.string.stream_panel_cd_keyboard),
+            imageVector = icon,
+            contentDescription = stringResource(description),
             tint = TextPrimary,
             modifier = Modifier.size(20.dp),
         )
@@ -364,7 +403,7 @@ internal fun StreamNetworkQualityNotice(
             text = warning.message,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             color = Color(0xffffd38a),
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.ContentOrLtr),
             fontWeight = FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

@@ -172,6 +172,17 @@ internal class InputDiagnosticsBuffer(
 
     fun snapshot(): String = capture().format()
 
+    fun recentStreamStartupEvents(): List<InputDiagnosticEntry> {
+        val latestByKind = linkedMapOf<String, InputDiagnosticEntry>()
+        for (index in recentLines.lastIndex downTo 0) {
+            val entry = recentLines[index]
+            val kind = streamStartupEventPrefixes.firstOrNull(entry.message::startsWith) ?: continue
+            latestByKind.putIfAbsent(kind, entry)
+            if (latestByKind.size == streamStartupEventPrefixes.size) break
+        }
+        return latestByKind.values.toList().asReversed()
+    }
+
     private fun detailDue(key: String, now: Long, intervalMs: Long = 1_000L): Boolean {
         val previous = retainedLines[key]?.elapsedMs ?: return true
         return now - previous !in 0 until intervalMs
@@ -194,6 +205,16 @@ internal class InputDiagnosticsBuffer(
             }
         }
         retainedLines[key] = entry
+    }
+
+    private companion object {
+        val streamStartupEventPrefixes = listOf(
+            "MediaCodec start failed",
+            "video renderer first frame",
+            "first frame timeout",
+            "media stall",
+            "untuned decoder initialization failed",
+        )
     }
 }
 
@@ -296,6 +317,9 @@ object NativeInputDiagnostics {
             (general.recent + controller.recent).sortedBy { it.elapsedMs },
         )
     }
+
+    @Synchronized
+    internal fun recentStreamStartupEvents(): List<InputDiagnosticEntry> = buffer.recentStreamStartupEvents()
 
     fun snapshot(): String {
         val anchor = DiagnosticTimeAnchor(System.currentTimeMillis(), SystemClock.elapsedRealtime())

@@ -1709,6 +1709,16 @@ internal object GamepadButtonMapping {
     const val X = 0x4000
     const val Y = 0x8000
 
+    fun resolveKeyCode(keyCode: Int, scanCode: Int, controllerInputDevice: Boolean): Int {
+        if (!controllerInputDevice || keyCode != KeyEvent.KEYCODE_UNKNOWN) return keyCode
+        // Match Android's generic key layout when a device-specific layout omits the stick clicks.
+        return when (scanCode) {
+            317 -> KeyEvent.KEYCODE_BUTTON_THUMBL
+            318 -> KeyEvent.KEYCODE_BUTTON_THUMBR
+            else -> keyCode
+        }
+    }
+
     fun maskForKeyCode(keyCode: Int, controllerActivation: Boolean = false): Int? = when (keyCode) {
         KeyEvent.KEYCODE_MENU -> if (controllerActivation) START else null
         KeyEvent.KEYCODE_BACK -> if (controllerActivation) BACK else null

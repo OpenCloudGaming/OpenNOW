@@ -220,7 +220,9 @@ internal fun normalizeKeyboardOverlayButtons(buttons: List<KeyboardOverlayButton
             nextCustomSlot - 1
         }
         seenSlots += slot
-        button.copy(layoutIndex = slot)
+        button.copy(layoutIndex = slot, relativePosition = button.relativePosition?.takeIf {
+            it.x in 0f..1f && it.y in 0f..1f
+        })
     }
 }
 
@@ -273,6 +275,7 @@ internal fun keyboardButtonViewportOffset(
     viewportHeightDp: Float,
     migratedGroupOffset: TouchOffset = TouchOffset(),
     storedOffset: TouchOffset? = null,
+    relativePosition: TouchOffset? = null,
 ): TouchOffset {
     if (index < 0 || !spacingDp.isFinite() || spacingDp <= 0f ||
         !buttonSizeDp.isFinite() || buttonSizeDp <= 0f ||
@@ -280,7 +283,8 @@ internal fun keyboardButtonViewportOffset(
     ) return TouchOffset()
     val availableX = (viewportWidthDp - buttonSizeDp).coerceAtLeast(0f)
     val availableY = (viewportHeightDp - buttonSizeDp).coerceAtLeast(0f)
-    val offset = storedOffset ?: if (index < 7) {
+    val relativeOffset = relativePosition?.let { TouchOffset((it.x - 1f) * availableX, (it.y - 1f) * availableY) }
+    val offset = storedOffset ?: relativeOffset ?: if (index < 7) {
         keyboardButtonDefaultOffset(index, spacingDp, migratedGroupOffset)
     } else {
         // Deliberately allow overlap so adding more keys never pushes them off screen.

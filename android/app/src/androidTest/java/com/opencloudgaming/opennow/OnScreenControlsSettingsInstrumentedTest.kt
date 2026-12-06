@@ -14,11 +14,16 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.test.espresso.Espresso.closeSoftKeyboard
 import org.junit.Assert.*
@@ -95,6 +100,34 @@ class OnScreenControlsSettingsInstrumentedTest {
         option("Menus").assertDoesNotExist()
     }
 
+    @Test fun gameLayoutPickerImportsSharedControlsIntoTheOpenGame() {
+        val gameKey = "gfn:open-game"
+        val code = GameTouchLayout("exported", "Shared HUD", AndroidTouchSettings(opacity = 0.5f)).shareCode()
+        var settings by mutableStateOf(AppSettings())
+        compose.setContent {
+            OpenNowTheme(settings, physicalControllerConnected = false) {
+                GameTouchLayoutPicker(
+                    gameTitle = "Open game",
+                    layouts = settings.gameTouchLayouts[gameKey] ?: GameTouchLayouts(),
+                    onSelect = {},
+                    onCreate = {},
+                    onDelete = {},
+                    onAdd = { name, controls -> settings = settings.addGameTouchLayout(gameKey, name, controls) },
+                    hudBase = settings.androidTouch,
+                )
+            }
+        }
+        compose.onNodeWithText("Touch layouts").performClick()
+        compose.onNodeWithText("Import layout").performClick()
+        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput(code)
+        compose.onNode(hasText("Import layout") and hasClickAction()).performClick()
+        compose.runOnIdle {
+            val selected = settings.gameTouchLayouts.getValue(gameKey).selected!!
+            assertEquals("Shared HUD", selected.name)
+            assertEquals(0.5f, selected.controls.opacity)
+        }
+    }
+
     private fun show(
         initial: AndroidTouchSettings = AndroidTouchSettings(),
         fontScale: Float = 1f,
@@ -104,13 +137,17 @@ class OnScreenControlsSettingsInstrumentedTest {
         visible: Boolean? = null,
         onVisibilityChange: ((Boolean) -> Unit)? = null,
         onEdit: (() -> Unit)? = null,
+        layoutDirection: LayoutDirection? = null,
     ) {
         var stream by mutableStateOf(StreamSettings())
         var touch by mutableStateOf(initial)
         var effectiveVisible by mutableStateOf(visible)
         compose.setContent {
             val density = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
+            CompositionLocalProvider(
+                LocalDensity provides Density(density.density, fontScale),
+                LocalLayoutDirection provides (layoutDirection ?: LocalLayoutDirection.current),
+            ) {
                 OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
                     SpaceUiTheme(enabled = spaceTheme) {
                         androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
@@ -199,22 +236,37 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("2.50×").assertIsDisplayed()
     }
 
-    @Test fun keyboardMouseButtonDragCanBeDisabledAndReenabled() {
+    @Test fun rtlHorizontalPositionSliderFollowsPhysicalScreenDirection() {
+        var saved = AndroidTouchSettings()
+        show(initial = saved, layoutDirection = LayoutDirection.Rtl, onChange = { saved = it })
+        val sizing = compose.activity.getString(R.string.controls_sizing)
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(sizing))
+        compose.onNodeWithText(sizing).performClick()
+        val positions = compose.onAllNodes(SemanticsMatcher("horizontal position slider") { node ->
+            node.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo)?.range == -220f..220f
+        })
+        positions[0].performScrollTo().performTouchInput {
+            swipe(center, Offset(width * 0.75f, center.y), 400)
+        }
+        compose.runOnIdle { assertTrue(saved.leftOffsetXDp > 0f) }
+    }
+
+    @Test fun keyboardMouseButtonDragIsDisabledByDefaultAndCanBeEnabled() {
         var saved = AndroidTouchSettings(keyboardModeEnabled = true)
         show(initial = saved, onChange = { saved = it })
         compose.onNodeWithText("Keyboard & mouse buttons").performClick()
-        val label = "Aim while dragging on-screen mouse buttons"
+        val label = "Disable aiming on mouse button drags"
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
         val toggle = compose.onNode(isToggleable() and hasAnySibling(hasText(label)), useUnmergedTree = true)
 
         toggle.assertIsOn().performClick()
         toggle.assertIsOff()
         compose.runOnIdle {
-            assertFalse(saved.mouseButtonDragEnabled)
+            assertTrue(saved.mouseButtonDragEnabled)
             assertTrue(saved.keyboardModeEnabled)
         }
         toggle.performClick().assertIsOn()
-        compose.runOnIdle { assertTrue(saved.mouseButtonDragEnabled) }
+        compose.runOnIdle { assertFalse(saved.mouseButtonDragEnabled) }
     }
 
     @Test fun keyboardButtonCanBeAddedResizedAndRemovedFromSettingsWithLargeText() {
@@ -312,10 +364,9 @@ class OnScreenControlsSettingsInstrumentedTest {
                         onStatusBarDraggingToggle = { },
                         onStatsStyleCycle = { },
                         onStatsPositionCycle = { },
-                        onStatsMetricsChange = { _ -> },
+                        onStatusBarItemChange = { _, _ -> },
                         onStatsBackgroundEnabledChange = { _ -> },
                         onStatsBackgroundOpacityChange = { _ -> },
-                        onKeyboardButtonToggle = { },
                         onVibrationToggle = { },
                         onTouchLayoutEditingToggle = { },
                         onKeyboardOpen = { },
@@ -372,6 +423,8 @@ class OnScreenControlsSettingsInstrumentedTest {
         scrollToRow("On-screen controls").performClick()
         compose.onNodeWithText("Keyboard & mouse buttons").assertIsDisplayed().performClick()
         compose.onNodeWithText("Add button").assertIsDisplayed()
+        scrollToRow("Disable aiming on mouse button drags").performClick()
+        compose.runOnIdle { assertTrue(settings.androidTouch.mouseButtonDragEnabled) }
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithText("Gamepad buttons").performScrollTo().performClick()
         compose.onNodeWithText("Selected").assertDoesNotExist()

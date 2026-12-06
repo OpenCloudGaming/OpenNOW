@@ -75,9 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.math.floor
 
@@ -112,32 +110,27 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     val scope = rememberCoroutineScope()
     var tokenDialogVisible by remember { mutableStateOf(false) }
     var tokenInput by remember { mutableStateOf("") }
-    var pendingLogText by remember { mutableStateOf("") }
     var logExportInProgress by remember { mutableStateOf(false) }
     val logExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) {
             logExportInProgress = false
             return@rememberLauncherForActivityResult
         }
-        val logText = pendingLogText
+        logExportInProgress = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        output.write(logText.toByteArray(Charsets.UTF_8))
-                    } ?: error("Could not open log file")
-                }
-            }
-            result.onSuccess {
+            runDiagnosticAction(
+                onFailure = { error ->
+                    Toast.makeText(
+                        context,
+                        error.message ?: context.getString(R.string.login_logs_export_failed),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+                onFinished = { logExportInProgress = false },
+            ) {
+                viewModel.saveReadableDebugLog(uri)
                 Toast.makeText(context, context.getString(R.string.login_logs_exported), Toast.LENGTH_SHORT).show()
-            }.onFailure { error ->
-                Toast.makeText(
-                    context,
-                    error.message ?: context.getString(R.string.login_logs_export_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
             }
-            logExportInProgress = false
         }
     }
     val tvLogin = state.androidTvProfile
@@ -288,20 +281,13 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                                 viewModel.requestDiagnosticShare()
                             } else {
                                 logExportInProgress = true
-                                scope.launch {
-                                    runCatching { viewModel.sanitizedDebugLogText() }
-                                        .onSuccess { logs ->
-                                            pendingLogText = logs
-                                            logExportLauncher.launch(viewModel.debugLogFileName())
-                                        }
-                                        .onFailure { error ->
-                                            Toast.makeText(
-                                                context,
-                                                error.message ?: context.getString(R.string.login_logs_export_failed),
-                                                Toast.LENGTH_LONG,
-                                            ).show()
-                                            logExportInProgress = false
-                                        }
+                                runCatching { logExportLauncher.launch(viewModel.debugLogFileName()) }.onFailure { error ->
+                                    Toast.makeText(
+                                        context,
+                                        error.message ?: context.getString(R.string.login_logs_export_failed),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                    logExportInProgress = false
                                 }
                             }
                         },

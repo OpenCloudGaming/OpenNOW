@@ -5,6 +5,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DiagnosticReportTest {
+    @Test
+    fun readableExportStripsLargeParserPayloadAndKeepsRequestSummary() {
+        val full = renderDiagnosticReport(
+            "[API — 1 records; full payloads in parser block]\napi.1 GET 200\n\n[Machine-readable JSON — schema 2]",
+            buildJsonObject { put("api", "catalog".repeat(50_000)) },
+        )
+
+        assertEquals("[API — 1 records; request summaries]\napi.1 GET 200", diagnosticReadableReport(full))
+        assertTrue(full.contains("<parser>"))
+    }
+
     @Test fun periodicExportPreservesPayloadAndRedactionWithCachedApiEntries() {
         val entry = DiagnosticApiEntry(
             timestampMs = 1000, method = "GET", url = "https://example.com/session",

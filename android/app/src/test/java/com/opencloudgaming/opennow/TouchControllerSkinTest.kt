@@ -28,6 +28,20 @@ class TouchControllerSkinTest {
     }
 
     @Test
+    fun buttonBackgroundOpacityLeavesOutlinesAndLabelsReadable() {
+        TouchControllerStyle.entries.forEach { style ->
+            val normal = touchSkinColors(style, opacity = 0.82f, accent = Color.White)
+            val transparent = touchSkinColors(style, opacity = 0.82f, accent = Color.White, buttonBackgroundOpacity = 0f)
+            assertEquals(0f, transparent.fill.alpha, 0f)
+            assertEquals(0f, transparent.pressedFill.alpha, 0f)
+            assertEquals(0f, transparent.dpadFill.alpha, 0f)
+            assertEquals(normal.border, transparent.border)
+            assertEquals(normal.glyph, transparent.glyph)
+            assertEquals(normal.pressedGlyph, transparent.pressedGlyph)
+        }
+    }
+
+    @Test
     fun accentReachesTheSkinsThatUseOne() {
         val red = Color(0xffff0000)
         val neon = touchSkinColors(TouchControllerStyle.Neon, opacity = 1f, accent = red)

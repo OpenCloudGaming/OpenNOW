@@ -38,6 +38,7 @@ internal data class TouchSkinColors(
      * full strength on a controller the reader asked to be nearly invisible.
      */
     val opacity: Float = 1f,
+    val buttonBackgroundOpacity: Float = 1f,
 ) {
     fun fillFor(pressed: Boolean): Color = if (pressed) pressedFill else fill
 
@@ -274,6 +275,7 @@ internal fun touchSkinColors(
     style: TouchControllerStyle,
     opacity: Float,
     accent: Color,
+    buttonBackgroundOpacity: Float = 1f,
 ): TouchSkinColors {
     val alpha = opacity.coerceIn(0f, 1f)
     fun white(a: Float) = Color.White.copy(alpha = alpha * a)
@@ -381,7 +383,14 @@ internal fun touchSkinColors(
             dpadFill = tint(0.88f),
         )
     }
-    return palette.copy(opacity = alpha)
+    val backgroundAlpha = buttonBackgroundOpacity.coerceIn(0f, 1f)
+    return palette.copy(
+        opacity = alpha,
+        buttonBackgroundOpacity = backgroundAlpha,
+        fill = palette.fill.copy(alpha = palette.fill.alpha * backgroundAlpha),
+        pressedFill = palette.pressedFill.copy(alpha = palette.pressedFill.alpha * backgroundAlpha),
+        dpadFill = palette.dpadFill.copy(alpha = palette.dpadFill.alpha * backgroundAlpha),
+    )
 }
 
 internal val LocalTouchSkin = androidx.compose.runtime.staticCompositionLocalOf {

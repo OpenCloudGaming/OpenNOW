@@ -37,8 +37,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
@@ -98,6 +100,21 @@ import kotlin.math.sin
 
 @Composable
 internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            QueueLoadingContent(state, viewModel)
+        }
+        if (canShowQueueBanner(state)) {
+            QueueBannerAd(
+                sessionId = state.streamSession?.sessionId.orEmpty(),
+                containerColor = if (state.settings.experimentalSpaceUi) SpaceInk else Panel,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     BackHandler(
         enabled = canMinimizeStreamLaunch(
             streamStatus = state.streamStatus,
@@ -167,6 +184,7 @@ internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewMod
             queuePosition = visibleQueuePosition,
         )
         val useLandscapeAdLayout = hasPlayableAd && maxWidth > maxHeight
+        val canScrollQueueStatus = maxHeight < 360.dp
 
         Box(
             Modifier
@@ -211,6 +229,7 @@ internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewMod
                             .widthIn(max = if (useLandscapeAdLayout) 900.dp else 620.dp),
                     )
                 } else {
+                    val scroll = if (canScrollQueueStatus) Modifier.verticalScroll(rememberScrollState()) else Modifier
                     QueueStatusPanel(
                         game = game,
                         queueCopy = queueCopy,
@@ -220,7 +239,7 @@ internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewMod
                         compact = false,
                         onMinimize = viewModel::minimizeStreamLaunch,
                         onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().then(scroll),
                     )
                 }
             }
