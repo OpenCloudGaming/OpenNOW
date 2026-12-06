@@ -77,7 +77,6 @@ impl Cancellation {
     }
 
     /// Waits for `duration`, returning early with `cancelled` if the request is cancelled.
-    /// Must not be called from inside `commit`, which holds the same lock.
     pub fn sleep(&self, duration: Duration) -> Result<(), ServiceError> {
         let receipt = self.0.receipt.lock().expect("request receipt poisoned");
         drop(

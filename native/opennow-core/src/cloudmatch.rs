@@ -23,14 +23,11 @@ const NETWORK_TEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAXIMUM_NETWORK_TEST_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DISCOVERY_REGIONS: usize = 32;
 const DISCOVERY_CONCURRENCY: usize = 4;
-/// Sweep summaries kept until an RPC records them; bounds memory if nothing drains them.
+/// Sweep summaries kept until an RPC records them.
 const DISCOVERY_SUMMARY_BACKLOG: usize = 4;
-/// Pause before retrying a fast failure, such as a refused or reset connection, so a transient
-/// condition can clear. A timed-out request has already waited out its timeout.
+/// Pause before a retry that includes a fast failure, such as a reset connection, so it can clear.
 const DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(750);
-/// Per-request timeout of the retry, and the budget that must remain after the delay for the
-/// retry to run. A region that answers normally replies well within it, and it bounds what a
-/// region that keeps timing out adds to a failing sweep.
+/// Per-request timeout of a retry; a region that answers normally replies well within it.
 const DISCOVERY_RETRY_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_DISCOVERY_LOG_FAILURES: usize = 6;
 const MAX_CLEANUP_RECORD_BYTES: usize = 16 * 1024;
@@ -1263,12 +1260,11 @@ impl CloudMatchService {
             .expect("CloudMatch unresolved state poisoned")
             .clone()
             .filter(|record| record.matches(auth, device_id));
-        // The region of an unresolved allocation is checked even when serverInfo omits it.
         let mut regions = vec![("selected".to_owned(), requested.clone())];
         if let Some(base) = unresolved
             .as_ref()
             .and_then(|record| record.verified_base(auth))
-            .filter(|base| *base != requested)
+            && base != requested
         {
             regions.push(("unresolved".to_owned(), base));
         }
@@ -1287,11 +1283,7 @@ impl CloudMatchService {
             &mut log,
         );
         self.push_discovery_summary(log.summary());
-        let DiscoverySweep {
-            mut sessions,
-            complete,
-            bases,
-        } = sweep?;
+        let (mut sessions, complete, bases) = sweep?;
         let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
         if let Some(record) = unresolved
             && complete
@@ -1361,8 +1353,7 @@ impl CloudMatchService {
         }
     }
 
-    /// Queues one sweep's diagnostics summary. Every sweep keeps its own line, including the
-    /// first sweep of a token-renewal retry; only the oldest lines beyond the bound are dropped.
+    /// Queues a sweep's summary; a token-renewal retry runs two sweeps before the RPC records.
     fn push_discovery_summary(&self, summary: String) {
         let mut summaries = self
             .discovery_summaries
@@ -1374,8 +1365,6 @@ impl CloudMatchService {
         summaries.push(summary);
     }
 
-    /// Returns the diagnostics summaries of the discovery sweeps since the last call, oldest
-    /// first.
     pub(crate) fn take_discovery_summaries(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
@@ -1385,6 +1374,7 @@ impl CloudMatchService {
         )
     }
 
+    /// Returns the sessions found, whether every region was checked, and the endpoints covered.
     fn discover_remote_sessions(
         &self,
         client: &Client,
@@ -1393,7 +1383,7 @@ impl CloudMatchService {
         server_info_url: Url,
         deadline: Instant,
         log: &mut DiscoveryLog,
-    ) -> Result<DiscoverySweep, ServiceError> {
+    ) -> Result<(Vec<Value>, bool, Vec<Url>), ServiceError> {
         let mut server_info = fetch_server_info(
             client,
             server_info_url.clone(),
@@ -1412,8 +1402,7 @@ impl CloudMatchService {
             server_info = fetch_server_info(client, server_info_url, headers, timeout);
             log.server_info.push(attempt_outcome(&server_info));
         }
-        let server_info = server_info.map_err(|(error, _)| error);
-        if let Err(error) = &server_info
+        if let Err((error, _)) = &server_info
             && is_auth_failure(error)
         {
             return Err(error.clone());
@@ -1448,11 +1437,7 @@ impl CloudMatchService {
                 }
                 result
             })?;
-        Ok(DiscoverySweep {
-            sessions,
-            complete,
-            bases,
-        })
+        Ok((sessions, complete, bases))
     }
 
     pub fn claim(
@@ -3036,12 +3021,9 @@ fn discover_sessions_with_status(
         &fetch,
     );
     cancellation.check()?;
-    // A single transient regional failure must not fail discovery on its own. While nothing was
-    // found and no region rejected the credentials, retry the transiently failed regions once,
-    // if the budget still leaves room for a useful attempt. Fast failures wait a short delay
-    // first; timeouts are retried at once. The retry has a shorter timeout, so a region that
-    // keeps timing out adds at most DISCOVERY_RETRY_REQUEST_TIMEOUT. Other failures stay final,
-    // so an incomplete sweep still fails closed below.
+    // A single transient regional failure must not fail discovery on its own: while nothing was
+    // found and no region rejected the credentials, retry the transiently failed regions once if
+    // the budget allows. Other failures stay final, so an incomplete sweep still fails closed.
     let transient = all
         .into_iter()
         .filter(|index| {
@@ -3146,14 +3128,6 @@ fn fetch_regions(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// One discovery sweep: the sessions found, whether every region was checked, and the regional
-/// endpoints it covered.
-struct DiscoverySweep {
-    sessions: Vec<Value>,
-    complete: bool,
-    bases: Vec<Url>,
-}
-
 /// A failed regional request: the error for the caller and its URL-free classification.
 type RegionFailure = (ServiceError, FailureKind);
 
@@ -3165,8 +3139,7 @@ fn has_retry_budget(deadline: Instant, delay: Duration) -> bool {
     deadline.saturating_duration_since(Instant::now()) > delay + DISCOVERY_RETRY_REQUEST_TIMEOUT
 }
 
-/// The pause before a retry: none when every failure being retried was a timeout, which already
-/// waited out its request, otherwise `DISCOVERY_RETRY_DELAY`.
+/// No pause when every retried request timed out: those have already waited.
 fn retry_delay(kinds: impl IntoIterator<Item = FailureKind>) -> Duration {
     if kinds.into_iter().all(|kind| kind == FailureKind::Timeout) {
         Duration::ZERO
@@ -3269,8 +3242,7 @@ enum FailureKind {
     Dns,
     Tls,
     Connect,
-    /// The connection was closed or reset under the request, as with a stale keep-alive
-    /// connection.
+    /// Closed or reset under the request, as with a stale keep-alive connection.
     Closed,
     /// Invalid JSON or a payload without the expected fields.
     Body,
@@ -3283,9 +3255,7 @@ enum FailureKind {
 }
 
 impl FailureKind {
-    /// Whether one more attempt can plausibly succeed. As in session polling, that is the
-    /// transient HTTP statuses and any transport failure. Other statuses, malformed bodies,
-    /// rejected requests and unsent requests are final.
+    /// As in session polling: the transient HTTP statuses and any transport failure.
     fn is_transient(self) -> bool {
         match self {
             Self::Http(status) => is_transient_status(status),
@@ -3299,9 +3269,6 @@ impl FailureKind {
         }
     }
 
-    /// Classifies a failed send or body read. The `timeout`, `dns`, `tls` and `connect` stages
-    /// come from the shared GFN transport classifier; discovery adds closed connections and
-    /// invalid bodies.
     fn of(error: &reqwest::Error) -> Self {
         match crate::gfn::transport_failure(error) {
             Some("timeout") => Self::Timeout,
@@ -3347,15 +3314,7 @@ impl std::fmt::Display for FailureKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(status) => write!(formatter, "http={status}"),
-            Self::Timeout => formatter.write_str("timeout"),
-            Self::Dns => formatter.write_str("dns"),
-            Self::Tls => formatter.write_str("tls"),
-            Self::Connect => formatter.write_str("connect"),
-            Self::Closed => formatter.write_str("closed"),
-            Self::Body => formatter.write_str("body"),
-            Self::Rejected => formatter.write_str("rejected"),
-            Self::Network => formatter.write_str("network"),
-            Self::Unchecked => formatter.write_str("unchecked"),
+            kind => formatter.write_str(&format!("{kind:?}").to_lowercase()),
         }
     }
 }

@@ -391,7 +391,6 @@ impl ServiceError {
     }
 }
 
-/// The transport stage a request failed at, when the HTTP client identifies it.
 pub(crate) fn transport_failure(error: &reqwest::Error) -> Option<&'static str> {
     if error.is_timeout() {
         return Some("timeout");
@@ -2160,8 +2159,6 @@ impl GfnService {
         Ok(result)
     }
 
-    /// The diagnostics summaries of the session-discovery sweeps since the last call, oldest
-    /// first.
     pub fn take_discovery_summaries(&self) -> Vec<String> {
         self.cloudmatch.take_discovery_summaries()
     }
