@@ -229,13 +229,14 @@ const MAX_REORDER_WINDOW: usize = 2_048;
 const MJOLNIR_REORDER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(52);
 /// Mjolnir answers a NACK 150-200 ms after the gap opens (measured over Starlink at a 27 ms
 /// round trip). While a recovery frame can still be requested at the usual time, a gap is
-/// held this long so the retransmission can fill it.
+/// held up to this long so the retransmission can fill it (see `FecReorderBuffer::hold`).
 const RETRANSMISSION_WAIT: Duration = Duration::from_millis(220);
 /// How long after its NACK a packet may still arrive as an unprotected retransmission.
 const RETRANSMISSION_ACCEPT_WINDOW: Duration = Duration::from_millis(500);
 const MAX_RETRANSMISSION_REQUESTS: usize = 4_096;
 /// The core crate's media channel holds 8 frames (`ENCODED_MEDIA_QUEUE_CAPACITY`); a frame
-/// that does not fit costs a keyframe.
+/// that does not fit costs a keyframe. So answers 150-200 ms late are waited for only at about
+/// 30 fps; higher frame rates need a deeper channel (#1451) and this raised with it.
 const MAX_HELD_FRAMES: usize = 8;
 // The replay filter must be at least as deep as the reorder/NACK window. The old 64-packet bitmap
 // rejected valid retransmissions after roughly 10 ms on a high-bitrate stream, guaranteeing that
@@ -4451,7 +4452,7 @@ impl FecReorderBuffer {
     }
 
     /// How long the head gap is held. Past the usual wait it is held for its retransmission while
-    /// the frames that would come out at once fit the smallest media queue behind the receiver.
+    /// the frames that would come out at once fit the core media channel.
     /// The recovery frame is still asked for at the usual time (`anticipate`, or the open
     /// episode's request), and a complete one queued behind the gap ends the wait. One whose
     /// first packet was lost is not recognised (the type is read from it): its gap is held on.
