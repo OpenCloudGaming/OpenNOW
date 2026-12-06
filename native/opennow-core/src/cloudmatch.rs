@@ -6297,7 +6297,10 @@ mod tests {
 
     /// A failed regional request of the given kind, with the error the caller would see.
     fn failure(kind: FailureKind) -> RegionFailure {
-        (network("Active-session discovery failed", format!("{kind:?}")), kind)
+        (
+            network("Active-session discovery failed", "test failure"),
+            kind,
+        )
     }
 
     /// Runs discovery over three regions and returns the result with the number of calls per
@@ -6337,6 +6340,8 @@ mod tests {
                 FailureKind::http(401),
             ))
         };
+        // The bounds docs/core-protocol.md states.
+        assert_eq!((MAX_DISCOVERY_REGIONS, DISCOVERY_CONCURRENCY), (32, 4));
         let (failed, denied) = (Err("session_discovery_failed"), Err("http_unauthorized"));
         let full = DISCOVERY_TIMEOUT;
         // Exactly the minimum budget at the start, so less than it remains after the first pass.
@@ -6499,6 +6504,26 @@ mod tests {
             let paths = paths.iter().map(|path| format!("GET /v2/{path} HTTP/1.1"));
             assert_eq!(server.join().unwrap(), paths.collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn invalid_or_rejected_regional_answers_are_final() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap();
+        for body in [
+            json!({"requestStatus":{"statusCode":4}}),
+            json!({"requestStatus":{"statusCode":1}}),
+        ] {
+            let (url, server) = session_server(vec![(200, body)], |_| {});
+            let headers = HeaderMap::new();
+            let result = fetch_region_sessions(&client, url, &headers, &base, DISCOVERY_TIMEOUT);
+            assert_eq!(result.unwrap_err().1, FailureKind::Final);
+            server.join().unwrap();
+        }
+        let error = cloudmatch_response(200, "<html>")
+            .json::<Value>()
+            .unwrap_err();
+        assert_eq!(FailureKind::of(&error), FailureKind::Final);
     }
 
     #[test]
