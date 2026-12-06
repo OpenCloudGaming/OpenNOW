@@ -964,26 +964,14 @@ fn rfi_retries_preserve_the_episode_deadline_and_stop_on_recovery() {
 /// One frame as a single FEC block of two data packets; its parity packet (index `3 * frame
 /// + 2`) is never sent, so a frame that loses a data packet cannot be reconstructed.
 fn typed_fec_frame(frame: u32, frame_type: u8, nal: u8) -> [Vec<u8>; 2] {
-    let base = (frame * 3) as u16;
-    let with_fec_word = |mut packet: Vec<u8>, shard: u32| {
-        packet[28..32].copy_from_slice(&((50_u32 << 4) | (shard << 12) | (2 << 22)).to_le_bytes());
+    let header = [0x01, 0, 0, frame_type, 0, 0, 0, 0, 0, 0, 0, 1, nal, 0x88];
+    [(0_u16, FLAG_SOF, &header[..]), (1, FLAG_EOF, &[0x99])].map(|(shard, flag, media)| {
+        let flags = flag | FLAG_CONTAINS_PIC_DATA;
+        let mut packet = build_plaintext_rtp((frame * 3) as u16 + shard, flags, frame, media);
+        let fec_word = (50_u32 << 4) | (u32::from(shard) << 12) | (2 << 22);
+        packet[28..32].copy_from_slice(&fec_word.to_le_bytes());
         packet
-    };
-    [
-        with_fec_word(
-            build_plaintext_rtp(
-                base,
-                FLAG_SOF | FLAG_CONTAINS_PIC_DATA,
-                frame,
-                &[0x01, 0, 0, frame_type, 0, 0, 0, 0, 0, 0, 0, 1, nal, 0x88],
-            ),
-            0,
-        ),
-        with_fec_word(
-            build_plaintext_rtp(base + 1, FLAG_EOF | FLAG_CONTAINS_PIC_DATA, frame, &[0x99]),
-            1,
-        ),
-    ]
+    })
 }
 
 impl TypedStream {
