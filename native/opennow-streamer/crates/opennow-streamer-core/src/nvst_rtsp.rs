@@ -3503,7 +3503,7 @@ mod tests {
         for server_value in ["0", "23"] {
             let server_bitrate = if server_value == "0" { 100_000 } else { 50_000 };
             let describe = format!(
-                "v=0\r\na=x-nv-video[0].framePacing.mode:2\r\na=x-nv-vqos[0].fec.repairMinPercent:5\r\na=x-nv-vqos[0].grc.enable:{server_value}\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:{server_bitrate}\r\na=x-nv-video[0].maxCodecLevel:61\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-video[0].packetSize:1408\r\n;;v=0\r\na=x-nv-video[0].framePacing.feedbackMode:0\r\na=x-nv-packetPacing.maxDelayUs:1000\r\na=x-nv-packetPacing.minNumPacketsPerGroup:0\r\n||v=0\r\na=x-nv-vqos[0].fec.enable:0\r\n"
+                "v=0\r\na=x-nv-video[0].framePacing.mode:2\r\na=x-nv-vqos[0].fec.repairMinPercent:5\r\na=x-nv-vqos[0].grc.enable:{server_value}\r\na=x-nv-vqos[0].dfc.minQpHeadroom:20\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:{server_bitrate}\r\na=x-nv-video[0].maxCodecLevel:61\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-video[0].packetSize:1408\r\n;;v=0\r\na=x-nv-video[0].framePacing.feedbackMode:0\r\na=x-nv-packetPacing.maxDelayUs:1000\r\na=x-nv-packetPacing.minNumPacketsPerGroup:0\r\n||v=0\r\na=x-nv-vqos[0].fec.enable:0\r\n"
             );
             assert_eq!(
                 sdp_attribute(&describe, "video[0].framePacing.feedbackMode"),
@@ -3554,6 +3554,9 @@ mod tests {
                 ("general.iceUserNameFragmentV2", "abcd"),
                 ("general.rtcMicOnNativeBundle", "1"),
                 ("mic.micSsrcConfig.senderSsrc", "1"),
+                // AV1 QP settings are sent even when DESCRIBE offers the same value.
+                ("vqos[0].drc.upperQpThreshold", "200"),
+                ("vqos[0].dfc.minQpHeadroom", "20"),
             ] {
                 assert_eq!(sdp_attribute(&announce, field).as_deref(), Some(value));
             }

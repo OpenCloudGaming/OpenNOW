@@ -351,8 +351,7 @@ fn av1_qp_settings(announce: &str, describe: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Server baseline QP controls on the H.26x scale, as offered in DESCRIBE
-    /// (values match the official client's config for an H.265 session).
+    /// Server QP controls on the H.26x scale, as DESCRIBE offers them for H.265.
     const DESCRIBE_H26X_QP: &str = "v=0\r\n\
         a=x-nv-vqos[0].drc.upperQpThreshold:39\r\n\
         a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:6\r\n\
@@ -509,105 +508,55 @@ mod tests {
              a=x-nv-video[0].clientViewportHt:{height}\r\n\
              a=x-nv-vqos[0].bitStreamFormat:{format}\r\n\
              a=x-nv-vqos[0].drc.enable:0\r\n\
+             a=x-nv-vqos[0].drc.upperQpThreshold:39\r\n\
              t=0 0\r\n\
              m=video 5004\r\n"
         )
     }
-    fn announced(announce: &str, name: &str) -> Option<String> {
-        announce
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("a=x-nv-{name}:")))
-            .map(str::to_owned)
-    }
     #[test]
     fn av1_moves_quality_controls_to_the_av1_qp_scale() {
-        let announce = av1_qp_settings(&qp_announce(2, 3840, 2160), DESCRIBE_H26X_QP);
-        for (name, value) in [
-            ("vqos[0].drc.minQpHeadroom", "20"),
-            ("vqos[0].drc.lowerQpThreshold", "100"),
-            ("vqos[0].drc.upperQpThreshold", "200"),
-            ("vqos[0].drc.minAdaptiveQpThreshold", "200"),
-            ("vqos[0].drc.qpMaxResThresholdAdj", "30"),
-            ("vqos[0].drc.qpCodecThresholdAdj", "0"),
-            ("vqos[0].dfc.qpMaxUpperLimit", "200"),
-            ("vqos[0].dfc.qpMinUpperLimit", "200"),
-            ("vqos[0].dfc.qpLowerLimit", "100"),
-            ("vqos[0].dfc.qpMaxResThresholdAdj", "30"),
-            ("vqos[0].dfc.qpCodecThresholdAdj", "0"),
-            ("vqos[0].dfc.minQpHeadroom", "20"),
-            ("vqos[0].grc.minQpHeadroom", "20"),
-            ("vqos[0].grc.lowerQpThreshold", "100"),
-            ("vqos[0].grc.upperQpThreshold", "200"),
-            ("vqos[0].grc.minAdaptiveQpThreshold", "200"),
-            ("vqos[0].grc.qpMaxResThresholdAdj", "20"),
-            ("vqos[0].grc.qpCodecThresholdAdj", "0"),
-        ] {
-            assert_eq!(announced(&announce, name).as_deref(), Some(value), "{name}");
-        }
-        assert!(
-            announce.find("a=x-nv-vqos[0].drc.minQpHeadroom").unwrap()
-                < announce.find("t=0 0").unwrap(),
-            "QP settings are session-level attributes"
-        );
-        assert_eq!(
-            announced(&announce, "vqos[0].drc.enable").as_deref(),
-            Some("0"),
-            "unrelated client lines are kept"
-        );
-    }
-    #[test]
-    fn session_attributes_replace_a_line_of_the_same_name_or_go_before_t() {
-        let announce = "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:39\r\nt=0 0\r\nm=video 5004\r\n";
-        assert_eq!(
-            set_session_attributes(
-                announce,
-                vec![
-                    ("vqos[0].dfc.qpMaxUpperLimit".to_owned(), "200".to_owned()),
-                    ("vqos[0].drc.upperQpThreshold".to_owned(), "200".to_owned()),
-                ]
-            ),
-            "v=0\r\n\
-             a=x-nv-vqos[0].drc.upperQpThreshold:200\r\n\
-             a=x-nv-vqos[0].dfc.qpMaxUpperLimit:200\r\n\
-             t=0 0\r\n\
-             m=video 5004\r\n"
-        );
-        assert_eq!(
-            set_session_attributes("v=0\r\n", vec![("a.b".to_owned(), "1".to_owned())]),
-            "v=0\r\na=x-nv-a.b:1\r\n",
-            "without a t= line the attribute is appended"
-        );
-    }
-    #[test]
-    fn av1_adaptive_qp_limits_follow_the_top_resolution_level() {
+        // The official client compares pixel counts: 3200x1800 is narrower than
+        // 3440 but gets the top limit, 2560x1600 does not.
         for (width, height, adaptive) in [
+            (3840, 2160, "200"),
             (3440, 1440, "200"),
             (3440, 1439, "180"),
-            (2560, 1440, "180"),
-            (1920, 1080, "180"),
-            // The official test compares pixel counts. 2560x1600 is below the
-            // 3440x1440 count; 3840x1600 is above it.
             (2560, 1600, "180"),
             (3840, 1600, "200"),
-            // Narrower than 3440 but with more pixels: a per-axis test would
-            // give 180 here.
             (3200, 1800, "200"),
         ] {
             let announce = av1_qp_settings(&qp_announce(2, width, height), DESCRIBE_H26X_QP);
-            for name in [
-                "vqos[0].drc.minAdaptiveQpThreshold",
-                "vqos[0].dfc.qpMinUpperLimit",
-                "vqos[0].grc.minAdaptiveQpThreshold",
+            for (name, value) in [
+                ("vqos[0].drc.minQpHeadroom", "20"),
+                ("vqos[0].drc.lowerQpThreshold", "100"),
+                ("vqos[0].drc.upperQpThreshold", "200"),
+                ("vqos[0].drc.minAdaptiveQpThreshold", adaptive),
+                ("vqos[0].drc.qpMaxResThresholdAdj", "30"),
+                ("vqos[0].drc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].dfc.qpMaxUpperLimit", "200"),
+                ("vqos[0].dfc.qpMinUpperLimit", adaptive),
+                ("vqos[0].dfc.qpLowerLimit", "100"),
+                ("vqos[0].dfc.qpMaxResThresholdAdj", "30"),
+                ("vqos[0].dfc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].dfc.minQpHeadroom", "20"),
+                ("vqos[0].grc.minQpHeadroom", "20"),
+                ("vqos[0].grc.lowerQpThreshold", "100"),
+                ("vqos[0].grc.upperQpThreshold", "200"),
+                ("vqos[0].grc.minAdaptiveQpThreshold", adaptive),
+                ("vqos[0].grc.qpMaxResThresholdAdj", "20"),
+                ("vqos[0].grc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].drc.enable", "0"), // an unrelated client line is kept
             ] {
                 assert_eq!(
-                    announced(&announce, name).as_deref(),
-                    Some(adaptive),
+                    sdp_attribute(&announce, name).as_deref(),
+                    Some(value),
                     "{width}x{height} {name}"
                 );
             }
-            assert_eq!(
-                announced(&announce, "vqos[0].dfc.qpMaxUpperLimit").as_deref(),
-                Some("200")
+            assert!(
+                announce.find("a=x-nv-vqos[0].drc.minQpHeadroom").unwrap()
+                    < announce.find("t=0 0").unwrap(),
+                "QP settings are session-level attributes"
             );
         }
     }
@@ -622,11 +571,13 @@ mod tests {
             let av1_scale = format!("v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:{upper}\r\n");
             assert_eq!(av1_qp_settings(&announce, &av1_scale), announce, "{upper}");
         }
-        // 49 is the last H.26x-scale value; it is still rewritten.
+        // 49 is the last H.26x-scale value; it is still rewritten. Without a
+        // `t=` line the values are appended.
         let boundary = "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:49\r\n";
+        let without_t = "v=0\r\na=x-nv-vqos[0].bitStreamFormat:2\r\n";
         assert_eq!(
-            announced(
-                &av1_qp_settings(&announce, boundary),
+            sdp_attribute(
+                &av1_qp_settings(without_t, boundary),
                 "vqos[0].drc.upperQpThreshold"
             )
             .as_deref(),
@@ -635,83 +586,23 @@ mod tests {
     }
     #[test]
     fn av1_qp_settings_scale_only_server_offered_resolution_adjustments() {
-        let announce = av1_qp_settings(&qp_announce(2, 3840, 2160), "v=0\r\n");
-        assert_eq!(
-            announced(&announce, "vqos[0].drc.upperQpThreshold").as_deref(),
-            Some("200"),
-            "an absent baseline is treated as the H.26x scale"
-        );
-        for control in ["drc", "dfc", "grc"] {
+        // Byte wrap as in the official client's u8 field: 60 * 5 = 300 -> 44. A
+        // value that does not fit that byte, or no value, is not scaled.
+        for (offer, sent) in [
+            ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:60", Some("44")),
+            ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:256", None),
+            ("", None),
+        ] {
+            let describe = format!("v=0\r\n{offer}\r\n");
+            let announce = av1_qp_settings(&qp_announce(2, 3840, 2160), &describe);
+            let read = |name: &str| sdp_attribute(&announce, &format!("vqos[0].{name}"));
+            assert_eq!(read("drc.qpMaxResThresholdAdj").as_deref(), sent, "{offer}");
+            assert_eq!(read("grc.qpMaxResThresholdAdj"), None);
             assert_eq!(
-                announced(
-                    &announce,
-                    &format!("vqos[0].{control}.qpMaxResThresholdAdj")
-                ),
-                None,
-                "{control}: nothing to scale without a server value"
+                read("drc.upperQpThreshold").as_deref(),
+                Some("200"),
+                "an absent baseline is treated as the H.26x scale"
             );
-        }
-        // Byte wrap, mirrored from the official client: 60 * 5 = 300 -> 44.
-        let wrapped = av1_qp_settings(
-            &qp_announce(2, 3840, 2160),
-            "v=0\r\na=x-nv-vqos[0].drc.qpMaxResThresholdAdj:60\r\n",
-        );
-        assert_eq!(
-            announced(&wrapped, "vqos[0].drc.qpMaxResThresholdAdj").as_deref(),
-            Some("44"),
-            "byte arithmetic, as in the official client"
-        );
-        // A value that does not fit the official byte field is ignored, not scaled.
-        let oversized = av1_qp_settings(
-            &qp_announce(2, 3840, 2160),
-            "v=0\r\na=x-nv-vqos[0].drc.qpMaxResThresholdAdj:256\r\n",
-        );
-        assert_eq!(
-            announced(&oversized, "vqos[0].drc.qpMaxResThresholdAdj"),
-            None
-        );
-    }
-    #[test]
-    fn announce_body_carries_av1_qp_settings_even_when_offered() {
-        let mut announce = qp_announce(2, 3840, 2160);
-        for line in [
-            "vqos[0].fec.enable:1",
-            "vqos[0].fec.rateDropWindow:10",
-            "vqos[0].fec.minRequiredFecPackets:2",
-            "vqos[0].fec.repairPercent:20",
-            "vqos[0].fec.repairMinPercent:20",
-            "vqos[0].fec.repairMaxPercent:35",
-            "vqos[0].bllFec.enable:0",
-            "packetPacing.version:3",
-            "packetPacing.mode:1",
-            "packetPacing.numGroups:5",
-            "packetPacing.maxDelayUs:4000",
-            "packetPacing.minNumPacketsFrame:10",
-            "packetPacing.minNumPacketsPerGroup:15",
-            "packetPacing.enableAccurateSleep:1",
-            "packetPacing.enableSmoothTransition:1",
-            "packetPacing.allowFpsBasedToggle:1",
-            "vqos[0].bw.maximumBitrateKbps:200000",
-            "video[0].framePacing.feedbackMode:1",
-        ] {
-            announce = announce.replacen("t=0 0", &format!("a=x-nv-{line}\r\nt=0 0"), 1);
-        }
-        // The server already offers two of the AV1 values. They are still sent,
-        // and the server-baseline filter that runs after negotiation keeps them.
-        let describe = "v=0\r\n\
-            a=x-nv-vqos[0].drc.upperQpThreshold:39\r\n\
-            a=x-nv-vqos[0].dfc.minQpHeadroom:20\r\n\
-            a=x-nv-vqos[0].grc.qpCodecThresholdAdj:0\r\n\
-            m=video 5004 RTP/AVP\r\n";
-        let effective = negotiated_announce(&announce, describe, &mut json!({})).unwrap();
-        let body = super::super::omit_server_announce_attributes(&effective, describe);
-        for (name, value) in [
-            ("vqos[0].drc.upperQpThreshold", "200"),
-            ("vqos[0].dfc.qpMaxUpperLimit", "200"),
-            ("vqos[0].dfc.minQpHeadroom", "20"),
-            ("vqos[0].grc.qpCodecThresholdAdj", "0"),
-        ] {
-            assert_eq!(announced(&body, name).as_deref(), Some(value), "{name}");
         }
     }
 }
