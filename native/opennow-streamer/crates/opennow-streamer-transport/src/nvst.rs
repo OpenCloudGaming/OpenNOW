@@ -660,8 +660,7 @@ pub struct NvstFeedbackState {
     pub(crate) frame_invalidation: FrameInvalidationFeedback,
     pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
     nack_overflows: AtomicU64,
-    /// Packets named in NACKs and when they were first requested. See
-    /// `take_retransmission_request`.
+    /// When each packet named in a NACK was first requested. See `take_retransmission_request`.
     retransmission_requests: Mutex<BTreeMap<u64, Instant>>,
     last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
@@ -1028,9 +1027,7 @@ impl NvstFeedbackState {
     }
 
     /// Whether `index` was asked for in a NACK within `RETRANSMISSION_ACCEPT_WINDOW`; consumes
-    /// the request. The Mjolnir server sends most NACK answers without SRTP protection
-    /// (payload type 106, no authentication tag), so a packet that fails authentication is
-    /// accepted only as the answer to a request, once.
+    /// the request.
     fn take_retransmission_request(&self, index: u64, now: Instant) -> bool {
         let mut requests = self
             .retransmission_requests
@@ -4376,9 +4373,8 @@ impl FecBlock {
 struct FecReorderBuffer {
     blocks: BTreeMap<u64, FecBlock>,
     completed_through: Option<u64>,
-    /// How much longer than `MJOLNIR_REORDER_DEQUEUE_TIMEOUT` a gap is held for its
-    /// retransmission, set by the receiver. See `overdue`.
-    grace: Duration,
+    /// Frame types are known, so a gap can be held for its retransmission. Set by the receiver.
+    hold_for_retransmission: bool,
     /// A loss episode is open: frames are withheld until a recovery frame. Set by the receiver.
     recovering: bool,
     shard_len: usize,
@@ -4389,7 +4385,7 @@ impl FecReorderBuffer {
         Self {
             blocks: BTreeMap::new(),
             completed_through: None,
-            grace: Duration::ZERO,
+            hold_for_retransmission: false,
             recovering: false,
             shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE,
         }
@@ -4454,16 +4450,19 @@ impl FecReorderBuffer {
         result
     }
 
-    /// How long the head gap is held. The extra wait for its retransmission lasts only while the
-    /// frames it would release at once fit the smallest media queue behind the receiver.
+    /// How long the head gap is held. Past the usual wait it is held for its retransmission while
+    /// the frames that would come out at once fit the smallest media queue behind the receiver.
+    /// The recovery frame is still asked for at the usual time (`anticipate`, or the open
+    /// episode's request), and a complete one queued behind the gap ends the wait. One whose
+    /// first packet was lost is not recognised (the type is read from it): its gap is held on.
     fn hold(&self) -> Duration {
         let held_frames = self
             .blocks
             .values()
             .filter(|block| block.layout.block_index == block.layout.last_block_index)
             .count();
-        if held_frames < MAX_HELD_FRAMES {
-            MJOLNIR_REORDER_DEQUEUE_TIMEOUT + self.grace
+        if self.hold_for_retransmission && held_frames < MAX_HELD_FRAMES {
+            RETRANSMISSION_WAIT
         } else {
             MJOLNIR_REORDER_DEQUEUE_TIMEOUT
         }
@@ -4965,7 +4964,8 @@ impl NvstVideoReceiver {
         }
     }
 
-    /// An unprotected answer to one of this receiver's NACKs, on the bound SSRC. This is not
+    /// The Mjolnir server answers most NACKs without SRTP protection (payload type 106, no tag).
+    /// Such a packet is taken once, as the answer to a NACK, on the bound SSRC. This is not
     /// authentication: a sender that can use the server's address, port and SSRC gets one packet
     /// into the stream for each index NACKed in the last 500 ms that the replay window allows.
     fn unprotected_retransmission(&mut self, datagram: &[u8], now: Instant) -> Option<RtpPacket> {
@@ -5014,18 +5014,17 @@ impl NvstVideoReceiver {
         }
         let packet = match self.srtp.unprotect(datagram) {
             Ok(packet) => packet,
-            Err(reason) => match (reason == NvstDropReason::AuthenticationFailed)
-                .then(|| self.unprotected_retransmission(datagram, now))
-                .flatten()
+            Err(NvstDropReason::AuthenticationFailed)
+                if let Some(packet) = self.unprotected_retransmission(datagram, now) =>
             {
-                Some(packet) => packet,
-                None => {
-                    if reason == NvstDropReason::ReplayRejected {
-                        self.replay_rejections += 1;
-                    }
-                    return vec![NvstReceiveEvent::Dropped(reason)];
+                packet
+            }
+            Err(reason) => {
+                if reason == NvstDropReason::ReplayRejected {
+                    self.replay_rejections += 1;
                 }
-            },
+                return vec![NvstReceiveEvent::Dropped(reason)];
+            }
         };
         if let Some(expected) = self.config.expected_payload_type
             && packet.header.payload_type != expected
@@ -5125,18 +5124,7 @@ impl NvstVideoReceiver {
 
     fn tune_fec_reorder(&mut self) {
         self.fec_reorder.recovering = self.frame_invalidation.active();
-        self.fec_reorder.grace = self.retransmission_grace();
-    }
-
-    /// Holds a gap until its retransmission can arrive, while frame types are known. The
-    /// recovery frame is still requested at the usual time (`anticipate`, or the open episode's
-    /// request), and a complete recovery frame queued behind the gap ends the wait. One whose
-    /// first packet was lost is not recognised (the type is read from it): its gap is held on.
-    fn retransmission_grace(&self) -> Duration {
-        if !self.frame_invalidation.frame_types_known() {
-            return Duration::ZERO;
-        }
-        RETRANSMISSION_WAIT.saturating_sub(MJOLNIR_REORDER_DEQUEUE_TIMEOUT)
+        self.fec_reorder.hold_for_retransmission = self.frame_invalidation.frame_types_known();
     }
 
     fn consume_fec_result(

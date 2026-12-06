@@ -156,11 +156,10 @@ impl FrameInvalidation {
         true
     }
 
-    /// A gap has waited the usual time for its retransmission and is held a little longer.
-    /// Report the frames at risk now, when the give-up would have, so the server's recovery
-    /// frame is asked for no later than without the extra wait. Nothing is withheld: if the
-    /// retransmission completes the gap, its frames are delivered and the server's answer is an
-    /// ordinary keyframe. If not, the give-up follows with the full range. One request per stall.
+    /// A gap has waited the usual time and is held for its retransmission. Report the frames at
+    /// risk now, as the give-up would have. Nothing is withheld: if the retransmission completes
+    /// the gap, the server's answer is an ordinary keyframe; if not, the give-up follows with the
+    /// full range. One request per stall.
     pub(crate) fn anticipate(&mut self, revealed_by_frame: u32, feedback: &NvstFeedbackState) {
         let Some(last) = self.last_frame else {
             return;
