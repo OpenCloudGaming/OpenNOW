@@ -1,6 +1,8 @@
 #include "streaming/rendering/WaylandHdrOutput.h"
 
 #include <QGuiApplication>
+#include <QScreen>
+#include <QSignalSpy>
 #include <QTest>
 #include <QWindow>
 #include <limits>
@@ -152,6 +154,36 @@ private slots:
         QCOMPARE(state.targetMinimumNits, 0.0f);
         QCOMPARE(state.targetMaximumNits, 0.0f);
         for (double coordinate : state.targetPrimaries) QCOMPARE(coordinate, 0.0);
+    }
+
+    void containedGeometryChangesKeepHdrUntilWindowLeavesOutput()
+    {
+        QWindow window;
+        const QRect screenGeometry = window.screen()->geometry();
+        const QPoint inside = screenGeometry.topLeft() + QPoint(48, 48);
+        window.setGeometry(QRect(inside, QSize(128, 128)));
+        window.show();
+        WaylandHdrOutput observer;
+        observer.attach(&window);
+        QCoreApplication::processEvents();
+        QVERIFY(screenGeometry.contains(window.frameGeometry()));
+
+        observer.publish(WaylandHdrOutput::stateForDescription(hdrDescription()));
+        QSignalSpy changes(&observer, &WaylandHdrOutput::changed);
+        window.setPosition(inside + QPoint(24, 24));
+        window.resize(160, 160);
+        QCoreApplication::processEvents();
+        QVERIFY(observer.state().supported);
+        QCOMPARE(changes.count(), 0);
+
+        window.setX(screenGeometry.right() - 32);
+        QTRY_VERIFY(!observer.state().supported);
+        QCOMPARE(changes.count(), 1);
+
+        window.setPosition(inside);
+        QCoreApplication::processEvents();
+        QVERIFY(!observer.state().supported);
+        QCOMPARE(changes.count(), 1);
     }
 
     void nonWaylandAndWindowLifecycleFailClosed()
