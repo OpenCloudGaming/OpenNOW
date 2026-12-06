@@ -1,9 +1,7 @@
 import SwiftUI
 import UIKit
-import ImageIO
 import GameController
 import Combine
-import CryptoKit
 
 func catalogStableGameKey(_ game: CloudGame) -> String {
     if let uuid = game.uuid?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty {
@@ -23,7 +21,25 @@ final class CatalogControllerShortcutCoordinator: ObservableObject {
         let play: () -> Void
     }
 
-    private var focusedActions: FocusedActions?
+    enum ShortcutAction: Hashable {
+        case favorite
+        case play
+    }
+
+    private struct HeldShortcut: Hashable {
+        let controller: ObjectIdentifier
+        let action: ShortcutAction
+    }
+
+    private var focusedActions: FocusedActions? {
+        didSet {
+            if oldValue?.owner != focusedActions?.owner {
+                heldShortcuts.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+    private var heldShortcuts: Set<HeldShortcut> = []
+    private var attachmentGeneration = UUID()
     private var attachedControllers: [GCController] = []
     private var notificationObservers: [NSObjectProtocol] = []
 
@@ -81,555 +97,51 @@ final class CatalogControllerShortcutCoordinator: ObservableObject {
         focusedActions = nil
     }
 
+    func handleShortcut(_ action: ShortcutAction, pressed: Bool, controller: ObjectIdentifier) {
+        guard isEnabled, let focusedActions else { return }
+        let shortcut = HeldShortcut(controller: controller, action: action)
+        if pressed {
+            heldShortcuts.insert(shortcut)
+            return
+        }
+        guard heldShortcuts.remove(shortcut) != nil else { return }
+        switch action {
+        case .favorite: focusedActions.favorite()
+        case .play: focusedActions.play()
+        }
+    }
+
     private func refreshControllers() {
         guard isEnabled else { return }
         detachControllerHandlers()
         attachedControllers = GCController.controllers().filter { $0.extendedGamepad != nil }
         controllerConnected = !attachedControllers.isEmpty
 
+        let generation = attachmentGeneration
         for controller in attachedControllers {
-            controller.extendedGamepad?.buttonX.pressedChangedHandler = { [weak self] _, _, pressed in
-                guard !pressed else { return }
-                Task { @MainActor in
-                    guard let self, self.isEnabled else { return }
-                    self.focusedActions?.favorite()
-                }
-            }
-            controller.extendedGamepad?.buttonY.pressedChangedHandler = { [weak self] _, _, pressed in
-                guard !pressed else { return }
-                Task { @MainActor in
-                    guard let self, self.isEnabled else { return }
-                    self.focusedActions?.play()
+            guard let gamepad = controller.extendedGamepad else { continue }
+            controller.handlerQueue = .main
+            let controllerID = ObjectIdentifier(controller)
+            for (button, action) in [(gamepad.buttonX, ShortcutAction.favorite), (gamepad.buttonY, .play)] {
+                button.pressedChangedHandler = { [weak self] _, _, pressed in
+                    // Handle focus and input together on the controller's main callback queue.
+                    MainActor.assumeIsolated {
+                        guard let self, self.attachmentGeneration == generation else { return }
+                        self.handleShortcut(action, pressed: pressed, controller: controllerID)
+                    }
                 }
             }
         }
     }
 
     private func detachControllerHandlers() {
+        attachmentGeneration = UUID()
+        heldShortcuts.removeAll(keepingCapacity: true)
         for controller in attachedControllers {
             controller.extendedGamepad?.buttonX.pressedChangedHandler = nil
             controller.extendedGamepad?.buttonY.pressedChangedHandler = nil
         }
         attachedControllers.removeAll()
-    }
-}
-
-final class OpenNOWImageCache {
-    static let shared = OpenNOWImageCache()
-
-    private let cache = NSCache<NSString, UIImage>()
-
-    private init() {
-        cache.countLimit = 240
-        cache.totalCostLimit = 96 * 1024 * 1024
-    }
-
-    static func configureURLCache() {
-        URLCache.shared = URLCache(
-            memoryCapacity: 64 * 1024 * 1024,
-            diskCapacity: 256 * 1024 * 1024,
-            diskPath: "OpenNOWURLCache"
-        )
-        Task(priority: .utility) {
-            await OpenNOWImageDiskCache.prepare()
-        }
-    }
-
-    func image(for url: URL, targetPixelSize: Int) -> UIImage? {
-        cache.object(forKey: cacheKey(url: url, targetPixelSize: targetPixelSize))
-    }
-
-    func insert(_ image: UIImage, for url: URL, targetPixelSize: Int, cost: Int) {
-        cache.setObject(image, forKey: cacheKey(url: url, targetPixelSize: targetPixelSize), cost: cost)
-    }
-
-    func removeAll() {
-        cache.removeAllObjects()
-    }
-
-    static func removeAllPersistentImages() {
-        Task(priority: .utility) {
-            await OpenNOWImageDiskCache.removeAll()
-        }
-    }
-
-    private func cacheKey(url: URL, targetPixelSize: Int) -> NSString {
-        "\(url.absoluteString)#\(normalizedImageTargetPixelSize(targetPixelSize))" as NSString
-    }
-}
-
-/// Artwork bytes on disk, keyed by URL.
-///
-/// Deliberately **not** an actor. Every method here is a file syscall against a path derived purely
-/// from the URL, so there is no shared mutable state to protect — and an actor would have serialised
-/// them: a screen of cards would queue its reads behind one another and behind every atomic write,
-/// on one executor, while the six-wide network gate sat idle. The only thing that needs guarding is
-/// how often the directory gets swept, which `OpenNOWImageDiskCachePruneClock` owns.
-private enum OpenNOWImageDiskCache {
-    private static let maximumAge: TimeInterval = 30 * 24 * 60 * 60
-    private static let maximumBytes = 512 * 1024 * 1024
-
-    private static let directoryURL: URL? = FileManager.default
-        .urls(for: .cachesDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("OpenNOWArtwork", isDirectory: true)
-
-    static func prepare() async {
-        ensureDirectoryExists()
-        guard await OpenNOWImageDiskCachePruneClock.shared.claim(force: true) else { return }
-        prune()
-    }
-
-    /// The file holding this URL's bytes, if it exists and has not aged out. Callers decode from
-    /// the file rather than from `Data`, so a cache hit never materialises the encoded image.
-    static func freshFileURL(for url: URL) -> URL? {
-        guard let fileURL = fileURL(for: url),
-              let values = try? fileURL.resourceValues(
-                forKeys: [.contentModificationDateKey, .fileSizeKey]
-              ),
-              (values.fileSize ?? 0) > 0,
-              Date().timeIntervalSince(values.contentModificationDate ?? .distantPast) <= maximumAge else {
-            return nil
-        }
-        return fileURL
-    }
-
-    static func store(_ data: Data, for url: URL) async {
-        guard !data.isEmpty, let fileURL = fileURL(for: url) else { return }
-        ensureDirectoryExists()
-        do {
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            // Artwork can always be fetched again; cache writes must not block rendering.
-            return
-        }
-        guard await OpenNOWImageDiskCachePruneClock.shared.claim(force: false) else { return }
-        prune()
-    }
-
-    static func remove(for url: URL) {
-        guard let fileURL = fileURL(for: url) else { return }
-        try? FileManager.default.removeItem(at: fileURL)
-    }
-
-    static func removeAll() async {
-        guard let directoryURL else { return }
-        try? FileManager.default.removeItem(at: directoryURL)
-        ensureDirectoryExists()
-        await OpenNOWImageDiskCachePruneClock.shared.reset()
-    }
-
-    private static func ensureDirectoryExists() {
-        guard let directoryURL else { return }
-        try? FileManager.default.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true
-        )
-    }
-
-    private static func fileURL(for url: URL) -> URL? {
-        guard let directoryURL else { return nil }
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        return directoryURL.appendingPathComponent(digest).appendingPathExtension("image")
-    }
-
-    /// Only ever reached after the clock has granted a sweep, so the directory enumeration cannot
-    /// land on the path that just wrote one file.
-    private static func prune() {
-        let now = Date()
-        guard let directoryURL,
-              let files = try? FileManager.default.contentsOfDirectory(
-                at: directoryURL,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-              ) else {
-            return
-        }
-
-        var entries = files.compactMap { fileURL -> (url: URL, date: Date, bytes: Int)? in
-            guard let values = try? fileURL.resourceValues(
-                forKeys: [.contentModificationDateKey, .fileSizeKey]
-            ) else {
-                return nil
-            }
-            return (fileURL, values.contentModificationDate ?? .distantPast, values.fileSize ?? 0)
-        }
-
-        for entry in entries where now.timeIntervalSince(entry.date) > maximumAge {
-            try? FileManager.default.removeItem(at: entry.url)
-        }
-        entries.removeAll { now.timeIntervalSince($0.date) > maximumAge }
-
-        var totalBytes = entries.reduce(0) { $0 + $1.bytes }
-        guard totalBytes > maximumBytes else { return }
-        for entry in entries.sorted(by: { $0.date < $1.date }) where totalBytes > maximumBytes {
-            try? FileManager.default.removeItem(at: entry.url)
-            totalBytes -= entry.bytes
-        }
-    }
-}
-
-/// Decides when the artwork directory may be swept. Claiming is what makes a sweep exclusive, so a
-/// hundred concurrent stores produce at most one enumeration an hour between them.
-private actor OpenNOWImageDiskCachePruneClock {
-    static let shared = OpenNOWImageDiskCachePruneClock()
-
-    private static let interval: TimeInterval = 60 * 60
-    private var lastPruneAt = Date.distantPast
-
-    func claim(force: Bool) -> Bool {
-        let now = Date()
-        guard force || now.timeIntervalSince(lastPruneAt) >= Self.interval else { return false }
-        lastPruneAt = now
-        return true
-    }
-
-    func reset() {
-        lastPruneAt = .distantPast
-    }
-}
-
-private actor OpenNOWImageLoadGate {
-    static let shared = OpenNOWImageLoadGate(limit: 6)
-
-    private let limit: Int
-    private var available: Int
-    private var waiters: [(
-        id: UUID,
-        priority: TaskPriority,
-        continuation: CheckedContinuation<Void, Error>
-    )] = []
-
-    init(limit: Int) {
-        self.limit = limit
-        self.available = limit
-    }
-
-    func acquire() async throws {
-        if available > 0 {
-            available -= 1
-            return
-        }
-
-        let id = UUID()
-        let priority = Task.currentPriority
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                waiters.append((id, priority, continuation))
-            }
-        } onCancel: {
-            Task {
-                await self.cancelWaiter(id)
-            }
-        }
-    }
-
-    func release() {
-        guard !waiters.isEmpty else {
-            available = min(available + 1, limit)
-            return
-        }
-
-        let nextIndex = waiters.indices.max {
-            waiters[$0].priority.rawValue < waiters[$1].priority.rawValue
-        } ?? waiters.startIndex
-        let next = waiters.remove(at: nextIndex)
-        next.continuation.resume()
-    }
-
-    private func cancelWaiter(_ id: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-        let waiter = waiters.remove(at: index)
-        waiter.continuation.resume(throwing: CancellationError())
-    }
-}
-
-struct OpenNOWImageLoadRequest: Hashable, Sendable {
-    let url: URL
-    let targetPixelSize: Int
-}
-
-private struct OpenNOWLoadedImage {
-    let image: UIImage
-    let cost: Int
-    let data: Data
-}
-
-private enum OpenNOWImageDecoder {
-    static func downsample(data: Data, targetPixelSize: Int) -> UIImage? {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, options) else {
-            return UIImage(data: data)
-        }
-        return downsample(source: source, targetPixelSize: targetPixelSize)
-            ?? UIImage(data: data)
-    }
-
-    static func downsample(fileURL: URL, targetPixelSize: Int) -> UIImage? {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, options) else {
-            return UIImage(contentsOfFile: fileURL.path)
-        }
-        return downsample(source: source, targetPixelSize: targetPixelSize)
-            ?? UIImage(contentsOfFile: fileURL.path)
-    }
-
-    static func downsampledImage(data: Data, targetPixelSize: Int) async throws -> UIImage {
-        try await Task.detached(priority: .utility) {
-            try Task.checkCancellation()
-            guard let decoded = downsample(data: data, targetPixelSize: targetPixelSize) else {
-                throw URLError(.cannotDecodeContentData)
-            }
-            return decoded
-        }.value
-    }
-
-    static func downsampledImage(fileURL: URL, targetPixelSize: Int) async throws -> UIImage {
-        try await Task.detached(priority: .utility) {
-            try Task.checkCancellation()
-            guard let decoded = downsample(fileURL: fileURL, targetPixelSize: targetPixelSize) else {
-                throw URLError(.cannotDecodeContentData)
-            }
-            return decoded
-        }.value
-    }
-
-    private static func downsample(source: CGImageSource, targetPixelSize: Int) -> UIImage? {
-        let maxPixelSize = max(160, targetPixelSize)
-        let downsampleOptions = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ] as CFDictionary
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions) else {
-            return nil
-        }
-        return UIImage(cgImage: cgImage, scale: UIScreen.main.scale, orientation: .up)
-    }
-}
-
-private enum OpenNOWRemoteImageFetcher {
-    /// Artwork gets its own session with no `URLCache`. `OpenNOWImageDiskCache` already holds every
-    /// byte this fetcher returns, and is consulted before the fetcher runs at all, so the shared
-    /// cache was writing a second copy of every image to disk and evicting real API responses to
-    /// make room for it.
-    private static let session: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.networkServiceType = .responsiveData
-        configuration.httpMaximumConnectionsPerHost = 6
-        return URLSession(configuration: configuration)
-    }()
-
-    static func load(url: URL, targetPixelSize: Int) async throws -> OpenNOWLoadedImage {
-        try Task.checkCancellation()
-        try await OpenNOWImageLoadGate.shared.acquire()
-
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            await OpenNOWImageLoadGate.shared.release()
-            throw error
-        }
-        // The gate protects scarce network work, not CPU decoding. Returning the slot here lets the
-        // next visible card start downloading while ImageIO down-samples this response off-main.
-        await OpenNOWImageLoadGate.shared.release()
-        try Task.checkCancellation()
-
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
-        }
-
-        let image = try await OpenNOWImageDecoder.downsampledImage(
-            data: data,
-            targetPixelSize: targetPixelSize
-        )
-
-        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
-        return OpenNOWLoadedImage(image: image, cost: cost, data: data)
-    }
-}
-
-actor OpenNOWRemoteImagePipeline {
-    static let shared = OpenNOWRemoteImagePipeline()
-
-    private struct Load {
-        let id: UUID
-        let task: Task<UIImage, Error>
-        var subscribers: Set<UUID>
-    }
-
-    private let imageLoader: @Sendable (OpenNOWImageLoadRequest) async throws -> UIImage
-    private var inFlight: [OpenNOWImageLoadRequest: Load] = [:]
-
-    init(imageLoader: @escaping @Sendable (OpenNOWImageLoadRequest) async throws -> UIImage = {
-        try await OpenNOWRemoteImagePipeline.fetchImage($0)
-    }) {
-        self.imageLoader = imageLoader
-    }
-
-    func load(_ request: OpenNOWImageLoadRequest) async throws -> UIImage {
-        try Task.checkCancellation()
-        if let cached = OpenNOWImageCache.shared.image(
-            for: request.url,
-            targetPixelSize: request.targetPixelSize
-        ) {
-            return cached
-        }
-        let subscriber = UUID()
-        let load: Load
-        if var existing = inFlight[request] {
-            existing.subscribers.insert(subscriber)
-            inFlight[request] = existing
-            load = existing
-        } else {
-            let loader = imageLoader
-            let task = Task(priority: Task.currentPriority) {
-                try await loader(request)
-            }
-            load = Load(id: UUID(), task: task, subscribers: [subscriber])
-            inFlight[request] = load
-        }
-
-        return try await withTaskCancellationHandler {
-            do {
-                let image = try await load.task.value
-                unsubscribe(request, loadID: load.id, subscriber: subscriber)
-                try Task.checkCancellation()
-                return image
-            } catch {
-                unsubscribe(request, loadID: load.id, subscriber: subscriber)
-                throw error
-            }
-        } onCancel: {
-            Task { await self.unsubscribe(request, loadID: load.id, subscriber: subscriber) }
-        }
-    }
-
-    private func unsubscribe(_ request: OpenNOWImageLoadRequest, loadID: UUID, subscriber: UUID) {
-        guard var load = inFlight[request], load.id == loadID else { return }
-        load.subscribers.remove(subscriber)
-        if load.subscribers.isEmpty {
-            inFlight[request] = nil
-            load.task.cancel()
-        } else {
-            inFlight[request] = load
-        }
-    }
-
-    nonisolated static func fetchImage(_ request: OpenNOWImageLoadRequest) async throws -> UIImage {
-        if let diskFile = OpenNOWImageDiskCache.freshFileURL(for: request.url) {
-            do {
-                let diskImage = try await OpenNOWImageDecoder.downsampledImage(
-                    fileURL: diskFile,
-                    targetPixelSize: request.targetPixelSize
-                )
-                let cost = diskImage.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-                OpenNOWImageCache.shared.insert(
-                    diskImage,
-                    for: request.url,
-                    targetPixelSize: request.targetPixelSize,
-                    cost: cost
-                )
-                return diskImage
-            } catch {
-                OpenNOWImageDiskCache.remove(for: request.url)
-            }
-        }
-
-        let loaded = try await OpenNOWRemoteImageFetcher.load(
-            url: request.url,
-            targetPixelSize: request.targetPixelSize
-        )
-        OpenNOWImageCache.shared.insert(
-            loaded.image,
-            for: request.url,
-            targetPixelSize: request.targetPixelSize,
-            cost: loaded.cost
-        )
-        Task.detached(priority: .utility) {
-            await OpenNOWImageDiskCache.store(loaded.data, for: request.url)
-        }
-        return loaded.image
-    }
-}
-
-@MainActor
-private final class CachedRemoteImageLoader: ObservableObject {
-    @Published private(set) var image: UIImage?
-    @Published private(set) var didFail = false
-
-    private var loadedRequest: OpenNOWImageLoadRequest?
-
-    func load(_ request: OpenNOWImageLoadRequest) async {
-        if loadedRequest == request && image != nil { return }
-
-        let previousRequest = loadedRequest
-        loadedRequest = request
-        didFail = false
-
-        if let cached = OpenNOWImageCache.shared.image(for: request.url, targetPixelSize: request.targetPixelSize) {
-            image = cached
-            return
-        }
-
-        if previousRequest?.url != request.url {
-            image = nil
-        }
-
-        do {
-            let loaded = try await OpenNOWRemoteImagePipeline.shared.load(request)
-            guard !Task.isCancelled, loadedRequest == request else { return }
-            image = loaded
-        } catch is CancellationError {
-            if loadedRequest == request {
-                didFail = false
-            }
-        } catch {
-            if loadedRequest == request, image == nil {
-                didFail = true
-            }
-        }
-    }
-}
-
-struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
-    let url: URL
-    let targetPixelSize: Int
-    // SwiftUI only creates these tasks for mounted views. Treat visible artwork as user-initiated so
-    // it wins the load gate over speculative/off-screen work and appears with the surrounding card.
-    var priority: TaskPriority = .userInitiated
-    let content: (Image) -> Content
-    let placeholder: () -> Placeholder
-    let failure: () -> Failure
-
-    @StateObject private var loader = CachedRemoteImageLoader()
-
-    private var request: OpenNOWImageLoadRequest {
-        OpenNOWImageLoadRequest(url: url, targetPixelSize: targetPixelSize)
-    }
-
-    var body: some View {
-        Group {
-            if let image = loader.image {
-                content(Image(uiImage: image))
-            } else if loader.didFail {
-                failure()
-            } else {
-                placeholder()
-            }
-        }
-        .task(id: request, priority: priority) {
-            await loader.load(request)
-        }
     }
 }
 
@@ -639,17 +151,20 @@ struct CatalogWallpaperBackdrop: View {
     /// Ignored when a custom image is set — a chosen photo always wins over a preset.
     var preset: CatalogWallpaperPreset = .colorfulAbstract
 
-    @State private var image: UIImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+    @State private var loadedWallpaper: (filename: String, image: UIImage)?
 
     var body: some View {
         GeometryReader { proxy in
-            let targetPixelSize = imageTargetPixelSize(for: proxy.size)
-            let loadID = "\(isEnabled)-\(managedFilename ?? "gradient")-\((targetPixelSize + 159) / 160)"
+            let targetPixelSize = imageTargetPixelSize(for: proxy.size, displayScale: displayScale)
+            let activeFilename = isEnabled ? managedFilename : nil
+            let loadID = activeFilename.map { "\($0)-\(targetPixelSize)" }
             Group {
                 if isEnabled {
                     ZStack {
-                        if let image {
-                            Image(uiImage: image)
+                        if let loadedWallpaper, loadedWallpaper.filename == activeFilename {
+                            Image(uiImage: loadedWallpaper.image)
                                 .resizable()
                                 .scaledToFill()
                                 .transition(.opacity)
@@ -671,8 +186,8 @@ struct CatalogWallpaperBackdrop: View {
                     Color(uiColor: .systemBackground)
                 }
             }
-            .task(id: loadID) {
-                await loadManagedWallpaper(targetPixelSize: targetPixelSize)
+            .task(id: loadID, priority: .utility) {
+                await loadManagedWallpaper(filename: activeFilename, targetPixelSize: targetPixelSize)
             }
         }
         .ignoresSafeArea()
@@ -706,21 +221,16 @@ struct CatalogWallpaperBackdrop: View {
     }
 
     @MainActor
-    private func loadManagedWallpaper(targetPixelSize: Int) async {
-        guard isEnabled,
-              let url = CatalogWallpaperStorage.wallpaperURL(for: managedFilename) else {
-            image = nil
+    private func loadManagedWallpaper(filename: String?, targetPixelSize: Int) async {
+        guard !Task.isCancelled else { return }
+        guard let filename else {
+            loadedWallpaper = nil
             return
         }
-        let loaded = await Task.detached(priority: .utility) {
-            OpenNOWImageDecoder.downsample(
-                fileURL: url,
-                targetPixelSize: targetPixelSize
-            )
-        }.value
+        let image = try? await OpenNOWImageDecoder.wallpaperImage(filename: filename, targetPixelSize: targetPixelSize)
         guard !Task.isCancelled else { return }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            image = loaded
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            loadedWallpaper = image.map { (filename, $0) }
         }
     }
 }
@@ -788,8 +298,9 @@ struct HomeView: View {
     }
 
     private var catalogGrid: some View {
-        GameCatalogGridView(
-            games: homeGridGames,
+        let games = homeGridGames
+        return GameCatalogGridView(
+            games: games,
             isLoading: store.isLoadingGames && store.allGames.isEmpty,
             isSearching: store.isSearchingCatalog,
             emptyTitle: homeEmptyTitle,
@@ -803,94 +314,74 @@ struct HomeView: View {
             onPlay: launchFromCard,
             onChooseLauncher: { selectedGameForLauncher = $0 }
         ) {
-            homeHeader
+            homeHeader(gameCount: games.count)
         } emptyActions: {
-            if (isHomeSearchActive || hasCatalogFilters) && !store.isSearchingCatalog {
-                Button(isHomeSearchActive && hasCatalogFilters ? "Clear Search and Filters" :
-                       isHomeSearchActive ? "Clear Search" : "Clear Filters") {
-                    store.searchText = ""
-                    isSearchPresented = false
-                    selectedStores.removeAll()
-                    selectedGenres.removeAll()
-                    touchControlsOnly = false
-                }
+            if hasCatalogFilters && !store.isSearchingCatalog {
+                Button("Clear Filters", action: clearCatalogFilters)
                 .buttonStyle(.borderedProminent)
                 .tint(brandAccent)
             }
         }
     }
 
-    private var homeHeader: some View {
+    private func homeHeader(gameCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             personalHomeSections
 
             CatalogControlsHeader(
                 title: isResultsMode ? "Results" : "Recommendations",
-                subtitle: homeHeaderTitle,
-                chips: homeActiveFilterChips,
-                onClear: isResultsMode ? {
-                    store.searchText = ""
-                    isSearchPresented = false
-                    selectedStores.removeAll()
-                    selectedGenres.removeAll()
-                    touchControlsOnly = false
-                } : nil
+                subtitle: homeHeaderTitle(count: gameCount),
+                chips: homeActiveFilterChips
             ) {
                 HStack(spacing: 8) {
                     if store.isSearchingCatalog {
                         ProgressView().accessibilityLabel("Searching games")
                     }
                     Menu {
-                        ForEach(CatalogGameSort.allCases, id: \.self) { option in
-                            Button {
-                                sort = option
-                            } label: {
-                                if sort == option { Label(option.label, systemImage: "checkmark") }
-                                else { Text(option.label) }
+                        Picker("Sort", selection: $sort) {
+                            ForEach(CatalogGameSort.allCases, id: \.self) { option in
+                                Text(option.label).tag(option)
                             }
                         }
+                        .pickerStyle(.inline)
                     } label: {
                         Label("Sort", systemImage: "arrow.up.arrow.down")
+                            .minimumHitTarget()
                     }
+                    .accessibilityValue(sort.label)
 
                     Menu {
                         Toggle("Touch controls", isOn: $touchControlsOnly)
+                            .menuActionDismissBehavior(.disabled)
                         if !availableStoreFilters.isEmpty {
                             Section("Stores") {
                                 ForEach(availableStoreFilters, id: \.self) { storeID in
-                                    Button {
-                                        toggle(storeID, in: &selectedStores)
-                                    } label: {
-                                        if selectedStores.contains(storeID) {
-                                            Label(storeDisplayName(storeID), systemImage: "checkmark")
-                                        } else { Text(storeDisplayName(storeID)) }
+                                    Toggle(isOn: filterBinding(storeID, in: $selectedStores)) {
+                                        Text(verbatim: storeDisplayName(storeID))
                                     }
+                                    .menuActionDismissBehavior(.disabled)
                                 }
                             }
                         }
                         if !availableGenreFilters.isEmpty {
                             Section("Genres") {
                                 ForEach(availableGenreFilters, id: \.self) { genre in
-                                    Button {
-                                        toggle(genre, in: &selectedGenres)
-                                    } label: {
-                                        if selectedGenres.contains(genre) {
-                                            Label(genre, systemImage: "checkmark")
-                                        } else { Text(genre) }
+                                    Toggle(isOn: filterBinding(genre, in: $selectedGenres)) {
+                                        Text(verbatim: genre)
                                     }
+                                    .menuActionDismissBehavior(.disabled)
                                 }
                             }
                         }
                         if hasCatalogFilters {
-                            Button("Clear Filters", systemImage: "xmark.circle") {
-                                selectedStores.removeAll()
-                                selectedGenres.removeAll()
-                                touchControlsOnly = false
+                            Button(action: clearCatalogFilters) {
+                                Label("Clear Filters", systemImage: "xmark.circle")
                             }
                         }
                     } label: {
                         Label(hasCatalogFilters ? "Filter \(selectedStores.count + selectedGenres.count + (touchControlsOnly ? 1 : 0))" : "Filter",
                               systemImage: "line.3.horizontal.decrease")
+                            .minimumHitTarget()
                     }
                 }
                 .font(.subheadline)
@@ -900,27 +391,49 @@ struct HomeView: View {
 
     @ViewBuilder
     private var personalHomeSections: some View {
-        if !isResultsMode && !newGamesHeroGames.isEmpty {
-            newGamesHeroSection
+        if isResultsMode {
+            CatalogFailureNotice()
+        } else {
+            let remoteSessions = store.resumableSessions.map { candidate in
+                (candidate: candidate, game: store.gameForRemoteSession(candidate))
+            }
+            let continuing = continueGameItems(remoteSessions: remoteSessions)
+            let queued = queueGames(remoteSessions: remoteSessions)
+            let shown = Set((continuing.map(\.game) + queued).map(catalogStableGameKey))
+            let favorites = favoriteGames(excluding: shown)
+            let activeID = store.activeSession?.id
+            let unresolved = Array(remoteSessions.lazy
+                .filter { $0.candidate.id != activeID }.prefix(6)
+                .filter { $0.candidate.status != 1 && $0.game == nil }.map(\.candidate))
+
+            let activeGames = store.activeSession.map { [$0.game] } ?? []
+            let excluded = shown.union((favorites + remoteSessions.compactMap(\.game) + activeGames).map(catalogStableGameKey))
+            let featured = newlyAddedStoreHeroGames(games: store.allGames, excludedGameKeys: excluded)
+            if !featured.isEmpty {
+                ComingNextCarousel(
+                    games: featured,
+                    isPaused: selectedGameForDetails != nil || selectedGameForLauncher != nil || pendingLaunchRequest != nil,
+                    onOpenDetails: { selectedGameForDetails = $0 }
+                )
+            }
+
+            CatalogFailureNotice()
+
+            if !continuing.isEmpty || !unresolved.isEmpty || !store.settings.dismissedContinuePlaying.isEmpty {
+                continueSection(items: continuing, unknownSessions: unresolved)
+            }
+
+            if !queued.isEmpty {
+                CatalogPosterRail(title: "In queue", symbol: "hourglass", games: queued,
+                    onOpenDetails: resumeQueueGame, onPlay: resumeQueueGame)
+            }
+
+            if !favorites.isEmpty {
+                CatalogPosterRail(title: "Favorites", symbol: "heart.fill", games: favorites,
+                    onOpenDetails: { selectedGameForDetails = $0 }, onPlay: launchFromCard,
+                    onChooseLauncher: { selectedGameForLauncher = $0 })
+            }
         }
-
-        CatalogFailureNotice()
-
-        if !isResultsMode && (jumpBackInHasContent || !store.settings.dismissedContinuePlaying.isEmpty) {
-            continueSection
-        }
-
-        if !isResultsMode && !queueGames.isEmpty {
-            CatalogPosterRail(title: "In queue", symbol: "hourglass", games: queueGames,
-                onOpenDetails: resumeQueueGame, onPlay: resumeQueueGame)
-        }
-
-        if !isResultsMode && !favoriteGames.isEmpty {
-            CatalogPosterRail(title: "Favorites", symbol: "heart.fill", games: favoriteGames,
-                onOpenDetails: { selectedGameForDetails = $0 }, onPlay: launchFromCard,
-                onChooseLauncher: { selectedGameForLauncher = $0 })
-        }
-
     }
 
     /// The same launch actions and artwork as the catalog, arranged as a console library.
@@ -947,8 +460,9 @@ struct HomeView: View {
                         onChooseLauncher: { selectedGameForLauncher = $0 })
                 }
 
-                if !homeGridGames.isEmpty {
-                    CatalogPosterRail(title: "Discover", symbol: "sparkles", games: Array(homeGridGames.prefix(30)),
+                let discoveries = Array(homeGridGames.prefix(30))
+                if !discoveries.isEmpty {
+                    CatalogPosterRail(title: "Discover", symbol: "sparkles", games: discoveries,
                         onOpenDetails: { selectedGameForDetails = $0 }, onPlay: launchFromCard,
                         onChooseLauncher: { selectedGameForLauncher = $0 })
                 } else if store.isLoadingGames {
@@ -966,7 +480,7 @@ struct HomeView: View {
         }
     }
 
-    private var continueSection: some View {
+    private func continueSection(items: [GameBannerActionItem], unknownSessions: [RemoteSessionCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Continue playing")
@@ -987,7 +501,7 @@ struct HomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(continueGameItems) { item in
+                    ForEach(items) { item in
                         GameBannerButton(
                             game: item.game,
                             subtitle: item.subtitle,
@@ -1005,7 +519,7 @@ struct HomeView: View {
                         }
                     }
 
-                    ForEach(unknownResumableSessions) { candidate in
+                    ForEach(unknownSessions) { candidate in
                         Button {
                             Haptics.light()
                             store.scheduleResume(candidate: candidate)
@@ -1024,49 +538,22 @@ struct HomeView: View {
         }
     }
 
-    private var newGamesHeroSection: some View {
-        ComingNextCarousel(
-            games: newGamesHeroGames,
-            isPaused: selectedGameForDetails != nil || selectedGameForLauncher != nil || pendingLaunchRequest != nil,
-            onOpenDetails: { selectedGameForDetails = $0 }
-        )
-    }
+    private typealias ResolvedSession = (candidate: RemoteSessionCandidate, game: CloudGame?)
 
-    private var newGamesHeroGames: [CloudGame] {
-        newlyAddedStoreHeroGames(
-            games: store.allGames,
-            excludedGameKeys: newGamesExcludedGameKeys
-        )
-    }
-
-    private var newGamesExcludedGameKeys: Set<String> {
-        var keys = Set(continueGameItems.map { catalogStableGameKey($0.game) })
-        keys.formUnion(queueGames.map(catalogStableGameKey))
-        keys.formUnion(favoriteGames.map(catalogStableGameKey))
-        if let activeGame = store.activeSession?.game {
-            keys.insert(catalogStableGameKey(activeGame))
-        }
-        for candidate in store.resumableSessions {
-            if let game = store.gameForRemoteSession(candidate) {
-                keys.insert(catalogStableGameKey(game))
-            }
-        }
-        return keys
-    }
-
-    private var queueGames: [CloudGame] {
+    private func queueGames(remoteSessions: [ResolvedSession]) -> [CloudGame] {
         var seen = Set<String>()
         var games: [CloudGame] = []
         if let active = store.activeSession, active.status == 1, store.sessionAvailability == .available,
            seen.insert(catalogStableGameKey(active.game)).inserted {
             games.append(active.game)
         }
-        for candidate in store.resumableSessions where candidate.status == 1 {
-            guard let game = store.gameForRemoteSession(candidate),
+        for (candidate, game) in remoteSessions where candidate.status == 1 {
+            guard let game,
                   seen.insert(catalogStableGameKey(game)).inserted else { continue }
             games.append(game)
+            if games.count == 8 { break }
         }
-        return Array(games.prefix(8))
+        return games
     }
 
     private func resumeQueueGame(_ game: CloudGame) {
@@ -1081,21 +568,25 @@ struct HomeView: View {
         }
     }
 
-    private var favoriteGames: [CloudGame] {
+    private func favoriteGames(excluding alreadyShown: Set<String>) -> [CloudGame] {
         let byId = store.catalogPresentation.homeFavoriteGamesByID
-        let alreadyShown = Set((continueGameItems.map(\.game) + queueGames).map(catalogStableGameKey))
-        return Array(store.settings.favoriteGameIds.compactMap { byId[$0] }
+        return Array(store.settings.favoriteGameIds.lazy.compactMap { byId[$0] }
             .filter { !alreadyShown.contains(catalogStableGameKey($0)) }.prefix(14))
     }
 
     private var homeGridGames: [CloudGame] {
-        let games = store.catalogPresentation.gridGames(query: store.searchText, remoteResults: store.remoteSearchResults,
-            stores: selectedStores, genres: selectedGenres, sort: sort)
-        return touchControlsOnly ? games.filter { NativeTouchSupport.catalogClaimsTouchSupport($0) } : games
+        store.catalogPresentation.gridGames(query: store.searchText, remoteResults: store.remoteSearchResults,
+            stores: selectedStores, genres: selectedGenres, sort: sort, touchOnly: touchControlsOnly)
     }
 
     private var hasCatalogFilters: Bool { !selectedStores.isEmpty || !selectedGenres.isEmpty || touchControlsOnly }
     private var isResultsMode: Bool { isHomeSearchActive || hasCatalogFilters }
+
+    private func clearCatalogFilters() {
+        selectedStores.removeAll()
+        selectedGenres.removeAll()
+        touchControlsOnly = false
+    }
 
     private var availableStoreFilters: [String] {
         store.catalogPresentation.storeFilters
@@ -1105,8 +596,17 @@ struct HomeView: View {
         store.catalogPresentation.genreFilters
     }
 
-    private func toggle(_ value: String, in selected: inout Set<String>) {
-        if !selected.insert(value).inserted { selected.remove(value) }
+    private func filterBinding(_ value: String, in selected: Binding<Set<String>>) -> Binding<Bool> {
+        Binding(
+            get: { selected.wrappedValue.contains(value) },
+            set: { isSelected in
+                if isSelected {
+                    selected.wrappedValue.insert(value)
+                } else {
+                    selected.wrappedValue.remove(value)
+                }
+            }
+        )
     }
 
     /// Searching the server takes a moment; saying so beats showing "No Matches" and then
@@ -1123,8 +623,11 @@ struct HomeView: View {
         return "No games match the selected search or filters. Try changing them."
     }
 
-    private var homeHeaderTitle: String {
-        let count = homeGridGames.count
+    private func homeHeaderTitle(count: Int) -> String {
+        if count == 0 {
+            if store.isSearchingCatalog { return "Searching…" }
+            if store.isLoadingGames || store.isLoadingFullCatalog { return "Loading Games…" }
+        }
         if isResultsMode {
             return count == 1 ? "1 Match" : "\(count) Matches"
         }
@@ -1132,14 +635,7 @@ struct HomeView: View {
     }
 
     private var homeActiveFilterChips: [CatalogFilterChip] {
-        let query = store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         var chips: [CatalogFilterChip] = []
-        if !query.isEmpty {
-            chips.append(CatalogFilterChip(label: "Search: \(query)") {
-                store.searchText = ""
-                isSearchPresented = false
-            })
-        }
         for storeID in selectedStores.sorted() {
             chips.append(CatalogFilterChip(label: storeDisplayName(storeID)) {
                 selectedStores.remove(storeID)
@@ -1156,10 +652,6 @@ struct HomeView: View {
         return chips
     }
 
-    private var jumpBackInHasContent: Bool {
-        !continueGameItems.isEmpty || !unknownResumableSessions.isEmpty
-    }
-
     private var isHomeSearchActive: Bool {
         !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -1173,12 +665,7 @@ struct HomeView: View {
         }
     }
 
-    private var resumableSessionsExcludingActive: [RemoteSessionCandidate] {
-        let activeId = store.activeSession?.id
-        return store.resumableSessions.filter { $0.id != activeId }
-    }
-
-    private var continueGameItems: [GameBannerActionItem] {
+    private func continueGameItems(remoteSessions: [ResolvedSession]) -> [GameBannerActionItem] {
         var items: [GameBannerActionItem] = []
         var seenGameKeys = Set<String>()
         if let active = store.activeSession, active.status != 1 || store.sessionAvailability != .available {
@@ -1198,8 +685,11 @@ struct HomeView: View {
             )
         }
 
-        for candidate in resumableSessionsExcludingActive.filter({ $0.status != 1 }).prefix(6) {
-            guard let game = store.gameForRemoteSession(candidate) else { continue }
+        let activeID = store.activeSession?.id
+        let recentRemoteSessions = remoteSessions.lazy
+            .filter { $0.candidate.id != activeID && $0.candidate.status != 1 }.prefix(6)
+        for (candidate, game) in recentRemoteSessions {
+            guard let game else { continue }
             guard seenGameKeys.insert(catalogStableGameKey(game)).inserted else { continue }
             items.append(
                 GameBannerActionItem(
@@ -1229,12 +719,6 @@ struct HomeView: View {
         }
 
         return items
-    }
-
-    private var unknownResumableSessions: [RemoteSessionCandidate] {
-        resumableSessionsExcludingActive
-            .prefix(6)
-            .filter { $0.status != 1 && store.gameForRemoteSession($0) == nil }
     }
 
 }
@@ -1282,18 +766,22 @@ func newlyAddedStoreHeroGames(
     guard limit > 0 else { return [] }
     let sectionIDPrefix = "section-cbc43218-6ad6-4ff3-8538-bc84f90c796c-"
     var seen = Set<String>()
-    let providerOrdered = games.filter { game in
+    var fallback: [CloudGame] = []
+    var visible: [CloudGame] = []
+    for game in games {
         let isWeeklySection = game.catalogSectionTitle?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .localizedCaseInsensitiveCompare("GFN Thursday") == .orderedSame
         let isWeeklySectionID = game.catalogSectionId?.hasPrefix(sectionIDPrefix) == true
-        guard isWeeklySection || isWeeklySectionID else { return false }
-        return seen.insert(catalogStableGameKey(game)).inserted
+        guard isWeeklySection || isWeeklySectionID else { continue }
+        let key = catalogStableGameKey(game)
+        guard seen.insert(key).inserted else { continue }
+        if fallback.count < limit { fallback.append(game) }
+        guard !excludedGameKeys.contains(key) else { continue }
+        visible.append(game)
+        if visible.count == limit { break }
     }
-    let nonRepeating = providerOrdered.filter {
-        !excludedGameKeys.contains(catalogStableGameKey($0))
-    }
-    return Array((nonRepeating.isEmpty ? providerOrdered : nonRepeating).prefix(limit))
+    return visible.isEmpty ? fallback : visible
 }
 
 struct CatalogFilterChip: Identifiable {
@@ -1308,7 +796,6 @@ struct CatalogControlsHeader<Controls: View>: View {
     let title: String
     let subtitle: String?
     let chips: [CatalogFilterChip]
-    let onClear: (() -> Void)?
     @ViewBuilder let controls: () -> Controls
 
     var body: some View {
@@ -1331,15 +818,6 @@ struct CatalogControlsHeader<Controls: View>: View {
                     HStack(spacing: 8) {
                         ForEach(chips) { chip in
                             CatalogFilterChipButton(chip: chip)
-                        }
-                        if let onClear {
-                            Button("Clear") {
-                                onClear()
-                            }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .minimumHitTarget()
                         }
                     }
                     .padding(.vertical, 1)
@@ -1374,17 +852,50 @@ private struct CatalogFilterChipButton: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
             }
-            .frame(minHeight: OpenNOWSpacing.hitTarget)
         }
         .font(.caption.weight(.semibold))
         .buttonStyle(.bordered)
         .controlSize(.small)
         .tint(.secondary)
+        .minimumHitTarget()
+        .accessibilityHint("Removes this filter")
+    }
+}
+
+struct CatalogGameRowContent<Artwork: View>: View {
+    let title: String
+    let subtitle: String?
+    @ViewBuilder let artwork: () -> Artwork
+
+    var body: some View {
+        HStack(spacing: OpenNOWSpacing.lg) {
+            artwork()
+                .frame(width: 60, height: 80)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: OpenNOWSpacing.xs) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(OpenNOWPalette.textPrimary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OpenNOWPalette.textFaint)
+                .accessibilityHidden(true)
+        }
     }
 }
 
 struct GameCatalogGridView<Header: View, EmptyActions: View>: View {
     @EnvironmentObject private var store: OpenNOWStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let games: [CloudGame]
     let isLoading: Bool
     var isSearching: Bool = false
@@ -1404,6 +915,9 @@ struct GameCatalogGridView<Header: View, EmptyActions: View>: View {
     @ViewBuilder let emptyActions: () -> EmptyActions
 
     private var columns: [GridItem] {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), alignment: .leading)]
+        }
         let scale = CGFloat(min(max(store.settings.posterSizeScale, 0.75), 1.4))
         let baseMinimum: CGFloat = store.settings.compactGameCards ? 132 : 154
         let baseMaximum: CGFloat = store.settings.compactGameCards ? 196 : 230
@@ -1423,13 +937,18 @@ struct GameCatalogGridView<Header: View, EmptyActions: View>: View {
                     .padding(.horizontal, 14)
 
                 if isLoading && games.isEmpty {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(0..<8, id: \.self) { _ in
-                            GameCatalogGridSkeletonCard()
+                    if dynamicTypeSize.isAccessibilitySize {
+                        ProgressView("Loading games…")
+                            .frame(maxWidth: .infinity, minHeight: 160)
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(0..<8, id: \.self) { _ in
+                                GameCatalogGridSkeletonCard()
+                            }
                         }
+                        .shimmeringSkeleton()
+                        .padding(.horizontal, 12)
                     }
-                    .shimmeringSkeleton()
-                    .padding(.horizontal, 12)
                 } else if games.isEmpty && isSearching {
                     ProgressView("Searching games…")
                         .frame(maxWidth: .infinity, minHeight: 160)
@@ -1480,6 +999,7 @@ private struct GameCatalogGridCard: View {
     @EnvironmentObject private var controllerShortcuts: CatalogControllerShortcutCoordinator
     @Environment(\.gameDetailsTransition) private var detailsTransition
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var detailsSourceID = UUID()
     @FocusState private var isPosterFocused: Bool
     @State private var isLegacyPosterFocused = false
@@ -1501,7 +1021,12 @@ private struct GameCatalogGridCard: View {
     var onChooseLauncher: (() -> Void)? = nil
 
     private var controlSize: CGFloat {
-        compact ? 36 : 42
+        if dynamicTypeSize.isAccessibilitySize { return 52 }
+        return compact ? 36 : 42
+    }
+
+    private var controlFont: Font {
+        dynamicTypeSize.isAccessibilitySize ? .system(size: 22, weight: .bold) : .headline.weight(.bold)
     }
 
     private var showsFavoriteControl: Bool {
@@ -1532,14 +1057,16 @@ private struct GameCatalogGridCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            poster
-            if showsTitle {
-                caption
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                gameRow
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    poster
+                    if showsTitle { caption }
+                }
             }
         }
-        // Long-press reaches every action the card offers, including the favourite toggle when
-        // the heart is hidden. `preview:` shows the artwork at size rather than a cropped cell.
         .contextMenu {
             if canLaunch {
                 Button { play() } label: { Label("Play", systemImage: "play.fill") }
@@ -1560,6 +1087,18 @@ private struct GameCatalogGridCard: View {
         // The buttons on the artwork are already exposed individually; repeating them as custom
         // actions would make VoiceOver read the same card three times.
         .accessibilityElement(children: .contain)
+        .onAppear {
+            updateControllerShortcutRegistration(isPosterVisuallyFocused)
+        }
+        .onChangeCompat(of: isPosterVisuallyFocused) { focused in
+            updateControllerShortcutRegistration(focused)
+        }
+        .onChangeCompat(of: controllerShortcuts.isEnabled) { enabled in
+            updateControllerShortcutRegistration(enabled && isPosterVisuallyFocused)
+        }
+        .onDisappear {
+            controllerShortcuts.clearFocusedActions(owner: controllerShortcutOwner)
+        }
         #if DEBUG
         .gameDetailsVisualQA(game: game, source: "grid", activate: openDetails)
         #endif
@@ -1586,9 +1125,70 @@ private struct GameCatalogGridCard: View {
         .accessibilityHidden(true)
     }
 
+    private var gameRow: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            detailsButton {
+                CatalogGameRowContent(title: game.title, subtitle: subtitle) {
+                    GameArtworkView(game: game, iconSize: 20)
+                        .clipShape(RoundedRectangle(cornerRadius: OpenNOWRadius.md))
+                        .gameDetailsArtworkSource(id: detailsSourceID, cornerRadius: OpenNOWRadius.md)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: OpenNOWRadius.md)
+                                .strokeBorder(isPosterVisuallyFocused ? brandAccent : .clear, lineWidth: 2)
+                        }
+                }
+                .contentShape(Rectangle())
+            }
+            HStack(spacing: 8) {
+                if showsFavoriteControl { favoriteButton }
+                playButton
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func detailsButton<Content: View>(@ViewBuilder label: () -> Content) -> some View {
+        Button(action: openDetails, label: label)
+            .buttonStyle(.plain)
+            .controllerFocusableCompat(
+                fallbackActivation: openDetails,
+                onLegacyFocusChange: { isLegacyPosterFocused = $0 }
+            )
+            .focused($isPosterFocused)
+            .accessibilityLabel("Open details for \(game.title)")
+            .accessibilityValue(subtitle ?? "")
+    }
+
+    private var favoriteButton: some View {
+        Button(action: toggleFavorite) {
+            Image(systemName: favorite ? "heart.fill" : "heart")
+                .font(controlFont)
+                .foregroundStyle(favorite ? Color.red : Color.white)
+                .artworkControlChip(diameter: controlSize)
+                .minimumHitTarget()
+        }
+        .buttonStyle(.plain)
+        .controllerFocusableCompat(fallbackActivation: toggleFavorite)
+        .accessibilityLabel(favorite ? "Remove \(game.title) from favorites" : "Add \(game.title) to favorites")
+    }
+
+    private var playButton: some View {
+        Button(action: play) {
+            Image(systemName: "play.fill")
+                .font(controlFont)
+                .foregroundStyle(Color.white)
+                .artworkControlChip(diameter: controlSize, fill: brandAccent.opacity(canLaunch ? 0.96 : 0.45))
+                .minimumHitTarget()
+        }
+        .buttonStyle(.plain)
+        .controllerFocusableCompat(fallbackActivation: play)
+        .accessibilityLabel("Launch \(game.title)")
+        .disabled(!canLaunch)
+    }
+
     private var poster: some View {
         ZStack(alignment: .bottom) {
-            Button(action: openDetails) {
+            detailsButton {
                 GameCatalogPosterContent(
                     game: game,
                     subtitle: subtitle,
@@ -1599,48 +1199,13 @@ private struct GameCatalogGridCard: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .gameDetailsArtworkSource(id: detailsSourceID)
             }
-            .buttonStyle(.plain)
-            .controllerFocusableCompat(
-                fallbackActivation: openDetails,
-                onLegacyFocusChange: { isLegacyPosterFocused = $0 }
-            )
-            .focused($isPosterFocused)
             .scaleEffect(isPosterVisuallyFocused && !reduceMotion ? 1.025 : 1)
             .animation(reduceMotion ? nil : OpenNOWMotion.fast, value: isPosterVisuallyFocused)
-            .accessibilityLabel("Open details for \(game.title)")
 
             HStack(alignment: .bottom) {
-                if showsFavoriteControl {
-                    Button(action: toggleFavorite) {
-                        Image(systemName: favorite ? "heart.fill" : "heart")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(favorite ? Color.red : Color.white)
-                            .artworkControlChip(diameter: controlSize)
-                            .minimumHitTarget()
-                    }
-                    .buttonStyle(.plain)
-                    .controllerFocusableCompat(fallbackActivation: toggleFavorite)
-                    .contentShape(Circle())
-                    .accessibilityLabel(favorite ? "Remove \(game.title) from favorites" : "Add \(game.title) to favorites")
-                }
-
+                if showsFavoriteControl { favoriteButton }
                 Spacer(minLength: 8)
-
-                Button(action: play) {
-                    Image(systemName: "play.fill")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(Color.white)
-                        .artworkControlChip(
-                            diameter: controlSize,
-                            fill: brandAccent.opacity(canLaunch ? 0.96 : 0.45)
-                        )
-                        .minimumHitTarget()
-                }
-                .buttonStyle(.plain)
-                .controllerFocusableCompat(fallbackActivation: play)
-                .contentShape(Circle())
-                .accessibilityLabel("Launch \(game.title)")
-                .disabled(!canLaunch)
+                playButton
             }
             .padding(compact ? 6 : 8)
             .zIndex(1)
@@ -1656,18 +1221,6 @@ private struct GameCatalogGridCard: View {
                 .padding(6)
                 .transition(.opacity)
             }
-        }
-        .onAppear {
-            updateControllerShortcutRegistration(isPosterVisuallyFocused)
-        }
-        .onChangeCompat(of: isPosterVisuallyFocused) { focused in
-            updateControllerShortcutRegistration(focused)
-        }
-        .onChangeCompat(of: controllerShortcuts.isEnabled) { enabled in
-            updateControllerShortcutRegistration(enabled && isPosterVisuallyFocused)
-        }
-        .onDisappear {
-            controllerShortcuts.clearFocusedActions(owner: controllerShortcutOwner)
         }
         .zIndex(isPosterVisuallyFocused ? 2 : 0)
     }
@@ -2035,11 +1588,12 @@ private struct GameLaunchDetailsArtworkCard: View {
 }
 
 private struct GameLaunchDetailsArtwork: View {
+    @Environment(\.displayScale) private var displayScale
     let game: CloudGame
 
     var body: some View {
         GeometryReader { proxy in
-            let targetPixelSize = imageTargetPixelSize(for: proxy.size)
+            let targetPixelSize = imageTargetPixelSize(for: proxy.size, displayScale: displayScale)
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(gameColor(for: game.title).opacity(0.18))
@@ -2051,7 +1605,7 @@ private struct GameLaunchDetailsArtwork: View {
                    let url = URL(
                     string: optimizedNvidiaArtworkURL(
                         imageUrl,
-                        targetPixelWidth: imageRequestWidth(for: proxy.size)
+                        targetPixelWidth: imageRequestWidth(for: proxy.size, displayScale: displayScale)
                     )
                    ) {
                     CachedRemoteImage(
@@ -2391,12 +1945,15 @@ private struct ComingNextCarousel: View {
     private let advanceInterval: TimeInterval = 6
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openNowCatalogCoveredByStream) private var coveredByStream
     @State private var selectedPage = 0
     @State private var pageProgress: CGFloat = 0
     @State private var focusedGameID: String?
     @FocusState private var focusedPageIndicator: Int?
     @State private var legacyFocusedPageIndicator: Int?
     @State private var voiceOverRunning = false
+    @State private var isVisible = true
 
     let games: [CloudGame]
     let isPaused: Bool
@@ -2409,58 +1966,65 @@ private struct ComingNextCarousel: View {
     private var shouldAutoAdvance: Bool {
         games.count > 1 &&
             !isPaused &&
+            !coveredByStream &&
+            isVisible &&
             focusedGameID == nil &&
             focusedPageIndicator == nil &&
             legacyFocusedPageIndicator == nil &&
             scenePhase == .active &&
             !reduceMotion &&
+            !dynamicTypeSize.isAccessibilitySize &&
             !voiceOverRunning
     }
 
-    private var autoAdvanceID: String {
-        [
-            gameIDs.joined(separator: "|"),
-            String(selectedPage),
-            scenePhase == .active ? "active" : "inactive",
-            focusedGameID ?? "unfocused",
-            focusedPageIndicator.map(String.init) ?? "no-indicator-focus",
-            legacyFocusedPageIndicator.map(String.init) ?? "no-legacy-indicator-focus",
-            reduceMotion ? "reduce" : "motion",
-            voiceOverRunning ? "voiceover" : "standard",
-            isPaused ? "paused" : "visible"
-        ].joined(separator: "#")
+    private struct AdvanceKey: Equatable {
+        let gameIDs: [String]
+        let selectedPage: Int
+        let enabled: Bool
     }
 
     var body: some View {
+        if #available(iOS 18.0, tvOS 18.0, *) {
+            carousel.onScrollVisibilityChange { isVisible = $0 }
+        } else {
+            carousel
+        }
+    }
+
+    private var carousel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("New games added", systemImage: "sparkles")
                 .font(.title2.weight(.bold))
 
-            TabView(selection: $selectedPage) {
-                ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
-                    ComingNextHeroCard(
-                        game: game,
-                        onOpenDetails: { onOpenDetails(game) },
-                        onFocusChange: { focused in
-                            if focused {
-                                focusedGameID = game.id
-                            } else if focusedGameID == game.id {
-                                focusedGameID = nil
-                            }
-                        }
-                    )
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 4)
-                    .tag(index)
+            if dynamicTypeSize.isAccessibilitySize {
+                if games.indices.contains(selectedPage) {
+                    let game = games[selectedPage]
+                    heroCard(game)
+                        .id(game.id)
                 }
+            } else {
+                TabView(selection: $selectedPage) {
+                    ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
+                        heroCard(game)
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 4)
+                            .tag(index)
+                    }
+                }
+                .frame(height: 218)
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .accessibilityLabel("New games added")
             }
-            .frame(height: 218)
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .accessibilityLabel("New games added")
-            .overlay(alignment: .bottomTrailing) {
-                progressIndicator
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 14)
+
+            if games.count > 1 {
+                ViewThatFits(in: .horizontal) {
+                    progressIndicator
+                    ScrollView(.horizontal) { progressIndicator }
+                        .scrollIndicators(.hidden)
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Featured games, page \(selectedPage + 1) of \(games.count)")
             }
         }
         .onAppear {
@@ -2477,7 +2041,7 @@ private struct ComingNextCarousel: View {
         ) { _ in
             voiceOverRunning = UIAccessibility.isVoiceOverRunning
         }
-        .task(id: autoAdvanceID) {
+        .task(id: AdvanceKey(gameIDs: gameIDs, selectedPage: selectedPage, enabled: shouldAutoAdvance)) {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--opennow-hero-half-progress-preview") {
                 pageProgress = 0.5
@@ -2506,6 +2070,16 @@ private struct ComingNextCarousel: View {
         }
     }
 
+    private func heroCard(_ game: CloudGame) -> some View {
+        ComingNextHeroCard(game: game, onOpenDetails: { onOpenDetails(game) }) { focused in
+            if focused {
+                focusedGameID = game.id
+            } else if focusedGameID == game.id {
+                focusedGameID = nil
+            }
+        }
+    }
+
     private var progressIndicator: some View {
         HStack(spacing: 4) {
             ForEach(games.indices, id: \.self) { index in
@@ -2514,16 +2088,21 @@ private struct ComingNextCarousel: View {
                 } label: {
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(Color.white.opacity(0.35))
+                            .fill(Color.primary.opacity(0.28))
                         if index == selectedPage {
                             HeroPageProgressFill(progress: pageProgress)
-                                .fill(Color.white)
+                                .fill(Color.primary)
                         }
                     }
                     .frame(width: index == selectedPage ? 28 : 6, height: 6)
                     .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: selectedPage)
-                    .frame(height: 28)
-                    .contentShape(Rectangle())
+                    .minimumHitTarget()
+                    .background {
+                        if focusedPageIndicator == index || legacyFocusedPageIndicator == index {
+                            RoundedRectangle(cornerRadius: OpenNOWRadius.sm)
+                                .fill(.quaternary)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .controllerFocusableCompat(
@@ -2541,10 +2120,6 @@ private struct ComingNextCarousel: View {
                 .accessibilityAddTraits(index == selectedPage ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Featured games, page \(selectedPage + 1) of \(games.count)")
     }
 
     private func normalizeSelectedPage() {
@@ -2565,6 +2140,7 @@ private struct ComingNextCarousel: View {
 private struct ComingNextHeroCard: View {
     @Environment(\.gameDetailsTransition) private var detailsTransition
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var detailsSourceID = UUID()
     @FocusState private var isFocused: Bool
     @State private var isLegacyFocused = false
@@ -2588,34 +2164,20 @@ private struct ComingNextHeroCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         Button(action: openDetails) {
-            ZStack(alignment: .bottomLeading) {
-                GameArtworkView(game: game, iconSize: 54, role: .details)
-
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.30), .black.opacity(0.92)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(game.title)
-                        .font(.title3.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    if let publisher = game.publisher?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !publisher.isEmpty {
-                        Text(publisher)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.white.opacity(0.78))
-                            .lineLimit(1)
-                    }
+            if dynamicTypeSize.isAccessibilitySize {
+                CatalogGameRowContent(title: game.title, subtitle: game.publisher) {
+                    GameArtworkView(game: game, iconSize: 20)
+                        .clipShape(RoundedRectangle(cornerRadius: OpenNOWRadius.md))
+                        .gameDetailsArtworkSource(id: detailsSourceID, cornerRadius: OpenNOWRadius.md)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            } else {
+                heroArtwork
+                    .contentShape(shape)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 210)
+                    .gameDetailsArtworkSource(id: detailsSourceID, cornerRadius: 18)
             }
-            .contentShape(shape)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .gameDetailsArtworkSource(id: detailsSourceID, cornerRadius: 18)
         }
         .buttonStyle(.plain)
         .controllerFocusableCompat(
@@ -2624,11 +2186,11 @@ private struct ComingNextHeroCard: View {
         )
         .focused($isFocused)
         .accessibilityLabel("Open details for \(game.title)")
+        .accessibilityValue(game.publisher ?? "")
         .frame(maxWidth: .infinity)
-        .frame(height: 210)
-        .clipShape(shape)
         .overlay(
-            shape.stroke(isVisuallyFocused ? brandAccent : Color.white.opacity(0.12), lineWidth: isVisuallyFocused ? 2 : 1)
+            shape.strokeBorder(isVisuallyFocused ? brandAccent : .clear, lineWidth: 2)
+                .allowsHitTesting(false)
         )
         .scaleEffect(isVisuallyFocused && !reduceMotion ? 1.012 : 1)
         .animation(reduceMotion ? nil : OpenNOWMotion.fast, value: isVisuallyFocused)
@@ -2641,6 +2203,32 @@ private struct ComingNextHeroCard: View {
         #if DEBUG
         .gameDetailsVisualQA(game: game, source: "hero", activate: openDetails)
         #endif
+    }
+
+    private var heroArtwork: some View {
+        ZStack(alignment: .bottomLeading) {
+            GameArtworkView(game: game, iconSize: 54, role: .details)
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.30), .black.opacity(0.92)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            VStack(alignment: .leading, spacing: 5) {
+                Text(game.title)
+                    .font(.title3.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                if let publisher = game.publisher?.trimmingCharacters(in: .whitespacesAndNewlines), !publisher.isEmpty {
+                    Text(publisher)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 }
 
@@ -2901,7 +2489,7 @@ struct GameLaunchDetailsSheet: View {
     @State private var selectedOption: GameLaunchOption?
     @State private var selectedOptionChanged = false
     @State private var showingLauncherPicker = false
-    @State private var descriptionExpanded = true
+    @State private var descriptionExpanded = false
     @State private var launchAlertMessage: String?
     @State private var pendingPickerLaunch: GameLaunchOption?
     @State private var showingRemoveConfirmation = false
@@ -3062,8 +2650,8 @@ struct GameLaunchDetailsSheet: View {
                 }
             }
 
-            if let lastPlayed = game.lastPlayedDate {
-                Label("Last played \(displayLastPlayed(lastPlayed))", systemImage: "clock.arrow.circlepath")
+            if let lastPlayed = game.lastPlayedInstant {
+                Label("Last played \(lastPlayed.formatted(date: .abbreviated, time: .omitted))", systemImage: "clock.arrow.circlepath")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -3076,15 +2664,17 @@ struct GameLaunchDetailsSheet: View {
                 }
             }
 
-            detailCard {
-                DisclosureGroup(isExpanded: $descriptionExpanded) {
-                    Text(summaryText ?? "No description available.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 10)
-                } label: {
-                    Text("Description").font(.headline)
+            if let summaryText {
+                detailCard {
+                    DisclosureGroup(isExpanded: $descriptionExpanded) {
+                        Text(summaryText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 10)
+                    } label: {
+                        Text("Description").font(.headline)
+                    }
                 }
             }
 
@@ -3323,14 +2913,6 @@ struct GameLaunchDetailsSheet: View {
         Haptics.medium()
         onLaunch(option)
         dismiss()
-    }
-
-    private func displayLastPlayed(_ raw: String) -> String {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
-        guard let date else { return raw }
-        return date.formatted(date: .abbreviated, time: .omitted)
     }
 
     private var summaryText: String? {
@@ -3773,6 +3355,7 @@ struct GameCardSkeletonView: View {
 }
 
 struct GameArtworkView: View {
+    @Environment(\.displayScale) private var displayScale
     enum Role {
         case catalog
         case details
@@ -3786,7 +3369,7 @@ struct GameArtworkView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let targetPixelSize = imageTargetPixelSize(for: proxy.size)
+            let targetPixelSize = imageTargetPixelSize(for: proxy.size, displayScale: displayScale)
             ZStack {
                 gameColor(for: game.title).opacity(0.2)
                 if let imageUrl = artworkUrl,
@@ -3844,7 +3427,7 @@ struct GameArtworkView: View {
     /// theory that box art is small — but a page of cards is twenty of them, and each one was the
     /// full-size master. That is the single largest cost in filling a catalog screen.
     private func requestArtworkURL(_ source: String, size: CGSize) -> String {
-        optimizedNvidiaArtworkURL(source, targetPixelWidth: imageRequestWidth(for: size))
+        optimizedNvidiaArtworkURL(source, targetPixelWidth: imageRequestWidth(for: size, displayScale: displayScale))
     }
 }
 
@@ -3925,9 +3508,9 @@ struct GameArtworkLoadingPlaceholder: View {
     }
 }
 
-func imageTargetPixelSize(for size: CGSize) -> Int {
+func imageTargetPixelSize(for size: CGSize, displayScale: CGFloat = UIScreen.main.scale) -> Int {
     let points = max(size.width, size.height)
-    let pixels = points * UIScreen.main.scale
+    let pixels = points * displayScale
     guard pixels.isFinite, pixels > 0 else { return 480 }
     return normalizedImageTargetPixelSize(Int(ceil(pixels)))
 }
@@ -3942,8 +3525,8 @@ func normalizedImageTargetPixelSize(_ targetPixelSize: Int) -> Int {
 /// request by the longest edge asks the CDN for a third more pixels than the card can show. Rounded
 /// up to the same 160-pixel step as the decode target so a poster-size slider does not invalidate
 /// every cached image for a few points of travel.
-func imageRequestWidth(for size: CGSize) -> Int {
-    let pixels = size.width * UIScreen.main.scale
+func imageRequestWidth(for size: CGSize, displayScale: CGFloat = UIScreen.main.scale) -> Int {
+    let pixels = size.width * displayScale
     guard pixels.isFinite, pixels > 0 else { return 480 }
     return normalizedImageTargetPixelSize(Int(ceil(pixels)))
 }

@@ -23,10 +23,6 @@ struct NativeStreamControllerShortcuts: Codable, Equatable {
 }
 
 enum NativeStreamControllerHUDCommand: Equatable { case up, down, left, right, activate, back }
-struct NativeStreamControllerHUDInput: Equatable {
-    let id = UUID()
-    let command: NativeStreamControllerHUDCommand
-}
 
 enum NativeStreamControllerHUDRouting {
     static func direction(x: Float, y: Float) -> NativeStreamControllerHUDCommand? {

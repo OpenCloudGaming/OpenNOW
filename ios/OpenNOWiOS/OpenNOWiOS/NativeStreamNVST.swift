@@ -48,10 +48,6 @@ struct NativeStreamNVSTSample: Sendable {
     let decodeMilliseconds: Double
     let pingMilliseconds: Double?
     let jitterMilliseconds: Double
-    let hardware: Bool
-    let pixelFormat: String
-    let bitstream: String
-    let detail: String
 }
 
 /// A protocol keeps the iOS 17 hardware API isolated from the app's iOS 16 deployment target.
@@ -99,9 +95,6 @@ actor NativeStreamNVST: NativeStreamNVSTTransport {
     private var lastRtpStatsFrame: UInt64 = 0
     private var lastControlStatsAt: Date?
     private var lastKeyframeRequestAt: Date?
-    private var keyframeRequests = 0
-    private var controlKeyframeRequests = 0
-    private var udpKeyframeRequests = 0
     private var videoLiveness = NativeStreamVideoLiveness(now: DispatchTime.now().uptimeNanoseconds)
     private var didFinish = false
     private var touchPacketsSent = 0
@@ -207,7 +200,6 @@ actor NativeStreamNVST: NativeStreamNVSTTransport {
         feedback.stop(); activatedInput = false
         preparationError = nil; lastQosBytes = 0; lastDelay = 0; qosSequence = 0
         lastKeyframeRequestAt = nil
-        keyframeRequests = 0; controlKeyframeRequests = 0; udpKeyframeRequests = 0
         lastRtpStatsFrame = 0; lastControlStatsAt = nil; gamepadSequences.removeAll()
 
         let decoder = NvstVideoToolboxDecoder(codec: handoff.codec,
@@ -377,12 +369,9 @@ actor NativeStreamNVST: NativeStreamNVSTTransport {
     private func requestKeyframe() {
         guard !stopped, lastKeyframeRequestAt.map({ Date().timeIntervalSince($0) >= 0.25 }) ?? true else { return }
         lastKeyframeRequestAt = Date()
-        keyframeRequests += 1
-        let controlSent = NativeStreamKeyframeRecovery.request(
+        _ = NativeStreamKeyframeRecovery.request(
             sendControl: { bundle?.sendControl($0) ?? false },
             sendUDP: { receiver?.requestKeyframe() })
-        if controlSent { controlKeyframeRequests += 1 }
-        else { udpKeyframeRequests += 1 }
         if bundle?.isFeedbackChannelOpen == true {
             if let ssrc = receiver?.stats.boundSSRC { feedback.updateMediaSSRC(ssrc) }
             try? feedback.sendKeyframeRequestNow()
@@ -409,12 +398,10 @@ actor NativeStreamNVST: NativeStreamNVSTTransport {
         if ping < 0, let rtsp { ping = await rtsp.controlRoundTripMilliseconds() }
         guard !stopped else { return }
         let state = pipeline.snapshot
-        let detail = "native NVST hardware=\(decoder.isHardwareAccelerated) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) resolution=\(decoder.decodedResolution ?? "pending") output=\(decoder.outputPixelFormatName) bitstream=\(decoder.bitstreamFormat?.summary ?? "pending") requestedColor=\(StreamSettingsResolver.colorQuality(for: settings).rawValue) requestedHDR=\(settings.hdrEnabled) sessions=\(decoder.sessionCreationCount) failed=\(decoder.failedFrameCount) errors=\(decoder.failureStatusSummary) decoderStages=\(decoder.stageTimingSummary) recovery[requests=\(keyframeRequests) control=\(controlKeyframeRequests) udp=\(udpKeyframeRequests) keyframes=\(stats.keyframesEmitted) feedback=\(bundle?.isFeedbackChannelOpen == true)] buffer=\(receiver.receiveBufferBytes) ack=\(state.frameAcksSent) pacing=\(state.pacingReportsSent) fec=\(stats.recoveredPackets) auth=\(stats.authenticatedPackets) \(state.timingSummary)"
         onSample(NativeStreamNVSTSample(received: counters.framesEmitted, decoded: decoded, bytes: counters.bytesReceived,
             lost: stats.finalizedLossPackets, packets: stats.authenticatedPackets, resolution: decoder.decodedResolution,
             decodeMilliseconds: state.decodeP50Milliseconds, pingMilliseconds: ping >= 0 ? ping : nil,
-            jitterMilliseconds: Double(stats.lastJitter) / 90, hardware: decoder.isHardwareAccelerated,
-            pixelFormat: decoder.outputPixelFormatName, bitstream: decoder.bitstreamFormat?.summary ?? "pending", detail: detail))
+            jitterMilliseconds: Double(stats.lastJitter) / 90))
     }
 
     private func fail(_ reason: String) {

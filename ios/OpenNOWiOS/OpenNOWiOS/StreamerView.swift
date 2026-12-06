@@ -9,6 +9,7 @@ import UIKit
 import AVFoundation
 import Accelerate
 import AVKit
+import Combine
 import CoreImage
 import MetalKit
 import Network
@@ -548,7 +549,6 @@ struct StreamModeChangeNotice: Equatable, Identifiable {
 }
 
 fileprivate enum NativeStreamGuidanceSheet: String, Identifiable {
-    case streamTutorial
     case controllerTouchPrompt
 
     var id: String { rawValue }
@@ -593,6 +593,7 @@ fileprivate enum NativeStreamInputModePrompt: String, Identifiable, Equatable {
 struct StreamerView: View {
     #if os(iOS) && canImport(WebRTC)
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var coordinator: NativeStreamCoordinator
     @State private var controlsPanelExpanded = false
     @State private var streamControlsRevealed = false
@@ -690,100 +691,12 @@ struct StreamerView: View {
                 }
 
                 NativeStreamTouchControlsLayer(coordinator: coordinator)
+                    .animation(.easeInOut(duration: 0.15), value: coordinator.shouldShowVirtualController)
 
-                VStack {
-                    // Three stats positions, so the HUD can be moved off whichever corner the
-                    // current game already uses. The overlay buttons take the opposite side.
-                    HStack(alignment: .top, spacing: 10) {
-                        let statsPosition = coordinator.streamerPreferences.statsPosition
-
-                        if !streamChromeHidden {
-                            if coordinator.showStatsOverlay, statsPosition == .left {
-                                streamStatsPill
-                            }
-
-                            if statsPosition != .left {
-                                streamOverlayButtons
-                            }
-
-                            Spacer(minLength: 10)
-
-                            if coordinator.showStatsOverlay, statsPosition == .center {
-                                streamStatsPill
-                                Spacer(minLength: 10)
-                            }
-
-                            if statsPosition == .left {
-                                streamOverlayButtons
-                            }
-
-                            if coordinator.showStatsOverlay, statsPosition == .right {
-                                streamStatsPill
-                            }
-                        }
-                    }
-                    .padding(.top, max(22, proxy.safeAreaInsets.top + 8))
-                    .padding(.horizontal, max(12, proxy.safeAreaInsets.leading + 12))
-
-                    if let notice = coordinator.modeChangeNotice {
-                        NativeStreamModePill(notice: notice) {
-                            coordinator.dismissModeChangeNotice()
-                        }
-                        .padding(.horizontal, max(12, proxy.safeAreaInsets.leading + 12))
-                        .padding(.top, 8)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-
-                    Spacer()
-
-                    if coordinator.antiAfkActive {
-                        NativeStreamAntiAfkIndicator()
-                            .padding(.leading, max(12, proxy.safeAreaInsets.leading + 12))
-                            .padding(.bottom, max(10, proxy.safeAreaInsets.bottom + 8))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .top)
-                .animation(.easeInOut(duration: 0.22), value: coordinator.modeChangeNotice)
-
-
-
-                if coordinator.showStatusOverlay {
-                    NativeStreamStatusOverlay(
-                        status: coordinator.statusText,
-                        detail: coordinator.detailText
-                    )
-                    .frame(maxWidth: min(proxy.size.width - 48, 420))
-                    .allowsHitTesting(false)
-                }
-
-                if coordinator.controlsPanelVisible {
-                    Color.black.opacity(0.24)
-                        .ignoresSafeArea()
-                        .onTapGesture { coordinator.dismissControlsPanelFromBackdrop() }
-
-                    VStack {
-                        if !controlsPanelExpanded { Spacer() }
-                        NativeStreamControlsPanel(coordinator: coordinator, expanded: $controlsPanelExpanded)
-                            .frame(width: controlsPanelExpanded ? proxy.size.width : min(proxy.size.width * 0.94, 760),
-                                   height: controlsPanelExpanded ? proxy.size.height : min(proxy.size.height * 0.78, 700))
-                            .padding(.bottom, controlsPanelExpanded ? 0 : max(14, proxy.safeAreaInsets.bottom + 10))
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let sessionWarningText = coordinator.sessionWarningText {
-                    VStack {
-                        Spacer()
-                        NativeStreamSessionWarningBanner(message: sessionWarningText)
-                            .frame(maxWidth: min(proxy.size.width - 32, 420))
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, max(24, proxy.safeAreaInsets.bottom + 18))
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(50)
-                }
+                streamHUD(safeArea: proxy.safeAreaInsets)
+                streamStatus(width: proxy.size.width)
+                streamPanel(in: proxy)
+                streamWarning(width: proxy.size.width, safeArea: proxy.safeAreaInsets)
             }
             .simultaneousGesture(
                 SpatialTapGesture(count: 2).onEnded { tap in
@@ -794,10 +707,6 @@ struct StreamerView: View {
                 },
                 including: coordinator.liveSettings.hideStreamButtons ? .all : .none
             )
-            .animation(.easeInOut(duration: 0.18), value: coordinator.controlsPanelVisible)
-            .animation(.easeInOut(duration: 0.18), value: coordinator.showStatsOverlay)
-            .animation(.easeInOut(duration: 0.18), value: coordinator.shouldShowVirtualController)
-            .animation(.easeInOut(duration: 0.18), value: coordinator.sessionWarningText)
             .task(id: coordinator.sessionID) {
                 coordinator.handleScenePhase(scenePhase)
                 coordinator.start(viewportSize: proxy.size)
@@ -824,13 +733,8 @@ struct StreamerView: View {
                 editing: coordinator.touchLayoutEditing, guidanceVisible: coordinator.presentedGuidanceSheet != nil
                     || coordinator.inputModePrompt != nil,
                 pipActive: coordinator.isPictureInPictureActive)))
-        .sheet(item: $coordinator.presentedGuidanceSheet) { destination in
-            switch destination {
-            case .streamTutorial:
-                NativeStreamTutorialSheet(coordinator: coordinator)
-            case .controllerTouchPrompt:
-                NativeControllerTouchPromptSheet(coordinator: coordinator)
-            }
+        .sheet(item: $coordinator.presentedGuidanceSheet, onDismiss: coordinator.resumeGuidance) { _ in
+            NativeControllerTouchPromptSheet(coordinator: coordinator)
         }
         .alert(item: $coordinator.inputModePrompt) { prompt in
             Alert(
@@ -847,9 +751,168 @@ struct StreamerView: View {
         .onChangeCompat(of: coordinator.controlsPanelVisible) { _ in
             coordinator.presentPendingInputModePromptIfPossible()
         }
-        .onChangeCompat(of: coordinator.presentedGuidanceSheet) { _ in
-            coordinator.presentPendingInputModePromptIfPossible()
+    }
+
+    private func streamHUD(safeArea: EdgeInsets) -> some View {
+        VStack {
+            // Three stats positions, so the HUD can be moved off whichever corner the
+            // current game already uses. The overlay buttons take the opposite side.
+            HStack(alignment: .top, spacing: 10) {
+                let statsPosition = coordinator.streamerPreferences.statsPosition
+
+                if !streamChromeHidden {
+                    if coordinator.showStatsOverlay, statsPosition == .left {
+                        streamStatsPill
+                    }
+
+                    if statsPosition != .left {
+                        streamOverlayButtons
+                    }
+
+                    Spacer(minLength: 10)
+
+                    if coordinator.showStatsOverlay, statsPosition == .center {
+                        streamStatsPill
+                        Spacer(minLength: 10)
+                    }
+
+                    if statsPosition == .left {
+                        streamOverlayButtons
+                    }
+
+                    if coordinator.showStatsOverlay, statsPosition == .right {
+                        streamStatsPill
+                    }
+                }
+            }
+            .padding(.top, max(22, safeArea.top + 8))
+            .padding(.leading, safeArea.leading + 12)
+            .padding(.trailing, safeArea.trailing + 12)
+            .animation(.easeInOut(duration: 0.15), value: coordinator.showStatsOverlay)
+            .animation(.easeInOut(duration: 0.15), value: streamChromeHidden)
+
+            if coordinator.streamControlsTipVisible {
+                NativeStreamNoticePill(
+                    message: streamChromeHidden
+                        ? String(localized: "Double-tap the top edge to show stream controls.")
+                        : String(localized: "Tap the sliders for stream controls."),
+                    systemImage: "slider.horizontal.3",
+                    onDismiss: coordinator.completeStreamTutorial
+                )
+                .padding(.leading, safeArea.leading + 12)
+                .padding(.trailing, safeArea.trailing + 12)
+                .padding(.top, 8)
+                .transition(.opacity)
+            }
+
+            if let notice = coordinator.modeChangeNotice {
+                NativeStreamNoticePill(message: notice.message, systemImage: "rectangle.on.rectangle.angled") {
+                    coordinator.dismissModeChangeNotice()
+                }
+                .padding(.leading, safeArea.leading + 12)
+                .padding(.trailing, safeArea.trailing + 12)
+                .padding(.top, 8)
+                .transition(panelTransition(edge: .top))
+            }
+
+            if coordinator.pictureInPictureStartUnavailable {
+                NativeStreamNoticePill(
+                    message: String(localized: "Picture in Picture unavailable"),
+                    systemImage: "pip.enter",
+                    onDismiss: coordinator.dismissPictureInPictureNotice
+                )
+                .padding(.leading, safeArea.leading + 12)
+                .padding(.trailing, safeArea.trailing + 12)
+                .padding(.top, 8)
+                .transition(.opacity)
+            }
+
+            Spacer()
+
+            if coordinator.antiAfkActive {
+                NativeStreamAntiAfkIndicator()
+                    .padding(.leading, max(12, safeArea.leading + 12))
+                    .padding(.bottom, max(10, safeArea.bottom + 8))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .top)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: coordinator.streamControlsTipVisible)
+        .animation(.easeInOut(duration: 0.22), value: coordinator.modeChangeNotice)
+        .animation(.easeInOut(duration: 0.15), value: coordinator.pictureInPictureStartUnavailable)
+    }
+
+    private func streamStatus(width: CGFloat) -> some View {
+        let onRetry: (() -> Void)?
+        if coordinator.retryAvailable {
+            onRetry = { coordinator.retry() }
+        } else {
+            onRetry = nil
+        }
+        return ZStack {
+            if coordinator.showStatusOverlay {
+                NativeStreamStatusOverlay(
+                    status: coordinator.statusText,
+                    detail: coordinator.detailText,
+                    failed: coordinator.streamFailed,
+                    onRetry: onRetry,
+                    onClose: { coordinator.close() }
+                )
+                .frame(maxWidth: min(max(0, width - 48), 420))
+                .allowsHitTesting(coordinator.streamFailed)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: coordinator.showStatusOverlay)
+    }
+
+    private func streamPanel(in proxy: GeometryProxy) -> some View {
+        let landscape = proxy.size.width > proxy.size.height
+        let width = controlsPanelExpanded ? proxy.size.width : min(landscape ? 408 : 480, max(0, proxy.size.width - 24))
+        let height = controlsPanelExpanded ? proxy.size.height : landscape
+            ? min(560, max(0, proxy.size.height - 24))
+            : min(640, proxy.size.height * 0.78)
+
+        return ZStack {
+            if coordinator.controlsPanelVisible {
+                Color.black.opacity(0.18)
+                    .ignoresSafeArea()
+                    .onTapGesture { coordinator.finishControlsPanel() }
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+
+                NativeStreamControlsPanel(coordinator: coordinator, expanded: $controlsPanelExpanded)
+                    .frame(width: width, height: height)
+                    .padding(.trailing, landscape && !controlsPanelExpanded ? 12 : 0)
+                    .padding(.bottom, controlsPanelExpanded ? 0 : 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .bottomTrailing : .bottom)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: controlsPanelExpanded)
+                    .transition(panelTransition(edge: landscape ? .trailing : .bottom))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: coordinator.controlsPanelVisible)
+    }
+
+    private func streamWarning(width: CGFloat, safeArea: EdgeInsets) -> some View {
+        ZStack {
+            if let sessionWarningText = coordinator.sessionWarningText {
+                VStack {
+                    Spacer()
+                    NativeStreamSessionWarningBanner(message: sessionWarningText)
+                        .frame(maxWidth: min(max(0, width - 32), 420))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, max(24, safeArea.bottom + 18))
+                }
+                .transition(panelTransition(edge: .bottom))
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.18), value: coordinator.sessionWarningText)
+        .zIndex(50)
+    }
+
+    private func panelTransition(edge: Edge) -> AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .move(edge: edge))
     }
 
     @ViewBuilder
@@ -857,14 +920,12 @@ struct StreamerView: View {
         NativeStreamStatsPill(
             gameTitle: coordinator.gameTitle,
             status: coordinator.statusText,
-            snapshot: coordinator.statsSnapshot,
+            readout: coordinator.overlayReadout,
             preferences: coordinator.streamerPreferences,
             metrics: coordinator.statsMetrics,
-            deviceStatus: coordinator.deviceStatus,
-            style: coordinator.statsDisplayStyle,
-            sessionDurationText: coordinator.sessionDurationText
+            style: coordinator.statsDisplayStyle
         )
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(panelTransition(edge: .top))
     }
 
     private var streamOverlayButtons: some View {
@@ -973,21 +1034,13 @@ private struct NativeStreamStatsSnapshot: Equatable {
     var fps: Int?
     var bitrateKbps: Int?
     var pingMs: Int?
-    var decoded = 0
-    var rendered = 0
-    var dropped = 0
     var lossPercent = 0.0
-    var jitterMs: Int?
     /// Input-to-output decode latency for the last window, in milliseconds.
     var decodeMs: Double?
     /// The zone the session is running in, for the HUD's Server metric.
     var serverLabel: String?
     var gpuLabel: String?
     var targetFps: Int = 60
-    var inputSummary = "r0/p0"
-    var detail = ""
-
-    static let empty = NativeStreamStatsSnapshot()
 
     var decodeText: String {
         decodeMs.map { String(format: "%.1fms", $0) } ?? "--"
@@ -1064,25 +1117,51 @@ private struct NativeStreamDeviceStatus: Equatable {
     }()
 }
 
-/// The one overlay that is allowed to interrupt gameplay, because it explains something the
-/// player would otherwise blame on their connection.
-private struct NativeStreamModePill: View {
-    let notice: StreamModeChangeNotice
+private struct NativeStreamClockReadout: Equatable {
+    let text: String
+    let progress: Double
+    let isWarning: Bool
+}
+
+/// Keep recurring telemetry out of the coordinator's view notifications. Only the
+/// on-screen readouts observe this model, independently of the video and input views.
+@MainActor
+private final class NativeStreamOverlayReadout: ObservableObject {
+    @Published private(set) var stats = NativeStreamStatsSnapshot()
+    @Published private(set) var device = NativeStreamDeviceStatus.current()
+    @Published private(set) var clock: NativeStreamClockReadout?
+
+    func updateStats(_ stats: NativeStreamStatsSnapshot) {
+        if self.stats != stats { self.stats = stats }
+    }
+
+    func updateDevice(_ device: NativeStreamDeviceStatus) {
+        if self.device != device { self.device = device }
+    }
+
+    func updateClock(_ clock: NativeStreamClockReadout) {
+        if self.clock != clock { self.clock = clock }
+    }
+}
+
+private struct NativeStreamNoticePill: View {
+    let message: String
+    let systemImage: String
     let onDismiss: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "rectangle.on.rectangle.angled")
+            Image(systemName: systemImage)
                 .font(.caption)
                 .accessibilityHidden(true)
-            Text(notice.message)
+            Text(message)
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1090,15 +1169,14 @@ private struct NativeStreamModePill: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .frame(maxWidth: 460, alignment: .leading)
         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(OpenNOWPalette.statusFair.opacity(0.6), lineWidth: 1)
         )
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isStaticText)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -1125,19 +1203,39 @@ private struct NativeStreamAntiAfkIndicator: View {
 private struct NativeStreamStatusOverlay: View {
     let status: String
     let detail: String
+    let failed: Bool
+    let onRetry: (() -> Void)?
+    let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 8) {
-            ProgressView()
-                .tint(.white)
+            if failed {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
             Text(status)
                 .font(.headline)
+                .multilineTextAlignment(.center)
             if !detail.isEmpty {
                 Text(detail)
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
-                    .lineLimit(3)
+                    .lineLimit(failed ? 5 : 3)
+            }
+            if failed {
+                HStack {
+                    Button("Close", action: onClose)
+                        .buttonStyle(.bordered)
+                    if let onRetry {
+                        Button("Retry", action: onRetry)
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
             }
         }
         .foregroundStyle(.white)
@@ -1180,13 +1278,177 @@ private struct NativeStreamOverlayButton: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 17, weight: .semibold))
-                .frame(width: 42, height: 42)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
         .background(.black.opacity(0.52), in: Circle())
         .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 1))
         .accessibilityLabel(label)
+    }
+}
+
+private struct NativeStreamStatsReadouts {
+    let snapshot: NativeStreamStatsSnapshot
+    let deviceStatus: NativeStreamDeviceStatus
+    let metrics: StreamStatsMetrics
+    let showClock: Bool
+
+    struct Item: Identifiable {
+        let id: String
+        let label: String
+        let compact: String
+        let detailed: String
+        var level: StreamQualityLevel = .good
+        var symbol: String?
+    }
+
+    var panelItems: [Item] {
+        var readings = items
+        if metrics.displayedFPS {
+            let value = snapshot.presentationRates.map { String(format: "%.0f FPS", $0.displayedFPS) } ?? "--"
+            readings.append(Item(id: "displayedFPS", label: "Displayed FPS", compact: value, detailed: value))
+        }
+        if metrics.renderer {
+            let value = snapshot.effects.isEmpty ? "--" : snapshot.effects
+            readings.append(Item(id: "renderer", label: "Renderer status", compact: value, detailed: value))
+        }
+        return readings
+    }
+
+    /// Built in a fixed order so the HUD never reshuffles between samples — a readout that moves
+    /// is a readout nobody can glance at.
+    var items: [Item] {
+        var items: [Item] = []
+        if metrics.sessionBattery {
+            items.append(Item(id: "sessionBattery", label: "Session battery",
+                compact: deviceStatus.sessionBattery.changeText, detailed: deviceStatus.sessionBattery.summary,
+                symbol: deviceStatus.batterySymbol))
+        }
+
+        if metrics.fps {
+            let level = snapshot.fps.map {
+                StreamQuality.frameRate(Double($0), targetFps: snapshot.targetFps)
+            } ?? .good
+            items.append(Item(
+                id: "fps",
+                label: "Frame rate",
+                compact: "\(snapshot.fpsText) fps",
+                detailed: "\(snapshot.fpsText) / \(snapshot.targetFps)",
+                level: level
+            ))
+        }
+        if metrics.ping {
+            let level = snapshot.pingMs.map(StreamQuality.latency) ?? .good
+            items.append(Item(
+                id: "ping",
+                label: "Ping",
+                compact: snapshot.pingText,
+                detailed: snapshot.pingText,
+                level: level
+            ))
+        }
+        if metrics.latency {
+            let level = snapshot.decodeMs.map {
+                StreamQuality.decode($0, targetFps: snapshot.targetFps, actualFps: snapshot.fps.map(Double.init))
+            } ?? .good
+            items.append(Item(
+                id: "decode",
+                label: "Decode",
+                compact: snapshot.decodeText,
+                detailed: snapshot.decodeText,
+                level: level
+            ))
+        }
+        if metrics.bitrate {
+            items.append(Item(
+                id: "bitrate",
+                label: "Bitrate",
+                compact: snapshot.compactBitrateText,
+                detailed: snapshot.bitrateText
+            ))
+        }
+        if metrics.packetLoss {
+            items.append(Item(
+                id: "loss",
+                label: "Packet loss",
+                compact: snapshot.lossText,
+                detailed: snapshot.lossText,
+                level: StreamQuality.packetLoss(snapshot.lossPercent)
+            ))
+        }
+        if metrics.resolution {
+            items.append(Item(
+                id: "resolution",
+                label: "Resolution",
+                compact: snapshot.resolution,
+                detailed: snapshot.resolution
+            ))
+        }
+        if metrics.codec {
+            items.append(Item(
+                id: "codec",
+                label: "Codec",
+                compact: snapshot.codec,
+                detailed: snapshot.codec
+            ))
+        }
+        if metrics.codec {
+            items.append(Item(id: "color", label: "Color", compact: snapshot.colorMode + (snapshot.requestedColor.hasSuffix("HDR") && snapshot.colorMode.contains("SDR") ? " (HDR requested)" : ""),
+                                 detailed: snapshot.requestedColor.isEmpty ? snapshot.colorMode : "Received: " + snapshot.colorMode + " · Requested: " + snapshot.requestedColor))
+        }
+        if metrics.location, let server = snapshot.serverLabel, !server.isEmpty {
+            items.append(Item(
+                id: "server",
+                label: "Server",
+                compact: server,
+                detailed: server
+            ))
+        }
+        if metrics.gpu, let gpu = snapshot.gpuLabel, !gpu.isEmpty {
+            items.append(Item(id: "gpu", label: "GPU", compact: gpu, detailed: gpu))
+        }
+        if metrics.connection {
+            items.append(Item(
+                id: "network",
+                label: "Network",
+                compact: deviceStatus.networkTransport.shortLabel,
+                detailed: deviceStatus.networkTransport.shortLabel,
+                symbol: deviceStatus.networkTransport.systemImage
+            ))
+        }
+        if metrics.battery {
+            let percent = deviceStatus.batteryPercent.map { "\($0)%" } ?? "--"
+            items.append(Item(
+                id: "battery",
+                label: "Battery",
+                compact: percent,
+                detailed: percent,
+                // Below 20% and not charging is worth flagging: the stream is the reason.
+                level: batteryLevel,
+                symbol: deviceStatus.batterySymbol
+            ))
+        }
+        if showClock {
+            items.append(Item(
+                id: "clock",
+                label: "Time",
+                compact: deviceStatus.timeText,
+                detailed: deviceStatus.timeText
+            ))
+        }
+        return items
+    }
+
+    private var batteryLevel: StreamQualityLevel {
+        guard deviceStatus.batteryState != .charging, deviceStatus.batteryState != .full,
+              let percent = deviceStatus.batteryPercent else { return .good }
+        switch percent {
+        case ..<10: return .poor
+        case ..<20: return .fair
+        default: return .good
+        }
     }
 }
 
@@ -1197,25 +1459,70 @@ private struct NativeStreamOverlayButton: View {
 /// reads a throttled snapshot, never the live stats stream: it must not re-render on the video's
 /// timeline, because a HUD that costs four percent of a frame budget costs the player two frames
 /// a second.
+/// Uses the live HUD renderer with fixed sample data so Settings can show placement and appearance.
+struct StreamOverlaySettingsPreview: View {
+    let preferences: StreamerPreferences
+    let metrics: StreamStatsMetrics
+    let style: StreamStatsStyle
+
+    @StateObject private var readout = NativeStreamOverlayReadout.preview()
+
+    var body: some View {
+        NativeStreamStatsPill(
+            gameTitle: String(localized: "Game Preview"),
+            status: "Streaming",
+            readout: readout,
+            preferences: preferences,
+            metrics: metrics,
+            style: style
+        )
+        .padding(10)
+        .frame(minHeight: 84, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: preferences.statsPosition.alignment)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: 0x304A59), Color(hex: 0x18232F)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 14)
+        )
+        .accessibilityHidden(true)
+    }
+}
+
+private extension NativeStreamOverlayReadout {
+    static func preview() -> NativeStreamOverlayReadout {
+        let readout = NativeStreamOverlayReadout()
+        readout.updateStats(NativeStreamStatsSnapshot(
+            codec: "H.264", colorMode: "SDR", resolution: "1920×1080",
+            fps: 60, bitrateKbps: 24_000, pingMs: 18, decodeMs: 3.2,
+            serverLabel: "US West", gpuLabel: "RTX 4080"
+        ))
+        readout.updateDevice(NativeStreamDeviceStatus(
+            timeText: "9:41", batteryPercent: 80, batteryState: .unplugged, networkTransport: .wifi
+        ))
+        return readout
+    }
+}
+
 private struct NativeStreamStatsPill: View {
     let gameTitle: String
     let status: String
-    let snapshot: NativeStreamStatsSnapshot
+    @ObservedObject var readout: NativeStreamOverlayReadout
     let preferences: StreamerPreferences
     let metrics: StreamStatsMetrics
-    let deviceStatus: NativeStreamDeviceStatus
     let style: StreamStatsStyle
-    let sessionDurationText: String?
 
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
-    private struct Readout: Identifiable {
-        let id: String
-        let label: String
-        let compact: String
-        let detailed: String
-        var level: StreamQualityLevel = .good
-        var symbol: String?
+    private var snapshot: NativeStreamStatsSnapshot { readout.stats }
+    private var deviceStatus: NativeStreamDeviceStatus { readout.device }
+    private var sessionDurationText: String? { readout.clock?.text }
+
+    private var readouts: [NativeStreamStatsReadouts.Item] {
+        NativeStreamStatsReadouts(snapshot: snapshot, deviceStatus: deviceStatus, metrics: metrics,
+                                 showClock: preferences.showStatsClock).items
     }
 
     var body: some View {
@@ -1239,25 +1546,26 @@ private struct NativeStreamStatsPill: View {
             }
         }
         // The HUD sits under a thumb and updates every second, which makes it hostile to
-        // VoiceOver's swipe navigation. The same numbers are readable in the control panel.
+        // VoiceOver's swipe navigation. Readings are available under Stream Overlay in stream controls.
         .accessibilityHidden(true)
     }
 
     private var compactPill: some View {
-        ViewThatFits(in: .horizontal) {
-            readoutRow(readouts, spacing: 8)
-            readoutRow(Array(readouts.prefix(4)), spacing: 7)
-            readoutRow(Array(readouts.prefix(2)), spacing: 6)
+        let items = readouts
+        return ViewThatFits(in: .horizontal) {
+            readoutRow(items, spacing: 8)
+            readoutRow(Array(items.prefix(4)), spacing: 7)
+            readoutRow(Array(items.prefix(2)), spacing: 6)
         }
         .font(.caption2.weight(.semibold).monospacedDigit())
         .lineLimit(1)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.black.opacity(0.50), in: Capsule())
+        .background(.black.opacity(0.70), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1))
     }
 
-    private func readoutRow(_ items: [Readout], spacing: CGFloat) -> some View {
+    private func readoutRow(_ items: [NativeStreamStatsReadouts.Item], spacing: CGFloat) -> some View {
         HStack(spacing: spacing) {
             if let sessionDurationText {
                 Text(sessionDurationText).foregroundStyle(.white)
@@ -1316,286 +1624,50 @@ private struct NativeStreamStatsPill: View {
         .background(.black.opacity(0.70), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
     }
-
-    /// Built in a fixed order so the HUD never reshuffles between samples — a readout that moves
-    /// is a readout nobody can glance at.
-    private var readouts: [Readout] {
-        var items: [Readout] = []
-        if metrics.sessionBattery {
-            items.append(Readout(id: "sessionBattery", label: "Session battery",
-                compact: deviceStatus.sessionBattery.changeText, detailed: deviceStatus.sessionBattery.summary,
-                symbol: deviceStatus.batterySymbol))
-        }
-
-        if metrics.fps {
-            let level = snapshot.fps.map {
-                StreamQuality.frameRate(Double($0), targetFps: snapshot.targetFps)
-            } ?? .good
-            items.append(Readout(
-                id: "fps",
-                label: "Frame rate",
-                compact: "\(snapshot.fpsText) fps",
-                detailed: "\(snapshot.fpsText) / \(snapshot.targetFps)",
-                level: level
-            ))
-        }
-        if metrics.ping {
-            let level = snapshot.pingMs.map(StreamQuality.latency) ?? .good
-            items.append(Readout(
-                id: "ping",
-                label: "Ping",
-                compact: snapshot.pingText,
-                detailed: snapshot.pingText,
-                level: level
-            ))
-        }
-        if metrics.latency {
-            let level = snapshot.decodeMs.map {
-                StreamQuality.decode($0, targetFps: snapshot.targetFps, actualFps: snapshot.fps.map(Double.init))
-            } ?? .good
-            items.append(Readout(
-                id: "decode",
-                label: "Decode",
-                compact: snapshot.decodeText,
-                detailed: snapshot.decodeText,
-                level: level
-            ))
-        }
-        if metrics.bitrate {
-            items.append(Readout(
-                id: "bitrate",
-                label: "Bitrate",
-                compact: snapshot.compactBitrateText,
-                detailed: snapshot.bitrateText
-            ))
-        }
-        if metrics.packetLoss {
-            items.append(Readout(
-                id: "loss",
-                label: "Loss",
-                compact: snapshot.lossText,
-                detailed: snapshot.lossText,
-                level: StreamQuality.packetLoss(snapshot.lossPercent)
-            ))
-        }
-        if metrics.resolution {
-            items.append(Readout(
-                id: "resolution",
-                label: "Resolution",
-                compact: snapshot.resolution,
-                detailed: snapshot.resolution
-            ))
-        }
-        if metrics.codec {
-            items.append(Readout(
-                id: "codec",
-                label: "Codec",
-                compact: snapshot.codec,
-                detailed: snapshot.codec
-            ))
-        }
-        if metrics.codec {
-            items.append(Readout(id: "color", label: "Color", compact: snapshot.colorMode + (snapshot.requestedColor.hasSuffix("HDR") && snapshot.colorMode.contains("SDR") ? " (HDR requested)" : ""),
-                                 detailed: snapshot.requestedColor.isEmpty ? snapshot.colorMode : "Received: " + snapshot.colorMode + " · Requested: " + snapshot.requestedColor))
-        }
-        if metrics.location, let server = snapshot.serverLabel, !server.isEmpty {
-            items.append(Readout(
-                id: "server",
-                label: "Server",
-                compact: server,
-                detailed: server
-            ))
-        }
-        if metrics.gpu, let gpu = snapshot.gpuLabel, !gpu.isEmpty {
-            items.append(Readout(id: "gpu", label: "GPU", compact: gpu, detailed: gpu))
-        }
-        if metrics.connection {
-            items.append(Readout(
-                id: "network",
-                label: "Network",
-                compact: deviceStatus.networkTransport.shortLabel,
-                detailed: deviceStatus.networkTransport.shortLabel,
-                symbol: deviceStatus.networkTransport.systemImage
-            ))
-        }
-        if metrics.battery {
-            let percent = deviceStatus.batteryPercent.map { "\($0)%" } ?? "--"
-            items.append(Readout(
-                id: "battery",
-                label: "Battery",
-                compact: percent,
-                detailed: percent,
-                // Below 20% and not charging is worth flagging: the stream is the reason.
-                level: batteryLevel,
-                symbol: deviceStatus.batterySymbol
-            ))
-        }
-        if preferences.showStatsClock {
-            items.append(Readout(
-                id: "clock",
-                label: "Time",
-                compact: deviceStatus.timeText,
-                detailed: deviceStatus.timeText
-            ))
-        }
-        return items
-    }
-
-    private var batteryLevel: StreamQualityLevel {
-        guard deviceStatus.batteryState != .charging, deviceStatus.batteryState != .full,
-              let percent = deviceStatus.batteryPercent else { return .good }
-        switch percent {
-        case ..<10: return .poor
-        case ..<20: return .fair
-        default: return .good
-        }
-    }
-}
-
-private struct NativeStreamTutorialSheet: View {
-    @ObservedObject var coordinator: NativeStreamCoordinator
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 44, weight: .semibold))
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Step 1 of 2")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.tint)
-                        Text("Open Stream Controls")
-                            .font(.title2.bold())
-                        Text("Stream controls let you manage audio, video, input, Picture in Picture, and your touch layout without ending the session.")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Label("Use the sliders button at the top of the stream.", systemImage: "1.circle.fill")
-                    Label("The stream keeps running while controls are open.", systemImage: "2.circle.fill")
-                    Label("Choose Done to return to gameplay.", systemImage: "3.circle.fill")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 10) {
-                    Button("Skip Tutorial") {
-                        coordinator.skipStreamTutorial()
-                        dismiss()
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Show Stream Controls") {
-                        coordinator.beginStreamTutorialControlsStep()
-                        dismiss()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.bar)
-            }
-            .navigationTitle("Stream Tutorial")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-        .presentationDetents([.medium, .large])
-        .interactiveDismissDisabled()
-    }
 }
 
 private struct NativeControllerTouchPromptSheet: View {
     @ObservedObject var coordinator: NativeStreamCoordinator
-    @Environment(\.dismiss) private var dismiss
     @State private var doNotShowAgain = false
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 18) {
-                Label("Controller Connected", systemImage: "gamecontroller.fill")
-                    .font(.title2.bold())
-                    .foregroundStyle(.tint)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Show touch controls alongside your controller?")
+                        .foregroundStyle(.secondary)
+                    Toggle("Don't show this again", isOn: $doNotShowAgain)
+                    HStack {
+                        Button("Keep Hidden") {
+                            coordinator.resolveControllerTouchPrompt(
+                                showTouchControls: false,
+                                doNotShowAgain: doNotShowAgain
+                            )
+                        }
+                        .buttonStyle(.bordered)
 
-                Text("OpenNOW hides the on-screen controller while a physical controller is connected. You can keep it hidden or show both for this stream.")
-                    .foregroundStyle(.secondary)
-
-                Toggle("Don't show this again", isOn: $doNotShowAgain)
-
-                VStack(spacing: 10) {
-                    Button("Show Both") {
-                        coordinator.resolveControllerTouchPrompt(
-                            showTouchControls: true,
-                            doNotShowAgain: doNotShowAgain
-                        )
-                        dismiss()
+                        Button("Show Both") {
+                            coordinator.resolveControllerTouchPrompt(
+                                showTouchControls: true,
+                                doNotShowAgain: doNotShowAgain
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .frame(maxWidth: .infinity)
-
-                    Button("Keep Touch Controls Hidden") {
-                        coordinator.resolveControllerTouchPrompt(
-                            showTouchControls: false,
-                            doNotShowAgain: doNotShowAgain
-                        )
-                        dismiss()
-                    }
-                    .buttonStyle(.bordered)
-                    .frame(maxWidth: .infinity)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(20)
-            .navigationTitle("Input")
+            .navigationTitle("Controller Connected")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .interactiveDismissDisabled()
     }
 }
 
-private struct NativeStreamTutorialDoneCallout: View {
-    @ObservedObject var coordinator: NativeStreamCoordinator
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.title2)
-                .foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Step 2 of 2")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.tint)
-                Text("Choose Done above to return to your game.")
-                    .font(.subheadline.weight(.semibold))
-            }
-            Spacer(minLength: 8)
-            Button("Skip") {
-                coordinator.skipStreamTutorial()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(12)
-        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
-        )
-    }
-}
-
-/// S7 — the in-stream control centre.
-///
-/// Five pages rather than one long scroll. The single-column version the iOS build shipped with
-/// meant reaching the touch-layout sliders took a dozen swipes over a live game; grouping by task
-/// keeps every page to roughly one screen. The Main page carries only what you actually reach for
-/// mid-session — audio, stats, the session clock, the way out.
-private struct NativeStreamControlsPanel: View {
+struct NativeStreamControlsPanel: View {
     @ObservedObject var coordinator: NativeStreamCoordinator
     @Binding var expanded: Bool
     @State private var page: Page = .main
@@ -1605,39 +1677,24 @@ private struct NativeStreamControlsPanel: View {
     @State private var controllerMappingsPresented = false
     @StateObject private var controllerNavigator = NativeStreamControllerHUDNavigator()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private enum Page: Hashable {
         case main
         case statsHUD
         case touchControls
         case mouseMode
+        case controller
+        case picture
 
         var title: String {
             switch self {
             case .main: return "Stream Controls"
-            case .statsHUD: return "Status Bar"
+            case .statsHUD: return "Stream Overlay"
             case .touchControls: return "Touch Controls"
             case .mouseMode: return "Mouse Mode"
-            }
-        }
-
-        /// Second line under the title. On Main it is the game; elsewhere it says what the page
-        /// is for, which is the pattern the Android panel uses.
-        func subtitle(gameTitle: String) -> String {
-            switch self {
-            case .main: return gameTitle
-            case .statsHUD: return "Choose what the overlay shows"
-            case .touchControls: return "Size, style and placement"
-            case .mouseMode: return "How touch and sticks reach the game"
-            }
-        }
-
-        var order: Int {
-            switch self {
-            case .main: return 0
-            case .statsHUD: return 1
-            case .touchControls: return 2
-            case .mouseMode: return 3
+            case .controller: return "Controller"
+            case .picture: return "Picture"
             }
         }
     }
@@ -1646,45 +1703,25 @@ private struct NativeStreamControlsPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             header
 
-            ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch page {
-                    case .main: mainPage
-                    case .statsHUD: statsPage
-                    case .touchControls: touchPage
-                    case .mouseMode: mousePage
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 14)
-                // Forward going in, back coming out — the same directional cue Android uses, so
-                // the panel reads as a stack rather than a set of unrelated screens.
-                .transition(reduceMotion ? .opacity : .asymmetric(
-                    insertion: .move(edge: page == .main ? .leading : .trailing).combined(with: .opacity),
-                    removal: .move(edge: page == .main ? .trailing : .leading).combined(with: .opacity)
-                ))
-                .id(page)
+            ZStack {
+                pageScroll
+                    .id(page)
+                    .transition(.opacity)
             }
-            .scrollIndicators(.visible)
             .clipped()
-            .onChange(of: controllerNavigator.selected) { selected in
-                if let selected { withAnimation { proxy.scrollTo(selected, anchor: .center) } }
-            }
-            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: page)
         }
         .environment(\.controllerHUDNavigator, controllerNavigator)
         .onPreferenceChange(NativeStreamHUDPositions.self) { controllerNavigator.updatePositions($0) }
-        .onChange(of: coordinator.controllerHUDInput) { input in
-            guard let input else { return }
-            if input.command == .back {
+        .onReceive(coordinator.controllerHUDCommands) { command in
+            if command == .back {
                 if keyboardPresented { keyboardPresented = false }
                 else if controllerMappingsPresented { controllerMappingsPresented = false }
                 else if bugReportDeck != nil { bugReportDeck = nil }
                 else if page != .main { page = .main }
                 else { coordinator.finishControlsPanel() }
             } else if !keyboardPresented && !controllerMappingsPresented && bugReportDeck == nil {
-                controllerNavigator.handle(input.command)
+                controllerNavigator.handle(command)
             }
         }
         .sheet(isPresented: $controllerMappingsPresented) {
@@ -1698,17 +1735,14 @@ private struct NativeStreamControlsPanel: View {
         // a near-white slab over the game for anyone not in dark mode.
         .foregroundStyle(OpenNOWPalette.textOnDark)
         .environment(\.colorScheme, .dark)
+        .buttonBorderShape(.capsule)
         .background(
             OpenNOWPalette.panelOverVideo,
-            in: RoundedRectangle(cornerRadius: expanded ? 0 : 16, style: .continuous)
+            in: panelShape
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: expanded ? 0 : 16, style: .continuous)
-                .strokeBorder(OpenNOWPalette.hairlineOverVideo, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: expanded ? 0 : 16, style: .continuous))
+        .overlay(panelShape.strokeBorder(OpenNOWPalette.hairlineOverVideo).allowsHitTesting(false))
+        .clipShape(panelShape)
         .shadow(color: .black.opacity(0.24), radius: 16, y: 8)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: page)
         .sheet(isPresented: $keyboardPresented) {
             NativeStreamKeyboardSheet(coordinator: coordinator, text: $keyboardText)
                 .presentationDetents([.medium, .large])
@@ -1721,75 +1755,128 @@ private struct NativeStreamControlsPanel: View {
         }
     }
 
+    private var panelShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: expanded ? 0 : 24)
+    }
+
+    private var pageScroll: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch page {
+                    case .main: mainPage
+                    case .statsHUD: statsPage
+                    case .touchControls: touchPage
+                    case .mouseMode: mousePage
+                    case .controller: controllerPage
+                    case .picture: picturePage
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
+            }
+            .onChange(of: controllerNavigator.selected) { selected in
+                if let selected {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                        proxy.scrollTo(selected, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Header
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if coordinator.tutorialDoneCalloutVisible, page == .main {
-                NativeStreamTutorialDoneCallout(coordinator: coordinator)
-            }
-
-            HStack(spacing: 8) {
-                if page != .main {
-                    // A labelled pill rather than a bare chevron, as on Android: on a panel over
-                    // live video the word is what makes it unmistakable at a glance.
-                    NativeStreamPanelPillButton(action: { page = .main }) {
-                        Label("Back", systemImage: "chevron.left")
-                            .labelStyle(.titleAndIcon)
-                    }
+            if dynamicTypeSize.isAccessibilitySize {
+                headerTitle
+                HStack(spacing: 8) {
+                    backButton
+                    Spacer(minLength: 0)
+                    headerActions
                 }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(page.title)
-                        .font(.subheadline.weight(.bold))
-                        .lineLimit(1)
-                    Text(page.subtitle(gameTitle: coordinator.gameTitle))
-                        .font(StreamPanelStyle.supporting)
-                        .foregroundStyle(StreamPanelStyle.supportingColor)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if page == .main {
-                    NativeStreamPanelPillButton(action: { keyboardPresented = true }) {
-                        Image(systemName: "keyboard")
-                    }
-                    .accessibilityLabel("Keyboard")
-
-                    NativeStreamPanelPillButton(action: { coordinator.close() }) {
-                        Text("Exit")
-                    }
-                }
-
-                NativeStreamPanelPillButton(action: { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { expanded.toggle() } }) {
-                    Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                }
-                .accessibilityLabel(expanded ? "Collapse controls" : "Expand controls")
-
-                NativeStreamPanelPillButton(prominent: true, action: { coordinator.finishControlsPanel() }) {
-                    Text("Done")
+            } else {
+                HStack(spacing: 8) {
+                    backButton
+                    headerTitle
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    headerActions
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private var headerTitle: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(LocalizedStringKey(page.title))
+                .font(.headline)
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+            if page == .main {
+                Text(coordinator.gameTitle)
+                    .font(StreamPanelStyle.supporting)
+                    .foregroundStyle(StreamPanelStyle.supportingColor)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var backButton: some View {
+        if page != .main {
+            toolbarButton("Back", systemImage: "chevron.backward") { page = .main }
+        }
+    }
+
+    @ViewBuilder
+    private var headerActions: some View {
+        if page == .main {
+            toolbarButton("Keyboard", systemImage: "keyboard") { keyboardPresented = true }
+        }
+
+        toolbarButton(expanded ? "Collapse controls" : "Expand controls",
+                      systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+            expanded.toggle()
+        }
+
+        Button(action: coordinator.finishControlsPanel) {
+            Text("Done")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(minHeight: 34)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .controllerHUDControl(activate: coordinator.finishControlsPanel)
+    }
+
+    private func toolbarButton(_ label: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .tint(OpenNOWPalette.textOnDark)
+        .accessibilityLabel(Text(label))
+        .controllerHUDControl(activate: action)
     }
 
     // MARK: Main
 
     private var mainPage: some View {
         Group {
-            NativeStreamPanelSection(title: "Session") {
-                if let sessionDurationText = coordinator.sessionDurationText {
-                    NativeStreamSessionTimeRow(
-                        value: sessionDurationText,
-                        progress: coordinator.sessionTimerProgress,
-                        isWarning: coordinator.sessionTimerWarningActive
-                    )
-                }
+            NativeStreamSessionTimeRow(readout: coordinator.overlayReadout)
+
+            NativeStreamPanelSection(title: "Playback") {
                 NativeStreamToggleRow(
                     title: "Audio",
-                    value: coordinator.streamerPreferences.audioMuted ? "Muted" : "On",
                     isOn: Binding(
                         get: { !coordinator.streamerPreferences.audioMuted },
                         set: { coordinator.setAudioEnabled($0) }
@@ -1797,7 +1884,6 @@ private struct NativeStreamControlsPanel: View {
                 )
                 NativeStreamToggleRow(
                     title: "Stream stats",
-                    value: coordinator.showStatsOverlay ? "On" : "Off",
                     isOn: Binding(
                         get: { coordinator.showStatsOverlay },
                         set: { coordinator.setStatsOverlayVisible($0) }
@@ -1817,6 +1903,7 @@ private struct NativeStreamControlsPanel: View {
                     NativeStreamKeyButton(title: "Enter") { coordinator.sendVirtualKey(.enter) }
                     NativeStreamKeyButton(title: "Delete") { coordinator.sendVirtualKey(.backspace) }
                 }
+                .streamPanelRow()
                 if coordinator.liveSettings.clipboardPasteEnabled {
                     NativeStreamActionRow(
                         title: "Paste",
@@ -1828,30 +1915,12 @@ private struct NativeStreamControlsPanel: View {
                 }
             }
 
-            NativeStreamPanelSection(title: "Controller") {
-                NativeStreamActionRow(title: "Back button shortcuts", value: "Learn buttons and choose HUD actions", actionLabel: "Configure") {
-                    controllerMappingsPresented = true
-                }
-                NativeStreamSliderRow(title: "Controller rumble strength",
-                    value: Binding(get: { coordinator.liveSettings.controllerRumbleStrength },
-                        set: { value in coordinator.updateLiveSettings { $0.controllerRumbleStrength = value } }),
-                    range: NativeStreamControllerRumbleGain.range, step: 0.64, format: NativeStreamControllerRumbleGain.label)
-                Text("Changes apply immediately and are saved. Set to 0% to turn controller vibration off.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            NativeStreamPanelSection(title: "More") {
-                NativeStreamToggleRow(
-                    title: "Immersive mode",
-                    value: coordinator.liveSettings.hideStreamButtons ? "On · double tap top to show or hide" : "Off",
-                    isOn: Binding(
-                        get: { coordinator.liveSettings.hideStreamButtons },
-                        set: { value in coordinator.updateLiveSettings { $0.hideStreamButtons = value } }
-                    )
-                )
-                NativeStreamActionRow(title: "Stats & HUD", value: "\(coordinator.statsMetrics.enabledCount) metrics", actionLabel: "Open") {
+            NativeStreamPanelSection(title: "Controls") {
+                NativeStreamActionRow(title: "Stream Overlay", actionLabel: "Open") {
                     page = .statsHUD
+                }
+                NativeStreamActionRow(title: "Picture", value: coordinator.profileLabel, actionLabel: "Open") {
+                    page = .picture
                 }
                 NativeStreamActionRow(title: "Touch controls", value: coordinator.streamerPreferences.touchControllerVisible ? "Shown" : "Hidden", actionLabel: "Open") {
                     page = .touchControls
@@ -1859,60 +1928,87 @@ private struct NativeStreamControlsPanel: View {
                 NativeStreamActionRow(title: "Mouse & touch input", value: coordinator.resolvedTouchModeLabel, actionLabel: "Open") {
                     page = .mouseMode
                 }
-                NativeStreamActionRow(title: "Report a problem", value: "Attaches this session", actionLabel: "Open") {
+                NativeStreamActionRow(title: "Controller", actionLabel: "Open") {
+                    page = .controller
+                }
+                NativeStreamToggleRow(
+                    title: "Immersive mode",
+                    detail: coordinator.liveSettings.hideStreamButtons ? "Double-tap the top edge to reveal the buttons." : nil,
+                    isOn: Binding(
+                        get: { coordinator.liveSettings.hideStreamButtons },
+                        set: { value in coordinator.updateLiveSettings { $0.hideStreamButtons = value } }
+                    )
+                )
+            }
+
+            NativeStreamPanelSection(title: "Session") {
+                NativeStreamActionRow(title: "Report a problem", actionLabel: "Open") {
                     bugReportDeck = coordinator.bugReportPreflightDeck()
                 }
+                Button(role: .destructive, action: coordinator.close) {
+                    Label("Exit Stream", systemImage: "rectangle.portrait.and.arrow.right")
+                        .font(StreamPanelStyle.label)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .streamPanelRow()
+                }
+                .buttonStyle(.borderless)
+                .controllerHUDControl(activate: coordinator.close)
             }
-
-            NativeStreamPanelSection(title: "Picture") {
-                NativeStreamToggleRow(title: "Metal 4 rendering",
-                    value: coordinator.liveSettings.metal4Enabled ? "On" : "Off",
-                    isOn: Binding(get: { coordinator.liveSettings.metal4Enabled },
-                        set: { value in coordinator.updateLiveSettings { $0.metal4Enabled = value } }))
-                NativeStreamToggleRow(title: "MetalFX upscaling",
-                    value: coordinator.liveSettings.metalFXUpscalingEnabled ? "On" : "Off",
-                    isOn: Binding(get: { coordinator.liveSettings.metalFXUpscalingEnabled },
-                        set: { value in coordinator.updateLiveSettings { $0.metalFXUpscalingEnabled = value } }))
-                if let rates = coordinator.statsSnapshot.presentationRates {
-                    Text(rates.label).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                if !coordinator.statsSnapshot.effects.isEmpty {
-                    Text(coordinator.statsSnapshot.effects).font(.footnote).foregroundStyle(.secondary)
-                }
-                NativeStreamToggleRow(
-                    title: "Stream sharpening",
-                    value: coordinator.streamSharpeningEnabled ? "On" : "Off",
-                    isOn: Binding(
-                        get: { coordinator.streamSharpeningEnabled },
-                        set: { coordinator.setStreamSharpeningEnabled($0) }
-                    )
-                )
-                if coordinator.streamSharpeningEnabled {
-                    NativeStreamSliderRow(
-                        title: "Sharpness",
-                        value: Binding(
-                            get: { coordinator.streamSharpeningAmount },
-                            set: { coordinator.setStreamSharpeningAmount($0) }
-                        ),
-                        range: 0...1
-                    )
-                }
-                NativeStreamToggleRow(
-                    title: "Stretch to fill",
-                    value: coordinator.streamerPreferences.stretchStreamToFill ? "Fill" : "Fit",
-                    isOn: Binding(
-                        get: { coordinator.streamerPreferences.stretchStreamToFill },
-                        set: { coordinator.setStretchStreamToFill($0) }
-                    )
-                )
-                NativeStreamInfoRow(title: "Codec", value: coordinator.selectedCodecLabel)
-                NativeStreamInfoRow(title: "Resolution", value: coordinator.profileLabel)
-            }
-
         }
     }
 
-    // MARK: Stats & HUD
+    private var controllerPage: some View {
+        NativeStreamPanelSection {
+            NativeStreamActionRow(title: "Back button shortcuts", actionLabel: "Open") {
+                controllerMappingsPresented = true
+            }
+            NativeStreamSliderRow(title: "Controller rumble strength",
+                value: Binding(get: { coordinator.liveSettings.controllerRumbleStrength },
+                    set: { value in coordinator.updateLiveSettings { $0.controllerRumbleStrength = value } }),
+                range: NativeStreamControllerRumbleGain.range, step: 0.64, format: NativeStreamControllerRumbleGain.label)
+        }
+    }
+
+    private var picturePage: some View {
+        NativeStreamPanelSection {
+            NativeStreamToggleRow(title: "Metal 4 rendering",
+                isOn: Binding(get: { coordinator.liveSettings.metal4Enabled },
+                    set: { value in coordinator.updateLiveSettings { $0.metal4Enabled = value } }))
+            NativeStreamToggleRow(title: "MetalFX upscaling",
+                isOn: Binding(get: { coordinator.liveSettings.metalFXUpscalingEnabled },
+                    set: { value in coordinator.updateLiveSettings { $0.metalFXUpscalingEnabled = value } }))
+            NativeStreamRenderReadout(readout: coordinator.overlayReadout)
+            NativeStreamToggleRow(
+                title: "Stream sharpening",
+                isOn: Binding(
+                    get: { coordinator.streamSharpeningEnabled },
+                    set: { coordinator.setStreamSharpeningEnabled($0) }
+                )
+            )
+            if coordinator.streamSharpeningEnabled {
+                NativeStreamSliderRow(
+                    title: "Sharpness",
+                    value: Binding(
+                        get: { coordinator.streamSharpeningAmount },
+                        set: { coordinator.setStreamSharpeningAmount($0) }
+                    ),
+                    range: 0...1
+                )
+            }
+            NativeStreamToggleRow(
+                title: "Stretch to fill",
+                isOn: Binding(
+                    get: { coordinator.streamerPreferences.stretchStreamToFill },
+                    set: { coordinator.setStretchStreamToFill($0) }
+                )
+            )
+            NativeStreamInfoRow(title: "Codec", value: coordinator.selectedCodecLabel)
+            NativeStreamInfoRow(title: "Resolution", value: coordinator.profileLabel)
+        }
+    }
+
+    // MARK: Stream Overlay
 
     private var statsPage: some View {
         Group {
@@ -1929,30 +2025,32 @@ private struct NativeStreamControlsPanel: View {
                 }
             }
 
-            NativeStreamPanelSection(title: "Connection metrics") {
-                metricToggle("Frame rate", \.fps)
-                metricToggle("Displayed FPS", \.displayedFPS)
+            NativeStreamCurrentStats(readout: coordinator.overlayReadout,
+                metrics: coordinator.statsMetrics, showClock: coordinator.streamerPreferences.showStatsClock)
+
+            NativeStreamPanelSection(title: "Connection") {
                 metricToggle("Ping", \.ping)
-                metricToggle("Decode", \.latency)
                 metricToggle("Bitrate", \.bitrate)
-                metricToggle("Packet loss", \.packetLoss)
+                metricToggle("Packet Loss", \.packetLoss)
+                metricToggle("Server", \.location)
+                metricToggle("Network Type", \.connection)
             }
 
-            NativeStreamPanelSection(title: "Session metrics") {
-                metricToggle("Renderer status", \.renderer)
-                metricToggle("GPU", \.gpu)
+            NativeStreamPanelSection(title: "Video") {
+                metricToggle("Frame Rate", \.fps)
+                metricToggle("Displayed FPS", \.displayedFPS)
                 metricToggle("Resolution", \.resolution)
+                metricToggle("Decode Time", \.latency)
                 metricToggle("Codec", \.codec)
-                metricToggle("Server", \.location)
+                metricToggle("Renderer Status", \.renderer)
+                metricToggle("GPU", \.gpu)
+            }
+
+            NativeStreamPanelSection(title: "Device") {
                 metricToggle("Battery", \.battery)
-                metricToggle("Session battery", \.sessionBattery)
-                if coordinator.statsMetrics.sessionBattery {
-                    NativeStreamInfoRow(title: "Battery this session", value: coordinator.deviceStatus.sessionBattery.summary)
-                }
-                metricToggle("Network", \.connection)
+                metricToggle("Session Battery", \.sessionBattery)
                 NativeStreamToggleRow(
                     title: "Clock",
-                    value: coordinator.streamerPreferences.showStatsClock ? "Shown" : "Hidden",
                     isOn: Binding(
                         get: { coordinator.streamerPreferences.showStatsClock },
                         set: { coordinator.setStatsClockVisible($0) }
@@ -1970,7 +2068,6 @@ private struct NativeStreamControlsPanel: View {
         let isLastEnabled = metrics[keyPath: keyPath] && metrics.enabledCount == 1
         return NativeStreamToggleRow(
             title: title,
-            value: metrics[keyPath: keyPath] ? "Shown" : "Hidden",
             isOn: Binding(
                 get: { coordinator.statsMetrics[keyPath: keyPath] },
                 set: { newValue in
@@ -1991,7 +2088,7 @@ private struct NativeStreamControlsPanel: View {
             NativeStreamPanelSection(title: "Controller") {
                 NativeStreamToggleRow(
                     title: "Touch controller",
-                    value: touchControllerStateLabel,
+                    detail: touchControllerStateDetail,
                     isOn: Binding(
                         get: { coordinator.streamerPreferences.touchControllerVisible },
                         set: { coordinator.setTouchControllerVisible($0) }
@@ -2052,15 +2149,6 @@ private struct NativeStreamControlsPanel: View {
                         $0.touch.joystickMode = $0.touch.joystickMode == .fixed ? .dynamic : .fixed
                     }
                 }
-                NativeStreamActionRow(
-                    title: "Aim lock",
-                    value: coordinator.liveSettings.touch.aimMode.label,
-                    actionLabel: "Change"
-                ) {
-                    coordinator.updateLiveSettings {
-                        $0.touch.aimMode = $0.touch.aimMode == .lockJoystick ? .lockZone : .lockJoystick
-                    }
-                }
                 NativeStreamSliderRow(
                     title: "Dead zone",
                     value: Binding(
@@ -2071,7 +2159,6 @@ private struct NativeStreamControlsPanel: View {
                 )
                 NativeStreamToggleRow(
                     title: "Controller passthrough",
-                    value: coordinator.streamerPreferences.physicalControllerPassthrough ? "On" : "Off",
                     isOn: Binding(
                         get: { coordinator.streamerPreferences.physicalControllerPassthrough },
                         set: { coordinator.setPhysicalControllerPassthrough($0) }
@@ -2079,7 +2166,6 @@ private struct NativeStreamControlsPanel: View {
                 )
                 NativeStreamToggleRow(
                     title: "Phone vibration fallback",
-                    value: coordinator.phoneRumbleFallbackEnabled ? "On" : "Off",
                     isOn: Binding(
                         get: { coordinator.phoneRumbleFallbackEnabled },
                         set: { coordinator.setPhoneRumbleFallback($0) }
@@ -2134,12 +2220,11 @@ private struct NativeStreamControlsPanel: View {
         }
     }
 
-    private var touchControllerStateLabel: String {
-        guard coordinator.streamerPreferences.touchControllerVisible else { return "Hidden" }
-        guard coordinator.physicalControllerConnected else { return "Shown" }
-        return coordinator.showTouchControlsWithPhysicalController
-            ? "Shown with controller"
-            : "Hidden while controller connected"
+    private var touchControllerStateDetail: String? {
+        guard coordinator.streamerPreferences.touchControllerVisible,
+              coordinator.physicalControllerConnected,
+              !coordinator.showTouchControlsWithPhysicalController else { return nil }
+        return "Hidden while controller connected"
     }
 
     // MARK: Mouse & touch input
@@ -2184,7 +2269,6 @@ private struct NativeStreamControlsPanel: View {
             NativeStreamPanelSection(title: "Pointer") {
                 NativeStreamToggleRow(
                     title: "Finger mouse",
-                    value: coordinator.fingerMouseEnabled ? "On" : "Off",
                     isOn: Binding(
                         get: { coordinator.fingerMouseEnabled },
                         set: { coordinator.setFingerMouseEnabled($0) }
@@ -2193,7 +2277,6 @@ private struct NativeStreamControlsPanel: View {
                 if coordinator.fingerMouseEnabled {
                     NativeStreamToggleRow(
                         title: "Tap clicks where you touch",
-                        value: coordinator.liveSettings.touch.mouseDirectClick ? "On" : "Off",
                         isOn: Binding(
                             get: { coordinator.liveSettings.touch.mouseDirectClick },
                             set: { value in coordinator.updateLiveSettings { $0.touch.mouseDirectClick = value } }
@@ -2202,7 +2285,6 @@ private struct NativeStreamControlsPanel: View {
                 }
                 NativeStreamToggleRow(
                     title: "Controller mouse mode",
-                    value: coordinator.liveSettings.controllerMouseEmulation ? "On" : "Off",
                     isOn: Binding(
                         get: { coordinator.liveSettings.controllerMouseEmulation },
                         set: { value in coordinator.updateLiveSettings { $0.controllerMouseEmulation = value } }
@@ -2297,7 +2379,9 @@ private struct NativeStreamKeyboardSheet: View {
             }
         }
         .task {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+            } catch { return }
             textFieldFocused = true
         }
         .confirmationDialog(
@@ -2348,89 +2432,45 @@ private struct NativeStreamKeyboardSheet: View {
     }
 }
 
-/// Row chrome for the in-stream panel, matching `ControlRowStyle.stream()` on Android.
-///
-/// Two things it fixes beyond looking the same. The fills are **opaque tones**, not translucent
-/// white — translucency composited differently against every frame of the game behind it, so a
-/// row's contrast changed as the scene changed. And the whole panel is fixed dark: it used
-/// `secondarySystemGroupedBackground`, which is near-white in light appearance and put white rows
-/// over live video for anyone not in dark mode.
 private enum StreamPanelStyle {
-    static let rowRadius: CGFloat = 12
-    static let rowFill = OpenNOWPalette.rowOverVideoRest
-    static let rowStroke = OpenNOWPalette.hairlineOverVideo
     static let horizontalPadding: CGFloat = 12
-    static let verticalPadding: CGFloat = 10
+    static let sectionShape = RoundedRectangle(cornerRadius: 14)
     static let label = Font.subheadline.weight(.semibold)
-    static let supporting = Font.caption2
+    static let supporting = Font.footnote
     static let supportingColor = OpenNOWPalette.textMutedOnDark
-    static let sectionHeader = Font.caption2.weight(.bold)
 }
 
 private extension View {
-    /// The shared container. Every row goes through this so a padding change happens once.
     func streamPanelRow() -> some View {
         self
             .padding(.horizontal, StreamPanelStyle.horizontalPadding)
-            .padding(.vertical, StreamPanelStyle.verticalPadding)
-            .frame(minHeight: 48)
-            .background(
-                StreamPanelStyle.rowFill,
-                in: RoundedRectangle(cornerRadius: StreamPanelStyle.rowRadius, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StreamPanelStyle.rowRadius, style: .continuous)
-                    .strokeBorder(StreamPanelStyle.rowStroke, lineWidth: 1)
-            )
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .overlay(alignment: .bottom) {
+                Divider()
+                    .padding(.horizontal, StreamPanelStyle.horizontalPadding)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
     }
 }
 
 private struct NativeStreamPanelSection<Content: View>: View {
-    let title: String
+    var title: String? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
-                .font(StreamPanelStyle.sectionHeader)
-                .kerning(0.7)
-                .foregroundStyle(StreamPanelStyle.supportingColor)
-                .padding(.leading, 2)
-            content()
+            if let title {
+                Text(LocalizedStringKey(title))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(StreamPanelStyle.supportingColor)
+                    .padding(.leading, 4)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            VStack(alignment: .leading, spacing: 0, content: content)
+                .background(OpenNOWPalette.rowOverVideoRest, in: StreamPanelStyle.sectionShape)
         }
-    }
-}
-
-/// The outlined pill the panel header uses. Android's `StreamPanelHeaderButton` exists because an
-/// OutlinedButton alone shows no focus state there; the same shape is used here so the two panels
-/// read as the same control set.
-private struct NativeStreamPanelPillButton<Content: View>: View {
-    var prominent: Bool = false
-    let action: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        Button(action: action) {
-            content()
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .frame(minHeight: 34)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(prominent ? OpenNOWPalette.textOnDark : OpenNOWPalette.textMutedOnDark)
-        .background(
-            prominent ? OpenNOWPalette.rowOverVideoFocused : OpenNOWPalette.rowOverVideoRest,
-            in: Capsule()
-        )
-        .overlay(
-            Capsule().strokeBorder(
-                prominent ? OpenNOWPalette.textOnDark.opacity(0.45) : OpenNOWPalette.hairlineOverVideo,
-                lineWidth: prominent ? 1.5 : 1
-            )
-        )
-        .contentShape(Capsule())
-        .controllerHUDControl(activate: action)
     }
 }
 
@@ -2456,28 +2496,23 @@ private struct NativeStreamPanelIconButton: View {
 
 private struct NativeStreamToggleRow: View {
     let title: String
-    let value: String
+    var detail: String? = nil
     @Binding var isOn: Bool
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(LocalizedStringKey(title))
                     .font(StreamPanelStyle.label)
-                Text(value)
-                    .font(StreamPanelStyle.supporting)
-                    .foregroundStyle(StreamPanelStyle.supportingColor)
+                if let detail {
+                    Text(LocalizedStringKey(detail))
+                        .font(StreamPanelStyle.supporting)
+                        .foregroundStyle(StreamPanelStyle.supportingColor)
+                }
             }
-            Spacer(minLength: 10)
-            Toggle("", isOn: $isOn)
-                .labelsHidden()
-                .fixedSize()
         }
         .streamPanelRow()
         .controllerHUDControl(activate: { isOn.toggle() })
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
     }
 }
 
@@ -2504,23 +2539,36 @@ private struct NativeStreamSliderRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(StreamPanelStyle.label)
-                Spacer(minLength: 10)
-                Text(percentText)
-                    .font(StreamPanelStyle.supporting.monospacedDigit())
-                    .foregroundStyle(StreamPanelStyle.supportingColor)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    sliderTitle.fixedSize()
+                    Spacer(minLength: 10)
+                    sliderReadout.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    sliderTitle
+                    sliderReadout
+                }
             }
+            .accessibilityHidden(true)
             Slider(value: $value, in: range, step: step)
+                .accessibilityLabel(Text(LocalizedStringKey(title)))
+                .accessibilityValue(percentText)
         }
         .streamPanelRow()
         .controllerHUDControl(activate: {}, adjust: { direction in
             value = min(max(value + direction * step, range.lowerBound), range.upperBound)
         })
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue(percentText)
+    }
+
+    private var sliderTitle: some View {
+        Text(LocalizedStringKey(title)).font(StreamPanelStyle.label)
+    }
+
+    private var sliderReadout: some View {
+        Text(percentText)
+            .font(StreamPanelStyle.supporting.monospacedDigit())
+            .foregroundStyle(StreamPanelStyle.supportingColor)
     }
 
     private var percentText: String {
@@ -2530,13 +2578,13 @@ private struct NativeStreamSliderRow: View {
 
 private struct NativeStreamActionRow: View {
     let title: String
-    let value: String
+    let value: String?
     let actionLabel: String
     let action: () -> Void
 
     init(
         title: String,
-        value: String,
+        value: String? = nil,
         actionLabel: String = "Change",
         action: @escaping () -> Void
     ) {
@@ -2548,28 +2596,37 @@ private struct NativeStreamActionRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
+                    Text(LocalizedStringKey(title))
                         .font(StreamPanelStyle.label)
-                    Text(value)
-                        .font(StreamPanelStyle.supporting)
-                        .foregroundStyle(StreamPanelStyle.supportingColor)
-                        .multilineTextAlignment(.leading)
+                    if let value {
+                        Text(value)
+                            .font(StreamPanelStyle.supporting)
+                            .foregroundStyle(StreamPanelStyle.supportingColor)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
-                Spacer(minLength: 10)
-                Text(actionLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tint)
+                Spacer(minLength: 0)
+                if actionLabel == "Open" {
+                    Image(systemName: "chevron.forward")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(StreamPanelStyle.supportingColor)
+                } else {
+                    Text(LocalizedStringKey(actionLabel))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tint)
+                }
             }
             .streamPanelRow()
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .controllerHUDControl(activate: action)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
-        .accessibilityHint(actionLabel)
+        .accessibilityLabel(Text(LocalizedStringKey(title)))
+        .accessibilityValue(value ?? "")
+        .accessibilityHint(Text(LocalizedStringKey(actionLabel)))
     }
 }
 
@@ -2578,41 +2635,119 @@ private struct NativeStreamInfoRow: View {
     let value: String
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .font(StreamPanelStyle.label)
-            Spacer(minLength: 12)
-            Text(value)
-                .font(StreamPanelStyle.supporting)
-                .foregroundStyle(StreamPanelStyle.supportingColor)
-                .multilineTextAlignment(.trailing)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                rowTitle.fixedSize()
+                Spacer(minLength: 12)
+                rowValue.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                rowTitle
+                rowValue.fixedSize(horizontal: false, vertical: true)
+            }
         }
         .streamPanelRow()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(LocalizedStringKey(title)))
+        .accessibilityValue(value)
+    }
+
+    private var rowTitle: some View {
+        Text(LocalizedStringKey(title)).font(StreamPanelStyle.label)
+    }
+
+    private var rowValue: some View {
+        Text(value)
+            .font(StreamPanelStyle.supporting)
+            .foregroundStyle(StreamPanelStyle.supportingColor)
+    }
+}
+
+private struct NativeStreamCurrentStats: View {
+    @ObservedObject var readout: NativeStreamOverlayReadout
+    let metrics: StreamStatsMetrics
+    let showClock: Bool
+
+    var body: some View {
+        let readings = NativeStreamStatsReadouts(snapshot: readout.stats, deviceStatus: readout.device,
+                                                 metrics: metrics, showClock: showClock).panelItems
+        NativeStreamPanelSection(title: "Current Stats") {
+            if readings.isEmpty {
+                Text("No readings available")
+                    .font(StreamPanelStyle.supporting)
+                    .foregroundStyle(StreamPanelStyle.supportingColor)
+                    .streamPanelRow()
+            }
+            ForEach(readings) { reading in
+                NativeStreamInfoRow(title: reading.label,
+                    value: reading.detailed == "--" ? String(localized: "Unavailable") : reading.detailed)
+            }
+        }
+    }
+}
+
+private struct NativeStreamRenderReadout: View {
+    @ObservedObject var readout: NativeStreamOverlayReadout
+
+    var body: some View {
+        if readout.stats.presentationRates != nil || !readout.stats.effects.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                if let rates = readout.stats.presentationRates {
+                    Text(rates.label).monospacedDigit()
+                }
+                if !readout.stats.effects.isEmpty {
+                    Text(readout.stats.effects)
+                }
+            }
+            .font(StreamPanelStyle.supporting)
+            .foregroundStyle(StreamPanelStyle.supportingColor)
+            .streamPanelRow()
+        }
     }
 }
 
 private struct NativeStreamSessionTimeRow: View {
-    let value: String
-    let progress: Double
-    let isWarning: Bool
+    @ObservedObject var readout: NativeStreamOverlayReadout
 
     var body: some View {
-        VStack(spacing: 7) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Session time")
-                    .font(.subheadline.weight(.semibold))
-                Spacer(minLength: 12)
-                Text(value)
-                    .font(.caption.weight(isWarning ? .semibold : .regular))
-                    .foregroundStyle(isWarning ? Color.orange : Color.primary.opacity(0.72))
-                    .multilineTextAlignment(.trailing)
-            }
-            ProgressView(value: min(max(progress, 0), 1))
-                .tint(isWarning ? .orange : .accentColor)
-                .accessibilityLabel("Session progress")
-                .accessibilityValue("\(Int((min(max(progress, 0), 1) * 100).rounded())) percent")
+        if let clock = readout.clock {
+            clockRow(clock)
         }
-        .streamPanelRow()
+    }
+
+    private func clockRow(_ clock: NativeStreamClockReadout) -> some View {
+        let progress = min(max(clock.progress, 0), 1)
+        return VStack(spacing: 7) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    clockLabel.fixedSize()
+                    Spacer(minLength: 0)
+                    clockValue(clock).fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    clockLabel
+                    clockValue(clock)
+                }
+            }
+            ProgressView(value: progress)
+                .tint(clock.isWarning ? .orange : .accentColor)
+                .accessibilityLabel("Session progress")
+                .accessibilityValue("\(Int((progress * 100).rounded())) percent")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(OpenNOWPalette.rowOverVideoRest, in: StreamPanelStyle.sectionShape)
+    }
+
+    private var clockLabel: some View {
+        Label("Session time", systemImage: "timer")
+            .font(.subheadline.weight(.semibold))
+    }
+
+    private func clockValue(_ clock: NativeStreamClockReadout) -> some View {
+        Text(clock.text)
+            .font(.subheadline.monospacedDigit().weight(.semibold))
+            .foregroundStyle(clock.isWarning ? OpenNOWPalette.statusFair : OpenNOWPalette.textMutedOnDark)
     }
 }
 
@@ -2625,7 +2760,9 @@ private struct NativeStreamKeyButton: View {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(minHeight: 34)
         }
         .buttonStyle(.bordered)
         .controllerHUDControl(activate: action)
@@ -2653,15 +2790,13 @@ private enum NativeStreamVirtualKey {
 final class NativeStreamCoordinator: NSObject, ObservableObject {
     @Published var statusText = "Preparing stream"
     @Published var detailText = ""
-    @Published var statsText = ""
-    @Published fileprivate var statsSnapshot = NativeStreamStatsSnapshot.empty
     @Published var showStatusOverlay = true
     @Published var retryAvailable = false
+    @Published private(set) var streamFailed = false
     @Published var showStatsOverlay = false
     @Published var controlsPanelVisible = false {
         didSet { inputBridge.setControllerHUDActive(controlsPanelVisible) }
     }
-    @Published var controllerHUDInput: NativeStreamControllerHUDInput?
     @Published fileprivate var touchLayoutEditing = false
     @Published private var touchControlsRestoreAvailable = false
     @Published fileprivate var statsDisplayStyle: StreamStatsStyle = .compact
@@ -2674,24 +2809,26 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     @Published fileprivate var streamSharpeningAmount: Double
     @Published fileprivate var fingerMouseEnabled: Bool
     @Published fileprivate var phoneRumbleFallbackEnabled: Bool
-    @Published fileprivate var deviceStatus = NativeStreamDeviceStatus.current()
     @Published var touchLayout: TouchControlLayout
     @Published fileprivate var pictureInPictureAvailable = false
     @Published fileprivate var isPictureInPictureActive = false
+    @Published private(set) var pictureInPictureStartUnavailable = false
     @Published fileprivate var physicalControllerConnected = false
     @Published fileprivate var inputModePrompt: NativeStreamInputModePrompt?
     @Published fileprivate var showTouchControlsWithPhysicalController = false
     @Published fileprivate var presentedGuidanceSheet: NativeStreamGuidanceSheet?
-    @Published fileprivate var tutorialDoneCalloutVisible = false
-    @Published fileprivate var sessionDurationText: String?
-    @Published fileprivate var sessionTimerProgress = 0.0
-    @Published fileprivate var sessionTimerWarningActive = false
+    @Published private(set) var streamControlsTipVisible = false
     @Published fileprivate var sessionWarningText: String?
     @Published fileprivate var modeChangeNotice: StreamModeChangeNotice?
     @Published fileprivate var antiAfkActive = false
 
     let sessionID: String
     let inputBridge = NativeStreamInputBridge()
+    fileprivate let overlayReadout = NativeStreamOverlayReadout()
+    private let controllerHUDCommandSubject = PassthroughSubject<NativeStreamControllerHUDCommand, Never>()
+    var controllerHUDCommands: AnyPublisher<NativeStreamControllerHUDCommand, Never> {
+        controllerHUDCommandSubject.eraseToAnyPublisher()
+    }
 
     private let session: ActiveSession
     private let settings: AppSettings
@@ -2744,6 +2881,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     /// carries the negotiated geometry, so the two have to be kept apart to spot a difference.
     private let requestedProfile: StreamVideoProfile
     private var modeNoticeDismissTask: Task<Void, Never>?
+    private var pictureInPictureNoticeDismissTask: Task<Void, Never>?
     private var reportedModeChangeKey: String?
     /// Set when the app itself dropped the profile, so the notice can say so instead of blaming
     /// the server for something OpenNOW did.
@@ -2781,8 +2919,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     private var codecReport = NativeStreamCodecProbe.report()
     private var reliableInputPackets = 0
     private var partiallyReliableInputPackets = 0
-    private var negotiationDebugText = ""
-    private var localCodecDebugText = ""
     private var answerSent = false
     private var queuedLocalIceCandidates: [[String: Any]] = []
     private var remoteIceCandidates = NativeStreamRemoteIceBuffer()
@@ -2819,6 +2955,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     private var controllerTouchPromptDismissed: Bool
     private var controllerTouchPromptHandledThisSession = false
     private var guidancePresentationTask: Task<Void, Never>?
+    private var streamControlsTipDismissTask: Task<Void, Never>?
     private var sessionWarningTracker = StreamSessionWarningTracker()
     private var sessionWarningDismissTask: Task<Void, Never>?
     private var networkMonitorStarted = false
@@ -2910,12 +3047,14 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         self.statsMetrics = settings.streamStatsMetrics
         self.streamTutorialCompleted = settings.streamTutorialCompleted
         self.controllerTouchPromptDismissed = settings.controllerTouchPromptDismissed
-        self.sessionDurationText = settings.sessionCounterEnabled
-            ? Self.formatSessionDuration(snapshot: initialTimerSnapshot, limit: resolvedSessionLimit)
-            : nil
-        self.sessionTimerProgress = settings.sessionCounterEnabled ? initialTimerSnapshot.progress : 0
-        self.sessionTimerWarningActive = settings.sessionCounterEnabled && initialTimerSnapshot.isWarning
         super.init()
+        if settings.sessionCounterEnabled {
+            overlayReadout.updateClock(.init(
+                text: Self.formatSessionDuration(snapshot: initialTimerSnapshot, limit: resolvedSessionLimit),
+                progress: initialTimerSnapshot.progress,
+                isWarning: initialTimerSnapshot.isWarning
+            ))
+        }
         inputBridge.sink = self
         inputBridge.configureUserPreferences(
             mouseSensitivity: settings.mouseSensitivity,
@@ -2940,7 +3079,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         inputBridge.onControllerHUDCommand = { [weak self] command in
             Task { @MainActor in
                 guard let self, self.controlsPanelVisible else { return }
-                self.controllerHUDInput = NativeStreamControllerHUDInput(command: command)
+                self.controllerHUDCommandSubject.send(command)
             }
         }
         inputBridge.onPhysicalControllerAvailabilityChanged = { [weak self] connected in
@@ -2972,6 +3111,15 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
                 self?.handlePictureInPictureActiveChanged(active)
             }
         }
+        pictureInPictureBridge.onStartFailed = { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.stopped else { return }
+                if self.latestScenePhase == .active && !self.backgroundPictureInPictureStartPending {
+                    self.showPictureInPictureNotice()
+                }
+                self.backgroundPictureInPictureStartPending = false
+            }
+        }
         pictureInPictureBridge.onLog = { [weak self] message in
             Task { @MainActor in
                 self?.log(message)
@@ -2996,7 +3144,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             transport: session.usesNativeTransport(settings: settings) ? "Native NVST" : "WebRTC")
         refreshDeviceStatus()
         if let historyRecord { sessionHistory?.update(historyRecord, force: true) }
-        retryAvailable = onRetry != nil
         updateStatus("Checking codecs", detail: codecReport.summary)
 
         let requires444 = StreamSettingsResolver.colorQuality(for: settings) == .tenBit444
@@ -3121,6 +3268,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }
         markMediaTransportDisconnected()
         updateStatus("Native NVST failed", detail: reason)
+        streamFailed = true
         retryAvailable = onRetry != nil
         onTransportFailure()
     }
@@ -3145,23 +3293,26 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         let packetsDelta = monotonicDelta(current: packets, previous: lastStatsPacketsReceived)
         let loss = Double(lost) * 100 / Double(max(1, lost + packets))
         let resolution = sample.resolution ?? streamProfile.resolutionString
-        statsText = "Native NVST  \(sample.bitstream) \(sample.pixelFormat)  \(sample.detail)"
-        statsSnapshot = NativeStreamStatsSnapshot(codec: selectedCodec.rawValue.uppercased(), colorMode: receivedColorMode,
-            resolution: resolution, fps: decodedFPS, bitrateKbps: bitrate,
-            pingMs: sample.pingMilliseconds.map { Int($0.rounded()) }, decoded: decoded,
-            rendered: renderedFrameCount, dropped: max(0, received - decoded), lossPercent: loss,
-            jitterMs: Int(sample.jitterMilliseconds.rounded()), decodeMs: sample.decodeMilliseconds >= 0 ? sample.decodeMilliseconds : nil,
-            serverLabel: session.zone.isEmpty ? nil : session.zone, gpuLabel: session.gpuType,
-            targetFps: streamProfile.fps, inputSummary: "r\(reliableInputPackets)/p\(partiallyReliableInputPackets)", detail: statsText)
-        statsSnapshot.requestedColor = "\(StreamSettingsResolver.colorQuality(for: settings).label) \(settings.hdrEnabled ? "HDR" : "SDR")"
-        statsSnapshot.effects = renderer?.videoEffectsStatus ?? ""
-        statsSnapshot.presentationRates = renderer?.presentationRates
+        updateOverlayStats(NativeStreamStatsSnapshot(
+            codec: selectedCodec.rawValue.uppercased(),
+            colorMode: receivedColorMode,
+            resolution: resolution,
+            fps: decodedFPS,
+            bitrateKbps: bitrate,
+            pingMs: sample.pingMilliseconds.map { Int($0.rounded()) },
+            lossPercent: loss,
+            decodeMs: sample.decodeMilliseconds >= 0 ? sample.decodeMilliseconds : nil,
+            serverLabel: session.zone.isEmpty ? nil : session.zone,
+            gpuLabel: session.gpuType,
+            targetFps: streamProfile.fps
+        ))
         if decoded > 0 { handleDecodedVideoProgress(framesDecoded: decoded); raiseModeChangeNoticeIfNeeded(deliveredResolution: resolution) }
         onRuntimeSample(StreamRuntimeSample(timestamp: now, pingMs: sample.pingMilliseconds.map { Int($0.rounded()) },
             bitrateKbps: bitrate, jitterMs: sample.jitterMilliseconds, fps: decodedFPS, receivedFps: receivedFPS,
             decodedFps: decodedFPS, decodeMs: sample.decodeMilliseconds >= 0 ? sample.decodeMilliseconds : nil,
             packetsLostDelta: lostDelta, packetsReceivedDelta: packetsDelta, packetLossPercent: loss,
-            resolution: resolution, codec: selectedCodec.rawValue.uppercased(), networkKind: deviceStatus.networkTransport.sessionNetworkKind))
+            resolution: resolution, codec: selectedCodec.rawValue.uppercased(),
+            networkKind: overlayReadout.device.networkTransport.sessionNetworkKind))
         lastStatsSampleAt = now; lastStatsFramesReceived = received; lastStatsFramesDecoded = decoded
         lastStatsBytesReceived = bytes; lastStatsPacketsLost = lost; lastStatsPacketsReceived = packets
     }
@@ -3185,6 +3336,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         case .active:
             backgroundPictureInPictureStartPending = false
             reconnectAfterBackgroundIfNeeded()
+            presentPendingInputModePromptIfPossible()
             scheduleGuidancePresentation()
         case .inactive:
             startPictureInPictureForBackground(reason: "scene inactive")
@@ -3293,42 +3445,23 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     func setControlsPanelVisible(_ visible: Bool) {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            controlsPanelVisible = visible
-        }
-        if !visible {
-            scheduleGuidancePresentation()
-        }
-    }
-
-    func dismissControlsPanelFromBackdrop() {
-        guard !tutorialDoneCalloutVisible else { return }
-        setControlsPanelVisible(false)
-    }
-
-    func finishControlsPanel() {
-        let completesTutorial = tutorialDoneCalloutVisible
-        withAnimation(.easeInOut(duration: 0.18)) {
-            controlsPanelVisible = false
-        }
-        if completesTutorial {
+        guard controlsPanelVisible != visible else { return }
+        controlsPanelVisible = visible
+        if visible {
             completeStreamTutorial()
         } else {
             scheduleGuidancePresentation()
         }
     }
 
-    func beginStreamTutorialControlsStep() {
-        presentedGuidanceSheet = nil
-        tutorialDoneCalloutVisible = true
-        setControlsPanelVisible(true)
+    func finishControlsPanel() {
+        setControlsPanelVisible(false)
     }
 
-    func skipStreamTutorial() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            controlsPanelVisible = false
-        }
-        completeStreamTutorial()
+    fileprivate func resumeGuidance() {
+        guard !stopped else { return }
+        presentPendingInputModePromptIfPossible()
+        scheduleGuidancePresentation()
     }
 
     func resolveControllerTouchPrompt(showTouchControls: Bool, doNotShowAgain: Bool) {
@@ -3411,9 +3544,15 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         transform(&next)
         next.normalizeStreamDefaults()
         guard next != liveSettings else { return }
+        let videoEffectsChanged = next.metalFXUpscalingEnabled != liveSettings.metalFXUpscalingEnabled
+            || next.metal4Enabled != liveSettings.metal4Enabled
         liveSettings = next
-        statsMetrics = next.streamStatsMetrics
-        renderer?.setVideoEffects(upscaling: next.metalFXUpscalingEnabled, metal4: next.metal4Enabled)
+        if statsMetrics != next.streamStatsMetrics {
+            statsMetrics = next.streamStatsMetrics
+        }
+        if videoEffectsChanged {
+            renderer?.setVideoEffects(upscaling: next.metalFXUpscalingEnabled, metal4: next.metal4Enabled)
+        }
         inputBridge.configureUserPreferences(
             mouseSensitivity: next.mouseSensitivity,
             mouseAcceleration: next.mouseAcceleration,
@@ -3500,7 +3639,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     private func updateRenderedVideoSize(_ size: CGSize) {
-        guard size.width > 0, size.height > 0 else { return }
+        guard size.width > 0, size.height > 0, size != renderedVideoSize else { return }
         if renderedVideoSize.width > 0, renderedVideoSize.height > 0 {
             let previousAspectRatio = renderedVideoSize.width / renderedVideoSize.height
             let nextAspectRatio = size.width / size.height
@@ -3516,8 +3655,25 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         if pictureInPictureBridge.isPictureInPictureActive {
             pictureInPictureBridge.stop()
         } else if !pictureInPictureBridge.start() {
-            updateStatus("Picture in Picture unavailable", detail: "Waiting for a hardware-decoded video frame")
+            showPictureInPictureNotice()
         }
+    }
+
+    private func showPictureInPictureNotice() {
+        pictureInPictureNoticeDismissTask?.cancel()
+        pictureInPictureStartUnavailable = true
+        pictureInPictureNoticeDismissTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch { return }
+            self?.dismissPictureInPictureNotice()
+        }
+    }
+
+    func dismissPictureInPictureNotice() {
+        pictureInPictureNoticeDismissTask?.cancel()
+        pictureInPictureNoticeDismissTask = nil
+        if pictureInPictureStartUnavailable { pictureInPictureStartUnavailable = false }
     }
 
     func setAudioEnabled(_ enabled: Bool) {
@@ -3600,6 +3756,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     fileprivate func endTouchLayoutEditing() {
         touchLayoutEditing = false
         updateVirtualControllerAvailability()
+        presentPendingInputModePromptIfPossible()
     }
 
     fileprivate func resetTouchLayout() {
@@ -3665,7 +3822,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     private func refreshDeviceStatus() {
-        var current = NativeStreamDeviceStatus.current(networkTransport: deviceStatus.networkTransport)
+        var current = NativeStreamDeviceStatus.current(networkTransport: overlayReadout.device.networkTransport)
         if var record = historyRecord, record.endedAt == nil {
             record.updatedAt = Date()
             record.battery.record(percent: current.batteryPercent,
@@ -3676,7 +3833,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         } else if let historyRecord {
             current.sessionBattery = historyRecord.battery
         }
-        deviceStatus = current
+        overlayReadout.updateDevice(current)
     }
 
     private func startNetworkMonitoring() {
@@ -3686,10 +3843,10 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             let transport = NativeStreamNetworkTransport(path: path)
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped else { return }
-                var updatedStatus = self.deviceStatus
+                var updatedStatus = self.overlayReadout.device
                 guard updatedStatus.networkTransport != transport else { return }
                 updatedStatus.networkTransport = transport
-                self.deviceStatus = updatedStatus
+                self.overlayReadout.updateDevice(updatedStatus)
             }
         }
         networkMonitor.start(queue: networkMonitorQueue)
@@ -3733,7 +3890,11 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
 
     fileprivate func presentPendingInputModePromptIfPossible() {
         guard inputModePrompt == nil,
+              videoActive,
+              latestScenePhase == .active,
               !controlsPanelVisible,
+              !touchLayoutEditing,
+              !isPictureInPictureActive,
               presentedGuidanceSheet == nil,
               let pendingInputModePrompt else { return }
         self.pendingInputModePrompt = nil
@@ -3742,22 +3903,22 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
 
     fileprivate func acceptInputModePrompt(_ prompt: NativeStreamInputModePrompt) {
         streamInputMode = prompt == .switchToKeyboardMouse ? .keyboardMouse : .nativeTouch
-        inputModePrompt = nil
+        dismissInputModePrompt()
         log("Stream input mode switched to \(streamInputMode == .nativeTouch ? "native touch" : "keyboard and mouse")")
     }
 
     fileprivate func dismissInputModePrompt() {
         inputModePrompt = nil
+        scheduleGuidancePresentation()
     }
 
-    private func completeStreamTutorial() {
-        presentedGuidanceSheet = nil
-        tutorialDoneCalloutVisible = false
-        if !streamTutorialCompleted {
-            streamTutorialCompleted = true
-            onStreamTutorialCompleted()
-        }
-        scheduleGuidancePresentation()
+    fileprivate func completeStreamTutorial() {
+        guard !streamTutorialCompleted else { return }
+        streamControlsTipDismissTask?.cancel()
+        streamControlsTipDismissTask = nil
+        streamControlsTipVisible = false
+        streamTutorialCompleted = true
+        onStreamTutorialCompleted()
     }
 
     private func scheduleGuidancePresentation(delayNanoseconds: UInt64 = 350_000_000) {
@@ -3774,22 +3935,26 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         guard videoActive,
               latestScenePhase == .active,
               presentedGuidanceSheet == nil,
+              inputModePrompt == nil,
               !controlsPanelVisible,
               !touchLayoutEditing,
               !isPictureInPictureActive else {
             return
         }
-        if !streamTutorialCompleted {
-            presentedGuidanceSheet = .streamTutorial
+        presentPendingInputModePromptIfPossible()
+        guard inputModePrompt == nil else { return }
+        if physicalControllerConnected, streamerPreferences.touchControllerVisible,
+           !controllerTouchPromptDismissed, !controllerTouchPromptHandledThisSession {
+            presentedGuidanceSheet = .controllerTouchPrompt
             return
         }
-        guard physicalControllerConnected,
-              streamerPreferences.touchControllerVisible,
-              !controllerTouchPromptDismissed,
-              !controllerTouchPromptHandledThisSession else {
-            return
+        guard !streamTutorialCompleted, !streamControlsTipVisible else { return }
+        streamControlsTipVisible = true
+        streamControlsTipDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning else { return }
+            self?.completeStreamTutorial()
         }
-        presentedGuidanceSheet = .controllerTouchPrompt
     }
 
     private func updateTouchLayout(_ update: (inout TouchControlLayout) -> Void) {
@@ -3825,8 +3990,9 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     func retry() {
+        guard let onRetry else { return }
         stop()
-        onRetry?()
+        onRetry()
     }
 
     func stop() {
@@ -3848,6 +4014,9 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         Task { await nativeTransport?.close() }
         guidancePresentationTask?.cancel()
         guidancePresentationTask = nil
+        streamControlsTipDismissTask?.cancel()
+        streamControlsTipDismissTask = nil
+        if streamControlsTipVisible { streamControlsTipVisible = false }
         sessionWarningDismissTask?.cancel()
         sessionWarningDismissTask = nil
         sessionWarningText = nil
@@ -3856,6 +4025,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         modeNoticeDismissTask?.cancel()
         modeNoticeDismissTask = nil
         modeChangeNotice = nil
+        dismissPictureInPictureNotice()
         stopNetworkMonitoring()
         inputBridge.detach()
         setIdleTimerDisabled(false)
@@ -4299,18 +4469,9 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         )
         partiallyReliableInputChannel?.delegate = self
 
-        var processedOffer = prepareRemoteOffer(offerSDP)
-        let didRewriteCandidate = processedOffer != offerSDP
-        negotiationDebugText = [
-            "media \(session.mediaIp ?? "nil"):\(session.mediaPort)",
-            "sdpFix \(didRewriteCandidate ? "yes" : "no")"
-        ].joined(separator: " ")
+        let preparedOffer = prepareRemoteOffer(offerSDP)
         let preferTenBit = settings.hdrEnabled || settings.preferredColorQuality.hasPrefix("10bit")
-        processedOffer = NativeStreamSDP.preferCodec(in: processedOffer, codec: selectedCodec, preferTenBit: preferTenBit)
-        negotiationDebugText = [
-            negotiationDebugText,
-            NativeStreamSDP.describeOfferedVideoCodecs(from: processedOffer)
-        ].filter { !$0.isEmpty }.joined(separator: " ")
+        let processedOffer = NativeStreamSDP.preferCodec(in: preparedOffer, codec: selectedCodec, preferTenBit: preferTenBit)
         let remoteDescription = RTCSessionDescription(type: .offer, sdp: processedOffer)
         peerConnection.setRemoteDescription(remoteDescription) { [weak self] error in
             Task { @MainActor in
@@ -4451,8 +4612,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
                     return
                 }
                 let mungedSDP = NativeStreamSDP.mungeAnswerSDP(answer.sdp, maxBitrateKbps: self.streamProfile.maxBitrateKbps)
-                self.localCodecDebugText = NativeStreamSDP.describeNegotiatedVideo(from: mungedSDP)
-                self.log("Local video SDP \(self.localCodecDebugText)")
+                self.log("Local video SDP \(NativeStreamSDP.describeNegotiatedVideo(from: mungedSDP))")
                 if self.selectedCodec != .h264,
                    !NativeStreamSDP.negotiatesCodec(mungedSDP, codec: self.selectedCodec) {
                     let reason = "\(self.selectedCodec.rawValue) was requested but WebRTC did not negotiate it"
@@ -4640,16 +4800,18 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }
     }
 
-    private func updateSessionTimer(now: Date = Date()) {
+    func updateSessionTimer(now: Date = Date()) {
         guard settings.sessionCounterEnabled else { return }
         let snapshot = streamSessionTimerSnapshot(
             limit: sessionLimit,
             startedAt: session.startedAt,
             now: now
         )
-        sessionDurationText = Self.formatSessionDuration(snapshot: snapshot, limit: sessionLimit)
-        sessionTimerProgress = snapshot.progress
-        sessionTimerWarningActive = snapshot.isWarning
+        overlayReadout.updateClock(.init(
+            text: Self.formatSessionDuration(snapshot: snapshot, limit: sessionLimit),
+            progress: snapshot.progress,
+            isWarning: snapshot.isWarning
+        ))
 
         guard videoActive,
               let threshold = sessionWarningTracker.nextWarning(
@@ -4711,7 +4873,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         var framesReceived: Int?
         var framesRendered: Int?
         var framesPerSecond: Int?
-        var framesDropped: Int?
         var width: Int?
         var height: Int?
         var bytesReceived: Int?
@@ -4720,24 +4881,15 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         var jitterMs: Double?
         var rttMs: Double?
         var totalDecodeTimeSeconds: Double?
-        var decoderImplementation: String?
-        var selectedPairValues: [String: NSObject]?
-        var candidateStats: [String: [String: NSObject]] = [:]
 
         for stat in report.statistics.values {
-            guard stat.type == "inbound-rtp"
-                    || stat.type == "local-candidate"
-                    || stat.type == "remote-candidate"
-                    || stat.type == "candidate-pair" else { continue }
             if stat.type == "inbound-rtp" {
                 if let kind = stat.values["kind"] as? String, kind != "video" { continue }
 
-                decoderImplementation = stat.values["decoderImplementation"] as? String ?? decoderImplementation
                 framesDecoded = (stat.values["framesDecoded"] as? NSNumber)?.intValue ?? framesDecoded
                 framesReceived = (stat.values["framesReceived"] as? NSNumber)?.intValue ?? framesReceived
                 framesRendered = (stat.values["framesRendered"] as? NSNumber)?.intValue ?? framesRendered
                 framesPerSecond = (stat.values["framesPerSecond"] as? NSNumber)?.intValue ?? framesPerSecond
-                framesDropped = (stat.values["framesDropped"] as? NSNumber)?.intValue ?? framesDropped
                 width = (stat.values["frameWidth"] as? NSNumber)?.intValue ?? width
                 height = (stat.values["frameHeight"] as? NSNumber)?.intValue ?? height
                 bytesReceived = (stat.values["bytesReceived"] as? NSNumber)?.intValue ?? bytesReceived
@@ -4751,18 +4903,10 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
                 if let total = stat.values["totalDecodeTime"] as? NSNumber {
                     totalDecodeTimeSeconds = total.doubleValue
                 }
-            } else if stat.type == "local-candidate" || stat.type == "remote-candidate" {
-                candidateStats[stat.id] = stat.values
             } else if stat.type == "candidate-pair",
-                      (stat.values["state"] as? String) == "succeeded" {
-                let nominated = (stat.values["nominated"] as? NSNumber)?.boolValue ?? false
-                let selected = (stat.values["selected"] as? NSNumber)?.boolValue ?? false
-                if selectedPairValues == nil || nominated || selected {
-                    selectedPairValues = stat.values
-                }
-                if let rtt = stat.values["currentRoundTripTime"] as? NSNumber {
-                    rttMs = rtt.doubleValue * 1000
-                }
+                      (stat.values["state"] as? String) == "succeeded",
+                      let rtt = stat.values["currentRoundTripTime"] as? NSNumber {
+                rttMs = rtt.doubleValue * 1000
             }
         }
 
@@ -4775,7 +4919,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }()
         let packetsLostDelta = monotonicDelta(current: packetsLost, previous: lastStatsPacketsLost)
         let packetsReceivedDelta = monotonicDelta(current: packetsReceived, previous: lastStatsPacketsReceived)
-        let icePath = selectedIcePath(pair: selectedPairValues, candidates: candidateStats)
         let resolution = width.flatMap { w in height.map { "\(w)x\($0)" } } ?? "\(streamProfile.width)x\(streamProfile.height)"
         if (framesDecoded ?? 0) > 0 {
             handleDecodedVideoProgress(framesDecoded: framesDecoded ?? 0)
@@ -4807,24 +4950,6 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         let receivedFPS = estimatedRate(current: framesReceived, previous: lastStatsFramesReceived, now: now)
         let derivedFPS = framesPerSecond ?? decodedFPS
         let derivedBitrate = estimatedBitrateKbps(bytesReceived: bytesReceived, now: now)
-        statsText = [
-            selectedCodec.rawValue,
-            receivedColorMode,
-            resolution,
-            "decoded \(framesDecoded ?? 0)",
-            decoderImplementation.map { "decoder \($0)" },
-            receivedFPS.map { "receivedFps \($0)" },
-            decodedFPS.map { "decodedFps \($0)" },
-            "rendered \(framesRendered ?? renderedFrameCount)",
-            localCodecDebugText.isEmpty ? nil : localCodecDebugText,
-            "drop \(framesDropped ?? 0)",
-            String(format: "loss %.1f%%", packetLossPercent),
-            jitterMs.map { String(format: "jitter %.0fms", $0) },
-            rttMs.map { String(format: "rtt %.0fms", $0) },
-            "input r\(reliableInputPackets)/p\(partiallyReliableInputPackets)",
-            negotiationDebugText,
-            icePath
-        ].compactMap { $0 }.joined(separator: "  ")
         // Per-frame decode latency for this window only. Cumulative totals divided by cumulative
         // frames would keep reporting the first thirty seconds forever.
         let decodeMs: Double? = {
@@ -4853,32 +4978,23 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             if requestSelectedVideoProfileRetry(reason) { return }
         }
 
-        statsSnapshot = NativeStreamStatsSnapshot(
+        updateOverlayStats(NativeStreamStatsSnapshot(
             codec: selectedCodec.rawValue.uppercased(),
             colorMode: receivedColorMode,
             resolution: resolution,
             fps: derivedFPS,
             bitrateKbps: derivedBitrate,
             pingMs: rttMs.map { Int($0.rounded()) },
-            decoded: framesDecoded ?? 0,
-            rendered: framesRendered ?? renderedFrameCount,
-            dropped: framesDropped ?? 0,
             lossPercent: packetLossPercent,
-            jitterMs: jitterMs.map { Int($0.rounded()) },
             decodeMs: decodeMs,
             serverLabel: session.zone.isEmpty ? nil : session.zone,
             gpuLabel: session.gpuType?.trimmingCharacters(in: .whitespacesAndNewlines),
-            targetFps: streamProfile.fps,
-            inputSummary: "r\(reliableInputPackets)/p\(partiallyReliableInputPackets)",
-            detail: statsText
-        )
+            targetFps: streamProfile.fps
+        ))
 
         // A decoded frame is authoritative. CloudMatch can publish an intermediate monitor profile
         // before video arrives, and turning that provisional value into a user-facing notice is
         // how the Android build learned to gate this on real frames.
-        statsSnapshot.requestedColor = "\(StreamSettingsResolver.colorQuality(for: settings).label) \(settings.hdrEnabled ? "HDR" : "SDR")"
-        statsSnapshot.effects = renderer?.videoEffectsStatus ?? ""
-        statsSnapshot.presentationRates = renderer?.presentationRates
         if (framesDecoded ?? 0) > 0 {
             raiseModeChangeNoticeIfNeeded(deliveredResolution: resolution)
         }
@@ -4898,7 +5014,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
                 packetLossPercent: packetLossPercent,
                 resolution: resolution,
                 codec: selectedCodec.rawValue.uppercased(),
-                networkKind: deviceStatus.networkTransport.sessionNetworkKind
+                networkKind: overlayReadout.device.networkTransport.sessionNetworkKind
             )
         )
 
@@ -5121,45 +5237,31 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         return Int((Double(delta) * 8.0 / (now - lastStatsSampleAt) / 1000.0).rounded())
     }
 
-    private func selectedIcePath(pair: [String: NSObject]?, candidates: [String: [String: NSObject]]) -> String? {
-        guard let pair else { return nil }
-        let localID = pair["localCandidateId"] as? String
-        let remoteID = pair["remoteCandidateId"] as? String
-        let local = localID.flatMap { candidates[$0] }.flatMap(candidateEndpoint)
-        let remote = remoteID.flatMap { candidates[$0] }.flatMap(candidateEndpoint)
-        guard local != nil || remote != nil else { return nil }
-        return "ice \(local ?? "?")->\(remote ?? "?")"
-    }
-
-    private func candidateEndpoint(_ values: [String: NSObject]) -> String {
-        let address = (values["address"] as? String)
-            ?? (values["ip"] as? String)
-            ?? (values["networkAdapterType"] as? String)
-            ?? "?"
-        let port = (values["port"] as? NSNumber)?.intValue
-            ?? Int(values["port"] as? String ?? "")
-        let proto = (values["protocol"] as? String)?.lowercased()
-        let type = (values["candidateType"] as? String)?.lowercased()
-        return [
-            port.map { "\(address):\($0)" } ?? address,
-            proto,
-            type
-        ].compactMap { $0 }.joined(separator: "/")
+    private func updateOverlayStats(_ snapshot: NativeStreamStatsSnapshot) {
+        var snapshot = snapshot
+        snapshot.requestedColor = "\(StreamSettingsResolver.colorQuality(for: settings).label) \(settings.hdrEnabled ? "HDR" : "SDR")"
+        snapshot.effects = renderer?.videoEffectsStatus ?? ""
+        snapshot.presentationRates = renderer?.presentationRates
+        overlayReadout.updateStats(snapshot)
     }
 
     private func updateStatus(_ status: String, detail: String = "") {
-        statusText = status
-        detailText = detail
-        showStatusOverlay = true
+        if statusText != status { statusText = status }
+        if detailText != detail { detailText = detail }
+        if !showStatusOverlay { showStatusOverlay = true }
+        if streamFailed { streamFailed = false }
         logger.info("\(status, privacy: .public) \(detail, privacy: .public)")
     }
 
-    private func markVideoActive() {
+    func markVideoActive() {
         let becameActive = !videoActive
-        videoActive = true
-        statusText = "Streaming"
-        detailText = ""
-        withAnimation(.easeOut(duration: 0.25)) {
+        guard becameActive || showStatusOverlay else { return }
+        if becameActive { videoActive = true }
+        if statusText != "Streaming" { statusText = "Streaming" }
+        if !detailText.isEmpty { detailText = "" }
+        if streamFailed { streamFailed = false }
+        if retryAvailable { retryAvailable = false }
+        if showStatusOverlay {
             showStatusOverlay = false
         }
         if becameActive {
@@ -5238,6 +5340,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         statusText = "Stream failed"
         detailText = message
         showStatusOverlay = true
+        streamFailed = true
         retryAvailable = false
         logger.error("\(message, privacy: .public)")
     }
@@ -5315,6 +5418,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
 
     private func handlePictureInPictureActiveChanged(_ active: Bool) {
         isPictureInPictureActive = active
+        if active { dismissPictureInPictureNotice() }
         if active || latestScenePhase == .active {
             backgroundPictureInPictureStartPending = false
         }
@@ -5738,6 +5842,7 @@ extension NativeStreamCoordinator: RTCDataChannelDelegate {
 private final class NativeStreamPictureInPictureBridge: NSObject {
     var onAvailabilityChanged: ((Bool) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
+    var onStartFailed: (() -> Void)?
     var onLog: ((String) -> Void)?
 
     private let frameQueue = DispatchQueue(label: "OpenNOW.NativeStreamer.PiPFrames")
@@ -5745,30 +5850,24 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
     private var contentSource: AVPictureInPictureController.ContentSource?
     private var pictureInPictureController: AVPictureInPictureController?
     private var possibilityObservation: NSKeyValueObservation?
-    private let frameInFlight = DispatchSemaphore(value: 1)
     private let converter = NativeStreamPiPFrameConverter()
-    private let generationLock = NSLock()
-    private var generation: UInt64 = 0
+    private let admissionLock = NSLock()
+    private var admission = NativeStreamPiPFrameAdmission()
     private var availabilityPublished = false
     private var playbackPaused = false
 
     private var hasFrameForPlayback = false
-    private var activeForFrameQueue = false
-    private var lastAcceptedFrameAt: TimeInterval = 0
     private var cachedFormatDescription: CMVideoFormatDescription?
     private var cachedPixelFormat: OSType = 0
     private var cachedWidth = 0
     private var cachedHeight = 0
-
-    private static let activeFrameInterval: TimeInterval = 1.0 / 30.0
-    private static let inactiveFrameInterval: TimeInterval = 0.5
 
     var isPictureInPictureActive: Bool {
         pictureInPictureController?.isPictureInPictureActive == true
     }
 
     func attach(displayLayer: AVSampleBufferDisplayLayer) {
-        generationLock.lock(); generation &+= 1; generationLock.unlock()
+        admissionLock.withLock { admission.setAttached(false) }
         self.displayLayer = displayLayer
         hasFrameForPlayback = false
         playbackPaused = false
@@ -5782,7 +5881,7 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
             CMTimebaseSetRate(timebase, rate: 1)
             displayLayer.controlTimebase = timebase
         }
-        frameQueue.async { [weak self] in self?.resetFrameState() }
+        frameQueue.async { [weak self] in self?.resetFrameFormat() }
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             publishAvailability(false)
@@ -5804,6 +5903,7 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
             DispatchQueue.main.async { self?.updateAvailabilityFromController() }
         }
         publishAvailability(false)
+        admissionLock.withLock { admission.setAttached(true) }
     }
 
     @discardableResult
@@ -5828,7 +5928,7 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
     }
 
     func detach() {
-        generationLock.lock(); generation &+= 1; generationLock.unlock()
+        admissionLock.withLock { admission.setAttached(false) }
         possibilityObservation = nil
         stop()
         publishActive(false)
@@ -5841,30 +5941,31 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
         displayLayer?.flush()
         displayLayer = nil
         frameQueue.async { [weak self] in
-            self?.resetFrameState()
+            self?.resetFrameFormat()
         }
     }
 
     func enqueue(frame: RTCVideoFrame) {
         guard let cvBuffer = frame.buffer as? RTCCVPixelBuffer else { return }
-        guard frameInFlight.wait(timeout: .now()) == .success else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let frameGeneration = admissionLock.withLock({ admission.begin(at: now) }) else { return }
         let pixelBuffer = cvBuffer.pixelBuffer
-        generationLock.lock(); let frameGeneration = generation; generationLock.unlock()
         frameQueue.async { [self] in
             enqueue(pixelBuffer: pixelBuffer, generation: frameGeneration)
         }
     }
 
     private func enqueue(pixelBuffer: CVPixelBuffer, generation frameGeneration: UInt64) {
-        guard shouldAcceptFrame(), let converted = converter.convert(pixelBuffer),
+        guard admissionLock.withLock({ admission.isCurrent(frameGeneration) }),
+              let converted = converter.convert(pixelBuffer),
               let sampleBuffer = makeSampleBuffer(pixelBuffer: converted) else {
-            frameInFlight.signal()
+            admissionLock.withLock { admission.complete() }
             return
         }
         DispatchQueue.main.async { [self] in
-            defer { frameInFlight.signal() }
-            generationLock.lock(); let currentGeneration = generation; generationLock.unlock()
-            guard frameGeneration == currentGeneration, let displayLayer = displayLayer else { return }
+            defer { admissionLock.withLock { admission.complete() } }
+            guard admissionLock.withLock({ admission.isCurrent(frameGeneration) }),
+                  let displayLayer else { return }
             if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
                 displayLayer.flush()
             }
@@ -5874,16 +5975,6 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
             self.updateAvailabilityFromController()
             self.pictureInPictureController?.invalidatePlaybackState()
         }
-    }
-
-    private func shouldAcceptFrame() -> Bool {
-        let now = ProcessInfo.processInfo.systemUptime
-        let interval = activeForFrameQueue ? Self.activeFrameInterval : Self.inactiveFrameInterval
-        guard lastAcceptedFrameAt == 0 || now - lastAcceptedFrameAt >= interval else {
-            return false
-        }
-        lastAcceptedFrameAt = now
-        return true
     }
 
     private func makeSampleBuffer(pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
@@ -5955,19 +6046,12 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
 
     private func publishActive(_ active: Bool) {
         playbackPaused = false
-        frameQueue.async { [weak self] in
-            self?.activeForFrameQueue = active
-            if active {
-                self?.lastAcceptedFrameAt = 0
-            }
-        }
+        admissionLock.withLock { admission.setActive(active) }
         onActiveChanged?(active)
         pictureInPictureController?.invalidatePlaybackState()
     }
 
-    private func resetFrameState() {
-        activeForFrameQueue = false
-        lastAcceptedFrameAt = 0
+    private func resetFrameFormat() {
         cachedFormatDescription = nil
         cachedPixelFormat = 0
         cachedWidth = 0
@@ -5977,11 +6061,13 @@ private final class NativeStreamPictureInPictureBridge: NSObject {
 
 extension NativeStreamPictureInPictureBridge: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        guard self.pictureInPictureController === pictureInPictureController else { return }
         publishActive(true)
         onLog?("Picture in Picture started")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        guard self.pictureInPictureController === pictureInPictureController else { return }
         publishActive(false)
         onLog?("Picture in Picture stopped")
     }
@@ -5990,8 +6076,10 @@ extension NativeStreamPictureInPictureBridge: AVPictureInPictureControllerDelega
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        guard self.pictureInPictureController === pictureInPictureController else { return }
         publishActive(false)
         onLog?("Picture in Picture failed: \(error.localizedDescription)")
+        onStartFailed?()
     }
 
     func pictureInPictureController(

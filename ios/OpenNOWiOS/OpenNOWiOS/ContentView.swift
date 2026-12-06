@@ -4,6 +4,17 @@ import SwiftUI
 import UIKit
 #endif
 
+private struct CatalogCoveredByStreamKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var openNowCatalogCoveredByStream: Bool {
+        get { self[CatalogCoveredByStreamKey.self] }
+        set { self[CatalogCoveredByStreamKey.self] = newValue }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var store: OpenNOWStore
     @AppStorage("OpenNOW.iOS.setupCompletedVersion") private var setupCompletedVersion = 0
@@ -86,257 +97,80 @@ struct ContentView: View {
     #endif
 }
 
-/// First-run choices follow Android's welcome, appearance, streaming, play, recap and service
-/// notice order. Settings are written as they are picked so the appearance preview is real.
 private struct IntroSetupView: View {
     @EnvironmentObject private var store: OpenNOWStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openNowAccent) private var accent
-    @State private var step = Step.welcome
     let onFinish: () -> Void
 
-    private enum Step: Int, CaseIterable {
-        case welcome, appearance, streaming, play, ready, geforceNow
-
-        var title: String {
-            switch self {
-            case .welcome: return "Welcome to OpenNOW"
-            case .appearance: return "Make it yours"
-            case .streaming: return "Choose your stream"
-            case .play: return "Play your way"
-            case .ready: return "Ready when you are"
-            case .geforceNow: return "Your GeForce NOW account"
-            }
-        }
-
-        var subtitle: String {
-            switch self {
-            case .welcome: return "Your games, ready wherever you are."
-            case .appearance: return "A few details make the library feel like yours."
-            case .streaming: return "Start with a profile that fits your connection."
-            case .play: return "Choose how touch input and the stream status appear."
-            case .ready: return "You can change every choice later in Settings."
-            case .geforceNow: return "OpenNOW uses your own GeForce NOW membership."
-            }
-        }
-
-        var symbol: String {
-            switch self {
-            case .welcome: return "sparkles.tv"
-            case .appearance: return "paintpalette"
-            case .streaming: return "video.badge.waveform"
-            case .play: return "hand.tap"
-            case .ready: return "checkmark.seal"
-            case .geforceNow: return "person.crop.circle.badge.checkmark"
-            }
-        }
-    }
-
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                CatalogWallpaperBackdrop(
-                    isEnabled: store.settings.catalogWallpaperEnabled,
-                    managedFilename: store.settings.catalogWallpaperFilename,
-                    preset: store.settings.catalogWallpaperPreset
-                )
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 26) {
-                        header
-                        stepContent
-                            .id(step)
-                            .transition(reduceMotion ? .opacity : .asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .trailing)),
-                                removal: .opacity.combined(with: .move(edge: .leading))
-                            ))
-                        Spacer(minLength: 8)
-                        footer
-                    }
-                    .frame(maxWidth: 680, minHeight: max(0, proxy.size.height - 56), alignment: .topLeading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 28)
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .onChangeCompat(of: store.settings) { _ in store.persistSettings() }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                BrandLogoView(size: 34)
-                Text("OpenNOW").font(.headline.weight(.bold))
-                Spacer()
-                Text("\(step.rawValue + 1) of \(Step.allCases.count)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            HStack(spacing: 5) {
-                ForEach(Step.allCases, id: \.rawValue) { candidate in
-                    Capsule()
-                        .fill(candidate.rawValue <= step.rawValue ? accent.color : Color.secondary.opacity(0.2))
-                        .frame(height: 4)
-                }
-            }
-            HStack(alignment: .top, spacing: 16) {
-                Image(systemName: step.symbol)
-                    .font(.system(size: 25, weight: .semibold))
-                    .foregroundStyle(.tint)
-                    .frame(width: 56, height: 56)
-                    .background(accent.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 17))
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(step.title).font(.system(.largeTitle, design: .rounded, weight: .bold))
-                    Text(step.subtitle).font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var stepContent: some View {
-        switch step {
-        case .welcome:
-            introCard {
-                Text("One library. Your favourite games.")
-                    .font(.title2.weight(.semibold))
-                Text("Browse your GeForce NOW library, choose a server when it matters, and keep an eye on the queue while your rig gets ready.")
-                    .foregroundStyle(.secondary)
-                Label("A quick setup, then you’re in.", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.tint)
-            }
-        case .appearance:
-            introCard {
-                Text("Accent").font(.headline)
-                Picker("Accent", selection: $store.settings.uiAccent) {
-                    ForEach(UIAccent.allCases) { accent in
-                        Text(accent.label).tag(accent)
-                    }
-                }
-                .pickerStyle(.menu)
-                Toggle("Catalog wallpaper", isOn: $store.settings.catalogWallpaperEnabled)
-                if store.settings.catalogWallpaperEnabled {
-                    Picker("Wallpaper", selection: $store.settings.catalogWallpaperPreset) {
-                        ForEach(CatalogWallpaperPreset.allCases) { preset in
+        NavigationStack {
+            Form {
+                Section("Streaming") {
+                    Picker("Stream Profile", selection: profile) {
+                        ForEach(StreamPreset.allCases) { preset in
                             Text(preset.label).tag(preset)
                         }
                     }
-                    .pickerStyle(.menu)
                 }
-            }
-        case .streaming:
-            introCard {
-                Text("Stream profile").font(.headline)
-                ForEach([StreamPreset.recommended, .high, .lowDataSaver, .custom]) { preset in
-                    Button {
-                        store.settings = StreamSettingsResolver.settings(
-                            store.settings, applying: preset,
-                            membershipTier: store.subscription?.membershipTier
-                        )
-                        store.persistSettings()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.label).font(.subheadline.weight(.semibold))
-                                Text(preset.detail).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if store.settings.streamPreset == preset {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+
+                Section("Controls") {
+                    Toggle("Finger Mouse", isOn: $store.settings.fingerMouseEnabled)
+                    if store.settings.fingerMouseEnabled {
+                        Toggle("Direct Click", isOn: $store.settings.touch.mouseDirectClick)
+                    }
+                    Toggle("Show Stream Status", isOn: $store.settings.showStatsOverlay)
+                }
+
+                Section("Appearance") {
+                    Picker("Accent", selection: $store.settings.uiAccent) {
+                        ForEach(UIAccent.allCases) { accent in
+                            Text(accent.label).tag(accent)
+                        }
+                    }
+                    Toggle("Catalog Wallpaper", isOn: $store.settings.catalogWallpaperEnabled)
+                    if store.settings.catalogWallpaperEnabled {
+                        Picker("Wallpaper", selection: $store.settings.catalogWallpaperPreset) {
+                            ForEach(CatalogWallpaperPreset.allCases) { preset in
+                                Text(preset.label).tag(preset)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(accent.color.opacity(store.settings.streamPreset == preset ? 0.12 : 0.04),
-                                    in: RoundedRectangle(cornerRadius: 12))
                     }
-                    .buttonStyle(.plain)
+                }
+
+                if let subscription = store.subscription, !subscription.isGamePlayAllowed {
+                    Section("GeForce NOW") {
+                        Label("Gameplay unavailable for this membership", systemImage: "info.circle")
+                        Button("Check Membership") {
+                            Task { await store.refreshCatalog() }
+                        }
+                    }
                 }
             }
-        case .play:
-            introCard {
-                Toggle("Finger mouse", isOn: $store.settings.fingerMouseEnabled)
-                if store.settings.fingerMouseEnabled {
-                    Toggle("Tap clicks where you touch", isOn: $store.settings.touch.mouseDirectClick)
+            .navigationTitle("Quick Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        store.persistSettings()
+                        onFinish()
+                    }
                 }
-                Toggle("Show stream status", isOn: $store.settings.showStatsOverlay)
-                Text("The iPhone time and system indicators stay visible during play.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        case .ready:
-            introCard {
-                summaryRow("Appearance", value: store.settings.uiAccent.label)
-                summaryRow("Streaming", value: store.settings.streamPreset.label)
-                summaryRow("Touch", value: store.settings.fingerMouseEnabled ? "Finger mouse" : "Off")
-                summaryRow("Stream status", value: store.settings.showStatsOverlay ? "Visible" : "Hidden")
-                Text("You can revisit these choices any time in Settings.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        case .geforceNow:
-            introCard {
-                Text("GeForce NOW provides the games and cloud rigs. OpenNOW is a client for the account you bring.")
-                    .foregroundStyle(.secondary)
-                if let subscription = store.subscription {
-                    Label(subscription.isGamePlayAllowed ? "Membership ready for gameplay" : "Choose a GeForce NOW membership to start games",
-                          systemImage: subscription.isGamePlayAllowed ? "checkmark.circle.fill" : "info.circle.fill")
-                        .foregroundStyle(subscription.isGamePlayAllowed ? .green : .orange)
-                } else {
-                    Label("Membership could not be verified yet. You can browse, then check again before playing.",
-                          systemImage: "info.circle")
-                        .foregroundStyle(.secondary)
-                }
-                Button("Check membership again") {
-                    Task { await store.refreshCatalog() }
-                }
-                .buttonStyle(.bordered)
             }
         }
+        .onChangeCompat(of: store.settings) { _ in store.scheduleSettingsSave() }
+        .onDisappear { store.flushPendingSettingsSave() }
     }
 
-    private func introCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 16, content: content)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private func summaryRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).fontWeight(.semibold)
-        }
-    }
-
-    private var footer: some View {
-        HStack(spacing: 12) {
-            if step != .welcome {
-                Button("Back") { changeStep(to: Step(rawValue: step.rawValue - 1) ?? .welcome) }
-                    .buttonStyle(.bordered)
+    private var profile: Binding<StreamPreset> {
+        Binding(
+            get: { store.settings.streamPreset },
+            set: { preset in
+                store.settings = StreamSettingsResolver.settings(
+                    store.settings,
+                    applying: preset,
+                    membershipTier: store.subscription?.membershipTier ?? store.user?.membershipTier
+                )
             }
-            Spacer()
-            if step.rawValue < Step.geforceNow.rawValue {
-                Button("Skip setup") { changeStep(to: .geforceNow) }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-            }
-            Button(step == .geforceNow ? "Open Store" : step == .welcome ? "Get Started" : "Continue") {
-                if step == .geforceNow {
-                    store.persistSettings()
-                    onFinish()
-                } else if let next = Step(rawValue: step.rawValue + 1) {
-                    store.persistSettings()
-                    changeStep(to: next)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-        }
-    }
-
-    private func changeStep(to next: Step) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.26)) {
-            step = next
-        }
+        )
     }
 }
 
@@ -396,6 +230,7 @@ struct MainTabView: View {
     @State private var bugReportPresented = false
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let maxStreamerAutoRetries = 3
 
     init(initialPage: AppLaunchPage) {
@@ -409,24 +244,20 @@ struct MainTabView: View {
         _selectedTab = State(initialValue: initialTab)
     }
 
-    private var queueSurfaceAnimation: Animation {
-        .spring(response: 0.42, dampingFraction: 0.86)
-    }
-
     var body: some View {
         ZStack {
-            if presentedStreamerSession == nil {
-                tabSurface
-                    .transition(.opacity)
-            }
+            tabSurface
+                .environment(\.openNowCatalogCoveredByStream, presentedStreamerSession != nil)
+                .accessibilityHidden(presentedStreamerSession != nil)
+                .allowsHitTesting(presentedStreamerSession == nil)
+                .opacity(presentedStreamerSession == nil ? 1 : 0)
 
             if let session = presentedStreamerSession {
                 streamerSurface(session: session)
                     .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.28), value: store.showStreamLoading && !store.queueOverlayVisible)
-        .animation(.easeInOut(duration: 0.2), value: presentedStreamerSession?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: presentedStreamerSession?.id)
         .alert("End All Cloud Sessions?", isPresented: Binding(
             get: { store.pendingTerminationConfirmation != nil },
             set: { if !$0 { store.cancelTerminationConfirmation() } }
@@ -502,18 +333,18 @@ struct MainTabView: View {
             }
         }
         .environmentObject(catalogControllerShortcuts)
+        .accessibilityHidden(store.queueOverlayVisible)
+        .allowsHitTesting(!store.queueOverlayVisible)
         .overlay {
             ZStack {
                 if store.queueOverlayVisible {
                     StreamLoadingView(coversBottomBar: true)
                         .environmentObject(store)
-                        .ignoresSafeArea()
-                        .zIndex(1000)
-                        .transition(queueOverlayTransition)
+                        .transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.queueOverlayVisible)
         }
-        .animation(queueSurfaceAnimation, value: store.queueOverlayVisible)
         .safeAreaInset(edge: .top) {
             if horizontalSizeClass != .regular, store.canJumpBackToSession, !store.queueOverlayVisible {
                 JumpBackStatusBanner()
@@ -521,7 +352,7 @@ struct MainTabView: View {
                     .padding(.horizontal)
                     .padding(.top, 6)
                     .padding(.bottom, 4)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
         // The report is presented over the tab surface rather than the streamer, so it survives
@@ -746,13 +577,6 @@ struct MainTabView: View {
         )
     }
 
-    private var queueOverlayTransition: AnyTransition {
-        return .asymmetric(
-            insertion: .opacity,
-            removal: .opacity
-        )
-    }
-
     private static func dismissFocusedInput() {
         #if canImport(UIKit)
         UIApplication.shared.sendAction(
@@ -882,7 +706,9 @@ extension View {
 private struct JumpBackStatusBanner: View {
     @EnvironmentObject private var store: OpenNOWStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var pendingEnd: SessionEndTarget?
+    private let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
     private var statusColor: Color {
         if store.activeSession == nil || store.sessionAvailability != .available { return .secondary }
@@ -987,7 +813,14 @@ private struct JumpBackStatusBanner: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(.regularMaterial, in: shape)
+        .overlay {
+            shape.strokeBorder(
+                Color.primary.opacity(contrast == .increased ? 0.65 : 0.28),
+                lineWidth: contrast == .increased ? 2 : 1
+            )
+            .allowsHitTesting(false)
+        }
         .animation(reduceMotion ? nil : OpenNOWMotion.standard, value: subtitle)
         .confirmationDialog(
             pendingEnd?.title ?? "End Cloud Session?",

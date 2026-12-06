@@ -2,22 +2,23 @@ import SwiftUI
 
 struct BrowseView: View {
     @EnvironmentObject private var store: OpenNOWStore
-    @State private var selectedGenre: String?
-    @State private var selectedPlatform: String?
-    @State private var selectedStore: String?
-    @State private var favoritesOnly = false
-    @State private var touchControlsOnly = false
-    @State private var sortMode: CatalogSortMode = .title
+    @State private var criteria = BrowseCatalogCriteria()
+    @State private var snapshot: BrowseCatalogSnapshot?
     @State private var pendingLaunchRequest: GameLaunchRequest?
     @State private var selectedGameForDetails: CloudGame?
     @State private var selectedGameForLauncher: CloudGame?
 
     var body: some View {
+        let request = catalogRequest
+        let accountSnapshot = snapshot?.request.accountGeneration == request.accountGeneration ? snapshot : nil
+        let result = accountSnapshot?.request.canDisplayResults(for: request) == true ? accountSnapshot : nil
+        let isUpdating = snapshot?.request != request
+
         NavigationStack {
             GameCatalogGridView(
-                games: filteredGames,
+                games: result?.games ?? [],
                 isLoading: store.isLoadingGames && store.allGames.isEmpty,
-                isSearching: store.isSearchingCatalog,
+                isSearching: isUpdating || store.isSearchingCatalog,
                 emptyTitle: store.catalogError != nil && !hasNarrowingFilters ? "Games Unavailable" : hasNarrowingFilters ? "No Matches" : "No Games",
                 emptySystemImage: hasNarrowingFilters ? "line.3.horizontal.decrease.circle" : "square.grid.2x2",
                 emptyDescription: hasNarrowingFilters ? "Try another search or remove a filter." : nil,
@@ -27,9 +28,9 @@ struct BrowseView: View {
                 onPlay: launchFromCard,
                 onChooseLauncher: { selectedGameForLauncher = $0 }
             ) {
-                browseHeader
+                browseHeader(result: result, isUpdating: isUpdating)
             } emptyActions: {
-                if hasActiveFilters {
+                if criteria.hasFilters {
                     Button("Clear Filters") {
                         clearFilters()
                     }
@@ -38,6 +39,12 @@ struct BrowseView: View {
                 }
             }
             .navigationTitle("Browse")
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    filterMenu(index: accountSnapshot?.index)
+                    sortMenu
+                }
+            }
             .searchable(text: $store.searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search games")
             .refreshable { await store.refreshCatalog() }
             .background {
@@ -48,6 +55,7 @@ struct BrowseView: View {
                 )
             }
         }
+        .task(id: request) { await updateCatalog(request) }
         .presentGameDetailsSheet(selectedGame: $selectedGameForDetails, store: store) { game, option in
             pendingLaunchRequest = GameLaunchRequest(game: game, launchOption: option)
         }
@@ -57,163 +65,139 @@ struct BrowseView: View {
         .printedWasteLaunchSheet(pendingLaunchRequest: $pendingLaunchRequest)
     }
 
-    private var browseHeader: some View {
+    private func browseHeader(result: BrowseCatalogSnapshot?, isUpdating: Bool) -> some View {
         VStack(alignment: .leading, spacing: OpenNOWSpacing.md) {
             CatalogFailureNotice()
             CatalogControlsHeader(
-                title: browseCountTitle,
-                subtitle: store.isLoadingFullCatalog ? "Loading full NVIDIA catalog…" : store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Store catalog" : "Search results",
-                chips: activeFilterChips,
-                onClear: hasActiveFilters ? clearFilters : nil
+                title: result?.countTitle ?? "Games",
+                subtitle: store.isLoadingFullCatalog ? "Loading full NVIDIA catalog…" : searchQuery.isEmpty ? "Store catalog" : "Search results",
+                chips: activeFilterChips
             ) {
-                HStack(spacing: 8) {
-                    if store.isLoadingFullCatalog { ProgressView().accessibilityLabel("Loading full catalog") }
-                    if store.isSearchingCatalog { ProgressView().accessibilityLabel("Searching games") }
-                    filterMenu
-                    sortMenu
+                if store.isLoadingFullCatalog || store.isSearchingCatalog || (isUpdating && result != nil) {
+                    ProgressView()
+                        .accessibilityLabel(store.isLoadingFullCatalog ? "Loading full catalog" : "Updating games")
                 }
             }
         }
     }
 
-    private var filterMenu: some View {
+    private func filterMenu(index: BrowseCatalogIndex?) -> some View {
         Menu {
-            Toggle("Favorites", isOn: $favoritesOnly)
-            Toggle("Touch controls", isOn: $touchControlsOnly)
+            Toggle("Favorites", isOn: $criteria.favoritesOnly)
+            Toggle("Touch Controls", isOn: $criteria.touchControlsOnly)
 
-            Picker("Platform", selection: binding(for: $selectedPlatform)) {
+            Picker("Platform", selection: binding(for: $criteria.platform)) {
                 Text("Any Platform").tag("")
-                ForEach(platforms, id: \.self) { platform in
+                ForEach(filterValues(index?.platforms, selected: criteria.platform), id: \.self) { platform in
                     Text(platform).tag(platform)
                 }
             }
 
-            Picker("Genre", selection: binding(for: $selectedGenre)) {
+            Picker("Genre", selection: binding(for: $criteria.genre)) {
                 Text("Any Genre").tag("")
-                ForEach(genres, id: \.self) { genre in
+                ForEach(filterValues(index?.genres, selected: criteria.genre), id: \.self) { genre in
                     Text(genre).tag(genre)
                 }
             }
 
-            Picker("Store", selection: binding(for: $selectedStore)) {
+            Picker("Store", selection: binding(for: $criteria.store)) {
                 Text("Any Store").tag("")
-                ForEach(stores, id: \.self) { storeName in
+                ForEach(filterValues(index?.stores, selected: criteria.store), id: \.self) { storeName in
                     Text(storeDisplayName(storeName)).tag(storeName)
                 }
             }
 
-            if hasActiveFilters {
+            if criteria.hasFilters {
                 Divider()
                 Button("Clear Filters") {
                     clearFilters()
                 }
             }
         } label: {
-            Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                .minimumHitTarget()
+            Label("Filters", systemImage: criteria.hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
         }
-        .accessibilityLabel("Filters")
-        .accessibilityValue(hasActiveFilters ? "Active" : "None")
+        .accessibilityValue(criteria.hasFilters ? "Active" : "None")
     }
 
     private var sortMenu: some View {
         Menu {
-            Picker("Sort", selection: $sortMode) {
+            Picker("Sort", selection: $criteria.sort) {
                 ForEach(CatalogSortMode.allCases) { mode in
                     Label(mode.title, systemImage: mode.icon).tag(mode)
                 }
             }
+            .pickerStyle(.inline)
         } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .minimumHitTarget()
+            Label("Sort", systemImage: "arrow.up.arrow.down")
         }
-        .accessibilityLabel("Sort")
-        .accessibilityValue(sortMode.title)
+        .accessibilityValue(criteria.sort.title)
     }
 
-    private var browseCountTitle: String {
-        if filteredGames.count == store.catalogGames.count {
-            return store.catalogGames.count == 1 ? "1 Game" : "\(store.catalogGames.count) Games"
-        }
-        return "\(filteredGames.count) / \(store.catalogGames.count) Games"
+    private func filterValues(_ values: [String]?, selected: String?) -> [String] {
+        let values = values ?? []
+        guard let selected, !values.contains(selected) else { return values }
+        return [selected] + values
     }
 
     private var activeFilterChips: [CatalogFilterChip] {
         var chips: [CatalogFilterChip] = []
-        let query = store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            chips.append(CatalogFilterChip(label: "Search: \(query)") {
-                store.searchText = ""
-            })
-        }
-        if favoritesOnly {
+        if criteria.favoritesOnly {
             chips.append(CatalogFilterChip(label: "Favorites") {
-                favoritesOnly = false
+                criteria.favoritesOnly = false
             })
         }
-        if touchControlsOnly {
-            chips.append(CatalogFilterChip(label: "Touch controls") { touchControlsOnly = false })
+        if criteria.touchControlsOnly {
+            chips.append(CatalogFilterChip(label: "Touch Controls") { criteria.touchControlsOnly = false })
         }
-        if let selectedPlatform {
-            chips.append(CatalogFilterChip(label: selectedPlatform) {
-                self.selectedPlatform = nil
+        if let platform = criteria.platform {
+            chips.append(CatalogFilterChip(label: platform) {
+                criteria.platform = nil
             })
         }
-        if let selectedGenre {
-            chips.append(CatalogFilterChip(label: selectedGenre) {
-                self.selectedGenre = nil
+        if let genre = criteria.genre {
+            chips.append(CatalogFilterChip(label: genre) {
+                criteria.genre = nil
             })
         }
-        if let selectedStore {
-            chips.append(CatalogFilterChip(label: storeDisplayName(selectedStore)) {
-                self.selectedStore = nil
-            })
-        }
-        if sortMode != .title {
-            chips.append(CatalogFilterChip(label: "Sort: \(sortMode.title)") {
-                sortMode = .title
+        if let storefront = criteria.store {
+            chips.append(CatalogFilterChip(label: storeDisplayName(storefront)) {
+                criteria.store = nil
             })
         }
         return chips
     }
 
-    private var genres: [String] {
-        Array(Set(store.catalogGames.map(\.genre).filter { !$0.isEmpty })).sorted()
+    private var searchQuery: String {
+        store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var platforms: [String] {
-        Array(Set(store.catalogGames.map(\.platform).filter { !$0.isEmpty })).sorted()
+    private var catalogRequest: BrowseCatalogRequest {
+        BrowseCatalogRequest(revision: store.catalogRevision, accountGeneration: store.catalogAccountGeneration,
+                             query: searchQuery, criteria: criteria,
+                             favoriteIDs: criteria.favoritesOnly ? store.settings.favoriteGameIds : [],
+                             remoteResults: store.remoteSearchResults)
     }
 
-    private var stores: [String] {
-        Array(Set(store.catalogGames.flatMap { gameResolvedStores(game: $0) })).sorted()
-    }
-
-    private var filteredGames: [CloudGame] {
-        let filtered = store.filteredCatalogGames.filter { game in
-            let matchesGenre = selectedGenre == nil || game.genre == selectedGenre
-            let matchesPlatform = selectedPlatform == nil || game.platform == selectedPlatform
-            let matchesStore = selectedStore.map { gameResolvedStores(game: game).contains($0) } ?? true
-            let matchesFavorite = !favoritesOnly || store.isFavorite(game)
-            let matchesTouch = !touchControlsOnly || NativeTouchSupport.catalogClaimsTouchSupport(game)
-            return matchesGenre && matchesPlatform && matchesStore && matchesFavorite && matchesTouch
+    @MainActor
+    private func updateCatalog(_ request: BrowseCatalogRequest) async {
+        guard request == catalogRequest, snapshot?.request != request else { return }
+        let cachedIndex = snapshot.flatMap { $0.request.canReuseIndex(for: request) ? $0.index : nil }
+        let catalog = store.allGames
+        let imported = store.importedGames
+        let work = Task.detached(priority: .userInitiated) {
+            let index = try cachedIndex ?? BrowseCatalogIndex(catalog: catalog, imported: imported)
+            return try BrowseCatalogSnapshot(request: request, index: index)
         }
-
-        return sortMode.sorted(filtered)
+        let result = try? await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        guard let result, !Task.isCancelled, request == catalogRequest else { return }
+        snapshot = result
     }
 
-    private var hasActiveFilters: Bool {
-        hasNarrowingFilters || sortMode != .title
-    }
-
-    private var hasNarrowingFilters: Bool {
-        !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            selectedGenre != nil ||
-            selectedPlatform != nil ||
-            selectedStore != nil ||
-            favoritesOnly ||
-            touchControlsOnly
-    }
+    private var hasNarrowingFilters: Bool { !searchQuery.isEmpty || criteria.hasFilters }
 
     private func binding(for optional: Binding<String?>) -> Binding<String> {
         Binding(
@@ -223,13 +207,7 @@ struct BrowseView: View {
     }
 
     private func clearFilters() {
-        store.searchText = ""
-        selectedGenre = nil
-        selectedPlatform = nil
-        selectedStore = nil
-        favoritesOnly = false
-        touchControlsOnly = false
-        sortMode = .title
+        criteria = BrowseCatalogCriteria(sort: criteria.sort)
     }
 
     private func launchFromCard(_ game: CloudGame) {
@@ -240,10 +218,150 @@ struct BrowseView: View {
             pendingLaunchRequest = GameLaunchRequest(game: game, launchOption: option)
         }
     }
-
 }
 
-enum CatalogSortMode: String, CaseIterable, Identifiable {
+struct BrowseCatalogCriteria: Equatable, Sendable {
+    var genre: String?
+    var platform: String?
+    var store: String?
+    var favoritesOnly = false
+    var touchControlsOnly = false
+    var sort: CatalogSortMode = .title
+
+    var hasFilters: Bool {
+        genre != nil || platform != nil || store != nil || favoritesOnly || touchControlsOnly
+    }
+}
+
+struct BrowseCatalogRequest: Equatable, Sendable {
+    let revision: UUID
+    let accountGeneration: UUID
+    let query: String
+    let criteria: BrowseCatalogCriteria
+    let favoriteIDs: [String]
+    let remoteResults: [CloudGame]
+
+    func canReuseIndex(for request: Self) -> Bool {
+        accountGeneration == request.accountGeneration && revision == request.revision
+    }
+
+    func canDisplayResults(for request: Self) -> Bool {
+        // Keep the existing list while refreshing its source or adding server matches.
+        accountGeneration == request.accountGeneration && query == request.query
+            && criteria == request.criteria && favoriteIDs == request.favoriteIDs
+    }
+}
+
+struct BrowseCatalogSnapshot: Sendable {
+    let request: BrowseCatalogRequest
+    let index: BrowseCatalogIndex
+    let games: [CloudGame]
+
+    init(request: BrowseCatalogRequest, index: BrowseCatalogIndex) throws {
+        self.request = request
+        self.index = index
+        games = try index.games(matching: request)
+    }
+
+    var countTitle: String {
+        let total = index.totalCount
+        if games.count == total {
+            return total == 1 ? "1 Game" : "\(total) Games"
+        }
+        return "\(games.count) / \(total) Games"
+    }
+}
+
+struct BrowseCatalogIndex: Sendable {
+    private struct Entry: Sendable {
+        let game: CloudGame
+        let identity: String
+        let stores: [String]
+        let claimsTouchSupport: Bool
+    }
+
+    private struct IndexedGame: Sendable {
+        let entry: Entry
+        let searchText: String
+    }
+
+    private let entries: [IndexedGame]
+    let genres: [String]
+    let platforms: [String]
+    let stores: [String]
+
+    var totalCount: Int { entries.count }
+
+    init(catalog: [CloudGame], imported: [CloudGame]) throws {
+        var identities = Set<String>()
+        var genres = Set<String>()
+        var platforms = Set<String>()
+        var stores = Set<String>()
+        var entries: [IndexedGame] = []
+        entries.reserveCapacity(catalog.count + imported.count)
+
+        for game in catalog + imported {
+            try Task.checkCancellation()
+            let identity = catalogStableGameKey(game)
+            guard identities.insert(identity).inserted else { continue }
+            let entry = Self.entry(for: game, identity: identity)
+            entries.append(IndexedGame(entry: entry, searchText: catalogSearchText(for: game)))
+            stores.formUnion(entry.stores)
+            if !game.genre.isEmpty { genres.insert(game.genre) }
+            if !game.platform.isEmpty { platforms.insert(game.platform) }
+        }
+
+        self.entries = entries
+        self.genres = genres.sorted()
+        self.platforms = platforms.sorted()
+        self.stores = stores.sorted()
+    }
+
+    func games(matching request: BrowseCatalogRequest) throws -> [CloudGame] {
+        let search = CatalogSearchQuery(request.query)
+        let criteria = request.criteria
+        let favorites = Set(request.favoriteIDs)
+        let includeRemote = !search.isEmpty && !request.remoteResults.isEmpty
+        var matchedIdentities = Set<String>()
+        var games: [CloudGame] = []
+
+        func matchesFilters(_ entry: Entry) -> Bool {
+            (criteria.genre == nil || entry.game.genre == criteria.genre)
+                && (criteria.platform == nil || entry.game.platform == criteria.platform)
+                && (criteria.store.map { entry.stores.contains($0) } ?? true)
+                && (!criteria.favoritesOnly || favorites.contains(entry.game.id))
+                && (!criteria.touchControlsOnly || entry.claimsTouchSupport)
+        }
+
+        for indexed in entries {
+            try Task.checkCancellation()
+            guard search.matches(indexed.searchText) else { continue }
+            let entry = indexed.entry
+            // A local search match has priority even when a secondary filter hides it.
+            if includeRemote { matchedIdentities.insert(entry.identity) }
+            if matchesFilters(entry) { games.append(entry.game) }
+        }
+        if includeRemote {
+            for game in request.remoteResults {
+                try Task.checkCancellation()
+                let identity = catalogStableGameKey(game)
+                guard matchedIdentities.insert(identity).inserted else { continue }
+                let entry = Self.entry(for: game, identity: identity)
+                if matchesFilters(entry) { games.append(game) }
+            }
+        }
+        let sorted = try criteria.sort.sorted(games)
+        try Task.checkCancellation()
+        return sorted
+    }
+
+    private static func entry(for game: CloudGame, identity: String) -> Entry {
+        Entry(game: game, identity: identity, stores: gameResolvedStores(game: game),
+              claimsTouchSupport: NativeTouchSupport.catalogClaimsTouchSupport(game))
+    }
+}
+
+enum CatalogSortMode: String, CaseIterable, Identifiable, Sendable {
     case title
     case lastPlayed
     case genre
@@ -269,20 +387,14 @@ enum CatalogSortMode: String, CaseIterable, Identifiable {
         }
     }
 
-    func sorted(_ games: [CloudGame]) -> [CloudGame] {
+    func sorted(_ games: [CloudGame]) throws -> [CloudGame] {
         switch self {
         case .title:
             return games.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .lastPlayed:
-            let standard = ISO8601DateFormatter()
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let datedGames: [(game: CloudGame, date: Date)] = games.map { game in
-                let latest = game.launchOptions.compactMap { option -> Date? in
-                    guard let value = option.lastPlayedDate?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-                    return fractional.date(from: value) ?? standard.date(from: value)
-                }.max()
-                return (game: game, date: latest ?? Date.distantPast)
+            let datedGames: [(game: CloudGame, date: Date)] = try games.map { game in
+                try Task.checkCancellation()
+                return (game: game, date: game.lastPlayedInstant ?? .distantPast)
             }
             let sortedGames = datedGames.sorted { left, right in
                 if left.date != right.date { return left.date > right.date }

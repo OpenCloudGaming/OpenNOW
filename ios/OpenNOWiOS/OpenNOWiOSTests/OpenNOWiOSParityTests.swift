@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import UIKit
 import WebRTC
 import CoreVideo
@@ -54,7 +55,49 @@ private struct GameDetailsPresentationTestRoot: View {
     }
 }
 
+private actor SuspendedArtworkLoad {
+    private var completion: CheckedContinuation<UIImage, Never>?
+
+    func load(started: XCTestExpectation) async -> UIImage {
+        await withCheckedContinuation { continuation in
+            completion = continuation
+            started.fulfill()
+        }
+    }
+
+    func finish() {
+        completion?.resume(returning: UIImage())
+        completion = nil
+    }
+}
+
 final class OpenNOWiOSParityTests: XCTestCase {
+    func testCanceledArtworkSubscriberReturnsWhileDecodeIsStillRunning() async throws {
+        let started = expectation(description: "Artwork decode started")
+        let returned = expectation(description: "Canceled subscriber returned")
+        let suspended = SuspendedArtworkLoad()
+        let pipeline = OpenNOWRemoteImagePipeline { _ in
+            await suspended.load(started: started)
+        }
+        let request = OpenNOWImageLoadRequest(
+            url: URL(string: "https://artwork.invalid/\(UUID())")!, targetPixelSize: 200
+        )
+        let subscriber = Task {
+            defer { returned.fulfill() }
+            return try await pipeline.load(request)
+        }
+        await fulfillment(of: [started], timeout: 2)
+        subscriber.cancel()
+        await fulfillment(of: [returned], timeout: 2)
+        await suspended.finish()
+        do {
+            _ = try await subscriber.value
+            XCTFail("Canceled artwork must not reach a reused card")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
     func testAbandonedArtworkLoadReleasesItsDownload() async throws {
         let started = expectation(description: "Artwork download started")
         let canceled = expectation(description: "Unobserved artwork download canceled")
@@ -84,12 +127,40 @@ final class OpenNOWiOSParityTests: XCTestCase {
     func testSettingsSearchFindsSupportedPages() {
         XCTAssertTrue(SettingsPage.streamQuality.matches(" RÉSOLÚTION \n FPS "))
         XCTAssertTrue(SettingsPage.video.matches("MetalFX HDR"))
+        XCTAssertTrue(SettingsPage.dlssOverrides.matches("DLSS frame generation"))
         XCTAssertTrue(SettingsPage.connection.matches("server selector"))
         XCTAssertTrue(SettingsPage.keyboard.matches("clear confirmation"))
+        XCTAssertTrue(SettingsPage.gameLanguage.matches("Português"))
+        XCTAssertFalse(SettingsPage.keyboard.matches("game language"))
         XCTAssertTrue(SettingsPage.touchController.matches("dead zone"))
         XCTAssertTrue(SettingsPage.diagnostics.matches("upload logs"))
         XCTAssertFalse(SettingsPage.catalog.matches("microphone"))
         XCTAssertFalse(SettingsPage.allCases.contains { $0.matches("gyroscope") })
+    }
+
+    @MainActor
+    func testPendingSettingsSaveFlushesLatestEditWhenSceneBecomesInactive() throws {
+        let defaults = UserDefaults.standard
+        let key = "OpenNOW.iOS.settings"
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        let store = OpenNOWStore()
+        store.settings.mouseSensitivity = 1
+        store.persistSettings()
+        let original = defaults.data(forKey: key)
+
+        store.settings.mouseSensitivity = 1.5
+        store.scheduleSettingsSave()
+        store.settings.mouseSensitivity = 2
+        store.scheduleSettingsSave()
+        XCTAssertEqual(defaults.data(forKey: key), original)
+
+        store.handleScenePhase(.inactive)
+        let data = try XCTUnwrap(defaults.data(forKey: key))
+        XCTAssertEqual(try JSONDecoder().decode(AppSettings.self, from: data).mouseSensitivity, 2)
     }
 
     func testDefaultTouchLayoutResetPreservesOtherPreferencesAndProfiles() {
@@ -127,7 +198,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertFalse(replacement.matches(active: session, remote: []))
     }
 
-    func testRecentlyPlayedUsesAbsoluteDatesAndKeepsNeverPlayedLast() {
+    func testRecentlyPlayedUsesAbsoluteDatesAndKeepsNeverPlayedLast() throws {
         func game(_ title: String, _ date: String?) -> CloudGame {
             var option = GameLaunchOption(storefront: "STEAM", appId: title, supportedControls: nil)
             option.lastPlayedDate = date
@@ -135,9 +206,13 @@ final class OpenNOWiOSParityTests: XCTestCase {
         }
         let oldest = game("Oldest", "2026-10-01T15:30:00+02:00")
         let latest = game("Latest", "2026-10-01T14:00:00.500Z")
+        let providerTimestamp = game("Provider", "2026-10-01T14:00:00.000")
         let never = game("Never", nil)
         let invalid = game("Invalid", "not-a-date")
-        XCTAssertEqual(CatalogSortMode.lastPlayed.sorted([never, oldest, latest, invalid]), [latest, oldest, invalid, never])
+        XCTAssertEqual(
+            try CatalogSortMode.lastPlayed.sorted([never, oldest, latest, invalid, providerTimestamp]),
+            [latest, providerTimestamp, oldest, invalid, never]
+        )
     }
 
     func testLibraryIndexFiltersAndSortsLatestVariantByAbsoluteDate() throws {
@@ -392,11 +467,15 @@ final class OpenNOWiOSParityTests: XCTestCase {
     @MainActor
     func testCatalogGridCacheTracksFiltersSortQueryAndRemoteResults() {
         let alpha = Self.makeGame(title: "Alpha", controls: [])
-        let beta = Self.makeGame(title: "Beta", controls: [])
+        let beta = Self.makeGame(title: "Beta", controls: ["TOUCHSCREEN"])
         let remote = Self.makeGame(title: "Remote", controls: [])
         let presentation = CatalogPresentation(allGames: [beta, alpha], libraryGames: [], importedGames: [])
         XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: [], genres: [], sort: .popular),
                        [beta, alpha])
+        XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: [], genres: [], sort: .title),
+                       [alpha, beta])
+        XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: [], genres: [], sort: .title, touchOnly: true),
+                       [beta])
         XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: [], genres: [], sort: .title),
                        [alpha, beta])
         XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: ["STEAM"], genres: ["Action"], sort: .title),
@@ -410,6 +489,74 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(presentation.gridGames(query: "", remoteResults: [], stores: [], genres: [], sort: .lastPlayed), [beta, alpha])
     }
 
+    func testBrowseIndexPreservesCatalogPrecedenceWhenCombiningSearchAndFilters() throws {
+        let beta = Self.makeGame(title: "Beta Arena", controls: ["KEYBOARD_MOUSE"])
+        let alpha = Self.makeGame(title: "Alpha Arena", controls: ["TOUCHSCREEN"])
+        let duplicateAlpha = Self.makeGame(title: "ALPHA ARENA", controls: [], options: [
+            GameLaunchOption(storefront: "GOG", appId: "2", supportedControls: nil)
+        ])
+        let imported = Self.makeGame(title: "Zenith Arena", controls: [], options: [
+            GameLaunchOption(storefront: "EPIC", appId: "3", supportedControls: ["TOUCHSCREEN"])
+        ])
+        let duplicateBeta = Self.makeGame(title: "BETA ARENA", controls: ["TOUCHSCREEN"])
+        let remote = Self.makeGame(title: "Server Match", controls: ["TOUCHSCREEN"])
+        let index = try BrowseCatalogIndex(catalog: [beta, alpha], imported: [duplicateAlpha, imported])
+        XCTAssertEqual(index.totalCount, 3)
+        XCTAssertEqual(index.stores, ["EPIC", "STEAM"])
+        XCTAssertEqual(index.genres, ["Action"])
+        XCTAssertEqual(index.platforms, ["STEAM"])
+
+        let revision = UUID()
+        let account = UUID()
+        let request = BrowseCatalogRequest(revision: revision, accountGeneration: account, query: "  arena STEAM ",
+                                           criteria: BrowseCatalogCriteria(store: "STEAM", touchControlsOnly: true),
+                                           favoriteIDs: [], remoteResults: [duplicateBeta, remote, remote])
+        let result = try BrowseCatalogSnapshot(request: request, index: index)
+        XCTAssertEqual(result.games, [alpha, remote])
+
+        let favorites = BrowseCatalogRequest(revision: revision, accountGeneration: account, query: "",
+                                             criteria: BrowseCatalogCriteria(favoritesOnly: true),
+                                             favoriteIDs: [imported.id, remote.id], remoteResults: [remote])
+        XCTAssertEqual(try index.games(matching: favorites), [imported])
+    }
+
+    func testBrowseReusesOnlyTheCurrentCatalogIndexAndRejectsStaleResults() {
+        let revision = UUID()
+        let accountGeneration = UUID()
+        func request(account: UUID = accountGeneration, revision: UUID, query: String = "alpha",
+                     remote: [CloudGame] = []) -> BrowseCatalogRequest {
+            BrowseCatalogRequest(revision: revision, accountGeneration: account, query: query,
+                                 criteria: BrowseCatalogCriteria(), favoriteIDs: [], remoteResults: remote)
+        }
+        let initial = request(revision: revision)
+        let newQuery = request(revision: revision, query: "beta")
+        let newAccount = request(account: UUID(), revision: revision)
+        let refreshed = request(revision: UUID())
+        let enriched = request(revision: revision, remote: [Self.makeGame(title: "Remote", controls: [])])
+        XCTAssertTrue(initial.canReuseIndex(for: newQuery))
+        XCTAssertFalse(initial.canDisplayResults(for: newQuery))
+        XCTAssertFalse(initial.canReuseIndex(for: newAccount))
+        XCTAssertFalse(initial.canDisplayResults(for: newAccount))
+        XCTAssertFalse(initial.canReuseIndex(for: refreshed))
+        XCTAssertTrue(initial.canDisplayResults(for: refreshed))
+        XCTAssertNotEqual(initial, enriched)
+        XCTAssertTrue(initial.canReuseIndex(for: enriched))
+        XCTAssertTrue(initial.canDisplayResults(for: enriched))
+    }
+
+    func testBrowseIndexStopsCancelledConstruction() async throws {
+        let game = Self.makeGame(title: "Alpha", controls: [])
+        let work = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try BrowseCatalogIndex(catalog: [game], imported: [])
+        }
+        do {
+            _ = try await work.value
+            XCTFail("Expected cancelled Browse indexing to stop before processing games")
+        } catch is CancellationError {
+        }
+    }
+
     @MainActor
     func testCatalogPresentationIsReusedUntilCatalogInputsChange() {
         let store = OpenNOWStore()
@@ -418,17 +565,11 @@ final class OpenNOWiOSParityTests: XCTestCase {
         store.settings.favoriteGameIds = ["missing"]
         store.searchText = "a"
         XCTAssertTrue(store.catalogPresentation === initial)
-        XCTAssertEqual(store.filteredCatalogGames,
-                       initial.matchingGames(query: "a", remoteResults: []))
         #if DEBUG
         store.installDebugStorePreview()
         let updated = store.catalogPresentation
         XCTAssertFalse(updated === initial)
         XCTAssertFalse(updated.catalogGames.isEmpty)
-        store.searchText = "not a matching title"
-        XCTAssertTrue(store.filteredCatalogGames.isEmpty)
-        store.searchText = ""
-        XCTAssertEqual(store.filteredCatalogGames, updated.catalogGames)
         XCTAssertTrue(store.catalogPresentation === updated)
         #endif
     }
@@ -624,12 +765,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(NvstRtspEndpoints.parse(endpoint: "rtsps://seat.example:322")?.port, 322)
     }
 
-    func testSetupProgressCapsBeforeCompletionAndSetupHidesStaleQueuePosition() {
-        XCTAssertEqual(SessionSetupProgress.fraction(elapsed: -1), 0)
-        XCTAssertEqual(SessionSetupProgress.fraction(elapsed: 6), 0.45, accuracy: 0.0001)
-        XCTAssertEqual(SessionSetupProgress.fraction(elapsed: 12), 0.9)
-        XCTAssertEqual(SessionSetupProgress.fraction(elapsed: 600), 0.9)
-        XCTAssertEqual(SessionSetupProgress.fraction(elapsed: .nan), 0)
+    func testSetupHidesStaleQueuePosition() {
         var session = Self.makeActiveSession(game: Self.makeGame(title: "Setup", controls: []), status: 1)
         session.seatSetupStep = 3
         session.queuePosition = 1
@@ -1137,6 +1273,31 @@ final class OpenNOWiOSParityTests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningHUDReleasesVirtualInputWithoutDisconnectingTheController() throws {
+        let bridge = NativeStreamInputBridge()
+        bridge.configure(protocolVersion: 2, partiallyReliableGamepadMask: 0)
+        let sink = RecordingNativeStreamInputSink()
+        bridge.sink = sink
+        bridge.setVirtualControllerEnabled(true)
+        // The last eight bytes contain a fresh timestamp on every packet.
+        let neutral = try XCTUnwrap(sink.reliablePackets.last).prefix(30)
+        bridge.setVirtualButton(.a, pressed: true)
+        bridge.setVirtualStick(.left, x: 0.5, y: 0)
+        XCTAssertNotEqual(sink.reliablePackets.last?.prefix(30), neutral)
+
+        bridge.setControllerHUDActive(true)
+        XCTAssertEqual(sink.reliablePackets.last?.prefix(30), neutral)
+        bridge.setVirtualButton(.b, pressed: true)
+        bridge.setVirtualStick(.right, x: 0.5, y: 0)
+        bridge.setControllerHUDActive(false)
+        XCTAssertEqual(sink.reliablePackets.last?.prefix(30), neutral)
+
+        bridge.setVirtualButton(.a, pressed: true)
+        XCTAssertNotEqual(sink.reliablePackets.last?.prefix(30), neutral)
+        bridge.setVirtualControllerEnabled(false)
+    }
+
+    @MainActor
     func testLiveMetalFXTogglePersistsWithoutOverwritingNewStreamSettings() throws {
         let defaults = UserDefaults.standard
         let key = "OpenNOW.iOS.settings"
@@ -1151,6 +1312,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         live.metal4Enabled = false
         store.settings.metal4Enabled = true
         live.metalFXUpscalingEnabled = false
+        live.hideStreamButtons = true
         store.settings.metalFXUpscalingEnabled = true
         store.settings.preferredFPS = 120
         store.settings.preferredAspectRatio = "21:9"
@@ -1166,6 +1328,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(saved.controllerRumbleStrength, 4)
         XCTAssertFalse(saved.metal4Enabled)
         XCTAssertFalse(saved.metalFXUpscalingEnabled)
+        XCTAssertTrue(saved.hideStreamButtons, "In-stream Immersive Mode must survive reopening the app")
         live.controllerRumbleStrength = 24
         live.metal4Enabled = true
         live.metalFXUpscalingEnabled = true
@@ -1184,6 +1347,148 @@ final class OpenNOWiOSParityTests: XCTestCase {
     @MainActor
     func testPhoneSettingsCategoriesCanReturnToHomeRepeatedly() async throws {
         try await verifySettingsCategoriesCanReturnToHome(compact: true)
+    }
+
+    @MainActor
+    func testSettingsPagesAllowRepeatedNavigationWithDensePreferences() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
+        let defaults = UserDefaults.standard
+        let settingsKey = "OpenNOW.iOS.settings"
+        let previousSettings = defaults.object(forKey: settingsKey)
+        let store = OpenNOWStore()
+        var settings = AppSettings.default
+        settings.preferredResolution = "3840x2160"
+        settings.preferredFPS = 120
+        settings.maxBitrateMbps = 143
+        settings.preferredCodec = "AV1"
+        settings.hdrEnabled = true
+        settings.preferredColorQuality = StreamColorQuality.tenBit444.rawValue
+        settings.experimentalNativeNVSTEnabled = true
+        settings.metal4Enabled = true
+        settings.metalFXUpscalingEnabled = true
+        settings.streamSharpeningEnabled = true
+        settings.touch.nativeTouchMode = .always
+        settings.streamerPreferences.touchControllerVisible = true
+        settings.touch.controlMode = .splitTouchpad
+        settings.showStatsOverlay = true
+        settings.hideStreamButtons = true
+        settings.catalogWallpaperEnabled = true
+        settings.sessionProxyEnabled = true
+        settings.sessionProxyUrl = "https://example.invalid"
+        store.settings = settings
+        let host = UIHostingController(rootView: SettingsView().environmentObject(store)
+            .environment(\.dynamicTypeSize, .accessibility2).openNowTheme(settings))
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKeyAndVisible()
+            store.flushPendingSettingsSave()
+            if let previousSettings { defaults.set(previousSettings, forKey: settingsKey) }
+            else { defaults.removeObject(forKey: settingsKey) }
+        }
+
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+        func controllers(_ controller: UIViewController) -> [UIViewController] {
+            [controller] + controller.children.flatMap(controllers)
+        }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(400))
+            host.view.layoutIfNeeded()
+        }
+        func push(_ row: Int, section: Int, rows: Int, title: String) async throws {
+            let navigation = try XCTUnwrap(controllers(host).compactMap { $0 as? UINavigationController }.first)
+            let content = try XCTUnwrap(navigation.topViewController?.view)
+            let list = try XCTUnwrap(descendants(content).compactMap { $0 as? UICollectionView }.last {
+                $0.numberOfSections > section && $0.numberOfItems(inSection: section) == rows
+            }, "Missing Settings list in \(navigation.navigationBar.topItem?.title ?? "unknown")")
+            let index = IndexPath(item: row, section: section)
+            list.scrollToItem(at: index, at: .centeredVertically, animated: false)
+            list.layoutIfNeeded()
+            list.delegate?.collectionView?(list, didSelectItemAt: index)
+            try await settle()
+            XCTAssertEqual(navigation.navigationBar.topItem?.title, title)
+        }
+        func pop(to title: String) async throws {
+            let navigation = try XCTUnwrap(controllers(host).compactMap { $0 as? UINavigationController }.first)
+            XCTAssertNotNil(navigation.popViewController(animated: false))
+            try await settle()
+            XCTAssertEqual(navigation.navigationBar.topItem?.title, title)
+        }
+
+        let categories: [(String, [SettingsPage])] = [
+            ("General", [.gameLanguage, .privacy, .appData]),
+            ("Stream", [.streamQuality, .dlssOverrides, .video, .connection]),
+            ("Input", [.keyboard, .pointer, .nativeTouch, .touchController, .controller]),
+            ("Interface", [.appearance, .catalog, .stats, .streamControls, .sessions]),
+            ("Advanced", [.experimental, .diagnostics]),
+        ]
+        try await settle()
+        for (index, page) in [SettingsPage.streamQuality, .video, .nativeTouch].enumerated() {
+            try await push(index, section: 1, rows: 3, title: page.title)
+            try await pop(to: "Settings")
+        }
+        for (categoryIndex, (title, pages)) in categories.enumerated() {
+            try await push(categoryIndex, section: 2, rows: 6, title: title)
+            for (pageIndex, page) in pages.enumerated() {
+                try await push(pageIndex, section: 0, rows: pages.count, title: page.title)
+                if page == .video || page == .streamQuality || page == .touchController {
+                    try await Task.sleep(for: .milliseconds(600))
+                    let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                        window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                    }
+                    let attachment = XCTAttachment(image: image)
+                    attachment.name = "Settings-\(page.rawValue)-Large-Text"
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                }
+                let links: [(Int, Int, Int, String)]
+                switch page {
+                case .privacy: links = [(1, 0, 2, "Privacy Policy")]
+                case .controller: links = [(1, 0, 2, "Controller Shortcuts")]
+                case .stats:
+                    let navigation = try XCTUnwrap(controllers(host).compactMap { $0 as? UINavigationController }.first)
+                    let content = try XCTUnwrap(navigation.topViewController?.view)
+                    let form = try XCTUnwrap(descendants(content).compactMap { $0 as? UICollectionView }.last {
+                        $0.numberOfSections >= 3
+                    })
+                    let sectionSizes = (0..<form.numberOfSections).map { form.numberOfItems(inSection: $0) }
+                    XCTAssertEqual(Array(sectionSizes.suffix(3)), [5, 7, 3],
+                        "Stream Overlay must show the Connection, Video, and Device controls on the same page")
+                    links = []
+                case .diagnostics: links = [(0, 1, 8, "Decoders"), (1, 1, 8, "Network Log")]
+                default: links = []
+                }
+                for (row, section, rows, linkedTitle) in links {
+                    try await push(row, section: section, rows: rows, title: linkedTitle)
+                    try await pop(to: page.title)
+                }
+                try await pop(to: title)
+            }
+            try await pop(to: "Settings")
+        }
+        try await push(5, section: 2, rows: 6, title: "About")
+        try await pop(to: "Settings")
+        try await push(0, section: 0, rows: 1, title: "Account")
+        try await pop(to: "Settings")
+        XCTAssertEqual(store.settings, settings, "Opening pages must preserve the saved profile and other preferences")
+
+        try await push(2, section: 2, rows: 6, title: "Input")
+        try await push(1, section: 0, rows: 5, title: "Mouse & Pointer")
+        for change in 1...20 {
+            store.settings.mouseSensitivity = 1 + Double(change) * 0.05
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        try await pop(to: "Input")
+        try await pop(to: "Settings")
+        let savedData = try XCTUnwrap(defaults.data(forKey: settingsKey))
+        let saved = try JSONDecoder().decode(AppSettings.self, from: savedData)
+        XCTAssertEqual(saved.mouseSensitivity, 2, "Rapid edits must persist the last value while leaving the page")
+        XCTAssertEqual(saved.maxBitrateMbps, 143)
+        XCTAssertEqual(saved.preferredCodec, "AV1")
     }
 
     @MainActor
@@ -1249,11 +1554,30 @@ final class OpenNOWiOSParityTests: XCTestCase {
         func titles() -> [String] {
             descendants(host.view).filter(isShown).compactMap { ($0 as? UINavigationBar)?.topItem?.title }
         }
+        func selectSettingsRow(_ index: IndexPath, expectedRows: Int) async throws {
+            let settingsList = try XCTUnwrap(descendants(host.view).compactMap { $0 as? UICollectionView }
+                .last {
+                    isShown($0) && $0.bounds.width > host.view.bounds.width * 0.5
+                        && $0.numberOfSections > index.section
+                        && $0.numberOfItems(inSection: index.section) == expectedRows
+                }, "Settings list not found for \(titles())")
+            settingsList.scrollToItem(at: index, at: .centeredVertically, animated: false)
+            settingsList.layoutIfNeeded()
+            settingsList.delegate?.collectionView?(settingsList, didSelectItemAt: index)
+            try await settle()
+        }
         try await settle()
         XCTAssertEqual(host.traitCollection.horizontalSizeClass, compact ? .compact : .regular)
         try await selectSidebarRow(3)
         XCTAssertTrue(titles().contains("Sessions"), "Sessions must open its actual history page: \(titles())")
         try await selectSidebarRow(0)
+        if !compact {
+            store.pendingSettingsRoute = .input
+            try await settle()
+            XCTAssertNil(store.pendingSettingsRoute, "A route must be consumed when it first mounts Settings")
+            XCTAssertTrue(titles().contains("Input"), "A route from the Home sidebar must open Input: \(titles())")
+            try await selectSidebarRow(0)
+        }
         for route in [SettingsRouteTarget.general, .stream, .input, .interface, .account] {
             NSLog("[SettingsNavigationTest] opening settings for %@", String(describing: route))
             try await selectSidebarRow(4)
@@ -1270,6 +1594,28 @@ final class OpenNOWiOSParityTests: XCTestCase {
             NSLog("[SettingsNavigationTest] home selected")
             XCTAssertTrue(titles().contains("Store") && !titles().contains(where: settingsTitles.contains),
                           "Home navigation must replace the settings stack: \(titles())")
+        }
+
+        store.pendingSettingsRoute = .input
+        try await settle()
+        XCTAssertTrue(titles().contains("Input"), "Input must open from Home: \(titles())")
+        try await selectSettingsRow(IndexPath(item: 4, section: 0), expectedRows: 5)
+        XCTAssertTrue(titles().contains("Physical Controller"), "Controller settings must open: \(titles())")
+        try await selectSettingsRow(IndexPath(item: 1, section: 0), expectedRows: 2)
+        XCTAssertTrue(titles().contains("Controller Shortcuts"), "Controller Shortcuts must open: \(titles())")
+        try await selectSidebarRow(0)
+        XCTAssertTrue(titles().contains("Store"), "Home must reopen after Controller Shortcuts: \(titles())")
+
+        // The regular detail is newly mounted, so Settings starts on its category list.
+        if !compact {
+            try await selectSidebarRow(4)
+            XCTAssertTrue(titles().contains("Settings"), "The Settings landing page must reopen: \(titles())")
+            try await selectSettingsRow(IndexPath(item: 4, section: 2), expectedRows: 6)
+            XCTAssertTrue(titles().contains("Advanced"), "Advanced settings must open: \(titles())")
+            try await selectSettingsRow(IndexPath(item: 0, section: 0), expectedRows: 2)
+            XCTAssertTrue(titles().contains("Experimental"), "Experimental settings must open: \(titles())")
+            try await selectSidebarRow(0)
+            XCTAssertTrue(titles().contains("Store"), "Home must reopen after Experimental: \(titles())")
         }
     }
 
@@ -1364,7 +1710,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
             XCTAssertNil(presentation.queuePosition)
             XCTAssertNil(presentation.progress)
             XCTAssertEqual(presentation.phaseLabel, "Check session")
-            XCTAssertEqual(presentation.destination?.absoluteString, "opennow://")
+            XCTAssertEqual(presentation.destination(sessionId: "old-seat")?.absoluteString, "opennow://")
             XCTAssertFalse(presentation.headline.contains("Ready"))
             XCTAssertNotEqual(presentation.symbol, "play.fill")
         }
@@ -1383,6 +1729,44 @@ final class OpenNOWiOSParityTests: XCTestCase {
         }
         XCTAssertEqual(QueueActivityProgress.barFraction(0.25, phase: .waiting), 0.25)
         XCTAssertEqual(QueueActivityProgress.barFraction(0, phase: .queued), 0)
+    }
+
+    @MainActor
+    func testLiveActivityTargetsItsOwnSession() throws {
+        let store = OpenNOWStore()
+        store.installDebugQueuePreview(position: 24)
+        let presentation = QueueActivityPresentation(state: .init(phase: .queued, headline: "In queue",
+            detail: "", queueLabel: "Q24", queuePosition: 24), isStale: false)
+        let link = try XCTUnwrap(presentation.destination(sessionId: "other&seat"))
+        let components = try XCTUnwrap(URLComponents(url: link, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.queryItems, [URLQueryItem(name: "session", value: "other&seat")])
+        store.handleIncomingURL(link)
+        XCTAssertTrue(store.sessionManagementPresented)
+        XCTAssertEqual(store.activeSession?.id, "debug-queue-preview")
+    }
+
+    @MainActor
+    func testCatalogControllerShortcutRequiresTheSameControllerAndFocusedGame() {
+        let coordinator = CatalogControllerShortcutCoordinator()
+        coordinator.setEnabled(true)
+        defer { coordinator.setEnabled(false) }
+        let controller = NSObject()
+        let otherController = NSObject()
+        let firstOwner = UUID()
+        let secondOwner = UUID()
+        var played: [UUID] = []
+        coordinator.updateFocusedActions(owner: firstOwner, isFocused: true, favorite: {},
+                                         play: { played.append(firstOwner) })
+        coordinator.handleShortcut(.play, pressed: true, controller: ObjectIdentifier(controller))
+        coordinator.updateFocusedActions(owner: secondOwner, isFocused: true, favorite: {},
+                                         play: { played.append(secondOwner) })
+        coordinator.handleShortcut(.play, pressed: false, controller: ObjectIdentifier(controller))
+        XCTAssertTrue(played.isEmpty)
+        coordinator.handleShortcut(.play, pressed: true, controller: ObjectIdentifier(controller))
+        coordinator.handleShortcut(.play, pressed: false, controller: ObjectIdentifier(otherController))
+        XCTAssertTrue(played.isEmpty)
+        coordinator.handleShortcut(.play, pressed: false, controller: ObjectIdentifier(controller))
+        XCTAssertEqual(played, [secondOwner])
     }
 
     func testCloudSessionTerminalStatesMatchAndroidAndCleanupIsNotTerminal() throws {
@@ -1577,6 +1961,35 @@ final class OpenNOWiOSParityTests: XCTestCase {
             .environmentObject(store).environment(\.dynamicTypeSize, .accessibility2)
             .openNowTheme(store.settings))
         try await capture("Settings", SettingsView().environmentObject(store).openNowTheme(store.settings))
+        let dlssEntitlements = DLSSOverrideEntitlements(subscription: ["features": ["features": [
+            ["key": "SUPPORTED_DLSS_OVERRIDE_SR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_FG", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_RR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_FG_MULTIPLIERS", "setValue": ["3X", "4X"]]
+        ]]])
+        var overrides = DLSSOverrides()
+        overrides.srModel = 1
+        overrides.srMode = DLSSOverrides.SuperResolutionMode.custom.rawValue
+        overrides.srScale = 75
+        overrides.fgModel = 1
+        overrides.fgMode = 1
+        overrides.fgMultiplier = 4
+        let dlss = NavigationStack {
+            Form {
+                DLSSOverridesSettings(overrides: .constant(overrides), entitlements: dlssEntitlements, signedIn: true)
+            }
+            .navigationTitle(SettingsPage.dlssOverrides.title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        try await capture("DLSS-Overrides", dlss.openNowTheme(store.settings))
+        try await capture("DLSS-Overrides-Large-Text", dlss.environment(\.dynamicTypeSize, .accessibility2)
+            .openNowTheme(store.settings))
+        store.installDebugStorePreview()
+        try await capture("Browse", BrowseView().environmentObject(store)
+            .environmentObject(CatalogControllerShortcutCoordinator()).openNowTheme(store.settings))
+        try await capture("Browse-Large-Text", BrowseView().environmentObject(store)
+            .environmentObject(CatalogControllerShortcutCoordinator())
+            .environment(\.dynamicTypeSize, .accessibility2).openNowTheme(store.settings))
         store.installDebugLibraryPreview()
         try await capture("Library", LibraryView().environmentObject(store)
             .environmentObject(CatalogControllerShortcutCoordinator()).openNowTheme(store.settings))
@@ -1600,6 +2013,16 @@ final class OpenNOWiOSParityTests: XCTestCase {
                 .frame(maxHeight: .infinity, alignment: .center)
                 .background(Color.gray.opacity(0.2))
             try await capture("LiveActivity-\(name)", card)
+            let indicator = QueueMinimalIndicator(presentation: .init(state: state, isStale: stale))
+                .background(.black)
+            let renderer = ImageRenderer(content: indicator)
+            renderer.scale = 3
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size, CGSize(width: 28, height: 28))
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "Dynamic-Island-Minimal-\(name)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
         }
     }
 
@@ -1613,9 +2036,52 @@ final class OpenNOWiOSParityTests: XCTestCase {
         trend.record(position: 99, at: start.addingTimeInterval(30))
         XCTAssertEqual(trend.samples.count, 3)
         XCTAssertNil(trend.estimate(now: start.addingTimeInterval(151)))
+        trend.record(position: 99, at: start.addingTimeInterval(60))
+        XCTAssertEqual(trend.samples.count, 3)
+        trend.record(position: 18, at: start.addingTimeInterval(63))
+        XCTAssertEqual(trend.samples.count, 3)
+        trend.record(position: 18, at: start.addingTimeInterval(65))
+        XCTAssertEqual(trend.samples.count, 4)
         trend.record(position: 22, at: start.addingTimeInterval(90))
         XCTAssertEqual(trend.trend(now: start.addingTimeInterval(90)), .slipped)
         XCTAssertEqual(QueueTrendEstimator.Estimate(lowMinutes: 61, highMinutes: 61).label, "over an hour left")
+    }
+
+    @MainActor
+    func testDuplicateQueuePollDoesNotPublishUnchangedDisplayState() throws {
+        let store = OpenNOWStore()
+        store.installDebugQueuePreview(position: 24)
+        var positionUpdates = 0
+        var trendUpdates = 0
+        var storeUpdates = 0
+        let position = store.$displayQueuePosition.dropFirst().sink { _ in positionUpdates += 1 }
+        let trend = store.$queueTrend.dropFirst().sink { _ in trendUpdates += 1 }
+        let storeChanges = store.objectWillChange.sink { _ in storeUpdates += 1 }
+        defer {
+            position.cancel()
+            trend.cancel()
+            storeChanges.cancel()
+        }
+
+        store.applyPolledSession(try XCTUnwrap(store.activeSession))
+        XCTAssertEqual(positionUpdates, 0)
+        XCTAssertEqual(trendUpdates, 0)
+        XCTAssertEqual(storeUpdates, 0)
+
+        store.installDebugQueuePreview(position: 23)
+        XCTAssertEqual(positionUpdates, 1)
+        XCTAssertEqual(trendUpdates, 1)
+    }
+
+    func testSessionProxyRequiresAValidEndpoint() {
+        XCTAssertEqual(SessionProxyConfiguration.parse(" https://proxy.example:8443/ "),
+                       .init(host: "proxy.example", port: 8443))
+        XCTAssertEqual(SessionProxyConfiguration.parse("http://proxy.example")?.port, 80)
+        XCTAssertEqual(SessionProxyConfiguration.parse("https://proxy.example")?.port, 443)
+        for input in ["", "example.com", "https://", "socks://proxy.example", "https://proxy.example:0",
+                      "http://proxy.example:70000", "https://user:pass@proxy.example", "https://proxy.example/path"] {
+            XCTAssertNil(SessionProxyConfiguration.parse(input), input)
+        }
     }
 
     func testMetal4RenderingIsOptInAndPersistsIndependentlyOfHDRAndMetalFX() throws {
@@ -2341,6 +2807,47 @@ final class OpenNOWiOSParityTests: XCTestCase {
         try await waitForStatusBar(hidden: false)
     }
 
+    func testPiPRejectsFramesBeforeQueueingUnlessAttachedAndDue() throws {
+        var admission = NativeStreamPiPFrameAdmission()
+        XCTAssertNil(admission.begin(at: 100))
+        admission.setAttached(true)
+        let frame = try XCTUnwrap(admission.begin(at: 100))
+        XCTAssertTrue(admission.isCurrent(frame))
+        XCTAssertNil(admission.begin(at: 101), "A slow conversion still owns the slot")
+        admission.complete()
+        XCTAssertNil(admission.begin(at: 100.49))
+        XCTAssertNotNil(admission.begin(at: 100.5))
+        admission.complete()
+
+        admission.setActive(true)
+        XCTAssertNotNil(admission.begin(at: 100.51), "Opening PiP primes a fresh frame immediately")
+        admission.complete()
+        XCTAssertNil(admission.begin(at: 100.52))
+        XCTAssertNotNil(admission.begin(at: 100.55), "Active PiP admits frames at up to 30 FPS")
+        admission.complete()
+
+        admission.setActive(false)
+        XCTAssertNil(admission.begin(at: 100.8))
+        XCTAssertNotNil(admission.begin(at: 101.06), "Closing PiP restores the inactive cadence")
+    }
+
+    func testPiPReattachmentDiscardsStaleFrameAndKeepsBackpressure() throws {
+        var admission = NativeStreamPiPFrameAdmission()
+        admission.setAttached(true)
+        let oldFrame = try XCTUnwrap(admission.begin(at: 100))
+        admission.setAttached(false)
+        XCTAssertFalse(admission.isCurrent(oldFrame))
+        XCTAssertNil(admission.begin(at: 101))
+
+        admission.setAttached(true)
+        XCTAssertFalse(admission.isCurrent(oldFrame))
+        XCTAssertNil(admission.begin(at: 101), "The retired frame still owns the in-flight slot until completion")
+        admission.complete()
+        let replacementFrame = try XCTUnwrap(admission.begin(at: 101))
+        XCTAssertTrue(admission.isCurrent(replacementFrame))
+        XCTAssertFalse(admission.isCurrent(oldFrame))
+    }
+
     func testPiPSamplesUseHostClockAndBoundedAspectCorrectSurfaces() {
         XCTAssertEqual(NativeStreamPiPFrameConverter.outputSize(width: 3840, height: 2160), CGSize(width: 1280, height: 720))
         XCTAssertEqual(NativeStreamPiPFrameConverter.outputSize(width: 2160, height: 3840), CGSize(width: 405, height: 720))
@@ -2588,6 +3095,44 @@ final class OpenNOWiOSParityTests: XCTestCase {
             }
             XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: features))
         }
+    }
+
+    func testDLSSOverridesRoundTripAndRespectMembership() throws {
+        let old = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(old.dlssOverrides, DLSSOverrides())
+        let entitlement = DLSSOverrideEntitlements(subscription: ["features": ["features": [
+            ["key": "SUPPORTED_DLSS_OVERRIDE_SR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_FG", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_RR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_FG_MULTIPLIERS", "textValue": #"[{"value":"3X","isEntitled":true},{"value":"4X","isEntitled":false},{"value":"5X","isEntitled":true}]"#]
+        ]]])
+        XCTAssertEqual(entitlement.dynamicMultipliers, [3])
+        XCTAssertNil(old.dlssOverrides.sessionRequest(entitlements: entitlement))
+
+        var settings = old
+        settings.dlssOverrides.srModel = 14
+        settings.dlssOverrides.srMode = DLSSOverrides.SuperResolutionMode.custom.rawValue
+        settings.dlssOverrides.srScale = 72
+        settings.dlssOverrides.fgModel = 2
+        settings.dlssOverrides.fgMode = 1
+        settings.dlssOverrides.fgMultiplier = 4
+        settings.dlssOverrides.rrModel = 5
+        let reloaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(reloaded.dlssOverrides, settings.dlssOverrides)
+        XCTAssertEqual(StreamSettingsResolver.sessionSignature(for: old),
+                       StreamSettingsResolver.sessionSignature(for: reloaded))
+        XCTAssertNil(reloaded.dlssOverrides.sessionRequest(entitlements: nil))
+        XCTAssertEqual(reloaded.dlssOverrides.sessionRequest(entitlements: entitlement), [
+            "srMode": 6, "srModel": 14, "srScale": 72, "rrModel": 5,
+            "fgMode": 1, "fgModel": 2, "fgMultiplier": 3
+        ])
+
+        settings.dlssOverrides.srScale = 20
+        settings.dlssOverrides.fgMode = 0
+        let modelOnly = settings.dlssOverrides.sessionRequest(entitlements: entitlement)
+        XCTAssertEqual(modelOnly?["srScale"], 33)
+        XCTAssertEqual(modelOnly?["fgModel"], 2)
+        XCTAssertNil(modelOnly?["fgMultiplier"])
     }
 
     func testCloudMatchReflexUsesDesktopThreshold() {
@@ -3298,6 +3843,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
     func testStreamPresetsMatchAndroidValuesAndRespectAppleTierFPSCaps() {
         var base = AppSettings.default
         base.preferredAspectRatio = "16:9"
+        base.gameLanguage = "pt_BR"
 
         let low = StreamSettingsResolver.settings(base, applying: .lowDataSaver, membershipTier: "FREE")
         XCTAssertEqual(low.streamPreset, .lowDataSaver)
@@ -3305,6 +3851,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(low.preferredFPS, 30)
         XCTAssertEqual(low.maxBitrateMbps, 12)
         XCTAssertEqual(low.preferredQuality, "Data Saver")
+        XCTAssertEqual(low.gameLanguage, "pt_BR")
+        XCTAssertTrue(GFNAPIClient.sessionInputQuery(settings: low).contains("languageCode=pt_BR"))
 
         let medium = StreamSettingsResolver.settings(base, applying: .medium, membershipTier: "PERFORMANCE")
         XCTAssertEqual(medium.streamPreset, .medium)
@@ -3323,6 +3871,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(ultimateHigh.preferredFPS, 120)
         XCTAssertEqual(ultimateHigh.maxBitrateMbps, 75)
         XCTAssertEqual(ultimateHigh.preferredQuality, "Quality")
+        XCTAssertEqual(ultimateHigh.gameLanguage, "pt_BR")
+        XCTAssertTrue(GFNAPIClient.sessionInputQuery(settings: ultimateHigh).contains("languageCode=pt_BR"))
 
         var excessiveFPS = base
         excessiveFPS.preferredResolution = "1920x1080"
@@ -4544,6 +5094,129 @@ final class OpenNOWiOSParityTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveSettingsCombinationsDoNotAdvertiseUnchangedHapticsOrStats() throws {
+        var saved: [AppSettings] = []
+        let coordinator = makeTouchControlsCoordinator(settings: .default, onSettingsChange: {
+            saved.append($0)
+        })
+        let sink = RecordingNativeStreamInputSink()
+        coordinator.inputBridge.sink = sink
+        var changes = 0
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        for index in 0..<64 {
+            let immersive = index & 1 != 0
+            let upscaling = index & 2 != 0
+            let metal4 = index & 4 != 0
+            let mouse = index & 8 != 0
+            let pointerSensitivity = 0.25 + Double(index % 12) * 0.25
+            let touchMode = NativeTouchMode.allCases[index % NativeTouchMode.allCases.count]
+            let previousChanges = changes
+            let previousSaves = saved.count
+            coordinator.updateLiveSettings {
+                $0.hideStreamButtons = immersive
+                $0.metalFXUpscalingEnabled = upscaling
+                $0.metal4Enabled = metal4
+                $0.controllerMouseEmulation = mouse
+                $0.mouseSensitivity = pointerSensitivity
+                $0.touch.nativeTouchMode = touchMode
+            }
+            XCTAssertEqual(changes, previousChanges + 1)
+            XCTAssertEqual(saved.count, previousSaves + 1)
+            let preferences = try XCTUnwrap(saved.last)
+            XCTAssertEqual(preferences.hideStreamButtons, immersive)
+            XCTAssertEqual(preferences.mouseSensitivity, pointerSensitivity)
+            XCTAssertEqual(preferences.touch.nativeTouchMode, touchMode)
+            XCTAssertEqual(preferences.metalFXUpscalingEnabled, upscaling)
+            XCTAssertEqual(preferences.metal4Enabled, metal4)
+        }
+        XCTAssertTrue(sink.reliablePackets.isEmpty)
+        coordinator.setPhoneRumbleFallback(false)
+        XCTAssertEqual(sink.reliablePackets.count, 1, "A capability change still advertises haptics")
+    }
+
+    @MainActor
+    func testUnavailablePictureInPictureLeavesVideoActive() {
+        let coordinator = makeTouchControlsCoordinator(settings: .default)
+        coordinator.markVideoActive()
+        coordinator.togglePictureInPicture()
+        XCTAssertTrue(coordinator.pictureInPictureStartUnavailable)
+        XCTAssertFalse(coordinator.showStatusOverlay)
+        XCTAssertEqual(coordinator.statusText, "Streaming")
+        coordinator.dismissPictureInPictureNotice()
+        XCTAssertFalse(coordinator.pictureInPictureStartUnavailable)
+    }
+
+    @MainActor
+    func testFirstFrameOffersControlsTipWithoutOpeningOrBlockingTheHUD() async {
+        var completions = 0
+        let coordinator = makeTouchControlsCoordinator(settings: .default, onTutorialCompleted: { completions += 1 })
+        defer { coordinator.stop() }
+        let tipAppeared = expectation(description: "First-frame tip")
+        let subscription = coordinator.$streamControlsTipVisible.filter { $0 }.first().sink { _ in tipAppeared.fulfill() }
+        defer { subscription.cancel() }
+        coordinator.markVideoActive()
+        await fulfillment(of: [tipAppeared], timeout: 2)
+        XCTAssertTrue(coordinator.streamControlsTipVisible)
+        XCTAssertFalse(coordinator.showStatusOverlay)
+        XCTAssertFalse(coordinator.controlsPanelVisible)
+
+        coordinator.toggleControlsPanel()
+        XCTAssertTrue(coordinator.controlsPanelVisible)
+        XCTAssertFalse(coordinator.streamControlsTipVisible)
+        XCTAssertEqual(completions, 1)
+        coordinator.finishControlsPanel()
+        XCTAssertFalse(coordinator.controlsPanelVisible)
+        coordinator.toggleControlsPanel()
+        XCTAssertEqual(completions, 1)
+    }
+
+    @MainActor
+    func testInStreamControlsRenderInLandscapeAndAtLargeText() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKeyAndVisible()
+        }
+        var settings = AppSettings.default
+        settings.hideStreamButtons = true
+        settings.sessionCounterEnabled = true
+        settings.streamerPreferences.touchControllerVisible = true
+        let coordinator = makeTouchControlsCoordinator(settings: settings)
+        coordinator.updateSessionTimer(now: Date(timeIntervalSince1970: 1_001_759))
+
+        func capture(_ name: String, size: CGSize, text: DynamicTypeSize) async throws {
+            let view = NativeStreamControlsPanel(coordinator: coordinator, expanded: .constant(false))
+                .frame(width: size.width, height: size.height)
+                .environment(\.dynamicTypeSize, text)
+            let host = UIHostingController(rootView: view)
+            host.view.backgroundColor = .black
+            window.rootViewController = host
+            window.frame.size = size
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .milliseconds(300))
+            window.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            XCTAssertEqual(image.size, size)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        try await capture("Playback Controls Landscape", size: CGSize(width: 740, height: 280),
+                          text: .large)
+        try await capture("Playback Controls Large Text", size: CGSize(width: 320, height: 420),
+                          text: .accessibility2)
+    }
+
+    @MainActor
     func testNativeFailureReconcilesOnceAndCanStillAcceptHostTermination() {
         var events: [NvstSeatTermination] = []
         var failures = 0
@@ -4553,6 +5226,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
         coordinator.handleNativeStreamFailure(reason: "duplicate close")
         XCTAssertEqual(failures, 1)
         XCTAssertEqual(coordinator.detailText, "connection lost")
+        XCTAssertTrue(coordinator.streamFailed)
+        XCTAssertTrue(coordinator.showStatusOverlay)
         let event = NvstSeatTermination(result: 0x8003_0014, payload: Data())
         coordinator.handleNativeStreamTermination(event)
         coordinator.handleNativeStreamFailure(reason: "late close")
@@ -4570,20 +5245,76 @@ final class OpenNOWiOSParityTests: XCTestCase {
     }
 
     @MainActor
+    func testSteadyStreamClockAndVideoProgressDoNotInvalidatePlayer() {
+        var settings = AppSettings.default
+        settings.sessionCounterEnabled = true
+        settings.streamTutorialCompleted = true
+        let coordinator = makeTouchControlsCoordinator(settings: settings)
+        var changes = 0
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        coordinator.markVideoActive()
+        XCTAssertGreaterThan(changes, 0, "The first frame must still update the player")
+        XCTAssertEqual(coordinator.statusText, "Streaming")
+        XCTAssertFalse(coordinator.showStatusOverlay)
+
+        changes = 0
+        // The fixture starts at epoch 1,000,000. These ticks stay away from time-limit warnings,
+        // which deliberately update the player when a warning should appear.
+        coordinator.updateSessionTimer(now: Date(timeIntervalSince1970: 1_000_059))
+        coordinator.markVideoActive()
+        coordinator.updateSessionTimer(now: Date(timeIntervalSince1970: 1_000_060))
+        coordinator.markVideoActive()
+        XCTAssertEqual(changes, 0)
+
+        coordinator.showStatusOverlay = true
+        coordinator.markVideoActive()
+        XCTAssertFalse(coordinator.showStatusOverlay, "Video recovery must dismiss the status overlay")
+    }
+
+    @MainActor
+    func testControllerHUDDeliversRepeatedCommandsWithoutInvalidatingPlayer() async {
+        let coordinator = makeTouchControlsCoordinator(settings: .default)
+        coordinator.setControlsPanelVisible(true)
+        var changes = 0
+        var directions: [NativeStreamControllerHUDCommand] = []
+        let received = expectation(description: "Both directional commands delivered")
+        received.expectedFulfillmentCount = 2
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        let commandSubscription = coordinator.controllerHUDCommands.sink { command in
+            directions.append(command)
+            received.fulfill()
+        }
+        defer {
+            subscription.cancel()
+            commandSubscription.cancel()
+        }
+
+        coordinator.inputBridge.onControllerHUDCommand?(.down)
+        coordinator.inputBridge.onControllerHUDCommand?(.down)
+        await fulfillment(of: [received], timeout: 2)
+        XCTAssertEqual(directions, [.down, .down])
+        XCTAssertEqual(changes, 0)
+    }
+
+    @MainActor
     private func makeTouchControlsCoordinator(settings: AppSettings,
         onTermination: @escaping (NvstSeatTermination) -> Void = { _ in },
         onTransportFailure: @escaping () -> Void = {},
-        onPreferencesChange: @escaping (StreamerPreferences) -> Void = { _ in }) -> NativeStreamCoordinator {
+        onSettingsChange: @escaping (AppSettings) -> Void = { _ in },
+        onPreferencesChange: @escaping (StreamerPreferences) -> Void = { _ in },
+        onTutorialCompleted: @escaping () -> Void = {}) -> NativeStreamCoordinator {
         NativeStreamCoordinator(
             session: Self.makeActiveSession(game: Self.makeGame(title: "Touch controls", controls: []), status: 3),
             settings: settings, membershipTier: "ULTIMATE", sessionHistory: nil,
             onTouchLayoutChange: { _, _ in }, onStreamerPreferencesChange: onPreferencesChange,
             onStreamSharpeningChange: { _, _ in }, onFingerMouseEnabledChange: { _ in },
-            onPhoneRumbleFallbackChange: { _ in }, onStreamTutorialCompleted: {},
+            onPhoneRumbleFallbackChange: { _ in }, onStreamTutorialCompleted: onTutorialCompleted,
             onControllerTouchPromptDismissed: {}, onStatsOverlayChange: { _ in },
             onTransportStable: {}, onStreamTermination: onTermination, onTransportFailure: onTransportFailure,
             onSelectedVideoProfileRetry: { _ in }, onRuntimeSample: { _ in },
-            onSettingsChange: { _ in }, onBuildBugReportDeck: { BugReportPreflightDeck() },
+            onSettingsChange: onSettingsChange, onBuildBugReportDeck: { BugReportPreflightDeck() },
             onSubmitBugReport: { _, _ in .failure(BugReportError.invalid("Test")) }, onClose: {}, onRetry: nil)
     }
 
@@ -5230,7 +5961,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertLessThanOrEqual(estimate?.lowMinutes ?? 0, 3)
         XCTAssertGreaterThanOrEqual(estimate?.highMinutes ?? 0, 3)
         XCTAssertGreaterThan(estimate?.highMinutes ?? 0, estimate?.lowMinutes ?? 0)
-        XCTAssertTrue(estimator.supportLine(now: now)?.contains("Moving") ?? false)
+        XCTAssertEqual(estimator.supportLine(now: now), estimate?.label)
     }
 
     func testQueueEstimateWithdrawsWhenTheQueueStalls() {
@@ -5709,15 +6440,67 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(normalizedImageTargetPixelSize(960), 960)
     }
 
-    func testPersistedBitrateIsNormalizedToNearestMenuPreset() {
+    func testBitrateCapsKeepExactSupportedValuesAcrossNormalization() throws {
         var settings = AppSettings.default
-        settings.maxBitrateMbps = 150
+        settings.maxBitrateMbps = 250
         settings.normalizeStreamDefaults()
-        XCTAssertEqual(settings.maxBitrateMbps, 100)
+        XCTAssertEqual(settings.maxBitrateMbps, 150)
 
         settings.maxBitrateMbps = 73
-        settings.normalizeStreamDefaults()
-        XCTAssertEqual(settings.maxBitrateMbps, 75)
+        let roundTrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(roundTrip.maxBitrateMbps, 73)
+        XCTAssertEqual(deterministicProfile(for: roundTrip, membershipTier: "ULTIMATE").maxBitrateKbps, 73_000)
+    }
+
+    func testExternalLaunchVideoOptionsApplyToOneSessionAndRespectProfileLimits() throws {
+        var saved = AppSettings.default
+        saved.gameLanguage = "pt_PT"
+        saved.maxBitrateMbps = 50
+        let options = try XCTUnwrap(ExternalLaunchVideoOptions(query: [
+            "resolution": " 2560X1440 ", "fps": " 90 ", "bitrate": "42", "codec": "HEVC", "hdr": "on"
+        ]))
+        let launch = options.applying(to: saved, hdrAvailable: true)
+        XCTAssertEqual(launch.streamPreset, .custom)
+        XCTAssertEqual(launch.gameLanguage, "pt_PT")
+        XCTAssertEqual(launch.preferredCodec, "H265")
+        XCTAssertTrue(launch.hdrEnabled)
+        XCTAssertEqual(StreamSettingsResolver.colorQuality(for: launch), .tenBit420)
+        let ultimate = deterministicProfile(for: launch, membershipTier: "ULTIMATE")
+        XCTAssertEqual(ultimate.resolutionString, "2560x1440")
+        XCTAssertEqual(ultimate.fps, 90)
+        XCTAssertEqual(ultimate.maxBitrateKbps, 42_000)
+        let free = deterministicProfile(for: launch, membershipTier: "FREE")
+        XCTAssertNotEqual(free.resolutionString, "2560x1440")
+        XCTAssertEqual(free.fps, 60)
+        XCTAssertFalse(options.applying(to: saved, hdrAvailable: false).hdrEnabled)
+        XCTAssertEqual(saved.maxBitrateMbps, 50)
+        XCTAssertFalse(saved.hdrEnabled)
+    }
+
+    func testRestoredResolutionWithOversizedDimensionsFallsBackWithoutOverflow() {
+        let invalid = "\(Int.max)x3000"
+        let expected = StreamSettingsResolver.normalizedResolution("1920x1080", aspectRatio: "16:9", maxPlan: .free)
+        XCTAssertEqual(
+            StreamSettingsResolver.normalizedResolution(invalid, aspectRatio: "16:9", maxPlan: .free),
+            expected
+        )
+        XCTAssertNil(StreamSettingsResolver.externalResolutionChoice(invalid))
+    }
+
+    func testInvalidExternalVideoOptionsLeaveSavedValuesAndExplicitSDRDisablesHDR() throws {
+        XCTAssertNil(ExternalLaunchVideoOptions(query: [
+            "resolution": "9223372036854775807x4320", "fps": "360", "bitrate": "251", "codec": "unknown", "hdr": "maybe"
+        ]))
+        var saved = AppSettings.default
+        saved.hdrEnabled = true
+        let mixed = try XCTUnwrap(ExternalLaunchVideoOptions(query: [
+            "resolution": "1920x1000", "fps": "-60", "bitrate": "invalid", "hdr": "off"
+        ]))
+        let launch = mixed.applying(to: saved, hdrAvailable: false)
+        XCTAssertFalse(launch.hdrEnabled)
+        XCTAssertEqual(launch.preferredFPS, saved.preferredFPS)
+        XCTAssertEqual(launch.maxBitrateMbps, saved.maxBitrateMbps)
+        XCTAssertEqual(launch.preferredResolution, "1920x1000")
     }
 
     func testPrintedWasteEqualScoresPreferLowerPingLikeAndroid() {

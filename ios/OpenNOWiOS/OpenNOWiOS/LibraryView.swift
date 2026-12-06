@@ -500,10 +500,6 @@ struct LibraryCatalogIndex: Sendable {
     let platforms: [String]
 
     init(games: [CloudGame]) throws {
-        let fractionalDate = ISO8601DateFormatter()
-        fractionalDate.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let wholeDate = ISO8601DateFormatter()
-        wholeDate.formatOptions = [.withInternetDateTime]
         var entries: [LibraryCatalogEntry] = []
         var stores = Set<String>()
         var genres = Set<String>()
@@ -526,10 +522,7 @@ struct LibraryCatalogIndex: Sendable {
                 subtitle: storefronts.map(storeDisplayName).joined(separator: " · "),
                 searchableText: searchableText,
                 supportsTouch: NativeTouchSupport.catalogClaimsTouchSupport(game),
-                lastPlayed: game.launchOptions.compactMap { option -> Date? in
-                    guard let value = option.lastPlayedDate?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-                    return fractionalDate.date(from: value) ?? wholeDate.date(from: value)
-                }.max() ?? .distantPast
+                lastPlayed: game.lastPlayedInstant ?? .distantPast
             ))
         }
         self.entries = entries
@@ -685,13 +678,8 @@ private struct LibraryGameTile: View, Equatable {
                         caption
                     }
                 } else {
-                    HStack(spacing: OpenNOWSpacing.lg) {
-                        artwork.frame(width: 60, height: 80)
-                        caption
-                        Spacer(minLength: OpenNOWSpacing.sm)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(OpenNOWPalette.textFaint)
+                    CatalogGameRowContent(title: item.game.title, subtitle: item.entry.subtitle) {
+                        artwork
                     }
                 }
             }
@@ -746,16 +734,16 @@ private struct LibraryGameTile: View, Equatable {
     private var caption: some View {
         VStack(alignment: .leading, spacing: OpenNOWSpacing.xs) {
             Text(item.game.title)
-                .font(layout == .grid ? .subheadline.weight(.semibold) : .headline)
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(OpenNOWPalette.textPrimary)
-                .lineLimit(layout == .grid ? 2 : nil)
+                .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
             if !item.entry.subtitle.isEmpty {
                 Text(item.entry.subtitle)
                     .font(.caption)
                     .foregroundStyle(OpenNOWPalette.textMuted)
-                    .lineLimit(layout == .grid ? 1 : nil)
+                    .lineLimit(1)
                     .multilineTextAlignment(.leading)
             }
         }
@@ -776,40 +764,52 @@ private struct LibraryGameTile: View, Equatable {
 }
 
 private struct AddLibraryGameSheet: View {
+    private struct Lookup: Equatable {
+        var input = ""
+        var title = ""
+        var storefront = "STEAM"
+    }
+
     @EnvironmentObject private var store: OpenNOWStore
     @Environment(\.dismiss) private var dismiss
-    @State private var input = ""
-    @State private var title = ""
-    @State private var storefront = "STEAM"
+    @State private var lookup = Lookup()
+    @State private var lookupTask: Task<Void, Never>?
     @State private var results: [CloudGame] = []
-    @State private var isLookingUp = false
     @State private var error: String?
     @State private var gameToRemove: CloudGame?
+
+    private var canFindGames: Bool {
+        lookupTask == nil && !lookup.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Game name, GeForce NOW link, or app ID", text: $input)
+                    TextField("Game name, GeForce NOW link, or app ID", text: $lookup.input)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Name for a manually added app ID (optional)", text: $title)
-                    Picker("Store for a manually added app ID", selection: $storefront) {
+                        .submitLabel(.search)
+                        .onSubmit(findGames)
+                    TextField("Name for a manually added app ID (optional)", text: $lookup.title)
+                    Picker("Store for a manually added app ID", selection: $lookup.storefront) {
                         Text("Steam").tag("STEAM")
                         Text("Epic").tag("EPIC")
                         Text("GOG").tag("GOG")
                         Text("Xbox").tag("XBOX")
                         Text("Ubisoft").tag("UPLAY")
                     }
-                    Button {
-                        Task { await findGames() }
-                    } label: {
+                    Button(action: findGames) {
                         HStack {
                             Text("Find Game")
-                            if isLookingUp { Spacer(); ProgressView() }
+                            if lookupTask != nil {
+                                Spacer()
+                                ProgressView()
+                                    .accessibilityLabel("Searching games")
+                            }
                         }
                     }
-                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLookingUp)
+                    .disabled(!canFindGames)
                 } header: {
                     Text("Find a Game")
                 } footer: {
@@ -855,8 +855,9 @@ private struct AddLibraryGameSheet: View {
                 }
             }
             .navigationTitle("Add Game")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
-            .onChange(of: input) { _ in results = []; error = nil }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .onChange(of: lookup) { _ in cancelLookup() }
+            .onDisappear(perform: cancelLookup)
             .confirmationDialog(
                 "Remove Added Game?",
                 isPresented: Binding(
@@ -877,19 +878,30 @@ private struct AddLibraryGameSheet: View {
         }
     }
 
-    @MainActor private func findGames() async {
-        isLookingUp = true
+    @MainActor private func findGames() {
+        guard canFindGames else { return }
         error = nil
-        let submittedInput = input
-        defer { isLookingUp = false }
-        do {
-            let matches = try await store.lookupGamesToAdd(submittedInput, title: title, storefront: storefront)
-            guard input == submittedInput else { return }
-            results = matches
-            if matches.isEmpty { error = "No matching games were returned. Try the GeForce NOW link or app ID." }
-        } catch {
-            guard input == submittedInput else { return }
-            self.error = error.localizedDescription
+        let submitted = lookup
+        lookupTask = Task {
+            defer { if !Task.isCancelled { lookupTask = nil } }
+            do {
+                let matches = try await store.lookupGamesToAdd(submitted.input, title: submitted.title, storefront: submitted.storefront)
+                guard !Task.isCancelled, lookup == submitted else { return }
+                results = matches
+                if matches.isEmpty {
+                    error = "No matching games were returned. Try the GeForce NOW link or app ID."
+                }
+            } catch {
+                guard !Task.isCancelled, lookup == submitted else { return }
+                self.error = error.localizedDescription
+            }
         }
+    }
+
+    private func cancelLookup() {
+        lookupTask?.cancel()
+        lookupTask = nil
+        results = []
+        error = nil
     }
 }

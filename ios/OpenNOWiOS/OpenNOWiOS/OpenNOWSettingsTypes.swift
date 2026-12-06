@@ -1,9 +1,26 @@
 import CoreGraphics
 import Foundation
 
+struct SessionProxyConfiguration: Equatable {
+    let host: String
+    let port: Int
+
+    static func parse(_ value: String) -> Self? {
+        guard let url = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.isEmpty || url.path == "/" else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard (1...65535).contains(port) else { return nil }
+        return Self(host: host, port: port)
+    }
+}
+
 enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
-    case privacy, appData
-    case streamQuality, video, connection
+    case gameLanguage, privacy, appData
+    case streamQuality, dlssOverrides, video, connection
     case keyboard, pointer, nativeTouch, touchController, controller
     case appearance, catalog, stats, streamControls, sessions
     case experimental, diagnostics
@@ -12,9 +29,11 @@ enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .gameLanguage: return String(localized: "Game Language")
         case .privacy: return String(localized: "Privacy")
         case .appData: return String(localized: "App Data")
         case .streamQuality: return String(localized: "Stream Quality")
+        case .dlssOverrides: return String(localized: "DLSS Overrides")
         case .video: return String(localized: "Video & Display")
         case .connection: return String(localized: "Connection")
         case .keyboard: return String(localized: "Audio & Keyboard")
@@ -24,7 +43,7 @@ enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
         case .controller: return String(localized: "Physical Controller")
         case .appearance: return String(localized: "Appearance")
         case .catalog: return String(localized: "Catalog & Navigation")
-        case .stats: return String(localized: "Stream Statistics")
+        case .stats: return String(localized: "Stream Overlay")
         case .streamControls: return String(localized: "Stream Controls")
         case .sessions: return String(localized: "Sessions & Queue")
         case .experimental: return String(localized: "Experimental")
@@ -34,12 +53,14 @@ enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
 
     var summary: String {
         switch self {
+        case .gameLanguage: return String(localized: "Language requested for new cloud gaming sessions")
         case .privacy: return String(localized: "Local data and privacy policy")
-        case .appData: return String(localized: "Welcome tour, tutorials, cache, and reset")
+        case .appData: return String(localized: "Quick Setup, cache, and reset")
         case .streamQuality: return String(localized: "Preset, resolution, frame rate, and bitrate")
+        case .dlssOverrides: return String(localized: "Super Resolution, Frame Generation, and Ray Reconstruction")
         case .video: return String(localized: "Codec, color, HDR, MetalFX, and sharpening")
         case .connection: return String(localized: "Region, server selector, native receiver, and proxy")
-        case .keyboard: return String(localized: "Game sound, layout, language, and paste")
+        case .keyboard: return String(localized: "Game sound, keyboard layout, and paste")
         case .pointer: return String(localized: "Sensitivity, scrolling, and mouse modes")
         case .nativeTouch: return String(localized: "Native touch routing and tap stability")
         case .touchController: return String(localized: "Preset, sticks, size, and placement")
@@ -56,15 +77,17 @@ enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
 
     private var keywords: String {
         switch self {
+        case .gameLanguage: return "general language locale Portuguese Português languageCode region"
         case .privacy: return "general analytics telemetry tracking usage policy"
         case .appData: return "general setup onboarding tutorial replay stream guide clear reload catalog image cache favorites favourites launchers defaults reset app data"
         case .streamQuality: return "stream recommended data saver quality custom aspect ratio fps max bitrate mbps stretch fill bandwidth"
+        case .dlssOverrides: return "stream dlss 4.5 geforce nvidia dynamic multiframe render scale dlaa model preset upscaling"
         case .video: return "stream h264 h265 hevc av1 8-bit 10-bit 420 444 4:4:4 hdr metal 4 metal4 metalfx upscaling sharpness display"
         case .connection: return "stream network server region skip hide selector native nvst receiver experimental session proxy url"
-        case .keyboard: return "input audio sound mute keyboard game language layout clipboard paste clear text confirmation"
+        case .keyboard: return "input audio sound mute keyboard layout clipboard paste clear text confirmation"
         case .pointer: return "input mouse acceleration scroll finger direct click controller cursor sensitivity"
         case .nativeTouch: return "input native touch automatic never always scroll speed jitter tap stability 444 4:4:4"
-        case .touchController: return "input touch virtual gamepad gamecontroller joystick sticks dead zone aim lock split touchpad style opacity scale buttons size edge bottom padding offset placement reset layout xbox geforce"
+        case .touchController: return "input touch virtual gamepad gamecontroller joystick sticks dead zone split touchpad style opacity scale buttons size edge bottom padding offset placement reset layout xbox geforce"
         case .controller: return "input physical bluetooth gamepad passthrough rumble haptics vibration phone shortcuts prompt"
         case .appearance: return "interface ui theme accent color expressive surfaces animated selection reduce motion accessibility"
         case .catalog: return "interface store library launch page console home compact cards titles favorite favourite badge size labels background wallpaper photo image"
@@ -85,10 +108,206 @@ enum SettingsPage: String, CaseIterable, Hashable, Identifiable {
     }
 }
 
+struct DLSSOverrideEntitlements: Codable, Equatable {
+    // GFN documents Dynamic Multi Frame Generation up to 4×.
+    private static let supportedMultipliers = [3, 4]
+
+    let superResolution: Bool
+    let frameGeneration: Bool
+    let rayReconstruction: Bool
+    private let frameGenerationMultipliers: [Int]
+
+    var hasAnyOverride: Bool { superResolution || frameGeneration || rayReconstruction }
+
+    var dynamicMultipliers: [Int] { frameGeneration ? frameGenerationMultipliers : [] }
+
+    // MES puts DLSS entitlements under features.features. The text values contain JSON.
+    init(subscription: [String: Any]) {
+        let features = (subscription["features"] as? [String: Any])?["features"] as? [[String: Any]] ?? []
+        func feature(_ key: String) -> [String: Any]? {
+            features.first { $0["key"] as? String == key }
+        }
+        func parsedText(_ feature: [String: Any]?) -> Any? {
+            guard let text = feature?["textValue"] as? String else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
+        }
+        func entitled(_ key: String) -> Bool {
+            switch parsedText(feature(key)) {
+            case let value as NSNumber: return value.doubleValue != 0
+            case let value as String: return !value.isEmpty
+            case let values as [Any]: return !values.isEmpty
+            case is [String: Any]: return true
+            default: return false
+            }
+        }
+        superResolution = entitled("SUPPORTED_DLSS_OVERRIDE_SR")
+        frameGeneration = entitled("SUPPORTED_DLSS_OVERRIDE_FG")
+        rayReconstruction = entitled("SUPPORTED_DLSS_OVERRIDE_RR")
+
+        let multipliers = feature("SUPPORTED_DLSS_FG_MULTIPLIERS")
+        let textValue = parsedText(multipliers)
+        let labels: [String]
+        if let items = textValue as? [[String: Any]] {
+            labels = items.compactMap { $0["isEntitled"] as? Bool == true ? $0["value"] as? String : nil }
+        } else if textValue as? Bool == true {
+            labels = Self.supportedMultipliers.map { "\($0)X" }
+        } else if multipliers?["textValue"] == nil {
+            labels = multipliers?["setValue"] as? [String] ?? []
+        } else {
+            labels = []
+        }
+        frameGenerationMultipliers = Self.supportedMultipliers.filter { labels.contains("\($0)X") }
+    }
+}
+
+struct DLSSOverrides: Codable, Equatable {
+    enum SuperResolutionMode: Int, CaseIterable {
+        case inGame = 0, dlaa = 5, quality = 3, balanced = 2, performance = 1, ultraPerformance = 4, custom = 6
+
+        var label: String {
+            switch self {
+            case .inGame: return String(localized: "In-Game")
+            case .dlaa: return "DLAA"
+            case .quality: return String(localized: "Quality")
+            case .balanced: return String(localized: "Balanced")
+            case .performance: return String(localized: "Performance")
+            case .ultraPerformance: return String(localized: "Ultra Performance")
+            case .custom: return String(localized: "Custom")
+            }
+        }
+
+        var fixedScale: Int? {
+            switch self {
+            case .inGame, .dlaa: return 100
+            case .quality: return 67
+            case .balanced: return 58
+            case .performance: return 50
+            case .ultraPerformance: return 33
+            case .custom: return nil
+            }
+        }
+    }
+
+    static let superResolutionModels = [0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14]
+    static let frameGenerationModels = [0, 1, 2, 3]
+    static let rayReconstructionModels = [0, 1, 5, 7]
+    static let customScaleRange = 33...100
+    static let defaultCustomScale = 75
+
+    var srMode = SuperResolutionMode.inGame.rawValue
+    var srModel = 0
+    var srScale = 100
+    var rrModel = 0
+    var fgMode = 0
+    var fgModel = 0
+    var fgMultiplier = 0
+
+    var superResolutionMode: SuperResolutionMode { SuperResolutionMode(rawValue: srMode) ?? .inGame }
+    var usesDynamicFrameGeneration: Bool { fgMode == 1 && fgModel != 0 }
+
+    static func modelLabel(_ model: Int) -> String {
+        switch model {
+        case 1: return String(localized: "Recommended")
+        case 2...14:
+            let letter = Unicode.Scalar(63 + model) ?? "A"
+            return String(localized: "Preset \(String(letter))")
+        default: return String(localized: "In-Game")
+        }
+    }
+
+    mutating func normalize() {
+        if !Self.superResolutionModels.contains(srModel) { srModel = 0 }
+        if !Self.rayReconstructionModels.contains(rrModel) { rrModel = 0 }
+        if !Self.frameGenerationModels.contains(fgModel) { fgModel = 0 }
+        srMode = srModel == 0 ? 0 : superResolutionMode.rawValue
+        srScale = superResolutionMode.fixedScale
+            ?? min(max(srScale, Self.customScaleRange.lowerBound), Self.customScaleRange.upperBound)
+        if !usesDynamicFrameGeneration {
+            fgMode = 0
+            fgMultiplier = 0
+        }
+    }
+
+    func effective(for entitlements: DLSSOverrideEntitlements) -> Self {
+        var effective = self
+        if !entitlements.superResolution { effective.srModel = 0 }
+        if !entitlements.rayReconstruction { effective.rrModel = 0 }
+        if !entitlements.frameGeneration { effective.fgModel = 0 }
+        let availableMultipliers = entitlements.dynamicMultipliers
+        if availableMultipliers.isEmpty { effective.fgMode = 0 }
+        effective.normalize()
+        if effective.usesDynamicFrameGeneration,
+           !availableMultipliers.contains(effective.fgMultiplier), let first = availableMultipliers.first {
+            effective.fgMultiplier = first
+        }
+        return effective
+    }
+
+    func sessionRequest(entitlements: DLSSOverrideEntitlements?) -> [String: Int]? {
+        guard let entitlements else { return nil }
+        let overrides = effective(for: entitlements)
+        guard overrides != Self() else { return nil }
+        var request = ["srMode": overrides.srMode, "srModel": overrides.srModel, "srScale": overrides.srScale,
+                       "rrModel": overrides.rrModel, "fgMode": overrides.fgMode, "fgModel": overrides.fgModel]
+        if overrides.usesDynamicFrameGeneration { request["fgMultiplier"] = overrides.fgMultiplier }
+        return request
+    }
+}
+
 extension AppSettings {
     mutating func resetDefaultTouchLayout() {
         touch.resetLayout()
         touchControlLayouts["default"] = .preset(for: "default")
+    }
+}
+
+struct ExternalLaunchVideoOptions {
+    private let resolution: (value: String, aspectRatio: String?)?
+    private let fps: Int?
+    private let bitrate: Int?
+    private let codec: NativeStreamVideoCodec?
+    private let hdr: Bool?
+
+    init?(query: [String: String]) {
+        func value(_ key: String) -> String? {
+            query[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        resolution = value("resolution").flatMap(StreamSettingsResolver.externalResolutionChoice)
+        fps = value("fps").flatMap(Int.init).flatMap { (30...120).contains($0) ? $0 : nil }
+        bitrate = value("bitrate").flatMap(Int.init).flatMap {
+            StreamSettingsResolver.bitrateRangeMbps.contains($0) ? $0 : nil
+        }
+        codec = (value("codec") ?? value("videoCodec")).flatMap(NativeStreamVideoCodec.normalized)
+        switch value("hdr") {
+        case "true", "1", "on": hdr = true
+        case "false", "0", "off": hdr = false
+        default: hdr = nil
+        }
+        guard resolution != nil || fps != nil || bitrate != nil || codec != nil || hdr != nil else { return nil }
+    }
+
+    func applying(to saved: AppSettings, hdrAvailable: Bool) -> AppSettings {
+        var settings = saved
+        if let resolution {
+            settings.preferredAspectRatio = resolution.aspectRatio ?? settings.preferredAspectRatio
+            settings.preferredResolution = resolution.value
+        }
+        if let fps { settings.preferredFPS = fps }
+        if let bitrate { settings.maxBitrateMbps = bitrate }
+        if let hdr {
+            if !hdr {
+                settings.hdrEnabled = false
+            } else if hdrAvailable && (codec == nil || codec == .h265) {
+                settings = StreamSettingsResolver.selectingHDR(true, in: settings, h265Available: true)
+            }
+        }
+        if let codec {
+            settings.preferredCodec = codec.rawValue
+            if codec == .h264 { settings.hdrEnabled = false }
+        }
+        if settings != saved { settings.streamPreset = .custom }
+        return settings
     }
 }
 

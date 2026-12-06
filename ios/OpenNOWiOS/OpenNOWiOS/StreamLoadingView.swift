@@ -4,149 +4,107 @@ import SwiftUI
 struct StreamLoadingView: View {
   @EnvironmentObject private var store: OpenNOWStore
   @Environment(\.openNowAccent) private var accent
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @State private var isAdMuted = false
+  @State private var pendingEnd: SessionEndTarget?
   var coversBottomBar = false
 
-  private var isPastQueue: Bool {
-    store.activeSession.map(QueueSessionPhase.isPastQueue) ?? false
-  }
-
-  private var visibleQueuePosition: Int? {
-    guard !isPastQueue, let position = store.displayQueuePosition, position > 0 else { return nil }
-    return position
-  }
-
-  private var queueStatusText: String {
-    if isPastQueue {
-      return store.activeSession?.status == 1 ? "Setting up your rig" : "Connecting stream"
-    }
-    if let position = visibleQueuePosition {
-      return "Queue position \(position)"
-    }
-    if let adState = store.effectiveAdState {
-      if adState.opportunity?.queuePaused == true || adState.isQueuePaused == true {
-        return "Queue paused"
-      }
-    }
-    if store.activeSession?.seatSetupStep == 1 {
-      return "Waiting for a rig"
-    }
-    return store.isLaunchingSession ? "Starting session" : "Waiting in queue"
-  }
-
-  private var queueAdNotice: String? {
-    guard !isPastQueue, let adState = store.effectiveAdState else { return nil }
-    if adState.opportunity?.queuePaused == true || adState.isQueuePaused == true {
-      return "Queue paused"
-    }
-    if store.activeQueueAd != nil, adState.sessionAdsRequired ?? adState.isAdsRequired {
-      return "Watch ad to continue"
-    }
-    return nil
-  }
-
   var body: some View {
-    GeometryReader { proxy in
-      let isWide = proxy.size.width >= 600 && proxy.size.width > proxy.size.height
-        && !dynamicTypeSize.isAccessibilitySize
-      ZStack {
-        QueueAmbientBackdrop(accent: accent.color)
-          .ignoresSafeArea(edges: ignoredBackgroundEdges)
+    let isPastQueue = store.activeSession.map(QueueSessionPhase.isPastQueue) ?? false
+    let ad = store.activeQueueAd
+    let adState = store.effectiveAdState
+    let isPaused = !isPastQueue && (adState?.opportunity?.queuePaused == true || adState?.isQueuePaused == true)
+    let needsAd = !isPastQueue && ad != nil && (adState?.sessionAdsRequired ?? adState?.isAdsRequired ?? false)
+    let status = queueStatus(isPastQueue: isPastQueue, isPaused: isPaused)
 
-        ScrollView {
-          Group {
-            if let ad = store.activeQueueAd {
-              queueAdPanel(ad: ad, isWide: isWide)
-            } else {
-              queueStatusPanel(isWide: isWide)
-            }
-          }
+    GeometryReader { proxy in
+      let isWide = proxy.size.width >= 600 && !dynamicTypeSize.isAccessibilitySize
+      ScrollView {
+        queuePanel(ad: ad, adMessage: adState?.message, status: status, isPaused: isPaused,
+                   needsAd: needsAd, isWide: isWide)
           .padding(OpenNOWSpacing.xl)
-          .padding(proxy.safeAreaInsets)
           .frame(maxWidth: .infinity)
           .frame(minHeight: proxy.size.height)
-        }
-        #if os(iOS)
-          .scrollBounceBehavior(.basedOnSize)
-        #endif
       }
+      .scrollBounceBehavior(.basedOnSize)
     }
-    .environment(\.colorScheme, .dark)
+    .background {
+      QueueBackdrop(accent: accent.color)
+        .ignoresSafeArea(edges: coversBottomBar ? .all : [.top, .leading, .trailing])
+    }
+    .confirmationDialog(
+      pendingEnd?.title ?? "Leave Queue?",
+      isPresented: Binding(get: { pendingEnd != nil }, set: { if !$0 { pendingEnd = nil } }),
+      titleVisibility: .visible,
+      presenting: pendingEnd
+    ) { target in
+      Button(target.actionTitle, role: .destructive) {
+        guard target.matches(activeSession: store.activeSession, remoteSessions: store.resumableSessions) else { return }
+        Task { await store.endSession() }
+      }
+      Button("Keep Waiting", role: .cancel) {}
+    } message: { target in
+      Text(target.message)
+    }
   }
 
-  private var ignoredBackgroundEdges: Edge.Set {
-    coversBottomBar ? .all : [.top, .leading, .trailing]
+  private func queueStatus(isPastQueue: Bool, isPaused: Bool) -> QueueStatus {
+    if isPastQueue {
+      return store.activeSession?.status == 1 ? .settingUp : .connecting
+    }
+    if let position = store.displayQueuePosition, position > 0 {
+      return .position(position)
+    }
+    if isPaused { return .paused }
+    if store.activeSession?.seatSetupStep == 1 { return .waitingForRig }
+    return store.isLaunchingSession ? .starting : .waiting
   }
 
-  private func queueStatusPanel(isWide: Bool) -> some View {
+  private func queuePanel(
+    ad: SessionAdInfo?, adMessage: String?, status: QueueStatus, isPaused: Bool,
+    needsAd: Bool, isWide: Bool
+  ) -> some View {
     let layout = isWide
-      ? AnyLayout(HStackLayout(alignment: .center, spacing: OpenNOWSpacing.xxl))
+      ? AnyLayout(HStackLayout(spacing: OpenNOWSpacing.xxl))
       : AnyLayout(VStackLayout(spacing: OpenNOWSpacing.xl))
     return layout {
-      VStack(spacing: OpenNOWSpacing.md) {
-        queueGameArtwork
-        gameHeading
-      }
-      .frame(maxWidth: isWide ? 260 : .infinity)
-
-      queueDetails(compact: isWide)
-        .frame(maxWidth: 430)
-    }
-    .frame(maxWidth: isWide ? 780 : 540)
-  }
-
-  private func queueAdPanel(ad: SessionAdInfo, isWide: Bool) -> some View {
-    let layout = isWide
-      ? AnyLayout(HStackLayout(alignment: .center, spacing: OpenNOWSpacing.lg))
-      : AnyLayout(VStackLayout(spacing: OpenNOWSpacing.lg))
-    return layout {
-      QueueAdPlayerCard(ad: ad, compact: isWide)
-        .environmentObject(store)
-
-      VStack(spacing: OpenNOWSpacing.md) {
-        gameHeading
-        queueDetails(compact: true)
-      }
-      .frame(maxWidth: isWide ? 300 : .infinity)
-    }
-    .padding(OpenNOWSpacing.lg)
-    .openNowCard(radius: OpenNOWRadius.xl, bordered: true)
-    .frame(maxWidth: isWide ? 900 : 620)
-  }
-
-  private var gameHeading: some View {
-    Text(store.activeSession?.game.title ?? "Starting stream")
-      .font(.title3.weight(.bold))
-      .foregroundStyle(OpenNOWPalette.textPrimary)
-      .fixedSize(horizontal: false, vertical: true)
-      .multilineTextAlignment(.center)
-  }
-
-  private func queueDetails(compact: Bool) -> some View {
-    VStack(spacing: compact ? OpenNOWSpacing.sm : OpenNOWSpacing.lg) {
-      AndroidQueueStatusText(text: queueStatusText, position: visibleQueuePosition, compact: compact)
-      if visibleQueuePosition != nil {
-        QueueTrendStrip(trend: store.queueTrend)
-      }
-
-      if isPastQueue {
-        SessionSetupProgressView()
+      if let ad {
+        QueueAdPlayerCard(ad: ad, message: adMessage, isMuted: $isAdMuted)
+          .id(ad.adId)
+          .frame(maxWidth: 460)
       } else {
-        OscillatingQueueProgressView()
+        queueGameArtwork
       }
 
-      if let message = queueAdNotice {
-        Label(message, systemImage: "info.circle")
-          .font(OpenNOWFont.rowFootnote)
-          .foregroundStyle(OpenNOWPalette.statusNotice)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      VStack(spacing: OpenNOWSpacing.lg) {
+        VStack(spacing: OpenNOWSpacing.sm) {
+          if let game = store.activeSession?.game {
+            Text(verbatim: game.title)
+              .font(.title2.weight(.bold))
+              .accessibilityAddTraits(.isHeader)
+          }
+          QueueStatusLine(status: status, isPaused: isPaused)
 
-      actionButtons
-      queueError
+          if needsAd {
+            Text("Watch ad to continue")
+              .foregroundStyle(OpenNOWPalette.statusNotice)
+          } else if isPaused, status != .paused {
+            Text("Queue paused")
+              .foregroundStyle(OpenNOWPalette.statusNotice)
+          } else if case .position = status {
+            QueueTrendLine(trend: store.queueTrend)
+          }
+        }
+        .font(.subheadline)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+
+        actionButtons
+        queueError
+      }
+      .frame(maxWidth: isWide && ad != nil ? 280 : 400)
     }
-    .animation(reduceMotion ? nil : OpenNOWMotion.standard, value: isPastQueue)
+    .frame(maxWidth: isWide ? 820 : 540)
   }
 
   private var queueGameArtwork: some View {
@@ -158,18 +116,19 @@ struct StreamLoadingView: View {
           role: .queue
         )
       } else {
-        BrandLogoView(size: 64)
+        BrandLogoView(size: 56)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(.regularMaterial)
+          .background(OpenNOWPalette.surfaceRaised)
       }
     }
     .aspectRatio(16.0 / 9.0, contentMode: .fit)
-    .frame(maxWidth: 220)
-    .clipShape(RoundedRectangle(cornerRadius: OpenNOWRadius.lg, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: OpenNOWRadius.lg, style: .continuous)
-        .stroke(Color.white.opacity(0.1), lineWidth: 1)
-    )
+    .frame(maxWidth: 240)
+    .clipShape(RoundedRectangle(cornerRadius: OpenNOWRadius.lg))
+    .overlay {
+      RoundedRectangle(cornerRadius: OpenNOWRadius.lg)
+        .strokeBorder(OpenNOWPalette.hairline, lineWidth: 1)
+    }
+    .accessibilityHidden(true)
   }
 
   private var actionButtons: some View {
@@ -187,9 +146,17 @@ struct StreamLoadingView: View {
 
       Button(role: .destructive) {
         Haptics.medium()
-        Task { await store.endSession() }
+        if let session = store.activeSession {
+          pendingEnd = .current(session)
+        } else {
+          Task { await store.endSession() }
+        }
       } label: {
-        Text("Cancel")
+        if let session = store.activeSession {
+          Text(SessionEndTarget.current(session).actionTitle)
+        } else {
+          Text("Cancel Launch")
+        }
       }
     }
     .buttonStyle(QueueActionButtonStyle())
@@ -201,10 +168,8 @@ struct StreamLoadingView: View {
         .font(.footnote)
         .foregroundStyle(OpenNOWPalette.statusPoor)
         .multilineTextAlignment(.center)
-        .padding(.top, 12)
     }
   }
-
 }
 
 struct QueueActionButtonStyle: ButtonStyle {
@@ -224,42 +189,6 @@ struct QueueActionButtonStyle: ButtonStyle {
   }
 }
 
-private struct QueueTrendStrip: View {
-  let trend: QueueTrendEstimator
-
-  @Environment(\.openNowAccent) private var accent
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    TimelineView(.periodic(from: .now, by: 30)) { context in
-      let supportLine = trend.supportLine(now: context.date)
-      if let supportLine {
-        Text(supportLine)
-          .font(.footnote.weight(.medium))
-          .foregroundStyle(tint(now: context.date))
-          .monospacedDigit()
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: .infinity)
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("Queue trend")
-          .accessibilityValue(supportLine)
-          .accessibilityHint("Wait estimates are based on observed queue movement")
-          .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-          .animation(reduceMotion ? nil : OpenNOWMotion.fast, value: supportLine)
-      }
-    }
-  }
-
-  private func tint(now: Date) -> Color {
-    switch trend.trend(now: now) {
-    case .moving: return accent.color
-    case .holding: return OpenNOWPalette.statusFair
-    case .slipped: return OpenNOWPalette.statusPoor
-    case .unknown: return .secondary
-    }
-  }
-}
-
 // Bare AVPlayerViewController wrapper — no system transport controls so only
 // our custom play/pause button is visible (no ±10s skip buttons).
 private struct AdVideoView: UIViewControllerRepresentable {
@@ -274,138 +203,87 @@ private struct AdVideoView: UIViewControllerRepresentable {
   }
 
   func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
-    vc.player = player
+    if vc.player !== player {
+      vc.player = player
+    }
   }
 }
 
 private struct QueueAdPlayerCard: View {
+  private enum ReplacementRequest {
+    case idle, sending, requested, failed
+  }
+
   @EnvironmentObject private var store: OpenNOWStore
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.openURL) private var openURL
   let ad: SessionAdInfo
-  var compact = false
+  let message: String?
+  @Binding var isMuted: Bool
 
   @State private var player = AVPlayer()
   @State private var adDurationObserver: Any?
   @State private var adEndObserver: NSObjectProtocol?
-  @State private var currentItemId: String?
-  @State private var watchedTimeMs = 0
+  @State private var adStatusObservation: NSKeyValueObservation?
   @State private var didSendFinish = false
   @State private var hasReportedPlaying = false
   @State private var isPaused = false
-  @State private var isMuted = false
   @State private var isPlaying = false
   @State private var isShowingReportConfirmation = false
+  @State private var playbackFailed = false
+  @State private var replacementRequest = ReplacementRequest.idle
+
+  private var mediaURL: URL? {
+    let sources = ad.adMediaFiles.map(\.mediaFileUrl) + [ad.adUrl, ad.mediaUrl]
+    return sources.compactMap { source -> URL? in
+      guard let source, let url = URL(string: source), let scheme = url.scheme?.lowercased(),
+            scheme == "https" || scheme == "http", url.host != nil else { return nil }
+      return url
+    }.first
+  }
 
   var body: some View {
     if !didSendFinish {
-      VStack(alignment: .leading, spacing: compact ? 7 : 10) {
-        HStack(spacing: 8) {
-          Image(systemName: "play.rectangle.fill")
-            .foregroundStyle(.orange)
-          Text("Advertisement")
-            .font(OpenNOWFont.overline)
-            .foregroundStyle(.secondary)
-
-          Spacer(minLength: 8)
-
-          Button {
-            isShowingReportConfirmation = true
-          } label: {
-            Label("Report Ad", systemImage: "exclamationmark.bubble")
-              .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
-              .lineLimit(1)
-              .minimumHitTarget()
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-          .accessibilityHint("Opens NVIDIA Support after confirmation")
-        }
+      VStack(alignment: .leading, spacing: OpenNOWSpacing.sm) {
+        adHeader
 
         Group {
-          if let mediaUrl = preferredMediaURLString(for: ad), let url = URL(string: mediaUrl) {
+          if let url = mediaURL {
             ZStack(alignment: .bottom) {
               AdVideoView(player: player)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
-              HStack {
-                Button {
-                  if isPlaying {
-                    player.pause()
-                  } else {
-                    player.play()
-                  }
-                } label: {
-                  Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.caption.bold())
-                    .foregroundStyle(.white)
-                    .frame(width: OpenNOWSpacing.hitTarget, height: OpenNOWSpacing.hitTarget)
-                    .background(.ultraThinMaterial, in: Circle())
-                }
-                .accessibilityLabel(isPlaying ? "Pause ad" : "Play ad")
-
-                Spacer()
-
-                Button {
-                  toggleMute()
-                } label: {
-                  Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.caption.bold())
-                    .foregroundStyle(.white)
-                    .frame(width: OpenNOWSpacing.hitTarget, height: OpenNOWSpacing.hitTarget)
-                    .background(.ultraThinMaterial, in: Circle())
-                }
-                .accessibilityLabel(isMuted ? "Unmute ad" : "Mute ad")
-              }
-              .padding(8)
+              if !playbackFailed { adPlaybackControls }
             }
             .onAppear {
               configurePlayer(url: url)
             }
-            .onChangeCompat(of: ad.adId) { _ in
-              didSendFinish = false
-              hasReportedPlaying = false
-              isPaused = false
-              isPlaying = false
-              configurePlayer(url: url)
+            .onChangeCompat(of: url) { updatedURL in
+              configurePlayer(url: updatedURL)
             }
             .onDisappear {
               teardownPlayer()
             }
-          } else {
-            RoundedRectangle(cornerRadius: 12)
-              .fill(Color.secondary.opacity(0.15))
-              .frame(height: 150)
-              .overlay(
-                VStack(spacing: 6) {
-                  Image(systemName: "video.slash.fill")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                  Text("Ad media unavailable")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-              )
+            .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
+              guard let item = note.object as? AVPlayerItem, player.currentItem === item else { return }
+              showPlaybackFailure()
+            }
+          }
+          if playbackFailed || mediaURL == nil {
+            adRecovery
           }
         }
 
-        if let message = store.effectiveAdState?.message, !message.isEmpty {
+        if let message, !message.isEmpty {
           Text(message)
-            .font(compact ? .caption2 : .caption)
+            .font(.caption)
             .foregroundStyle(.secondary)
-            .lineLimit(compact ? 2 : nil)
-            .minimumScaleFactor(0.82)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
-      .padding(compact ? 9 : 12)
-      .background(
-        RoundedRectangle(cornerRadius: 14)
-          .fill(.regularMaterial)
-          .overlay(
-            RoundedRectangle(cornerRadius: 14)
-              .stroke(.orange.opacity(0.28), lineWidth: 1)
-          )
-      )
+      .padding(OpenNOWSpacing.md)
+      .background(OpenNOWPalette.surfaceRaised, in: RoundedRectangle(cornerRadius: OpenNOWRadius.lg))
       .frame(maxWidth: .infinity)
       .confirmationDialog(
         "Report this ad?",
@@ -418,41 +296,115 @@ private struct QueueAdPlayerCard: View {
           }
         }
         Button("Cancel", role: .cancel) {}
-      } message: {
-        Text(
-          "Open NVIDIA Support to report this queue ad. OpenNOW does not automatically send the ad or your account details."
-        )
       }
     }
   }
 
-  private func preferredMediaURLString(for ad: SessionAdInfo) -> String? {
-    if let firstMedia = ad.adMediaFiles.first(where: { ($0.mediaFileUrl ?? "").isEmpty == false })?
-      .mediaFileUrl
-    {
-      return firstMedia
+  private var adHeader: some View {
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading))
+      : AnyLayout(HStackLayout(spacing: OpenNOWSpacing.sm))
+    return layout {
+      Text("Advertisement")
+        .font(.subheadline.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+      Button {
+        isShowingReportConfirmation = true
+      } label: {
+        Label("Report Ad", systemImage: "exclamationmark.bubble")
+      }
+      .font(.subheadline)
+      .minimumHitTarget()
+      .accessibilityHint("Opens NVIDIA Support after confirmation")
     }
-    if let adUrl = ad.adUrl, !adUrl.isEmpty {
-      return adUrl
+  }
+
+  private var adPlaybackControls: some View {
+    HStack {
+      Button {
+        if isPlaying {
+          player.pause()
+        } else {
+          player.play()
+        }
+      } label: {
+        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+          .font(.caption.bold())
+          .foregroundStyle(.white)
+          .frame(width: OpenNOWSpacing.hitTarget, height: OpenNOWSpacing.hitTarget)
+          .background(.ultraThinMaterial, in: Circle())
+      }
+      .accessibilityLabel(isPlaying ? "Pause ad" : "Play ad")
+
+      Spacer()
+
+      Button {
+        toggleMute()
+      } label: {
+        Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          .font(.caption.bold())
+          .foregroundStyle(.white)
+          .frame(width: OpenNOWSpacing.hitTarget, height: OpenNOWSpacing.hitTarget)
+          .background(.ultraThinMaterial, in: Circle())
+      }
+      .accessibilityLabel(isMuted ? "Unmute ad" : "Mute ad")
     }
-    if let mediaUrl = ad.mediaUrl, !mediaUrl.isEmpty {
-      return mediaUrl
+    .padding(8)
+  }
+
+  private var adRecovery: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if replacementRequest == .requested {
+        Label("Waiting for a new ad", systemImage: "hourglass")
+      } else {
+        Label(replacementRequest == .failed ? "Couldn’t request another ad" : "Ad couldn’t play", systemImage: "video.slash")
+        if let mediaURL, replacementRequest != .sending {
+          Button("Retry Playback") { configurePlayer(url: mediaURL) }
+            .buttonStyle(.borderedProminent)
+        }
+        Button {
+          replacementRequest = .sending
+          Task { @MainActor in
+            replacementRequest = await store.requestReplacementQueueAd(adId: ad.adId) ? .requested : .failed
+          }
+        } label: {
+          if replacementRequest == .sending {
+            ProgressView().accessibilityLabel("Requesting another ad")
+          } else {
+            Text("Request Another Ad")
+          }
+        }
+        .buttonStyle(.bordered)
+        .disabled(replacementRequest == .sending)
+      }
     }
-    return nil
+    .font(.subheadline)
+  }
+
+  private func showPlaybackFailure() {
+    guard !didSendFinish, !playbackFailed else { return }
+    playbackFailed = true
+    player.pause()
   }
 
   private func configurePlayer(url: URL) {
-    guard currentItemId != ad.adId else { return }
     teardownPlayer()
-    currentItemId = ad.adId
-    watchedTimeMs = 0
-    didSendFinish = false
     hasReportedPlaying = false
     isPaused = false
     isPlaying = false
+    playbackFailed = false
+    replacementRequest = .idle
 
     let item = AVPlayerItem(url: url)
     player.replaceCurrentItem(with: item)
+    adStatusObservation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+      guard item.status == .failed else { return }
+      Task { @MainActor in
+        guard player.currentItem === item else { return }
+        showPlaybackFailure()
+      }
+    }
     player.isMuted = isMuted
     player.volume = 0.3
     player.play()
@@ -461,9 +413,9 @@ private struct QueueAdPlayerCard: View {
       forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
       queue: .main
     ) { _ in
-      watchedTimeMs = max(0, Int((player.currentTime().seconds * 1000).rounded()))
+      guard player.currentItem === item, !playbackFailed else { return }
       let nowPlaying = player.rate > 0.01
-      isPlaying = nowPlaying
+      if isPlaying != nowPlaying { isPlaying = nowPlaying }
       if nowPlaying, !hasReportedPlaying {
         hasReportedPlaying = true
         isPaused = false
@@ -485,7 +437,8 @@ private struct QueueAdPlayerCard: View {
       object: item,
       queue: .main
     ) { _ in
-      guard !didSendFinish else { return }
+      guard player.currentItem === item, !didSendFinish else { return }
+      let watchedTimeMs = max(0, Int(exactly: (item.currentTime().seconds * 1000).rounded()) ?? 0)
       didSendFinish = true
       isPlaying = false
       Task { @MainActor in
@@ -496,6 +449,7 @@ private struct QueueAdPlayerCard: View {
 
   private func teardownPlayer() {
     player.pause()
+    adStatusObservation = nil
     if let observer = adDurationObserver {
       player.removeTimeObserver(observer)
       adDurationObserver = nil
@@ -504,6 +458,7 @@ private struct QueueAdPlayerCard: View {
       NotificationCenter.default.removeObserver(observer)
       adEndObserver = nil
     }
+    player.replaceCurrentItem(with: nil)
   }
 
   private func toggleMute() {
@@ -511,29 +466,4 @@ private struct QueueAdPlayerCard: View {
     player.isMuted = isMuted
   }
 
-}
-
-private struct StreamActionButtonStyleModifier: ViewModifier {
-  let tint: Color
-
-  func body(content: Content) -> some View {
-    content
-      .font(.subheadline.bold())
-      .foregroundStyle(tint)
-      .padding(.horizontal, 18)
-      .padding(.vertical, 11)
-      .frame(maxWidth: .infinity)
-      .background(
-        Capsule()
-          .fill(.regularMaterial)
-          .overlay(Capsule().fill(tint.opacity(0.10)))
-          .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 1))
-      )
-  }
-}
-
-extension View {
-  fileprivate func streamActionButtonStyle(tint: Color = .primary) -> some View {
-    modifier(StreamActionButtonStyleModifier(tint: tint))
-  }
 }

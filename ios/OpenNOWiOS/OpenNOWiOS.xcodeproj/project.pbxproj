@@ -99,6 +99,7 @@
 		BA49BF34AB585A34B4954AC5 /* NVST/Video/NvstVideoToolboxDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EF45BBDD148693DB92D1807 /* NVST/Video/NvstVideoToolboxDecoder.swift */; };
 		BB0000000000000000000001 /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000011 /* LoginView.swift */; };
 		BB0000000000000000000002 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* HomeView.swift */; };
+		A273D5000000000000000001 /* CatalogArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A273D5000000000000000011 /* CatalogArtwork.swift */; };
 		BB0000000000000000000003 /* BrowseView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000013 /* BrowseView.swift */; };
 		BB0000000000000000000004 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000014 /* LibraryView.swift */; };
 		BB0000000000000000000005 /* SessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000015 /* SessionView.swift */; };
@@ -307,6 +308,7 @@
 		B4A2274E6D3DDECCDCF5C1CA /* usrsctp.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = usrsctp.xcframework; sourceTree = "<group>"; };
 		BB0000000000000000000011 /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000012 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		A273D5000000000000000011 /* CatalogArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogArtwork.swift; sourceTree = "<group>"; };
 		BB0000000000000000000013 /* BrowseView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000014 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000015 /* SessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionView.swift; sourceTree = "<group>"; };
@@ -517,6 +519,7 @@
 				DE0000000000000000000011 /* OpenNOWDesign.swift */,
 				BB0000000000000000000011 /* LoginView.swift */,
 				BB0000000000000000000012 /* HomeView.swift */,
+				A273D5000000000000000011 /* CatalogArtwork.swift */,
 				BB0000000000000000000013 /* BrowseView.swift */,
 				BB0000000000000000000014 /* LibraryView.swift */,
 				BB0000000000000000000015 /* SessionView.swift */,
@@ -839,6 +842,7 @@
 				BB000000000000000000000B /* Haptics.swift in Sources */,
 				BB0000000000000000000001 /* LoginView.swift in Sources */,
 				BB0000000000000000000002 /* HomeView.swift in Sources */,
+				A273D5000000000000000001 /* CatalogArtwork.swift in Sources */,
 				BB0000000000000000000003 /* BrowseView.swift in Sources */,
 				BB0000000000000000000004 /* LibraryView.swift in Sources */,
 				BB0000000000000000000005 /* SessionView.swift in Sources */,

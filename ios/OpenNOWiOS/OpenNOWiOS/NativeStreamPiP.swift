@@ -2,6 +2,46 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 
+/// Copied frames keep the decoder's surface alive until conversion completes. Apply cadence
+/// and backpressure together at submit time before retaining a surface or queuing work.
+struct NativeStreamPiPFrameAdmission {
+    private var generation: UInt64 = 0
+    private var attached = false
+    private var active = false
+    private var inFlight = false
+    private var lastAcceptedAt: TimeInterval?
+
+    mutating func setAttached(_ attached: Bool) {
+        generation &+= 1
+        self.attached = attached
+        active = false
+        lastAcceptedAt = nil
+        // A stale conversion still owns the one in-flight slot until it finishes.
+    }
+
+    mutating func setActive(_ active: Bool) {
+        self.active = active
+        if active { lastAcceptedAt = nil }
+    }
+
+    mutating func begin(at now: TimeInterval) -> UInt64? {
+        guard attached, !inFlight else { return nil }
+        let interval: TimeInterval = active ? 1.0 / 30.0 : 0.5
+        if let lastAcceptedAt, now - lastAcceptedAt < interval { return nil }
+        lastAcceptedAt = now
+        inFlight = true
+        return generation
+    }
+
+    func isCurrent(_ frameGeneration: UInt64) -> Bool {
+        attached && frameGeneration == generation
+    }
+
+    mutating func complete() {
+        inFlight = false
+    }
+}
+
 /// PiP owns small, independent display surfaces instead of retaining the decoder's
 /// 4K HDR IOSurfaces. Conversion runs only on admitted PiP frames, off the decode queue.
 final class NativeStreamPiPFrameConverter {

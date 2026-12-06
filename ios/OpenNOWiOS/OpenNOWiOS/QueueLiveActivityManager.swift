@@ -28,15 +28,22 @@ final class QueueLiveActivityManager {
             return
         }
 
+        let now = Date()
         let content = ActivityContent(
             state: state,
-            staleDate: Date().addingTimeInterval(300)
+            staleDate: now.addingTimeInterval(300)
         )
 
         if let existing = activities.first(where: { $0.attributes.sessionId == sessionId }) {
-            await existing.update(content)
+            // The UI clock runs in WidgetKit. Keep the activity fresh without sending the same
+            // state on every provider poll.
+            if existing.content.state != state
+                || existing.content.staleDate.map({ $0.timeIntervalSince(now) <= 240 }) != false {
+                await existing.update(content)
+            }
             guard revision == requestedRevision else { return }
             for activity in activities where activity.id != existing.id {
+                guard revision == requestedRevision else { return }
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
             return

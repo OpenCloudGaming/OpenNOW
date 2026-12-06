@@ -25,17 +25,21 @@ actor NotificationManager {
 
     private let readyNotificationId = "com.opencloudgaming.opennow.sessionReady"
     private let setupNotificationId = "com.opencloudgaming.opennow.seatSetup"
+    private var generation = UUID()
 
     func requestPermission() async {
         _ = await ensureAuthorization()
     }
 
     func sendQueueReadyNotification(gameTitle: String) async {
-        guard await ensureAuthorization() else { return }
+        let requestGeneration = generation
+        guard await ensureAuthorization(), requestGeneration == generation else { return }
+        notificationCenter.removeDeliveredNotifications(withIdentifiers: [setupNotificationId])
+        notificationCenter.removePendingNotificationRequests(withIdentifiers: [setupNotificationId])
 
         let content = UNMutableNotificationContent()
-        content.title = "Session Ready!"
-        content.body = "\(gameTitle) is ready to stream. Tap to play."
+        content.title = String(localized: "Ready to Play")
+        content.body = String(localized: "\(gameTitle) is ready.")
         content.sound = .default
         content.interruptionLevel = .active
         let request = UNNotificationRequest(identifier: readyNotificationId, content: content, trigger: nil)
@@ -47,13 +51,12 @@ actor NotificationManager {
     }
 
     func sendQueueSetupNotification(gameTitle: String) async {
-        guard await ensureAuthorization() else { return }
+        let requestGeneration = generation
+        guard await ensureAuthorization(), requestGeneration == generation else { return }
 
         let content = UNMutableNotificationContent()
-        // "Seat allocated" is NVIDIA's internal vocabulary for its own allocator, not something a
-        // player asked about. What they want to know is how much longer, so say that instead.
-        content.title = "Almost ready!"
-        content.body = "\(gameTitle) is starting up — we'll let you know the moment it's ready."
+        content.title = String(localized: "Getting Ready")
+        content.body = String(localized: "\(gameTitle) is starting.")
         content.sound = .default
         content.interruptionLevel = .active
         let request = UNNotificationRequest(identifier: setupNotificationId, content: content, trigger: nil)
@@ -65,6 +68,7 @@ actor NotificationManager {
     }
 
     func cancelSessionNotifications() {
+        generation = UUID()
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [readyNotificationId, setupNotificationId])
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [readyNotificationId, setupNotificationId])
     }

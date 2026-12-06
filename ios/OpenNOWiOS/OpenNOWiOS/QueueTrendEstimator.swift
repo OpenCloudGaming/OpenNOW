@@ -45,15 +45,16 @@ struct QueueTrendEstimator: Equatable {
 
         var label: String {
             if lowMinutes > 60 {
-                return "over an hour left"
+                return String(localized: "over an hour left")
             }
             if lowMinutes == highMinutes {
-                return lowMinutes <= 1 ? "about a minute left" : "about \(lowMinutes) minutes left"
+                return lowMinutes <= 1 ? String(localized: "about a minute left")
+                    : String(localized: "about \(lowMinutes) minutes left")
             }
             if highMinutes > 60 {
-                return "about \(lowMinutes)–60+ minutes left"
+                return String(localized: "about \(lowMinutes)–60+ minutes left")
             }
-            return "about \(lowMinutes)–\(highMinutes) minutes left"
+            return String(localized: "about \(lowMinutes)–\(highMinutes) minutes left")
         }
     }
 
@@ -65,10 +66,12 @@ struct QueueTrendEstimator: Equatable {
     /// exactly the signal the stall detector needs.
     mutating func record(position: Int, at time: Date = Date()) {
         guard position >= 0, time.timeIntervalSinceReferenceDate.isFinite else { return }
-        if let last = samples.last, time <= last.time { return }
-        if let last = samples.last, last.position == position, time.timeIntervalSince(last.time) < 5 {
+        if let last = samples.last {
+            // Use the older elapsed-time API to avoid the iOS 27.2 Date comparison symbol.
+            let elapsed = time.timeIntervalSince(last.time)
+            guard elapsed > 0 else { return }
             // Poll cadence can be faster than the queue changes. Collapse the noise.
-            return
+            if last.position == position, elapsed < 5 { return }
         }
         samples.append(Sample(time: time, position: position))
         prune(now: time)
@@ -128,12 +131,11 @@ struct QueueTrendEstimator: Equatable {
         case .unknown:
             return nil
         case .holding:
-            return "Queue is holding"
+            return String(localized: "Queue is holding")
         case .slipped:
-            return "Position moved back — wait estimate unavailable"
+            return String(localized: "Queue moved back")
         case .moving:
-            guard let estimate = estimate(now: now) else { return "Moving" }
-            return "Moving — \(estimate.label)"
+            return estimate(now: now)?.label
         }
     }
 

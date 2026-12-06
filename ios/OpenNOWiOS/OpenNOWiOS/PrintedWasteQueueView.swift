@@ -173,7 +173,6 @@ func printedWasteRegionalURL(zoneId: String, title: String?, regions: [StreamReg
 
 struct PrintedWasteQueueView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openNowAccent) private var accent
     @EnvironmentObject private var store: OpenNOWStore
 
@@ -197,14 +196,6 @@ struct PrintedWasteQueueView: View {
         case auto
         case closest
         case manual
-
-        var title: String {
-            switch self {
-            case .auto: return "Automatic"
-            case .closest: return "Closest"
-            case .manual: return "Manual"
-            }
-        }
     }
 
     private var isTestingPings: Bool {
@@ -310,9 +301,16 @@ struct PrintedWasteQueueView: View {
             .navigationTitle("Server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         dismiss()
+                    }
+                }
+                if !isLoading, fetchError == nil, !zones.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Launch", action: confirmSelection)
+                            .tint(accent.color)
+                            .disabled(selectedZoneUrl == nil)
                     }
                 }
             }
@@ -390,19 +388,15 @@ struct PrintedWasteQueueView: View {
         let recommended = autoZone
         return List {
             Section {
-                launchSummary
-                    .padding(.vertical, 4)
-            } footer: {
-                Text("Estimates by PrintedWaste")
-            }
-            Section {
-                if dynamicTypeSize.isAccessibilitySize {
-                    routingPicker.pickerStyle(.menu)
-                } else {
-                    routingPicker.pickerStyle(.segmented)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets())
+                routingPicker
+                if let selected {
+                    LabeledContent("Selected Server", value: selected.title)
                 }
+                providerDefaultButton
+            } header: {
+                Text(game.title).textCase(nil)
+            } footer: {
+                routingStatus(selected: selected)
             }
             ForEach(regionGroups, id: \.region) { group in
                 locationGroup(group, selected: selected, recommended: recommended)
@@ -410,15 +404,15 @@ struct PrintedWasteQueueView: View {
         }
         .listStyle(.insetGrouped)
         .refreshable { await loadZones() }
-        .safeAreaInset(edge: .bottom, spacing: 0) { launchFooter }
     }
 
     private var routingPicker: some View {
         Picker("Routing", selection: $routingPreference) {
-            Text(RoutingPreference.auto.title).tag(RoutingPreference.auto)
-            Text(RoutingPreference.closest.title).tag(RoutingPreference.closest)
-            Text(RoutingPreference.manual.title).tag(RoutingPreference.manual)
+            Text("Automatic").tag(RoutingPreference.auto)
+            Text("Closest").tag(RoutingPreference.closest)
+            Text("Manual").tag(RoutingPreference.manual)
         }
+        .pickerStyle(.menu)
     }
 
     private func locationGroup(
@@ -427,100 +421,55 @@ struct PrintedWasteQueueView: View {
     ) -> some View {
         Section(group.region) {
             ForEach(group.locations) { location in
+                let selectedAtLocation = selected.flatMap { location.zoneIDs.contains($0.id) ? $0 : nil }
                 Button {
                     selectedZoneId = location.primary.id
                     routingPreference = .manual
                 } label: {
                     ZoneRow(
-                        zone: selected.flatMap { location.zoneIDs.contains($0.id) ? $0 : nil } ?? location.primary,
+                        zone: selectedAtLocation ?? location.primary,
                         title: location.title, alternateCount: location.alternateCount,
                         gpuTier: location.gpuTier,
-                        isSelected: selected.map { location.zoneIDs.contains($0.id) } ?? false,
+                        isSelected: selectedAtLocation != nil,
                         isAuto: recommended.map { location.zoneIDs.contains($0.id) } ?? false
                     )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected.map { location.zoneIDs.contains($0.id) } == true ? .isSelected : [])
+                .accessibilityAddTraits(selectedAtLocation != nil ? .isSelected : [])
                 .accessibilityHint("Select this location manually")
             }
         }
     }
 
-    private var launchSummary: some View {
-        HStack(spacing: 14) {
-            GameArtworkView(game: game, iconSize: 26, fit: true)
-                .frame(width: 48, height: 72)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(game.title)
-                    .font(.headline)
-                    .lineLimit(2)
-                Text(selectedRoutingZone?.title ?? "Automatic")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                if let updatedAt = selectedRoutingZone?.lastUpdated, updatedAt.isFinite {
-                    Text("Updated \(Date(timeIntervalSince1970: updatedAt), style: .relative) ago")
-                        .font(OpenNOWFont.overline)
-                        .foregroundStyle(OpenNOWPalette.textMuted)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var launchFooter: some View {
-        VStack(spacing: 10) {
-            Divider()
-
+    private func routingStatus(selected: PrintedWasteZone?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             if isTestingPings {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
+                        .accessibilityHidden(true)
                     Text("Measuring latency")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Spacer()
                 }
             }
-
             if routingPreference == .manual,
-               let selectedPing = selectedRoutingZone?.pingMs,
+               let selectedPing = selected?.pingMs,
                let nearestPing = closestZone?.pingMs, selectedPing > nearestPing {
                 Label("Higher latency than Closest", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            Button {
-                if let updatedAt = selectedRoutingZone?.lastUpdated,
-                   !PrintedWasteQueueFreshness.isFresh(updatedAt) {
-                    Task { await loadZones() }
-                    return
-                }
-                onConfirm(selectedZoneUrl)
-                dismiss()
-            } label: {
-                HStack {
-                    Text("Launch")
-                    Image(systemName: "arrow.right")
-                }
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
+            Text("Estimates by PrintedWaste")
+            if let updatedAt = selected?.lastUpdated, updatedAt.isFinite {
+                Text("Updated \(Date(timeIntervalSince1970: updatedAt), style: .relative) ago")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(accent.color)
-            .disabled(selectedZoneUrl == nil)
-
-            providerDefaultButton
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
-        .frame(maxWidth: .infinity)
-        .bottomSheetFooterBackground()
+    }
+
+    private func confirmSelection() {
+        if let updatedAt = selectedRoutingZone?.lastUpdated,
+           !PrintedWasteQueueFreshness.isFresh(updatedAt) {
+            Task { await loadZones() }
+            return
+        }
+        onConfirm(selectedZoneUrl)
+        dismiss()
     }
 
     private func loadZones() async {
@@ -745,41 +694,35 @@ private struct ZoneRow: View {
     let isAuto: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .layoutPriority(1)
-                    if alternateCount > 0 {
-                        Text("\(alternateCount + 1) servers")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                }
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { metadata }
+                    HStack(spacing: 8) { metadata }
+                        .fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 4) { metadata }
                 }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 if dynamicTypeSize.isAccessibilitySize {
                     connectionMetrics
                 }
             }
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if !dynamicTypeSize.isAccessibilitySize {
                 connectionMetrics
                     .fixedSize(horizontal: true, vertical: false)
             }
 
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(isSelected ? accent.color : Color.secondary.opacity(0.35))
-                .accessibilityHidden(true)
+            if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(accent.color)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.vertical, 6)
         .frame(minHeight: 44)
@@ -789,12 +732,14 @@ private struct ZoneRow: View {
 
     @ViewBuilder
     private var metadata: some View {
-        statusText(zone.queuePosition >= 0 ? "Queue \(zone.queuePosition)" : "Queue unavailable",
-                   color: zone.queuePosition >= 0 ? queueColor(zone.queuePosition) : .secondary)
-        if let gpuTier { statusText(gpuTier, color: .secondary) }
-        if isAuto {
-            statusText("Recommended", color: .secondary)
+        if zone.queuePosition >= 0 {
+            Text("Queue \(zone.queuePosition)")
+        } else {
+            Text("Queue unavailable")
         }
+        if let gpuTier { Text(gpuTier) }
+        if alternateCount > 0 { Text("\(alternateCount + 1) servers") }
+        if isAuto { Text("Recommended") }
     }
 
     private var connectionMetrics: some View {
@@ -802,17 +747,18 @@ private struct ZoneRow: View {
             if let wait = PrintedWasteQueuePresentation.estimatedWait(etaMs: zone.etaMs) {
                 Text("Est. \(wait)")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .accessibilityLabel("Estimated wait \(wait)")
             } else {
                 Text("Wait unavailable")
-                    .font(OpenNOWFont.rowFootnote)
-                    .foregroundStyle(OpenNOWPalette.textMuted)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
-            pingBadge
+            latency
         }
     }
 
-    private var pingBadge: some View {
+    private var latency: some View {
         HStack(spacing: 3) {
             // Colour is never the only signal.
             if let level = pingLevel, level != .good, let glyph = level.glyph {
@@ -828,33 +774,12 @@ private struct ZoneRow: View {
                 }
             }
         }
-        .font(.caption.weight(.semibold))
-        .lineLimit(1)
-        .minimumScaleFactor(0.85)
-        .foregroundStyle(pingBadgeColor)
+        .font(.footnote)
+        .foregroundStyle(pingLevel?.tint ?? .secondary)
     }
 
     private var pingLevel: StreamQualityLevel? {
         zone.pingMs.map(StreamQuality.serverPing)
-    }
-
-    /// Reads from the same ladder the in-stream HUD and the session report use. A latency the
-    /// picker calls fine must not be one the HUD calls poor thirty seconds later.
-    private var pingBadgeColor: Color {
-        guard let level = pingLevel else { return .secondary }
-        return level.tint ?? OpenNOWPalette.textPrimary
-    }
-
-    private func statusText(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-    }
-
-    private func queueColor(_ queue: Int) -> Color {
-        if queue <= 15 { return OpenNOWPalette.textPrimary }
-        if queue <= 40 { return OpenNOWPalette.statusFair }
-        return OpenNOWPalette.statusPoor
     }
 
 }
@@ -884,7 +809,7 @@ private struct PrintedWasteLaunchSheetModifier: ViewModifier {
                 store.scheduleLaunch(game: request.game, zoneUrl: nil, launchOption: request.launchOption)
                 pendingLaunchRequest = nil
             }
-            .opennowBottomSheet(item: sheetBinding, heightFraction: 0.86, maxHeight: 720) { request in
+            .sheet(item: sheetBinding) { request in
                 PrintedWasteQueueView(game: request.game) { selectedZoneUrl in
                     store.scheduleLaunch(game: request.game, zoneUrl: selectedZoneUrl, launchOption: request.launchOption)
                 }

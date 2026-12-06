@@ -170,12 +170,18 @@ struct QueueActivityPresentation {
     var accessibilityValue: String {
         if isStale { return "Status out of date. Open OpenNOW to check your session." }
         let status = queuePosition.map { "Queue position \($0)" } ?? phaseLabel
-        guard let progress, !canResume else { return "\(status). \(detail)" }
+        let description = detail.isEmpty ? status : "\(status). \(detail)"
+        guard let progress, !canResume else { return description }
         let progressLabel = state.phase == .queued ? "Measured queue movement" : "Setup progress"
-        return "\(status). \(detail). \(progressLabel): \(progress.formatted(.percent.precision(.fractionLength(0))))"
+        return "\(description). \(progressLabel): \(progress.formatted(.percent.precision(.fractionLength(0))))"
     }
 
-    var destination: URL? {
-        URL(string: isStale ? "opennow://" : "opennow://resume")
+    func destination(sessionId: String) -> URL? {
+        guard !isStale else { return URL(string: "opennow://") }
+        var components = URLComponents()
+        components.scheme = "opennow"
+        components.host = "resume"
+        components.queryItems = [URLQueryItem(name: "session", value: sessionId)]
+        return components.url
     }
 }

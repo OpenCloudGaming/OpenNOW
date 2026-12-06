@@ -1,6 +1,6 @@
 # OpenNOW iOS
 
-Native iPhone/iPad GeForce NOW client with hardware decoding, HDR and 4:4:4 streaming, MetalFX spatial upscaling, controller/touch input, pointer capture, picture in picture and per-game stream profiles. Frame generation is removed.
+Native iPhone/iPad GeForce NOW client with hardware decoding, HDR and 4:4:4 streaming, MetalFX spatial upscaling, controller/touch input, pointer capture, picture in picture and per-game stream profiles. In **Settings → Stream → DLSS Overrides**, eligible accounts can configure Super Resolution, Frame Generation, and Ray Reconstruction for new cloud sessions.
 
 ## Metal rendering
 

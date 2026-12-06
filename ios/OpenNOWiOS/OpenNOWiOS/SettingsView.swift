@@ -33,7 +33,7 @@ private enum SettingsCategory: String, CaseIterable, Hashable, Identifiable {
 
     var summary: String {
         switch self {
-        case .general: return "Privacy, welcome tour, and app data"
+        case .general: return "Game language, privacy, and app data"
         case .stream: return "Resolution, codec, HDR, region"
         case .input: return "Mouse, keyboard, touch, controller"
         case .interface: return "Appearance, catalog, stats, and sessions"
@@ -45,8 +45,8 @@ private enum SettingsCategory: String, CaseIterable, Hashable, Identifiable {
 
     var pages: [SettingsPage] {
         switch self {
-        case .general: return [.privacy, .appData]
-        case .stream: return [.streamQuality, .video, .connection]
+        case .general: return [.gameLanguage, .privacy, .appData]
+        case .stream: return [.streamQuality, .dlssOverrides, .video, .connection]
         case .input: return [.keyboard, .pointer, .nativeTouch, .touchController, .controller]
         case .interface: return [.appearance, .catalog, .stats, .streamControls, .sessions]
         case .advanced: return [.experimental, .diagnostics]
@@ -106,10 +106,44 @@ private enum SettingsCategory: String, CaseIterable, Hashable, Identifiable {
     }
 }
 
+private enum SettingsDestination: Hashable {
+    case category(SettingsCategory)
+    case page(SettingsPage)
+    case controllerShortcuts
+    case privacyPolicy
+    case codecs
+    case networkLog
+}
+
+private enum SettingsBulkClear {
+    case defaultLaunchers, favorites
+
+    var prompt: LocalizedStringKey {
+        switch self {
+        case .defaultLaunchers: return "Clear all default launchers?"
+        case .favorites: return "Clear all favorites?"
+        }
+    }
+
+    var actionTitle: LocalizedStringKey {
+        switch self {
+        case .defaultLaunchers: return "Clear Default Launchers"
+        case .favorites: return "Clear Favorites"
+        }
+    }
+}
+
+private enum SettingsProxyEdit: String, Identifiable {
+    case enable, edit
+
+    var id: Self { self }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var store: OpenNOWStore
     @AppStorage("OpenNOW.iOS.setupCompletedVersion") private var setupCompletedVersion = 0
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     // Use the same type-erased path storage as the surrounding tab/split-view
     // navigation. A typed array can trap when SwiftUI compares column paths.
     @State private var path = NavigationPath()
@@ -119,12 +153,14 @@ struct SettingsView: View {
     @State private var showingResetAppConfirmation = false
     @State private var showingSignOutAllConfirmation = false
     @State private var showingTouchLayoutResetConfirmation = false
-    @State private var showingSessionProxyWarning = false
     @State private var showingAddAccountProvider = false
+    @State private var providerForSignIn: LoginProvider?
+    @State private var bulkClear: SettingsBulkClear?
+    @State private var proxyEdit: SettingsProxyEdit?
     @State private var connectorPendingDisconnect: AccountConnector?
     #if os(iOS)
     @State private var selectedCatalogWallpaperItem: PhotosPickerItem?
-    @State private var catalogWallpaperImportInProgress = false
+    @State private var activeWallpaperImportID: UUID?
     @State private var catalogWallpaperImportError: String?
     @State private var diagnosticsDocument = DiagnosticsTextDocument(text: "")
     @State private var diagnosticsExportInProgress = false
@@ -151,6 +187,7 @@ struct SettingsView: View {
         NavigationStack(path: $path) {
             List {
                 accountLandingSection
+                if !isSearching { quickSettingsSection }
                 settingsCategorySection
             }
             .overlay {
@@ -162,28 +199,14 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .searchable(text: $searchText, prompt: "Search settings")
-            .onChangeCompat(of: store.pendingSettingsRoute) { route in
-                guard let route else { return }
-                // Search filters the category list, so an inbound route has to clear it or the
-                // destination the caller asked for may not be reachable.
-                searchText = ""
-                path = NavigationPath([SettingsCategory(route)])
-                store.pendingSettingsRoute = nil
-            }
-            .navigationDestination(for: SettingsCategory.self) { category in
-                Form {
-                    settingsDetailContent(for: category)
-                }
-                .navigationTitle(category.title)
-                .navigationBarTitleDisplayMode(.inline)
-            }
-            .navigationDestination(for: SettingsPage.self) { page in
-                Form {
-                    settingsPageContent(for: page)
-                }
-                .navigationTitle(page.title)
-                .navigationBarTitleDisplayMode(.inline)
-            }
+            .navigationDestination(for: SettingsDestination.self, destination: settingsDestination)
+        }
+        .task(id: store.pendingSettingsRoute) { @MainActor in
+            // A sidebar selection can create this view after the route was already set.
+            guard let route = store.pendingSettingsRoute, !Task.isCancelled else { return }
+            searchText = ""
+            path = NavigationPath([SettingsDestination.category(SettingsCategory(route))])
+            store.pendingSettingsRoute = nil
         }
         .confirmationDialog("Reset settings?", isPresented: $showingResetConfirmation, titleVisibility: .visible) {
             Button("Reset Settings", role: .destructive) {
@@ -198,7 +221,18 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This clears local settings, saved accounts, launch choices, favorites, session state, and cached images on this device.")
+            Text("Removes saved accounts, settings, favorites, launch choices, session data, and cached images from this device.")
+        }
+        .confirmationDialog(bulkClear?.prompt ?? "Clear saved choices?", isPresented: Binding(
+            get: { bulkClear != nil }, set: { if !$0 { bulkClear = nil } }
+        ), titleVisibility: .visible, presenting: bulkClear) { action in
+            Button(action.actionTitle, role: .destructive) {
+                switch action {
+                case .defaultLaunchers: store.clearDefaultGameVariants()
+                case .favorites: store.clearFavorites()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Sign out all accounts?", isPresented: $showingSignOutAllConfirmation, titleVisibility: .visible) {
             Button("Sign Out All Accounts", role: .destructive) {
@@ -206,15 +240,13 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes every saved GeForce NOW account from this device.")
+            Text("Removes all saved GeForce NOW accounts from this device.")
         }
-        .sheet(isPresented: $showingAddAccountProvider) {
+        .sheet(isPresented: $showingAddAccountProvider, onDismiss: signInToAdditionalAccount) {
             ProviderChooserSheet(
                 selectedProviderId: store.settings.selectedProviderIdpId,
-                onContinue: { provider in
-                    store.selectProvider(provider)
-                    Task { await store.signIn(forceAccountSelection: true) }
-                }
+                confirmationTitle: "Continue",
+                onContinue: { providerForSignIn = $0 }
             )
             .environmentObject(store)
         }
@@ -238,7 +270,7 @@ struct SettingsView: View {
                 connectorPendingDisconnect = nil
             }
         } message: { _ in
-            Text("This removes the linked account from GeForce NOW. You can connect it again later.")
+            Text("Unlinks this account from GeForce NOW. You can reconnect it later.")
         }
         .confirmationDialog("Reset default touch layout?", isPresented: $showingTouchLayoutResetConfirmation, titleVisibility: .visible) {
             Button("Reset Layout", role: .destructive) {
@@ -246,26 +278,22 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This restores default sizes, opacity, positions, and padding. Game-specific layouts and touch input choices are kept.")
+            Text("Restores sizes, opacity, padding, and positions in the default layout.")
         }
-        .confirmationDialog("Enable session proxy?", isPresented: $showingSessionProxyWarning, titleVisibility: .visible) {
-            Button("Enable Proxy") { store.settings.sessionProxyEnabled = true }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Use only a proxy you trust. It handles session requests and may receive sensitive account information. An incorrect address can prevent games from starting.")
+        .sheet(item: $proxyEdit) { mode in
+            SettingsProxyEditor(mode: mode, address: store.settings.sessionProxyUrl) { address in
+                var updated = store.settings
+                updated.sessionProxyUrl = address
+                updated.sessionProxyEnabled = true
+                store.settings = updated
+            }
         }
         .onChangeCompat(of: store.settings) { _ in
-            store.persistSettings()
+            store.scheduleSettingsSave()
         }
+        .onDisappear { store.flushPendingSettingsSave() }
         .onChangeCompat(of: store.settings.queueLiveActivitiesEnabled) { _ in
             store.refreshTrackedSessionSurface()
-        }
-        .onAppear {
-            enforceAvailableResolution()
-            enforceAvailableFPS()
-            enforceAvailableHDR()
-            enforceAvailableCodec()
-            applyMetalFXQualityPreset()
         }
         .onChangeCompat(of: store.settings.preferredAspectRatio) { _ in
             enforceAvailableResolution()
@@ -277,15 +305,18 @@ struct SettingsView: View {
         .onChangeCompat(of: store.settings.streamerPreferences.stretchStreamToFill) { _ in
             applyMetalFXQualityPreset()
         }
-        .onChangeCompat(of: currentMembershipTier ?? "") { _ in
-            enforceAvailableResolution()
-            enforceAvailableFPS()
-            enforceAvailableHDR()
-            applyMetalFXQualityPreset()
+        #if os(iOS)
+        .onChangeCompat(of: store.settings.catalogWallpaperEnabled) { enabled in
+            if !enabled {
+                selectedCatalogWallpaperItem = nil
+                activeWallpaperImportID = nil
+                catalogWallpaperImportError = nil
+            }
         }
-        .task {
-            await store.refreshAccountConnectors()
+        .task(id: selectedCatalogWallpaperItem) {
+            if let item = selectedCatalogWallpaperItem { await importCatalogWallpaper(item) }
         }
+        #endif
         // Presented from the stack root so both entry points — About and Advanced — reach it.
         .sheet(item: $bugReportDeck) { deck in
             BugReportView(deck: deck) { draft in
@@ -295,11 +326,59 @@ struct SettingsView: View {
         }
     }
 
+    private func signInToAdditionalAccount() {
+        guard let provider = providerForSignIn else { return }
+        providerForSignIn = nil
+        Task { await store.signIn(forceAccountSelection: true, provider: provider) }
+    }
+
+    @ViewBuilder
+    private func settingsDestination(_ destination: SettingsDestination) -> some View {
+        switch destination {
+        case .category(let category):
+            Form {
+                settingsDetailContent(for: category)
+            }
+            .navigationTitle(category.title)
+            .navigationBarTitleDisplayMode(.inline)
+        case .page(let page):
+            Form {
+                settingsPageContent(for: page)
+            }
+            .navigationTitle(page.title)
+            .navigationBarTitleDisplayMode(.inline)
+        case .controllerShortcuts:
+            #if os(iOS)
+            NativeStreamControllerShortcutsView(settings: $store.settings)
+            #endif
+        case .privacyPolicy:
+            OpenNOWPrivacyPolicyView()
+        case .codecs:
+            CodecDiagnosticsView()
+        case .networkLog:
+            DebugLogView()
+        }
+    }
+
+    private var quickSettingsSection: some View {
+        Section("Quick Settings") {
+            quickSettingsLink(.streamQuality, symbol: "speedometer")
+            quickSettingsLink(.video, symbol: "display")
+            quickSettingsLink(.nativeTouch, symbol: "hand.tap")
+        }
+    }
+
+    private func quickSettingsLink(_ page: SettingsPage, symbol: String) -> some View {
+        NavigationLink(value: SettingsDestination.page(page)) {
+            Label(page.title, systemImage: symbol)
+        }
+    }
+
     @ViewBuilder
     private var accountLandingSection: some View {
         if accountLandingVisible {
             Section {
-                NavigationLink(value: SettingsCategory.account) {
+                NavigationLink(value: SettingsDestination.category(.account)) {
                     HStack(spacing: 14) {
                         SettingsAccountAvatar(
                             initial: accountLandingInitial,
@@ -330,13 +409,13 @@ struct SettingsView: View {
                     settingsPageLink(page)
                 }
                 if SettingsCategory.about.matches(searchText) {
-                    NavigationLink(value: SettingsCategory.about) {
+                    NavigationLink(value: SettingsDestination.category(.about)) {
                         SettingsCategoryLabel(category: .about)
                     }
                 }
             } else {
                 ForEach(landingCategories) { category in
-                    NavigationLink(value: category) {
+                    NavigationLink(value: SettingsDestination.category(category)) {
                         SettingsCategoryLabel(category: category)
                     }
                 }
@@ -353,7 +432,7 @@ struct SettingsView: View {
     }
 
     private func settingsPageLink(_ page: SettingsPage) -> some View {
-        NavigationLink(value: page) {
+        NavigationLink(value: SettingsDestination.page(page)) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(page.title)
                     .font(.body.weight(.medium))
@@ -384,6 +463,7 @@ struct SettingsView: View {
             playTimeSection
             storageAddonSection
             accountConnectorsSection
+                .task(id: store.user?.userId) { await store.refreshAccountConnectors() }
         case .about:
             aboutSection
             thanksSection
@@ -395,6 +475,21 @@ struct SettingsView: View {
     @ViewBuilder
     private func settingsPageContent(for page: SettingsPage) -> some View {
         switch page {
+        case .gameLanguage:
+            Section {
+                Picker("Game Language", selection: Binding(
+                    get: { StreamSettingsResolver.normalizedGameLanguage(store.settings.gameLanguage) },
+                    set: { store.settings.gameLanguage = $0 }
+                )) {
+                    ForEach(StreamSettingsResolver.gameLanguageOptions, id: \.value) { option in
+                        Text(option.label).tag(option.value)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } footer: {
+                Text("Applies to new sessions in supported games.")
+            }
         case .privacy:
             privacySection
         case .appData:
@@ -402,6 +497,12 @@ struct SettingsView: View {
             inputTutorialSection
         case .streamQuality:
             streamQualitySection
+        case .dlssOverrides:
+            DLSSOverridesSettings(
+                overrides: $store.settings.dlssOverrides,
+                entitlements: store.subscription?.dlssOverrideEntitlements,
+                signedIn: store.user != nil
+            )
         case .video:
             streamVideoSection
         case .connection:
@@ -424,7 +525,7 @@ struct SettingsView: View {
         case .catalog:
             interfaceCatalogSection
         case .stats:
-            interfaceStatsSection
+            streamOverlaySettings
         case .streamControls:
             interfaceStreamControlsSection
         case .sessions:
@@ -455,7 +556,7 @@ struct SettingsView: View {
         } header: {
             Text("Saved Accounts")
         } footer: {
-            Text("Switching accounts updates launches, library sync, cloud storage, and store connections.")
+            Text("Switch accounts to use a different library, storage, and store connections.")
         }
     }
 
@@ -474,17 +575,11 @@ struct SettingsView: View {
                 if store.isAuthenticating {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text("Waiting for NVIDIA")
+                        Text(store.authenticationPhase ?? String(localized: "Signing In"))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
-            }
-
-            if store.isAuthenticating {
-                Text("Take your time completing sign-in. OpenNOW will wait up to five minutes for NVIDIA to return to the app.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
 
             if let error = store.authError ?? store.accountError, !error.isEmpty {
@@ -514,16 +609,19 @@ struct SettingsView: View {
     private var storageAddonSection: some View {
         Section("Cloud Storage") {
             if let storage = store.subscription?.storageAddon {
-                if let size = storage.sizeGb {
+                let size = displayableAccountAmount(storage.sizeGb)
+                let used = displayableAccountAmount(storage.usedGb)
+                if let size {
                     LabeledContent("Total", value: formatStorageGb(size))
                 }
-                if let used = storage.usedGb {
+                if let used {
                     LabeledContent("Used", value: formatStorageGb(used))
                 }
-                if let size = storage.sizeGb, let used = storage.usedGb {
+                if let size, let used {
                     LabeledContent("Available", value: formatStorageGb(max(size - used, 0)))
                 }
-                if let usage = storage.usageFraction {
+                if let size, let used, size > 0 {
+                    let usage = min(used / size, 1)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("Storage usage")
@@ -538,11 +636,11 @@ struct SettingsView: View {
                 if let region = storage.regionName, !region.isEmpty {
                     LabeledContent("Location", value: region)
                 }
-                Text("Storage purchases and changes are managed outside OpenNOW in your GeForce NOW account.")
+                Text("Manage storage in your GeForce NOW account.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                Text("No persistent storage add-on is active for this account.")
+                Text("No cloud storage add-on.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -552,12 +650,14 @@ struct SettingsView: View {
         Section("Play Time") {
             LabeledContent("Membership", value: currentMembershipTier ?? "Unknown")
             LabeledContent("Session Limit", value: sessionLimitDescription)
-            if let subscription = store.subscription, subscription.totalHours > 0 {
-                LabeledContent("Monthly Allowance", value: hoursLabel(subscription.totalHours))
-                LabeledContent("Monthly Remaining", value: hoursLabel(subscription.remainingHours))
+            if let subscription = store.subscription,
+               let total = displayableAccountAmount(subscription.totalHours), total > 0,
+               let remaining = displayableAccountAmount(subscription.remainingHours) {
+                LabeledContent("Monthly Allowance", value: hoursLabel(total))
+                LabeledContent("Monthly Remaining", value: hoursLabel(remaining))
                 ProgressView(
-                    value: min(max(subscription.totalHours - subscription.remainingHours, 0), subscription.totalHours),
-                    total: subscription.totalHours
+                    value: max(total - remaining, 0),
+                    total: total
                 )
             }
             if let startedAt = store.activeSession?.startedAt {
@@ -573,7 +673,8 @@ struct SettingsView: View {
     }
 
     private var accountConnectorsSection: some View {
-        Section("Game Store Connections") {
+        let isBusy = store.loadingAccountConnectors || store.connectorActionStore != nil
+        return Section("Game Store Connections") {
             if store.loadingAccountConnectors && store.accountConnectors.isEmpty {
                 HStack {
                     ProgressView()
@@ -584,7 +685,7 @@ struct SettingsView: View {
                     "No Connections Found",
                     systemImage: "link.badge.plus"
                 ) {
-                    Text("Refresh to load supported store connections for this account.")
+                    Text("Refresh to check for supported stores.")
                 }
                 .frame(maxWidth: .infinity)
             } else {
@@ -613,6 +714,8 @@ struct SettingsView: View {
                                 connectorPendingDisconnect = connector
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isBusy)
+                            .accessibilityLabel("Disconnect \(connector.label)")
                         } else if connector.supported {
                             Button("Connect") {
                                 Task {
@@ -622,6 +725,8 @@ struct SettingsView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(isBusy)
+                            .accessibilityLabel("Connect \(connector.label)")
                         }
                     }
                     .padding(.vertical, 3)
@@ -633,7 +738,7 @@ struct SettingsView: View {
             } label: {
                 Label(store.loadingAccountConnectors ? "Refreshing" : "Refresh Connections", systemImage: "arrow.clockwise")
             }
-            .disabled(store.loadingAccountConnectors)
+            .disabled(isBusy)
 
             Link(destination: store.accountHelpURL) {
                 Label("Account Help", systemImage: "questionmark.circle")
@@ -659,16 +764,34 @@ struct SettingsView: View {
 
             Picker("Resolution", selection: streamResolutionBinding) {
                 Text("Auto").tag("Auto")
-                ForEach(StreamSettingsResolver.choices(forAspectRatio: store.settings.preferredAspectRatio)) { choice in
+                let choices = StreamSettingsResolver.choices(forAspectRatio: store.settings.preferredAspectRatio)
+                let savedResolution = store.settings.preferredResolution
+                if savedResolution != "Auto", !choices.contains(where: { $0.value == savedResolution }) {
+                    let available = isSavedResolutionAvailable(savedResolution)
+                    let label = available || dynamicTypeSize.isAccessibilitySize ? savedResolution : "\(savedResolution) · Unavailable"
+                    Text(label)
+                        .tag(savedResolution)
+                        .disabled(!available)
+                }
+                ForEach(choices) { choice in
                     let available = resolutionAvailable(choice)
-                    Text(resolutionLabel(for: choice, available: available))
+                    let plan = available || dynamicTypeSize.isAccessibilitySize ? nil : choice.requiredPlan.label
+                    Text(plan.map { "\(choice.label) · \($0)" } ?? choice.label)
                         .foregroundStyle(available ? .primary : .secondary)
                         .tag(choice.value)
                         .disabled(!available)
                 }
             }
-
+            if dynamicTypeSize.isAccessibilitySize, let note = savedResolutionAvailabilityNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
+            }
             Picker("Frame Rate", selection: customStreamBinding(\.preferredFPS)) {
+                if !fpsValues.contains(store.settings.preferredFPS) {
+                    let requiresUltimate = store.settings.preferredFPS > 60 && (fpsValues.last ?? 60) == 60
+                    Text(requiresUltimate ? "\(store.settings.preferredFPS) fps · Ultimate" : "\(store.settings.preferredFPS) fps · Saved")
+                        .tag(store.settings.preferredFPS)
+                        .disabled(true)
+                }
                 ForEach(fpsValues, id: \.self) { Text("\($0) fps").tag($0) }
             }
 
@@ -677,105 +800,99 @@ struct SettingsView: View {
             }
 
             Picker("Max Bitrate", selection: customStreamBinding(\.maxBitrateMbps)) {
-                ForEach(StreamSettingsResolver.bitrateOptionsMbps, id: \.self) { bitrate in
+                ForEach(bitrateChoices, id: \.self) { bitrate in
                     Text(bitrateLabel(for: bitrate)).tag(bitrate)
                 }
             }
 
             Toggle("Stretch to Fill", isOn: $store.settings.streamerPreferences.stretchStreamToFill)
-        } header: {
-            Text("Quality")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(store.settings.streamPreset.detail)
-                Text("Streaming at \(headerSummary) uses about \(dataUsageEstimate).")
-                Text("Resolutions above your plan stay visible but cannot be selected.")
-            }
+            Text("Up to about \(dataUsageEstimate) for video.")
         }
     }
 
     private var streamVideoSection: some View {
-        Section {
-            Picker("Codec", selection: codecSelectionBinding) {
-                ForEach(codecValues, id: \.self) { Text($0).tag($0) }
-            }
-
-            Picker("Color", selection: streamColorBinding) {
-                ForEach([StreamColorQuality.eightBit420, .tenBit420, .tenBit444]) { color in
-                    Text(color.label + (color == .tenBit444 ? " (Experimental)" : "")).tag(color.rawValue)
-                        .disabled(color == .tenBit444 && !store.settings.experimentalNativeNVSTEnabled)
+        Group {
+            Section {
+                Picker("Codec", selection: codecSelectionBinding) {
+                    if !codecValues.contains(store.settings.preferredCodec) {
+                        Text("\(store.settings.preferredCodec) · Unavailable")
+                            .tag(store.settings.preferredCodec)
+                            .disabled(true)
+                    }
+                    ForEach(codecValues, id: \.self) { Text($0).tag($0) }
                 }
-            }
 
-            Toggle("HDR", isOn: streamHDRBinding)
-                .disabled(!hdrAvailable)
-
-            Text("Selecting 8-bit turns HDR off. Color and HDR changes apply to a new session; resuming keeps the host's existing format.")
-                .font(.footnote).foregroundStyle(.secondary)
-
-            if store.settings.experimentalNativeNVSTEnabled || store.settings.preferredColorQuality == StreamColorQuality.tenBit444.rawValue {
-                Text("4:4:4 uses H.265 and the native receiver. Enable HDR separately. The host and device must support 10-bit 4:4:4; unsupported or downgraded streams report an error. The Color status shows the received output.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if NativeStreamVideoCodec.normalized(store.settings.preferredCodec) == .h264 {
-                Text("H.264 streams use 8-bit SDR. Select H.265 or AV1 for 10-bit HDR.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            Toggle("Metal 4 Rendering", isOn: $store.settings.metal4Enabled)
-            Text("Opt in to Metal 4 on supported devices running iOS 26 or later. Off uses compatible Metal rendering; HDR and MetalFX remain available.")
-                .font(.footnote).foregroundStyle(.secondary)
-
-            Toggle("MetalFX Upscaling", isOn: $store.settings.metalFXUpscalingEnabled)
-            if store.settings.metalFXUpscalingEnabled {
-                Picker("MetalFX Quality", selection: metalFXQualityBinding) {
-                    ForEach(MetalFXQualityPreset.allCases) { preset in
-                        Text(metalFXPresetLabel(preset)).tag(preset)
-                            .disabled(preset != .manual && metalFXChoice(preset) == nil)
+                Picker("Color", selection: streamColorBinding) {
+                    ForEach([StreamColorQuality.eightBit420, .tenBit420, .tenBit444]) { color in
+                        Text(color.label).tag(color.rawValue)
+                            .disabled(color == .tenBit444 && !store.settings.experimentalNativeNVSTEnabled)
                     }
                 }
-                Text(metalFXResolutionSummary)
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Text("Quality preserves more detail; Balanced and Performance request smaller streams to reduce decode work. Presets select the nearest eligible resolution available on your plan. Resolution changes apply to a fresh session. Manual keeps your selected resolution. HDR, codec and FPS stay unchanged.")
-                .font(.footnote).foregroundStyle(.secondary)
-            Toggle("Stream Sharpening", isOn: $store.settings.streamSharpeningEnabled)
 
-            if store.settings.streamSharpeningEnabled {
-                VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent(
-                        "Sharpness",
-                        value: "\(Int((store.settings.streamSharpeningAmount * 100).rounded()))%"
-                    )
-                    .monospacedDigit()
-                    Slider(value: $store.settings.streamSharpeningAmount, in: 0...1, step: 0.05)
-                        .accessibilityLabel("Sharpness amount")
-                        .accessibilityValue("\(Int((store.settings.streamSharpeningAmount * 100).rounded())) percent")
+                Toggle("HDR", isOn: streamHDRBinding)
+                    .disabled(!hdrAvailable && !store.settings.hdrEnabled)
+            } header: {
+                Text("Format")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !hdrAvailable {
+                        Text(hdrUnavailableReason)
+                    }
+                    if NativeStreamVideoCodec.normalized(store.settings.preferredCodec) == .h264 {
+                        Text("H.264 uses 8-bit SDR.")
+                    }
+                    if hdrAvailable || store.settings.hdrEnabled {
+                        Text("8-bit turns HDR off. Changes require a new session.")
+                    } else {
+                        Text("Format changes apply to new sessions.")
+                    }
+                    if store.settings.experimentalNativeNVSTEnabled || store.settings.preferredColorQuality == StreamColorQuality.tenBit444.rawValue {
+                        Text("Experimental 4:4:4 needs H.265, Native NVST, and host and device support.")
+                    } else {
+                        Text("4:4:4 requires Native NVST.")
+                    }
                 }
             }
 
-            HStack {
-                Text("Video Decoder")
-                Spacer()
-                Text("Native").foregroundStyle(.secondary)
-            }
-        } header: {
-            Text("Video")
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                if !hdrAvailable {
-                    Text(hdrUnavailableReason)
+            Section {
+                Toggle("Metal 4 Rendering", isOn: $store.settings.metal4Enabled)
+                Toggle("MetalFX Upscaling", isOn: $store.settings.metalFXUpscalingEnabled)
+                if store.settings.metalFXUpscalingEnabled {
+                    Picker("MetalFX Quality", selection: metalFXQualityBinding) {
+                        ForEach(MetalFXQualityPreset.allCases) { preset in
+                            let resolution = metalFXChoice(preset)
+                            let label = dynamicTypeSize.isAccessibilitySize ? preset.label : resolution.map { "\(preset.label) · \($0.label)" } ?? preset.label
+                            Text(label).tag(preset)
+                                .disabled(preset != .manual && resolution == nil)
+                        }
+                    }
+                    Text(metalFXResolutionSummary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                Text("Streaming uses the native decoder. Check Codec Diagnostics under Advanced for hardware codec support.")
+                Toggle("Stream Sharpening", isOn: $store.settings.streamSharpeningEnabled)
+                if store.settings.streamSharpeningEnabled {
+                    settingsSlider("Sharpness", value: $store.settings.streamSharpeningAmount,
+                                   range: 0...1, step: 0.05, format: percentLabel)
+                }
+            } header: {
+                Text("Rendering")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if store.settings.metalFXUpscalingEnabled {
+                        Text("MetalFX needs supported hardware. Presets set the resolution for new sessions.")
+                    }
+                    if store.settings.metal4Enabled {
+                        Text("Metal 4 requires iOS 26 and supported hardware.")
+                    }
+                }
             }
         }
     }
 
     private var streamConnectionSection: some View {
-        Section {
+        let proxyIsValid = SessionProxyConfiguration.parse(store.settings.sessionProxyUrl) != nil
+        return Section {
             Picker("Region", selection: $store.settings.preferredRegion) {
                 Text("Automatic").tag("")
                 if !store.settings.preferredRegion.isEmpty,
@@ -792,7 +909,7 @@ struct SettingsView: View {
             if #available(iOS 17.0, *) {
                 Toggle("Native NVST Receiver (Experimental)", isOn: $store.settings.experimentalNativeNVSTEnabled)
                 if store.settings.experimentalNativeNVSTEnabled {
-                    Text("Uses a dedicated video receiver and native timing feedback. Start or resume a session after changing this option.")
+                    Text("Applies the next time you start or resume a session.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -801,7 +918,7 @@ struct SettingsView: View {
                 get: { store.settings.sessionProxyEnabled },
                 set: { enabled in
                     if enabled {
-                        showingSessionProxyWarning = true
+                        proxyEdit = .enable
                     } else {
                         store.settings.sessionProxyEnabled = false
                     }
@@ -809,39 +926,44 @@ struct SettingsView: View {
             ))
 
             if store.settings.sessionProxyEnabled {
-                TextField("Proxy URL", text: $store.settings.sessionProxyUrl)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    .autocorrectionDisabled()
-                    .accessibilityLabel("Session proxy address")
+                Button {
+                    proxyEdit = .edit
+                } label: {
+                    Label("Edit Proxy URL", systemImage: "pencil")
+                }
+                if !proxyIsValid {
+                    Label("Enter a valid proxy URL before launching a game.", systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
             }
-        } header: {
-            Text("Connection")
         } footer: {
-            Text("A session proxy routes launch requests through a server you control. Leave it off unless you know you need it — a wrong address stops games from starting.")
+            if store.settings.sessionProxyEnabled && proxyIsValid {
+                Text("Routes launch requests through this address.")
+            }
         }
     }
 
     /// Bitrate in megabits per second converted to the number people are actually billed on.
     private var dataUsageEstimate: String {
         let profile = StreamSettingsResolver.profile(for: store.settings, membershipTier: currentMembershipTier)
-        let mbps = store.settings.maxBitrateMbps > 0
-            ? Double(store.settings.maxBitrateMbps)
-            : Double(profile.maxBitrateKbps) / 1_000
-        guard mbps > 0 else { return "an automatic amount of data" }
+        let mbps = Double(profile.maxBitrateKbps) / 1_000
         let gbPerHour = mbps * 3_600 / 8 / 1_000
         return String(format: "%.1f GB per hour", gbPerHour)
     }
 
     private var hdrUnavailableReason: String {
+        if currentMembershipTier == nil {
+            return "HDR availability appears when your membership loads."
+        }
         if !StreamSettingsResolver.isHDRAvailable(
             subscription: store.subscription,
             fallbackMembershipTier: store.user?.membershipTier
         ) {
-            return "HDR needs a Performance or Ultimate membership."
+            return "HDR needs an Ultimate membership."
         }
         if NativeStreamCodecProbe.report().capability(for: .h265)?.launchSafe != true {
-            return "HDR needs an H.265 stream, and this device cannot decode one safely."
+            return "HDR requires H.265 decoding."
         }
         return "This display cannot show HDR."
     }
@@ -857,20 +979,17 @@ struct SettingsView: View {
         } header: {
             Text("Audio")
         } footer: {
-            Text("Sets the audio preference for new sessions. You can also mute or unmute the current game from stream controls.")
+            Text("Change audio during a game from stream controls.")
         }
     }
 
     private var inputAudioKeyboardSection: some View {
         Section {
-            Picker("Keyboard Layout", selection: $store.settings.keyboardLayout) {
+            Picker("Keyboard Layout", selection: Binding(
+                get: { StreamSettingsResolver.normalizedKeyboardLayout(store.settings.keyboardLayout) },
+                set: { store.settings.keyboardLayout = $0 }
+            )) {
                 ForEach(StreamSettingsResolver.keyboardLayoutOptions, id: \.value) { option in
-                    Text(option.label).tag(option.value)
-                }
-            }
-
-            Picker("Game Language", selection: $store.settings.gameLanguage) {
-                ForEach(StreamSettingsResolver.gameLanguageOptions, id: \.value) { option in
                     Text(option.label).tag(option.value)
                 }
             }
@@ -883,7 +1002,7 @@ struct SettingsView: View {
         } header: {
             Text("Keyboard")
         } footer: {
-            Text("These defaults apply to new sessions. Paste sends your clipboard to the game as typed text. The keyboard layout has to match the one the game expects, not the one on your device. Clear in the stream keyboard selects all text in the focused game field and deletes it.")
+            Text("Match the game's keyboard layout. Paste types your clipboard into the game. Clear deletes all text in the active field.")
         }
     }
 
@@ -926,7 +1045,9 @@ struct SettingsView: View {
         } header: {
             Text("Pointer")
         } footer: {
-            Text("Controller mouse mode maps the left stick to the cursor, the right stick to scrolling, A to click and B to right-click. You can also switch it on for a single session from the stream controls.")
+            if store.settings.controllerMouseEmulation {
+                Text("Left stick moves the cursor. Right stick scrolls. A clicks and B right-clicks.")
+            }
         }
     }
 
@@ -942,8 +1063,8 @@ struct SettingsView: View {
             if StreamSettingsResolver.requiresDesktopColorProvisioning(for: store.settings) {
                 Toggle("Native Touch with 4:4:4 (Experimental)",
                        isOn: $store.settings.experimentalDesktop444TouchEnabled)
-                Text("Requests native touch with 4:4:4. Choose Always, then start a new session. Host support is unverified. If the host sends 4:2:0, turn this off and start a new session to restore 4:4:4.")
-                    .font(.caption)
+                Text("Choose Always and start a new session. If the host sends 4:2:0, turn this off and start a new session to restore 4:4:4.")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
@@ -967,7 +1088,7 @@ struct SettingsView: View {
         } header: {
             Text("Native Touch")
         } footer: {
-            Text("Automatic sends native touch only to games that advertise touchscreen support. Other games use the finger mouse or on-screen controller you enable. Always requests native touch for every game. Session provisioning can require starting a new session.")
+            Text("Automatic uses native touch in supported games. Always requests it for every game and may need a new session.")
         }
     }
 
@@ -986,7 +1107,7 @@ struct SettingsView: View {
                     Text("Virtual sticks")
                         .foregroundStyle(.secondary)
                 } else {
-                    Picker("Control layout", selection: $store.settings.touch.controlMode) {
+                    Picker("Control Layout", selection: $store.settings.touch.controlMode) {
                         ForEach(TouchControlMode.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
@@ -1004,8 +1125,8 @@ struct SettingsView: View {
                     )
                 }
                 if store.settings.touch.controllerPreset.usesIndependentControls {
-                    Text("Outlined controls with separate sticks and stick-click buttons. The center gamepad opens stream controls. Edit the layout to move each control.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("The center gamepad opens stream controls.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 if !store.settings.touch.controllerPreset.usesIndependentControls {
                     Picker("Style", selection: $store.settings.touch.style) {
@@ -1016,11 +1137,6 @@ struct SettingsView: View {
                 }
                 Picker("Joystick", selection: $store.settings.touch.joystickMode) {
                     ForEach(TouchJoystickMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                Picker("Aim Lock", selection: $store.settings.touch.aimMode) {
-                    ForEach(TouchAimMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
@@ -1083,10 +1199,10 @@ struct SettingsView: View {
             }
 
             #endif
-        } header: {
-            Text("On-Screen Controller")
         } footer: {
-            Text("Size and position controls adjust the default layout. Game-specific layouts are kept. To move individual controls while playing, choose Edit Layout in stream controls. Native touch can take priority over the on-screen controller in supported games.")
+            if store.settings.streamerPreferences.touchControllerVisible {
+                Text("These settings adjust the default layout. Use Edit Layout in a game to move individual controls. Native touch takes priority in supported games.")
+            }
         }
     }
 
@@ -1095,15 +1211,11 @@ struct SettingsView: View {
         Group {
             Section {
                 Toggle("Send Controller Input to Game", isOn: $store.settings.streamerPreferences.physicalControllerPassthrough)
-                NavigationLink {
-                    NativeStreamControllerShortcutsView(settings: $store.settings)
-                } label: {
+                NavigationLink(value: SettingsDestination.controllerShortcuts) {
                     Label("Controller Shortcuts", systemImage: "gamecontroller")
                 }
             } header: {
                 Text("Game Input")
-            } footer: {
-                Text("Controllers connect automatically. These defaults apply to new sessions. You can also change controller input from stream controls during a game.")
             }
 
             Section {
@@ -1113,7 +1225,7 @@ struct SettingsView: View {
             } header: {
                 Text("Vibration")
             } footer: {
-                Text("Set strength to 0% to turn vibration off. Phone vibration is used when the controller has no vibration support.")
+                Text("Phone vibration works with controllers that lack vibration.")
             }
 
             if store.settings.controllerTouchPromptDismissed {
@@ -1122,7 +1234,7 @@ struct SettingsView: View {
                         store.settings.controllerTouchPromptDismissed = false
                     }
                 } footer: {
-                    Text("Ask about on-screen controls in a new session when a physical controller is connected and touch controls are enabled.")
+                    Text("Ask about touch controls when a controller is connected at launch.")
                 }
             }
         }
@@ -1134,7 +1246,7 @@ struct SettingsView: View {
             Button {
                 store.setStreamTutorialCompleted(false)
             } label: {
-                Label("Replay Stream Tutorial", systemImage: "questionmark.circle")
+                Label("Show Controls Tip Again", systemImage: "questionmark.circle")
             }
             .disabled(!store.settings.streamTutorialCompleted)
         }
@@ -1211,10 +1323,10 @@ struct SettingsView: View {
 
             Toggle("Expressive Surfaces", isOn: $store.settings.expressiveUI)
             Toggle("Animated Selection", isOn: $store.settings.liveSelectedOutlines)
-        } header: {
-            Text("Appearance")
         } footer: {
-            Text("Expressive surfaces add the gradient washes and softer cards. Turning both off gives a flatter interface that costs less to draw.")
+            if store.settings.expressiveUI {
+                Text("Expressive surfaces add gradients and softer cards.")
+            }
         }
     }
 
@@ -1257,13 +1369,9 @@ struct SettingsView: View {
                         systemImage: "photo.on.rectangle"
                     )
                 }
-                .disabled(catalogWallpaperImportInProgress)
-                .onChangeCompat(of: selectedCatalogWallpaperItem) { item in
-                    guard let item else { return }
-                    Task { await importCatalogWallpaper(item) }
-                }
+                .disabled(activeWallpaperImportID != nil)
 
-                if catalogWallpaperImportInProgress {
+                if activeWallpaperImportID != nil {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Preparing wallpaper…").foregroundStyle(.secondary)
@@ -1283,50 +1391,56 @@ struct SettingsView: View {
                 }
             }
             #endif
-        } header: {
-            Text("Catalog")
-        } footer: {
-            Text("Turning card titles off leaves the grid as pure box art. The favourite badge puts a heart on artwork you have starred.")
         }
     }
 
-    private var interfaceStatsSection: some View {
+    @ViewBuilder
+    private var streamOverlaySettings: some View {
         Section {
             Toggle("Show Stats While Streaming", isOn: $store.settings.showStatsOverlay)
+        } footer: {
+            if store.settings.showStatsOverlay && store.settings.hideStreamButtons {
+                Text("In Immersive Mode, double-tap the top edge to show stats.")
+            }
+        }
 
-            if store.settings.showStatsOverlay {
-                Picker("Style", selection: $store.settings.streamerPreferences.statsStyle) {
-                    ForEach(StreamStatsStyle.allCases) { style in
-                        Text(style.label).tag(style)
-                    }
-                }
-                Picker("Position", selection: $store.settings.streamerPreferences.statsPosition) {
-                    ForEach(StreamStatsPosition.allCases) { position in
-                        Text(position.label).tag(position)
-                    }
-                }
-                NavigationLink {
-                    StatsMetricsPicker(metrics: $store.settings.streamStatsMetrics,
-                                       showClock: $store.settings.streamerPreferences.showStatsClock)
-                } label: {
-                    LabeledContent("Metrics", value: "\(store.settings.streamStatsMetrics.enabledCount + (store.settings.streamerPreferences.showStatsClock ? 1 : 0)) shown")
+        Section("Appearance") {
+            Picker("Style", selection: $store.settings.streamerPreferences.statsStyle) {
+                ForEach(StreamStatsStyle.allCases) { style in
+                    Text(LocalizedStringKey(style.label)).tag(style)
                 }
             }
-        } header: {
-            Text("Stats HUD")
-        } footer: {
-            Text("Choose which numbers appear over the game. Immersive mode in Stream Controls can hide the HUD even when statistics are enabled.")
+            Picker("Position", selection: $store.settings.streamerPreferences.statsPosition) {
+                ForEach(StreamStatsPosition.allCases) { position in
+                    Text(LocalizedStringKey(position.label)).tag(position)
+                }
+            }
         }
+
+        #if os(iOS) && canImport(WebRTC)
+        if store.settings.showStatsOverlay {
+            Section("Preview") {
+                StreamOverlaySettingsPreview(
+                    preferences: store.settings.streamerPreferences,
+                    metrics: store.settings.streamStatsMetrics,
+                    style: store.settings.streamerPreferences.statsStyle
+                )
+            }
+        }
+        #endif
+
+        StreamOverlayMetricSections(
+            metrics: $store.settings.streamStatsMetrics,
+            showClock: $store.settings.streamerPreferences.showStatsClock
+        )
     }
 
     private var interfaceStreamControlsSection: some View {
         Section {
             Toggle("Immersive Mode", isOn: $store.settings.hideStreamButtons)
             Toggle("Keep Session Awake", isOn: $store.settings.showAntiAfkIndicator)
-        } header: {
-            Text("Stream Controls")
         } footer: {
-            Text("Immersive mode hides stream controls, stats, and the system status bar. Double tap near the top to show or hide them. Keeping the session awake nudges the cursor by a pixel after two idle minutes; a dot in the corner shows while it is doing that.")
+            Text("In Immersive Mode, double-tap near the top to show controls and stats. Keep Session Awake moves the cursor after two idle minutes.")
         }
     }
 
@@ -1338,10 +1452,6 @@ struct SettingsView: View {
             #if !os(tvOS)
             Toggle("Queue Live Activities", isOn: $store.settings.queueLiveActivitiesEnabled)
             #endif
-        } header: {
-            Text("Sessions")
-        } footer: {
-            Text("The session report appears after a stream ends and scores how the connection held up. The chime plays once when a rig frees up, so you can put the phone down while you wait for a long queue.")
         }
     }
 
@@ -1352,25 +1462,19 @@ struct SettingsView: View {
     private var privacySection: some View {
         Section {
             Label("No Usage Analytics", systemImage: "checkmark.shield")
-            NavigationLink {
-                OpenNOWPrivacyPolicyView()
-            } label: {
+            NavigationLink(value: SettingsDestination.privacyPolicy) {
                 Label("Privacy Policy", systemImage: "hand.raised")
             }
-        } header: {
-            Text("Privacy")
         } footer: {
-            Text("OpenNOW does not run usage analytics. Diagnostics leave this device only when you choose to export, upload logs, or submit a problem report.")
+            Text("You choose when to share diagnostics.")
         }
     }
 
     private var experimentalSection: some View {
         Section {
             Toggle("L4S Low Latency", isOn: $store.settings.enableL4S)
-        } header: {
-            Text("Experimental")
         } footer: {
-            Text("L4S is negotiated with the server and may be refused. If a game stops launching after you turn it on, turn it off again first.")
+            Text("L4S requires server support. If a game fails to launch, turn this off and retry.")
         }
     }
 
@@ -1381,21 +1485,15 @@ struct SettingsView: View {
             } label: {
                 Label("Report a Problem", systemImage: "ladybug")
             }
-        } footer: {
-            Text("Sends what OpenNOW already knows about this device and your last session, so you don't have to remember your settings.")
         }
     }
 
     private var advancedSection: some View {
         Section {
-            NavigationLink {
-                CodecDiagnosticsView()
-            } label: {
+            NavigationLink(value: SettingsDestination.codecs) {
                 Label("Decoders", systemImage: "cpu")
             }
-            NavigationLink {
-                DebugLogView()
-            } label: {
+            NavigationLink(value: SettingsDestination.networkLog) {
                 Label("Network Log", systemImage: "list.bullet.rectangle")
             }
             LabeledContent("Preferred Codec", value: store.settings.preferredCodec)
@@ -1412,7 +1510,7 @@ struct SettingsView: View {
                     do {
                         let pasteURL = try await store.uploadDiagnosticsPaste()
                         UIPasteboard.general.string = store.diagnosticsClipboardSummary(pasteURL: pasteURL)
-                        diagnosticsExportStatus = "Copied a compact build and tier summary with the full log paste link at the end."
+                        diagnosticsExportStatus = "Copied the summary and log link."
                     } catch is CancellationError {
                         return
                     } catch {
@@ -1453,7 +1551,7 @@ struct SettingsView: View {
             if diagnosticsExportInProgress {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Sanitizing app, API, queue, and stream logs…")
+                    Text("Redacting logs…")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1473,9 +1571,9 @@ struct SettingsView: View {
             }
             #endif
         } header: {
-            Text("Codec Diagnostics")
+            Text("Diagnostics")
         } footer: {
-            Text("Includes detailed redacted API requests and responses, launch, queue, stream, codec, device, settings, telemetry, and recent OpenNOW logs. Uploads use an unlisted public paste that expires after 7 days. Credentials, tokens, cookies, OAuth values, email addresses, local user paths, identifiers, IP addresses, and long opaque values are removed or fingerprinted before upload. Only the compact summary and paste link are copied.")
+            Text("Exports include redacted app, device, network, and stream data. Anyone with the uploaded log link can open it for 7 days.")
         }
     }
 
@@ -1484,7 +1582,7 @@ struct SettingsView: View {
             Button {
                 setupCompletedVersion = 0
             } label: {
-                Label("Replay Welcome Tour", systemImage: "sparkles")
+                Label("Open Quick Setup", systemImage: "sparkles")
             }
 
             Button {
@@ -1502,17 +1600,17 @@ struct SettingsView: View {
 
             if !store.settings.defaultGameVariantIds.isEmpty {
                 Button(role: .destructive) {
-                    store.clearDefaultGameVariants()
+                    bulkClear = .defaultLaunchers
                 } label: {
-                    Label("Clear Default Launchers", systemImage: "star.slash")
+                    Label(SettingsBulkClear.defaultLaunchers.actionTitle, systemImage: "star.slash")
                 }
             }
 
             if !store.settings.favoriteGameIds.isEmpty {
                 Button(role: .destructive) {
-                    store.clearFavorites()
+                    bulkClear = .favorites
                 } label: {
-                    Label("Clear Favorites", systemImage: "heart.slash")
+                    Label(SettingsBulkClear.favorites.actionTitle, systemImage: "heart.slash")
                 }
             }
 
@@ -1693,8 +1791,13 @@ struct SettingsView: View {
             .joined(separator: " - ")
     }
 
+    private func displayableAccountAmount(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0, value < Double(Int.max) else { return nil }
+        return value
+    }
+
     private func formatStorageGb(_ value: Double) -> String {
-        value == floor(value) ? "\(Int(value)) GB" : String(format: "%.1f GB", value)
+        "\(value.formatted(.number.precision(.fractionLength(0...1)))) GB"
     }
 
     private func formatStoragePercent(_ value: Double) -> String {
@@ -1763,21 +1866,11 @@ struct SettingsView: View {
     }
 
     private var hdrAvailable: Bool {
-        let tierAllowsHDR = StreamSettingsResolver.isHDRAvailable(
-            subscription: store.subscription,
-            fallbackMembershipTier: store.user?.membershipTier
-        )
-        #if canImport(UIKit)
-        let displayAllowsHDR = UIScreen.main.potentialEDRHeadroom > 1
-        #else
-        let displayAllowsHDR = false
-        #endif
-        let codecAllowsHDR = NativeStreamCodecProbe.report().capability(for: .h265)?.launchSafe == true
-        return tierAllowsHDR && displayAllowsHDR && codecAllowsHDR
+        store.canRequestHDR
     }
 
     private var currentMembershipTier: String? {
-        store.subscription?.membershipTier ?? store.user?.membershipTier
+        store.subscription?.membershipTier.nonEmpty ?? store.user?.membershipTier.nonEmpty
     }
 
     private var fpsValues: [Int] {
@@ -1786,18 +1879,23 @@ struct SettingsView: View {
             : [30, 60]
     }
 
+    private var bitrateChoices: [Int] {
+        let presets = StreamSettingsResolver.bitrateOptionsMbps
+        let selected = store.settings.maxBitrateMbps
+        return presets.contains(selected) ? presets : (presets + [selected]).sorted()
+    }
+
     private var streamPresetBinding: Binding<StreamPreset> {
         Binding(
             get: { store.settings.streamPreset },
             set: { preset in
-                store.settings = StreamSettingsResolver.settings(
+                var updated = StreamSettingsResolver.settings(
                     store.settings,
                     applying: preset,
-                    membershipTier: currentMembershipTier
+                    membershipTier: currentMembershipTier ?? "Free"
                 )
-                store.settings.metalFXQualityPreset = .manual
-                enforceAvailableResolution()
-                enforceAvailableFPS()
+                updated.metalFXQualityPreset = .manual
+                store.settings = updated
             }
         )
     }
@@ -1815,9 +1913,11 @@ struct SettingsView: View {
 
     private var streamResolutionBinding: Binding<String> {
         Binding(get: { store.settings.preferredResolution }, set: { value in
-            store.settings.preferredResolution = value
-            store.settings.streamPreset = .custom
-            store.settings.metalFXQualityPreset = .manual
+            var updated = store.settings
+            updated.preferredResolution = value
+            updated.streamPreset = .custom
+            updated.metalFXQualityPreset = .manual
+            store.settings = updated
         })
     }
 
@@ -1843,11 +1943,6 @@ struct SettingsView: View {
             membershipTier: currentMembershipTier)
     }
 
-    private func metalFXPresetLabel(_ preset: MetalFXQualityPreset) -> String {
-        guard preset != .manual, let choice = metalFXChoice(preset) else { return preset.label }
-        return "\(preset.label) · \(choice.label)"
-    }
-
     private func applyMetalFXQualityPreset() {
         guard store.settings.metalFXUpscalingEnabled,
               store.settings.metalFXQualityPreset != .manual else { return }
@@ -1855,8 +1950,10 @@ struct SettingsView: View {
             store.settings.metalFXQualityPreset = .manual
             return
         }
-        store.settings.preferredResolution = choice.value
-        store.settings.streamPreset = .custom
+        var updated = store.settings
+        updated.preferredResolution = choice.value
+        updated.streamPreset = .custom
+        if updated != store.settings { store.settings = updated }
     }
 
     private var metalFXResolutionSummary: String {
@@ -1865,8 +1962,8 @@ struct SettingsView: View {
         let target = NativeStreamVideoEffectsPolicy.presentationSize(source: source,
             display: metalFXDisplaySize, stretch: store.settings.streamerPreferences.stretchStreamToFill)
         let eligible = NativeStreamVideoEffectsPolicy.upscaleSize(source: source, destination: target) != nil
-        let status = eligible ? "Eligible for MetalFX" : "No upscale at this resolution"
-        return "\(status): \(profile.width) × \(profile.height) → \(Int(target.width.rounded())) × \(Int(target.height.rounded())). Landscape estimate; the stream status shows the actual output area. MetalFX requires a supported physical device."
+        guard eligible else { return String(localized: "No upscale at this resolution.") }
+        return String(localized: "\(profile.width) × \(profile.height) → \(Int(target.width.rounded())) × \(Int(target.height.rounded())) (estimated)")
     }
 
     private func customStreamBinding<Value>(
@@ -1884,17 +1981,16 @@ struct SettingsView: View {
     }
 
     #if os(iOS)
-    private var catalogWallpaperDescription: String {
-        store.settings.catalogWallpaperFilename == nil ? "OpenNOW Gradient" : "Custom Image"
-    }
-
     @MainActor
     private func importCatalogWallpaper(_ item: PhotosPickerItem) async {
-        catalogWallpaperImportInProgress = true
+        let importID = UUID()
+        activeWallpaperImportID = importID
         catalogWallpaperImportError = nil
         defer {
-            catalogWallpaperImportInProgress = false
-            selectedCatalogWallpaperItem = nil
+            if activeWallpaperImportID == importID {
+                activeWallpaperImportID = nil
+                selectedCatalogWallpaperItem = nil
+            }
         }
 
         do {
@@ -1904,18 +2000,27 @@ struct SettingsView: View {
             let filename = try await Task.detached(priority: .userInitiated) {
                 try CatalogWallpaperStorage.storeSelectedImageData(data)
             }.value
+            guard !Task.isCancelled, activeWallpaperImportID == importID,
+                  selectedCatalogWallpaperItem == item, store.settings.catalogWallpaperEnabled else {
+                if let stagedImage = CatalogWallpaperStorage.wallpaperURL(for: filename) {
+                    try? FileManager.default.removeItem(at: stagedImage)
+                }
+                return
+            }
             store.settings.catalogWallpaperFilename = filename
-            store.settings.catalogWallpaperEnabled = true
             store.persistSettings()
             CatalogWallpaperStorage.pruneManagedWallpapers(keeping: filename)
         } catch is CancellationError {
             return
         } catch {
-            catalogWallpaperImportError = error.localizedDescription
+            if !Task.isCancelled, activeWallpaperImportID == importID {
+                catalogWallpaperImportError = error.localizedDescription
+            }
         }
     }
 
     private func resetCatalogWallpaperImage() {
+        selectedCatalogWallpaperItem = nil
         store.settings.catalogWallpaperFilename = nil
         store.settings.catalogWallpaperEnabled = true
         store.persistSettings()
@@ -1936,10 +2041,7 @@ struct SettingsView: View {
     }
 
     private func hoursLabel(_ value: Double) -> String {
-        if value == floor(value) {
-            return "\(Int(value)) hr"
-        }
-        return String(format: "%.1f hr", value)
+        "\(value.formatted(.number.precision(.fractionLength(0...1)))) hr"
     }
 
     private var headerSummary: String {
@@ -1967,20 +2069,19 @@ struct SettingsView: View {
         StreamSettingsResolver.isResolutionAvailable(choice, membershipTier: currentMembershipTier)
     }
 
-    private func resolutionLabel(
-        for choice: StreamSettingsResolver.StreamResolutionChoice,
-        available: Bool
-    ) -> String {
-        var label = choice.label
-        if !available, let plan = choice.requiredPlan.label { label += " · \(plan)" }
-        if store.settings.metalFXUpscalingEnabled {
-            let source = StreamSettingsResolver.pixelSize(choice.value)
-            let target = NativeStreamVideoEffectsPolicy.presentationSize(source: source,
-                display: metalFXDisplaySize, stretch: store.settings.streamerPreferences.stretchStreamToFill)
-            label += NativeStreamVideoEffectsPolicy.upscaleSize(source: source, destination: target) != nil
-                ? " · MetalFX eligible" : " · No upscale"
+    private func isSavedResolutionAvailable(_ value: String) -> Bool {
+        StreamSettingsResolver.normalizedResolution(value, aspectRatio: store.settings.preferredAspectRatio,
+                                                   maxPlan: StreamSettingsResolver.plan(for: currentMembershipTier)) == value
+    }
+
+    private var savedResolutionAvailabilityNote: String? {
+        let value = store.settings.preferredResolution
+        guard value != "Auto" else { return nil }
+        if let choice = StreamSettingsResolver.resolutionChoice(value: value, aspectRatio: store.settings.preferredAspectRatio) {
+            guard !resolutionAvailable(choice), let plan = choice.requiredPlan.label else { return nil }
+            return String(localized: "This resolution requires \(plan).")
         }
-        return label
+        return isSavedResolutionAvailable(value) ? nil : String(localized: "This resolution is unavailable.")
     }
 
     private func enforceAvailableResolution() {
@@ -1997,33 +2098,9 @@ struct SettingsView: View {
         store.settings.preferredResolution = "Auto"
     }
 
-    private func enforceAvailableFPS() {
-        if !fpsValues.contains(store.settings.preferredFPS) {
-            store.settings.preferredFPS = fpsValues.last ?? 60
-            store.settings.streamPreset = .custom
-        }
-    }
-
-    private func enforceAvailableHDR() {
-        if store.settings.hdrEnabled && !hdrAvailable {
-            store.settings.hdrEnabled = false
-        }
-    }
-
-    private func enforceAvailableCodec() {
-        if !codecValues.contains(store.settings.preferredCodec) {
-            store.settings.preferredCodec = "H264"
-            store.settings.streamPreset = .custom
-        }
-    }
-
     private var codecSelectionBinding: Binding<String> {
         Binding(
-            get: {
-                codecValues.contains(store.settings.preferredCodec)
-                    ? store.settings.preferredCodec
-                    : "H264"
-            },
+            get: { store.settings.preferredCodec },
             set: { value in
                 guard codecValues.contains(value) else { return }
                 var settings = store.settings
@@ -2035,52 +2112,111 @@ struct SettingsView: View {
     }
 }
 
-private struct StatsMetricsPicker: View {
+private struct SettingsProxyEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var address: String
+    let mode: SettingsProxyEdit
+    let onSave: (String) -> Void
+
+    init(mode: SettingsProxyEdit, address: String, onSave: @escaping (String) -> Void) {
+        self.mode = mode
+        _address = State(initialValue: address)
+        self.onSave = onSave
+    }
+
+    private var trimmedAddress: String {
+        address.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isValid: Bool {
+        SessionProxyConfiguration.parse(trimmedAddress) != nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://proxy.example:8080", text: $address)
+                        .textInputAutocapitalization(.never)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                        .accessibilityLabel("Proxy URL")
+                    if !trimmedAddress.isEmpty && !isValid {
+                        Text("Enter an HTTP or HTTPS proxy URL.")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Proxy URL")
+                } footer: {
+                    Text("Use a proxy you trust with account information.")
+                }
+            }
+            .navigationTitle("Session Proxy")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(mode == .enable ? "Enable Proxy" : "Save", action: save)
+                        .disabled(!isValid)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard isValid else { return }
+        onSave(trimmedAddress)
+        dismiss()
+    }
+}
+
+private struct StreamOverlayMetricSections: View {
     @Binding var metrics: StreamStatsMetrics
     @Binding var showClock: Bool
 
     var body: some View {
-        Form {
-            Section("Connection") {
-                metricToggle("Frame Rate", \.fps)
-                metricToggle("Displayed FPS", \.displayedFPS)
-                metricToggle("Ping", \.ping)
-                metricToggle("Decode Time", \.latency)
-                metricToggle("Bitrate", \.bitrate)
-                metricToggle("Packet Loss", \.packetLoss)
-            }
-
-            Section {
-                metricToggle("Resolution", \.resolution)
-                metricToggle("Renderer status", \.renderer)
-                metricToggle("GPU", \.gpu)
-                metricToggle("Codec", \.codec)
-                metricToggle("Server", \.location)
-                metricToggle("Battery", \.battery)
-                metricToggle("Session battery", \.sessionBattery)
-                metricToggle("Network Type", \.connection)
-                Toggle("Clock", isOn: $showClock)
-            } header: {
-                Text("Session")
-            } footer: {
-                Text("At least one metric stays on. To hide the HUD entirely, turn off Show Stats While Streaming.")
-            }
+        Section("Connection") {
+            metricToggle("Ping", \.ping)
+            metricToggle("Bitrate", \.bitrate)
+            metricToggle("Packet Loss", \.packetLoss)
+            metricToggle("Server", \.location)
+            metricToggle("Network Type", \.connection)
         }
-        .navigationTitle("Stats Metrics")
-        .navigationBarTitleDisplayMode(.inline)
+
+        Section("Video") {
+            metricToggle("Frame Rate", \.fps)
+            metricToggle("Displayed FPS", \.displayedFPS)
+            metricToggle("Resolution", \.resolution)
+            metricToggle("Decode Time", \.latency)
+            metricToggle("Codec", \.codec)
+            metricToggle("Renderer Status", \.renderer)
+            metricToggle("GPU", \.gpu)
+        }
+
+        Section("Device") {
+            metricToggle("Battery", \.battery)
+            metricToggle("Session Battery", \.sessionBattery)
+            Toggle("Clock", isOn: $showClock)
+        }
     }
 
-    private func metricToggle(_ title: String, _ keyPath: WritableKeyPath<StreamStatsMetrics, Bool>) -> some View {
+    private func metricToggle(_ title: LocalizedStringKey, _ keyPath: WritableKeyPath<StreamStatsMetrics, Bool>) -> some View {
         let isLastEnabled = metrics[keyPath: keyPath] && metrics.enabledCount == 1
         return Toggle(title, isOn: Binding(
             get: { metrics[keyPath: keyPath] },
             set: { newValue in
-                // Never let the HUD empty out — there is no way to recover from inside a stream.
                 guard newValue || metrics.enabledCount > 1 else { return }
                 metrics[keyPath: keyPath] = newValue
             }
         ))
         .disabled(isLastEnabled)
+        .accessibilityHint(isLastEnabled ? Text("Keep at least one metric selected.") : Text(""))
     }
 }
 
@@ -2194,6 +2330,141 @@ private struct DiagnosticsTextDocument: FileDocument {
     }
 }
 #endif
+
+struct DLSSOverridesSettings: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Binding var overrides: DLSSOverrides
+    let entitlements: DLSSOverrideEntitlements?
+    let signedIn: Bool
+
+    var body: some View {
+        if let entitlements, entitlements.hasAnyOverride {
+            if entitlements.superResolution {
+                Section("Super Resolution") {
+                    modelPicker(DLSSOverrides.superResolutionModels, selection: selection(\.srModel))
+                    Picker("Upscaling Mode", selection: superResolutionMode) {
+                        ForEach(DLSSOverrides.SuperResolutionMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    if overrides.superResolutionMode == .custom {
+                        inputResolution
+                    }
+                }
+            }
+
+            if entitlements.frameGeneration {
+                let multipliers = entitlements.dynamicMultipliers
+                Section {
+                    modelPicker(DLSSOverrides.frameGenerationModels, selection: selection(\.fgModel))
+                    if let firstMultiplier = multipliers.first {
+                        Toggle("Dynamic Frame Generation", isOn: dynamicFrameGeneration(defaultMultiplier: firstMultiplier))
+                        if overrides.usesDynamicFrameGeneration {
+                            Picker("Max Frame Multiplier", selection: frameMultiplier(multipliers: multipliers,
+                                                                                       fallback: firstMultiplier)) {
+                                ForEach(multipliers, id: \.self) { multiplier in
+                                    Text("\(multiplier)×").tag(multiplier)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Frame Generation")
+                } footer: {
+                    if multipliers.isEmpty {
+                        Text("Dynamic Frame Generation requires an eligible RTX 5080 cloud rig.")
+                    }
+                }
+            }
+
+            if entitlements.rayReconstruction {
+                Section("Ray Reconstruction") {
+                    modelPicker(DLSSOverrides.rayReconstructionModels, selection: selection(\.rrModel))
+                }
+            }
+
+            Section {
+                Button("Reset to In-Game") { overrides = .init() }
+                    .disabled(overrides == .init())
+            } footer: {
+                Text("Start a new session and enable the matching DLSS feature in the game.")
+            }
+        } else {
+            Section {
+                if !signedIn {
+                    Text("Sign in to check DLSS availability.")
+                } else if entitlements == nil {
+                    Text("Waiting for membership details.")
+                } else {
+                    Text("DLSS overrides are unavailable on your current GeForce NOW membership.")
+                }
+            }
+        }
+    }
+
+    private var inputResolution: some View {
+        let percentage = Text(Double(overrides.srScale) / 100, format: .percent)
+        return VStack(alignment: .leading, spacing: 8) {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text("Input Resolution").accessibilityHidden(true)
+            }
+            Stepper(value: selection(\.srScale), in: DLSSOverrides.customScaleRange) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    percentage.monospacedDigit()
+                } else {
+                    LabeledContent("Input Resolution") { percentage.monospacedDigit() }
+                }
+            }
+            .accessibilityLabel("Input Resolution")
+            .accessibilityValue(percentage)
+        }
+    }
+
+    private func modelPicker(_ models: [Int], selection: Binding<Int>) -> some View {
+        Picker("Model Preset", selection: selection) {
+            ForEach(models, id: \.self) { model in
+                Text(DLSSOverrides.modelLabel(model)).tag(model)
+            }
+        }
+    }
+
+    private var superResolutionMode: Binding<DLSSOverrides.SuperResolutionMode> {
+        Binding(get: { overrides.superResolutionMode }, set: { mode in
+            var updated = overrides
+            updated.srMode = mode.rawValue
+            if mode != .inGame && updated.srModel == 0 { updated.srModel = 1 }
+            updated.srScale = mode.fixedScale ?? DLSSOverrides.defaultCustomScale
+            overrides = updated
+        })
+    }
+
+    private func dynamicFrameGeneration(defaultMultiplier: Int) -> Binding<Bool> {
+        Binding(get: { overrides.usesDynamicFrameGeneration }, set: { enabled in
+            var updated = overrides
+            updated.fgMode = enabled ? 1 : 0
+            if enabled {
+                if updated.fgModel == 0 { updated.fgModel = 1 }
+                updated.fgMultiplier = defaultMultiplier
+            }
+            updated.normalize()
+            overrides = updated
+        })
+    }
+
+    private func frameMultiplier(multipliers: [Int], fallback: Int) -> Binding<Int> {
+        Binding(get: { multipliers.contains(overrides.fgMultiplier) ? overrides.fgMultiplier : fallback },
+                set: { overrides.fgMultiplier = $0 })
+    }
+
+    private func selection(_ keyPath: WritableKeyPath<DLSSOverrides, Int>) -> Binding<Int> {
+        Binding(get: { overrides[keyPath: keyPath] }, set: { value in
+            var updated = overrides
+            updated[keyPath: keyPath] = value
+            updated.normalize()
+            overrides = updated
+        })
+    }
+}
 
 private extension String {
     var nonEmpty: String? {

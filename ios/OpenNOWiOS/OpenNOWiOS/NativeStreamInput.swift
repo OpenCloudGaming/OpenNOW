@@ -748,12 +748,8 @@ final class NativeStreamInputBridge {
         mouseAccelerationLevel = min(max(mouseAcceleration, 0), 2)
         self.mouseScrollSensitivity = CGFloat(min(max(mouseScrollSensitivity, 10), 100))
         setControllerMouseEmulation(controllerMouseEmulation)
-        if phoneRumbleFallbackEnabled, !phoneRumbleFallback {
-            stopPhoneRumble(shutdown: true)
-        }
-        phoneRumbleFallbackEnabled = phoneRumbleFallback
         setPhysicalControllerPassthrough(physicalControllerPassthrough)
-        advertiseHaptics(force: true)
+        setPhoneRumbleFallback(phoneRumbleFallback)
     }
 
     private func setControllerRumbleStrength(_ multiplier: Double) {
@@ -810,6 +806,7 @@ final class NativeStreamInputBridge {
         controllerHUDActive = active
         hudDirection = nil
         if active {
+            resetVirtualControllerState()
             updateEmulatedMouseButton(0, pressed: false)
             updateEmulatedMouseButton(1, pressed: false)
             mouseAccumulator = .zero
@@ -1144,7 +1141,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualButton(_ button: NativeStreamVirtualGamepadButton, pressed: Bool) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         if pressed {
             virtualButtons |= button.rawValue
         } else {
@@ -1154,7 +1151,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualStick(_ stick: NativeStreamVirtualGamepadStick, x: CGFloat, y: CGFloat) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         let xValue = int16Axis(Float(min(max(x, -1), 1)))
         let yValue = int16Axis(Float(min(max(y, -1), 1)))
         switch stick {
@@ -1171,7 +1168,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualTrigger(_ trigger: NativeStreamVirtualGamepadTrigger, value: CGFloat) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         let scaled = UInt8(min(max(Int((value * 255).rounded()), 0), 255))
         switch trigger {
         case .left: virtualLeftTrigger = scaled
