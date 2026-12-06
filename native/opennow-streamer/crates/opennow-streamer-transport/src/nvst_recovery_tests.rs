@@ -1025,6 +1025,7 @@ fn consecutive_damaged_frames_share_one_nack_window() {
     assert_eq!(stream.feedback.take_nack(now, None), Some((16, 16)));
     assert_eq!(stream.feedback.take_nack(now, None), Some((10, 10)));
 
+    assert_eq!(MJOLNIR_REORDER_DEQUEUE_TIMEOUT, ms(52));
     assert!(stream.poll(RETRANSMISSION_WAIT).is_empty());
     assert_eq!(gaps(&stream.poll(RETRANSMISSION_WAIT + ms(1))), [(10, 10)]);
     // Serial waits would hold frame 6, and with it the invalidation request, three times as long.
