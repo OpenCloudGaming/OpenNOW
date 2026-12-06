@@ -43,6 +43,42 @@ final class SessionLimitTests: XCTestCase {
         XCTAssertEqual(OpenNOWFailure.classify(NSError(domain: "OpenNOW.Session", code: 401), context: .launch).kind, .authExpired)
     }
 
+    func testAccountLibrarySyncPostsEmptyJSONWithIDTokenAndAccepts202() async throws {
+        let client = Self.client(protocolClass: AccountLibrarySyncProtocol.self)
+        let auth = Self.auth
+        let tokens = AuthTokens(accessToken: auth.tokens.accessToken, refreshToken: nil, idToken: "fixture-id",
+            expiresAt: auth.tokens.expiresAt, clientToken: nil, clientTokenExpiresAt: nil)
+        let session = AuthSession(provider: auth.provider, tokens: tokens, user: auth.user)
+
+        try await client.requestAccountLibrarySync(store: "  steam  ", session: session)
+    }
+
+    func testAccountLibrarySyncRejectsOtherSuccessStatusesAndUsesAccessTokenFallback() async throws {
+        let client = Self.client(protocolClass: UnacceptedAccountLibrarySyncProtocol.self)
+
+        do {
+            try await client.requestAccountLibrarySync(store: "STEAM", session: Self.auth)
+            XCTFail("Only HTTP 202 means the sync was accepted")
+        } catch {
+            XCTAssertEqual((error as NSError).code, 200)
+        }
+    }
+
+    func testLibrarySyncRequiresANewerSuccessfulSnapshot() {
+        func steam(_ date: String, state: String = "SYNC_SUCCESS", syncCapability: Bool? = nil) -> AccountConnector {
+            AccountConnector(store: "STEAM", label: "Steam", supported: true, required: false,
+                userDisplayName: nil, userIdentifier: nil, expiresInSeconds: nil, syncedGameCount: nil,
+                syncState: state, syncDate: date, librarySyncSupported: syncCapability, hasLinkedStoreEntry: true)
+        }
+
+        let previous = steam("2026-12-06T10:00:00Z")
+        XCTAssertTrue(previous.canSyncLibrary)
+        XCTAssertFalse(steam("2026-12-06T10:00:00Z", syncCapability: false).canSyncLibrary)
+        XCTAssertFalse(steam("2026-12-06T10:00:00.000Z").librarySyncFinished(since: previous))
+        XCTAssertFalse(steam("2026-12-06T10:00:01Z", state: "SYNCING").librarySyncFinished(since: previous))
+        XCTAssertTrue(steam("2026-12-06T10:00:01.500Z").librarySyncFinished(since: previous))
+    }
+
     func testCapturedQueuedSessionPreservesItsControlHostAndRequestSignature() throws {
         let candidate = try XCTUnwrap(GFNAPIClient.remoteSessionCandidates(in: [Self.queuedSession]).first)
         XCTAssertEqual(candidate.appId, "100013311")
@@ -225,7 +261,14 @@ private class SessionLimitRefusalProtocol: URLProtocol, @unchecked Sendable {
 
     func respond(status: Int, payload: [String: Any]) {
         do {
-            let data = try JSONSerialization.data(withJSONObject: payload)
+            respond(status: status, data: try JSONSerialization.data(withJSONObject: payload))
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    func respond(status: Int, data: Data) {
+        do {
             let response = try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: status,
                 httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -236,7 +279,41 @@ private class SessionLimitRefusalProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
+    func bodyData() throws -> Data {
+        if let body = request.httpBody { return body }
+        let stream = try XCTUnwrap(request.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count == 0 { return body }
+            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
+            body.append(contentsOf: buffer.prefix(count))
+        }
+    }
+
     override func stopLoading() {}
+}
+
+private class AccountLibrarySyncProtocol: SessionLimitRefusalProtocol, @unchecked Sendable {
+    var responseStatus: Int { 202 }
+    var expectedAuthorization: String { "Bearer fixture-id" }
+
+    override func startLoading() {
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, "https://als.geforcenow.com/v1/sync/STEAM")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), expectedAuthorization)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(try bodyData(), Data("{}".utf8))
+        respond(status: responseStatus, data: Data())
+    }
+}
+
+private final class UnacceptedAccountLibrarySyncProtocol: AccountLibrarySyncProtocol, @unchecked Sendable {
+    override var responseStatus: Int { 200 }
+    override var expectedAuthorization: String { "Bearer fixture" }
 }
 
 private final class SessionLimitQueueProtocol: SessionLimitRefusalProtocol, @unchecked Sendable {
@@ -285,20 +362,5 @@ private final class DLSSSessionProtocol: SessionLimitRefusalProtocol, @unchecked
             }
         }
         respond(status: 200, payload: ["requestStatus": ["statusCode": 1], "session": session])
-    }
-
-    private func bodyData() throws -> Data {
-        if let body = request.httpBody { return body }
-        let stream = try XCTUnwrap(request.httpBodyStream)
-        stream.open()
-        defer { stream.close() }
-        var body = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            if count == 0 { return body }
-            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
-            body.append(contentsOf: buffer.prefix(count))
-        }
     }
 }

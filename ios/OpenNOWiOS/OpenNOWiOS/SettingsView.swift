@@ -709,6 +709,23 @@ struct SettingsView: View {
 
                         if store.connectorActionStore == connector.store {
                             ProgressView()
+                                .accessibilityLabel("Updating \(connector.label)")
+                        } else if connector.canSyncLibrary {
+                            Button("Sync Library") {
+                                Task { await store.syncAccountLibrary(connector) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isBusy)
+                            .accessibilityLabel("Sync \(connector.label) library")
+
+                            Menu {
+                                Button("Disconnect", role: .destructive) { connectorPendingDisconnect = connector }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .minimumHitTarget()
+                            }
+                            .disabled(isBusy)
+                            .accessibilityLabel("Manage \(connector.label)")
                         } else if connector.isLinked {
                             Button("Disconnect", role: .destructive) {
                                 connectorPendingDisconnect = connector
@@ -731,6 +748,12 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 3)
                 }
+            }
+
+            if let feedback = store.connectorSyncFeedback {
+                Text(feedback.message)
+                    .font(.footnote)
+                    .foregroundStyle(feedback.failed ? Color.red : Color.secondary)
             }
 
             Button {

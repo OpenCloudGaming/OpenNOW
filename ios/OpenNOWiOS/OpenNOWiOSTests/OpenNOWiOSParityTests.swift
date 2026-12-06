@@ -1169,6 +1169,79 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(games.map(\.title), ["Synced", "Catalog owned", "Imported"])
     }
 
+    func testFreshLibraryUpdatesCatalogOwnershipForTheMatchingVariant() async throws {
+        let steam = GameLaunchOption(storefront: "STEAM", appId: "2", supportedControls: [],
+                                     libraryStatus: "NOT_OWNED")
+        let otherSteam = GameLaunchOption(storefront: "STEAM", appId: "3", supportedControls: [],
+                                          libraryStatus: "NOT_OWNED")
+        let epic = GameLaunchOption(storefront: "EPIC", appId: "4", supportedControls: [],
+                                    libraryStatus: "MANUAL")
+        let title = "Purchased game"
+        let catalogGame = Self.makeGame(title: title, controls: [], options: [steam, otherSteam, epic])
+        var syncedSteam = steam
+        syncedSteam.libraryStatus = "PLATFORM_SYNC"
+        let purchased = Self.makeGame(title: title, controls: [], options: [syncedSteam])
+        let preparation = CatalogRefreshPreparation()
+
+        let prepared = try await preparation.preparingCompleteCatalog(
+            [catalogGame], main: [], previous: [], library: [purchased], freshLibrary: [purchased]
+        )
+        XCTAssertEqual(prepared.catalog.first?.launchOptions, [syncedSteam, otherSteam, epic])
+
+        let removed = try await preparation.preparingCompleteCatalog(
+            [catalogGame], main: [], previous: prepared.catalog, library: [], freshLibrary: []
+        )
+        XCTAssertEqual(removed.catalog.first?.launchOptions, [steam, otherSteam, epic])
+
+        let unavailable = try await preparation.preparingCompleteCatalog(
+            [catalogGame], main: [], previous: prepared.catalog, library: [purchased], freshLibrary: nil
+        )
+        XCTAssertEqual(unavailable.catalog.first?.launchOptions, [steam, otherSteam, epic],
+                       "Cached library data cannot override a current explicit status")
+    }
+
+    func testCompletedSteamSyncRevokesOnlyMissingSteamPlatformOwnership() async throws {
+        let removed = GameLaunchOption(storefront: "STEAM", appId: "2", supportedControls: [],
+                                       libraryStatus: "PLATFORM_SYNC")
+        let manual = GameLaunchOption(storefront: "STEAM", appId: "3", supportedControls: [],
+                                      libraryStatus: "MANUAL")
+        let epic = GameLaunchOption(storefront: "EPIC", appId: "4", supportedControls: [],
+                                    libraryStatus: "PLATFORM_SYNC")
+        let unowned = GameLaunchOption(storefront: "STEAM", appId: "5", supportedControls: [],
+                                       libraryStatus: "NOT_OWNED")
+        let title = "Multiple storefronts"
+        let catalogGame = Self.makeGame(title: title, controls: [], options: [removed, manual, epic, unowned])
+        var purchased = unowned
+        purchased.libraryStatus = "PLATFORM_SYNC"
+        let synced = Self.makeGame(title: title, controls: [], options: [purchased])
+        let preparation = CatalogRefreshPreparation()
+
+        let refreshed = try await preparation.preparingLibrary(
+            [synced], from: [[catalogGame]], catalog: [catalogGame], syncedStore: "steam"
+        )
+        var noLongerOwned = removed
+        noLongerOwned.libraryStatus = "NOT_OWNED"
+        XCTAssertEqual(refreshed.catalog.first?.launchOptions, [noLongerOwned, manual, epic, purchased])
+        XCTAssertEqual(refreshed.visible.first?.launchOptions, [purchased, noLongerOwned, manual, epic])
+    }
+
+    func testPendingSteamSyncAcceptsKnownPurchasesWithoutRevokingOwnership() async throws {
+        let owned = GameLaunchOption(storefront: "STEAM", appId: "2", supportedControls: [],
+                                     libraryStatus: "PLATFORM_SYNC")
+        let cached = Self.makeGame(title: "Existing game", controls: [], options: [owned])
+        let newVariant = GameLaunchOption(storefront: "STEAM", appId: "3", supportedControls: [],
+                                          libraryStatus: "PLATFORM_SYNC")
+        let newGame = Self.makeGame(title: "Newly cataloged game", controls: [], options: [newVariant])
+        let preparation = CatalogRefreshPreparation()
+
+        let refreshed = try await preparation.preparingLibrary(
+            [newGame, newGame], from: [[cached]], catalog: [cached],
+            includeLibraryTitlesInCatalog: true
+        )
+        XCTAssertEqual(refreshed.catalog.map(\.title), [cached.title, newGame.title])
+        XCTAssertEqual(refreshed.catalog.first?.launchOptions, [owned])
+    }
+
     func testXboxLayoutPersistsSeparatelyAndUsesOffsetSticks() throws {
         var settings = TouchSettings()
         settings.controllerPreset = .xbox

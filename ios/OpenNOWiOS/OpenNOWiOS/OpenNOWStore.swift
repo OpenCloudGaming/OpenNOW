@@ -139,7 +139,7 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
     var heroImageUrl: String? = nil
     var tvBannerUrl: String? = nil
     let launchAppId: String?
-    let launchOptions: [GameLaunchOption]
+    fileprivate(set) var launchOptions: [GameLaunchOption]
     let uuid: String?
     let summary: String?
     let longDescription: String?
@@ -191,7 +191,7 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
         return ["RTX 5080 Ready", "RTX", "HDR", "Reflex"].filter { labels.contains($0) }
     }
 
-    func fillingMissingMetadata(from fallback: CloudGame?) -> CloudGame {
+    func fillingMissingMetadata(from fallback: CloudGame?, preservingLibraryStatus: Bool = true) -> CloudGame {
         guard let fallback else { return self }
         let mergedScreenshots = Self.mergingArtworkURLs(screenshotUrls, fallback.screenshotUrls)
         return CloudGame(
@@ -208,7 +208,9 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
             launchOptions: launchOptions.map { option in
                 guard let previous = fallback.launchOptions.first(where: { $0.id == option.id }) else { return option }
                 var merged = option
-                merged.libraryStatus = option.libraryStatus ?? previous.libraryStatus
+                if preservingLibraryStatus {
+                    merged.libraryStatus = option.libraryStatus ?? previous.libraryStatus
+                }
                 merged.lastPlayedDate = option.lastPlayedDate ?? previous.lastPlayedDate
                 merged.storeURL = option.storeURL ?? previous.storeURL
                 return merged
@@ -809,15 +811,39 @@ struct AccountConnector: Identifiable, Codable, Equatable {
     let syncedGameCount: Int?
     let syncState: String?
     let syncDate: String?
+    var librarySyncSupported: Bool? = nil
+    var hasLinkedStoreEntry: Bool? = nil
+
+    var canSyncLibrary: Bool {
+        isLinked && (librarySyncSupported ?? (normalizeGameStore(store) == "STEAM"))
+    }
 
     var isLinked: Bool {
-        userDisplayName?.isEmpty == false ||
+        hasLinkedStoreEntry == true ||
+            userDisplayName?.isEmpty == false ||
             userIdentifier?.isEmpty == false ||
             expiresInSeconds != nil ||
             syncedGameCount != nil ||
             syncState?.isEmpty == false ||
             syncDate?.isEmpty == false
     }
+
+    func librarySyncFinished(since previous: AccountConnector) -> Bool {
+        guard syncState == "SYNC_SUCCESS", let syncDate,
+              let latest = Self.parseSyncDate(syncDate) else { return false }
+        guard let old = previous.syncDate.flatMap(Self.parseSyncDate) else { return true }
+        return latest > old
+    }
+
+    private static func parseSyncDate(_ value: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+            ?? (try? Date.ISO8601FormatStyle().parse(value))
+    }
+}
+
+struct AccountLibrarySyncFeedback {
+    let message: String
+    var failed = false
 }
 
 enum StreamColorQuality: String, Codable, CaseIterable, Identifiable {
@@ -2740,7 +2766,8 @@ enum LibraryGameCollection {
 }
 
 actor CatalogRefreshPreparation {
-    func preservingMetadata(in games: [CloudGame], from sources: [[CloudGame]]) throws -> [CloudGame] {
+    func preservingMetadata(in games: [CloudGame], from sources: [[CloudGame]],
+                            preservingLibraryStatus: Bool = true) throws -> [CloudGame] {
         var byID: [String: CloudGame] = [:]
         var byUUID: [String: CloudGame] = [:]
         for source in sources {
@@ -2752,23 +2779,113 @@ actor CatalogRefreshPreparation {
         }
         return try games.map { game in
             try Task.checkCancellation()
-            return game.fillingMissingMetadata(from: byID[game.id] ?? game.uuid.flatMap { byUUID[$0] })
+            return game.fillingMissingMetadata(
+                from: byID[game.id] ?? game.uuid.flatMap { byUUID[$0] },
+                preservingLibraryStatus: preservingLibraryStatus
+            )
         }
     }
 
-    func preparingLibrary(_ games: [CloudGame], from sources: [[CloudGame]], catalog: [CloudGame]) throws
-        -> (synced: [CloudGame], visible: [CloudGame]) {
-        let synced = try preservingMetadata(in: games, from: sources)
-        return (synced, LibraryGameCollection.games(synced: synced, catalog: catalog, imported: []))
+    func preparingLibrary(_ games: [CloudGame], from sources: [[CloudGame]], catalog: [CloudGame],
+                         applyingFreshOwnership: Bool = true, syncedStore: String? = nil,
+                         includeLibraryTitlesInCatalog: Bool = false) throws
+        -> (synced: [CloudGame], visible: [CloudGame], catalog: [CloudGame]) {
+        let synced = try preservingMetadata(in: games, from: sources, preservingLibraryStatus: !applyingFreshOwnership)
+        var updatedCatalog = applyingFreshOwnership
+            ? try applyingLibraryOwnership(from: games, to: catalog, syncedStore: syncedStore)
+            : catalog
+        let library: [CloudGame]
+        if applyingFreshOwnership, let syncedStore {
+            library = try preservingCatalogVariants(in: synced, from: updatedCatalog, syncedStore: normalizeGameStore(syncedStore))
+        } else {
+            library = synced
+        }
+        if applyingFreshOwnership && includeLibraryTitlesInCatalog {
+            var seen = Set(updatedCatalog.map(catalogStableGameKey))
+            updatedCatalog += library.filter { game in
+                game.launchOptions.contains(where: \.isOwned) && seen.insert(catalogStableGameKey(game)).inserted
+            }
+        }
+        return (library, LibraryGameCollection.games(synced: library, catalog: updatedCatalog, imported: []), updatedCatalog)
     }
 
     func preparingCompleteCatalog(_ games: [CloudGame], main: [CloudGame], previous: [CloudGame],
-                                  library: [CloudGame]) throws -> (catalog: [CloudGame], library: [CloudGame]) {
+                                  library: [CloudGame], freshLibrary: [CloudGame]?) throws
+        -> (catalog: [CloudGame], library: [CloudGame]) {
         let merged = try preservingMetadata(in: games, from: [main, previous, library])
         var seen = Set(merged.map(catalogStableGameKey))
         let combined = merged + (main + library).filter { seen.insert(catalogStableGameKey($0)).inserted }
+        let updatedCatalog = try freshLibrary.map { try applyingLibraryOwnership(from: $0, to: combined) } ?? combined
         try Task.checkCancellation()
-        return (combined, LibraryGameCollection.games(synced: library, catalog: combined, imported: []))
+        return (updatedCatalog, LibraryGameCollection.games(synced: library, catalog: updatedCatalog, imported: []))
+    }
+
+    private func preservingCatalogVariants(in library: [CloudGame], from catalog: [CloudGame],
+                                           syncedStore: String) throws -> [CloudGame] {
+        let libraryKeys = Set(library.map(catalogStableGameKey))
+        var variantsByGame: [String: [GameLaunchOption]] = [:]
+        for game in catalog {
+            try Task.checkCancellation()
+            let key = catalogStableGameKey(game)
+            if libraryKeys.contains(key) { variantsByGame[key] = game.launchOptions }
+        }
+        return try library.map { game in
+            try Task.checkCancellation()
+            guard let variants = variantsByGame[catalogStableGameKey(game)] else { return game }
+            let catalogVariantsByID = Dictionary(variants.map { ($0.id.uppercased(), $0) },
+                                                uniquingKeysWith: { first, _ in first })
+            var unmatchedCatalogIDs = Set(catalogVariantsByID.keys)
+            var result = game
+            let updated = game.launchOptions.map { option in
+                let id = option.id.uppercased()
+                unmatchedCatalogIDs.remove(id)
+                guard let catalogVariant = catalogVariantsByID[id] else { return option }
+                guard catalogVariant.isOwned || normalizeGameStore(option.storefront) == syncedStore else { return option }
+                var merged = option
+                merged.libraryStatus = catalogVariant.libraryStatus
+                return merged
+            }
+            result.launchOptions = updated + variants.filter { unmatchedCatalogIDs.contains($0.id.uppercased()) }
+            return result
+        }
+    }
+
+    private func applyingLibraryOwnership(from library: [CloudGame], to catalog: [CloudGame],
+                                          syncedStore: String? = nil) throws -> [CloudGame] {
+        let store = syncedStore.map(normalizeGameStore)
+        var ownedVariantsByGame: [String: [String: String]] = [:]
+        for game in library {
+            try Task.checkCancellation()
+            let key = catalogStableGameKey(game)
+            for option in game.launchOptions where option.isOwned {
+                guard let status = option.libraryStatus else { continue }
+                ownedVariantsByGame[key, default: [:]][option.id.uppercased()] = status
+            }
+        }
+        return try catalog.map { game in
+            try Task.checkCancellation()
+            let ownedVariants = ownedVariantsByGame[catalogStableGameKey(game)]
+            guard ownedVariants != nil || store != nil else { return game }
+            var result = game
+            result.launchOptions = game.launchOptions.map { option in
+                let platformSynced = option.libraryStatus?.uppercased() == "PLATFORM_SYNC"
+                if let store {
+                    guard normalizeGameStore(option.storefront) == store else { return option }
+                    // A completed store sync can drop platform ownership. Manual additions remain.
+                    guard platformSynced || !option.isOwned else { return option }
+                } else if option.isOwned {
+                    return option
+                }
+                var updated = option
+                if let status = ownedVariants?[option.id.uppercased()] {
+                    updated.libraryStatus = status
+                } else if platformSynced, store != nil {
+                    updated.libraryStatus = "NOT_OWNED"
+                }
+                return updated
+            }
+            return result
+        }
     }
 }
 
@@ -4286,7 +4403,7 @@ actor GFNAPIClient {
             (addon["status"] as? String) == "OK"
     }
 
-    func fetchAccountConnectors(session: AuthSession) async throws -> [AccountConnector] {
+    func fetchAccountConnectors(session: AuthSession, timeoutInterval: TimeInterval? = nil) async throws -> [AccountConnector] {
         let token = session.tokens.idToken ?? session.tokens.accessToken
         let query = """
         query GetAccountConnectors($locale: String!, $stringsKey: [String]!) {
@@ -4339,7 +4456,8 @@ actor GFNAPIClient {
             url: URL(string: GFNConstants.graphQL)!,
             method: "POST",
             headers: Self.desktopGraphQLHeaders(token: token, contentType: "application/json; charset=utf-8"),
-            body: body
+            body: body,
+            timeoutInterval: timeoutInterval
         )
         guard response.statusCode == 200 else {
             let text = String(data: data, encoding: .utf8) ?? "unknown"
@@ -4363,7 +4481,9 @@ actor GFNAPIClient {
         var connectors = (((dataObject["appStoreDefinitions"] as? [[String: Any]]) ?? []).compactMap { raw -> AccountConnector? in
             guard let storeId = raw["store"] as? String, !storeId.isEmpty else { return nil }
             let metadata = raw["accountLinkingMetadata"] as? [String: Any]
-            let featureSupported = ((raw["features"] as? [[String: Any]]) ?? []).contains { feature in
+            let features = raw["features"] as? [[String: Any]] ?? []
+            let librarySyncSupported = features.first { $0["__typename"] as? String == "AccountGamesSyncing" }?["supported"] as? Bool
+            let featureSupported = features.contains { feature in
                 (feature["supported"] as? Bool) == true &&
                     ((feature["__typename"] as? String) == "AccountLinkingSso" ||
                      (feature["__typename"] as? String) == "AccountGamesSyncing")
@@ -4383,7 +4503,9 @@ actor GFNAPIClient {
                 expiresInSeconds: Self.toPositiveInt(linked?["expiresIn"]),
                 syncedGameCount: Self.toPositiveInt(sync?["totalNumberOfSyncedGfnGames"]),
                 syncState: sync?["syncState"] as? String,
-                syncDate: sync?["syncDate"] as? String
+                syncDate: sync?["syncDate"] as? String,
+                librarySyncSupported: librarySyncSupported,
+                hasLinkedStoreEntry: userStores[normalizedStoreId] != nil
             )
         })
         if !connectors.contains(where: { normalizeGameStore($0.store) == "STEAM" }) {
@@ -4400,7 +4522,8 @@ actor GFNAPIClient {
                     expiresInSeconds: Self.toPositiveInt(linked?["expiresIn"]),
                     syncedGameCount: Self.toPositiveInt(sync?["totalNumberOfSyncedGfnGames"]),
                     syncState: sync?["syncState"] as? String,
-                    syncDate: sync?["syncDate"] as? String
+                    syncDate: sync?["syncDate"] as? String,
+                    hasLinkedStoreEntry: userStores["STEAM"] != nil
                 )
             )
         }
@@ -4451,6 +4574,21 @@ actor GFNAPIClient {
         guard response.statusCode >= 200 && response.statusCode < 300 else {
             let text = String(data: data, encoding: .utf8) ?? "unknown"
             throw NSError(domain: "OpenNOW.AccountConnectors", code: response.statusCode, userInfo: [NSLocalizedDescriptionKey: text])
+        }
+    }
+
+    func requestAccountLibrarySync(store: String, session: AuthSession) async throws {
+        let token = session.tokens.idToken ?? session.tokens.accessToken
+        let url = GFNConstants.accountLinkingBase
+            .appendingPathComponent("sync")
+            .appendingPathComponent(Self.accountLinkingPlatform(store))
+        var headers = Self.accountLinkingHeaders(token: token)
+        headers["Content-Type"] = "application/json"
+        let (_, response) = try await request(url: url, method: "POST", headers: headers, body: Data("{}".utf8))
+        guard response.statusCode == 202 else {
+            throw NSError(domain: "OpenNOW.AccountConnectors", code: response.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: String(localized: "NVIDIA could not start the library sync (HTTP \(response.statusCode)).")
+            ])
         }
     }
 
@@ -6612,6 +6750,7 @@ final class OpenNOWStore: ObservableObject {
     @Published private(set) var availableRegions: [StreamRegion] = []
     @Published private(set) var loadingAccountConnectors = false
     @Published private(set) var connectorActionStore: String?
+    @Published private(set) var connectorSyncFeedback: AccountLibrarySyncFeedback?
     @Published private(set) var switchingAccountUserId: String?
     @Published var settings: AppSettings
     @Published var searchText = "" {
@@ -6702,6 +6841,7 @@ final class OpenNOWStore: ObservableObject {
     private let catalogRefreshPreparation = CatalogRefreshPreparation()
     private var catalogCacheGeneration = UUID()
     private var catalogRefreshScope: UUID?
+    private var catalogRefreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var catalogContentGeneration = UUID()
     private var catalogHydrationTask: Task<Void, Never>?
     private var accountRefreshTask: Task<Void, Never>?
@@ -7442,6 +7582,7 @@ final class OpenNOWStore: ObservableObject {
     }
 
     private func clearAccountScopedState() {
+        if let catalogRefreshScope { finishCatalogRefresh(for: catalogRefreshScope) }
         catalogCacheGeneration = UUID()
         catalogHydrationTask?.cancel()
         catalogHydrationTask = nil
@@ -7479,6 +7620,7 @@ final class OpenNOWStore: ObservableObject {
         cachedVpcId = "GFN-PC"
         loadingAccountConnectors = false
         connectorActionStore = nil
+        connectorSyncFeedback = nil
         lastError = nil
         authError = nil
         accountError = nil
@@ -7497,7 +7639,7 @@ final class OpenNOWStore: ObservableObject {
         catalogRefreshScope = requestedCacheGeneration
         isLoadingGames = true
         defer {
-            if catalogRefreshScope == requestedCacheGeneration { catalogRefreshScope = nil }
+            finishCatalogRefresh(for: requestedCacheGeneration)
             if accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) {
                 isLoadingGames = false
                 isLoadingFullCatalog = false
@@ -7541,12 +7683,14 @@ final class OpenNOWStore: ObservableObject {
             }
             guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
             let preparedLibrary = try await catalogRefreshPreparation.preparingLibrary(
-                fetchedLibrary, from: [libraryGames, allGames], catalog: mainGames
+                fetchedLibrary, from: [libraryGames, allGames], catalog: mainGames,
+                applyingFreshOwnership: libraryWarning == nil
             )
             try Task.checkCancellation()
             guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
             let library = preparedLibrary.synced
             libraryGames = preparedLibrary.visible
+            featuredGames = Array(preparedLibrary.catalog.prefix(8))
             await persistCachedCatalog(
                 allGames: allGames,
                 featuredGames: featuredGames,
@@ -7565,7 +7709,8 @@ final class OpenNOWStore: ObservableObject {
                 let catalog = loadedCompleteCatalog ? fetchedMainGames : try await api.fetchCompleteCatalog(session: refreshed, vpcId: vpcId)
                 guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
                 let complete = try await catalogRefreshPreparation.preparingCompleteCatalog(
-                    catalog, main: mainGames, previous: allGames, library: library
+                    catalog, main: preparedLibrary.catalog, previous: allGames, library: library,
+                    freshLibrary: libraryWarning == nil ? fetchedLibrary : nil
                 )
                 try Task.checkCancellation()
                 guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
@@ -7626,7 +7771,7 @@ final class OpenNOWStore: ObservableObject {
             persistAuthSession(updatedSession)
 
             subscription = refreshedSubscription
-            accountConnectors = refreshedConnectors
+            if connectorActionStore == nil { accountConnectors = refreshedConnectors }
             persistCachedAccount(for: updatedSession)
             if let refreshedRemoteSessions {
                 resumableSessions = refreshedRemoteSessions.filter {
@@ -7673,6 +7818,14 @@ final class OpenNOWStore: ObservableObject {
             && (catalogGeneration == nil || catalogGeneration == catalogCacheGeneration)
     }
 
+    private func finishCatalogRefresh(for generation: UUID) {
+        guard catalogRefreshScope == generation else { return }
+        catalogRefreshScope = nil
+        let waiters = catalogRefreshWaiters
+        catalogRefreshWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
     func refreshAccountConnectors() async {
         guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
@@ -7708,6 +7861,7 @@ final class OpenNOWStore: ObservableObject {
     func connectAccountConnector(_ connector: AccountConnector, openURL: @escaping (URL) -> Void) async {
         guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
+        connectorSyncFeedback = nil
         let requestedUserId = session.user.userId
         let generation = authGeneration
         connectorActionStore = connector.store
@@ -7737,6 +7891,7 @@ final class OpenNOWStore: ObservableObject {
     func disconnectAccountConnector(_ connector: AccountConnector) async {
         guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
+        connectorSyncFeedback = nil
         let requestedUserId = session.user.userId
         let generation = authGeneration
         connectorActionStore = connector.store
@@ -7762,6 +7917,125 @@ final class OpenNOWStore: ObservableObject {
             lastError = "Failed to disconnect \(connector.label): \(OpenNOWErrorPresenter.message(for: error, fallback: "The store connection could not be removed."))"
             accountError = lastError
         }
+    }
+
+    func syncAccountLibrary(_ connector: AccountConnector) async {
+        guard connector.canSyncLibrary, let session = authSession,
+              !loadingAccountConnectors, connectorActionStore == nil else { return }
+        accountError = nil
+        connectorSyncFeedback = nil
+        connectorActionStore = connector.store
+        let userId = session.user.userId
+        let generation = authGeneration
+        let catalogGeneration = catalogCacheGeneration
+        let store = normalizeGameStore(connector.store)
+        defer {
+            if accountIsCurrent(userId, generation: generation) { connectorActionStore = nil }
+        }
+
+        func checkScope() throws {
+            try Task.checkCancellation()
+            guard accountIsCurrent(userId, generation: generation, catalogGeneration: catalogGeneration) else {
+                throw CancellationError()
+            }
+        }
+
+        do {
+            let refreshed = try await api.refreshSession(session)
+            try checkScope()
+            let initial = try await api.fetchAccountConnectors(session: refreshed, timeoutInterval: 8)
+            try checkScope()
+            accountConnectors = initial
+            guard let baseline = initial.first(where: { normalizeGameStore($0.store) == store }),
+                  baseline.canSyncLibrary else {
+                connectorSyncFeedback = AccountLibrarySyncFeedback(
+                    message: String(localized: "\(connector.label) library sync is unavailable."), failed: true
+                )
+                return
+            }
+
+            authSession = refreshed
+            if user != refreshed.user { user = refreshed.user }
+            persistAuthSession(refreshed)
+            try await api.requestAccountLibrarySync(store: store, session: refreshed)
+            try checkScope()
+
+            let completed = try await observeAccountLibrarySync(
+                baseline: baseline, session: refreshed, checkScope: checkScope
+            )
+            try await refreshSyncedLibrary(
+                session: refreshed, completedStore: completed ? store : nil,
+                catalogGeneration: catalogGeneration, checkScope: checkScope
+            )
+            try checkScope()
+            persistCachedAccount(for: refreshed)
+            let message = completed
+                ? String(localized: "\(connector.label) library updated.")
+                : String(localized: "Sync requested. NVIDIA may still be updating your library.")
+            connectorSyncFeedback = AccountLibrarySyncFeedback(message: message)
+        } catch where OpenNOWErrorPresenter.isCancellation(error) {
+            return
+        } catch {
+            guard accountIsCurrent(userId, generation: generation, catalogGeneration: catalogGeneration) else { return }
+            connectorSyncFeedback = AccountLibrarySyncFeedback(
+                message: OpenNOWErrorPresenter.message(
+                    for: error, fallback: String(localized: "Could not sync your \(connector.label) library.")
+                ),
+                failed: true
+            )
+        }
+    }
+
+    private func observeAccountLibrarySync(
+        baseline: AccountConnector, session: AuthSession, checkScope: () throws -> Void
+    ) async throws -> Bool {
+        let store = normalizeGameStore(baseline.store)
+        for delay in [2, 3, 5, 5, 10, 10, 10] {
+            try await Task.sleep(for: .seconds(delay))
+            try checkScope()
+            let connectors: [AccountConnector]
+            do {
+                connectors = try await api.fetchAccountConnectors(session: session, timeoutInterval: 6)
+            } catch where !OpenNOWErrorPresenter.isCancellation(error) {
+                continue
+            }
+            try checkScope()
+            if accountConnectors != connectors { accountConnectors = connectors }
+            guard let current = connectors.first(where: { normalizeGameStore($0.store) == store }) else { continue }
+            if current.librarySyncFinished(since: baseline) { return true }
+            if ["SYNC_FAILED", "FAILED"].contains(current.syncState ?? ""),
+               current.syncDate != baseline.syncDate || current.syncState != baseline.syncState {
+                throw NSError(domain: "OpenNOW.AccountConnectors", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: String(localized: "NVIDIA could not sync your \(baseline.label) library.")
+                ])
+            }
+        }
+        return false
+    }
+
+    private func refreshSyncedLibrary(
+        session: AuthSession, completedStore: String?, catalogGeneration: UUID, checkScope: () throws -> Void
+    ) async throws {
+        // An already-running catalog read may have fetched the old library. Let it publish
+        // before reading and publishing ownership from the sync.
+        while catalogRefreshScope == catalogGeneration {
+            await withCheckedContinuation { catalogRefreshWaiters.append($0) }
+            try checkScope()
+        }
+        catalogRefreshScope = catalogGeneration
+        defer { finishCatalogRefresh(for: catalogGeneration) }
+        let vpcId = cachedVpcId
+        let library = try await api.fetchLibraryGames(session: session, vpcId: vpcId)
+        try checkScope()
+        let prepared = try await catalogRefreshPreparation.preparingLibrary(
+            library, from: [libraryGames, allGames], catalog: allGames, syncedStore: completedStore,
+            includeLibraryTitlesInCatalog: true
+        )
+        try checkScope()
+        if allGames != prepared.catalog { allGames = prepared.catalog }
+        if libraryGames != prepared.visible { libraryGames = prepared.visible }
+        await persistCachedCatalog(allGames: allGames, featuredGames: featuredGames,
+            libraryGames: libraryGames, vpcId: vpcId, for: session)
     }
 
     private func scheduleAccountConnectorRefreshAfterLinking() {
