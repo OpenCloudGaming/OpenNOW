@@ -1347,7 +1347,25 @@ impl NvstFeedbackState {
                     now.saturating_duration_since(last_sent) >= retry_interval
                 })
         };
-        let first = *pending.iter().find(|(_, packet)| eligible(packet))?.0;
+        // A gap not requested yet goes before retries. Otherwise, with more gaps open than
+        // reports fit in a tick, retries of the first gaps would delay requests for the rest.
+        let anchor = *pending
+            .iter()
+            .filter(|(_, packet)| eligible(packet))
+            .min_by_key(|(_, packet)| packet.last_sent_at.is_some())?
+            .0;
+        // Retries due just before it still travel in the same report.
+        let mut first = anchor;
+        for (&index, packet) in pending
+            .range(..anchor)
+            .rev()
+            .take(MAX_NACK_PACKET_COUNT - 1)
+        {
+            if index + 1 != first || !eligible(packet) {
+                break;
+            }
+            first = index;
+        }
         let mut last = first;
         for (&index, packet) in pending.range_mut(first..).take(MAX_NACK_PACKET_COUNT) {
             if index > last.saturating_add(1) || !eligible(packet) {

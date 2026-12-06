@@ -1029,13 +1029,14 @@ fn consecutive_damaged_frames_share_one_nack_window() {
     // Frames 3, 4 and 5 each lose a packet. Each loss is evident when the next frame starts.
     stream.damaged_fec_frame(3, ms(0));
     stream.damaged_fec_frame(4, ms(1));
+    assert_eq!(stream.feedback.take_nack(stream.origin + ms(1), None), Some((10, 10)));
     stream.damaged_fec_frame(5, ms(2));
     assert!(stream.fec_frame(6, 1, ms(3)).is_empty());
-    // All three retransmissions are requested at once, not one per expired wait.
-    let now = stream.origin + ms(3);
-    assert_eq!(stream.feedback.take_nack(now, None), Some((10, 10)));
+    // The other two are requested at once, ahead of the retry for the first.
+    let now = stream.origin + ms(5);
     assert_eq!(stream.feedback.take_nack(now, None), Some((13, 13)));
     assert_eq!(stream.feedback.take_nack(now, None), Some((16, 16)));
+    assert_eq!(stream.feedback.take_nack(now, None), Some((10, 10)));
 
     assert!(stream.poll(MJOLNIR_REORDER_DEQUEUE_TIMEOUT).is_empty());
     assert_eq!(
