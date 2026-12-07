@@ -1214,6 +1214,29 @@ fn a_gap_without_its_retransmission_is_given_up_after_the_retransmission_wait() 
 }
 
 #[test]
+fn a_burst_repaired_one_frame_at_a_time_is_requested_once() {
+    let ms = Duration::from_millis;
+    let mut stream = TypedStream::new();
+    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
+    // Frames 2 to 5 are lost whole. Frame 6 arrives behind them.
+    assert!(stream.fec_frame(6, 1, ms(1)).is_empty());
+    assert!(stream.poll(MJOLNIR_REORDER_DEQUEUE_TIMEOUT + ms(1)).is_empty());
+    assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 5)));
+    // Each retransmitted frame leaves the rest still missing, and they were already reported.
+    for frame in 2..=4 {
+        let at = ms(60 + u64::from(frame));
+        assert_eq!(stream.fec_frame(frame, 1, at), [(frame, false, true)]);
+        assert!(stream.poll(at).is_empty());
+        assert_eq!(stream.feedback.frame_invalidation.take(), None, "after frame {frame}");
+    }
+    assert_eq!(stream.fec_frame(5, 1, ms(65)), [(5, false, true), (6, false, true)]);
+    // A later loss is a new stall with its own request.
+    assert!(stream.fec_frame(8, 1, ms(70)).is_empty());
+    assert!(stream.poll(ms(70) + MJOLNIR_REORDER_DEQUEUE_TIMEOUT).is_empty());
+    assert_eq!(stream.feedback.frame_invalidation.take(), Some((7, 7)));
+}
+
+#[test]
 fn a_recovery_frame_behind_a_gap_ends_an_open_episode_at_once() {
     let ms = Duration::from_millis;
     let mut stream = TypedStream::new();
