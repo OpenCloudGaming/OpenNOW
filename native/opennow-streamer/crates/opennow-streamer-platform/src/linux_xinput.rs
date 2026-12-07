@@ -250,6 +250,9 @@ fn run_xinput_thread(
                         };
                     }
                     process_button(&state, logical_button(&map, detail), pressed);
+                    // One button sync follows once the queued raw transitions have drained,
+                    // even if this was the last tracked button.
+                    drag.request_untracked_check();
                 }
             }
         }
@@ -611,6 +614,24 @@ struct DragFallback {
     // remainders are kept apart from the raw path's.
     residual_x: f64,
     residual_y: f64,
+    /// A raw button transition was processed since the last completed button sync. The sampled
+    /// button state is checked once more after it even when no button is tracked any more, so a
+    /// button that was held without ever producing a raw press (for example a second button
+    /// pressed while the first was held) is found instead of being missed once the tracked set
+    /// empties and polling goes quiet.
+    check_untracked: bool,
+}
+
+impl DragFallback {
+    fn request_untracked_check(&mut self) {
+        self.check_untracked = true;
+    }
+
+    /// Whether a pointer sample is needed: while buttons are tracked, or once after a raw
+    /// button transition has been processed.
+    fn wants_sample(&self, tracked_buttons: bool) -> bool {
+        tracked_buttons || self.check_untracked
+    }
 }
 
 /// Where the movement between two pointer samples comes from.
@@ -731,12 +752,12 @@ unsafe fn reconcile_pressed_buttons(
     fallback: &mut DragFallback,
     sync_buttons: bool,
 ) {
-    if state
+    let tracked_buttons = !state
         .pressed_buttons
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-    {
+        .is_empty();
+    if !fallback.wants_sample(tracked_buttons) {
         *fallback = DragFallback::default();
         return;
     }
@@ -816,6 +837,8 @@ unsafe fn reconcile_pressed_buttons(
         // samples again afterwards.
         return;
     }
+    // This pass reaches the button sync: the check requested by a raw button transition is done.
+    fallback.check_untracked = false;
     // A second button pressed while the first is held produces no raw press either.
     for button in down.iter().copied() {
         if pressed_buttons.insert(button) {
@@ -836,6 +859,9 @@ unsafe fn reconcile_pressed_buttons(
             button,
             pressed: false,
         });
+    }
+    if pressed_buttons.is_empty() {
+        *fallback = DragFallback::default();
     }
 }
 
@@ -956,6 +982,24 @@ mod tests {
             fallback_step(true, buttons, true),
             step(FallbackMotion::RawCarried, true)
         );
+    }
+
+    #[test]
+    fn a_sample_follows_every_raw_button_transition_even_with_nothing_tracked() {
+        use super::DragFallback;
+        let mut drag = DragFallback::default();
+        // Nothing tracked and nothing requested: stay quiet.
+        assert!(!drag.wants_sample(false));
+        // The first button's release empties the tracked set, but a second button may be held
+        // without ever having produced a raw press: one sample must still happen.
+        drag.request_untracked_check();
+        assert!(drag.wants_sample(false));
+        // It stays requested until a pass reaches the button sync (a deferred pass does not).
+        assert!(drag.wants_sample(false));
+        drag.check_untracked = false;
+        assert!(!drag.wants_sample(false));
+        // Tracked buttons are always sampled.
+        assert!(drag.wants_sample(true));
     }
 
     #[test]
