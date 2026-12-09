@@ -21,7 +21,7 @@ use crate::queue::{BoundedQueue, PushResult};
 use crate::runtime::HostCommand;
 use crate::video_queue::VideoQueue;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::linux_backend::{LinuxVideoPath, LinuxVideoSelection};
 
 const VIDEO_QUEUE_CAPACITY: usize = 2;
@@ -486,7 +486,7 @@ impl MediaColorQuality {
         matches!(self, Self::EightBit444 | Self::TenBit444)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) const fn linux_pixel_format(self) -> opennow_streamer_platform_linux::PixelFormat {
         use opennow_streamer_platform_linux::PixelFormat;
         match self {
@@ -497,7 +497,7 @@ impl MediaColorQuality {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) const fn from_linux_pixel_format(
         format: opennow_streamer_platform_linux::PixelFormat,
     ) -> Option<Self> {
@@ -945,13 +945,13 @@ struct SharedPipeline {
     mac_software_fallback: AtomicBool,
     #[cfg(target_os = "windows")]
     windows_bridge: Arc<WindowsBridge>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_session: Mutex<Option<opennow_streamer_platform_linux::LinuxSession>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_software_fallback: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_video_mid: Mutex<String>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_codec: MediaVideoCodec,
 }
 
@@ -1033,7 +1033,7 @@ pub struct MediaSession {
     sink: MediaSink,
     video_worker: Option<JoinHandle<()>>,
     audio_worker: Option<JoinHandle<()>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_monitor: Option<JoinHandle<()>>,
     embedded_host_worker: Option<JoinHandle<()>>,
     #[cfg(target_os = "windows")]
@@ -1060,10 +1060,13 @@ impl MediaSession {
         use_hardware: bool,
         stream: MediaStreamConfig,
         #[cfg(target_os = "windows")] windows_bridge: Arc<WindowsBridge>,
-        #[cfg(target_os = "linux")] linux_selection: LinuxVideoSelection,
-        #[cfg(target_os = "linux")] linux_software_fallback: Arc<AtomicBool>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        linux_selection: LinuxVideoSelection,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<
+            AtomicBool,
+        >,
     ) -> Result<Self, String> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let _ = &stream;
         #[cfg(target_os = "macos")]
         if use_hardware {
@@ -1077,7 +1080,7 @@ impl MediaSession {
         let use_windows_backend = false;
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = use_hardware;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if !linux_software_fallback.load(Ordering::Acquire)
             && let LinuxVideoPath::Hardware(decoder_preference) = linux_selection.path
         {
@@ -1133,13 +1136,13 @@ impl MediaSession {
             mac_software_fallback: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             windows_bridge,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_session: Mutex::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_video_mid: Mutex::new(String::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_codec: stream.codec,
         });
         let video_shared = Arc::clone(&shared);
@@ -1173,7 +1176,7 @@ impl MediaSession {
             sink: MediaSink { shared },
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_monitor: None,
             embedded_host_worker: None,
             #[cfg(target_os = "windows")]
@@ -1242,7 +1245,7 @@ impl MediaSession {
             sink: MediaSink { shared },
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_monitor: None,
             embedded_host_worker: None,
             embedded_frames: None,
@@ -1250,7 +1253,7 @@ impl MediaSession {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn spawn_linux(
         output: Arc<OutputBuffers>,
         feedback: Sender<MediaFeedback>,
@@ -1344,10 +1347,13 @@ impl MediaSession {
         host_commands: Sender<HostCommand>,
         config: MediaSessionConfig<'_>,
         frames: crate::GraphicsFramePublisher,
-        #[cfg(target_os = "linux")] linux_selection: LinuxVideoSelection,
-        #[cfg(target_os = "linux")] vulkan_device: Option<Arc<crate::SharedVulkanDevice>>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        linux_selection: LinuxVideoSelection,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] vulkan_device: Option<
+            Arc<crate::SharedVulkanDevice>,
+        >,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             return Self::spawn_embedded_linux(
                 output,
@@ -1384,7 +1390,7 @@ impl MediaSession {
         Err("embedded media is unsupported on this platform".to_owned())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn spawn_embedded_linux(
         output: Arc<OutputBuffers>,
         feedback: Sender<MediaFeedback>,
@@ -1971,7 +1977,9 @@ impl MediaSession {
         host_commands: Sender<HostCommand>,
         stream: MediaStreamConfig,
         #[cfg(target_os = "windows")] windows_bridge: Arc<WindowsBridge>,
-        #[cfg(target_os = "linux")] linux_software_fallback: Arc<AtomicBool>,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))] linux_software_fallback: Arc<
+            AtomicBool,
+        >,
     ) -> Result<Self, String> {
         let shared = Arc::new(SharedPipeline {
             video: Arc::new(VideoQueue::new(video_queue_capacity(stream.fps))),
@@ -1991,13 +1999,13 @@ impl MediaSession {
             mac_software_fallback: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             windows_bridge,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_session: Mutex::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_video_mid: Mutex::new(String::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_codec: stream.codec,
         });
         let video_shared = Arc::clone(&shared);
@@ -2025,7 +2033,7 @@ impl MediaSession {
             sink: MediaSink { shared },
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_monitor: None,
             embedded_host_worker: None,
             #[cfg(target_os = "windows")]
@@ -2061,7 +2069,7 @@ impl MediaSession {
                 .unwrap_or_else(|error| error.into_inner())
                 .reset();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(session) = self
             .sink
             .shared
@@ -2100,7 +2108,7 @@ impl MediaSession {
         if let Some(worker) = self.audio_worker.take() {
             let _ = worker.join();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(worker) = self.linux_monitor.take() {
             let _ = worker.join();
         }
@@ -2798,7 +2806,7 @@ impl MediaControl {
         if already_stopped {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(session) = self
             .shared
             .linux_session
@@ -3320,7 +3328,7 @@ fn submit_decoded_audio(shared: &SharedPipeline, samples: Vec<f32>, channels: u8
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_linux_video(shared: Arc<SharedPipeline>, host_commands: Sender<HostCommand>) {
     while let Some(frame) = shared.video.pop() {
         if shared.linux_software_fallback.load(Ordering::Acquire) {
@@ -3400,11 +3408,11 @@ fn run_linux_video(shared: Arc<SharedPipeline>, host_commands: Sender<HostComman
 
 /// How long frames may be dropped waiting for a recovery keyframe before it is
 /// requested again; a lost request would otherwise leave the stream frozen.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const LINUX_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Tracks a recovery in progress: true when the keyframe request is due again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn linux_keyframe_retry_due(
     waiting_since: &mut Option<std::time::Instant>,
     now: std::time::Instant,
@@ -3422,7 +3430,7 @@ fn linux_keyframe_retry_due(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_embedded_linux_video(shared: Arc<SharedPipeline>) {
     // Set while frames are dropped waiting for a recovery keyframe.
     let mut keyframe_wait: Option<std::time::Instant> = None;
@@ -3491,7 +3499,7 @@ fn run_embedded_linux_video(shared: Arc<SharedPipeline>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_embedded_linux_audio(shared: Arc<SharedPipeline>) {
     while let Some(frame) = shared.audio.pop() {
         if shared.paused.load(Ordering::Acquire) {
@@ -3562,7 +3570,7 @@ fn run_embedded_linux_audio(shared: Arc<SharedPipeline>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_embedded_linux_monitor(
     shared: Arc<SharedPipeline>,
     publisher: crate::GraphicsFramePublisher,
@@ -3757,7 +3765,7 @@ fn run_embedded_linux_monitor(
     stop_linux_session(&shared);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_linux_monitor(shared: Arc<SharedPipeline>, host_commands: Sender<HostCommand>) {
     use std::time::Duration;
 
@@ -3880,7 +3888,7 @@ fn run_linux_monitor(shared: Arc<SharedPipeline>, host_commands: Sender<HostComm
     stop_linux_session(&shared);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn trigger_linux_fallback(
     shared: &SharedPipeline,
     host_commands: &Sender<HostCommand>,
@@ -3903,7 +3911,7 @@ fn trigger_linux_fallback(
     let _ = host_commands.send(HostCommand::FallbackLinux { reason });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn request_linux_keyframe(shared: &SharedPipeline, reason: &str) {
     shared.video_desynced.store(true, Ordering::Release);
     if shared.keyframe_requested.swap(true, Ordering::AcqRel) {
@@ -3922,7 +3930,7 @@ fn request_linux_keyframe(shared: &SharedPipeline, reason: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn stop_linux_session(shared: &SharedPipeline) {
     let session = shared
         .linux_session
@@ -3934,7 +3942,7 @@ fn stop_linux_session(shared: &SharedPipeline) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn report_linux_color_format_change(
     shared: &SharedPipeline,
     reported: &mut Option<MediaColorQuality>,
@@ -3953,7 +3961,7 @@ fn report_linux_color_format_change(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const fn linux_decoder_name(
     backend: opennow_streamer_platform_linux::DecoderBackend,
 ) -> &'static str {
@@ -3969,7 +3977,7 @@ const fn linux_decoder_name(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const fn linux_embedded_backend_label(
     preference: opennow_streamer_platform_linux::DecoderPreference,
 ) -> &'static str {
@@ -3984,7 +3992,7 @@ const fn linux_embedded_backend_label(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const fn linux_audio_backend_name(
     backend: opennow_streamer_platform_linux::AudioBackend,
 ) -> &'static str {
@@ -3994,7 +4002,7 @@ const fn linux_audio_backend_name(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn forward_linux_audio_output_loss(
     shared: &SharedPipeline,
     backend: opennow_streamer_platform_linux::AudioBackend,
@@ -4007,7 +4015,7 @@ fn forward_linux_audio_output_loss(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn forward_linux_audio_output_recovery(
     shared: &SharedPipeline,
     from: opennow_streamer_platform_linux::AudioBackend,
@@ -4024,7 +4032,7 @@ fn forward_linux_audio_output_recovery(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const fn linux_subsystem_name(
     subsystem: opennow_streamer_platform_linux::Subsystem,
 ) -> &'static str {
@@ -4041,7 +4049,7 @@ const fn linux_subsystem_name(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn media_timestamp_us(timestamp: u64, clock_rate_hz: u32) -> u64 {
     if clock_rate_hz == 0 {
         return 0;
@@ -4804,7 +4812,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_stream_color_profiles_preserve_chroma_and_bit_depth() {
         use opennow_streamer_platform_linux::PixelFormat;
@@ -4822,7 +4830,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_decoded_formats_without_a_color_class_are_not_guessed() {
         use opennow_streamer_platform_linux::PixelFormat;
@@ -4835,7 +4843,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_format_change_reports_the_decoded_color_class_once_per_change() {
         use opennow_streamer_platform_linux::{ColorTransfer, PixelFormat, StreamFormat};
@@ -4903,7 +4911,7 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn embedded_linux_rejects_color_downgrades_and_missing_vulkan_owner() {
         use opennow_streamer_platform_linux::DecoderPreference;
@@ -4975,7 +4983,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "hardware-only"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "hardware-only"
+    ))]
     #[test]
     fn hardware_only_embedded_startup_rejects_no_decoder_and_software_before_workers() {
         use opennow_streamer_platform_linux::DecoderPreference;
@@ -5015,7 +5026,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn device_lost_feedback(
         receiver: &Receiver<MediaFeedback>,
     ) -> (&'static str, bool, Option<String>) {
@@ -5032,7 +5043,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_audio_output_feedback_pairs_loss_and_recovery_without_touching_video() {
         use opennow_streamer_platform_linux::AudioBackend;
@@ -5070,7 +5081,7 @@ mod tests {
         assert!(shared.video_desynced.load(Ordering::Acquire));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_audio_output_recovery_pairs_a_backend_that_recovered_itself() {
         use opennow_streamer_platform_linux::AudioBackend;
@@ -5646,19 +5657,19 @@ mod tests {
             mac_software_fallback: AtomicBool::new(true),
             #[cfg(target_os = "windows")]
             windows_bridge: Arc::new(WindowsBridge::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_session: Mutex::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback: Arc::new(AtomicBool::new(true)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_video_mid: Mutex::new(String::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_codec: MediaVideoCodec::H264,
         });
         (shared, receiver)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn hardware_only_standalone_recovery_never_starts_openh264_or_sdl() {
         let (shared, feedback) = software_test_pipeline();
@@ -5980,7 +5991,7 @@ mod tests {
             sink: MediaSink { shared },
             video_worker: None,
             audio_worker: Some(worker),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_monitor: None,
             embedded_host_worker: None,
             #[cfg(target_os = "windows")]
@@ -6046,7 +6057,7 @@ mod tests {
         replacement.stop();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn fatal_standalone_video_still_closes_audio_and_completes_stop() {
         use std::time::Duration;
@@ -6155,13 +6166,13 @@ mod tests {
             MediaStreamConfig::default(),
             #[cfg(target_os = "windows")]
             Arc::new(WindowsBridge::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             LinuxVideoSelection {
                 path: LinuxVideoPath::Software,
                 use_vulkan_output: false,
                 fallback_reason: None,
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Arc::new(AtomicBool::new(true)),
         );
         if crate::HARDWARE_ONLY {
@@ -6214,13 +6225,13 @@ mod tests {
             MediaStreamConfig::default(),
             #[cfg(target_os = "windows")]
             Arc::new(WindowsBridge::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             LinuxVideoSelection {
                 path: LinuxVideoPath::Software,
                 use_vulkan_output: false,
                 fallback_reason: None,
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Arc::new(AtomicBool::new(true)),
         );
         if crate::HARDWARE_ONLY {
@@ -6249,7 +6260,7 @@ mod tests {
         session.stop();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn converts_rtp_timestamps_to_microseconds_without_overflow() {
         assert_eq!(media_timestamp_us(180_000, 90_000), 2_000_000);
