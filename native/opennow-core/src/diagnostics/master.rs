@@ -153,12 +153,13 @@ impl Source {
                 .copy_from_slice(&line[line.len() - cursor.anchor_len..]);
             let text = String::from_utf8_lossy(&line);
             let text = text.trim_end_matches(['\r', '\n']);
-            let detail = match text.split_once(' ') {
-                Some((prefix, detail)) if let Some(timestamp) = trace_timestamp(prefix) => {
-                    cursor.timestamp = Some(timestamp);
-                    detail
-                }
-                _ => text,
+            let detail = if let Some((prefix, detail)) = text.split_once(' ')
+                && let Some(timestamp) = trace_timestamp(prefix)
+            {
+                cursor.timestamp = Some(timestamp);
+                detail
+            } else {
+                text
             };
             traces.push(Trace {
                 timestamp: cursor.timestamp,
