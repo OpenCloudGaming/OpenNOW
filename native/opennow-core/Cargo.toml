@@ -3,7 +3,7 @@ name = "opennow-core"
 version = "1.0.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -33,7 +33,7 @@ subtle = "2"
 tokio = { version = "1", features = ["time"] }
 url = "2"
 webpki-roots = "1"
-zip = { version = "2.4", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 fs2 = "0.4"
 libc = "0.2"
 

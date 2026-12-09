@@ -228,6 +228,27 @@ fn zip_file(path: &Path, entries: &[(&str, &[u8])]) {
 }
 
 #[test]
+fn archive_extracts_deflated_package_entries() {
+    let dir = TempDir::new().unwrap();
+    let package = dir.path().join("update.zip");
+    let bytes = b"candidate executable".repeat(1024);
+    let mut writer = zip::ZipWriter::new(File::create(&package).unwrap());
+    writer
+        .start_file(
+            "bin/app",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.finish().unwrap();
+
+    let destination = dir.path().join("extracted");
+    archive::extract_zip(&package, &destination, false).unwrap();
+    assert_eq!(fs::read(destination.join("bin/app")).unwrap(), bytes);
+}
+
+#[test]
 fn archive_rejects_traversal_case_aliases_and_partial_extraction() {
     for entries in [
         vec![
