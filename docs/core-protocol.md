@@ -796,7 +796,15 @@ reuse that discovery to stop a seat.
 CloudMatch instead of treating the first empty regional response as authoritative.
 Discovery deduplicates session IDs and uses at most four concurrent requests, a
 three-second per-request timeout, a 12-second total budget (including region
-discovery), and at most 32 regional endpoints. If no sessions were found but a
+discovery), and at most 32 regional endpoints. When reconciling a seat, listing
+with a `sessionId` hint, or following a known CloudMatch conflict, discovery
+retries transiently failed requests once while the sought seat has not been found
+and no region has rejected the credentials. This includes region discovery and
+HTTP 408, 425, 429, 500, 502, 503, or 504 (as in session polling), as well as
+transport failures. Retries use a 1.5-second timeout and start 750 ms later, or
+immediately if all requests being retried timed out. They run only when more than
+the delay plus 1.5 seconds remain in the original budget. An ordinary new-launch
+or background sweep does not use this retry. If no sessions were found but a
 region failed, returned invalid data, or could not be checked within these bounds,
 the request fails with `session_discovery_failed` rather than returning an empty
 list. HTTP 401 remains `http_unauthorized` after at most one safe-read renewal;
