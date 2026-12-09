@@ -710,21 +710,19 @@ fn portable_directory_replacement_requires_ack_and_preserves_settings() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application,
-                        },
-                    )
-                    .unwrap();
-                    break;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application,
+                    },
+                )
+                .unwrap();
+                break;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
@@ -765,21 +763,19 @@ fn acknowledged_application_remains_running_after_owner_drop() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application: application.clone(),
-                        },
-                    )
-                    .unwrap();
-                    return application;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application: application.clone(),
+                    },
+                )
+                .unwrap();
+                return application;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
