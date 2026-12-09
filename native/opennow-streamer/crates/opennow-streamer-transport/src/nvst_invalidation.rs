@@ -37,7 +37,7 @@ impl NvstFrameType {
         }
     }
 
-    fn clears_invalidation(self) -> bool {
+    pub(crate) fn clears_invalidation(self) -> bool {
         matches!(self, Self::I | Self::IntraRefresh | Self::RefPicI)
     }
 }
@@ -126,9 +126,21 @@ pub(crate) struct FrameInvalidation {
     active_since: Option<Instant>,
     last_retry_at: Option<Instant>,
     backstop_requested: bool,
+    /// The frames named by the last request that went out ahead of a give-up.
+    anticipated: Option<(u64, u64)>,
 }
 
 impl FrameInvalidation {
+    /// Whether a loss episode is open, i.e. frames are withheld until a recovery frame.
+    pub(crate) fn active(&self) -> bool {
+        self.active_since.is_some()
+    }
+
+    /// Whether recovery is reported by frame range.
+    pub(crate) fn frame_types_known(&self) -> bool {
+        self.frame_types_known
+    }
+
     pub(crate) fn reset(&mut self, feedback: &NvstFeedbackState) {
         feedback.frame_invalidation.discard();
         *self = Self::default();
@@ -142,6 +154,37 @@ impl FrameInvalidation {
         }
         self.active_since.get_or_insert(now);
         true
+    }
+
+    /// A gap has waited the usual time and is held for its retransmission. Report the frames at
+    /// risk now, as the give-up would have. Nothing is withheld: if the retransmission completes
+    /// the gap, the server's answer is an ordinary keyframe; if not, the give-up follows with the
+    /// full range. One request per stall: none while the first frame at risk is one the last
+    /// request named, as it is while retransmissions repair a burst one frame at a time.
+    pub(crate) fn anticipate(&mut self, revealed_by_frame: u32, feedback: &NvstFeedbackState) {
+        let Some(last) = self.last_frame else {
+            return;
+        };
+        let first = u64::from(last) + 1;
+        if !self.frame_types_known
+            || self.active_since.is_some()
+            || self
+                .anticipated
+                .is_some_and(|(from, through)| (from..=through).contains(&first))
+        {
+            return;
+        }
+        let range = (
+            first,
+            first.max(u64::from(revealed_by_frame).saturating_sub(1)),
+        );
+        self.anticipated = Some(range);
+        feedback.frame_invalidation.queue(range);
+        opennow_streamer_protocol::log::log_async(
+            "INFO",
+            "nvst-rfi",
+            &format!("early request frames={}..={}", range.0, range.1),
+        );
     }
 
     pub(crate) fn poll_backstop(
@@ -271,5 +314,6 @@ impl FrameInvalidation {
         self.active_since = None;
         self.last_retry_at = None;
         self.backstop_requested = false;
+        self.anticipated = None;
     }
 }
