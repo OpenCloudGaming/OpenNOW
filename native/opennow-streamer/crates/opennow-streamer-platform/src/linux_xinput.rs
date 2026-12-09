@@ -168,12 +168,11 @@ fn run_xinput_thread(
         },
     ];
     loop {
-        let buttons_held = state
+        let buttons_held = !state
             .pressed_buttons
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            > 0;
+            .is_empty();
         // A round trip to the server (see reconcile_pressed_buttons) can move events from
         // the socket into Xlib's own queue, where poll() cannot see them.
         let queued = unsafe { (xlib.XPending)(display) } > 0;
@@ -322,22 +321,19 @@ fn process_raw_event(
     if !state.enabled.load(Ordering::Acquire) {
         return false;
     }
-    match raw.evtype {
-        xinput2::XI_RawMotion => {
-            let (x, y) = raw_motion(raw);
-            *residual_x += x;
-            *residual_y += y;
-            let delta_x = residual_x.trunc() as i32;
-            let delta_y = residual_y.trunc() as i32;
-            *residual_x -= f64::from(delta_x);
-            *residual_y -= f64::from(delta_y);
-            push_mouse_delta(&state.captured_input, delta_x, delta_y);
-            return true;
-        }
-        // Button events are handled by the event loop (see run_xinput_thread).
-        _ => {}
+    // Button events are handled by the event loop (see run_xinput_thread).
+    if raw.evtype != xinput2::XI_RawMotion {
+        return false;
     }
-    false
+    let (x, y) = raw_motion(raw);
+    *residual_x += x;
+    *residual_y += y;
+    let delta_x = residual_x.trunc() as i32;
+    let delta_y = residual_y.trunc() as i32;
+    *residual_x -= f64::from(delta_x);
+    *residual_y -= f64::from(delta_y);
+    push_mouse_delta(&state.captured_input, delta_x, delta_y);
+    true
 }
 
 fn raw_motion(raw: &xinput2::XIRawEvent) -> (f64, f64) {
