@@ -5,11 +5,44 @@ import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.findRootCoordinates
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+
+/** Uses the live renderer layout for input, including the enclosing Compose zoom and pan. */
+internal class StreamInputLayout {
+    var renderer: StreamVideoSurface? = null
+    var coordinates: LayoutCoordinates? = null
+
+    fun windowOriginInRoot(): Offset {
+        val layout = coordinates?.takeIf { it.isAttached } ?: return Offset.Zero
+        return layout.localToRoot(Offset.Zero) - layout.localToWindow(Offset.Zero)
+    }
+
+    fun rootSize() = coordinates?.takeIf { it.isAttached }?.findRootCoordinates()?.size
+
+    fun videoBounds(eventOriginInRoot: Offset? = null): StreamVideoBounds? {
+        val layout = coordinates?.takeIf { it.isAttached } ?: return null
+        val video = renderer?.laidOutVideoBounds() ?: return null
+        // Activity events are window-local. Compose interop events are translated from the root
+        // to the receiving node's origin but still use the root's pixel scale.
+        fun inEventSpace(point: Offset): Offset = if (eventOriginInRoot == null) {
+            layout.localToWindow(point)
+        } else {
+            layout.localToRoot(point) - eventOriginInRoot
+        }
+        val start = inEventSpace(Offset(video.left, video.top))
+        val end = inEventSpace(Offset(video.left + video.width, video.top + video.height))
+        val width = end.x - start.x
+        val height = end.y - start.y
+        return if (width > 0f && height > 0f) StreamVideoBounds(start.x, start.y, width, height) else null
+    }
+}
 
 internal fun aspectFitStreamSurfaceSize(
     frameWidth: Int,
@@ -43,8 +76,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     @Volatile internal var decoderTarget: DecoderSurfaceTarget? = null
         private set
     private var events: RendererCommon.RendererEvents? = null
-    @Volatile private var frameWidth = 0
-    @Volatile private var frameHeight = 0
+    @Volatile private var decodedSize: Pair<Int, Int>? = null
     internal var stretchToFit = false
         private set
     private var firstFrame = true
@@ -52,8 +84,21 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
 
     // SDR can switch to texture frames before recording; HDR must keep opaque ten-bit output.
     internal val supportsDirectRecording: Boolean get() = sdr != null
-    internal fun currentDecodedSize(): Pair<Int, Int>? =
-        if (frameWidth > 0 && frameHeight > 0) frameWidth to frameHeight else null
+    internal fun currentDecodedSize(): Pair<Int, Int>? = decodedSize
+
+    internal fun laidOutVideoBounds(): StreamVideoBounds? {
+        if (!acceptingFrames || decodedSize == null || !isAttachedToWindow || width <= 0 || height <= 0) return null
+        val video = surfaceView
+        if (video.visibility != VISIBLE || video.width <= 0 || video.height <= 0) return null
+        val scaledWidth = video.width * video.scaleX
+        val scaledHeight = video.height * video.scaleY
+        return StreamVideoBounds(
+            left = video.x + video.pivotX * (1f - video.scaleX),
+            top = video.y + video.pivotY * (1f - video.scaleY),
+            width = scaledWidth,
+            height = scaledHeight,
+        )
+    }
 
     /** Copies only the active video layer, including the direct decoder path. Call on the UI thread. */
     internal suspend fun captureScreenshot(): android.graphics.Bitmap {
@@ -124,9 +169,9 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     }
 
     private fun publishSize(width: Int, height: Int): Boolean {
-        if (width <= 0 || height <= 0 || (frameWidth == width && frameHeight == height)) return false
-        frameWidth = width
-        frameHeight = height
+        val previous = decodedSize
+        if (width <= 0 || height <= 0 || (previous?.first == width && previous.second == height)) return false
+        decodedSize = width to height
         post { requestLayout() }
         return true
     }
@@ -154,7 +199,8 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        val (videoWidth, videoHeight) = aspectFitStreamSurfaceSize(frameWidth, frameHeight, width, height)
+        val frame = decodedSize
+        val (videoWidth, videoHeight) = aspectFitStreamSurfaceSize(frame?.first ?: 0, frame?.second ?: 0, width, height)
         val x = (width - videoWidth) / 2
         val y = (height - videoHeight) / 2
         surfaces.forEach { surface ->

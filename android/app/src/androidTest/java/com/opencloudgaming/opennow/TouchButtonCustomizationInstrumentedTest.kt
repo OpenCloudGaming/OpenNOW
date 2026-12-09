@@ -1,5 +1,15 @@
 package com.opencloudgaming.opennow
 
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -15,12 +25,73 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import java.io.File
 
 class TouchButtonCustomizationInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun importedIconIsSavedWithTheButtonAndTravelsWithTheLayout() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("touch-icon", ".png", context.cacheDir)
+        val original = Bitmap.createBitmap(512, 256, Bitmap.Config.ARGB_8888)
+        original.eraseColor(Color.RED)
+        file.outputStream().use { original.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        original.recycle()
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I, O> onLaunch(
+                    requestCode: Int,
+                    contract: ActivityResultContract<I, O>,
+                    input: I,
+                    options: ActivityOptionsCompat?,
+                ) {
+                    val request = contract.createIntent(context, input)
+                    assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.action)
+                    assertEquals("image/*", request.type)
+                    assertTrue(request.flags and Intent.FLAG_ACTIVITY_NO_USER_ACTION != 0)
+                    dispatchResult(requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file)))
+                }
+            }
+        }
+        var touch by mutableStateOf(AndroidTouchSettings())
+        compose.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+                MaterialTheme { TouchButtonAppearanceEditor(touch) { touch = it } }
+            }
+        }
+        try {
+            compose.onNodeWithText("Customize buttons").performClick()
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Import icon").performScrollTo().performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Replace icon").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText("Save").performClick()
+            assertTrue(file.delete())
+            compose.runOnIdle {
+                val layout = newTouchPreset("Custom", touch)
+                val imported = importTouchPreset(exportTouchPreset(layout))!!
+                val backup = decodeSettingsBackup(encodeSettingsBackup(AppSettings(androidTouch = imported.controls)).inputStream())
+                val icon = backup.androidTouch.buttonAppearances.getValue("RT").customIcon!!
+                val decoded = decodeTouchButtonImage(icon)!!
+                try {
+                    assertEquals(64, decoded.width)
+                    assertEquals(32, decoded.height)
+                    assertEquals(Color.RED, decoded.getPixel(32, 16))
+                } finally {
+                    decoded.recycle()
+                }
+            }
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Use text").performScrollTo().performClick()
+            compose.onNodeWithText("Save").performClick()
+            compose.runOnIdle { assertFalse(touch.buttonAppearances.containsKey("RT")) }
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test fun editorSavesOneButtonAndCancelDiscardsTheDraft() {
         var touch by mutableStateOf(AndroidTouchSettings())
@@ -110,10 +181,16 @@ class TouchButtonCustomizationInstrumentedTest {
         compose.setContent { MaterialTheme { TouchButtonAppearanceEditor(touch) { touch = it } } }
         compose.onNodeWithText("Customize buttons").performClick()
         compose.onNodeWithText("E").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Aiming on button drag").performScrollTo()
+            .assertIsOff().performClick().assertIsOn()
         compose.onNodeWithContentDescription("Button size").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetProgress) { it(0.5f) }
         compose.onNodeWithText("Save").performClick()
-        compose.runOnIdle { assertEquals(0.5f, touch.buttonAppearances.getValue(button.appearanceKey()).sizeScale, 0f) }
+        compose.runOnIdle {
+            val appearance = touch.buttonAppearances.getValue(button.appearanceKey())
+            assertEquals(0.5f, appearance.sizeScale, 0f)
+            assertEquals(true, appearance.aimOnDrag)
+        }
         compose.onNodeWithText("E").performScrollTo().performClick()
         compose.onNodeWithText("Remove button").performScrollTo().performClick()
         compose.runOnIdle {

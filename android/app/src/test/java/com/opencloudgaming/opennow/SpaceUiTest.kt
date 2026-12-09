@@ -61,6 +61,15 @@ class SpaceUiTest {
             openNowRequestedOrientation(0, true, true, false))
     }
 
+    @Test fun multiWindowLetsTheSystemChooseOrientationDuringAStream() {
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            openNowRequestedOrientation(0, true, false, false, inMultiWindow = true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            openNowRequestedOrientation(0, true, false, true, inMultiWindow = true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            openNowRequestedOrientation(0, true, false, false, inMultiWindow = false))
+    }
+
     @Test fun libraryKeepsItsSearchFiltersAndOrdering() {
         val games = listOf(
             GameInfo(id = "1", title = "Zenith", availableStores = listOf("STEAM"), isInLibrary = true),

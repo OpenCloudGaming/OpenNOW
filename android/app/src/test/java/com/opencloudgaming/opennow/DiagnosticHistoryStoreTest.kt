@@ -1,6 +1,8 @@
 package com.opencloudgaming.opennow
 
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -9,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class DiagnosticHistoryStoreTest {
@@ -127,7 +130,7 @@ class DiagnosticHistoryStoreTest {
     fun boundedSnapshotKeepsBothTheHeaderAndLatestEvidence() {
         val original = "header-" + "x".repeat(500) + "-latest"
 
-        val bounded = boundDiagnosticSnapshot(original, maxCharacters = 256)
+        val bounded = boundDiagnosticSnapshot(original, maxBytes = 256)
 
         assertTrue(bounded.startsWith("header-"))
         assertTrue(bounded.endsWith("-latest"))
@@ -146,6 +149,72 @@ class DiagnosticHistoryStoreTest {
         assertTrue(api[0].toString().contains("500"))
         assertTrue(api[0].toString().contains("persisted_snapshot_limit"))
         assertTrue(bounded.length <= 2048)
+    }
+
+    @Test
+    fun budgetIncludesAllStagingFilesAndBothExportRuns() {
+        assertTrue(DIAGNOSTIC_DISK_MAX_BYTES < DIAGNOSTIC_LOG_LIMIT_BYTES)
+        val current = "界".repeat(DIAGNOSTIC_CURRENT_EXPORT_BYTES / 3)
+        val checkpoint = "🔥".repeat(DIAGNOSTIC_CHECKPOINT_BYTES / 4)
+        val previous = "界".repeat(DIAGNOSTIC_HISTORY_TEXT_BYTES / 3)
+
+        val export = assembleDiagnosticExport(current, checkpoint, PreviousDiagnosticSnapshot(42L, previous))
+
+        assertTrue(export.toByteArray(Charsets.UTF_8).size < 10_000_000)
+        assertTrue(export.contains(checkpoint))
+        assertTrue(export.contains(previous))
+    }
+
+    @Test
+    fun writeLimitRejectsOverflowBeforeWritingAndKeepsTheStageWithinBudget() {
+        val bytes = ByteArrayOutputStream()
+        val staged = DiagnosticFileOutput(bytes, 8)
+        staged.write(ByteArray(7))
+        assertThrows(IOException::class.java) { staged.write(ByteArray(2)) }
+        assertEquals(7, bytes.size())
+        staged.write(0)
+        assertThrows(IOException::class.java) { staged.write(0) }
+        assertEquals(8, bytes.size())
+    }
+
+    @Test
+    fun startupDiscardsOversizedLegacyBodiesAndStagingWithoutReplacingPreviousEvidence() {
+        val directory = Files.createTempDirectory("diagnostic-legacy").toFile()
+        try {
+            val store = DiagnosticHistoryStore(directory) { 1234L }
+            store.saveCurrent("previous evidence")
+            store.beginAppRun()
+            val history = directory.resolve("diagnostic-history")
+            val tooLarge = history.resolve("current.txt.gz")
+            tooLarge.writeBytes(ByteArray(DIAGNOSTIC_HISTORY_FILE_BYTES + 1))
+            val interrupted = history.resolve("last-stream.json.gz.stage")
+            interrupted.writeText("interrupted")
+
+            store.beginAppRun()
+
+            assertFalse(tooLarge.exists())
+            assertFalse(interrupted.exists())
+            assertEquals("previous evidence", store.previousSnapshot()?.text)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun byteLimitCompactsMultibyteBodiesWhileKeepingFailureEvidenceAndJson() {
+        val original = "Header\n<parser>\n" +
+            """{"schemaVersion":2,"stream":{"state":"failed"},"api":[{"statusCode":200,"response":"${"界".repeat(800)}"},{"statusCode":500,"response":{"requestStatus":{"statusCode":89,"statusDescription":"STORAGE UNAVAILABLE"},"body":"${"界".repeat(800)}"}}]}""" +
+            "\n</parser>"
+
+        val bounded = boundDiagnosticSnapshot(original, 1_800)
+        val parser = OpenNowJson.parseToJsonElement(bounded.substringAfter("<parser>\n").substringBefore("\n</parser>"))
+
+        assertTrue(original.length < 2_000)
+        assertTrue(bounded.toByteArray(Charsets.UTF_8).size <= 1_800)
+        assertTrue(parser.toString().contains("STORAGE UNAVAILABLE"))
+        assertTrue(parser.toString().contains("persisted_snapshot_limit"))
+        assertTrue(parser.toString().contains("byteLimit"))
+        assertTrue(parser.toString().contains("failed"))
     }
 
     @Test

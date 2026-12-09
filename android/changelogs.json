@@ -1,5 +1,23 @@
 {
-    "212": {
+  "221": {
+    "version": "2.6.5",
+    "notes": [
+      "Queue fixes",
+      "Controller fixes",
+      "Better logging",
+      "Controller layout fixes",
+      "Controller layout per game",
+      "Google AI suggestions with controller layout (depends on device)",
+      "RMB and LMB fixes",
+      "DLSS Settings",
+      "Split screen Support",
+      "Hide touch controls through status bar",
+      "Better debug logging",
+      "Key mapping fixes",
+      "Aim on button drag"
+    ]
+  },
+  "212": {
     "version": "2.5.6",
     "notes": [
       "Per-game controller settings",

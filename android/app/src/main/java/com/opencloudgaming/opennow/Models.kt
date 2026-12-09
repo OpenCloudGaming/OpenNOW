@@ -610,6 +610,7 @@ internal const val GAME_BORDERS_DEFAULT_VERSION = 1
 @Serializable
 data class AppSettings(
     val stream: StreamSettings = StreamSettings(),
+    val dlssOverrides: DlssOverrides = DlssOverrides(),
     /** Persisted SAF tree URI used for subsequent stream recordings. */
     val recordingDirectoryUri: String? = null,
     val streamPreset: StreamPreset = StreamPreset.Recommended,
@@ -1609,6 +1610,7 @@ data class SubscriptionInfo(
     val isUnlimited: Boolean = false,
     val storageAddon: StorageAddon? = null,
     val entitledResolutions: List<EntitledResolution> = emptyList(),
+    val dlssOverrideEntitlements: DlssOverrideEntitlements? = null,
 )
 
 @Serializable

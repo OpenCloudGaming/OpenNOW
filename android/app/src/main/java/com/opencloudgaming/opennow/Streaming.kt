@@ -700,9 +700,6 @@ class NativeStreamClient(
                                 "->${videoWidth}x$videoHeight rotation=$rotation keeping transport"
                     }
                     NativeInputDiagnostics.add(resolutionMessage)
-                    if (videoWidth > 0 && videoHeight > 0) {
-                        NativeStreamInputRouter.setDecodedStreamResolution(videoWidth, videoHeight)
-                    }
                     if (transition?.isInitial == false) {
                         scope.launch {
                             if (renderer !== rendererView) return@launch
@@ -719,13 +716,11 @@ class NativeStreamClient(
                         }
                     }
                     rendererView.post {
-                        if (
-                            renderer !== rendererView ||
-                            rendererView.width <= 0 ||
-                            rendererView.height <= 0
-                        ) {
-                            return@post
+                        if (renderer !== rendererView) return@post
+                        rendererView.currentDecodedSize()?.let { (width, height) ->
+                            NativeStreamInputRouter.setDecodedStreamResolution(width, height)
                         }
+                        if (rendererView.width <= 0 || rendererView.height <= 0) return@post
                         val nextFixedSizeSurface = shouldUseFixedSizeStreamSurface(
                             videoWidth = videoWidth,
                             videoHeight = videoHeight,
@@ -886,20 +881,16 @@ class NativeStreamClient(
     }
 
     /**
-     * Applies every mid-session-adjustable setting in one call so overlay and settings-screen
-     * changes reach the renderer, the haptics advertisement, and the input router together. All
-     * three setters are idempotent (guarded on value change), so this is safe to invoke from any
-     * LaunchedEffect keyed on the relevant fields — including on every AndroidView update.
+     * Applies live mouse, sharpening, and haptics settings. Both setters are idempotent, so this
+     * is safe to call on every AndroidView update.
      */
     fun applyLiveSettings(
         rendererSettings: StreamSettings,
         vibrationEnabled: Boolean,
         hapticsOutput: HapticsOutputPreference,
-        stretchToFit: Boolean,
     ) {
         updateRendererSettings(rendererSettings)
         updateHapticsSettings(vibrationEnabled, hapticsOutput)
-        NativeStreamInputRouter.setStretchToFit(stretchToFit)
     }
 
     fun updateControllerMouseAssistAutoArm(enabled: Boolean) {

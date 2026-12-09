@@ -96,12 +96,30 @@ internal data class DiagnosticApiEntry(
     // snapshots instead of rescanning up to two MiB of retained responses every 30 seconds.
     val sanitizedExport: JsonObject by lazy { sanitizeDiagnosticParserJson(toJson()).jsonObject }
 
+    val providerStatus: JsonObject? by lazy {
+        if (!response.applicationFailure && (statusCode ?: 0) in 200..299 && !url.contains("/v2/session")) null
+        else ((response.json as? JsonObject)?.get("requestStatus") as? JsonObject)?.let { status ->
+            buildJsonObject {
+                for (key in listOf("statusCode", "statusDescription", "serverId", "unifiedErrorCode")) {
+                    val value = status[key] as? JsonPrimitive ?: continue
+                    put(key, if (value.isString) JsonPrimitive(value.content.take(512)) else value)
+                }
+            }
+        }
+    }
+
+    val sanitizedHistoryExport: JsonObject by lazy {
+        val fields = metadata().toMutableMap()
+        providerStatus?.let { fields["response"] = buildJsonObject { put("requestStatus", it) } }
+        fields["payloadOmission"] = JsonPrimitive("periodic_snapshot")
+        sanitizeDiagnosticParserJson(JsonObject(fields)).jsonObject
+    }
+
     val capturedChars: Int get() = request.capturedChars + response.capturedChars +
         requestQuery.capturedChars + requestHeaders.capturedChars + responseHeaders.capturedChars
     val truncatedBodies: Int get() = listOf(request, response, requestQuery, requestHeaders, responseHeaders).count { it.truncated }
 
     fun summary(): String {
-        val providerStatus = (response.json as? JsonObject)?.get("requestStatus") as? JsonObject
         val description = (providerStatus?.get("statusDescription") as? JsonPrimitive)?.contentOrNull
         return "${diagnosticTimestamp(timestampMs)} $method $url -> ${statusCode ?: "ERR"} " +
             "started=${diagnosticTimestamp(timestampMs - elapsedMs)} " +
@@ -109,7 +127,7 @@ internal data class DiagnosticApiEntry(
             (description?.let { " providerStatus=$it" } ?: "") + (error?.let { " error=$it" } ?: "")
     }
 
-    fun toJson(): JsonObject = buildJsonObject {
+    private fun metadata(): JsonObject = buildJsonObject {
         put("timestamp", diagnosticTimestamp(timestampMs))
         put("firstTimestamp", diagnosticTimestamp(firstTimestampMs))
         put("count", count)
@@ -119,13 +137,17 @@ internal data class DiagnosticApiEntry(
         put("elapsedMs", elapsedMs)
         requestBytes?.let { put("requestBytes", it) }
         put("responseChars", responseChars)
+        put("truncatedBodies", truncatedBodies)
+        error?.let { put("error", it) }
+    }
+
+    fun toJson(): JsonObject = buildJsonObject {
+        metadata().forEach { (key, value) -> put(key, value) }
         if (request.originalChars > 0) put("request", request.json)
         if (response.originalChars > 0) put("response", response.json)
         if (requestQuery.json != JsonNull) put("requestQuery", requestQuery.json)
         if (requestHeaders.json != JsonNull) put("requestHeaders", requestHeaders.json)
         if (responseHeaders.json != JsonNull) put("responseHeaders", responseHeaders.json)
-        put("truncatedBodies", truncatedBodies)
-        error?.let { put("error", it) }
     }
 }
 

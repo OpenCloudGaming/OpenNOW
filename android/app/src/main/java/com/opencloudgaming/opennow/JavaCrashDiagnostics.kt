@@ -13,13 +13,16 @@ import kotlinx.serialization.json.put
 /** Independent of periodic exports: even a crash on the first stream frame leaves evidence. */
 internal class JavaCrashDiagnostics(private val directory: File) {
     private val file = File(directory, "last-java-crash.json")
+    private val staged = File(directory, "last-java-crash.json.stage")
     private val writing = AtomicBoolean(false)
     @Volatile var streamContext: String = "No stream UI active"
     private var previous: JsonObject? = null
 
     fun loadPrevious() {
         previous = runCatching {
-            if (!file.isFile || file.length() > MAX_CRASH_CHARACTERS * 6L) null
+            staged.delete()
+            file.discardOversizedDiagnostic(DIAGNOSTIC_CRASH_BYTES)
+            if (!file.isFile) null
             else OpenNowJson.parseToJsonElement(file.readText()) as? JsonObject
         }.getOrNull()
     }
@@ -60,12 +63,17 @@ internal class JavaCrashDiagnostics(private val directory: File) {
             (sanitized.getValue("stackTrace") as JsonPrimitive).content.take(MAX_CRASH_CHARACTERS),
         ))).toString()
         directory.mkdirs()
-        val staged = File(directory, "last-java-crash.json.stage")
-        FileOutputStream(staged).use { output ->
-            output.write(text.toByteArray(Charsets.UTF_8))
-            output.fd.sync()
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        check(bytes.size <= DIAGNOSTIC_CRASH_BYTES) { "Java crash report exceeds its byte limit" }
+        try {
+            FileOutputStream(staged).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
+            check(staged.renameTo(file)) { "Could not retain Java crash" }
+        } finally {
+            staged.delete()
         }
-        check(staged.renameTo(file)) { "Could not retain Java crash" }
     }
 
     private companion object {

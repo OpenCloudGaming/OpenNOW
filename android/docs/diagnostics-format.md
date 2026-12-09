@@ -1,7 +1,7 @@
 # Android diagnostics format 2
 
 The phone's Export logs and Copy logs actions produce readable text with API request summaries.
-Bug-report attachments and QR uploads include the readable report and full JSON between lines
+Bug-report attachments and QR uploads include the readable report and structured JSON between lines
 containing `<parser>` and `</parser>`. A previous app run may follow with its own block. The
 first JSON block contains the current run.
 
@@ -212,7 +212,14 @@ such as `/processExitHistory/records/0`. They belong to **previous app processes
 the exit timestamp with the previous-run parser block. Their presence does not prove the current
 session crashed or that a nearby API response caused the exit.
 
-Persisted previous-run snapshots have a 16,777,216-character safety ceiling. If exceeded, API bodies
-are replaced with explicit `persisted_snapshot_limit` markers without changing API record indexes,
-and `persistence.truncated` is set. Exceptional oversized non-API content yields an explicit
-`incomplete: true` parser block instead of broken JSON. Check `incomplete` before inspecting fields.
+Android keeps the combined diagnostic export below 10,000,000 UTF-8 bytes, including the previous
+run and stream checkpoint. The private diagnostic-history directory has an independent budget
+below the same limit, including files being staged. Startup removes legacy files that exceed
+their new on-disk allowances and ignores malformed or oversized inflated snapshots.
+
+Periodic history keeps API routes, timing, HTTP and provider status and failure details, with
+`payloadOmission: periodic_snapshot` on its API records. Detailed request and response bodies
+are included in the current on-demand report within the export budget. Size reduction preserves
+API record indexes and marks affected records with `payloadOmission: persisted_snapshot_limit` and
+the parser with `persistence.truncated` and `persistence.byteLimit`. Exceptionally large non-API
+content can produce a partial parser block with `incomplete: true`.

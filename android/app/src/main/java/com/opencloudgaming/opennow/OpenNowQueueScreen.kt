@@ -88,6 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -140,6 +141,14 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
     val visibleQueuePosition = rememberStableQueuePosition(session?.sessionId, queuePosition)
     val launchStatus = queueLaunchStatus(state, visibleQueuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
+    val queueWait by viewModel.queueWait.collectAsStateWithLifecycle()
+    val waitCopy = if (state.streamStatus == "queue" && queuePosition != null &&
+        launchStatus.kind == QueueLaunchStatusKind.QueuePosition && session?.adState?.isQueuePaused != true
+    ) {
+        queueWaitText(queueWait?.takeIf { it.sessionId == session?.sessionId })
+    } else {
+        null
+    }
     val isSettingUp = launchStatus.kind == QueueLaunchStatusKind.ConnectingStream ||
         launchStatus.kind == QueueLaunchStatusKind.SettingUpRig
     val setupProgress = remember(session?.sessionId) { Animatable(0f) }
@@ -161,6 +170,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
     if (state.settings.experimentalSpaceUi && !hasPlayableAd) {
         SpaceLaunchScreen(state, queueCopy,
             queuePosition = visibleQueuePosition.takeIf { launchStatus.kind == QueueLaunchStatusKind.QueuePosition },
+            waitCopy = waitCopy,
             connectingProgress = setupProgressProvider.takeIf { isSettingUp },
             onMinimize = viewModel::minimizeStreamLaunch,
             onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) })
@@ -218,6 +228,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                         game = game,
                         queueCopy = queueCopy,
                         queuePosition = visibleQueuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
                         playbackKey = session?.sessionId.orEmpty(),
@@ -234,6 +245,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                         game = game,
                         queueCopy = queueCopy,
                         queuePosition = visibleQueuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
                         compact = false,
@@ -769,6 +781,32 @@ private fun queueLaunchStatusText(state: OpenNowUiState, queuePosition: Int?): S
 }
 
 @Composable
+private fun queueWaitText(update: QueueWaitUpdate?): String? {
+    if (update == null) return null
+    var expired by remember(update.expiresAtMs) { mutableStateOf(false) }
+    LaunchedEffect(update.expiresAtMs) {
+        delay((update.expiresAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        expired = true
+    }
+    if (expired || SystemClock.elapsedRealtime() >= update.expiresAtMs) return null
+    return when (val status = update.status) {
+        QueueWaitStatus.Holding -> stringResource(R.string.queue_wait_holding)
+        is QueueWaitStatus.Estimate -> when {
+            status.lowMinutes > 60 -> stringResource(R.string.queue_wait_over_one_hour)
+            status.lowMinutes == 1 && status.highMinutes == 1 -> stringResource(R.string.queue_wait_about_one_minute)
+            status.lowMinutes == status.highMinutes -> stringResource(R.string.queue_wait_about_minutes, status.lowMinutes)
+            status.highMinutes > 60 -> stringResource(R.string.queue_wait_open_range, status.lowMinutes)
+            else -> stringResource(R.string.queue_wait_range, status.lowMinutes, status.highMinutes)
+        }
+    }
+}
+
+@Composable
+private fun QueueWaitLabel(copy: String) {
+    Text(copy, color = TextMuted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+}
+
+@Composable
 private fun QueueProgressIndicator(
     connectingProgress: (() -> Float)?,
     modifier: Modifier = Modifier,
@@ -801,6 +839,7 @@ private fun QueueStatusPanel(
     game: GameInfo?,
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     error: String?,
     compact: Boolean,
@@ -837,6 +876,7 @@ private fun QueueStatusPanel(
             queuePosition = queuePosition,
             compact = compact,
         )
+        waitCopy?.let { QueueWaitLabel(it) }
         Spacer(Modifier.height(if (compact) 14.dp else 18.dp))
         QueueProgressIndicator(
             connectingProgress = connectingProgress,
@@ -934,6 +974,7 @@ private fun QueueAdPanel(
     game: GameInfo?,
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     error: String?,
     playbackKey: String,
@@ -971,6 +1012,7 @@ private fun QueueAdPanel(
                     QueueStatusAndActions(
                         queueCopy = queueCopy,
                         queuePosition = queuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = connectingProgress,
                         compact = true,
                         stackActions = true,
@@ -1001,6 +1043,7 @@ private fun QueueAdPanel(
                 QueueStatusAndActions(
                     queueCopy = queueCopy,
                     queuePosition = queuePosition,
+                    waitCopy = waitCopy,
                     connectingProgress = connectingProgress,
                     compact = false,
                     stackActions = false,
@@ -1071,6 +1114,7 @@ private fun QueueAdHeading(game: GameInfo?, compact: Boolean) {
 private fun QueueStatusAndActions(
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     compact: Boolean,
     stackActions: Boolean,
@@ -1087,6 +1131,7 @@ private fun QueueStatusAndActions(
             queuePosition = queuePosition,
             compact = compact,
         )
+        waitCopy?.let { QueueWaitLabel(it) }
         QueueProgressIndicator(
             connectingProgress = connectingProgress,
             modifier = Modifier.fillMaxWidth(),

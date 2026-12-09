@@ -20,9 +20,10 @@ internal fun applyOpenNowSystemBars(window: Window, immersive: Boolean) {
     }
 }
 
-/** Space UI stays landscape even while stream settings are open. */
+/** Space UI stays landscape in fullscreen, including while stream settings are open. */
 internal fun openNowRequestedOrientation(defaultOrientation: Int, streamLocked: Boolean,
-    streamPanelExpanded: Boolean, spaceEnabled: Boolean): Int = when {
+    streamPanelExpanded: Boolean, spaceEnabled: Boolean, inMultiWindow: Boolean = false): Int = when {
+    inMultiWindow -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     spaceEnabled -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     streamPanelExpanded -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     streamLocked -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE

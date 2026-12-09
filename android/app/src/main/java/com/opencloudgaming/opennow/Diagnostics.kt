@@ -288,12 +288,16 @@ internal fun renderDiagnosticReport(
     humanText: String,
     data: JsonObject,
     apiEntries: List<DiagnosticApiEntry>? = null,
+    forHistory: Boolean = false,
 ): String {
     // Only immutable API entries supply cached redaction; all other report fields are still
     // sanitized on every capture. Generic callers with data.api retain full sanitization.
     val current = if (apiEntries == null) data else JsonObject(data - "api")
     val sanitized = sanitizeDiagnosticParserJson(current).jsonObject
     val complete = if (apiEntries == null) sanitized else JsonObject(sanitized +
-        ("api" to JsonArray(apiEntries.map { it.sanitizedExport })))
-    return sanitizeDiagnosticText(humanText).trimEnd() + "\n\n" + diagnosticParserBlock(complete)
+        ("api" to JsonArray(apiEntries.map { if (forHistory) it.sanitizedHistoryExport else it.sanitizedExport })))
+    val report = sanitizeDiagnosticText(humanText).trimEnd() + "\n\n" + diagnosticParserBlock(complete)
+    return boundDiagnosticSnapshot(
+        report, if (forHistory) DIAGNOSTIC_HISTORY_TEXT_BYTES else DIAGNOSTIC_CURRENT_EXPORT_BYTES, complete,
+    )
 }

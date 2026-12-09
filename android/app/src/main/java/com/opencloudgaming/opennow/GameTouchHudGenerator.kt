@@ -8,6 +8,8 @@ import androidx.annotation.ChecksSdkIntAtLeast
 import androidx.annotation.RequiresApi
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
+import com.google.mlkit.genai.common.GenAiException
+import com.google.mlkit.genai.common.GenAiException.ErrorCode
 import com.google.mlkit.genai.prompt.Generation
 import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.TextPart
@@ -55,7 +57,7 @@ internal fun AndroidTouchSettings.withGeneratedHud(hud: List<GeneratedHudButton>
 @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.P)
 internal fun gameTouchHudGeneratorSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
 
-internal class HudModelUnavailable : IllegalStateException()
+internal class HudModelUnavailable(cause: Throwable? = null) : IllegalStateException(cause)
 internal class HudModelDownloading : IllegalStateException()
 
 @RequiresApi(Build.VERSION_CODES.P)
@@ -109,6 +111,14 @@ internal suspend fun generateGameTouchHud(
         val buttons = parseGeneratedHud(response.candidates.firstOrNull()?.text.orEmpty())
         check(buttons.isNotEmpty())
         return buttons
+    } catch (failure: GenAiException) {
+        when (failure.errorCode) {
+            ErrorCode.NOT_AVAILABLE,
+            ErrorCode.NOT_SUPPORTED,
+            ErrorCode.NEEDS_SYSTEM_UPDATE,
+            ErrorCode.AICORE_INCOMPATIBLE -> throw HudModelUnavailable(failure)
+            else -> throw failure
+        }
     } finally {
         model.close()
     }

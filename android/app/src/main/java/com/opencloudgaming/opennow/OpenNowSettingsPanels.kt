@@ -1783,7 +1783,7 @@ private fun DonateButton(
     }
 }
 
-private suspend fun openExternalUrlOrCopy(
+internal suspend fun openExternalUrlOrCopy(
     context: android.content.Context,
     clipboard: Clipboard,
     url: String,

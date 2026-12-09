@@ -45,6 +45,7 @@ internal fun StreamTouchLayoutOverlay(
     layoutEditing: Boolean,
     inputEnabled: Boolean,
     inputResetKey: Any = Unit,
+    controlsHidden: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     // The editor's pending offsets belong to the layout that was open when the drag started.
@@ -77,6 +78,7 @@ internal fun StreamTouchLayoutOverlay(
             },
             inputEnabled = inputEnabled,
             inputResetKey = inputResetKey,
+            controlsHidden = controlsHidden,
             modifier = modifier,
         )
     }

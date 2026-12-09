@@ -343,6 +343,7 @@ internal fun AppSettings.normalizedForAndroid(): AppSettings {
         uiAccent = if (uiAccent == UiAccent.LegacyOrange) UiAccent.Violet else uiAccent,
         selectionEffectColors = selectionEffectColors?.normalized(),
         stream = lowPowerSafe,
+        dlssOverrides = dlssOverrides.normalized(),
         posterSizeScale = posterSizeScale.finiteIn(MIN_GAME_CARD_SCALE, MAX_GAME_CARD_SCALE, 1f),
         navigationRailBackgroundOpacity = navigationRailBackgroundOpacity?.finiteIn(0f, 1f, 0.75f),
         uselessMascotDelaySeconds = normalizeMascotDelaySeconds(uselessMascotDelaySeconds),

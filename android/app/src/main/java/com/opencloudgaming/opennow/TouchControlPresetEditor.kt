@@ -34,6 +34,7 @@ internal fun TouchControlPresetEditor(
     val applied = stringResource(R.string.touch_preset_applied)
     val saved = stringResource(R.string.touch_preset_saved)
     val deleted = stringResource(R.string.touch_preset_deleted)
+    val tooLarge = stringResource(R.string.game_touch_layout_share_too_large)
     ControlNavigationRow(stringResource(R.string.touch_presets_themes), onClick = { open = true })
     if (!open) return
     AlertDialog(
@@ -46,7 +47,7 @@ internal fun TouchControlPresetEditor(
                 Text(stringResource(R.string.touch_presets_builtin), style = MaterialTheme.typography.titleSmall)
                 builtinTouchPresets().forEach { preset ->
                     OutlinedButton(
-                        onClick = { onTouchChange(touch.applyingTouchPreset(preset)); notice = applied },
+                        onClick = { onTouchChange(touch.applyingGamepadStarter(preset)); notice = applied },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.fillMaxWidth()) {
@@ -116,7 +117,16 @@ internal fun TouchControlPresetEditor(
                         }) { Text(stringResource(R.string.touch_preset_replace)) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { code = exportTouchPreset(preset); invalid = false; sharing = true }) {
+                        TextButton(onClick = {
+                            val exported = exportTouchPreset(preset)
+                            if (exported.length <= MAX_TOUCH_PRESET_CODE) {
+                                code = exported
+                                invalid = false
+                                sharing = true
+                            } else {
+                                notice = tooLarge
+                            }
+                        }) {
                             Text(stringResource(R.string.touch_preset_export_yaml))
                         }
                         TextButton(onClick = { onPresetsChange(presets.filterNot { it.id == preset.id }); notice = deleted }) {

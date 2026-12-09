@@ -84,9 +84,17 @@ internal fun newTouchPreset(
     description = description.filterNot(Char::isISOControl).trim().take(240),
 )
 
-/** Applying a layout must not change input mode or hide an active overlay. */
+/** Restore the complete layout while keeping the active input preferences. */
 internal fun AndroidTouchSettings.applyingTouchPreset(preset: TouchControlPreset): AndroidTouchSettings =
-    preset.controls.normalizedPresetControls().withInputPreferencesFrom(this).copy(keyboardButtons = keyboardButtons)
+    preset.controls.normalizedPresetControls().withInputPreferencesFrom(this)
+
+/** Built-in gamepad starters keep the existing keyboard mappings and their saved edits. */
+internal fun AndroidTouchSettings.applyingGamepadStarter(preset: TouchControlPreset): AndroidTouchSettings =
+    applyingTouchPreset(preset.copy(controls = preset.controls.copy(
+        keyboardButtons = keyboardButtons,
+        offsets = preset.controls.offsets + offsets.filterKeys { it.startsWith("keyboard_") },
+        buttonAppearances = preset.controls.buttonAppearances + buttonAppearances.filterKeys { it.startsWith("keyboard_") },
+    )))
 
 internal fun exportTouchPreset(preset: TouchControlPreset): String {
     val shared = SharedTouchPreset(

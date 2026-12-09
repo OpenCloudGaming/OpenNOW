@@ -98,6 +98,9 @@ class MainActivity : ComponentActivity() {
             defaultLightNavigationBars = it.isAppearanceLightNavigationBars
         }
         defaultRequestedOrientation = requestedOrientation
+        addOnMultiWindowModeChangedListener {
+            applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
+        }
         volumeControlStream = AudioManager.STREAM_MUSIC
         val openNowApplication = application as OpenNowApplication
         pendingExternalLaunchIntent = intent
@@ -440,16 +443,19 @@ class MainActivity : ComponentActivity() {
             }
             if (NativeStreamInputRouter.shouldConsumeUiTransitionTouchBeforeViews(event)) return true
             if (decorView != null && NativeStreamInputRouter.dispatchExternalMouseTouch(event, decorView.width, decorView.height)) return true
-            if (decorView != null && NativeStreamInputRouter.shouldForwardTouchBeforeViews(event, decorView.width, decorView.height)) {
+            val forwardedBeforeViews = if (decorView != null && NativeStreamInputRouter.shouldForwardTouchBeforeViews(event, decorView.width, decorView.height)) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     NativeInputDiagnostics.retainTouchRoute("activity.forward-before-views") {
                         "activity touch forwardBeforeViews size=${decorView.width}x${decorView.height}"
                     }
                 }
                 val forwarded = NativeStreamInputRouter.dispatchTouch(event, decorView.width, decorView.height)
-                if (NativeStreamInputRouter.shouldCaptureTouchBeforeViews(event, decorView.width, decorView.height) && forwarded) {
+                if (forwarded && NativeStreamInputRouter.shouldCaptureForwardedTouch(event)) {
                     return true
                 }
+                forwarded
+            } else {
+                null
             }
             val handled = super.dispatchTouchEvent(event)
             if (handled) {
@@ -460,6 +466,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return true
             }
+            if (forwardedBeforeViews != null) return forwardedBeforeViews
             return if (decorView != null) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     NativeInputDiagnostics.retainTouchRoute("activity.fallback") {
@@ -493,6 +500,10 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mascotActivity.updateFocused(hasFocus)
+        // Returning from Recents can restore focus without another onResume callback.
+        if (hasFocus && startupDataReady) {
+            viewModel.setAndroidPictureInPictureActive(isAndroidPictureInPictureActive())
+        }
         if (!hasFocus) {
             cancelPendingExternalMousePointerCapture()
             // Pixel desktop and other freeform environments can intercept a shortcut after its
@@ -645,7 +656,7 @@ class MainActivity : ComponentActivity() {
     private fun applyPhoneStreamOrientationLock(active: Boolean) {
         phoneStreamOrientationLocked = active
         val nextOrientation = openNowRequestedOrientation(defaultRequestedOrientation, active,
-            streamPanelExpanded, spaceUiOrientationLocked)
+            streamPanelExpanded, spaceUiOrientationLocked, isInMultiWindowMode)
         if (requestedOrientation != nextOrientation) requestedOrientation = nextOrientation
     }
 

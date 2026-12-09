@@ -26,7 +26,7 @@ import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
 
 @Composable
 internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize: () -> Unit, onCancel: () -> Unit,
-    queuePosition: Int? = null, connectingProgress: (() -> Float)? = null) {
+    queuePosition: Int? = null, waitCopy: String? = null, connectingProgress: (() -> Float)? = null) {
     val context = LocalContext.current
     val requester = remember { FocusRequester() }
     val focused = LocalWindowInfo.current.isWindowFocused
@@ -55,6 +55,7 @@ internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize
                                 style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp, fontWeight = FontWeight.Normal),
                                 contentColor = SpaceWhite, reduceMotion = LocalReduceForegroundMotion.current)
                         }
+                        waitCopy?.let { Text(it, color = SpaceWhite, style = MaterialTheme.typography.bodyMedium) }
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error, maxLines = 3) }
                     }
                 }

@@ -16,7 +16,7 @@ class DiagnosticReportTest {
         assertTrue(full.contains("<parser>"))
     }
 
-    @Test fun periodicExportPreservesPayloadAndRedactionWithCachedApiEntries() {
+    @Test fun onDemandExportPreservesPayloadAndRedactionWithCachedApiEntries() {
         val entry = DiagnosticApiEntry(
             timestampMs = 1000, method = "GET", url = "https://example.com/session",
             statusCode = 200, elapsedMs = 10, requestBytes = null, responseChars = 100,
@@ -36,6 +36,25 @@ class DiagnosticReportTest {
             assertFalse(cached.contains("private-"))
             assertEquals(60, parse(cached).jsonObject["api"]!!.jsonArray[0].jsonObject["response"]!!.jsonObject["stream"]!!.jsonObject["fps"]!!.jsonPrimitive.int)
         }
+    }
+
+    @Test
+    fun periodicSnapshotRetainsProviderErrorMetadataWithoutVerboseBodies() {
+        val entry = DiagnosticApiEntry(
+            timestampMs = 1000, method = "POST", url = "https://example.com/v2/session",
+            statusCode = 500, elapsedMs = 10, requestBytes = 20, responseChars = 150,
+            request = DiagnosticApiBody("""{"frameRate":60}"""),
+            response = DiagnosticApiBody("""{"requestStatus":{"statusCode":89,"statusDescription":"STORAGE_UNAVAILABLE"},"verboseBody":"xyz"}"""),
+        )
+        val history = renderDiagnosticReport("diagnostics", buildJsonObject {}, listOf(entry), forHistory = true)
+        val record = OpenNowJson.parseToJsonElement(history.substringAfter("<parser>\n").substringBefore("\n</parser>"))
+            .jsonObject.getValue("api").jsonArray.single().jsonObject
+
+        assertEquals(500, record.getValue("statusCode").jsonPrimitive.int)
+        assertEquals("periodic_snapshot", record.getValue("payloadOmission").jsonPrimitive.content)
+        assertEquals(89, record.getValue("response").jsonObject.getValue("requestStatus").jsonObject.getValue("statusCode").jsonPrimitive.int)
+        assertFalse(history.contains("frameRate"))
+        assertFalse(history.contains("verboseBody"))
     }
 
     @Test

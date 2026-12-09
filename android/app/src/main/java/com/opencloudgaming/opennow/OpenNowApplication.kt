@@ -25,6 +25,7 @@ import kotlinx.coroutines.withContext
 class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startupDataReady = CompletableDeferred<Unit>()
+    private val diagnosticsReady = CompletableDeferred<Unit>()
     @Volatile private var artworkImageLoader: ImageLoader? = null
     internal val httpClient by lazy(::defaultHttpClient)
     internal val serverInfoRepository by lazy { GfnServerInfoRepository(httpClient) }
@@ -48,14 +49,20 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
         Thread.setDefaultUncaughtExceptionHandler(
             javaCrashDiagnostics.handler(androidCrashHandler, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
         )
-        runCatching { diagnosticHistoryStore.beginAppRun() }
-            .onFailure { error ->
-                Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate diagnostic history", error)
+        startupScope.launch {
+            try {
+                runCatching { diagnosticHistoryStore.beginAppRun() }
+                    .onFailure { error ->
+                        Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate diagnostic history", error)
+                    }
+                runCatching { streamDiagnosticCheckpointStore.beginAppRun() }
+                    .onFailure { error ->
+                        Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate stream checkpoint", error)
+                    }
+            } finally {
+                diagnosticsReady.complete(Unit)
             }
-        runCatching { streamDiagnosticCheckpointStore.beginAppRun() }
-            .onFailure { error ->
-                Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate stream checkpoint", error)
-            }
+        }
 
         startupScope.launch {
             runCatching {
@@ -119,6 +126,8 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     internal fun releaseCachedArtworkForStream() {
         artworkImageLoader?.memoryCache?.clear()
     }
+
+    internal suspend fun awaitDiagnosticsReady() = diagnosticsReady.await()
 
     internal suspend fun awaitStartupData() {
         startupDataReady.await()

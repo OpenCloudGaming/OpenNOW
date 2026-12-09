@@ -22,7 +22,7 @@ class TouchControlPresetsInstrumentedTest {
         compose.onNodeWithText("Customize buttons").performClick()
         compose.onNodeWithText("A").performClick()
         compose.onNodeWithText("Square").performScrollTo().performClick()
-        compose.onNode(isToggleable()).performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Tap to toggle").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Flashlight").performScrollTo().performClick()
         compose.onNodeWithText("Save").performClick()
         compose.runOnIdle {
@@ -35,7 +35,7 @@ class TouchControlPresetsInstrumentedTest {
         var presets by mutableStateOf(emptyList<TouchControlPreset>())
         compose.setContent { MaterialTheme { TouchControlPresetEditor(touch, presets, { touch = it }, { presets = it }) } }
         compose.onNodeWithText("Presets and themes").performClick()
-        compose.onNode(hasSetTextAction()).performScrollTo().performTextInput("My game")
+        compose.onNode(hasSetTextAction() and hasText("Game or preset name")).performScrollTo().performTextInput("My game")
         compose.onNodeWithText("Save current controls").performScrollTo().performClick()
         compose.runOnIdle { touch = touch.withOffset("aimzone_landscape", 0f, 0f) }
         compose.onNodeWithText("Load").performScrollTo().performClick()

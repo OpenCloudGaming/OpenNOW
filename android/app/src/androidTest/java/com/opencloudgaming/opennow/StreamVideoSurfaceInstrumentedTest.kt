@@ -1,14 +1,21 @@
 package com.opencloudgaming.opennow
 
 import android.graphics.Color
+import android.graphics.Bitmap
 import android.opengl.EGL14
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -31,6 +38,7 @@ import org.webrtc.JavaI420Buffer
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RendererCommon
 import org.webrtc.VideoFrame
+import kotlin.math.roundToInt
 
 class StreamVideoSurfaceInstrumentedTest {
     @get:Rule val compose = createComposeRule()
@@ -79,8 +87,7 @@ class StreamVideoSurfaceInstrumentedTest {
     }
 
     @Test fun stretchFillsTheViewportAcrossDecodedAspectChangesAndCanBeTurnedOff() = runBlocking {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val context = instrumentation.targetContext
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         val egl = EglBase.create()
         val stretch = mutableStateOf(false)
@@ -113,35 +120,129 @@ class StreamVideoSurfaceInstrumentedTest {
             val nearLeft = origin[0] + 3
             val nearTop = origin[1] + 3
 
-            fun awaitVideoEdges(leftFilled: Boolean, topFilled: Boolean) {
-                compose.waitUntil(5_000) {
-                    val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: return@waitUntil false
-                    try {
-                        val center = Color.red(screenshot.getPixel(centerX, centerY))
-                        val left = Color.red(screenshot.getPixel(nearLeft, centerY))
-                        val top = Color.red(screenshot.getPixel(centerX, nearTop))
-                        center > 200 &&
-                            (if (leftFilled) left > 200 else left < 20) &&
-                            (if (topFilled) top > 200 else top < 20)
-                    } finally {
-                        screenshot.recycle()
-                    }
+            fun awaitVideoEdges(leftFilled: Boolean, topFilled: Boolean, frameWidth: Int = 160) {
+                awaitVideoPixels(surface, frameWidth, 90) { screenshot ->
+                    val center = Color.red(screenshot.getPixel(centerX, centerY))
+                    val left = Color.red(screenshot.getPixel(nearLeft, centerY))
+                    val top = Color.red(screenshot.getPixel(centerX, nearTop))
+                    center > 200 &&
+                        (if (leftFilled) left > 200 else left < 20) &&
+                        (if (topFilled) top > 200 else top < 20)
                 }
             }
 
-            submitFrame(surface, 160, 90, white = true)
             awaitVideoEdges(leftFilled = false, topFilled = true)
             compose.runOnIdle { stretch.value = true }
             awaitVideoEdges(leftFilled = true, topFilled = true)
 
-            submitFrame(surface, 256, 90, white = true)
+            awaitVideoEdges(leftFilled = true, topFilled = true, frameWidth = 256)
             compose.runOnIdle { assertEquals(256 to 90, surface.currentDecodedSize()) }
-            awaitVideoEdges(leftFilled = true, topFilled = true)
             compose.runOnIdle { stretch.value = false }
-            awaitVideoEdges(leftFilled = true, topFilled = false)
+            awaitVideoEdges(leftFilled = true, topFilled = false, frameWidth = 256)
         } finally {
             withContext(Dispatchers.IO) {
                 createdSurface?.release()
+                egl.release()
+            }
+        }
+    }
+
+    @Test fun touchTargetsFollowTheRenderedVideoWhenTheViewportMovesAndResizes() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
+        val egl = EglBase.create()
+        val inputLayout = StreamInputLayout()
+        val portrait = mutableStateOf(false)
+        val stretch = mutableStateOf(false)
+        val zoom = mutableStateOf(false)
+        var viewport: LayoutCoordinates? = null
+        try {
+            compose.setContent {
+                Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+                    Box(
+                        Modifier
+                            .offset(x = if (portrait.value) 40.dp else 12.dp, y = if (portrait.value) 48.dp else 18.dp)
+                            .size(if (portrait.value) 92.dp else 184.dp, if (portrait.value) 156.dp else 88.dp)
+                            .onGloballyPositioned { viewport = it },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // Use a renderer smaller than the input layer to exercise both offsets.
+                        AndroidView(
+                            modifier = Modifier
+                                .size(if (portrait.value) 76.dp else 160.dp, if (portrait.value) 132.dp else 72.dp)
+                                .graphicsLayer {
+                                    scaleX = if (zoom.value) 1.1f else 1f
+                                    scaleY = scaleX
+                                    translationY = if (zoom.value) 4.dp.toPx() else 0f
+                                }
+                                .onGloballyPositioned { inputLayout.coordinates = it },
+                            factory = {
+                                StreamVideoSurface(it, hdr = false).also { surface ->
+                                    inputLayout.renderer = surface
+                                    surface.init(egl.eglBaseContext, object : RendererCommon.RendererEvents {
+                                        override fun onFirstFrameRendered() = Unit
+                                        override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
+                                    }, EglBase.CONFIG_PLAIN, GlRectDrawer())
+                                    surface.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                                }
+                            },
+                            update = { it.updateStretchToFit(stretch.value) },
+                        )
+                    }
+                }
+            }
+            val surface = compose.runOnIdle { checkNotNull(inputLayout.renderer) }
+            compose.waitUntil(5_000) { surface.holder.surface.isValid && surface.width > 0 }
+            submitFrame(surface, 160, 90, white = true)
+
+            fun assertTouchAlignment() {
+                val screenOrigin = IntArray(2)
+                val (windowBounds, fingerLayerBounds, viewportOrigin) = compose.runOnIdle {
+                    val layer = checkNotNull(viewport)
+                    surface.rootView.getLocationOnScreen(screenOrigin)
+                    Triple(
+                        checkNotNull(inputLayout.videoBounds()),
+                        checkNotNull(inputLayout.videoBounds(layer.localToRoot(Offset.Zero))),
+                        layer.localToWindow(Offset.Zero),
+                    )
+                }
+                val videoLeft = screenOrigin[0] + windowBounds.left.roundToInt()
+                val videoTop = screenOrigin[1] + windowBounds.top.roundToInt()
+                val videoRight = videoLeft + windowBounds.width.roundToInt()
+                val videoBottom = videoTop + windowBounds.height.roundToInt()
+                val targetX = videoLeft + (windowBounds.width * 0.75f).roundToInt()
+                val targetY = videoTop + (windowBounds.height * 0.80f).roundToInt()
+                awaitVideoPixels(surface, 160, 90) { screenshot ->
+                    fun filled(x: Int, y: Int) = Color.red(screenshot.getPixel(x, y)) > 200
+                    filled(videoLeft + 2, targetY) && !filled(videoLeft - 2, targetY) &&
+                        filled(videoRight - 3, targetY) && !filled(videoRight + 2, targetY) &&
+                        filled(targetX, videoTop + 2) && !filled(targetX, videoTop - 2) &&
+                        filled(targetX, videoBottom - 3) && !filled(targetX, videoBottom + 2)
+                }
+                val tapX = (targetX - screenOrigin[0]).toFloat()
+                val tapY = (targetY - screenOrigin[1]).toFloat()
+                fun touch(bounds: StreamVideoBounds, x: Float, y: Float) = buildTouchBatch(
+                    allocator = TouchSlotAllocator(),
+                    phase = TouchPhase.DOWN,
+                    pointers = listOf(TouchPointerSample(pointerId = 0, x = x, y = y)),
+                    videoBounds = bounds,
+                ).single()
+                val nativeTouch = touch(windowBounds, tapX, tapY)
+                assertEquals(0.75f, nativeTouch.x.toFloat() / TOUCH_COORDINATE_MAX, 0.01f)
+                assertEquals(0.80f, nativeTouch.y.toFloat() / TOUCH_COORDINATE_MAX, 0.01f)
+                assertEquals(nativeTouch, touch(fingerLayerBounds, tapX - viewportOrigin.x, tapY - viewportOrigin.y))
+            }
+
+            assertTouchAlignment()
+            compose.runOnIdle { portrait.value = true }
+            assertTouchAlignment()
+            compose.runOnIdle { zoom.value = true }
+            assertTouchAlignment()
+            compose.runOnIdle { stretch.value = true }
+            assertTouchAlignment()
+        } finally {
+            withContext(Dispatchers.IO) {
+                inputLayout.renderer?.release()
                 egl.release()
             }
         }
@@ -187,6 +288,20 @@ class StreamVideoSurfaceInstrumentedTest {
             withContext(Dispatchers.IO) {
                 createdSurface?.release()
                 egl.release()
+            }
+        }
+    }
+
+    private fun awaitVideoPixels(surface: StreamVideoSurface, width: Int, height: Int, matches: (Bitmap) -> Boolean) {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        compose.waitUntil(5_000) {
+            // Resize and surface creation can drop the first frame while EGL catches up.
+            submitFrame(surface, width, height, white = true)
+            val screenshot = automation.takeScreenshot() ?: return@waitUntil false
+            try {
+                matches(screenshot)
+            } finally {
+                screenshot.recycle()
             }
         }
     }

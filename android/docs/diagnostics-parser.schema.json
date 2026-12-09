@@ -137,6 +137,9 @@
                         "activeSettings": {
                             "$ref": "#/$defs/StreamSettings"
                         },
+                        "dlssOverrides": {
+                            "$ref": "#/$defs/DlssOverrides"
+                        },
                         "storage": {
                             "$ref": "#/$defs/StorageAddon"
                         },
@@ -1079,14 +1082,28 @@
                         },
                         "characterLimit": {
                             "type": "integer"
+                        },
+                        "byteLimit": {
+                            "type": "integer"
                         }
                     },
                     "required": [
                         "truncated",
-                        "originalCharacters",
-                        "characterLimit"
+                        "originalCharacters"
                     ],
-                    "additionalProperties": true
+                    "additionalProperties": true,
+                    "anyOf": [
+                        {
+                            "required": [
+                                "byteLimit"
+                            ]
+                        },
+                        {
+                            "required": [
+                                "characterLimit"
+                            ]
+                        }
+                    ]
                 }
             },
             "required": [
@@ -1672,6 +1689,34 @@
                 },
                 "recordingCameraEnabled": {
                     "type": "boolean"
+                }
+            },
+            "required": [],
+            "additionalProperties": true
+        },
+        "DlssOverrides": {
+            "type": "object",
+            "properties": {
+                "srMode": {
+                    "type": "integer"
+                },
+                "srModel": {
+                    "type": "integer"
+                },
+                "srScale": {
+                    "type": "integer"
+                },
+                "rrModel": {
+                    "type": "integer"
+                },
+                "fgMode": {
+                    "type": "integer"
+                },
+                "fgModel": {
+                    "type": "integer"
+                },
+                "fgMultiplier": {
+                    "type": "integer"
                 }
             },
             "required": [],
@@ -3044,6 +3089,26 @@
                 },
                 "sizeScale": {
                     "type": "number"
+                },
+                "aimOnDrag": {
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "customIcon": {
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [],

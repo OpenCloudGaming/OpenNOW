@@ -49,8 +49,7 @@ internal fun diagnosticFailureAssessment(
         }
         api.forEachIndexed { index, entry ->
             if (entry.statusCode in 200..299 && entry.error == null && !entry.response.applicationFailure) return@forEachIndexed
-            val response = entry.response.json
-            val status = (response as? JsonObject)?.get("requestStatus") as? JsonObject
+            val status = entry.providerStatus
             val description = (status?.get("statusDescription") as? JsonPrimitive)?.contentOrNull.orEmpty()
             val error = entry.error.orEmpty()
             val code: String

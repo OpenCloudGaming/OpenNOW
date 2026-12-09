@@ -622,6 +622,14 @@ internal class MouseMotionAccumulator(
 /** A point in the stream's own pixel space, as produced by [streamPointForTouch]. */
 internal data class StreamPoint(val x: Float, val y: Float)
 
+internal data class StreamVideoBounds(val left: Float, val top: Float, val width: Float, val height: Float) {
+    fun streamPoint(x: Float, y: Float, streamWidth: Int, streamHeight: Int): StreamPoint {
+        val relativeX = (x - left) / width
+        val relativeY = (y - top) / height
+        return StreamPoint(relativeX * streamWidth, relativeY * streamHeight)
+    }
+}
+
 /** Phase of a single finger, as the host expects it on the wire. */
 internal object TouchPhase {
     const val DOWN = 1
@@ -717,18 +725,10 @@ internal fun buildTouchBatch(
     allocator: TouchSlotAllocator,
     phase: Int,
     pointers: List<TouchPointerSample>,
-    viewWidth: Int,
-    viewHeight: Int,
-    streamWidth: Int,
-    streamHeight: Int,
-    stretchToFit: Boolean,
-    renderingAspectRatio: Float,
-    presentationZoomScale: Float = 1f,
-    presentationTranslationX: Float = 0f,
-    presentationTranslationY: Float = 0f,
+    videoBounds: StreamVideoBounds,
     timestampUs: Long = 0L,
 ): List<TouchRecord> {
-    if (viewWidth <= 0 || viewHeight <= 0 || streamWidth <= 0 || streamHeight <= 0) return emptyList()
+    if (videoBounds.width <= 0f || videoBounds.height <= 0f) return emptyList()
 
     // A lift must always be reported, wherever the finger ended up. Swallowing one leaves the host
     // holding that finger down for the rest of the session.
@@ -738,24 +738,9 @@ internal fun buildTouchBatch(
     for (pointer in pointers) {
         if (records.size >= MAX_TOUCH_RECORDS_PER_BATCH) break
 
-        val point = streamPointForTouch(
-            touchX = pointer.x,
-            touchY = pointer.y,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-            streamWidth = streamWidth,
-            streamHeight = streamHeight,
-            stretchToFit = stretchToFit,
-            renderingAspectRatio = renderingAspectRatio,
-            presentationZoomScale = presentationZoomScale,
-            presentationTranslationX = presentationTranslationX,
-            presentationTranslationY = presentationTranslationY,
-            clamp = false,
-        )
-        val x = point.x / streamWidth * TOUCH_COORDINATE_MAX
-        val y = point.y / streamHeight * TOUCH_COORDINATE_MAX
-        val radiusX = pointer.radiusX / streamWidth * TOUCH_COORDINATE_MAX
-        val radiusY = pointer.radiusY / streamHeight * TOUCH_COORDINATE_MAX
+        val (x, y) = videoBounds.streamPoint(pointer.x, pointer.y, TOUCH_COORDINATE_MAX, TOUCH_COORDINATE_MAX)
+        val radiusX = pointer.radiusX / videoBounds.width * TOUCH_COORDINATE_MAX
+        val radiusY = pointer.radiusY / videoBounds.height * TOUCH_COORDINATE_MAX
 
         val finiteSample = x.isFinite() && y.isFinite() && radiusX.isFinite() && radiusY.isFinite()
         if (!finiteSample && !lifting) continue
@@ -863,8 +848,8 @@ internal fun streamPointForTouch(
         return StreamPoint(Float.NaN, Float.NaN)
     }
 
-    val x = (untransformedTouchX - offsetX) / videoWidth * streamWidth
-    val y = (untransformedTouchY - offsetY) / videoHeight * streamHeight
+    val (x, y) = StreamVideoBounds(offsetX, offsetY, videoWidth, videoHeight)
+        .streamPoint(untransformedTouchX, untransformedTouchY, streamWidth, streamHeight)
     if (!x.isFinite() || !y.isFinite()) {
         return StreamPoint(Float.NaN, Float.NaN)
     }
@@ -934,9 +919,7 @@ internal class TouchMouseState {
         height: Int = 0,
         stretchToFit: Boolean = false,
         renderingAspectRatio: Float = 0f,
-        presentationZoomScale: Float = 1f,
-        presentationTranslationX: Float = 0f,
-        presentationTranslationY: Float = 0f,
+        videoBounds: StreamVideoBounds? = null,
         decodedStreamWidth: Int = 0,
         decodedStreamHeight: Int = 0,
     ): Boolean {
@@ -958,19 +941,17 @@ internal class TouchMouseState {
             val streamHeight = if (decodedStreamHeight > 0) decodedStreamHeight else settingsRes.second
 
             return directClickMousePosition(
-                streamPointForTouch(
-                    touchX = event.getX(index),
-                    touchY = event.getY(index),
-                    viewWidth = width,
-                    viewHeight = height,
-                    streamWidth = streamWidth,
-                    streamHeight = streamHeight,
-                    stretchToFit = stretchToFit,
-                    renderingAspectRatio = renderingAspectRatio,
-                    presentationZoomScale = presentationZoomScale,
-                    presentationTranslationX = presentationTranslationX,
-                    presentationTranslationY = presentationTranslationY,
-                ),
+                videoBounds?.streamPoint(event.getX(index), event.getY(index), streamWidth, streamHeight)
+                    ?: streamPointForTouch(
+                        touchX = event.getX(index),
+                        touchY = event.getY(index),
+                        viewWidth = width,
+                        viewHeight = height,
+                        streamWidth = streamWidth,
+                        streamHeight = streamHeight,
+                        stretchToFit = stretchToFit,
+                        renderingAspectRatio = renderingAspectRatio,
+                    ),
                 streamWidth,
                 streamHeight,
             )

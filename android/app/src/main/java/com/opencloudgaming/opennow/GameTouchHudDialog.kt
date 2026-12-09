@@ -24,12 +24,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+private const val GEMINI_NANO_DEVICE_SUPPORT_URL = "https://developers.google.com/ml-kit/genai/#device-support"
 
 @Composable
 internal fun GameTouchHudDialog(
@@ -38,6 +41,7 @@ internal fun GameTouchHudDialog(
     onSave: (String, List<GeneratedHudButton>) -> Unit,
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val defaultName = stringResource(R.string.game_touch_layout_hud_default_name)
     var name by rememberSaveable { mutableStateOf(defaultName) }
@@ -97,6 +101,20 @@ internal fun GameTouchHudDialog(
                     Text(stringResource(it))
                 }
                 error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                if (error == R.string.game_touch_layout_hud_unavailable) {
+                    TextButton(onClick = {
+                        scope.launch {
+                            openExternalUrlOrCopy(
+                                context,
+                                clipboard,
+                                GEMINI_NANO_DEVICE_SUPPORT_URL,
+                                context.getString(R.string.game_touch_layout_hud_help_link_copied),
+                            )
+                        }
+                    }) {
+                        Text(stringResource(R.string.game_touch_layout_hud_learn_more))
+                    }
+                }
             }
         },
         confirmButton = {

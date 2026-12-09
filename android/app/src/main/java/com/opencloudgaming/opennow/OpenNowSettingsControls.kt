@@ -15,8 +15,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -31,17 +29,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.opencloudgaming.opennow.ui.controls.ControlDescriptionButton
 import com.opencloudgaming.opennow.ui.controls.ControlRow
 import com.opencloudgaming.opennow.ui.controls.ControlRowLabels
 import com.opencloudgaming.opennow.ui.controls.ControlSection
 import com.opencloudgaming.opennow.ui.controls.ControlSliderRow
 import com.opencloudgaming.opennow.ui.controls.ControlSwitchRow
+import com.opencloudgaming.opennow.ui.controls.rememberShowControlDescription
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -214,7 +213,7 @@ internal fun ChoiceMenuRow(
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var descriptionExpanded by remember(label) { mutableStateOf(false) }
+    val showDescription = rememberShowControlDescription(label, description)
     BackHandler(enabled = enabled && expanded) { expanded = false }
     val autoLabel = stringResource(R.string.option_auto)
     val style = com.opencloudgaming.opennow.ui.controls.controlRowStyle()
@@ -225,25 +224,16 @@ internal fun ChoiceMenuRow(
         ControlRowLabels(
             label = label,
             value = null,
-            expandedDescription = description?.takeIf { descriptionExpanded },
+            expandedDescription = null,
             enabled = enabled,
             style = style,
         )
-        if (!description.isNullOrBlank()) {
-            IconButton(
-                onClick = { descriptionExpanded = !descriptionExpanded },
+        if (showDescription != null) {
+            ControlDescriptionButton(
+                onClick = showDescription,
                 modifier = Modifier.padding(horizontal = 2.dp),
                 enabled = enabled,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_help),
-                    contentDescription = stringResource(
-                        if (descriptionExpanded) R.string.control_hide_description
-                        else R.string.control_show_description,
-                    ),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
+            )
         }
     }
     val selector: @Composable () -> Unit = {
@@ -317,7 +307,7 @@ internal fun ChoiceMenuRow(
     }
     ControlRow(
         onClick = { expanded = true },
-        onLongClick = if (description.isNullOrBlank()) null else ({ descriptionExpanded = !descriptionExpanded }),
+        onLongClick = showDescription,
         enabled = enabled,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -330,7 +320,7 @@ internal fun ChoiceMenuRow(
                 displayLabel, MaterialTheme.typography.labelLarge, softWrap = false,
             ).size.width
             val chromeWidth = with(density) {
-                (48.dp + if (description.isNullOrBlank()) 0.dp else 52.dp).roundToPx()
+                (48.dp + if (showDescription == null) 0.dp else 52.dp).roundToPx()
             }
             val stacked = labelWidth + valueWidth + chromeWidth > constraints.maxWidth
             Column(verticalArrangement = Arrangement.spacedBy(style.contentGap)) {

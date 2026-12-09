@@ -117,14 +117,18 @@ class NativeTouchTest {
     }
 
     @Test
-    fun visibleControllerKeepsFingerMouseGestureInComposeForEitherPointerOrder() {
+    fun visibleControllerKeepsItsBoundsAndPointerOwnershipForEitherPointerOrder() {
         val routing = NativeUiTouchRoutingState()
-        assertFalse(routing.routesTouchMouseThroughCompose())
+        assertFalse(routing.isTouchControllerVisible())
 
         routing.setTouchControllerVisible(true)
         routing.setTouchControllerBound("left-stick", left = 20, top = 450, right = 260, bottom = 700)
 
-        assertTrue(routing.routesTouchMouseThroughCompose())
+        assertTrue(routing.isTouchControllerVisible())
+        routing.clearTouchControllerBounds()
+        assertTrue(routing.isTouchControllerVisible())
+        assertTrue(routing.touchesRegisteredUi(x = 100f, y = 600f, width = 1280, height = 720))
+        routing.setTouchControllerBound("left-stick", left = 20, top = 450, right = 260, bottom = 700)
 
         routing.beginPointerGesture(pointerId = 1, touchesUi = false)
         routing.addPointer(pointerId = 2, touchesUi = true)
@@ -138,7 +142,7 @@ class NativeTouchTest {
         assertTrue(routing.ownsPointer(2))
 
         routing.setTouchControllerVisible(false)
-        assertFalse(routing.routesTouchMouseThroughCompose())
+        assertFalse(routing.isTouchControllerVisible())
     }
 
     @Test
@@ -219,17 +223,17 @@ class NativeTouchTest {
         pointers: List<TouchPointerSample>,
         viewWidth: Int = 1280,
         viewHeight: Int = 720,
-    ) = buildTouchBatch(
-        allocator = allocator,
-        phase = phase,
-        pointers = pointers,
-        viewWidth = viewWidth,
-        viewHeight = viewHeight,
-        streamWidth = 1920,
-        streamHeight = 1080,
-        stretchToFit = false,
-        renderingAspectRatio = 0f,
-    )
+    ): List<TouchRecord> {
+        val (width, height) = aspectFitStreamSurfaceSize(1920, 1080, viewWidth, viewHeight)
+        return buildTouchBatch(
+            allocator = allocator,
+            phase = phase,
+            pointers = pointers,
+            videoBounds = StreamVideoBounds(
+                (viewWidth - width) / 2f, (viewHeight - height) / 2f, width.toFloat(), height.toFloat(),
+            ),
+        )
+    }
 
     @Test
     fun coordinatesAreAFractionOfTheVideoArea() {

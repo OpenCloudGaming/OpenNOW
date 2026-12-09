@@ -6,6 +6,7 @@ import android.view.MotionEvent
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewConfiguration
+import androidx.compose.ui.geometry.Offset
 import kotlinx.coroutines.cancel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -92,11 +93,11 @@ internal class NativeUiTouchRoutingState {
     }
 
     fun clearTouchControllerBounds() {
+        // A layout can be replaced while StreamScreen keeps the controller enabled.
         touchControllerBounds = emptyMap()
-        touchControllerVisible = false
     }
 
-    fun routesTouchMouseThroughCompose(): Boolean = touchControllerVisible
+    fun isTouchControllerVisible(): Boolean = touchControllerVisible
 
     fun touchesRegisteredUi(x: Float, y: Float, width: Int, height: Int): Boolean {
         if (streamChromeBounds?.contains(x, y) == true) return true
@@ -224,14 +225,9 @@ object NativeStreamInputRouter {
             !controllerInputDevice &&
             (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_BUTTON_B)
 
-    private data class PresentationTransform(
-        val zoomScale: Float = 1f,
-        val translationX: Float = 0f,
-        val translationY: Float = 0f,
-    )
-
     @Volatile
     private var client: NativeStreamClient? = null
+    private var inputLayout: StreamInputLayout? = null
     @Volatile
     private var androidTvProfile = false
     fun setAndroidTvProfile(enabled: Boolean) {
@@ -257,12 +253,6 @@ object NativeStreamInputRouter {
     private var experimentalSlideDirectClick = false
     @Volatile
     private var touchMouseButtonsEnabled = true
-    @Volatile
-    private var stretchToFit = false
-    @Volatile
-    private var renderingAspectRatio = 0f
-    @Volatile
-    private var presentationTransform = PresentationTransform()
     @Volatile
     private var decodedStreamResolution = 0 to 0
     @Volatile
@@ -309,12 +299,16 @@ object NativeStreamInputRouter {
     private var nativeTouchEnabled = false
     private val touchSlots = TouchSlotAllocator()
 
-    fun attach(next: NativeStreamClient) {
+    internal fun attach(
+        next: NativeStreamClient,
+        layout: StreamInputLayout,
+        mouseOutput: TouchMouseOutput = NativeTouchMouseOutput(next),
+    ) {
         if (client !== next) touchMouseState.reset(touchMouseOutput)
         client = next
-        touchMouseOutput = NativeTouchMouseOutput(next)
+        inputLayout = layout
+        touchMouseOutput = mouseOutput
         decodedStreamResolution = 0 to 0
-        resetPresentationTransform()
     }
 
     fun detach(next: NativeStreamClient) {
@@ -323,9 +317,9 @@ object NativeStreamInputRouter {
             consumedControllerMenuHoldDeviceId = null
             controllerKeyboardShortcut.reset()
             client = null
+            inputLayout = null
             touchMouseOutput = null
             decodedStreamResolution = 0 to 0
-            resetPresentationTransform()
         }
     }
 
@@ -367,59 +361,17 @@ object NativeStreamInputRouter {
         touchMouseState.reset(touchMouseOutput)
     }
 
-    fun setStretchToFit(enabled: Boolean) {
-        if (stretchToFit != enabled) {
-            stretchToFit = enabled
-            touchMouseState.reset(touchMouseOutput)
-        }
-    }
-
-    fun setRenderingAspectRatio(ratio: Float) {
-        if (renderingAspectRatio != ratio) {
-            renderingAspectRatio = ratio
-            touchMouseState.reset(touchMouseOutput)
-        }
-    }
-
-    /**
-     * Mirrors the uniform scale and translation applied by the Compose stream surface. Input is
-     * mapped through the inverse transform before letterbox/stretch mapping, so direct click keeps
-     * targeting the pixel visibly under the finger after pinch zoom or pan.
-     */
-    fun setPresentationTransform(zoomScale: Float, translationX: Float, translationY: Float) {
-        val safeScale = zoomScale.takeIf { it.isFinite() }?.coerceIn(1f, 3f) ?: 1f
-        val safeTranslationX = translationX.takeIf { it.isFinite() } ?: 0f
-        val safeTranslationY = translationY.takeIf { it.isFinite() } ?: 0f
-        val next = PresentationTransform(safeScale, safeTranslationX, safeTranslationY)
-        if (presentationTransform == next) return
-        touchMouseState.reset(touchMouseOutput)
-        presentationTransform = next
-    }
-
-    private fun resetPresentationTransform() {
-        presentationTransform = PresentationTransform()
-    }
-
     fun setDecodedStreamResolution(width: Int, height: Int) {
         if (width > 0 && height > 0) {
             val next = width to height
             if (decodedStreamResolution != next) {
-                // A new decoded geometry changes the visible content bounds even though the
-                // selected viewport remains fixed. End in-flight gestures before switching
-                // coordinate spaces so a held pointer cannot jump across the host screen.
+                // End held gestures before the host starts accepting input in the new resolution.
                 touchMouseState.reset(touchMouseOutput)
                 releaseAllNativeTouches()
             }
             decodedStreamResolution = next
         }
     }
-
-    private fun inputContentAspectRatio(decodedResolution: Pair<Int, Int>): Float =
-        if (decodedResolution.first > 0 && decodedResolution.second > 0) {
-            decodedResolution.first.toFloat() / decodedResolution.second.toFloat()
-        } else {
-            renderingAspectRatio
-        }
 
     fun setCaptureAllTouch(enabled: Boolean) {
         captureAllTouch = enabled
@@ -569,14 +521,9 @@ object NativeStreamInputRouter {
             return false
         }
         updateNativeUiTouchPointers(event, width, height)
-        if (
-            touchMouseEnabled &&
-            event.isFingerTouchEvent() &&
-            !isNativeTouch &&
-            nativeUiTouchRouting.routesTouchMouseThroughCompose()
-        ) {
-            return false
-        }
+        // Compose and AndroidView can receive different subsets of a multi-touch gesture.
+        // Route Finger Mouse from the original event while views still receive HUD presses.
+        if (sendsFingerMouseAlongsideViews(event)) return true
         if (!eventHasStreamTouchPointer(event, width, height)) return false
         // The single-pointer restriction below belongs to the cursor paths, where only one finger
         // can drive the pointer. Native touch forwards every finger by definition, so a two-finger
@@ -585,44 +532,51 @@ object NativeStreamInputRouter {
         return event.pointerCount == 1 || nativeUiTouchRouting.hasOwnedPointer()
     }
 
-    fun shouldCaptureTouchBeforeViews(event: MotionEvent, width: Int, height: Int): Boolean =
-        shouldForwardTouchBeforeViews(event, width, height) &&
-            !nativeUiTouchRouting.hasOwnedPointer()
+    private fun sendsFingerMouseAlongsideViews(event: MotionEvent): Boolean =
+        touchMouseEnabled && !nativeTouchEnabled && event.isFingerTouchEvent() &&
+            nativeUiTouchRouting.isTouchControllerVisible()
 
-    fun dispatchTouch(event: MotionEvent, width: Int, height: Int): Boolean {
+    // Called after shouldForwardTouchBeforeViews has classified the event's pointers.
+    fun shouldCaptureForwardedTouch(event: MotionEvent): Boolean =
+        !sendsFingerMouseAlongsideViews(event) && !nativeUiTouchRouting.hasOwnedPointer()
+
+    fun dispatchTouch(event: MotionEvent, width: Int, height: Int, eventOriginInRoot: Offset? = null): Boolean {
         val current = client ?: return false
         if (streamUiActive) return false
         // Direct click supports both external mouse/touchpad events AND finger touch events,
         // as long as the user has enabled mouseDirectClick in settings.
         val isDirectClick = mouseDirectClick && (event.isExternalMousePointerEvent() || event.isFingerTouchEvent())
-        if (!event.isFingerTouchEvent() && !isDirectClick) return false
-        updateNativeUiTouchPointers(event, width, height)
-        if (nativeTouchEnabled && event.isFingerTouchEvent() && width > 0 && height > 0) {
-            return dispatchNativeTouch(event, current, width, height)
+        val isFinger = event.isFingerTouchEvent()
+        if (!isFinger && !isDirectClick) return false
+        if (eventOriginInRoot != null && sendsFingerMouseAlongsideViews(event)) return false
+        updateNativeUiTouchPointers(event, width, height, eventOriginInRoot)
+        if (nativeTouchEnabled && isFinger) {
+            val videoBounds = inputLayout?.videoBounds(eventOriginInRoot)
+            if (videoBounds == null) {
+                releaseAllNativeTouches()
+                return false
+            }
+            return dispatchNativeTouch(event, current, videoBounds)
         }
         // Direct click must respect the finger-mouse gate too. External mouse/touchpad input
         // remains independent, including when background fingers are blocked by the controller.
-        if (event.isFingerTouchEvent() && !touchMouseEnabled) {
+        if (isFinger && !touchMouseEnabled) {
             touchMouseState.reset(touchMouseOutput)
             return false
         }
         val decodedResolution = decodedStreamResolution
-        val transform = presentationTransform
+        val videoBounds = if (isDirectClick) inputLayout?.videoBounds(eventOriginInRoot) else null
         return touchMouseState.handle(
             event = event,
-            enabled = (touchMouseEnabled || isDirectClick) && width > 0 && height > 0,
+            enabled = if (isDirectClick) videoBounds != null else touchMouseEnabled && width > 0 && height > 0,
             client = touchMouseOutput ?: return false,
             ignoredPointerIds = nativeUiTouchRouting.ownedPointers(),
             directClick = mouseDirectClick,
-            experimentalSlideDirectClick = experimentalSlideDirectClick && event.isFingerTouchEvent(),
-            buttonsEnabled = touchMouseButtonsEnabled || !event.isFingerTouchEvent(),
+            experimentalSlideDirectClick = experimentalSlideDirectClick && isFinger,
+            buttonsEnabled = touchMouseButtonsEnabled || !isFinger,
             width = width,
             height = height,
-            stretchToFit = stretchToFit,
-            renderingAspectRatio = inputContentAspectRatio(decodedResolution),
-            presentationZoomScale = transform.zoomScale,
-            presentationTranslationX = transform.translationX,
-            presentationTranslationY = transform.translationY,
+            videoBounds = videoBounds,
             decodedStreamWidth = decodedResolution.first,
             decodedStreamHeight = decodedResolution.second,
         )
@@ -636,8 +590,7 @@ object NativeStreamInputRouter {
     private fun dispatchNativeTouch(
         event: MotionEvent,
         client: NativeStreamClient,
-        width: Int,
-        height: Int,
+        videoBounds: StreamVideoBounds,
     ): Boolean {
         val phase = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> TouchPhase.DOWN
@@ -655,12 +608,6 @@ object NativeStreamInputRouter {
             val index = if (event.actionMasked == MotionEvent.ACTION_DOWN) 0 else event.actionIndex
             index..index
         }
-
-        val settingsResolution = streamResolutionPixels(client.settings)
-        val decodedResolution = decodedStreamResolution
-        val transform = presentationTransform
-        val streamWidth = decodedResolution.first.takeIf { it > 0 } ?: settingsResolution.first
-        val streamHeight = decodedResolution.second.takeIf { it > 0 } ?: settingsResolution.second
 
         fun recordsAt(historyIndex: Int?): Pair<Boolean, List<TouchRecord>> {
             var hasGameTouchPointer = false
@@ -686,15 +633,7 @@ object NativeStreamInputRouter {
                 allocator = touchSlots,
                 phase = phase,
                 pointers = pointers,
-                viewWidth = width,
-                viewHeight = height,
-                streamWidth = streamWidth,
-                streamHeight = streamHeight,
-                stretchToFit = stretchToFit,
-                renderingAspectRatio = inputContentAspectRatio(decodedResolution),
-                presentationZoomScale = transform.zoomScale,
-                presentationTranslationX = transform.translationX,
-                presentationTranslationY = transform.translationY,
+                videoBounds = videoBounds,
             )
         }
 
@@ -1195,13 +1134,18 @@ object NativeStreamInputRouter {
         return false
     }
 
-    private fun updateNativeUiTouchPointers(event: MotionEvent, width: Int, height: Int) {
+    private fun updateNativeUiTouchPointers(
+        event: MotionEvent,
+        width: Int,
+        height: Int,
+        eventOriginInRoot: Offset? = null,
+    ) {
         if (!event.isFingerTouchEvent()) return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 nativeUiTouchRouting.beginPointerGesture(
                     pointerId = event.getPointerId(0),
-                    touchesUi = pointerTouchesNativeUi(event, 0, width, height),
+                    touchesUi = pointerTouchesNativeUi(event, 0, width, height, eventOriginInRoot),
                 )
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1209,7 +1153,7 @@ object NativeStreamInputRouter {
                 if (index in 0 until event.pointerCount) {
                     nativeUiTouchRouting.addPointer(
                         pointerId = event.getPointerId(index),
-                        touchesUi = pointerTouchesNativeUi(event, index, width, height),
+                        touchesUi = pointerTouchesNativeUi(event, index, width, height, eventOriginInRoot),
                     )
                 }
             }
@@ -1248,19 +1192,29 @@ object NativeStreamInputRouter {
             touchesUiNow = pointerTouchesNativeUi(event, index, width, height),
         )
 
-    private fun pointerTouchesNativeUi(event: MotionEvent, index: Int, width: Int, height: Int): Boolean {
+    private fun pointerTouchesNativeUi(
+        event: MotionEvent,
+        index: Int,
+        width: Int,
+        height: Int,
+        eventOriginInRoot: Offset? = null,
+    ): Boolean {
         if (index !in 0 until event.pointerCount) return false
-        val x = event.getX(index)
-        val y = event.getY(index)
+        val origin = eventOriginInRoot ?: inputLayout?.windowOriginInRoot() ?: Offset.Zero
+        val x = event.getX(index) + origin.x
+        val y = event.getY(index) + origin.y
+        val rootSize = inputLayout?.rootSize()
+        val rootWidth = rootSize?.width ?: width
+        val rootHeight = rootSize?.height ?: height
 
         // Narrow edge exclusion zone: 12dp is enough to capture system back-swipe gestures while
         // still allowing game UI elements placed near the screen edges to be reached.
         val density = android.content.res.Resources.getSystem().displayMetrics.density
         val edgeWidthPx = 12f * density
-        val isNearEdge = !androidTvProfile && width > 0 && (x < edgeWidthPx || x > width - edgeWidthPx)
+        val isNearEdge = !androidTvProfile && rootWidth > 0 && (x < edgeWidthPx || x > rootWidth - edgeWidthPx)
         if (isNearEdge) return true
 
-        return nativeUiTouchRouting.touchesRegisteredUi(x, y, width, height)
+        return nativeUiTouchRouting.touchesRegisteredUi(x, y, rootWidth, rootHeight)
     }
 }
 

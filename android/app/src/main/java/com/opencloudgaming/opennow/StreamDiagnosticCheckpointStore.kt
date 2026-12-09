@@ -15,8 +15,10 @@ internal class StreamDiagnosticCheckpointStore(directory: File) {
     fun beginAppRun() {
         // File.renameTo replaces the target atomically on Android's same-directory filesystem.
         // A process killed during a write leaves the last complete current file in place.
-        if (current.isFile) check(current.renameTo(previous)) { "Could not rotate stream checkpoint" }
         staged.delete()
+        current.discardOversizedDiagnostic(DIAGNOSTIC_CHECKPOINT_BYTES)
+        previous.discardOversizedDiagnostic(DIAGNOSTIC_CHECKPOINT_BYTES)
+        if (current.isFile) check(current.renameTo(previous)) { "Could not rotate stream checkpoint" }
         lastBody = null
     }
 
@@ -24,8 +26,13 @@ internal class StreamDiagnosticCheckpointStore(directory: File) {
     fun save(capturedAtMs: Long, uptimeMs: Long, body: String) {
         if (body == lastBody) return
         current.parentFile?.mkdirs()
-        staged.writeText("Captured: ${diagnosticTimestamp(capturedAtMs)} | uptimeMs=$uptimeMs\n${sanitizeDiagnosticText(body)}")
-        check(staged.renameTo(current)) { "Could not save stream checkpoint" }
+        val text = "Captured: ${diagnosticTimestamp(capturedAtMs)} | uptimeMs=$uptimeMs\n${sanitizeDiagnosticText(body)}"
+        try {
+            staged.writeText(boundDiagnosticPlainText(text, DIAGNOSTIC_CHECKPOINT_BYTES))
+            check(staged.renameTo(current)) { "Could not save stream checkpoint" }
+        } finally {
+            staged.delete()
+        }
         lastBody = body
     }
 

@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow
 
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.annotation.StringRes
 import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
 import androidx.compose.foundation.layout.*
@@ -13,10 +15,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 internal enum class TouchButtonIcon(val vector: ImageVector, @StringRes val labelRes: Int) {
@@ -128,15 +134,48 @@ internal fun TouchButtonAppearanceDialog(
     val saved = (touch.buttonAppearances[button] ?: TouchButtonAppearance()).normalized()
     var label by rememberSaveable(button) { mutableStateOf(saved.label) }
     var icon by rememberSaveable(button) { mutableStateOf(saved.icon) }
+    var customIcon by rememberSaveable(button) { mutableStateOf(saved.customIcon) }
     var shape by rememberSaveable(button) { mutableStateOf(saved.shape) }
     var sizeScale by rememberSaveable(button) { mutableStateOf(saved.sizeScale) }
     var toggle by rememberSaveable(button) { mutableStateOf(saved.toggle) }
+    var aimOnDrag by rememberSaveable(button) { mutableStateOf(saved.aimOnDrag) }
+    val keyboardOption = touch.keyboardButtons.firstOrNull { it.appearanceKey() == button }
+        ?.let { keyboardButtonOption(it.actionId) }
+    val defaultAimOnDrag = keyboardOption?.mouseButton != null && touch.mouseButtonDragEnabled
+    val resolver = LocalContext.current.contentResolver
+    val scope = rememberCoroutineScope()
+    var importingIcon by remember { mutableStateOf(false) }
+    var iconImportFailed by rememberSaveable(button) { mutableStateOf(false) }
+    val iconPicker = rememberLauncherForActivityResult(TouchButtonImagePicker) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importingIcon = true
+        iconImportFailed = false
+        scope.launch {
+            val image = withContext(Dispatchers.IO) { importTouchButtonImage(resolver, uri) }
+            if (image != null) {
+                customIcon = image
+                icon = null
+            } else {
+                iconImportFailed = true
+            }
+            importingIcon = false
+        }
+    }
+    val draft = TouchButtonAppearance(
+        label = label,
+        icon = icon,
+        shape = shape,
+        toggle = toggle,
+        sizeScale = sizeScale,
+        aimOnDrag = aimOnDrag,
+        customIcon = customIcon,
+    )
     val appearanceOptions: @Composable () -> Unit = {
         CompositionLocalProvider(
             LocalTouchSkin provides touchSkinColors(touch.touchControllerStyle, 1f, touchSkinAccent(touch)),
             LocalTouchSkinForm provides touchSkinForm(touch.touchControllerStyle),
             LocalTouchButtonLabels provides true,
-            LocalTouchButtonAppearances provides mapOf(button to TouchButtonAppearance(label, icon, shape, toggle, sizeScale)),
+            LocalTouchButtonAppearances provides mapOf(button to draft),
         ) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 TouchCapFace(touchButtonName(button, touch), false, 72.dp, appearanceKey = button)
@@ -175,22 +214,68 @@ internal fun TouchButtonAppearanceDialog(
                     label = { Text(touchButtonShapeLabel(choice)) })
             }
         }
+        val toggleLabel = stringResource(R.string.touch_button_toggle)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.touch_button_toggle), modifier = Modifier.weight(1f))
-            Switch(checked = toggle, onCheckedChange = { toggle = it })
+            Text(toggleLabel, modifier = Modifier.weight(1f))
+            Switch(
+                checked = toggle,
+                onCheckedChange = { toggle = it },
+                modifier = Modifier.semantics { contentDescription = toggleLabel },
+            )
         }
         Text(stringResource(R.string.touch_button_toggle_hint), style = MaterialTheme.typography.bodySmall)
+        val aimLabel = stringResource(R.string.touch_button_aim_on_drag)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(aimLabel, modifier = Modifier.weight(1f))
+            Switch(
+                checked = draft.aimsOnDrag(defaultAimOnDrag),
+                onCheckedChange = { aimOnDrag = if (keyboardOption?.mouseButton != null || it) it else null },
+                modifier = Modifier.semantics { contentDescription = aimLabel },
+            )
+        }
+        Text(stringResource(R.string.touch_button_aim_on_drag_hint), style = MaterialTheme.typography.bodySmall)
+        if (aimOnDrag != null && keyboardOption?.mouseButton != null) {
+            TextButton(onClick = { aimOnDrag = null }) {
+                Text(stringResource(R.string.touch_button_aim_on_drag_default))
+            }
+        }
     }
     val iconOptions: @Composable (Int) -> Unit = { iconColumns ->
         Text(stringResource(R.string.touch_custom_icon), style = MaterialTheme.typography.titleSmall)
-        FilterChip(selected = icon == null, onClick = { icon = null },
-            label = { Text(stringResource(R.string.touch_icon_text)) })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(
+                selected = icon == null && customIcon == null,
+                enabled = !importingIcon,
+                onClick = { icon = null; customIcon = null; iconImportFailed = false },
+                label = { Text(stringResource(R.string.touch_icon_text)) },
+            )
+            OutlinedButton(
+                enabled = !importingIcon,
+                onClick = {
+                    try {
+                        iconPicker.launch(arrayOf("image/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        iconImportFailed = true
+                    }
+                },
+            ) {
+                Text(stringResource(
+                    if (importingIcon) R.string.touch_icon_importing
+                    else if (customIcon != null) R.string.touch_icon_replace
+                    else R.string.touch_icon_import,
+                ))
+            }
+        }
+        if (iconImportFailed) {
+            Text(stringResource(R.string.touch_icon_import_error), color = MaterialTheme.colorScheme.error)
+        }
         TouchButtonIcon.entries.chunked(iconColumns).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 row.forEach { choice ->
                     val name = stringResource(choice.labelRes)
                     OutlinedButton(
-                        onClick = { icon = choice.name },
+                        enabled = !importingIcon,
+                        onClick = { icon = choice.name; customIcon = null; iconImportFailed = false },
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(4.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -207,7 +292,16 @@ internal fun TouchButtonAppearanceDialog(
             }
         }
         if (!touch.touchButtonLabels) Text(stringResource(R.string.touch_labels_enable_hint))
-        TextButton(onClick = { label = ""; icon = null; shape = TouchButtonShape.Theme; toggle = false; sizeScale = 1f }) {
+        TextButton(enabled = !importingIcon, onClick = {
+            label = ""
+            icon = null
+            shape = TouchButtonShape.Theme
+            toggle = false
+            sizeScale = 1f
+            aimOnDrag = null
+            customIcon = null
+            iconImportFailed = false
+        }) {
             Text(stringResource(R.string.touch_editor_reset))
         }
     }
@@ -217,8 +311,8 @@ internal fun TouchButtonAppearanceDialog(
         wideLayout = wideLayout,
         actions = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_cancel)) }
-            TextButton(onClick = {
-                onChange(touch.withButtonAppearance(button, TouchButtonAppearance(label, icon, shape, toggle, sizeScale)))
+            TextButton(enabled = !importingIcon, onClick = {
+                onChange(touch.withButtonAppearance(button, draft))
                 onDismiss()
             }) { Text(stringResource(R.string.touch_editor_save)) }
         },

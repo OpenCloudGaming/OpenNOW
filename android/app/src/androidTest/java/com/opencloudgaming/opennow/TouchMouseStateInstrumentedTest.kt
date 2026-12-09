@@ -1,6 +1,9 @@
 package com.opencloudgaming.opennow
 
 import android.view.MotionEvent
+import android.view.InputDevice
+import androidx.compose.ui.geometry.Offset
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -26,6 +29,75 @@ class TouchMouseStateInstrumentedTest {
         override fun sendTouchMouseWheel(delta: Int) { scroll += delta }
     }
 
+    @Test fun originalTouchEventsKeepAimingAcrossHudButtonsInEitherPointerOrder() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context = instrumentation.targetContext
+            WebRtcRuntime.ensureInitialized(context)
+            val client = NativeStreamClient(context, lowLatencyGameAudio = false, onState = {}, onError = {})
+            val router = NativeStreamInputRouter
+            val output = Output()
+            router.attach(client, StreamInputLayout(), output)
+            try {
+                router.setTouchMouseEnabled(true)
+                router.setTouchMouseButtonsEnabled(false)
+                router.setMouseDirectClick(false)
+                router.setTouchControllerVisible(true)
+                router.setTouchControllerPassthroughBound("fire", 440, 80, 620, 150)
+                router.setCaptureAllTouch(true)
+
+                fun send(action: Int, time: Long, vararg pointers: Pair<Int, Float>) {
+                    val properties = pointers.map { (id, _) ->
+                        MotionEvent.PointerProperties().apply { this.id = id; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                    }.toTypedArray()
+                    val coordinates = pointers.map { (_, px) ->
+                        MotionEvent.PointerCoords().apply { x = px; y = 100f; pressure = 1f; size = 1f }
+                    }.toTypedArray()
+                    val event = MotionEvent.obtain(1000L, time, action, pointers.size, properties, coordinates,
+                        0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                    try {
+                        assertTrue(router.shouldForwardTouchBeforeViews(event, 1280, 720))
+                        router.dispatchTouch(event, 1280, 720)
+                        assertFalse(router.shouldCaptureForwardedTouch(event))
+                        assertFalse(router.dispatchTouch(event, 1280, 720, Offset.Zero))
+                    } finally {
+                        router.postDispatchTouch(event)
+                        event.recycle()
+                    }
+                }
+
+                val pointerDown = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                val pointerUp = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                val aim = 0 to 400f
+                val button = 1 to 580f
+                for (buttonFirst in listOf(false, true)) {
+                    val first = if (buttonFirst) button else aim
+                    val second = if (buttonFirst) aim else button
+                    send(MotionEvent.ACTION_DOWN, 1000, first)
+                    send(pointerDown, 1010, first, second)
+                    for ((step, x) in listOf(460f, 530f, 630f).withIndex()) {
+                        val movedAim = 0 to x
+                        send(MotionEvent.ACTION_MOVE, 1030L + 20L * step,
+                            if (buttonFirst) button else movedAim, if (buttonFirst) movedAim else button)
+                    }
+                    val finalAim = 0 to 630f
+                    send(pointerUp, 1100, if (buttonFirst) button else finalAim, if (buttonFirst) finalAim else button)
+                    send(MotionEvent.ACTION_UP, 1120, if (buttonFirst) button else finalAim)
+                    assertEquals(listOf(60 to 0, 70 to 0, 100 to 0), output.moves)
+                    assertTrue(output.buttons.isEmpty())
+                    output.moves.clear()
+                }
+            } finally {
+                router.setCaptureAllTouch(false)
+                router.setTouchControllerVisible(false)
+                router.setTouchMouseEnabled(false)
+                router.setTouchMouseButtonsEnabled(true)
+                router.detach(client)
+                client.release()
+            }
+        }
+    }
+
     private fun TouchMouseState.event(
         output: Output,
         action: Int,
@@ -36,12 +108,13 @@ class TouchMouseStateInstrumentedTest {
         direct: Boolean = false,
         combined: Boolean = false,
         source: Int = android.view.InputDevice.SOURCE_TOUCHSCREEN,
+        videoBounds: StreamVideoBounds? = null,
     ) {
         val event = MotionEvent.obtain(time, time, action, x, y, 0)
         event.source = source
         try {
             handle(event, true, output, emptySet(), directClick = direct, experimentalSlideDirectClick = combined, buttonsEnabled = buttonsEnabled,
-                width = 1920, height = 1080, decodedStreamWidth = 1920, decodedStreamHeight = 1080)
+                width = 1920, height = 1080, videoBounds = videoBounds, decodedStreamWidth = 1920, decodedStreamHeight = 1080)
         } finally { event.recycle() }
     }
 
@@ -113,6 +186,18 @@ class TouchMouseStateInstrumentedTest {
                 source = android.view.InputDevice.SOURCE_MOUSE)
         }
         assertEquals(listOf(100, 150, 160), output.positions.map { it.x })
+        assertEquals(listOf(true, false), output.buttons)
+    }
+
+    @Test fun directClickUsesTheVideoPositionInsideAResizedWindow() {
+        val output = Output()
+        val state = TouchMouseState()
+        val bounds = StreamVideoBounds(left = 24f, top = 120f, width = 320f, height = 180f)
+        state.event(output, MotionEvent.ACTION_DOWN, 1000, x = 264f, y = 264f, direct = true,
+            buttonsEnabled = true, videoBounds = bounds)
+        state.event(output, MotionEvent.ACTION_UP, 1050, x = 264f, y = 264f, direct = true,
+            buttonsEnabled = true, videoBounds = bounds)
+        assertEquals(listOf(AbsoluteMousePosition(x = 1440, y = 864, width = 1920, height = 1080)), output.positions)
         assertEquals(listOf(true, false), output.buttons)
     }
 

@@ -958,6 +958,19 @@ private fun SettingsContent(
                     viewModel.updateStreamSettings { s -> s.copy(maxBitrateMbps = it.roundToInt()) }
                 }
             }
+    if (!boosteroidActive) {
+        CategorySettingsSection(
+            selectedCategory, SettingsCategory.Stream, searchQuery, stringResource(R.string.settings_dlss_overrides),
+            "stream", "dlss", "nvidia", "dlaa", "super resolution", "upscaling", "frame generation", "ray reconstruction",
+        ) {
+            DlssOverrideSettings(
+                overrides = settings.dlssOverrides,
+                subscription = state.subscriptionInfo,
+                signedIn = state.authSession != null,
+                onChange = viewModel::updateDlssOverrides,
+            )
+        }
+    }
     CategorySettingsSection(selectedCategory, SettingsCategory.Stream, searchQuery, stringResource(R.string.settings_section_stream_video), "stream", "video", "codec", "color", "hdr", "sharpening", "native streamer", "low latency", "native decoder", "decoder", "video output", "surface", "webrtc", "texture") {
                 if (!boosteroidActive) {
                     val defaultVideoOutputLabel = stringResource(when (defaultStreamVideoOutput(BuildConfig.PLAY_STORE_RELEASE)) {
@@ -1901,6 +1914,19 @@ private fun SettingsContent(
                 OpenNowGitHubPanel()
                 DeveloperPanel()
             }
+    CategorySettingsSection(
+        selectedCategory, SettingsCategory.About, searchQuery, stringResource(R.string.settings_section_notices),
+        stringResource(R.string.settings_notice_ads), "advertising",
+    ) {
+        var showAdsNotice by remember { mutableStateOf(false) }
+        ControlNavigationRow(
+            label = stringResource(R.string.settings_notice_ads),
+            onClick = { showAdsNotice = true },
+        )
+        if (showAdsNotice) {
+            SupportNoticeDialog(onDismiss = { showAdsNotice = false })
+        }
+    }
     if (searchQuery.isNotBlank()) {
         CategorySettingsSection(selectedCategory, SettingsCategory.Changelogs, searchQuery, stringResource(R.string.changelog_title), "changelog", "release", "notes", "what's new", "update") {
                 ControlActionRow(

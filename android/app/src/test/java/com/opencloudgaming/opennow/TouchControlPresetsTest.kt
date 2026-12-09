@@ -31,6 +31,36 @@ class TouchControlPresetsTest {
         assertEquals(NativeTouchMode.Off, loaded.nativeTouchMode)
     }
 
+    @Test fun switchingSavedPresetsRestoresEachKeyboardLayout() {
+        val endfieldF1 = KeyboardOverlayButton("endfield_f1", "function_f1", layoutIndex = 7)
+        val endfieldF2 = KeyboardOverlayButton("endfield_f2", "function_f2", layoutIndex = 8)
+        val wutheringF1 = KeyboardOverlayButton("wuthering_f1", "function_f1", layoutIndex = 7)
+        val endfield = AndroidTouchSettings(keyboardButtons = listOf(endfieldF1, endfieldF2))
+            .withOffset("${endfieldF1.positionKey()}_landscape", -280f, -190f)
+            .withOffset("${endfieldF2.positionKey()}_landscape", -180f, -190f)
+            .withOffset("${endfieldF2.positionKey()}_portrait", -90f, -270f)
+            .withButtonAppearance(endfieldF2.appearanceKey(), TouchButtonAppearance(sizeScale = 0.8f))
+        val wuthering = AndroidTouchSettings(keyboardButtons = listOf(wutheringF1))
+            .withOffset("${wutheringF1.positionKey()}_landscape", -60f, -140f)
+        val settings = AppSettings(touchControlPresets = listOf(
+            newTouchPreset("Endfield", endfield),
+            newTouchPreset("Wuthering Waves", wuthering),
+        ))
+        val restored = OpenNowJson.decodeFromString<AppSettings>(OpenNowJson.encodeToString(settings)).normalizedForAndroid()
+        val (endfieldPreset, wutheringPreset) = restored.touchControlPresets
+        assertEquals(endfield.keyboardButtons, endfieldPreset.controls.keyboardButtons)
+        assertEquals(wuthering.keyboardButtons, wutheringPreset.controls.keyboardButtons)
+        val current = wuthering.copy(keyboardModeEnabled = true)
+
+        val first = current.applyingTouchPreset(endfieldPreset).normalizedTouchControls()
+        val second = first.applyingTouchPreset(wutheringPreset).normalizedTouchControls()
+        val returned = second.applyingTouchPreset(endfieldPreset).normalizedTouchControls()
+
+        assertEquals(endfieldPreset.controls.copy(keyboardModeEnabled = true), first)
+        assertEquals(wutheringPreset.controls.copy(keyboardModeEnabled = true), second)
+        assertEquals(first, returned)
+    }
+
     @Test fun sharedPresetRoundTripsAndGetsANewLibraryIdentity() {
         val preset = newTouchPreset("Game", AndroidTouchSettings().withButtonAppearance("extra1",
             TouchButtonAppearance("Radio", "Communicator", TouchButtonShape.Trigger, true)))
@@ -38,6 +68,25 @@ class TouchControlPresetsTest {
         assertEquals(preset.name, imported.name)
         assertEquals(preset.controls, imported.controls)
         assertNotEquals(preset.id, imported.id)
+    }
+
+    @Test fun gamepadStarterKeepsExistingKeyboardMappingsAndPositions() {
+        val button = KeyboardOverlayButton("my_f1", "function_f1", layoutIndex = 7)
+        val positionKey = "${button.positionKey()}_landscape"
+        val appearance = TouchButtonAppearance(sizeScale = 0.8f)
+        val current = AndroidTouchSettings(keyboardModeEnabled = true, keyboardButtons = listOf(button))
+            .withOffset(positionKey, -105f, -85f)
+            .withOffset("keyboard_stick_landscape", 24f, -36f)
+            .withButtonAppearance(button.appearanceKey(), appearance)
+
+        val applied = current.applyingGamepadStarter(builtinTouchPresets().first { it.id == "playstation" })
+
+        assertTrue(applied.keyboardModeEnabled)
+        assertEquals(listOf(button), applied.keyboardButtons)
+        assertEquals(current.getOffset(positionKey), applied.getOffset(positionKey))
+        assertEquals(current.getOffset("keyboard_stick_landscape"), applied.getOffset("keyboard_stick_landscape"))
+        assertEquals(appearance, applied.buttonAppearances[button.appearanceKey()])
+        assertEquals("×", applied.buttonAppearances["A"]?.label)
     }
 
     @Test fun yamlExportKeepsCustomStylingPositionsVisibilityAndCombos() {

@@ -106,6 +106,7 @@ internal class AndroidStreamRecorder(
     )
 
     private val inputGate = Any()
+    private val videoCadence = RecordingVideoCadence(fps)
     private val frameQueue = ArrayBlockingQueue<QueuedVideo>(VIDEO_QUEUE_CAPACITY)
     private val audioQueue = ArrayBlockingQueue<QueuedAudio>(AUDIO_QUEUE_CAPACITY)
     private val started = AtomicBoolean(false)
@@ -148,11 +149,12 @@ internal class AndroidStreamRecorder(
     private var audioOutputFormat: MediaFormat? = null
     private val pendingVideoSamples = ArrayDeque<PendingSample>()
     private val pendingAudioSamples = ArrayDeque<PendingSample>()
+    private val codecOutputInfo = MediaCodec.BufferInfo()
+    private val pendingSampleInfo = MediaCodec.BufferInfo()
 
     private var videoInputPtsUs = 0L
     private var audioInputPtsUs = 0L
     private var audioCadenceNextPtsNs: Long? = null
-    private var nextVideoFramePtsNs = 0L
     private var videoWrittenPtsUs = 0L
     private var audioWrittenPtsUs = 0L
     private var timelineOriginNs = 0L
@@ -170,8 +172,9 @@ internal class AndroidStreamRecorder(
         val receivedPtsNs = SystemClock.elapsedRealtimeNanos()
         synchronized(inputGate) {
             if (!acceptingInput) return
+            val ptsNs = videoCadence.presentationTimeNs(receivedPtsNs) ?: return
             frame.retain()
-            val queued = QueuedVideo(frame, receivedPtsNs)
+            val queued = QueuedVideo(frame, ptsNs)
             if (!frameQueue.offer(queued)) {
                 if (!frameQueue.offer(queued)) {
                     frameQueue.poll()?.let { dropped ->
@@ -185,6 +188,7 @@ internal class AndroidStreamRecorder(
                 }
             }
         }
+        workerThread?.let(LockSupport::unpark)
     }
 
     fun queueMicrophoneAudio(pcm: ByteBuffer, sampleRate: Int, channels: Int) {
@@ -492,7 +496,6 @@ internal class AndroidStreamRecorder(
             videoDrawer = VideoFrameDrawer()
             glDrawer = StreamSharpnessGlDrawer().also { it.amount = sharpnessAmount.coerceIn(0f, 0.28f) }
             GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         } catch (error: Throwable) {
             runCatching { encoder.release() }
             throw error
@@ -584,8 +587,8 @@ internal class AndroidStreamRecorder(
                 progress = true
             }
 
-            if (drainEncoder(audioEncoder!!, isVideo = false)) progress = true
-            if (drainEncoder(videoEncoder!!, isVideo = true)) progress = true
+            if (!audioOutputEos && drainEncoder(audioEncoder!!, isVideo = false)) progress = true
+            if (!videoOutputEos && drainEncoder(videoEncoder!!, isVideo = true)) progress = true
 
             if (
                 finalizing && videoInputEos && audioInputEos && videoOutputEos && audioOutputEos
@@ -599,16 +602,11 @@ internal class AndroidStreamRecorder(
         }
     }
 
-    private fun renderFrame(frame: VideoFrame, receivedPtsNs: Long) {
-        val scheduledPtsNs = nextVideoFramePtsNs
-        if (scheduledPtsNs > 0L && receivedPtsNs + 1_000_000L < scheduledPtsNs) {
-            return
-        }
+    private fun renderFrame(frame: VideoFrame, framePtsNs: Long) {
         val egl = eglBase ?: throw IllegalStateException("EGL recorder surface is unavailable")
         val drawer = videoDrawer ?: throw IllegalStateException("Video drawer is unavailable")
         val gl = glDrawer ?: throw IllegalStateException("GL drawer is unavailable")
-        val ptsUs = normalizedInputPts(receivedPtsNs, videoInputPtsUs)
-        videoInputPtsUs = ptsUs
+        val ptsUs = normalizedInputPts(framePtsNs, videoInputPtsUs)
 
         val sourceWidth = frame.rotatedWidth.coerceAtLeast(1)
         val sourceHeight = frame.rotatedHeight.coerceAtLeast(1)
@@ -619,9 +617,9 @@ internal class AndroidStreamRecorder(
         val viewportY = (height - viewportHeight) / 2
 
         egl.makeCurrent()
-        GLES20.glViewport(0, 0, width, height)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        if (viewportWidth != width || viewportHeight != height) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
         // VideoFrameDrawer applies VideoFrame rotation when the matrix is null. The viewport is
         // based on rotatedWidth/rotatedHeight, so changed resolutions are letterboxed, never
         // cropped or stretched, while the unused encoder surface remains black.
@@ -649,13 +647,7 @@ internal class AndroidStreamRecorder(
             }
         }
         egl.swapBuffers(ptsUs * 1_000L)
-        val frameIntervalNs = 1_000_000_000L / fps
-        var nextPtsNs = if (scheduledPtsNs == 0L) receivedPtsNs + frameIntervalNs
-        else scheduledPtsNs + frameIntervalNs
-        if (nextPtsNs <= receivedPtsNs) {
-            nextPtsNs += ((receivedPtsNs - nextPtsNs) / frameIntervalNs + 1L) * frameIntervalNs
-        }
-        nextVideoFramePtsNs = nextPtsNs
+        videoInputPtsUs = ptsUs
     }
 
     /** Returns true when an input buffer accepted all or part of [packet]. */
@@ -730,7 +722,7 @@ internal class AndroidStreamRecorder(
 
     private fun drainEncoder(codec: MediaCodec, isVideo: Boolean): Boolean {
         var progress = false
-        val info = MediaCodec.BufferInfo()
+        val info = codecOutputInfo
         while (true) {
             val outputIndex = codec.dequeueOutputBuffer(info, 0)
             when {
@@ -748,27 +740,32 @@ internal class AndroidStreamRecorder(
                 outputIndex >= 0 -> {
                     progress = true
                     val flags = info.flags
-                    val isCodecConfig = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                    if (info.size > 0 && !isCodecConfig) {
-                        val outputBuffer = codec.getOutputBuffer(outputIndex)
-                            ?: throw IOException("${if (isVideo) "Video" else "AAC"} output buffer is null")
-                        val data = copyOutput(outputBuffer, info)
-                        val ptsUs = normalizedOutputPts(
-                            info.presentationTimeUs,
-                            isVideo,
-                        )
-                        val sampleFlags = flags and
-                            MediaCodec.BUFFER_FLAG_CODEC_CONFIG.inv() and
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
-                        enqueueSample(
-                            isVideo = isVideo,
-                            sample = PendingSample(data, ptsUs, sampleFlags),
-                        )
+                    try {
+                        if (info.size > 0 && flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            val outputBuffer = codec.getOutputBuffer(outputIndex)
+                                ?: throw IOException("${if (isVideo) "Video" else "AAC"} output buffer is null")
+                            info.presentationTimeUs = normalizedOutputPts(info.presentationTimeUs, isVideo)
+                            info.flags = flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
+                            if (muxerStarted) {
+                                // Write before returning the buffer to the codec. Samples that arrive
+                                // before both tracks are ready need to outlive the dequeue.
+                                writeSample(isVideo, outputBuffer, info)
+                            } else {
+                                val pending = if (isVideo) pendingVideoSamples else pendingAudioSamples
+                                if (pending.size >= PENDING_SAMPLE_CAPACITY) {
+                                    throw IOException("Muxer tracks did not become ready before the sample queue filled")
+                                }
+                                pending.addLast(
+                                    PendingSample(copyOutput(outputBuffer, info), info.presentationTimeUs, info.flags),
+                                )
+                            }
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(outputIndex, false)
                     }
-                    val reachedEos = flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if (reachedEos) {
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         if (isVideo) videoOutputEos = true else audioOutputEos = true
+                        return true
                     }
                 }
                 else -> {
@@ -794,18 +791,6 @@ internal class AndroidStreamRecorder(
         return copy
     }
 
-    private fun enqueueSample(isVideo: Boolean, sample: PendingSample) {
-        if (muxerStarted) {
-            writeSample(isVideo, sample)
-            return
-        }
-        val pending = if (isVideo) pendingVideoSamples else pendingAudioSamples
-        if (pending.size >= PENDING_SAMPLE_CAPACITY) {
-            throw IOException("Muxer tracks did not become ready before the sample queue filled")
-        }
-        pending.addLast(sample)
-    }
-
     private fun maybeStartMuxer() {
         if (muxerStarted || videoOutputFormat == null || audioOutputFormat == null) return
         // MediaMuxer itself is deliberately constructed only after both codec output formats are
@@ -817,19 +802,18 @@ internal class AndroidStreamRecorder(
         audioTrack = output.addTrack(audioOutputFormat!!)
         output.start()
         muxerStarted = true
-        while (pendingVideoSamples.isNotEmpty()) writeSample(true, pendingVideoSamples.removeFirst())
-        while (pendingAudioSamples.isNotEmpty()) writeSample(false, pendingAudioSamples.removeFirst())
+        while (pendingVideoSamples.isNotEmpty()) writePendingSample(true, pendingVideoSamples.removeFirst())
+        while (pendingAudioSamples.isNotEmpty()) writePendingSample(false, pendingAudioSamples.removeFirst())
     }
 
-    private fun writeSample(isVideo: Boolean, sample: PendingSample) {
+    private fun writePendingSample(isVideo: Boolean, sample: PendingSample) {
+        pendingSampleInfo.set(0, sample.data.size, sample.ptsUs, sample.flags)
+        writeSample(isVideo, ByteBuffer.wrap(sample.data), pendingSampleInfo)
+    }
+
+    private fun writeSample(isVideo: Boolean, data: ByteBuffer, info: MediaCodec.BufferInfo) {
         val output = muxer ?: throw IOException("MediaMuxer is unavailable")
-        val info = MediaCodec.BufferInfo()
-        info.set(0, sample.data.size, sample.ptsUs, sample.flags)
-        output.writeSampleData(
-            if (isVideo) videoTrack else audioTrack,
-            ByteBuffer.wrap(sample.data),
-            info,
-        )
+        output.writeSampleData(if (isVideo) videoTrack else audioTrack, data, info)
     }
 
     private fun normalizedInputPts(rawNs: Long, previousUs: Long): Long {

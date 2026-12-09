@@ -72,6 +72,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -97,6 +99,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -218,9 +221,7 @@ internal fun StreamScreen(
         physicalMouseConnected = physicalMouseConnected,
         allowWithPhysicalMouse = showTouchControlsWithPhysicalMouse || keyboardModeEnabled,
     ) && !nativeTouchActive && (!nativeTouchProvisionedForSession || keyboardModeEnabled)
-    val touchOverlayVisible = touchControlsVisible && (!touchControlsHidden || touchLayoutEditing)
     val touchControlsShortcutAvailable = touchControlsShortcutEnabled && touchControlsVisible
-    // Hiding the overlay releases its inputs while keeping the virtual gamepad connected.
     val virtualGamepadVisible = touchControlsVisible && !keyboardModeEnabled
     val touchMouseActive = touchMouseEnabledForStream(
         touch = state.settings.androidTouch,
@@ -542,9 +543,10 @@ internal fun StreamScreen(
         }
     }
 
+    val inputLayout = remember(client) { StreamInputLayout() }
     val latestStreamUiState by rememberUpdatedState(state)
     DisposableEffect(Unit) {
-        NativeStreamInputRouter.attach(client)
+        NativeStreamInputRouter.attach(client, inputLayout)
         NativeStreamInputRouter.setAndroidTvProfile(tvProfile)
         onDispose {
             NativeInputDiagnostics.addRetained("stream.screen.dispose",
@@ -598,9 +600,9 @@ internal fun StreamScreen(
     // StreamScreen owns the effective controller/mouse modes even when TouchOverlay is absent.
     // Re-sync on every session so closeTransport(clearInputState=false) cannot carry stale virtual
     // controller presence into a Finger Mouse-only session.
-    LaunchedEffect(client, session?.sessionId, touchOverlayVisible, virtualGamepadVisible) {
+    LaunchedEffect(client, session?.sessionId, touchControlsVisible, virtualGamepadVisible) {
         client.setVirtualControllerVisible(virtualGamepadVisible)
-        NativeStreamInputRouter.setTouchControllerVisible(touchOverlayVisible)
+        NativeStreamInputRouter.setTouchControllerVisible(touchControlsVisible)
     }
 
     LaunchedEffect(streamReady, state.settings.androidStreamGuideDismissed, session?.sessionId) {
@@ -911,7 +913,11 @@ internal fun StreamScreen(
         if (networkNoticeSequence == displayedSequence) networkNotice = null
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { streamViewportSize = it }) {
+    // Keep the Compose window in the gesture when the first finger touches empty space.
+    // The Activity forwards motion while this hit target leaves HUD presses to its children.
+    val fingerMouseAlongsideHud = touchMouseActive && touchControlsVisible
+    val hudTouchTarget = if (fingerMouseAlongsideHud) Modifier.pointerInput(Unit) { awaitCancellation() } else Modifier
+    Box(Modifier.fillMaxSize().then(hudTouchTarget).background(Color.Black).onSizeChanged { streamViewportSize = it }) {
         if (state.activeSessionDecision != null) {
             ActiveSessionDecisionScreen(
                 state = state,
@@ -934,6 +940,7 @@ internal fun StreamScreen(
         } else {
             StreamVideoSurface(
                 client = client,
+                inputLayout = inputLayout,
                 settings = streamSettings,
                 viewportSettings = requestedStreamSettings,
                 decodedResolution = streamStats.resolution,
@@ -941,8 +948,7 @@ internal fun StreamScreen(
                     ?: session.negotiatedStreamProfile?.resolution,
                 serverFinalSelectedResolution = session.monitorSnapshot?.finalSelectedResolution,
                 hideExternalMousePointer = shouldHideExternalMousePointer(streamReady, streamOverlayOpen),
-                touchMouseEnabled =
-                    touchMouseActive,
+                touchMouseEnabled = touchMouseActive && !fingerMouseAlongsideHud,
                 pinchZoomEnabled = streamPinchZoomEnabled(
                     touchMouseEnabled = touchMouseActive,
                     touchControllerVisible = touchControlsVisible,
@@ -1022,7 +1028,7 @@ internal fun StreamScreen(
             MobileGyroscopeAim(
                 client = client,
                 settings = touchSettings,
-                active = streamReady && touchOverlayVisible && !streamOverlayOpen && !keyboardModeEnabled,
+                active = streamReady && touchControlsVisible && !streamOverlayOpen && !keyboardModeEnabled,
             )
             networkNotice?.let { notice ->
                 StreamNetworkQualityNotice(
@@ -1032,7 +1038,7 @@ internal fun StreamScreen(
                         .padding(top = (topNoticePadding + if (recordingPhase == StreamRecorderPhase.Recording) 42 else 0).dp),
                 )
             }
-            if (touchOverlayVisible) {
+            if (touchControlsVisible) {
                 StreamTouchLayoutOverlay(
                     client = client,
                     mouseOutput = remember(client) { NativeTouchMouseOutput(client) },
@@ -1050,6 +1056,7 @@ internal fun StreamScreen(
                     // vibrator directly instead — see OpenNowHaptics.
                     onButtonTone = { openNowHaptics?.play(HapticCue.Activate) },
                     layoutEditing = touchLayoutEditing,
+                    controlsHidden = touchControlsHidden,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -1674,6 +1681,7 @@ private fun formatSessionWarningThreshold(thresholdSeconds: Int): String {
 @Composable
 private fun StreamVideoSurface(
     client: NativeStreamClient,
+    inputLayout: StreamInputLayout,
     settings: StreamSettings,
     viewportSettings: StreamSettings,
     decodedResolution: String?,
@@ -1742,13 +1750,6 @@ private fun StreamVideoSurface(
         zoomScale = 1f
         zoomOffset = Offset.Zero
     }
-    LaunchedEffect(zoomScale, zoomOffset) {
-        NativeStreamInputRouter.setPresentationTransform(
-            zoomScale = zoomScale,
-            translationX = zoomOffset.x,
-            translationY = zoomOffset.y,
-        )
-    }
     LaunchedEffect(
         settings.mouseSensitivity,
         settings.touchMouseSensitivity,
@@ -1756,19 +1757,10 @@ private fun StreamVideoSurface(
         settings.mouseAcceleration,
         settings.streamSharpeningEnabled,
         settings.streamSharpeningAmount,
-        stretchToFit,
         vibrationEnabled,
         hapticsOutput,
     ) {
-        client.applyLiveSettings(settings, vibrationEnabled, hapticsOutput, stretchToFit)
-    }
-    LaunchedEffect(streamAspectRatio) {
-        NativeStreamInputRouter.setRenderingAspectRatio(streamAspectRatio)
-    }
-    DisposableEffect(client, pointerRootView) {
-        onDispose {
-            NativeStreamInputRouter.setPresentationTransform(1f, 0f, 0f)
-        }
+        client.applyLiveSettings(settings, vibrationEnabled, hapticsOutput)
     }
     // The host cursor is already in the stream. Hiding Android's duplicate is independent of
     // pointer capture; menus and disposal restore the local pointer even when Mouse Lock is off.
@@ -1815,9 +1807,10 @@ private fun StreamVideoSurface(
             // tear down and recreate the SurfaceViewRenderer on every toggle, causing a visible
             // restart/flicker of the video surface.
             AndroidView(
-                modifier = rendererModifier,
+                modifier = rendererModifier.onGloballyPositioned { inputLayout.coordinates = it },
                 factory = { ctx ->
                     client.createRenderer(ctx, settings).apply {
+                        inputLayout.renderer = this
                         isFocusable = false
                         isFocusableInTouchMode = false
                         if (hideExternalMousePointer) hideAndroidPointerTree()
@@ -1825,7 +1818,7 @@ private fun StreamVideoSurface(
                     }
                 },
                 update = { renderer ->
-                    client.applyLiveSettings(settings, vibrationEnabled, hapticsOutput, stretchToFit)
+                    client.applyLiveSettings(settings, vibrationEnabled, hapticsOutput)
                     renderer.updateStretchToFit(stretchToFit)
                     renderer.isFocusable = false
                     renderer.isFocusableInTouchMode = false
@@ -1842,10 +1835,20 @@ private fun StreamVideoSurface(
                         client.dispatchMotion(event)
                     }
                     renderer.setOnTouchListener { view, event ->
-                        NativeStreamInputRouter.dispatchTouch(event, view.width, view.height)
+                        val coordinates = inputLayout.coordinates?.takeIf { it.isAttached }
+                            ?: return@setOnTouchListener false
+                        NativeStreamInputRouter.dispatchTouch(
+                            event, view.width, view.height, coordinates.localToRoot(Offset.Zero),
+                        )
                     }
                 },
-                onRelease = client::releaseRenderer,
+                onRelease = { renderer ->
+                    if (inputLayout.renderer === renderer) {
+                        inputLayout.renderer = null
+                        inputLayout.coordinates = null
+                    }
+                    client.releaseRenderer(renderer)
+                },
             )
         }
         FingerMouseInputLayer(
@@ -1964,33 +1967,36 @@ private fun FingerMouseInputLayer(
     modifier: Modifier = Modifier,
 ) {
     if (!enabled) return
-    var width by remember { mutableStateOf(0) }
-    var height by remember { mutableStateOf(0) }
+    var inputCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var pinchActive by remember { mutableStateOf(false) }
     var lastPinchDistance by remember { mutableFloatStateOf(0f) }
     var lastPinchCentroid by remember { mutableStateOf(Offset.Zero) }
+    fun resetPinch() {
+        pinchActive = false
+        lastPinchDistance = 0f
+        lastPinchCentroid = Offset.Zero
+    }
     Box(
         modifier
-            .onSizeChanged {
-                width = it.width
-                height = it.height
-            }
+            .onGloballyPositioned { inputCoordinates = it }
             .pointerInteropFilter { event ->
+                val coordinates = inputCoordinates?.takeIf { it.isAttached }
+                    ?: return@pointerInteropFilter false
+                val (width, height) = coordinates.size
+                val origin = coordinates.localToRoot(Offset.Zero)
+                // System navigation can interrupt a pinch before the view receives its final event.
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) resetPinch()
                 if (NativeStreamInputRouter.isNativeUiTouchGestureActive()) {
-                    pinchActive = false
-                    lastPinchDistance = 0f
-                    lastPinchCentroid = Offset.Zero
-                    return@pointerInteropFilter NativeStreamInputRouter.dispatchTouch(event, width, height)
+                    resetPinch()
+                    return@pointerInteropFilter NativeStreamInputRouter.dispatchTouch(event, width, height, origin)
                 }
                 if (event.pointerCount >= 2) {
                     // 3-finger touch is reserved for the Direct Click toggle gesture
                     // (handled in NativeStreamInputRouter.dispatchTouch). Do not
                     // interpret it as a pinch-zoom — reset pinch state and let it through.
                     if (event.pointerCount >= 3) {
-                        pinchActive = false
-                        lastPinchDistance = 0f
-                        lastPinchCentroid = Offset.Zero
-                        NativeStreamInputRouter.dispatchTouch(event, width, height)
+                        resetPinch()
+                        NativeStreamInputRouter.dispatchTouch(event, width, height, origin)
                         return@pointerInteropFilter true
                     }
                     NativeStreamInputRouter.cancelTouchMouse()
@@ -2018,9 +2024,7 @@ private fun FingerMouseInputLayer(
                 }
                 if (pinchActive) {
                     if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                        pinchActive = false
-                        lastPinchDistance = 0f
-                        lastPinchCentroid = Offset.Zero
+                        resetPinch()
                     }
                     return@pointerInteropFilter true
                 }
@@ -2029,7 +2033,7 @@ private fun FingerMouseInputLayer(
                         "compose finger layer down size=${width}x$height"
                     }
                 }
-                NativeStreamInputRouter.dispatchTouch(event, width, height)
+                NativeStreamInputRouter.dispatchTouch(event, width, height, origin)
             },
     )
 }

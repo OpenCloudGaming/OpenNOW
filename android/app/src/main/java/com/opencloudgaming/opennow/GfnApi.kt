@@ -518,7 +518,11 @@ private fun monitorSettings(
         put("dpi", if (identity.desktopMonitorDescriptor) 100 else 0)
     }
 
-private fun requestedStreamingFeatures(settings: StreamSettings, profile: StreamRequestProfile): JsonObject =
+private fun requestedStreamingFeatures(
+    settings: StreamSettings,
+    profile: StreamRequestProfile,
+    dlssOverrides: JsonObject? = null,
+): JsonObject =
     buildJsonObject {
         put("reflex", settings.fps >= 120)
         put("bitDepth", profile.bitDepth)
@@ -541,6 +545,7 @@ private fun requestedStreamingFeatures(settings: StreamSettings, profile: Stream
         put("hudStreamingMode", 0)
         put("sdrColorSpace", 2)
         put("hdrColorSpace", if (profile.hdrEnabled) 4 else 0)
+        dlssOverrides?.let { put("dlssOverrides", it) }
         if (settings.experimentalNvst) {
             put("codec", when (settings.codec) {
                 VideoCodec.H264 -> 1
@@ -2859,6 +2864,7 @@ class GfnSubscriptionRepository(
             isUnlimited = data.string("subType") == "UNLIMITED",
             storageAddon = storageAddon,
             entitledResolutions = resolutions,
+            dlssOverrideEntitlements = DlssOverrideEntitlements.fromSubscription(data),
         )
     }
 
@@ -3194,6 +3200,7 @@ class GfnSessionRepository(
         // Decided here and never again: the host provisions its virtual input devices from this,
         // so a session created without it cannot be given a touchscreen later.
         appLaunchMode: Int = GfnAppLaunchMode.GAMEPAD_FRIENDLY,
+        dlssOverrides: JsonObject? = null,
     ): SessionInfo {
         require(appId.all(Char::isDigit)) { "Invalid launch appId '$appId'." }
         val clientId = UUID.randomUUID().toString()
@@ -3208,6 +3215,7 @@ class GfnSessionRepository(
             physicalDisplayResolution = physicalDisplayResolutionProvider(),
             streamingBaseUrl = base,
             appLaunchMode = appLaunchMode,
+            dlssOverrides = dlssOverrides,
         )
         val url = cloudMatchSessionRequestUrl(base, settings)
         val host = Uri.parse(base).host.orEmpty()
@@ -3552,6 +3560,7 @@ class GfnSessionRepository(
         physicalDisplayResolution: Pair<Int, Int>?,
         streamingBaseUrl: String?,
         appLaunchMode: Int,
+        dlssOverrides: JsonObject?,
     ): JsonObject {
         val identity = cloudMatchClientIdentity(
             streamingBaseUrl = streamingBaseUrl,
@@ -3596,7 +3605,7 @@ class GfnSessionRepository(
                 put("accountLinked", accountLinked)
                 put("enablePersistingInGameSettings", identity.persistGameSettings)
                 put("userAge", 26)
-                put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile))
+                put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile, dlssOverrides))
             }
         }
     }

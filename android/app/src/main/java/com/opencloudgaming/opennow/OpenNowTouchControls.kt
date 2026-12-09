@@ -41,8 +41,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -67,6 +68,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -98,6 +100,7 @@ internal fun Modifier.editTouchButtonOnTap(button: String): Modifier {
 }
 
 private val LocalTouchInputEnabled = staticCompositionLocalOf { true }
+private val LocalTouchButtonDragOutput = staticCompositionLocalOf<TouchMouseOutput?> { null }
 
 @Composable
 internal fun TouchOverlay(
@@ -114,17 +117,14 @@ internal fun TouchOverlay(
     onKeyboardStickScaleChange: (Float) -> Unit = {},
     inputEnabled: Boolean = true,
     inputResetKey: Any = Unit,
+    controlsHidden: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var editingButton by remember(layoutEditing) { mutableStateOf<String?>(null) }
     val editorLayoutDirection = LocalLayoutDirection.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, _ -> foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
-    }
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    // Focus can change without pausing the activity. Cancel held and latched controls in both cases.
+    val foreground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && LocalWindowInfo.current.isWindowFocused
     val opacity = touch.opacity
     // Keep the gamepad compact while giving its sticks more room; keyboard controls retain their sizing.
     val layoutScale = touch.scale * if (touch.keyboardModeEnabled) 1f else 0.9f
@@ -184,11 +184,16 @@ internal fun TouchOverlay(
         LocalTouchButtonEdit provides if (layoutEditing) ({ button: String -> editingButton = button }) else null,
         LocalTouchStickKnobScale provides touch.stickKnobScale,
         LocalTouchInputEnabled provides (inputEnabled && !layoutEditing && foreground),
+        LocalTouchButtonDragOutput provides mouseOutput,
     ) {
         key(client, touch, layoutEditing, inputResetKey) {
             BoxWithConstraints(
                 modifier
                     .fillMaxSize()
+                    // Keep hit targets and active gestures intact when the status bar hides the controls.
+                    .drawWithContent {
+                        if (!controlsHidden || layoutEditing) drawContent()
+                    }
                     .padding(
                         start = touch.edgePaddingDp.dp,
                         top = 10.dp,
@@ -207,7 +212,7 @@ internal fun TouchOverlay(
                     if (touch.keyboardModeEnabled) {
                         KeyboardTouchControls(
                             client = client,
-                            buttonDragOutput = mouseOutput.takeIf { touch.mouseButtonDragEnabled },
+                            mouseButtonDragEnabled = touch.mouseButtonDragEnabled,
                             layoutScale = layoutScale,
                             buttonScale = buttonScale,
                             stickScale = stickScale,
@@ -317,7 +322,7 @@ internal fun keyboardStickKeyCodes(x: Float, y: Float): Set<Int> {
 @Composable
 private fun BoxScope.KeyboardTouchControls(
     client: TouchOverlayInput,
-    buttonDragOutput: TouchMouseOutput?,
+    mouseButtonDragEnabled: Boolean,
     layoutScale: Float,
     buttonScale: Float,
     stickScale: Float,
@@ -391,7 +396,7 @@ private fun BoxScope.KeyboardTouchControls(
                 onEdit = { editButton?.invoke(button.appearanceKey()) },
                 modifier = Modifier.align(Alignment.BottomEnd),
             ) {
-                KeyboardCatalogButton(button, option, client, buttonDragOutput, buttonSize, onButtonTone)
+                KeyboardCatalogButton(button, option, client, mouseButtonDragEnabled, buttonSize, onButtonTone)
             }
         }
     }
@@ -458,7 +463,7 @@ private fun KeyboardCatalogButton(
     button: KeyboardOverlayButton,
     option: KeyboardButtonOption,
     client: TouchOverlayInput,
-    buttonDragOutput: TouchMouseOutput?,
+    mouseButtonDragEnabled: Boolean,
     size: Dp,
     onPressTone: () -> Unit,
 ) {
@@ -478,16 +483,13 @@ private fun KeyboardCatalogButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(appearanceKey)
-            .virtualPressInput(
-                client,
-                "$sourceId-${button.actionId}",
-                currentOnPressedChange,
-                LocalTouchButtonAppearances.current[appearanceKey]?.toggle == true,
-                LocalTouchInputEnabled.current,
-                mouseDragOutput = buttonDragOutput.takeIf { option.mouseButton != null },
-            ),
+        Modifier.touchButtonPressInput(
+            client,
+            "$sourceId-${button.actionId}",
+            appearanceKey,
+            currentOnPressedChange,
+            defaultAimOnDrag = option.mouseButton != null && mouseButtonDragEnabled,
+        ),
         contentAlignment = Alignment.Center,
     ) {
         TouchCapFace(option.capLabel, pressed, size, appearanceKey = appearanceKey)
@@ -693,7 +695,6 @@ private fun PortraitTouchControls(
                     opacity = opacity,
                     deadZone = joystickDeadZone,
                     sensitivity = aimZoneSensitivity,
-                    enabled = !layoutEditing,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -949,7 +950,6 @@ private fun BoxScope.LandscapeTouchControls(
                     opacity = opacity,
                     deadZone = joystickDeadZone,
                     sensitivity = aimZoneSensitivity,
-                    enabled = !layoutEditing,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -1472,10 +1472,10 @@ private fun LockZoneAimSurface(
     opacity: Float,
     deadZone: Float,
     sensitivity: Float,
-    enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
+    val enabled = LocalTouchInputEnabled.current
     val currentOnChange by rememberUpdatedState(client::setVirtualRightStick)
     var aimAnchor by remember { mutableStateOf<Offset?>(null) }
     var aimOffset by remember { mutableStateOf(Offset.Zero) }
@@ -1798,6 +1798,25 @@ private fun DpadCluster(client: TouchOverlayInput, scale: Float, onButtonTone: (
     }
 }
 
+@Composable
+private fun Modifier.touchButtonPressInput(
+    inputOwner: Any,
+    controlKey: Any,
+    appearanceKey: String,
+    onPressedChange: State<(Boolean) -> Unit>,
+    defaultAimOnDrag: Boolean = false,
+): Modifier {
+    val appearance = LocalTouchButtonAppearances.current[appearanceKey]
+    return editTouchButtonOnTap(appearanceKey).virtualPressInput(
+        inputOwner,
+        controlKey,
+        onPressedChange,
+        toggle = appearance?.toggle == true,
+        enabled = LocalTouchInputEnabled.current,
+        mouseDragOutput = if (appearance.aimsOnDrag(defaultAimOnDrag)) LocalTouchButtonDragOutput.current else null,
+    )
+}
+
 internal fun Modifier.virtualPressInput(
     inputOwner: Any,
     controlKey: Any,
@@ -1880,10 +1899,7 @@ private fun GamepadTriggerButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(label)
-            .virtualPressInput(client, left, currentOnPressedChange,
-                LocalTouchButtonAppearances.current[label]?.toggle == true, LocalTouchInputEnabled.current),
+        Modifier.touchButtonPressInput(client, left, label, currentOnPressedChange),
         contentAlignment = Alignment.TopCenter,
     ) {
         TouchShoulderFace(label = label, pressed = pressed, width = width, height = height)
@@ -1913,10 +1929,7 @@ private fun GamepadBumperButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(label)
-            .virtualPressInput(client, mask, currentOnPressedChange,
-                LocalTouchButtonAppearances.current[label]?.toggle == true, LocalTouchInputEnabled.current),
+        Modifier.touchButtonPressInput(client, mask, label, currentOnPressedChange),
         contentAlignment = Alignment.Center,
     ) {
         TouchShoulderFace(label = label, pressed = pressed, width = width, height = height)
@@ -1957,10 +1970,9 @@ private fun GamepadActionButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(appearanceKey)
-            .virtualPressInput(client, "$sourceId-${actions.joinToString("-") { it.name }}", currentOnPressedChange,
-                LocalTouchButtonAppearances.current[appearanceKey]?.toggle == true, LocalTouchInputEnabled.current),
+        Modifier.touchButtonPressInput(
+            client, "$sourceId-${actions.joinToString("-") { it.name }}", appearanceKey, currentOnPressedChange,
+        ),
         contentAlignment = Alignment.Center,
     ) {
         TouchCapFace(label = touchExtraButtonCapLabel(actions), pressed = pressed, diameter = size, appearanceKey = appearanceKey)
@@ -1988,10 +2000,7 @@ private fun GamepadButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(label)
-            .virtualPressInput(client, mask, currentOnPressedChange,
-                LocalTouchButtonAppearances.current[label]?.toggle == true, LocalTouchInputEnabled.current),
+        Modifier.touchButtonPressInput(client, mask, label, currentOnPressedChange),
         contentAlignment = Alignment.Center,
     ) {
         TouchCapFace(label = label, pressed = pressed, diameter = size)
@@ -2022,10 +2031,7 @@ private fun GamepadPillButton(
         }
     }
     Box(
-        Modifier
-            .editTouchButtonOnTap(label)
-            .virtualPressInput(client, mask, currentOnPressedChange,
-                LocalTouchButtonAppearances.current[label]?.toggle == true, LocalTouchInputEnabled.current),
+        Modifier.touchButtonPressInput(client, mask, label, currentOnPressedChange),
         contentAlignment = Alignment.Center,
     ) {
         TouchShoulderFace(label = label, pressed = pressed, width = width, height = height)
