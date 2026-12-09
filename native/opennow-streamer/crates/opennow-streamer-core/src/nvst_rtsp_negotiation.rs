@@ -130,6 +130,7 @@ pub(super) fn negotiated_announce(
         }
     }
     let result = forward_server_features(&result, describe);
+    let result = av1_qp_settings(&result, describe);
     handoff["framePacingFeedbackMode"] =
         json!(super::video_qos_offers(describe).pacing_feedback_mode(&result)?);
     let mut estimator = serde_json::Map::new();
@@ -259,9 +260,104 @@ fn forward_server_features(announce: &str, describe: &str) -> String {
     set_session_attributes(announce, pending)
 }
 
+/// Last `drc.upperQpThreshold` the official client treats as the H.264/H.265 QP
+/// scale (0..=51).
+const H26X_SCALE_UPPER_QP_LIMIT: u32 = 49;
+/// The 3440x1440 minimum of level 3 in the official client's resolution-level
+/// table. Like the official client, this compares pixel counts, so 3200x1800
+/// gets the top AV1 adaptive QP limit.
+const AV1_HIGH_RES_PIXELS: u64 = 3440 * 1440;
+
+/// Moves the host's dynamic quality controls (DRC, DFC, GRC) onto the AV1 QP
+/// scale, as the official client's "Applying default AV1 QP settings" step
+/// (libBifrost2) does when the codec is AV1 and `drc.upperQpThreshold <= 49`.
+///
+/// DESCRIBE offers these thresholds on the H.264/H.265 scale (0..=51), but AV1
+/// QP runs 0..=255, so the host sees every AV1 frame as over-quantized and
+/// keeps stepping quality down: with save-bandwidth on, 10-bit AV1 sessions
+/// ended with `0x800e8605` and 8-bit AV1 received 70-99 of 120 fps. See "AV1 QP
+/// scale" in `docs/streamer-comparison/rtsp-negotiation.md`.
+///
+/// All 18 values are sent even when one equals the DESCRIBE offer, as the
+/// official routine writes them unconditionally. None of them is in the list
+/// that `omit_server_announce_attributes` drops when it matches DESCRIBE.
+fn av1_qp_settings(announce: &str, describe: &str) -> String {
+    if offered_u32(announce, "vqos[0].bitStreamFormat") != Some(2) {
+        return announce.to_owned();
+    }
+    if let Some(upper) = offered_u32(describe, "vqos[0].drc.upperQpThreshold")
+        && upper > H26X_SCALE_UPPER_QP_LIMIT
+    {
+        opennow_streamer_protocol::log::log_line(
+            "INFO",
+            "transport",
+            &format!("av1-qp-settings skipped drc.upperQpThreshold={upper}"),
+        );
+        return announce.to_owned();
+    }
+    let pixels = u64::from(offered_u32(announce, "video[0].clientViewportWd").unwrap_or(0))
+        * u64::from(offered_u32(announce, "video[0].clientViewportHt").unwrap_or(0));
+    let adaptive: u32 = if pixels >= AV1_HIGH_RES_PIXELS {
+        200
+    } else {
+        180
+    };
+    // `drc` and `grc` take the same fields and values; `dfc` names its own.
+    let drc_grc = [
+        ("minQpHeadroom", 20),
+        ("lowerQpThreshold", 100),
+        ("upperQpThreshold", 200),
+        ("minAdaptiveQpThreshold", adaptive),
+        ("qpCodecThresholdAdj", 0),
+    ];
+    let dfc = [
+        ("qpMaxUpperLimit", 200),
+        ("qpMinUpperLimit", adaptive),
+        ("qpLowerLimit", 100),
+        ("qpCodecThresholdAdj", 0),
+        ("minQpHeadroom", 20),
+    ];
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for (control, fixed) in [("drc", drc_grc), ("dfc", dfc), ("grc", drc_grc)] {
+        for (field, value) in fixed {
+            pending.push((format!("vqos[0].{control}.{field}"), value.to_string()));
+        }
+        // The official client scales its own merged config value. This client
+        // scales only a value DESCRIBE offers, leaving the server's default.
+        let name = format!("vqos[0].{control}.qpMaxResThresholdAdj");
+        if let Some(base) = offered_in(describe, &name, 0..=u32::from(u8::MAX)) {
+            // Byte arithmetic on purpose, as in the official u8 field: 60 * 5
+            // wraps to 44. Do not clamp it.
+            let scaled = u8::try_from(base).unwrap_or(u8::MAX).wrapping_mul(5);
+            pending.push((name, scaled.to_string()));
+        }
+    }
+    opennow_streamer_protocol::log::log_line(
+        "INFO",
+        "transport",
+        &format!(
+            "av1-qp-settings applied=[{}]",
+            pending
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    );
+    set_session_attributes(announce, pending)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Server QP controls on the H.26x scale, as DESCRIBE offers them for H.265.
+    const DESCRIBE_H26X_QP: &str = "v=0\r\n\
+        a=x-nv-vqos[0].drc.upperQpThreshold:39\r\n\
+        a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:6\r\n\
+        a=x-nv-vqos[0].dfc.qpMaxResThresholdAdj:6\r\n\
+        a=x-nv-vqos[0].grc.qpMaxResThresholdAdj:4\r\n\
+        m=video 5004 RTP/AVP\r\n";
 
     /// Shape of a live DESCRIBE body: `main ;; signed features || upstream`.
     const DESCRIBE_WITH_FEATURES: &str = "v=0\r\n\
@@ -404,5 +500,110 @@ mod tests {
             ),
             NvstRecoveryPolicy::default()
         );
+    }
+    fn qp_announce(format: u32, width: u32, height: u32) -> String {
+        format!(
+            "v=0\r\n\
+             a=x-nv-video[0].clientViewportWd:{width}\r\n\
+             a=x-nv-video[0].clientViewportHt:{height}\r\n\
+             a=x-nv-vqos[0].bitStreamFormat:{format}\r\n\
+             a=x-nv-vqos[0].drc.enable:0\r\n\
+             a=x-nv-vqos[0].drc.upperQpThreshold:39\r\n\
+             t=0 0\r\n\
+             m=video 5004\r\n"
+        )
+    }
+    #[test]
+    fn av1_moves_quality_controls_to_the_av1_qp_scale() {
+        // The official client compares pixel counts: 3200x1800 is narrower than
+        // 3440 but gets the top limit, 2560x1600 does not.
+        for (width, height, adaptive) in [
+            (3840, 2160, "200"),
+            (3440, 1440, "200"),
+            (3440, 1439, "180"),
+            (2560, 1600, "180"),
+            (3840, 1600, "200"),
+            (3200, 1800, "200"),
+            (65536, 65536, "200"), // 2^32 pixels: the product needs more than 32 bits
+        ] {
+            let announce = av1_qp_settings(&qp_announce(2, width, height), DESCRIBE_H26X_QP);
+            for (name, value) in [
+                ("vqos[0].drc.minQpHeadroom", "20"),
+                ("vqos[0].drc.lowerQpThreshold", "100"),
+                ("vqos[0].drc.upperQpThreshold", "200"),
+                ("vqos[0].drc.minAdaptiveQpThreshold", adaptive),
+                ("vqos[0].drc.qpMaxResThresholdAdj", "30"),
+                ("vqos[0].drc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].dfc.qpMaxUpperLimit", "200"),
+                ("vqos[0].dfc.qpMinUpperLimit", adaptive),
+                ("vqos[0].dfc.qpLowerLimit", "100"),
+                ("vqos[0].dfc.qpMaxResThresholdAdj", "30"),
+                ("vqos[0].dfc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].dfc.minQpHeadroom", "20"),
+                ("vqos[0].grc.minQpHeadroom", "20"),
+                ("vqos[0].grc.lowerQpThreshold", "100"),
+                ("vqos[0].grc.upperQpThreshold", "200"),
+                ("vqos[0].grc.minAdaptiveQpThreshold", adaptive),
+                ("vqos[0].grc.qpMaxResThresholdAdj", "20"),
+                ("vqos[0].grc.qpCodecThresholdAdj", "0"),
+                ("vqos[0].drc.enable", "0"), // an unrelated client line is kept
+            ] {
+                assert_eq!(
+                    sdp_attribute(&announce, name).as_deref(),
+                    Some(value),
+                    "{width}x{height} {name}"
+                );
+            }
+            assert!(
+                announce.find("a=x-nv-vqos[0].drc.minQpHeadroom").unwrap()
+                    < announce.find("t=0 0").unwrap(),
+                "QP settings are session-level attributes"
+            );
+        }
+    }
+    #[test]
+    fn av1_qp_settings_leave_other_codecs_and_av1_scale_servers_alone() {
+        for format in [0, 1] {
+            let announce = qp_announce(format, 3840, 2160);
+            assert_eq!(av1_qp_settings(&announce, DESCRIBE_H26X_QP), announce);
+        }
+        let announce = qp_announce(2, 3840, 2160);
+        for upper in [50, 200] {
+            let av1_scale = format!("v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:{upper}\r\n");
+            assert_eq!(av1_qp_settings(&announce, &av1_scale), announce, "{upper}");
+        }
+        // 49 is the last H.26x-scale value; it is still rewritten. Without a
+        // `t=` line the values are appended.
+        let boundary = "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:49\r\n";
+        let without_t = "v=0\r\na=x-nv-vqos[0].bitStreamFormat:2\r\n";
+        assert_eq!(
+            sdp_attribute(
+                &av1_qp_settings(without_t, boundary),
+                "vqos[0].drc.upperQpThreshold"
+            )
+            .as_deref(),
+            Some("200")
+        );
+    }
+    #[test]
+    fn av1_qp_settings_scale_only_server_offered_resolution_adjustments() {
+        // Byte wrap as in the official client's u8 field: 60 * 5 = 300 -> 44. A
+        // value that does not fit that byte, or no value, is not scaled.
+        for (offer, sent) in [
+            ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:60", Some("44")),
+            ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:256", None),
+            ("", None),
+        ] {
+            let describe = format!("v=0\r\n{offer}\r\n");
+            let announce = av1_qp_settings(&qp_announce(2, 3840, 2160), &describe);
+            let read = |name: &str| sdp_attribute(&announce, &format!("vqos[0].{name}"));
+            assert_eq!(read("drc.qpMaxResThresholdAdj").as_deref(), sent, "{offer}");
+            assert_eq!(read("grc.qpMaxResThresholdAdj"), None);
+            assert_eq!(
+                read("drc.upperQpThreshold").as_deref(),
+                Some("200"),
+                "an absent baseline is treated as the H.26x scale"
+            );
+        }
     }
 }

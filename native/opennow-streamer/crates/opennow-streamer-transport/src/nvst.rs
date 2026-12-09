@@ -95,6 +95,8 @@ const RTCP_SENDER_SSRC: u32 = 0x4f4e_4f57; // "ONOW"
 const SRTCP_RR_INTERVAL: Duration = Duration::from_secs(1);
 const RTCP_RECOVERY_INTERVAL: Duration = Duration::from_millis(4);
 const NACK_RETRY_INTERVAL: Duration = Duration::from_millis(4);
+// Gaps in separate FEC blocks need a report each; one per 4 ms tick would stagger them.
+const MAX_NACK_REPORTS_PER_TICK: usize = 8;
 const DEFAULT_NACK_RTT: Duration = Duration::from_millis(30);
 const NACK_TRACKING_TIMEOUT: Duration = Duration::from_millis(52);
 const MAX_NACK_ATTEMPTS: u8 = 3;
@@ -1345,7 +1347,24 @@ impl NvstFeedbackState {
                     now.saturating_duration_since(last_sent) >= retry_interval
                 })
         };
-        let first = *pending.iter().find(|(_, packet)| eligible(packet))?.0;
+        // A gap not requested yet goes before retries, which could otherwise fill every tick.
+        let anchor = *pending
+            .iter()
+            .filter(|(_, packet)| eligible(packet))
+            .min_by_key(|(_, packet)| packet.last_sent_at.is_some())?
+            .0;
+        // Retries due just before it still travel in the same report.
+        let mut first = anchor;
+        for (&index, packet) in pending
+            .range(..anchor)
+            .rev()
+            .take(MAX_NACK_PACKET_COUNT - 1)
+        {
+            if index + 1 != first || !eligible(packet) {
+                break;
+            }
+            first = index;
+        }
         let mut last = first;
         for (&index, packet) in pending.range_mut(first..).take(MAX_NACK_PACKET_COUNT) {
             if index > last.saturating_add(1) || !eligible(packet) {
@@ -1374,6 +1393,15 @@ impl NvstFeedbackState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Drops the requests the reorder queue gave up on; later gaps keep their attempts.
+    fn forget_nacks_through(&self, last_abandoned_index: u64) {
+        let mut pending = self
+            .pending_nacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = pending.split_off(&last_abandoned_index.saturating_add(1));
     }
 }
 
@@ -3077,20 +3105,20 @@ fn send_pending_nack(
     mjolnir: bool,
     sender_ssrc: u32,
     media_ssrc: u32,
-) {
+) -> bool {
     let Some(channel) = (if mjolnir {
         Some(channels.control_partial)
     } else {
         channels.rtcp
     }) else {
-        return;
+        return false;
     };
     if rtc.channel(channel).is_none() {
-        return;
+        return false;
     }
     let retry_rtt = mjolnir.then(|| feedback.ping(now).unwrap_or(DEFAULT_NACK_RTT));
     let Some((first, last)) = feedback.take_nack(now, retry_rtt) else {
-        return;
+        return false;
     };
     let admitted = if mjolnir {
         let missing: Vec<u16> = (first..=last).map(|index| index as u16).collect();
@@ -3112,6 +3140,7 @@ fn send_pending_nack(
     } else {
         feedback.mark_nack_send_failed(first, last);
     }
+    admitted
 }
 
 fn send_pending_frame_invalidation(
@@ -3654,6 +3683,8 @@ struct RtpReorderBuffer {
 struct ReorderResult {
     ready: Vec<RtpPacket>,
     nack: Option<(u64, u64)>,
+    /// Gaps behind the head of the FEC queue.
+    later_nacks: Vec<(u64, u64)>,
     recovery: Option<NvstRecovery>,
     dropped: Option<NvstDropReason>,
     fec_repaired: usize,
@@ -3682,6 +3713,7 @@ impl RtpReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::StaleRtpPacket { index }),
                 fec_repaired: 0,
@@ -3691,6 +3723,7 @@ impl RtpReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::DuplicateRtpPacket { index }),
                 fec_repaired: 0,
@@ -3767,6 +3800,7 @@ impl RtpReorderBuffer {
         ReorderResult {
             ready,
             nack,
+            later_nacks: Vec::new(),
             recovery,
             dropped: None,
             fec_repaired: 0,
@@ -3817,6 +3851,10 @@ struct FecBlock {
     base_index: u64,
     shards: Vec<Option<RtpPacket>>,
     repair_failed: bool,
+    /// When its first packet arrived or, for a block that fills a hole, the first block behind it.
+    arrived_at: Instant,
+    /// When a later block arrived or reconstruction failed: the start of its NACK wait.
+    stalled_since: Option<Instant>,
 }
 
 struct Gf256Tables {
@@ -4036,13 +4074,15 @@ fn reconstruct_nvst_cauchy_data(
 }
 
 impl FecBlock {
-    fn new(layout: FecPacketLayout, packet_index: u64) -> Self {
+    fn new(layout: FecPacketLayout, packet_index: u64, now: Instant) -> Self {
         let total = layout.data_shards + layout.parity_shards;
         Self {
             layout,
             base_index: packet_index.saturating_sub(layout.shard_index as u64),
             shards: (0..total).map(|_| None).collect(),
             repair_failed: false,
+            arrived_at: now,
+            stalled_since: None,
         }
     }
 
@@ -4081,6 +4121,23 @@ impl FecBlock {
             self.base_index + first as u64,
             self.base_index + first as u64 + length.saturating_sub(1) as u64,
         ))
+    }
+
+    /// The leading missing data runs that, once retransmitted, let the block be reconstructed.
+    fn missing_runs_to_complete(&self) -> Vec<(u64, u64)> {
+        let present = self.shards.iter().flatten().count();
+        let mut shortfall = self.layout.data_shards.saturating_sub(present);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for shard in (0..self.layout.data_shards).filter(|&shard| self.shards[shard].is_none()) {
+            let index = self.base_index + shard as u64;
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == index => *last = index,
+                _ if shortfall == 0 => break,
+                _ => runs.push((index, index)),
+            }
+            shortfall = shortfall.saturating_sub(1);
+        }
+        runs
     }
 
     fn insert(&mut self, layout: FecPacketLayout, packet: RtpPacket) -> Option<NvstDropReason> {
@@ -4230,7 +4287,6 @@ impl FecBlock {
 struct FecReorderBuffer {
     blocks: BTreeMap<u64, FecBlock>,
     completed_through: Option<u64>,
-    gap_wait: Option<(u64, Instant)>,
     shard_len: usize,
 }
 
@@ -4239,7 +4295,6 @@ impl FecReorderBuffer {
         Self {
             blocks: BTreeMap::new(),
             completed_through: None,
-            gap_wait: None,
             shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE,
         }
     }
@@ -4247,7 +4302,6 @@ impl FecReorderBuffer {
     fn reset(&mut self) {
         self.blocks.clear();
         self.completed_through = None;
-        self.gap_wait = None;
     }
 
     fn push(&mut self, packet: RtpPacket, layout: FecPacketLayout, now: Instant) -> ReorderResult {
@@ -4259,19 +4313,22 @@ impl FecReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: None,
                 fec_repaired: 0,
             };
         }
+        let created = !self.blocks.contains_key(&packet_base);
         let block = self
             .blocks
             .entry(packet_base)
-            .or_insert_with(|| FecBlock::new(layout, packet.index));
+            .or_insert_with(|| FecBlock::new(layout, packet.index, now));
         if !block.matches(layout, packet.index) {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::Unsupported(
                     NvstUnsupportedFeature::FecRepair,
@@ -4284,54 +4341,84 @@ impl FecReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped,
                 fec_repaired: 0,
             };
         }
 
-        self.poll_deadline(now)
+        let later_nacks = if created {
+            self.start_gap_waits(packet_base, now)
+        } else {
+            Vec::new()
+        };
+        let mut result = self.poll_deadline(now);
+        result.later_nacks = later_nacks;
+        result
     }
 
+    /// A packet from a new block proves that what earlier blocks lack was lost, not delayed.
+    /// Their NACK waits start now and run side by side. Returns the gaps to request.
+    fn start_gap_waits(&mut self, new_base: u64, now: Instant) -> Vec<(u64, u64)> {
+        let mut nacks = Vec::new();
+        let mut expected = self.completed_through;
+        for block in self.blocks.range_mut(..new_base).map(|(_, block)| block) {
+            if block.stalled_since.is_none() {
+                block.stalled_since = Some(now);
+                nacks.append(&mut block.missing_runs_to_complete());
+            }
+            expected = Some(block.base_index + block.shards.len() as u64);
+        }
+        if let Some(expected) = expected
+            && new_base > expected
+            && new_base - expected < MAX_REORDER_WINDOW as u64
+        {
+            nacks.push((expected, new_base - 1));
+        }
+        // A block that fills a hole was overtaken when the first block behind it arrived.
+        let overtaken_at = self
+            .blocks
+            .range(new_base + 1..)
+            .map(|(_, block)| block.arrived_at)
+            .min();
+        if let (Some(overtaken_at), Some(block)) = (overtaken_at, self.blocks.get_mut(&new_base)) {
+            block.arrived_at = overtaken_at;
+            block.stalled_since = Some(overtaken_at);
+        }
+        nacks
+    }
+
+    /// Reports at most one discontinuity per call, after the packets completed ahead of it.
+    /// Waits overlap, so the caller polls again while a call makes progress.
     fn poll_deadline(&mut self, now: Instant) -> ReorderResult {
         let mut result = ReorderResult {
             ready: Vec::new(),
             nack: None,
+            later_nacks: Vec::new(),
             recovery: None,
             dropped: None,
             fec_repaired: 0,
         };
-        loop {
-            let Some((&base, head)) = self.blocks.first_key_value() else {
-                self.gap_wait = None;
-                break;
-            };
-
+        while let Some((&base, head)) = self.blocks.first_key_value() {
             if let Some(expected) = self.completed_through
                 && base > expected
             {
-                result.nack = Some((expected, base - 1));
-                let started = match self.gap_wait {
-                    Some((waiting_for, started)) if waiting_for == expected => started,
-                    _ => {
-                        self.gap_wait = Some((expected, now));
-                        now
-                    }
-                };
-                if now.saturating_duration_since(started) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+                if now.saturating_duration_since(head.arrived_at) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
                     && base.saturating_sub(expected) < MAX_REORDER_WINDOW as u64
                     && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                 {
+                    result.nack = Some((expected, base - 1));
+                    break;
+                }
+                if result.recovery.is_some() || !result.ready.is_empty() {
                     break;
                 }
                 result.recovery = Some(NvstRecovery::PacketGap {
                     first_missing_index: expected,
                     last_missing_index: base - 1,
                 });
-                result.ready.clear();
-                result.nack = None;
                 self.completed_through = Some(base);
-                self.gap_wait = None;
                 continue;
             }
 
@@ -4350,12 +4437,12 @@ impl FecReorderBuffer {
                         result.ready.append(&mut ready);
                         result.fec_repaired += repaired;
                         self.completed_through = Some(completed_through);
-                        self.gap_wait = None;
                         continue;
                     }
                     Err(reason) => {
                         let mut pending = repair_backup.expect("failed repair has missing data");
                         pending.repair_failed = true;
+                        pending.stalled_since = Some(now);
                         let (first_missing, last_missing) = pending
                             .first_missing_data_run()
                             .expect("failed FEC reconstruction has missing data");
@@ -4371,37 +4458,29 @@ impl FecReorderBuffer {
                         );
                         self.blocks.insert(base, pending);
                         result.nack = Some((first_missing, last_missing));
-                        self.gap_wait = Some((first_missing, now));
                         break;
                     }
                 }
             }
 
             // A later block proves that the head block has stopped arriving normally. Ask for
-            // only the first contiguous missing run and retain all subsequent blocks while the
+            // the first contiguous missing run and retain all subsequent blocks while the
             // retransmission is in flight.
-            if self.blocks.len() == 1 && self.gap_wait.is_none() {
+            let Some(stalled_since) = head.stalled_since else {
                 break;
-            }
-            let (first_missing, last_missing) = head
-                .first_missing_data_run()
-                .expect("an incomplete FEC block has missing data");
-            result.nack = Some((first_missing, last_missing));
-            let started = match self.gap_wait {
-                Some((waiting_for, started)) if waiting_for == first_missing => started,
-                _ => {
-                    self.gap_wait = Some((first_missing, now));
-                    now
-                }
             };
             let block_span = self
                 .blocks
                 .last_key_value()
                 .map_or(0, |(&last_base, _)| last_base.saturating_sub(base));
-            if now.saturating_duration_since(started) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+            if now.saturating_duration_since(stalled_since) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
                 && block_span < MAX_REORDER_WINDOW as u64
                 && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
             {
+                result.nack = head.first_missing_data_run();
+                break;
+            }
+            if result.recovery.is_some() || !result.ready.is_empty() {
                 break;
             }
 
@@ -4416,11 +4495,8 @@ impl FecReorderBuffer {
                 first_missing_index,
                 last_missing_index,
             });
-            result.ready.clear();
-            result.nack = None;
             self.completed_through =
                 Some(base + (failed.layout.data_shards + failed.layout.parity_shards) as u64);
-            self.gap_wait = None;
             // Emit any complete successors after the assembler has been marked discontinuous.
         }
         result
@@ -4828,7 +4904,7 @@ impl NvstVideoReceiver {
             {
                 self.invalidate_picture(now);
             }
-            result
+            return self.consume_fec_result(result, now);
         } else {
             self.reorder.push(packet, now)
         };
@@ -4844,8 +4920,24 @@ impl NvstVideoReceiver {
         let reordered = self.reorder.poll_deadline(now);
         let mut events = self.consume_reorder_result(reordered, now);
         let fec = self.fec_reorder.poll_deadline(now);
-        events.extend(self.consume_reorder_result(fec, now));
+        events.extend(self.consume_fec_result(fec, now));
         events
+    }
+
+    fn consume_fec_result(
+        &mut self,
+        mut result: ReorderResult,
+        now: Instant,
+    ) -> Vec<NvstReceiveEvent> {
+        let mut events = Vec::new();
+        loop {
+            let progressed = result.recovery.is_some() || !result.ready.is_empty();
+            events.extend(self.consume_reorder_result(result, now));
+            if !progressed {
+                return events;
+            }
+            result = self.fec_reorder.poll_deadline(now);
+        }
     }
 
     fn consume_reorder_result(
@@ -4855,7 +4947,9 @@ impl NvstVideoReceiver {
     ) -> Vec<NvstReceiveEvent> {
         self.fec_repaired_packets += result.fec_repaired as u64;
         let mut events = Vec::new();
-        if let Some((first_missing_index, last_missing_index)) = result.nack {
+        for (first_missing_index, last_missing_index) in
+            result.nack.into_iter().chain(result.later_nacks)
+        {
             self.config
                 .feedback
                 .request_nack(first_missing_index, last_missing_index, now);
@@ -4869,7 +4963,16 @@ impl NvstVideoReceiver {
         if let Some(recovery) = result.recovery {
             self.packet_gap_recoveries += 1;
             self.invalidate_picture(now);
-            self.config.feedback.clear_nacks();
+            if let NvstRecovery::PacketGap {
+                last_missing_index, ..
+            } = recovery
+            {
+                self.config
+                    .feedback
+                    .forget_nacks_through(last_missing_index);
+            } else {
+                self.config.feedback.clear_nacks();
+            }
             events.push(NvstReceiveEvent::RecoveryNeeded(recovery));
         }
         for packet in result.ready {
@@ -8171,15 +8274,19 @@ fn run_nvst_webrtc_bundle(
             && let Some((media_ssrc, _)) = feedback.stream_snapshot()
         {
             if let Some(channels) = input_channels {
-                send_pending_nack(
-                    &feedback,
-                    now,
-                    &mut rtc,
-                    channels,
-                    mjolnir,
-                    rtcp_sender_ssrc,
-                    media_ssrc,
-                );
+                for _ in 0..MAX_NACK_REPORTS_PER_TICK {
+                    if !send_pending_nack(
+                        &feedback,
+                        now,
+                        &mut rtc,
+                        channels,
+                        mjolnir,
+                        rtcp_sender_ssrc,
+                        media_ssrc,
+                    ) {
+                        break;
+                    }
+                }
             }
             last_recovery_send = now;
         }
@@ -13584,7 +13691,7 @@ mod tests {
             plaintext,
             origin: RtpPacketOrigin::Authenticated,
         };
-        let mut block = FecBlock::new(layout(0), base_index);
+        let mut block = FecBlock::new(layout(0), base_index, Instant::now());
         assert_eq!(block.insert(layout(0), packet(0, data[0].clone())), None);
         assert_eq!(block.insert(layout(2), packet(2, data[2].clone())), None);
         assert_eq!(block.insert(layout(3), packet(3, data[3].clone())), None);
@@ -13678,7 +13785,7 @@ mod tests {
             plaintext,
             origin: RtpPacketOrigin::Authenticated,
         };
-        let mut block = FecBlock::new(layout(0), base_index);
+        let mut block = FecBlock::new(layout(0), base_index, Instant::now());
         assert_eq!(block.insert(layout(1), packet(1, parity[0].clone())), None);
         assert!(block.has_enough_shards());
 
