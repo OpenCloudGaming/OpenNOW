@@ -2086,8 +2086,13 @@ impl GfnService {
                 return Ok(active);
             }
             let (params, settings) = self.scoped_session_route(&json!({}), settings, session)?;
-            self.cloudmatch
-                .remote_sessions(&params, &settings, session, &self.device_id)?;
+            self.cloudmatch.remote_sessions(
+                &params,
+                &settings,
+                session,
+                &self.device_id,
+                Some(&hint.session_id),
+            )?;
             self.check_scope(session, generation)?;
             routing.discovery_owner = Some((
                 session.provider.idp_id.clone(),
@@ -2143,6 +2148,7 @@ impl GfnService {
         self.providers()?;
         let mut routing = crate::store_requests::lock(&self.session_routing)?;
         let _operation = crate::store_requests::lock(&self.auth_operation)?;
+        let session_hint = params["sessionId"].as_str();
         let (result, session, generation) = self.session_read_locked(|session, _| {
             let (mut params, settings) = self.scoped_session_route(params, settings, session)?;
             if routing.active_owner.as_ref().is_none_or(|owner| {
@@ -2151,8 +2157,13 @@ impl GfnService {
             {
                 params.remove("sessionId");
             }
-            self.cloudmatch
-                .remote_sessions(&params, &settings, session, &self.device_id)
+            self.cloudmatch.remote_sessions(
+                &params,
+                &settings,
+                session,
+                &self.device_id,
+                session_hint,
+            )
         })?;
         routing.discovery_owner = Some((session.provider.idp_id, session.user.user_id, generation));
         Ok(result)

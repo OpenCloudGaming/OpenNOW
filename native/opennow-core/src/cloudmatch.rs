@@ -23,6 +23,10 @@ const NETWORK_TEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAXIMUM_NETWORK_TEST_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DISCOVERY_REGIONS: usize = 32;
 const DISCOVERY_CONCURRENCY: usize = 4;
+/// Pause before a retry that includes a fast failure, such as a reset connection, so it can clear.
+const DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(750);
+/// Per-request timeout of a retry; a region that answers normally replies well within it.
+const DISCOVERY_RETRY_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CLEANUP_RECORD_BYTES: usize = 16 * 1024;
 
 fn webrtc_compatibility_enabled(settings: &Value, auth: &AuthSession) -> bool {
@@ -1207,7 +1211,6 @@ impl CloudMatchService {
             .filter(|conflict| {
                 conflict.owner == (auth.provider.idp_id.clone(), auth.user.user_id.clone())
                     && conflict.received.elapsed() < Duration::from_secs(30)
-                    && !conflict.sessions.is_empty()
             })
             .map(|conflict| conflict.sessions)
     }
@@ -1218,6 +1221,7 @@ impl CloudMatchService {
         settings: &Value,
         auth: &AuthSession,
         device_id: &str,
+        session_hint: Option<&str>,
     ) -> Result<Value, ServiceError> {
         let _admission = self
             .allocation_admission
@@ -1225,7 +1229,15 @@ impl CloudMatchService {
             .map_err(|_| allocation_in_progress())?;
         let client = client_for_settings(&self.client, settings).map_err(invalid)?;
         crate::requests::check()?;
-        if let Some(sessions) = self.take_conflict_sessions(auth) {
+        let conflict = self.take_conflict_sessions(auth);
+        let retry = match session_hint.filter(|id| valid_session_id(id)) {
+            Some(id) => DiscoveryRetry::Seat(id),
+            None if conflict.is_some() => DiscoveryRetry::Conflict,
+            None => DiscoveryRetry::Disabled,
+        };
+        if let Some(sessions) = conflict
+            && retry.found_session(&sessions)
+        {
             self.store_discovered(&sessions);
             return Ok(json!({"sessions":sessions}));
         }
@@ -1265,68 +1277,14 @@ impl CloudMatchService {
             .map_err(|_| invalid("Invalid server-info URL"))?;
         #[cfg(test)]
         let server_info_url = self.fixture_url(server_info_url);
-        let server_info = client
-            .get(server_info_url)
-            .headers(headers.clone())
-            .timeout(DISCOVERY_REQUEST_TIMEOUT)
-            .send()
-            .map_err(|error| network("Region discovery failed", error))
-            .and_then(|response| {
-                if !response.status().is_success() {
-                    return Err(response_error("Region discovery failed", response));
-                }
-                let payload = response
-                    .json::<Value>()
-                    .map_err(|error| network("Invalid region response", error))?;
-                if payload["metaData"].as_array().is_none()
-                    || (payload.get("requestStatus").is_some()
-                        && value_i64(&payload["requestStatus"]["statusCode"]) != Some(1))
-                {
-                    return Err(upstream("Invalid region response"));
-                }
-                Ok(payload)
-            });
-        if let Err(error) = &server_info
-            && matches!(error.code, "authentication_required" | "http_unauthorized")
-        {
-            return Err(error.clone());
-        }
-        if let Ok(payload) = &server_info {
-            for base in regional_bases(payload) {
-                if !bases.contains(&base) {
-                    bases.push(base);
-                }
-            }
-        }
-        let incomplete = server_info.is_err() || bases.len() > MAX_DISCOVERY_REGIONS;
-        bases.truncate(MAX_DISCOVERY_REGIONS);
-        let (mut sessions, complete) =
-            discover_sessions_with_status(&bases, deadline, incomplete, |base, timeout| {
-                let url = base
-                    .join("v2/session")
-                    .map_err(|_| invalid("Invalid active-session URL"))?;
-                #[cfg(test)]
-                let url = self.fixture_url(url);
-                let response = client
-                    .get(url)
-                    .headers(headers.clone())
-                    .timeout(timeout)
-                    .send()
-                    .map_err(|error| network("Active-session discovery failed", error))?;
-                let payload =
-                    read_cloudmatch_response("Active-session discovery failed", response, false)?;
-                let sessions = payload["sessions"]
-                    .as_array()
-                    .ok_or_else(|| upstream("Invalid active-session response"))?;
-                sessions
-                    .iter()
-                    .filter(|session| value_i64(&session["status"]) != Some(7))
-                    .map(|session| {
-                        remote_session_info(session, base)
-                            .ok_or_else(|| upstream("Invalid active-session entry"))
-                    })
-                    .collect()
-            })?;
+        let (mut sessions, complete, bases) = self.discover_remote_sessions(
+            &client,
+            &headers,
+            bases,
+            server_info_url,
+            deadline,
+            retry,
+        )?;
         let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
         if let Some(record) = unresolved
             && complete
@@ -1394,6 +1352,66 @@ impl CloudMatchService {
                 discovered.insert(session_id.to_owned(), session.clone());
             }
         }
+    }
+
+    /// Returns the sessions found, whether every region was checked, and the endpoints covered.
+    fn discover_remote_sessions(
+        &self,
+        client: &Client,
+        headers: &HeaderMap,
+        mut bases: Vec<Url>,
+        server_info_url: Url,
+        deadline: Instant,
+        retry: DiscoveryRetry<'_>,
+    ) -> Result<(Vec<Value>, bool, Vec<Url>), ServiceError> {
+        let cancellation = crate::requests::current();
+        cancellation.check()?;
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(DISCOVERY_REQUEST_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(discovery_failed());
+        }
+        let mut server_info = fetch_server_info(client, server_info_url.clone(), headers, timeout);
+        cancellation.check()?;
+        if retry != DiscoveryRetry::Disabled
+            && let Err((_, kind)) = &server_info
+            && kind.is_transient()
+            && has_retry_budget(deadline, retry_delay([*kind]))
+        {
+            cancellation.sleep(retry_delay([*kind]))?;
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(DISCOVERY_RETRY_REQUEST_TIMEOUT);
+            if !timeout.is_zero() {
+                server_info = fetch_server_info(client, server_info_url, headers, timeout);
+                cancellation.check()?;
+            }
+        }
+        if let Err((error, _)) = &server_info
+            && is_auth_failure(error)
+        {
+            return Err(error.clone());
+        }
+        if let Ok(payload) = &server_info {
+            for base in regional_bases(payload) {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
+            }
+        }
+        let incomplete = server_info.is_err() || bases.len() > MAX_DISCOVERY_REGIONS;
+        bases.truncate(MAX_DISCOVERY_REGIONS);
+        let (sessions, complete) =
+            discover_sessions_with_status(&bases, deadline, incomplete, retry, |base, timeout| {
+                let url = base
+                    .join("v2/session")
+                    .map_err(|_| (invalid("Invalid active-session URL"), FailureKind::Final))?;
+                #[cfg(test)]
+                let url = self.fixture_url(url);
+                fetch_region_sessions(client, url, headers, base, timeout)
+            })?;
+        Ok((sessions, complete, bases))
     }
 
     pub fn claim(
@@ -1744,13 +1762,7 @@ impl CloudMatchService {
         let mut last_error = None;
         for attempt in 0..=2 {
             match client.get(url.clone()).headers(headers.clone()).send() {
-                Ok(response)
-                    if attempt < 2
-                        && matches!(
-                            response.status().as_u16(),
-                            408 | 425 | 429 | 500 | 502 | 503 | 504
-                        ) =>
-                {
+                Ok(response) if attempt < 2 && is_transient_status(response.status().as_u16()) => {
                     thread::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 750 }));
                 }
                 Ok(response) => {
@@ -2990,53 +3002,91 @@ fn discover_sessions(
     bases: &[Url],
     deadline: Instant,
     incomplete: bool,
-    fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, ServiceError> + Sync,
+    fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, RegionFailure> + Sync,
 ) -> Result<Vec<Value>, ServiceError> {
-    discover_sessions_with_status(bases, deadline, incomplete, fetch).map(|(sessions, _)| sessions)
+    discover_sessions_with_status(bases, deadline, incomplete, DiscoveryRetry::Conflict, fetch)
+        .map(|(sessions, _)| sessions)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryRetry<'a> {
+    Disabled,
+    Conflict,
+    Seat(&'a str),
+}
+
+impl DiscoveryRetry<'_> {
+    fn found_session(self, sessions: &[Value]) -> bool {
+        match self {
+            Self::Seat(id) => sessions.iter().any(|session| session["sessionId"] == id),
+            Self::Disabled | Self::Conflict => !sessions.is_empty(),
+        }
+    }
 }
 
 fn discover_sessions_with_status(
     bases: &[Url],
     deadline: Instant,
     mut incomplete: bool,
-    fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, ServiceError> + Sync,
+    retry: DiscoveryRetry<'_>,
+    fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, RegionFailure> + Sync,
 ) -> Result<(Vec<Value>, bool), ServiceError> {
-    let fetch = &fetch;
     let cancellation = crate::requests::current();
-    let mut results = thread::scope(|scope| {
-        let workers = (0..DISCOVERY_CONCURRENCY.min(bases.len()))
-            .map(|worker| {
-                let cancellation = cancellation.clone();
-                scope.spawn(move || {
-                    bases
-                        .iter()
-                        .enumerate()
-                        .skip(worker)
-                        .step_by(DISCOVERY_CONCURRENCY)
-                        .map(|(index, base)| {
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            let result = cancellation.check().and_then(|()| {
-                                if remaining.is_zero() {
-                                    Err(discovery_failed())
-                                } else {
-                                    fetch(base, remaining.min(DISCOVERY_REQUEST_TIMEOUT))
-                                }
-                            });
-                            (index, result)
-                        })
-                        .collect::<Vec<_>>()
-                })
+    let all = (0..bases.len()).collect::<Vec<_>>();
+    let mut results = fetch_regions(
+        bases,
+        &all,
+        deadline,
+        DISCOVERY_REQUEST_TIMEOUT,
+        &cancellation,
+        &fetch,
+    );
+    cancellation.check()?;
+    if let Some((error, _)) = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .find(|(error, _)| is_auth_failure(error))
+    {
+        return Err(error.clone());
+    }
+    if retry != DiscoveryRetry::Disabled
+        && !results.iter().any(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|found| retry.found_session(found))
+        })
+    {
+        let transient = results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, result)| match result {
+                Err((_, kind)) if kind.is_transient() => Some(index),
+                _ => None,
             })
             .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("CloudMatch discovery worker panicked"))
-            .collect::<Vec<_>>()
-    });
-    cancellation.check()?;
-    results.sort_by_key(|(index, _)| *index);
+        let delay = retry_delay(
+            transient
+                .iter()
+                .filter_map(|&index| results[index].as_ref().err().map(|(_, kind)| *kind)),
+        );
+        if !transient.is_empty() && has_retry_budget(deadline, delay) {
+            cancellation.sleep(delay)?;
+            let retried = fetch_regions(
+                bases,
+                &transient,
+                deadline,
+                DISCOVERY_RETRY_REQUEST_TIMEOUT,
+                &cancellation,
+                &fetch,
+            );
+            cancellation.check()?;
+            for (index, result) in transient.into_iter().zip(retried) {
+                results[index] = result;
+            }
+        }
+    }
     let mut sessions = Vec::new();
-    for (_, result) in results {
+    for result in results {
         match result {
             Ok(found) => {
                 for session in found {
@@ -3048,9 +3098,7 @@ fn discover_sessions_with_status(
                     }
                 }
             }
-            Err(error) if matches!(error.code, "authentication_required" | "http_unauthorized") => {
-                return Err(error);
-            }
+            Err((error, _)) if is_auth_failure(&error) => return Err(error),
             Err(_) => incomplete = true,
         }
     }
@@ -3058,6 +3106,187 @@ fn discover_sessions_with_status(
         return Err(discovery_failed());
     }
     Ok((sessions, !incomplete && !bases.is_empty()))
+}
+
+/// Fetches `bases[index]` for each of `indices` with bounded concurrency, each request limited
+/// to `request_timeout` and the deadline. Results are returned in the order of `indices`.
+fn fetch_regions(
+    bases: &[Url],
+    indices: &[usize],
+    deadline: Instant,
+    request_timeout: Duration,
+    cancellation: &crate::requests::Cancellation,
+    fetch: &(impl Fn(&Url, Duration) -> Result<Vec<Value>, RegionFailure> + Sync),
+) -> Vec<Result<Vec<Value>, RegionFailure>> {
+    let mut results = thread::scope(|scope| {
+        let workers = (0..DISCOVERY_CONCURRENCY.min(indices.len()))
+            .map(|worker| {
+                scope.spawn(move || {
+                    indices
+                        .iter()
+                        .enumerate()
+                        .skip(worker)
+                        .step_by(DISCOVERY_CONCURRENCY)
+                        .map(|(position, index)| {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let result = match cancellation.check() {
+                                Err(error) => Err((error, FailureKind::Final)),
+                                Ok(()) if remaining.is_zero() => {
+                                    Err((discovery_failed(), FailureKind::Final))
+                                }
+                                Ok(()) => fetch(&bases[*index], remaining.min(request_timeout)),
+                            };
+                            (position, result)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("CloudMatch discovery worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// A failed regional request: the error for the caller and whether it may be retried.
+type RegionFailure = (ServiceError, FailureKind);
+
+fn is_auth_failure(error: &ServiceError) -> bool {
+    matches!(error.code, "authentication_required" | "http_unauthorized")
+}
+
+fn has_retry_budget(deadline: Instant, delay: Duration) -> bool {
+    deadline.saturating_duration_since(Instant::now()) > delay + DISCOVERY_RETRY_REQUEST_TIMEOUT
+}
+
+/// No pause when every retried request timed out: those have already waited.
+fn retry_delay(kinds: impl IntoIterator<Item = FailureKind>) -> Duration {
+    if kinds.into_iter().all(|kind| kind == FailureKind::Timeout) {
+        Duration::ZERO
+    } else {
+        DISCOVERY_RETRY_DELAY
+    }
+}
+
+/// HTTP statuses after which one more CloudMatch read can succeed. Session polling and
+/// discovery retry the same set.
+fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn fetch_server_info(
+    client: &Client,
+    url: Url,
+    headers: &HeaderMap,
+    timeout: Duration,
+) -> Result<Value, (ServiceError, FailureKind)> {
+    let response = client
+        .get(url)
+        .headers(headers.clone())
+        .timeout(timeout)
+        .send()
+        .map_err(|error| request_failure("Region discovery failed", error))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err((
+            response_error("Region discovery failed", response),
+            FailureKind::http(status.as_u16()),
+        ));
+    }
+    let payload = response
+        .json::<Value>()
+        .map_err(|error| request_failure("Invalid region response", error))?;
+    if payload["metaData"].as_array().is_none()
+        || (payload.get("requestStatus").is_some()
+            && value_i64(&payload["requestStatus"]["statusCode"]) != Some(1))
+    {
+        return Err((upstream("Invalid region response"), FailureKind::Final));
+    }
+    Ok(payload)
+}
+
+fn fetch_region_sessions(
+    client: &Client,
+    url: Url,
+    headers: &HeaderMap,
+    base: &Url,
+    timeout: Duration,
+) -> Result<Vec<Value>, (ServiceError, FailureKind)> {
+    const CONTEXT: &str = "Active-session discovery failed";
+    let response = client
+        .get(url)
+        .headers(headers.clone())
+        .timeout(timeout)
+        .send()
+        .map_err(|error| request_failure(CONTEXT, error))?;
+    let status = response.status();
+    let payload = response.json::<Value>();
+    let kind = match &payload {
+        _ if !status.is_success() => FailureKind::http(status.as_u16()),
+        Err(error) => FailureKind::of(error),
+        Ok(_) => FailureKind::Final,
+    };
+    let payload = validate_cloudmatch_response(CONTEXT, status, payload, false)
+        .map_err(|error| (error, kind))?;
+    let sessions = payload["sessions"].as_array().ok_or_else(|| {
+        (
+            upstream("Invalid active-session response"),
+            FailureKind::Final,
+        )
+    })?;
+    sessions
+        .iter()
+        .filter(|session| value_i64(&session["status"]) != Some(7))
+        .map(|session| {
+            remote_session_info(session, base)
+                .ok_or_else(|| (upstream("Invalid active-session entry"), FailureKind::Final))
+        })
+        .collect()
+}
+
+fn request_failure(context: &str, error: reqwest::Error) -> (ServiceError, FailureKind) {
+    (network(context, &error), FailureKind::of(&error))
+}
+
+/// How a failed discovery request bears on its retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    /// Waited out its timeout, so a retry of it alone needs no pause.
+    Timeout,
+    /// A transient HTTP status or another transport failure, such as a body cut short.
+    Transient,
+    /// Any other status, an invalid or rejected body, or a request never sent.
+    Final,
+}
+
+impl FailureKind {
+    fn is_transient(self) -> bool {
+        self != Self::Final
+    }
+
+    fn of(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if std::error::Error::source(error)
+            .is_some_and(|cause| cause.is::<serde_json::Error>())
+        {
+            // An answer that arrived whole and is not JSON. A body cut short is a transport failure.
+            Self::Final
+        } else {
+            Self::Transient
+        }
+    }
+
+    fn http(status: u16) -> Self {
+        if is_transient_status(status) {
+            Self::Transient
+        } else {
+            Self::Final
+        }
+    }
 }
 
 fn discovery_failed() -> ServiceError {
@@ -3856,6 +4085,7 @@ mod tests {
                 } else {
                     "device"
                 },
+                None,
             );
             if matches!(scenario, "partial" | "malformed" | "queue-unreachable") {
                 assert_eq!(result.unwrap_err().code, "session_discovery_failed");
@@ -3940,7 +4170,7 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
             }
-            let result = service.remote_sessions(&json!({}), &json!({}), &auth, "device");
+            let result = service.remote_sessions(&json!({}), &json!({}), &auth, "device", None);
             if scenario == "remove-failure" {
                 assert_eq!(result.unwrap_err().code, "session_cleanup_pending");
                 std::fs::remove_dir(&path).unwrap();
@@ -3962,7 +4192,7 @@ mod tests {
                 "session_cleanup_pending"
             );
             service
-                .remote_sessions(&json!({}), &json!({}), &auth, "device")
+                .remote_sessions(&json!({}), &json!({}), &auth, "device", None)
                 .unwrap();
             assert!(!path.exists());
             assert!(service.admit_create().is_ok());
@@ -5776,7 +6006,7 @@ mod tests {
             assert!(!error.message.contains("4AF1201E"));
             assert!(service.active()["session"].is_null());
             let response = service
-                .remote_sessions(&json!({}), &json!({}), &auth, "device")
+                .remote_sessions(&json!({}), &json!({}), &auth, "device", None)
                 .unwrap();
             assert_eq!(response["sessions"][0]["sessionId"], "existing-seat");
             assert_eq!(response["sessions"][0]["appId"], 456);
@@ -5814,7 +6044,7 @@ mod tests {
                 )
                 .unwrap();
             service
-                .remote_sessions(&json!({}), &json!({}), &auth, "device")
+                .remote_sessions(&json!({}), &json!({}), &auth, "device", None)
                 .unwrap();
             let discovered = service.discovered.lock().unwrap();
             let session = discovered.get("existing-seat");
@@ -6021,7 +6251,7 @@ mod tests {
                     )
                     .is_some()
             );
-            assert!(service.take_conflict_sessions(&auth).is_none());
+            assert!(service.take_conflict_sessions(&auth).unwrap().is_empty());
         }
         let mut payload = conflict_payload();
         payload["otherUserSessions"][0]["sessionControlInfo"] = Value::Null;
@@ -6080,7 +6310,7 @@ mod tests {
                 false,
                 |base, _| {
                     if base == &bases[0] {
-                        Err(upstream("failed region"))
+                        Err(failure(FailureKind::Final))
                     } else {
                         Ok(if found {
                             vec![json!({"sessionId":"seat"})]
@@ -6116,7 +6346,7 @@ mod tests {
         );
         assert_eq!(
             discover_sessions(&bases, Instant::now() + DISCOVERY_TIMEOUT, false, |_, _| {
-                Err(upstream("failed"))
+                Err(failure(FailureKind::Final))
             })
             .unwrap_err()
             .code,
@@ -6164,10 +6394,13 @@ mod tests {
     fn discovery_preserves_authentication_failures_and_cancellation() {
         let bases = [trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap()];
         let error = discover_sessions(&bases, Instant::now() + DISCOVERY_TIMEOUT, false, |_, _| {
-            Err(ServiceError {
-                code: "authentication_required",
-                message: "Expired credentials".to_owned(),
-            })
+            Err((
+                ServiceError {
+                    code: "authentication_required",
+                    message: "Expired credentials".to_owned(),
+                },
+                FailureKind::http(403),
+            ))
         })
         .unwrap_err();
         assert_eq!(error.code, "authentication_required");
@@ -6182,6 +6415,371 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.code, "cancelled");
+    }
+
+    /// A failed regional request of the given kind, with the error the caller would see.
+    fn failure(kind: FailureKind) -> RegionFailure {
+        (
+            network("Active-session discovery failed", "test failure"),
+            kind,
+        )
+    }
+
+    /// Runs discovery over three regions and returns the result with the number of calls per
+    /// region. `fetch` gets the region, its call number and the request timeout.
+    fn discover_counting(
+        deadline: Instant,
+        fetch: impl Fn(usize, usize, Duration) -> Result<Vec<Value>, RegionFailure> + Sync,
+    ) -> (Result<Vec<Value>, ServiceError>, [usize; 3]) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bases = [
+            "https://a.nvidiagrid.net",
+            "https://b.nvidiagrid.net",
+            "https://c.nvidiagrid.net",
+        ]
+        .map(|url| trusted_cloudmatch_base(url).unwrap());
+        let calls = [(); 3].map(|()| AtomicUsize::new(0));
+        let result = discover_sessions(&bases, deadline, false, |base, timeout| {
+            assert!(timeout <= DISCOVERY_REQUEST_TIMEOUT);
+            let index = bases.iter().position(|known| known == base).unwrap();
+            fetch(index, calls[index].fetch_add(1, Ordering::SeqCst), timeout)
+        });
+        (result, calls.map(AtomicUsize::into_inner))
+    }
+
+    #[test]
+    fn discovery_retries_transient_failures_once_while_nothing_is_found() {
+        use FailureKind::{Final, Timeout, Transient};
+        let (ok, err) = (|| Ok(vec![]), |kind| Err(failure(kind)));
+        let seat = || Ok(vec![json!({"sessionId":"seat"})]);
+        let auth = || {
+            let message = "Expired credentials".to_owned();
+            Err((
+                ServiceError {
+                    code: "http_unauthorized",
+                    message,
+                },
+                FailureKind::http(401),
+            ))
+        };
+        // The bounds docs/core-protocol.md states.
+        assert_eq!((MAX_DISCOVERY_REGIONS, DISCOVERY_CONCURRENCY), (32, 4));
+        let (failed, denied) = (Err("session_discovery_failed"), Err("http_unauthorized"));
+        let full = DISCOVERY_TIMEOUT;
+        // Exactly the minimum budget at the start, so less than it remains after the first pass.
+        let short = DISCOVERY_RETRY_DELAY + DISCOVERY_RETRY_REQUEST_TIMEOUT;
+        // (first region's first and second answers, second region's answer, budget, the number
+        // of sessions or the error code, calls per region)
+        let mut cases = vec![
+            (err(Transient), ok(), ok(), full, Ok(0), [2, 1, 1]),
+            (err(Timeout), ok(), ok(), full, Ok(0), [2, 1, 1]),
+            (
+                err(Transient),
+                err(Transient),
+                ok(),
+                full,
+                failed,
+                [2, 1, 1],
+            ),
+            (auth(), ok(), err(Timeout), full, denied, [1, 1, 1]),
+            (err(Timeout), ok(), seat(), full, Ok(1), [1, 1, 1]),
+            (err(Transient), ok(), ok(), short, failed, [1, 1, 1]),
+        ];
+        for kind in [400, 404, 501]
+            .map(FailureKind::http)
+            .into_iter()
+            .chain([Final])
+        {
+            cases.push((err(kind), ok(), ok(), full, failed, [1, 1, 1]));
+        }
+        for (case, (first, second, other, budget, expected, expected_calls)) in
+            cases.into_iter().enumerate()
+        {
+            let timeouts = Mutex::new(Vec::new());
+            let started = Instant::now();
+            let (result, calls) =
+                discover_counting(Instant::now() + budget, |index, call, timeout| {
+                    if index == 0 {
+                        timeouts.lock().unwrap().push(timeout);
+                    }
+                    match (index, call) {
+                        (0, 0) => first.clone(),
+                        (0, _) => second.clone(),
+                        (1, _) => other.clone(),
+                        _ => Ok(vec![]),
+                    }
+                });
+            let result = result.map(|sessions| sessions.len());
+            assert_eq!(result.map_err(|error| error.code), expected, "case {case}");
+            assert_eq!(calls, expected_calls, "case {case}");
+            if calls[0] == 2 {
+                // A pass that retries only timed-out requests skips the pause.
+                let timed_out = matches!(first, Err((_, Timeout)));
+                assert_eq!(
+                    started.elapsed() >= DISCOVERY_RETRY_DELAY,
+                    !timed_out,
+                    "case {case}"
+                );
+                assert_eq!(
+                    *timeouts.lock().unwrap(),
+                    [DISCOVERY_REQUEST_TIMEOUT, DISCOVERY_RETRY_REQUEST_TIMEOUT]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failure_kinds_separate_transient_from_final_failures() {
+        // The HTTP statuses are the ones session polling (`get_session`) retries.
+        for status in [408, 425, 429, 500, 502, 503, 504] {
+            assert_eq!(
+                FailureKind::http(status),
+                FailureKind::Transient,
+                "{status}"
+            );
+        }
+        for status in [302, 400, 401, 403, 404, 501, 505] {
+            assert_eq!(FailureKind::http(status), FailureKind::Final, "{status}");
+        }
+        assert!(FailureKind::Timeout.is_transient() && FailureKind::Transient.is_transient());
+        assert!(!FailureKind::Final.is_transient());
+    }
+
+    #[test]
+    fn discovery_retry_delay_honours_cancellation() {
+        let requests = std::sync::Arc::new(crate::requests::Requests::default());
+        let permit = requests.admit("discovery", "session.remote.list").unwrap();
+        let (fetched_tx, fetched_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let (result, calls) = thread::scope(|scope| {
+            let requests = &requests;
+            scope.spawn(move || {
+                // Cancel once every region has been requested. This usually lands inside the
+                // retry delay; landing just before it must end discovery the same way, so a
+                // slow machine only loses timing margin, never the outcome.
+                for _ in 0..3 {
+                    fetched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                thread::sleep(Duration::from_millis(50));
+                requests.cancel("discovery");
+            });
+            crate::requests::scope(permit.token.clone(), || {
+                discover_counting(Instant::now() + DISCOVERY_TIMEOUT, |index, _, _| {
+                    let _ = fetched_tx.send(());
+                    if index == 0 {
+                        Err(failure(FailureKind::Transient))
+                    } else {
+                        Ok(vec![])
+                    }
+                })
+            })
+        });
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(calls, [1, 1, 1]);
+        assert!(started.elapsed() < DISCOVERY_RETRY_DELAY);
+    }
+
+    #[test]
+    fn remote_sessions_retry_transient_failures_over_http() {
+        let sessions = || (200, json!({"requestStatus":{"statusCode":1},"sessions":[]}));
+        let info = |base: &str| {
+            let metadata = json!([
+                {"key":"local-region","value":"NP-TEST-01"},
+                {"key":"NP-TEST-01","value":base}
+            ]);
+            (200, json!({ "metaData": metadata }))
+        };
+        // (replies, result, requested paths). In the last case a 404 from
+        // region discovery and a rejected regional answer are final and fail closed.
+        for (replies, expected, paths) in [
+            (
+                vec![
+                    (503, json!({})),
+                    info("https://np-test-01.nvidiagrid.net/"),
+                    sessions(),
+                    sessions(),
+                ],
+                Ok(json!({"sessions":[]})),
+                &["serverInfo", "serverInfo", "session", "session"][..],
+            ),
+            (
+                // The selected endpoint is the only region, so requests are sequential.
+                vec![info(DEFAULT_STREAMING_BASE), (503, json!({})), sessions()],
+                Ok(json!({"sessions":[]})),
+                &["serverInfo", "session", "session"][..],
+            ),
+            (
+                vec![
+                    (404, json!({})),
+                    (200, json!({"requestStatus":{"statusCode":4}})),
+                ],
+                Err("session_discovery_failed"),
+                &["serverInfo", "session"][..],
+            ),
+        ] {
+            let (base, server) = session_server(replies, |_| {});
+            let mut service = CloudMatchService::new(Client::builder().no_proxy().build().unwrap());
+            service.set_test_control_base(base);
+            let result = service.remote_sessions(
+                &json!({}),
+                &json!({}),
+                &conflict_auth(),
+                "device",
+                Some("seat"),
+            );
+            assert_eq!(result.map_err(|error| error.code), expected);
+            let paths = paths.iter().map(|path| format!("GET /v2/{path} HTTP/1.1"));
+            assert_eq!(server.join().unwrap(), paths.collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn known_conflict_enables_retry_without_a_cached_seat() {
+        let auth = conflict_auth();
+        let region = trusted_cloudmatch_base("https://other.nvidiagrid.net").unwrap();
+        for known_conflict in [false, true] {
+            let mut replies = vec![(200, json!({"metaData":[]})), (503, json!({}))];
+            if known_conflict {
+                replies.push((200, json!({"requestStatus":{"statusCode":1},"sessions":[{
+                    "sessionId":"seat","status":5,"sessionControlInfo":{"ip":"seat.nvidiagrid.net"}
+                }]})));
+            }
+            let (base, server) = session_server(replies, |_| {});
+            let mut service = CloudMatchService::new(Client::builder().no_proxy().build().unwrap());
+            service.set_test_control_base(base);
+            if known_conflict {
+                service
+                    .capture_session_conflict(
+                        reqwest::StatusCode::CONFLICT,
+                        &json!({"requestStatus":{"statusCode":11}}),
+                        &region,
+                        &auth,
+                    )
+                    .unwrap();
+            }
+            let result = service.remote_sessions(
+                &json!({"streamingBaseUrl":region.as_str()}),
+                &json!({}),
+                &auth,
+                "device",
+                None,
+            );
+            let mut paths = vec!["GET /v2/serverInfo HTTP/1.1", "GET /v2/session HTTP/1.1"];
+            if known_conflict {
+                let result = result.unwrap();
+                assert_eq!(result["sessions"][0]["sessionId"], "seat");
+                assert_eq!(
+                    result["sessions"][0]["streamingBaseUrl"],
+                    "https://other.nvidiagrid.net"
+                );
+                paths.push("GET /v2/session HTTP/1.1");
+            } else {
+                assert_eq!(result.unwrap_err().code, "session_discovery_failed");
+            }
+            assert_eq!(server.join().unwrap(), paths);
+        }
+    }
+
+    #[test]
+    fn discovery_retries_the_failed_region_when_a_different_seat_was_found() {
+        let bases = [
+            "https://other.nvidiagrid.net",
+            "https://target.nvidiagrid.net",
+        ]
+        .map(|base| trusted_cloudmatch_base(base).unwrap());
+        let (sessions, complete) = discover_sessions_with_status(
+            &bases,
+            Instant::now() + DISCOVERY_TIMEOUT,
+            false,
+            DiscoveryRetry::Seat("target"),
+            |base, timeout| {
+                if base == &bases[0] {
+                    assert_eq!(timeout, DISCOVERY_REQUEST_TIMEOUT);
+                    Ok(vec![json!({"sessionId":"other"})])
+                } else if timeout == DISCOVERY_REQUEST_TIMEOUT {
+                    Err(failure(FailureKind::Timeout))
+                } else {
+                    assert_eq!(base, &bases[1]);
+                    assert_eq!(timeout, DISCOVERY_RETRY_REQUEST_TIMEOUT);
+                    Ok(vec![json!({"sessionId":"target"})])
+                }
+            },
+        )
+        .unwrap();
+        assert!(complete);
+        assert_eq!(
+            sessions,
+            [json!({"sessionId":"other"}), json!({"sessionId":"target"})]
+        );
+    }
+
+    #[test]
+    fn invalid_or_rejected_regional_answers_are_final() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap();
+        for body in [
+            json!({"requestStatus":{"statusCode":4}}),
+            json!({"requestStatus":{"statusCode":1}}),
+        ] {
+            let (url, server) = session_server(vec![(200, body)], |_| {});
+            let headers = HeaderMap::new();
+            let result = fetch_region_sessions(&client, url, &headers, &base, DISCOVERY_TIMEOUT);
+            assert_eq!(result.unwrap_err().1, FailureKind::Final);
+            server.join().unwrap();
+        }
+        let error = cloudmatch_response(200, "<html>")
+            .json::<Value>()
+            .unwrap_err();
+        assert_eq!(FailureKind::of(&error), FailureKind::Final);
+    }
+
+    #[test]
+    fn failure_kind_tells_closed_connections_from_timeouts() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v2/session", listener.local_addr().unwrap());
+        let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // Read the request, then close: first without answering, like a stale keep-alive
+            // peer, then partway through the body.
+            for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{"] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                (&stream).write_all(reply.as_bytes()).unwrap();
+            }
+            // Never answer, and keep the connection open until the client has given up.
+            let (stream, _) = listener.accept().unwrap();
+            let _ = timed_out_rx.recv_timeout(Duration::from_secs(30));
+            drop(stream);
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let closed = client.get(&url).send().unwrap_err();
+        assert_eq!(
+            FailureKind::of(&closed),
+            FailureKind::Transient,
+            "{closed:?}"
+        );
+        let cut_short = client.get(&url).send().unwrap().json::<Value>();
+        assert_eq!(
+            FailureKind::of(&cut_short.unwrap_err()),
+            FailureKind::Transient
+        );
+        let timeout = client
+            .get(&url)
+            .timeout(Duration::from_millis(100))
+            .send()
+            .unwrap_err();
+        let _ = timed_out_tx.send(());
+        assert_eq!(
+            FailureKind::of(&timeout),
+            FailureKind::Timeout,
+            "{timeout:?}"
+        );
+        server.join().unwrap();
     }
 
     fn cloudmatch_response(status: u16, body: &str) -> Response {
