@@ -126,7 +126,7 @@ jobs:
 
     env:
       CARGO_TERM_COLOR: always
-      SDL_VERSION: release-3.2.20
+      SDL_VERSION: release-3.2.30
       OPENNOW_BUILD_VERSION: ${{ needs.metadata.outputs.version }}
       OPENNOW_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
       MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '13.0' || '' }}

@@ -111,7 +111,7 @@ runs:
     - name: Build and cache SDL3 test dependency
       uses: ./.github/actions/sdl3
       with:
-        version: release-3.2.20
+        version: release-3.2.30
         target-arch: ${{ inputs.target-arch }}
         parallel: ${{ inputs.parallel }}
     - name: Cache complete Rust build state

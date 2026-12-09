@@ -43,7 +43,7 @@ compilation. The Flatpak build has no network access and uses the generated sour
 `build/flatpak/cargo`. Do not commit that directory.
 
 The package downloads a checksum-pinned FFmpeg source archive before entering the build
-sandbox. Both architectures use the FFmpeg 9.0 release tarball. On ARM64 the build applies
+sandbox. Both architectures use the FFmpeg 9.0.3 release tarball. On ARM64 the build applies
 the V4L2 request hwaccel patches from `native/opennow-streamer/vendor/ffmpeg-sys-next/patches`,
 the same ones the native ARM64 packages use. `OPENNOW_FFMPEG_ARCHIVE`
 tells the existing bundled-FFmpeg build to extract that archive into its private build

@@ -34,7 +34,7 @@ permissions:
 
 env:
   QT_VERSION: 6.8.3
-  SDL_VERSION: release-3.2.20
+  SDL_VERSION: release-3.2.30
   CARGO_TERM_COLOR: always
 
 jobs:
