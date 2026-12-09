@@ -1519,6 +1519,7 @@ fn prepare_on_endpoint(
 
 fn ensure_tls_crypto_provider() -> Result<(), NvstRtspError> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated, reason = "Keep the existing ring provider")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     if rustls::crypto::CryptoProvider::get_default().is_none() {
