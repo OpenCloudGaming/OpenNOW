@@ -236,6 +236,7 @@ FocusScope {
             Text {
                 width: parent.width
                 text: strip.game ? String(strip.game.title || "") : ""
+                textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: Theme.label
                 font.family: Theme.displayFont
@@ -244,6 +245,7 @@ FocusScope {
             }
             Text {
                 width: parent.width
+                textFormat: Text.PlainText
                 text: strip.game
                     ? [strip.game.publisherName || strip.game.developerName || "",
                        (strip.game.genres || []).slice(0, 1).map(genre => DesktopTokens.genreLabel(genre)).join("")]

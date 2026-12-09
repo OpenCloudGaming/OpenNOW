@@ -447,6 +447,7 @@ FocusScope {
             Text {
                 width: parent.width
                 text: detailPanel.game ? String(detailPanel.game.title || "") : qsTr("Pick a game")
+                textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 maximumLineCount: 2
                 elide: Text.ElideRight

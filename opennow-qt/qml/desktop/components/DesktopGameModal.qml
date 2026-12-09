@@ -300,6 +300,7 @@ FocusScope {
                         Text {
                             objectName: "gameDetailsTitle"
                             width: parent.width; text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game")
+                            textFormat: Text.PlainText
                             color: Theme.label; font.family: Theme.displayFont
                             font.pixelSize: DesktopTokens.px(34); font.weight: Font.Black
                             wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight

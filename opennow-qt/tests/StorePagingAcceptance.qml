@@ -336,7 +336,7 @@ QtObject {
             for (const scale of [0.9, 1.4]) {
                 DesktopTokens.uiScale = scale
                 const longGame = game("layout")
-                longGame.title = "A much longer game title: Complete Ultimate Edition"
+                longGame.title = "A much longer game title: Complete <Ultimate> Edition"
                 const card = cardComponent.createObject(screen, {game:longGame, owned:true})
                 const originalMode = AppController.inputMode
                 AppController.inputMode = "pointer"
@@ -347,6 +347,8 @@ QtObject {
                 AppController.inputMode = originalMode
                 const title = namedChild(card, "storeCardTitle")
                 const metadata = namedChild(card, "storeCardMetadata")
+                check(title.textFormat === Text.PlainText && title.text === longGame.title,
+                    "Store card did not display a literal catalog title")
                 check(title.color.toString() === Theme.label.toString(), "Store caption ignores theme")
                 check(title.y >= card.artHeight && metadata.y >= title.y + title.height
                     && metadata.y + metadata.height <= card.height,
