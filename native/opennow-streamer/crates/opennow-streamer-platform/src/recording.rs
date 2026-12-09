@@ -159,18 +159,50 @@ pub fn record_matroska(
         stream,
         receiver,
         |path| {
-            OpenOptions::new()
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(path)
-                .map(|file| Box::new(file) as Box<dyn WriteSeek>)
-                .map_err(|error| format!("failed to create recording: {error}"))
+                .map_err(|error| format!("failed to create recording: {error}"))?;
+            #[cfg(target_os = "freebsd")]
+            if let Err(error) = check_recording_hard_links(path) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(format!(
+                    "FreeBSD recording requires a destination that supports hard links: {error}"
+                ));
+            }
+            Ok(Box::new(file))
         },
         |part, output| {
             publish_manual_recording(part, output)
                 .map_err(|error| format!("failed to publish completed recording: {error}"))
         },
     )
+}
+
+#[cfg(any(test, target_os = "freebsd"))]
+fn check_recording_hard_links(part: &Path) -> std::io::Result<()> {
+    let probe = part.with_extension("part.link-check");
+    std::fs::hard_link(part, &probe)?;
+    std::fs::remove_file(probe)
+}
+
+/// Publishes without overwriting, for FreeBSD, which has no renameat2(RENAME_NOREPLACE).
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn publish_without_replacing(part: &Path, output: &Path) -> std::io::Result<()> {
+    publish_without_replacing_with(part, output, |path| std::fs::remove_file(path))
+}
+
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn publish_without_replacing_with(
+    part: &Path,
+    output: &Path,
+    remove_part: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    std::fs::hard_link(part, output)?;
+    let _ = remove_part(part);
+    Ok(())
 }
 
 pub(crate) fn publish_manual_recording(part: &Path, output: &Path) -> std::io::Result<()> {
@@ -199,6 +231,10 @@ pub(crate) fn publish_manual_recording(part: &Path, output: &Path) -> std::io::R
             Err(std::io::Error::last_os_error())
         }
     }
+    #[cfg(target_os = "freebsd")]
+    {
+        publish_without_replacing(part, output)
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -226,7 +262,12 @@ pub(crate) fn publish_manual_recording(part: &Path, output: &Path) -> std::io::R
             Err(std::io::Error::last_os_error())
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         let _ = (part, output);
         Err(std::io::Error::new(
@@ -1421,6 +1462,66 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"existing destination");
         assert!(!part_path_for(&output).unwrap().exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn freebsd_publication_never_replaces_an_existing_recording() {
+        let directory = recording_test_directory("recording-no-replace");
+        let part = directory.join(".capture.mkv.part");
+        let output = directory.join("capture.mkv");
+        // The atomic hard-link path.
+        std::fs::write(&part, b"valid prefix").unwrap();
+        publish_without_replacing(&part, &output).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        // An existing recording is kept, and the finished one stays recoverable.
+        std::fs::write(&part, b"later prefix").unwrap();
+        let error = publish_without_replacing(&part, &output).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        assert_eq!(std::fs::read(&part).unwrap(), b"later prefix");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_published_recording_is_not_an_error_when_the_partial_name_cannot_be_removed() {
+        let directory = recording_test_directory("recording-link-commit");
+        let part = directory.join(".capture.mkv.part");
+        let output = directory.join("capture.mkv");
+        std::fs::write(&part, b"finished recording").unwrap();
+        publish_without_replacing_with(&part, &output, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"finished recording");
+        // Only the cleanup failed; the data is intact under both names.
+        assert_eq!(std::fs::read(&part).unwrap(), b"finished recording");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_hard_link_check_leaves_only_the_partial_file() {
+        let directory = recording_test_directory("recording-link-check");
+        let part = directory.join(".capture.mkv.part");
+        std::fs::write(&part, b"valid prefix").unwrap();
+        check_recording_hard_links(&part).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"valid prefix");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_hard_link_check_does_not_replace_an_existing_probe() {
+        let directory = recording_test_directory("recording-link-check-conflict");
+        let part = directory.join(".capture.mkv.part");
+        let probe = part.with_extension("part.link-check");
+        std::fs::write(&part, b"finished recording").unwrap();
+        std::fs::write(&probe, b"other writer").unwrap();
+        let error = check_recording_hard_links(&part).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&probe).unwrap(), b"other writer");
+        assert_eq!(std::fs::read(&part).unwrap(), b"finished recording");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
