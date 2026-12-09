@@ -390,6 +390,7 @@ FocusScope {
                             anchors.verticalCenterOffset: guideSubtitle.visible ? -11 : 0
                             width: parent.width
                             text: String(root.game.title || qsTr("GeForce NOW"))
+                            textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: Theme.label
                             font.family: Theme.displayFont; font.pixelSize: 26; font.weight: Font.Black
@@ -695,6 +696,7 @@ FocusScope {
                         height: 18
                         verticalAlignment: Text.AlignVCenter
                         text: (qsTr("Guide") + "  ›  " + String(root.game.title || qsTr("GeForce NOW"))).toUpperCase()
+                        textFormat: Text.PlainText
                         elide: Text.ElideRight
                         color: Theme.textMuted
                         font.family: Theme.monoFont; font.pixelSize: 14; font.weight: Font.DemiBold; font.letterSpacing: 1.4

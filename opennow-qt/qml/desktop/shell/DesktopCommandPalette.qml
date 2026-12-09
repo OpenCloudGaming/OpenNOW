@@ -427,6 +427,7 @@ FocusScope {
                                 Text {
                                     width: parent.width
                                     text: gameRow.modelData.title || qsTr("Game")
+                                    textFormat: Text.PlainText
                                     color: DesktopTokens.textHigh
                                     font.family: DesktopTokens.bodyFont
                                     font.pixelSize: DesktopTokens.captionSize

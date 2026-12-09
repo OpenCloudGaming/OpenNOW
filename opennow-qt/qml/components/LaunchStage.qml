@@ -318,6 +318,7 @@ Item {
                 anchors.verticalCenterOffset: gameSubtitle.visible ? -9 : 0
                 width: Math.min(implicitWidth, 900)
                 text: String(root.game && root.game.title || qsTr("GeForce NOW"))
+                textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: Theme.label
                 font.family: Theme.displayFont; font.pixelSize: 19; font.weight: Font.Black

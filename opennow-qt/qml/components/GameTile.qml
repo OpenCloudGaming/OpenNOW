@@ -87,6 +87,7 @@ ItemDelegate {
             Text {
                 width: parent.width
                 text: root.title
+                textFormat: Text.PlainText
                 color: Theme.mediaForeground
                 elide: Text.ElideRight
                 font.family: Theme.displayFont
