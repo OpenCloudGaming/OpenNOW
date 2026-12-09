@@ -191,7 +191,6 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          EXTRA_PLATFORM_PLUGINS: libqoffscreen.so;libqwayland-egl.so;libqwayland-generic.so
           EXTRA_QT_MODULES: waylandcompositor
           LINUXDEPLOY_ARCH: ${{ matrix.linuxdeploy_arch }}
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
@@ -230,6 +229,12 @@ jobs:
           export LDAI_UPDATE_INFORMATION
           LDAI_UPDATE_INFORMATION=$(python3 opennow-qt/packaging/appimage_updates.py information \
             --channel stable --arch "$PACKAGE_ARCH")
+          qt_plugins=$("$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS)
+          platform_plugins_file="$RUNNER_TEMP/opennow-platform-plugins.txt"
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLATFORM_PLUGINS_FILE=$platform_plugins_file" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
+          export EXTRA_PLATFORM_PLUGINS
+          EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
           QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
           LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
           OUTPUT="OpenNOW-Qt-${{ inputs.version }}-Linux-${{ matrix.arch }}.AppImage" \
@@ -244,10 +249,8 @@ jobs:
               --exclude-library libgio-2.0.so.0 \
               --exclude-library libgmodule-2.0.so.0 \
               --plugin qt --output appimage
-          test -f build/AppDir/usr/plugins/platforms/libqoffscreen.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-egl.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-generic.so
-          test -f build/AppDir/usr/plugins/wayland-shell-integration/libxdg-shell.so
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
           LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
             python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib --appdir build/AppDir
           python3 opennow-qt/packaging/appimage_updates.py verify \

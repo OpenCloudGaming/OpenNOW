@@ -1,0 +1,18 @@
+include("${CMAKE_CURRENT_LIST_DIR}/LinuxWaylandPlugins.cmake")
+
+if(NOT IS_ABSOLUTE "${QT_PLUGINS_DIR}")
+    message(FATAL_ERROR "QT_PLUGINS_DIR must be an absolute SDK plugin path")
+endif()
+opennow_linux_platform_plugins("${QT_PLUGINS_DIR}" sdk_platforms)
+
+if(DEFINED OPENNOW_PLUGINS_DIR)
+    opennow_linux_platform_plugins("${OPENNOW_PLUGINS_DIR}" deployed_platforms)
+    if(NOT sdk_platforms STREQUAL deployed_platforms)
+        message(FATAL_ERROR "The AppDir Wayland platform plugin layout differs from the selected Qt SDK")
+    endif()
+else()
+    if(NOT IS_ABSOLUTE "${OPENNOW_PLATFORM_PLUGINS_FILE}")
+        message(FATAL_ERROR "OPENNOW_PLATFORM_PLUGINS_FILE must be an absolute output path")
+    endif()
+    file(WRITE "${OPENNOW_PLATFORM_PLUGINS_FILE}" "${sdk_platforms}\n")
+endif()
