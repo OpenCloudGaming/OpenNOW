@@ -43,6 +43,17 @@ buffered successors to proceed through the existing discontinuity/RFI path.
 TR13 cites **D** macOS timed source-queue operations and **L** Windows
 `NACK waiting queue limit time: 52 ms`.
 
+FEC blocks wait for retransmission side by side. A block's 52 ms wait starts
+when a packet from a later block arrives, and a hole's when the block behind it
+arrives, not when the gap reaches the head of the queue; before this, a loss
+that damaged N blocks held the queue for N × 52 ms. Each gap is queued for a NACK
+as soon as it is evident, and up to eight reports leave per 4 ms tick, first
+requests ahead of retries. A stalled block asks for every missing data run it
+needs to reconstruct. Giving up on one gap forgets only that gap's requests, and
+a complete frame between two abandoned gaps is still delivered. The plain
+reorder queue, used only when a stream carries no FEC layout, still waits per
+gap in sequence.
+
 Unified-socket Mjolnir calls the same produced-frame watchdog and publishes the
 same typed stall and recovery events as the dedicated receiver. Authenticated
 partial video can no longer keep that route frozen indefinitely while resetting
