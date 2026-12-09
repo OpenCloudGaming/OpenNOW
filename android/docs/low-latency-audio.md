@@ -15,7 +15,7 @@ the same game and output device before judging loudness.
 
 ## Pinned WebRTC teardown guard
 
-In `io.github.webrtc-sdk:android:144.7559.14`, `stopPlayout()` stops the playback
+In the pinned WebRTC SDK, `stopPlayout()` stops the playback
 thread and waits up to two seconds before stopping/releasing/nulling the track.
 A delayed blocking write can finish after that timeout. The playback loop then
 calls `LowLatencyAudioBufferManager.maybeAdjustBufferSize()` without checking

@@ -1,6 +1,6 @@
 # Streaming crash validation
 
-The WebRTC dependency is pinned to `144.7559.14`. The buildSrc transforms apply to
+The WebRTC dependency is pinned to `150.7871.10`. The buildSrc transforms apply to
 both debug and release builds and reject unexpected dependency method shapes.
 They do not change the negotiated transport or enable software decoding.
 

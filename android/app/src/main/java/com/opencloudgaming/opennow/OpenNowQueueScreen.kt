@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -85,6 +86,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -101,21 +103,51 @@ import kotlin.math.sin
 
 @Composable
 internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            QueueLoadingContent(state, viewModel)
-        }
+    QueueScreenLayout(banner = {
         if (canShowQueueBanner(state)) {
             QueueBannerAd(
                 sessionId = state.streamSession?.sessionId.orEmpty(),
                 containerColor = if (state.settings.experimentalSpaceUi) SpaceInk else Panel,
             )
         }
+    }) { footerHeight ->
+        QueueLoadingContent(state, viewModel, footerHeight)
+    }
+}
+
+private enum class QueueScreenSlot { Content, Footer }
+
+@Composable
+internal fun QueueScreenLayout(
+    banner: @Composable () -> Unit,
+    content: @Composable (footerHeight: Int) -> Unit,
+) {
+    SubcomposeLayout(Modifier.fillMaxSize()) { constraints ->
+        val footer = subcompose(QueueScreenSlot.Footer) { Box { banner() } }
+            .single().measure(constraints.copy(minHeight = 0))
+        val footerHeight = footer.height
+        val contentHeight = constraints.maxHeight - footerHeight
+        val queue = subcompose(QueueScreenSlot.Content) { Box { content(footerHeight) } }
+            .single().measure(constraints.copy(minHeight = contentHeight, maxHeight = contentHeight))
+        layout(queue.width, constraints.maxHeight) {
+            queue.placeRelative(0, 0)
+            footer.placeRelative(0, contentHeight)
+        }
+    }
+}
+
+internal fun Alignment.centerAboveQueueFooter(footerHeight: Int): Alignment {
+    if (footerHeight == 0) return this
+    return Alignment { size, space, layoutDirection ->
+        // Center against the full viewport and keep the panel above the footer on short screens.
+        val viewport = IntSize(space.width, space.height + footerHeight)
+        val center = align(size, viewport, layoutDirection)
+        center.copy(y = minOf(center.y, space.height - size.height))
     }
 }
 
 @Composable
-private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel) {
+private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel, footerHeight: Int) {
     BackHandler(
         enabled = canMinimizeStreamLaunch(
             streamStatus = state.streamStatus,
@@ -168,18 +200,21 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         }
     }
     if (state.settings.experimentalSpaceUi && !hasPlayableAd) {
+        val statusAlignment = remember(footerHeight) { Alignment.CenterStart.centerAboveQueueFooter(footerHeight) }
         SpaceLaunchScreen(state, queueCopy,
             queuePosition = visibleQueuePosition.takeIf { launchStatus.kind == QueueLaunchStatusKind.QueuePosition },
             waitCopy = waitCopy,
             connectingProgress = setupProgressProvider.takeIf { isSettingUp },
             onMinimize = viewModel::minimizeStreamLaunch,
-            onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) })
+            onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
+            statusAlignment = statusAlignment)
         return
     }
     val reduceMotion = LocalReduceMotion.current
     val entranceState = remember(game?.id) {
         MutableTransitionState(false).apply { targetState = true }
     }
+    val contentAlignment = remember(footerHeight) { Alignment.Center.centerAboveQueueFooter(footerHeight) }
 
     BoxWithConstraints(
         Modifier
@@ -200,7 +235,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
             Modifier
                 .fillMaxSize()
                 .padding(18.dp),
-            contentAlignment = Alignment.Center,
+            contentAlignment = contentAlignment,
         ) {
             AnimatedVisibility(
                 visibleState = entranceState,

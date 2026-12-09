@@ -8,7 +8,7 @@ unbounded queue would trade stutter for increasing input-to-display latency.
 ## Current adjustments
 
 `buildSrc/.../WebRtcTextureDelivery.java` instruments the pinned
-`io.github.webrtc-sdk:android:144.7559.14` dependency in debug and release builds:
+`io.github.webrtc-sdk:android:150.7871.10` dependency in debug and release builds:
 
 - `AndroidVideoDecoder` uses cached entry points for `SurfaceTextureHelper` size
   and rotation updates. These forward the first request and subsequent changes,

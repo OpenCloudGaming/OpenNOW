@@ -6,7 +6,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 /**
- * WebRTC 144.7559.14 can finish a blocking audio write after stopPlayout's join timeout
+ * WebRTC can finish a blocking audio write after stopPlayout's join timeout
  * has released/nullified its AudioTrack. Buffer tuning is optional at that point.
  * Guard only that operation; preserve upstream tuning and bounded underrun recovery.
  * Remove once the pinned dependency handles this race itself.

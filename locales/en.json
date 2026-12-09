@@ -814,7 +814,6 @@
     "queue_wait_over_one_hour": "Over an hour left"
   },
   "androidMonetization": {
-    "queue_banner_upgrade": "Don't like waiting? [Upgrade](%1$s)",
     "settings_donation_banner": "Donations help the project continue",
     "settings_section_notices": "Notices",
     "settings_notice_ads": "Ads",

@@ -6,19 +6,19 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -31,8 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -47,25 +45,11 @@ private const val QUEUE_BANNER_TAG = "QueueBannerAd"
 private const val QUEUE_BANNER_RETRY_MS = 60_000L
 // Leave time for AdMob's longest configurable refresh (150 seconds) and its request to finish.
 private const val QUEUE_BANNER_FALLBACK_REFRESH_MS = 185_000L
+private val QueueBannerVerticalPadding = 8.dp
 
 @Composable
 internal fun QueueBannerAd(sessionId: String, containerColor: Color) {
     val activity = LocalActivity.current as? ComponentActivity ?: return
-    val lifecycleState by activity.lifecycle.currentStateAsState()
-    if (lifecycleState != Lifecycle.State.RESUMED) return
-
-    val consent = rememberAdConsent(activity)
-    if (!consent.canRequestAds || consent.showingForm) return
-
-    var initialized by remember(activity) { mutableStateOf(false) }
-    LaunchedEffect(activity) {
-        while (!initialized) {
-            initialized = initializeGoogleAds(activity.applicationContext)
-            if (!initialized) delay(QUEUE_BANNER_RETRY_MS)
-        }
-    }
-    if (!initialized) return
-
     BoxWithConstraints(
         Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         contentAlignment = Alignment.Center,
@@ -81,22 +65,56 @@ internal fun QueueBannerAd(sessionId: String, containerColor: Color) {
             AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, widthDp)
         }
         if (adSize != AdSize.INVALID) {
-            key(activity, sessionId, adSize) {
-                QueueBannerView(activity, adSize, containerColor)
+            QueueBannerSlot(adSize) {
+                QueueBannerView(activity, sessionId, adSize, containerColor, Modifier.matchParentSize())
             }
         }
     }
 }
 
 @Composable
-private fun QueueBannerView(activity: ComponentActivity, adSize: AdSize, containerColor: Color) {
-    val banner = remember {
+internal fun QueueBannerSlot(adSize: AdSize, content: @Composable BoxScope.() -> Unit) {
+    Box {
+        // Reserve the footer before consent, SDK initialization, and ad delivery complete.
+        Spacer(
+            Modifier.fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .height(adSize.height.dp + QueueBannerVerticalPadding * 2),
+        )
+        content()
+    }
+}
+
+@Composable
+private fun QueueBannerView(
+    activity: ComponentActivity,
+    sessionId: String,
+    adSize: AdSize,
+    containerColor: Color,
+    modifier: Modifier,
+) {
+    val lifecycleState by activity.lifecycle.currentStateAsState()
+    if (lifecycleState != Lifecycle.State.RESUMED) return
+
+    val consent = rememberAdConsent(activity)
+    if (!consent.canRequestAds || consent.showingForm) return
+
+    var initialized by remember(activity) { mutableStateOf(false) }
+    LaunchedEffect(activity) {
+        while (!initialized) {
+            initialized = initializeGoogleAds(activity.applicationContext)
+            if (!initialized) delay(QUEUE_BANNER_RETRY_MS)
+        }
+    }
+    if (!initialized) return
+
+    val banner = remember(activity, sessionId, adSize) {
         AdView(activity).apply {
             adUnitId = BuildConfig.QUEUE_BANNER_AD_UNIT_ID
             setAdSize(adSize)
         }
     }
-    var hasAd by remember { mutableStateOf(false) }
+    var hasAd by remember(banner) { mutableStateOf(false) }
     DisposableEffect(banner) {
         val handler = Handler(Looper.getMainLooper())
         var disposed = false
@@ -138,31 +156,18 @@ private fun QueueBannerView(activity: ComponentActivity, adSize: AdSize, contain
         }
     }
 
-    val footer = if (hasAd) {
-        Modifier.fillMaxWidth()
-            .background(containerColor, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(vertical = 8.dp)
-    } else {
-        Modifier
-    }
-    Column(footer, horizontalAlignment = Alignment.CenterHorizontally) {
-        if (hasAd) {
-            Text(
-                formattedAppMessageBody(
-                    stringResource(R.string.queue_banner_upgrade, GFN_MEMBERSHIP_URL),
-                    MaterialTheme.colorScheme.primary,
-                    MaterialTheme.colorScheme.error,
-                ),
-                modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 8.dp),
-                color = TextPrimary,
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
+    val background = if (hasAd) {
+        Modifier.background(containerColor, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+    } else Modifier
+    Box(
+        modifier.then(background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+        contentAlignment = Alignment.Center,
+    ) {
+        key(banner) {
+            AndroidView(
+                factory = { banner },
+                modifier = Modifier.size(adSize.width.dp, if (hasAd) adSize.height.dp else 0.dp),
             )
         }
-        AndroidView(
-            factory = { banner },
-            modifier = Modifier.size(adSize.width.dp, if (hasAd) adSize.height.dp else 0.dp),
-        )
     }
 }

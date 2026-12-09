@@ -6,7 +6,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 /**
- * Texture delivery adjustments for WebRTC 144.7559.14. The decoder calls both metadata
+ * Texture delivery adjustments for WebRTC. The decoder calls both metadata
  * setters on every output. Upstream resets SurfaceTexture's buffer size and posts two
  * handler messages even when neither value changed. Cache requested (not asynchronously
  * applied) values, preserving the first update, transitions and upstream validation.

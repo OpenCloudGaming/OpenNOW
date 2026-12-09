@@ -1006,6 +1006,10 @@ class StreamResolutionTest {
             "mismatched",
             activeSessionLaunchConflict(listOf(mismatched), launchAppId = 100, settings = settings)?.sessionId,
         )
+        assertEquals(
+            "mismatched",
+            activeSessionLaunchConflict(listOf(mismatched), launchAppId = null, settings = settings)?.sessionId,
+        )
     }
 
     private fun activeSession(

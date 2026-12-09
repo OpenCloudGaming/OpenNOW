@@ -26,7 +26,8 @@ import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
 
 @Composable
 internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize: () -> Unit, onCancel: () -> Unit,
-    queuePosition: Int? = null, waitCopy: String? = null, connectingProgress: (() -> Float)? = null) {
+    queuePosition: Int? = null, waitCopy: String? = null, connectingProgress: (() -> Float)? = null,
+    statusAlignment: Alignment = Alignment.CenterStart) {
     val context = LocalContext.current
     val requester = remember { FocusRequester() }
     val focused = LocalWindowInfo.current.isWindowFocused
@@ -40,7 +41,7 @@ internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize
             Column(Modifier.fillMaxSize().testTag("space-launch-content").spaceArrival(state.streamGame?.id)
                 .padding(if (compact || narrow) 24.dp else 44.dp)) {
                 OpenNowAppIcon(size = 32.dp)
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = statusAlignment) {
                     Column(Modifier.fillMaxWidth(if (narrow) 1f else .78f)
                         .verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 24.dp)) {

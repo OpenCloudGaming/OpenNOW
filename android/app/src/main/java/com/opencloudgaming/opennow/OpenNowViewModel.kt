@@ -5473,8 +5473,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val token = auth.tokens.idToken ?: auth.tokens.accessToken
         val active = runCatching { sessionRepository.getActiveSessions(token, effectiveStreamingBaseUrl(auth), settings) }
             .getOrDefault(emptyList())
-            .firstOrNull { it.status in setOf(1, 2, 3) && it.matchesStreamSettings(settings) }
-        _state.update { it.copy(activeSession = active) }
+            // Resume is an explicit choice and can use the cloud session's existing profile.
+            .let { activeSessionLaunchConflict(it, launchAppId = null, settings = settings) }
+        _state.update { current ->
+            if (current.authSession.isSameAuthAccount(auth)) current.copy(activeSession = active) else current
+        }
     }
 
     private suspend fun resumeKnownActiveSession(
