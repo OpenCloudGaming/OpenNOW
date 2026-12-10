@@ -46,6 +46,9 @@ PINNED = {
 }
 MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 TOOLS = ("moc", "rcc", "qmlcachegen", "qmlimportscanner", "qsb", "windeployqt")
+HOST_PACKAGES = {"Qt6CoreTools", "Qt6DBusTools", "Qt6GuiTools", "Qt6HostInfo",
+                 "Qt6QmlCompilerPlusPrivateTools", "Qt6QmlTools", "Qt6QuickTools",
+                 "Qt6ShaderToolsTools", "Qt6WidgetsTools"}
 JOBS = "4"
 
 
@@ -256,7 +259,7 @@ def check_cache(cache, host, target, sdl, qtpaths):
     for name, value in values.items():
         if re.fullmatch(r"Qt6\w+_DIR", name) and not value.endswith("-NOTFOUND"):
             package = name.removesuffix("_DIR")
-            root = host if package.endswith(("Tools", "HostInfo")) else target
+            root = host if package in HOST_PACKAGES else target
             require_path(Path(value), root / "lib/cmake" / package)
 
 
@@ -319,16 +322,14 @@ def build_app(work, arch):
     env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = str(tool_dir.parent / "x64/link.exe")
     if arch == "arm64":
         env["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"] = str(tool_dir / "link.exe")
-    rust_target = "aarch64-pc-windows-msvc" if arch == "arm64" else "x86_64-pc-windows-msvc"
-    locks = []
-    for crate in ("opennow-core", "opennow-streamer"):
-        manifest = REPO / "native" / crate / "Cargo.toml"
-        fetch_targets = ["--target", "x86_64-pc-windows-msvc"]
-        if arch == "arm64":
-            fetch_targets += ["--target", rust_target]
-        run("cargo", "fetch", "--locked", *fetch_targets, "--manifest-path", manifest, env=env)
-        locks.append(manifest.with_name("Cargo.lock"))
+    manifests = [REPO / "native" / crate / "Cargo.toml"
+                 for crate in ("opennow-core", "opennow-streamer")]
+    for manifest in manifests:
+        run("cargo", "fetch", "--locked", "--manifest-path", manifest, env=env)
     env["CARGO_NET_OFFLINE"] = "true"
+    for manifest in manifests:
+        run("cargo", "metadata", "--locked", "--format-version", "1",
+            "--manifest-path", manifest, capture=True, env=env)
     args = [
         f"-DQt6_DIR={target.as_posix()}/lib/cmake/Qt6",
         f"-DSDL3_DIR={sdl.as_posix()}/lib/cmake/SDL3",
@@ -349,7 +350,8 @@ def build_app(work, arch):
         if kind == "host":
             require_machine(Path(path), "x64")
     run("cmake", "--build", build, "--target", "opennow-qt", "--parallel", JOBS, env=env)
-    run("git", "diff", "--exit-code", "--", *locks, cwd=REPO)
+    run("git", "diff", "--exit-code", "--",
+        *(manifest.with_name("Cargo.lock") for manifest in manifests), cwd=REPO)
     run("cmake", "--install", build, env=env)
     inspect_payload(payload, arch, target, sdl)
     if arch == "x64":

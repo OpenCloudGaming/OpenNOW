@@ -53,7 +53,8 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         wrapper.touch()
         packages = {
             "Qt6": self.target, "Qt6GuiPrivate": self.target,
-            "Qt6QuickPrivate": self.target, "Qt6QmlTools": self.host, "SDL3": self.sdl,
+            "Qt6QuickPrivate": self.target, "Qt6ShaderTools": self.target,
+            "Qt6QmlTools": self.host, "Qt6ShaderToolsTools": self.host, "SDL3": self.sdl,
         }
         for package, root in packages.items():
             (root / "lib/cmake" / package).mkdir(parents=True)
@@ -67,7 +68,8 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         self.assertEqual(windows.sdk_qtpaths(self.target, "arm64"), wrapper)
         write_cache()
         windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
-        for package, wrong in (("Qt6QmlTools", self.target), ("Qt6QuickPrivate", self.host)):
+        for package, wrong in (("Qt6QmlTools", self.target), ("Qt6QuickPrivate", self.host),
+                               ("Qt6ShaderTools", self.host), ("Qt6ShaderToolsTools", self.target)):
             with self.subTest(package=package):
                 original = packages[package]
                 packages[package] = wrong
