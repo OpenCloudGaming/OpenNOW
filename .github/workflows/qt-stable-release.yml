@@ -144,7 +144,17 @@ jobs:
           Older builds without the production update key (including v1.0.0) require one manual installation to enable verified updates.
           Linux AppImages include embedded update information and .zsync sidecars for external delta-update tools. Make the AppImage executable before launching.
           DEBs bundle Qt and SDL3; install with \`sudo apt install ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.deb\` (use arm64 on ARM systems) to install system dependencies, including pkexec for update authorization.
+          EOF
+          if [[ "$RELEASE_VERSION" == 1.0.7 ]]; then
+            cat >> release-notes.md <<'EOF'
+          v1.0.7 does not include Flatpak bundles because the upstream runtime has not been verified with the required Qt fixes. Existing Flatpak installations do not receive this release; use the AppImage or DEB if you want to install v1.0.7 on Linux.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
           Flatpak bundles are included for x64 and arm64; install with \`flatpak install --user ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.flatpak\` (use arm64 on ARM systems). Flatpak updates are managed externally, not by the in-app updater.
+          EOF
+          fi
+          cat >> release-notes.md <<EOF
 
           Windows ARM64 is cross-built, not runtime-tested by CI. Hardware-specific gameplay acceptance is not implied by CI passing.
           **Known issue: Alliance Partners may not work correctly.**

@@ -426,7 +426,7 @@ class MacOSSigningCommandTest(unittest.TestCase):
 
 
 class MacOSCandidateWorkflowTest(unittest.TestCase):
-    def inventory(self, names):
+    def inventory(self, names, version="1.2.3"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for index, name in enumerate(names):
@@ -436,7 +436,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
             step = WORKFLOW.read_text().split("      - name: Verify complete platform artifact set and produce inventory\n", 1)[1]
             script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          signing_dir=", 1)[0])
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                  env={**os.environ, "RELEASE_VERSION": "1.2.3"}, capture_output=True, text=True)
+                                  env={**os.environ, "RELEASE_VERSION": version}, capture_output=True, text=True)
 
     def names(self):
         names = [f"OpenNOW-Qt-1.2.3-{platform}-{arch}.{extension}"
@@ -467,6 +467,18 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
                         names + ["unexpected.txt"], names + [names[0] + ".manifest.json"]):
             with self.subTest(names=changed):
                 self.assertNotEqual(self.inventory(changed).returncode, 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
+    def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
+        assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
+        native = [name for name in assets if not name.endswith(".flatpak")]
+        result = self.inventory(native, version="1.0.7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
+        for name in native:
+            with self.subTest(missing=name):
+                self.assertNotEqual(self.inventory([asset for asset in native if asset != name],
+                                                   version="1.0.7").returncode, 0)
 
     def test_production_candidate_is_native_protected_and_never_published(self):
         workflow = WORKFLOW.read_text()

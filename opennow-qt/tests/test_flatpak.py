@@ -110,7 +110,7 @@ class FlatpakTests(unittest.TestCase):
                     PREPARE.prepare_manifest(root, version, key)
                 self.assertEqual(list(root.iterdir()), [])
 
-    def test_release_workflows_require_both_flatpak_architectures_before_inventory(self):
+    def test_release_workflows_require_both_flatpak_architectures_except_v107_candidate(self):
         for workflow, dependency, version in (
                 ("qt-build.yml", "metadata", "needs.metadata.outputs.version"),
                 ("qt-release-candidate.yml", "preflight", "inputs.version")):
@@ -126,6 +126,12 @@ class FlatpakTests(unittest.TestCase):
                 inventory = contents.split(inventory_header, 1)[1]
                 self.assertIn(", flatpak]", inventory)
                 self.assertNotIn("continue-on-error", flatpak + inventory)
+                if workflow == "qt-release-candidate.yml":
+                    self.assertIn("if: inputs.version != '1.0.7'", flatpak)
+                    self.assertIn("inputs.version == '1.0.7' && needs.flatpak.result == 'skipped'", inventory)
+                    self.assertIn("inputs.version != '1.0.7' && needs.flatpak.result == 'success'", inventory)
+                    for job in ("preflight", "linux", "windows", "macos"):
+                        self.assertIn(f"needs.{job}.result == 'success'", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)

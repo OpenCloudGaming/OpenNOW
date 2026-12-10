@@ -27,6 +27,8 @@ def assemble(source, destination, version, commit, public_key):
     assets = expected_packages(version, commit, "stable") | {
         f"OpenNOW-Qt-{version}-Darwin-{arch}.zip" for arch in ("x64", "arm64")
     }
+    if version == "1.0.7":
+        assets = {name for name in assets if not name.endswith(".flatpak")}
     expected = assets | {name + ".manifest.json" for name in assets}
     files = {}
     paths = {}

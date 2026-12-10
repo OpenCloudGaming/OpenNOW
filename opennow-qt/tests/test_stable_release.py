@@ -14,22 +14,32 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class StableReleaseTest(unittest.TestCase):
-    def test_generated_release_notes_describe_both_signed_macos_dmgs(self):
+    def release_notes(self, version):
         workflow = (ROOT / ".github/workflows/qt-stable-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
-                env={**os.environ, "RELEASE_VERSION": "1.2.3", "SOURCE_SHA": "a" * 40,
+                env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40,
                      "CANDIDATE_RUN_ID": "123"}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            notes = (Path(directory) / "release-notes.md").read_text()
+            return (Path(directory) / "release-notes.md").read_text()
+
+    def test_generated_release_notes_describe_both_signed_macos_dmgs(self):
+        notes = self.release_notes("1.2.3")
         for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon (arm64)",
                          "Intel (x64)", "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
                          "OpenNOW-Qt-1.2.3-Darwin-x64.dmg"):
             self.assertIn(required, notes)
         self.assertNotIn("Intel macOS is not included", notes)
+
+    def test_v107_notes_explain_native_only_scope_without_flatpak_install_command(self):
+        notes = self.release_notes("1.0.7")
+        self.assertIn("v1.0.7 does not include Flatpak bundles", notes)
+        self.assertIn("use the AppImage or DEB", notes)
+        self.assertNotIn("flatpak install", notes)
+        self.assertIn("flatpak install", self.release_notes("1.2.3"))
 
     def test_stable_version_uses_project_version_without_nightly_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
