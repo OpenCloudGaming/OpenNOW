@@ -272,12 +272,6 @@ set(OPENNOW_STREAMER_FFI_LINK_LIBRARY
 set(OPENNOW_STREAMER_FFI_ARTIFACTS
     "${OPENNOW_STREAMER_FFI_RUNTIME}" "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}")
 list(REMOVE_DUPLICATES OPENNOW_STREAMER_FFI_ARTIFACTS)
-set(OPENNOW_STREAMER_FFI_CARGO_COMMAND build)
-set(OPENNOW_STREAMER_FFI_RUSTC_ARGS)
-if(APPLE)
-    set(OPENNOW_STREAMER_FFI_CARGO_COMMAND rustc)
-    set(OPENNOW_STREAMER_FFI_RUSTC_ARGS -- -C rpath=yes)
-endif()
 file(GLOB_RECURSE OPENNOW_STREAMER_RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*/Cargo.toml")
@@ -285,7 +279,7 @@ add_custom_command(
     OUTPUT ${OPENNOW_STREAMER_FFI_ARTIFACTS}
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
             "CMAKE=${CMAKE_COMMAND}"
-            "${CARGO_EXECUTABLE}" ${OPENNOW_STREAMER_FFI_CARGO_COMMAND}
+            "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
             --target-dir "${OPENNOW_STREAMER_TARGET_DIR}"
             --package opennow-streamer-ffi
@@ -293,11 +287,12 @@ add_custom_command(
             ${OPENNOW_RUST_TARGET_ARGS}
             ${OPENNOW_STREAMER_CARGO_FEATURE_ARGS}
             --release
-            ${OPENNOW_STREAMER_FFI_RUSTC_ARGS}
     DEPENDS
         "${OPENNOW_STREAMER_FEATURE_STAMP}"
+        "${CMAKE_CURRENT_LIST_FILE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/build.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/include/opennow_streamer_ffi.h"
         ${OPENNOW_STREAMER_RUST_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"

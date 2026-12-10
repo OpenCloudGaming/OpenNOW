@@ -143,13 +143,17 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/contract.txt" CONTENT
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("must match the macOS Qt architecture", result.stderr)
 
-    def test_ffi_requests_relocatable_install_name(self):
+    def test_ffi_uses_relative_install_name_without_rust_toolchain_rpath(self):
         result, build = self.configure()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rule = (build / "CMakeFiles/opennow-streamer-ffi-build.dir/build.make").read_text()
-        self.assertIn("cargo rustc", rule)
-        self.assertIn("-- -C rpath=yes", rule)
+        self.assertIn("cargo build", rule)
+        self.assertNotIn("rpath=yes", rule)
         self.assertIn("--target aarch64-apple-darwin", rule)
+        self.assertIn(str(QT_SOURCE / "cmake/NativeRuntime.cmake"), rule)
+        build_script = QT_SOURCE.parent / "native/opennow-streamer/crates/opennow-streamer-ffi/build.rs"
+        self.assertIn(str(build_script), rule)
+        self.assertIn("-install_name,@rpath/libopennow_streamer_ffi.dylib", build_script.read_text())
 
     def test_bundle_explicitly_installs_native_helpers(self):
         result, build = self.configure()
