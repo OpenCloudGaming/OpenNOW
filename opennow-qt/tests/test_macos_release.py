@@ -472,6 +472,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
     def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
         assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
         native = [name for name in assets if not name.endswith(".flatpak")]
+        self.assertEqual(len(native), 14)
         result = self.inventory(native, version="1.0.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
