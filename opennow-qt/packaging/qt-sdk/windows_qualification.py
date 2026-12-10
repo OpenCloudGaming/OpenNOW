@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -23,17 +24,12 @@ FFMPEG_DLLS = {
     "avcodec": "avcodec-61.dll", "avformat": "avformat-61.dll", "avutil": "avutil-59.dll",
     "swresample": "swresample-5.dll", "swscale": "swscale-8.dll",
 }
-SDL = "SDL3-3.2.30"
 NASM = "nasm-2.16.03"
 MAKE = "make-4.4.1-3-x86_64.pkg.tar.zst"
 PINNED = {
     f"{FFMPEG}.tar.xz": (
         f"https://ffmpeg.org/releases/{FFMPEG}.tar.xz",
         "d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f",
-    ),
-    f"{SDL}.tar.gz": (
-        f"https://github.com/libsdl-org/SDL/releases/download/release-3.2.30/{SDL}.tar.gz",
-        "4c3b09330d866dc52eb65b66259a6684ad387252ca8c57901b3a2b534eb42e3d",
     ),
     f"{NASM}-win64.zip": (
         f"https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/{NASM}-win64.zip",
@@ -46,10 +42,9 @@ PINNED = {
 }
 MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 TOOLS = ("moc", "rcc", "qmlcachegen", "qmlimportscanner", "qsb", "windeployqt")
-HOST_PACKAGES = {"Qt6CoreTools", "Qt6DBusTools", "Qt6GuiTools", "Qt6HostInfo",
-                 "Qt6QmlCompilerPlusPrivateTools", "Qt6QmlTools", "Qt6QuickTools",
-                 "Qt6ShaderToolsTools", "Qt6WidgetsTools"}
 JOBS = "4"
+SDK_MANIFEST = ".opennow-qualification-sdk.json"
+SDK_INPUTS = (Path(__file__), Path(stage_source.__file__), stage_source.WAV_PATCH)
 
 
 def run(*args, capture=False, **kwargs):
@@ -61,6 +56,25 @@ def run(*args, capture=False, **kwargs):
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def json_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def hash_tree(root, *, exclude=()):
+    if not root.is_dir() or root.is_symlink() or root.is_junction():
+        raise ValueError(f"Expected a local directory: {root}")
+    files = {}
+    for path in root.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"Unexpected link in SDK inputs or outputs: {path}")
+        relative = path.relative_to(root).as_posix()
+        if path.is_file() and relative not in exclude:
+            files[relative] = digest(path)
+    if not files:
+        raise ValueError(f"No files found in {root}")
+    return files
 
 
 def fetch(cache, name, url):
@@ -85,7 +99,6 @@ def unpack_dependencies(work, cache):
 
 
 def stage(work):
-    work.mkdir()
     cache = work / "downloads"
     cache.mkdir()
     source = f"{stage_source.SOURCE_DIR}.tar.xz"
@@ -140,6 +153,20 @@ def sdk_qtpaths(prefix, arch):
     raise ValueError(f"No qtpaths{suffix} in the selected SDK: {prefix}")
 
 
+def sdk_host_tools(prefix):
+    tools = []
+    for name in TOOLS:
+        for directory in ("bin", "libexec"):
+            tool = prefix / directory / f"{name}.exe"
+            if tool.is_file():
+                require_machine(tool, "x64")
+                tools.append(tool)
+                break
+        else:
+            raise ValueError(f"Missing x64 Qt host tool in {prefix}: {name}")
+    return tools
+
+
 def require_msvc(arch):
     if (os.environ.get("VisualStudioVersion") != "17.0"
             or not os.environ.get("VCToolsVersion", "").startswith("14.44.")
@@ -149,11 +176,63 @@ def require_msvc(arch):
             (("x64", "amd64") if arch == "x64" else ("arm64",))):
         raise ValueError(f"Expected VS 2022 (14.44, SDK 10.0.26100.0), x64 host / {arch} target")
     tool_dir = Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64" / arch
-    for exe in ("cl.exe", "link.exe"):
+    for exe in ("cl.exe", "link.exe", "lib.exe"):
         require_path(Path(shutil.which(exe) or exe), tool_dir / exe)
     print(f"MSVC {os.environ['VCToolsVersion']}, Windows SDK {os.environ['WindowsSDKVersion']}", flush=True)
     run("cmake", "--version")
     return tool_dir
+
+
+def msys_bin():
+    return Path(os.environ["SystemDrive"] + "/msys64/usr/bin")
+
+
+def sdk_toolchain(arch):
+    tool_dir = require_msvc(arch)
+    vc = Path(os.environ["VCToolsInstallDir"])
+    sdk = Path(os.environ["WindowsSdkDir"])
+    sdk_version = os.environ["WindowsSDKVersion"].rstrip("\\/")
+    kit_bin = Path(os.environ["WindowsSdkVerBinPath"]) / "x64"
+    commands = {name: Path(shutil.which(name) or name) for name in ("cmake.exe", "ninja.exe", "git.exe")}
+    for name in ("rc.exe", "mt.exe"):
+        require_path(Path(shutil.which(name) or name), kit_bin / name)
+        commands[name] = kit_bin / name
+    trees = {
+        "msvc-bin": tool_dir,
+        "msvc-include": vc / "include",
+        "msvc-lib": vc / "lib" / arch,
+        "windows-include": sdk / "Include" / sdk_version,
+        "windows-um": sdk / "Lib" / sdk_version / "um" / arch,
+        "windows-ucrt": sdk / "Lib" / sdk_version / "ucrt" / arch,
+    }
+    return {
+        "image": [os.environ.get("ImageOS"), os.environ.get("ImageVersion"), sys.getwindowsversion().build],
+        "python": sys.version,
+        "msvc": os.environ["VCToolsVersion"],
+        "sdk": sdk_version,
+        "commands": {name: digest(path) for name, path in commands.items()},
+        "trees": {name: hashlib.sha256(json_bytes(hash_tree(path))).hexdigest()
+                  for name, path in trees.items()},
+        "msys_packages": run(msys_bin() / "pacman.exe", "-Q", capture=True).splitlines(),
+        "flags": {name: os.environ.get(name) for name in
+                  ("CL", "_CL_", "LINK", "_LINK_", "CFLAGS", "CXXFLAGS", "LDFLAGS", "CMAKE_PREFIX_PATH")},
+    }
+
+
+def sdk_fingerprint(work, arch, host_fingerprint, toolchain):
+    if arch == "arm64":
+        if not host_fingerprint or not re.fullmatch(r"[0-9a-f]{64}", host_fingerprint):
+            raise ValueError("The ARM64 SDK requires the exact x64 host fingerprint")
+    elif host_fingerprint is not None:
+        raise ValueError("The x64 SDK cannot have a host SDK dependency")
+    inputs = {
+        "recipe": {path.name: digest(path) for path in SDK_INPUTS},
+        "prefix": sdk_prefix(work, arch).as_posix(),
+        "target": arch,
+        "host": host_fingerprint,
+        "toolchain": toolchain,
+    }
+    return hashlib.sha256(json_bytes(inputs)).hexdigest()
 
 
 def msvc_cmake_options(tool_dir, languages):
@@ -186,7 +265,7 @@ def build_ffmpeg(work, arch, tool_dir):
     prefix = work / f"ff-{arch}"
     build = work / "ff-build"
     build.mkdir()
-    msys = Path(os.environ["SystemDrive"] + "/msys64/usr/bin/bash.exe")
+    msys = msys_bin() / "bash.exe"
     env = os.environ.copy()
     env.update(MSYSTEM="MSYS", MSYS2_PATH_TYPE="inherit")
     env["PATH"] = str(work / NASM) + os.pathsep + env["PATH"]
@@ -223,11 +302,47 @@ def validate_qtpaths(tool, target):
         require_path(Path(query[f"QT_INSTALL_{key}"]), target / relative)
 
 
-def build_sdk(work, arch):
+def validate_sdk_layout(prefix, arch):
+    qtpaths = sdk_qtpaths(prefix, arch)
+    if arch == "x64":
+        require_machine(qtpaths, "x64")
+        sdk_host_tools(prefix)
+    validate_qtpaths(qtpaths, prefix)
+    for relative in ("bin/Qt6Core.dll", "bin/Qt6Quick.dll", "bin/Qt6Multimedia.dll",
+                     "plugins/platforms/qwindows.dll", "plugins/tls/qschannelbackend.dll",
+                     "plugins/multimedia/ffmpegmediaplugin.dll",
+                     *(f"bin/{dll}" for dll in FFMPEG_DLLS.values())):
+        require_machine(prefix / relative, arch)
+
+
+def seal_sdk(prefix, fingerprint):
+    manifest = prefix / SDK_MANIFEST
+    files = hash_tree(prefix)
+    manifest.write_bytes(json_bytes({"fingerprint": fingerprint, "files": files}))
+    print(f"Sealed SDK: {len(files)} files, "
+          f"{sum((prefix / relative).stat().st_size for relative in files) / 2**20:.1f} MiB installed",
+          flush=True)
+
+
+def validate_restored_sdk(prefix, arch, fingerprint):
+    actual = hash_tree(prefix, exclude=(SDK_MANIFEST,))
+    record = json.loads((prefix / SDK_MANIFEST).read_bytes())
+    if record["fingerprint"] != fingerprint:
+        raise ValueError(f"SDK fingerprint mismatch: {prefix}")
+    if record["files"] != actual:
+        mismatched = sorted(name for name in record["files"].keys() | actual.keys()
+                            if record["files"].get(name) != actual.get(name))
+        raise ValueError(f"SDK inventory mismatch in {prefix}: {mismatched[:10]}")
+    validate_sdk_layout(prefix, arch)
+
+
+def build_sdk(work, arch, fingerprint):
     tool_dir = require_msvc(arch)
     if arch == "arm64":
         host = sdk_prefix(work, "x64")
         validate_qtpaths(sdk_qtpaths(host, "x64"), host)
+    if not (work / "src").exists():
+        stage(work)
     ffmpeg = build_ffmpeg(work, arch, tool_dir)
     prefix = sdk_prefix(work, arch)
     build = work / "qb"
@@ -257,177 +372,49 @@ def build_sdk(work, arch):
     require_msvc_cmake(build, tool_dir, ("C", "CXX"))
     run("cmake", "--build", build, "--parallel", JOBS)
     run("cmake", "--install", build)
-    qtpaths = sdk_qtpaths(prefix, arch)
-    if arch == "x64":
-        require_machine(qtpaths, "x64")
-    validate_qtpaths(qtpaths, prefix)
-    require_machine(prefix / "bin/Qt6Core.dll", arch)
-    require_machine(prefix / "plugins/multimedia/ffmpegmediaplugin.dll", arch)
+    validate_sdk_layout(prefix, arch)
     for dll in FFMPEG_DLLS.values():
         target = prefix / "bin" / dll
         if digest(target) != digest(ffmpeg / "bin" / dll):
             raise ValueError(f"Qt SDK did not deploy pinned FFmpeg: {target}")
     shutil.rmtree(build)
     shutil.rmtree(ffmpeg)
+    (prefix / "bin/syncqt.pdb").unlink(missing_ok=True)
+    seal_sdk(prefix, fingerprint)
 
 
-def check_cache(cache, host, target, sdl, qtpaths):
-    values = {}
-    for line in cache.read_text(encoding="utf-8").splitlines():
-        match = re.fullmatch(r"([^:#/][^:]*):[^=]+=(.*)", line)
-        if match:
-            values[match[1]] = match[2]
-    require_path(Path(values["Qt6_DIR"]), target / "lib/cmake/Qt6")
-    require_path(Path(values["SDL3_DIR"]), sdl / "lib/cmake/SDL3")
-    require_path(Path(values["WINDEPLOYQT_EXECUTABLE"]), host / "bin/windeployqt.exe")
-    if host != target:
-        require_path(Path(values["OPENNOW_TARGET_QTPATHS_EXECUTABLE"]), qtpaths)
-    for name, value in values.items():
-        if re.fullmatch(r"Qt6\w+_DIR", name) and not value.endswith("-NOTFOUND"):
-            package = name.removesuffix("_DIR")
-            root = host if package in HOST_PACKAGES else target
-            require_path(Path(value), root / "lib/cmake" / package)
+def qualification_args():
+    parser = argparse.ArgumentParser(description="Qualify unsigned Windows builds against patched Qt")
+    if os.name != "nt" or pe_machine(Path(sys.executable)) != MACHINES["x64"]:
+        parser.error("Requires a Windows x64 runner and x64 Python")
+    return parser
 
 
-def check_sdk_paths(manifest, host, target):
-    private = set()
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        kind, value = line.split("=", 1)
-        if kind in ("host", "target"):
-            path = Path(value)
-            prefix_path(path, host if kind == "host" else target)
-            if kind == "host":
-                require_machine(path, "x64")
-        elif kind in ("include:GuiPrivate", "include:QuickPrivate"):
-            for include in filter(None, value.split(";")):
-                prefix_path(Path(include), target)
-                private.add(kind)
-        else:
-            raise ValueError(f"Unexpected SDK path kind: {kind}")
-    if private != {"include:GuiPrivate", "include:QuickPrivate"}:
-        raise ValueError(f"Missing concrete private header paths: {private}")
-
-
-def inspect_payload(payload, arch, target, sdl, vc_install):
-    binaries = (REPO / "opennow-qt/packaging/windows-release-binaries.txt").read_text().splitlines()
-    for name in (*binaries, "Qt6Core.dll", "Qt6Quick.dll", "Qt6Multimedia.dll", "SDL3.dll"):
-        require_machine(payload / "bin" / name, arch)
-    runtime = {
-        "plugins/platforms/qwindows.dll": "qwindows.dll",
-        "plugins/tls/qschannelbackend.dll": "qschannelbackend.dll",
-        "plugins/multimedia/ffmpegmediaplugin.dll": "ffmpegmediaplugin.dll",
-        **{f"bin/{dll}": dll for dll in FFMPEG_DLLS.values()},
-    }
-    for relative, name in runtime.items():
-        matches = list(payload.rglob(name))
-        if len(matches) != 1:
-            raise ValueError(f"Expected exactly one deployed {name}; got {matches}")
-        if digest(matches[0]) != digest(target / relative):
-            raise ValueError(f"Deployed {name} is not from the target SDK")
-    if digest(payload / "bin/SDL3.dll") != digest(sdl / "bin/SDL3.dll"):
-        raise ValueError("Deployed SDL3.dll is not from the pinned SDL3 build")
-    if not any(payload.rglob("QtQuick/qmldir")):
-        raise ValueError("QtQuick QML import is missing from the deployment")
-    redists = {f"vc_redist.{arch}.exe", f"vcredist_{arch}.exe"}
-    installers = sorted({path for name in redists for path in payload.rglob(name) if path.is_file()})
-    app_local_crt = payload / "bin/vcruntime140.dll"
-    if not app_local_crt.is_file() and not installers:
-        raise ValueError(f"Missing {arch} Visual C++ runtime DLL or redistributable installer")
-    for installer in installers:
-        sources = (vc_install / "Redist/MSVC").rglob(installer.name)
-        if not any(source.is_file() and digest(source) == digest(installer) for source in sources):
-            raise ValueError(f"{installer} does not match a Visual Studio {arch} redistributable")
-    for file in sorted(payload.rglob("*")):
-        if file.is_file() and file.suffix.lower() in (".dll", ".exe") and file.name not in redists:
-            require_machine(file, arch)
-
-
-def build_app(work, arch):
-    tool_dir = require_msvc(arch)
-    target = sdk_prefix(work, arch)
-    host = sdk_prefix(work, "x64")
-    qtpaths = sdk_qtpaths(target, arch)
-    validate_qtpaths(qtpaths, target)
-    sdl = work / "sdl"
-    build = work / "app"
-    payload = work / "payload"
-    base = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF", "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF"]
-    cross = [] if arch == "x64" else ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64"]
-    run("cmake", "-S", work / SDL, "-B", work / "sb", *base, *cross, *msvc_cmake_options(tool_dir, ("C",)),
-        "-DSDL_SHARED=ON", "-DSDL_STATIC=OFF", "-DSDL_TEST_LIBRARY=OFF",
-        "-DSDL_INSTALL_CMAKEDIR_ROOT=lib/cmake/SDL3",
-        f"-DCMAKE_INSTALL_PREFIX={sdl.as_posix()}")
-    require_msvc_cmake(work / "sb", tool_dir, ("C",))
-    run("cmake", "--build", work / "sb", "--parallel", JOBS)
-    run("cmake", "--install", work / "sb")
-    require_machine(sdl / "bin/SDL3.dll", arch)
-    tools = [next(path for path in (host / "bin" / f"{name}.exe",
-                                    host / "libexec" / f"{name}.exe") if path.is_file())
-             for name in TOOLS]
-    for tool in tools:
-        require_machine(tool, "x64")
-    env = os.environ.copy()
-    require_machine(Path(env["LIBCLANG_PATH"]) / "libclang.dll", "x64")
-    env["PATH"] = os.pathsep.join([*(str(path) for path in dict.fromkeys(tool.parent for tool in tools)),
-                                  env["PATH"]])
-    env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = str(tool_dir.parent / "x64/link.exe")
-    if arch == "arm64":
-        env["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"] = str(tool_dir / "link.exe")
-    manifests = [REPO / "native" / crate / "Cargo.toml"
-                 for crate in ("opennow-core", "opennow-streamer")]
-    for manifest in manifests:
-        run("cargo", "fetch", "--locked", "--manifest-path", manifest, env=env)
-    env["CARGO_NET_OFFLINE"] = "true"
-    for manifest in manifests:
-        run("cargo", "metadata", "--locked", "--format-version", "1",
-            "--manifest-path", manifest, capture=True, env=env)
-    args = [
-        f"-DQt6_DIR={target.as_posix()}/lib/cmake/Qt6",
-        f"-DSDL3_DIR={sdl.as_posix()}/lib/cmake/SDL3",
-        f"-DWINDEPLOYQT_EXECUTABLE={host.as_posix()}/bin/windeployqt.exe",
-        f"-DCMAKE_PROJECT_OpenNOWQt_INCLUDE={Path(__file__).with_name('windows_sdk_check.cmake').as_posix()}",
-        f"-DQUALIFICATION_TARGET={target.as_posix()}",
-        f"-DCMAKE_INSTALL_PREFIX={payload.as_posix()}",
-        f"-DBUILD_TESTING={'ON' if arch == 'x64' else 'OFF'}",
-    ]
-    if arch == "arm64":
-        args += [f"-DQT_HOST_PATH={host.as_posix()}", f"-DQT_HOST_PATH_CMAKE_DIR={host.as_posix()}/lib/cmake",
-                 "-DOPENNOW_RUST_TARGET=aarch64-pc-windows-msvc"]
-    run("cmake", "-S", REPO / "opennow-qt", "-B", build, *base, *cross,
-        *msvc_cmake_options(tool_dir, ("CXX",)), *args, env=env)
-    require_msvc_cmake(build, tool_dir, ("CXX",))
-    check_cache(build / "CMakeCache.txt", host, target, sdl, qtpaths)
-    check_sdk_paths(build / "windows-sdk-paths.txt", host, target)
-    run("cmake", "--build", build, "--target", "opennow-qt", "--parallel", JOBS, env=env)
-    run("git", "diff", "--exit-code", "--",
-        *(manifest.with_name("Cargo.lock") for manifest in manifests), cwd=REPO)
-    run("cmake", "--install", build, env=env)
-    inspect_payload(payload, arch, target, sdl, Path(env["VCINSTALLDIR"]))
-    if arch == "x64":
-        run("ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
-            "-R", "^(qml-account-shortcuts|qml-stream-stats-v2-compact)$")
-    result = ("native x64 build, deployment inspection and two QML smoke tests" if arch == "x64"
-              else "ARM64 cross-build and deployment inspection; no ARM64 binaries executed")
-    print(f"Windows Qt {VERSION}: {result}", flush=True)
-    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-        stream.write(f"- Windows Qt {VERSION}: {result}.\n")
+def work_root():
+    return Path(Path(os.environ["RUNNER_TEMP"]).anchor) / "oq"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Qualify unsigned Windows builds against patched Qt")
-    parser.add_argument("phase", choices=("stage", "sdk", "app"))
+    parser = qualification_args()
+    parser.add_argument("phase", choices=("init", "key", "sdk", "validate"))
     parser.add_argument("arch", nargs="?", choices=MACHINES, default="x64")
+    parser.add_argument("--fingerprint")
+    parser.add_argument("--host-fingerprint")
     args = parser.parse_args()
-    if os.name != "nt" or pe_machine(Path(sys.executable)) != MACHINES["x64"]:
-        parser.error("Requires a Windows x64 runner and x64 Python")
-    work = Path(Path(os.environ["RUNNER_TEMP"]).anchor) / "oq"
-    if args.phase == "stage":
-        stage(work)
+    work = work_root()
+    prefix = sdk_prefix(work, args.arch)
+    if args.phase == "init":
+        work.mkdir()
+    elif args.phase == "key":
+        fingerprint = sdk_fingerprint(work, args.arch, args.host_fingerprint, sdk_toolchain(args.arch))
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            stream.write(f"fingerprint={fingerprint}\npath={prefix.as_posix()}\n")
+    elif not args.fingerprint or not re.fullmatch(r"[0-9a-f]{64}", args.fingerprint):
+        parser.error(f"{args.phase} requires an exact SDK fingerprint")
     elif args.phase == "sdk":
-        build_sdk(work, args.arch)
+        build_sdk(work, args.arch, args.fingerprint)
     else:
-        build_app(work, args.arch)
+        validate_restored_sdk(prefix, args.arch, args.fingerprint)
 
 
 if __name__ == "__main__":

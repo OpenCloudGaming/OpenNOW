@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "qt-sdk"))
 import windows_qualification as windows
+import windows_app_qualification as app
 
 
 def binary(path, arch, content=b""):
@@ -79,6 +80,82 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected .*arm64"):
             windows.require_msvc_cmake(build, tool_dir, ("CXX",))
 
+    def test_exact_sdk_fingerprint_tracks_recipe_path_arch_toolchain_and_host(self):
+        recipe = self.work / "recipe.py"
+        source = self.work / "stage_source.py"
+        wav = self.work / "security.patch"
+        application = self.work / "windows_app_qualification.py"
+        for path in (recipe, source, wav, application):
+            path.write_text("initial")
+        toolchain = {"msvc": "14.44.35207", "cmake": "3.31.6"}
+        with patch.object(windows, "SDK_INPUTS", (recipe, source, wav)):
+            key = windows.sdk_fingerprint(self.work, "x64", None, toolchain)
+            application.write_text("app configure and audit changes")
+            self.assertEqual(key, windows.sdk_fingerprint(self.work, "x64", None, toolchain))
+            for path in (recipe, source, wav):
+                with self.subTest(input=path):
+                    path.write_text("updated")
+                    self.assertNotEqual(key, windows.sdk_fingerprint(self.work, "x64", None, toolchain))
+                    path.write_text("initial")
+            self.assertNotEqual(key, windows.sdk_fingerprint(self.work / "different-root", "x64", None, toolchain))
+            self.assertNotEqual(key, windows.sdk_fingerprint(self.work, "x64", None,
+                                                            {**toolchain, "cmake": "3.31.7"}))
+            arm = windows.sdk_fingerprint(self.work, "arm64", key, toolchain)
+            self.assertNotEqual(key, arm)
+            self.assertNotEqual(arm, windows.sdk_fingerprint(self.work, "arm64", "0" * 64, toolchain))
+            with self.assertRaisesRegex(ValueError, "requires the exact x64 host fingerprint"):
+                windows.sdk_fingerprint(self.work, "arm64", None, toolchain)
+
+    def test_restored_sdk_requires_matching_manifest_and_complete_contents(self):
+        fingerprint = "f" * 64
+        dll = binary(self.target / "bin/Qt6Core.dll", "arm64")
+        cmake = self.target / "Qt6Config.cmake"
+        cmake.write_text("config")
+        windows.seal_sdk(self.target, fingerprint)
+        with patch.object(windows, "validate_sdk_layout") as layout:
+            windows.validate_restored_sdk(self.target, "arm64", fingerprint)
+            layout.assert_called_once_with(self.target, "arm64")
+            layout.reset_mock()
+            with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+                windows.validate_restored_sdk(self.target, "arm64", "0" * 64)
+            dll.write_bytes(dll.read_bytes() + b"modified DLL")
+            with self.assertRaisesRegex(ValueError, "inventory mismatch.*Qt6Core.dll"):
+                windows.validate_restored_sdk(self.target, "arm64", fingerprint)
+            binary(dll, "arm64")
+            cmake.unlink()
+            with self.assertRaisesRegex(ValueError, "inventory mismatch.*Qt6Config.cmake"):
+                windows.validate_restored_sdk(self.target, "arm64", fingerprint)
+            cmake.write_text("config")
+            extra = self.target / "untracked.bin"
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "inventory mismatch.*untracked.bin"):
+                windows.validate_restored_sdk(self.target, "arm64", fingerprint)
+            layout.assert_not_called()
+
+    def test_sdk_layout_checks_x64_tools_and_target_pe_machines(self):
+        for tool in windows.TOOLS:
+            binary(self.host / "bin" / f"{tool}.exe", "x64")
+        binary(self.host / "bin/qtpaths.exe", "x64")
+        wrapper = self.target / "bin/qtpaths.bat"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.touch()
+        for prefix, arch in ((self.host, "x64"), (self.target, "arm64")):
+            for relative in ("bin/Qt6Core.dll", "bin/Qt6Quick.dll", "bin/Qt6Multimedia.dll",
+                             "plugins/platforms/qwindows.dll", "plugins/tls/qschannelbackend.dll",
+                             "plugins/multimedia/ffmpegmediaplugin.dll",
+                             *(f"bin/{dll}" for dll in windows.FFMPEG_DLLS.values())):
+                binary(prefix / relative, arch)
+        with patch.object(windows, "validate_qtpaths") as query:
+            windows.validate_sdk_layout(self.host, "x64")
+            windows.validate_sdk_layout(self.target, "arm64")
+            query.assert_called_with(wrapper, self.target)
+            binary(self.target / "bin/Qt6Quick.dll", "x64")
+            with self.assertRaisesRegex(ValueError, "Qt6Quick.dll.*expected arm64"):
+                windows.validate_sdk_layout(self.target, "arm64")
+            binary(self.host / "bin/moc.exe", "arm64")
+            with self.assertRaisesRegex(ValueError, "moc.exe.*expected x64"):
+                windows.validate_sdk_layout(self.host, "x64")
+
     def test_cmake_cannot_resolve_tools_from_target_or_libraries_from_host(self):
         cache = self.work / "CMakeCache.txt"
         wrapper = self.target / "bin/qtpaths6.bat"
@@ -101,7 +178,7 @@ class WindowsSdkQualificationTests(unittest.TestCase):
 
         self.assertEqual(windows.sdk_qtpaths(self.target, "arm64"), wrapper)
         write_cache()
-        windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
+        app.check_cache(cache, self.host, self.target, self.sdl, wrapper)
         for package, wrong in (("Qt6QmlTools", self.target), ("Qt6QuickPrivate", self.host),
                                ("Qt6ShaderTools", self.host), ("Qt6ShaderToolsTools", self.target)):
             with self.subTest(package=package):
@@ -110,7 +187,7 @@ class WindowsSdkQualificationTests(unittest.TestCase):
                 (wrong / "lib/cmake" / package).mkdir()
                 write_cache()
                 with self.assertRaisesRegex(ValueError, "Expected"):
-                    windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
+                    app.check_cache(cache, self.host, self.target, self.sdl, wrapper)
                 packages[package] = original
 
     def test_sdk_path_manifest_handles_empty_conditional_private_includes(self):
@@ -121,13 +198,13 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         manifest = self.work / "windows-sdk-paths.txt"
         base = f"host={host_tool}\ntarget={target_lib}\ninclude:GuiPrivate={include}\n"
         manifest.write_text(base + f"include:QuickPrivate=\ninclude:QuickPrivate=;{include};\n")
-        windows.check_sdk_paths(manifest, self.host, self.target)
+        app.check_sdk_paths(manifest, self.host, self.target)
         manifest.write_text(base + "include:QuickPrivate=\n")
         with self.assertRaisesRegex(ValueError, "Missing concrete private header paths"):
-            windows.check_sdk_paths(manifest, self.host, self.target)
+            app.check_sdk_paths(manifest, self.host, self.target)
         manifest.write_text(base + f"include:QuickPrivate={self.host}\n")
         with self.assertRaisesRegex(ValueError, "outside the selected prefix"):
-            windows.check_sdk_paths(manifest, self.host, self.target)
+            app.check_sdk_paths(manifest, self.host, self.target)
 
     def test_deployment_rejects_wrong_machine_and_wrong_ffmpeg(self):
         payload = self.work / "payload"
@@ -148,24 +225,24 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         source = binary(vc / "Redist/MSVC/14.44/vc_redist.arm64.exe", "x64")
         redist = binary(payload / "bin/vc_redist.arm64.exe", "x64", b"unrelated executable")
         with self.assertRaisesRegex(ValueError, "does not match a Visual Studio arm64 redistributable"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+            app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         redist.write_bytes(source.read_bytes())
-        windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+        app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         redist.unlink()
         with self.assertRaisesRegex(ValueError, r"Missing arm64 Visual C\+\+ runtime"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+            app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         binary(payload / "bin/vcruntime140.dll", "arm64")
-        windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+        app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         unexpected = binary(payload / "bin/windeployqt.exe", "x64")
         with self.assertRaisesRegex(ValueError, "PE machine"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+            app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         unexpected.unlink()
         dependency = binary(payload / "bin/avcodec-61.dll", "arm64", b"wrong build")
         with self.assertRaisesRegex(ValueError, "not from the target SDK"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+            app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         dependency.unlink()
         with self.assertRaisesRegex(ValueError, "Expected exactly one deployed avcodec"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+            app.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,27 @@ FFmpeg build is for Qt Multimedia only; it does not change the native
 streamer's Windows decode path. FFmpeg uses pinned NASM on x64 and disables
 assembly for MSVC ARM64 cross-compilation, following Qt's Windows provisioning
 approach. The qualification SDK uses Windows Schannel and does not pick up a
-runner Vulkan SDK. No prebuilt Qt SDK is downloaded. The short, fresh `oq`
-directory at the root of the runner's temporary drive is local to each job.
+runner Vulkan SDK. The short, fresh `oq` directory at the root of the runner's
+temporary drive is local to each job.
+
+Only same-repository qualification PR runs restore or save SDK caches. The PR
+number namespaces separate, immutable x64 and ARM64 entries. Both jobs use the
+same x64 key when their observed toolchains match; the ARM64 key also includes
+the exact x64 inputs used for its host tools. On a cold run both jobs may build
+x64 before either saves that entry. Manual dispatches build from pinned sources,
+and production does not consume these caches.
+
+The key hashes the Windows SDK build recipe, source stager and reviewed WAV
+patch, which include the Qt and FFmpeg source pins and build options. It also
+includes the target, absolute install prefix, and observed MSVC, Windows SDK,
+MSYS2, CMake, Ninja, Git, Python and runner details. OpenNOW, SDL, packaging,
+and application audit inputs are separate and do not invalidate the Qt SDK.
+There are no fallback keys: a miss builds from pinned sources, a non-exact
+match fails, and only successful SDK builds are saved. The entry contains only
+the installed Qt prefix with its deployed FFmpeg and SHA-256 inventory, not the
+sources, build tree, app, or debug symbols for `syncqt`. Before using a restore,
+the lane verifies the inventory and fingerprint, then repeats Qt version/path
+and PE checks. An invalid exact hit fails rather than falling back.
 
 OpenNOW's configure checks exact Qt/SDL versions, Qt package directories,
 and paths for imported libraries, private headers and host tools. The ARM64
@@ -31,8 +50,8 @@ app-local CRT. The deployment check matches installer bytes against the
 selected Visual Studio installation and checks PE machine types for the
 app and its libraries. It does not run the redistributable installer.
 
-The workflow emits logs and a qualification summary, not a package or
-artifact. There is no signing, installer creation, publication, or production
+The workflow emits logs and a qualification summary, not a downloadable package
+or artifact. There is no signing, installer creation, publication, or production
 SDK change. This does not establish ARM64 runtime readiness, an older Windows
 runtime floor, hardware decode or playback, live gameplay, or release readiness.
 
