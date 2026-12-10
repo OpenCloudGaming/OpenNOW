@@ -8,7 +8,7 @@ intended source ref. It uses `blacksmith-6vcpu-macos-15` for Apple Silicon
 and `macos-15-intel` for Intel; neither row may cross-compile or use Rosetta.
 
 The workflow checks Xcode 16.4 (`16F6`), SDK 15.5, Python 3.12.10, CMake
-3.31.10, Ninja 1.13.0 and Rust 1.88.0. It records the native compiler, SDK,
+3.31.10, Ninja 1.13.0 and Rust 1.99.0. It records the native compiler, SDK,
 runner OS, source commit and tree, and host `pkg-config` version. It explicitly
 targets **macOS 13.0** for Qt, FFmpeg, SDL and OpenNOW. It builds the
 [checksum-verified staged Qt source](qt-sdk-qualification.md) with SDL3

@@ -44,7 +44,7 @@ done < <(compgen -e)
 
 export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
 export MACOSX_DEPLOYMENT_TARGET=13.0
-export RUSTUP_TOOLCHAIN=1.88.0
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.0}"
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 CC=$(xcrun --sdk macosx --find clang)
 CXX=$(xcrun --sdk macosx --find clang++)
@@ -74,7 +74,7 @@ grep -Ex '1\.13\.0(\.git\.kitware\.jobserver-pipe-1)?' "$evidence/ninja.txt"
 "$pkg_config" --version
 rustc -vV | tee "$evidence/rustc.txt"
 grep -Fx "host: $rust_target" "$evidence/rustc.txt"
-grep -Fx 'release: 1.88.0' "$evidence/rustc.txt"
+grep -Fx "release: $RUSTUP_TOOLCHAIN" "$evidence/rustc.txt"
 cargo --version
 
 inputs="$work/inputs"
