@@ -58,7 +58,7 @@ class WindowsSdkQualificationTests(unittest.TestCase):
     def test_cmake_requires_the_selected_msvc_compiler(self):
         tool_dir = self.work / "VS 2022/bin/Hostx64/arm64"
         cl = binary(tool_dir / "cl.exe", "x64")
-        self.assertEqual(windows.msvc_cmake_options(tool_dir),
+        self.assertEqual(windows.msvc_cmake_options(tool_dir, ("C", "CXX")),
                          [f"-DCMAKE_C_COMPILER={cl.as_posix()}", f"-DCMAKE_CXX_COMPILER={cl.as_posix()}"])
         build = self.work / "build"
         compiler = build / "CMakeFiles/3.31.6/CMakeCXXCompiler.cmake"
@@ -70,6 +70,8 @@ class WindowsSdkQualificationTests(unittest.TestCase):
 
         configure(cl, "MSVC")
         windows.require_msvc_cmake(build, tool_dir, ("CXX",))
+        with self.assertRaisesRegex(ValueError, "Expected one CMake C compiler record"):
+            windows.require_msvc_cmake(build, tool_dir, ("C",))
         configure(cl, "Clang")
         with self.assertRaisesRegex(ValueError, "Expected MSVC"):
             windows.require_msvc_cmake(build, tool_dir, ("CXX",))

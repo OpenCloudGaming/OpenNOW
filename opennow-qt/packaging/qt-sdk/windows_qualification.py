@@ -156,14 +156,17 @@ def require_msvc(arch):
     return tool_dir
 
 
-def msvc_cmake_options(tool_dir):
+def msvc_cmake_options(tool_dir, languages):
     compiler = (tool_dir / "cl.exe").as_posix()
-    return [f"-DCMAKE_{language}_COMPILER={compiler}" for language in ("C", "CXX")]
+    return [f"-DCMAKE_{language}_COMPILER={compiler}" for language in languages]
 
 
 def require_msvc_cmake(build, tool_dir, languages):
     for language in languages:
-        path, = (build / "CMakeFiles").glob(f"*/CMake{language}Compiler.cmake")
+        paths = list((build / "CMakeFiles").glob(f"*/CMake{language}Compiler.cmake"))
+        if len(paths) != 1:
+            raise ValueError(f"Expected one CMake {language} compiler record in {build}: {paths}")
+        path = paths[0]
         settings = path.read_text(encoding="utf-8")
         compiler = re.search(rf'^set\(CMAKE_{language}_COMPILER "([^"]+)"\)$', settings, re.MULTILINE)
         if not compiler or f'set(CMAKE_{language}_COMPILER_ID "MSVC")' not in settings:
@@ -237,7 +240,7 @@ def build_sdk(work, arch):
         "-skip", "qtquicktimeline", "-feature-ffmpeg", "-ffmpeg-dir", ffmpeg.as_posix(),
         "-ffmpeg-deploy", "-no-openssl", "-no-feature-vulkan",
     ]
-    cmake_options = [*msvc_cmake_options(tool_dir), "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
+    cmake_options = [*msvc_cmake_options(tool_dir, ("C", "CXX")), "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
                      "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF"]
     for component in FFMPEG_DLLS:
         cmake_options += [
@@ -322,14 +325,14 @@ def build_app(work, arch):
     sdl = work / "sdl"
     build = work / "app"
     payload = work / "payload"
-    base = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", *msvc_cmake_options(tool_dir),
+    base = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF", "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF"]
     cross = [] if arch == "x64" else ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64"]
-    run("cmake", "-S", work / SDL, "-B", work / "sb", *base, *cross,
+    run("cmake", "-S", work / SDL, "-B", work / "sb", *base, *cross, *msvc_cmake_options(tool_dir, ("C",)),
         "-DSDL_SHARED=ON", "-DSDL_STATIC=OFF", "-DSDL_TEST_LIBRARY=OFF",
         "-DSDL_INSTALL_CMAKEDIR_ROOT=lib/cmake/SDL3",
         f"-DCMAKE_INSTALL_PREFIX={sdl.as_posix()}")
-    require_msvc_cmake(work / "sb", tool_dir, ("C", "CXX"))
+    require_msvc_cmake(work / "sb", tool_dir, ("C",))
     run("cmake", "--build", work / "sb", "--parallel", JOBS)
     run("cmake", "--install", work / "sb")
     require_machine(sdl / "bin/SDL3.dll", arch)
@@ -365,7 +368,8 @@ def build_app(work, arch):
     if arch == "arm64":
         args += [f"-DQT_HOST_PATH={host.as_posix()}", f"-DQT_HOST_PATH_CMAKE_DIR={host.as_posix()}/lib/cmake",
                  "-DOPENNOW_RUST_TARGET=aarch64-pc-windows-msvc"]
-    run("cmake", "-S", REPO / "opennow-qt", "-B", build, *base, *cross, *args, env=env)
+    run("cmake", "-S", REPO / "opennow-qt", "-B", build, *base, *cross,
+        *msvc_cmake_options(tool_dir, ("CXX",)), *args, env=env)
     require_msvc_cmake(build, tool_dir, ("CXX",))
     check_cache(build / "CMakeCache.txt", host, target, sdl, qtpaths)
     for line in (build / "windows-sdk-paths.txt").read_text(encoding="utf-8").splitlines():

@@ -211,11 +211,22 @@ def verify_tree(root, arch, sdk):
     for plugin in ("platforms/libqcocoa.dylib", "imageformats/libqsvg.dylib",
                    "multimedia/libffmpegmediaplugin.dylib"):
         require_image(root, images, plugin_dir / plugin)
-    qml_plugins = [path for path in images if path.is_relative_to(qml_dir)]
-    if not qml_plugins:
-        raise ValueError(f"No QML plugins in {qml_dir}")
-    audit_loads(root, images, main, [path for path in images if path.is_relative_to(plugin_dir)] + qml_plugins)
+    plugins = {path for path in images if path.is_relative_to(plugin_dir)}
+    plugins.update(qml_plugin_images(root, images, qml_dir, plugin_dir))
+    audit_loads(root, images, main, sorted(plugins))
     print(f"Verified {len(images)} native {arch} Mach-O images in {root}")
+
+
+def qml_plugin_images(root, images, qml_dir, plugin_dir):
+    plugins = set()
+    for path in qml_dir.rglob("*.dylib"):
+        image = require_image(root, images, path)
+        if not (image.is_relative_to(qml_dir) or image.is_relative_to(plugin_dir)):
+            raise ValueError(f"QML plugin outside the QML and plugin directories: {path}")
+        plugins.add(image)
+    if not plugins:
+        raise ValueError(f"No QML plugins in {qml_dir}")
+    return plugins
 
 
 def read_cmake_cache(path):

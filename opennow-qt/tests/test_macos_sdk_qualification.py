@@ -89,6 +89,22 @@ class BundleAuditTest(unittest.TestCase):
     def test_resolves_dlopen_plugin_through_inherited_rpath_and_versioned_symlink(self):
         self.assertIn("libavcodec.61.dylib -> Contents/Frameworks/libavcodec.61.1.dylib", self.walk())
 
+    def test_qml_plugins_may_be_local_or_symlinks_to_audited_plugin_images(self):
+        qml = self.root / "Contents/Resources/qml"
+        plugins = self.root / "Contents/PlugIns"
+        local = self.file("Contents/Resources/qml/QtQuick/liblocal.dylib")
+        self.images[local] = self.images[self.plugin]
+        target = self.file("Contents/PlugIns/libquickplugin.dylib")
+        self.images[target] = self.images[self.plugin]
+        link = local.with_name(target.name)
+        link.symlink_to(f"../../../PlugIns/{target.name}")
+        self.assertEqual(audit.qml_plugin_images(self.root, self.images, qml, plugins), {local, target})
+        link.unlink()
+        link = local.with_name(self.util.name)
+        link.symlink_to(f"../../../Frameworks/{self.util.name}")
+        with self.assertRaisesRegex(ValueError, "QML plugin outside"):
+            audit.qml_plugin_images(self.root, self.images, qml, plugins)
+
     def test_rejects_unresolved_load_even_if_frameworks_contains_same_basename(self):
         self.images[self.plugin].loads = ["@loader_path/libavcodec.61.dylib"]
         with self.assertRaisesRegex(ValueError, "unresolved"):
