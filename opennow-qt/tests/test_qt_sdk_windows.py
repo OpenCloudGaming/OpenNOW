@@ -1,0 +1,110 @@
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "qt-sdk"))
+import windows_qualification as windows
+
+
+def binary(path, arch, content=b""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"MZ" + b"\0" * 58 + struct.pack("<I", 64) + b"PE\0\0"
+                     + struct.pack("<H", windows.MACHINES[arch]) + content)
+    return path
+
+
+class WindowsSdkQualificationTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.target = self.work / "qt-arm64"
+        self.host = self.work / "qt-x64"
+        self.sdl = self.work / "sdl"
+
+    def test_qtpaths_must_report_exact_version_and_target_paths(self):
+        dirs = dict(PREFIX=".", BINS="bin", PLUGINS="plugins", QML="qml")
+        for relative in dirs.values():
+            (self.target / relative).mkdir(parents=True, exist_ok=True)
+            (self.host / relative).mkdir(parents=True, exist_ok=True)
+        qtpaths = self.target / "bin/qtpaths.bat"
+        output = "\n".join(f"QT_INSTALL_{key}:{self.target / relative}"
+                           for key, relative in dirs.items())
+        with patch.object(windows, "run", return_value=f"QT_VERSION:6.11.3\n{output}") as run:
+            windows.validate_qtpaths(qtpaths, self.target)
+            run.assert_called_once_with(qtpaths, "-query", capture=True)
+        with patch.object(windows, "run", return_value=f"QT_VERSION:6.11.2\n{output}"):
+            with self.assertRaisesRegex(ValueError, "unexpected Qt version"):
+                windows.validate_qtpaths(qtpaths, self.target)
+        with patch.object(windows, "run", return_value=f"QT_VERSION:6.11.3\n"
+                          + output.replace(str(self.target), str(self.host))):
+            with self.assertRaisesRegex(ValueError, "Expected"):
+                windows.validate_qtpaths(qtpaths, self.target)
+
+    def test_cmake_cannot_resolve_tools_from_target_or_libraries_from_host(self):
+        cache = self.work / "CMakeCache.txt"
+        wrapper = self.target / "bin/qtpaths6.bat"
+        deploy = binary(self.host / "bin/windeployqt.exe", "x64")
+        wrapper.parent.mkdir(parents=True)
+        wrapper.touch()
+        packages = {
+            "Qt6": self.target, "Qt6GuiPrivate": self.target,
+            "Qt6QuickPrivate": self.target, "Qt6QmlTools": self.host, "SDL3": self.sdl,
+        }
+        for package, root in packages.items():
+            (root / "lib/cmake" / package).mkdir(parents=True)
+
+        def write_cache():
+            content = [f"{package}_DIR:PATH={root / 'lib/cmake' / package}"
+                       for package, root in packages.items()]
+            cache.write_text("\n".join([*content, f"WINDEPLOYQT_EXECUTABLE:FILEPATH={deploy}",
+                                       f"OPENNOW_TARGET_QTPATHS_EXECUTABLE:FILEPATH={wrapper}"]))
+
+        self.assertEqual(windows.sdk_qtpaths(self.target, "arm64"), wrapper)
+        write_cache()
+        windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
+        for package, wrong in (("Qt6QmlTools", self.target), ("Qt6QuickPrivate", self.host)):
+            with self.subTest(package=package):
+                original = packages[package]
+                packages[package] = wrong
+                (wrong / "lib/cmake" / package).mkdir()
+                write_cache()
+                with self.assertRaisesRegex(ValueError, "Expected"):
+                    windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
+                packages[package] = original
+
+    def test_deployment_rejects_wrong_machine_and_wrong_ffmpeg(self):
+        payload = self.work / "payload"
+        binaries = (windows.REPO / "opennow-qt/packaging/windows-release-binaries.txt").read_text()
+        for name in (*binaries.splitlines(), "Qt6Core.dll", "Qt6Quick.dll", "Qt6Multimedia.dll",
+                     "SDL3.dll"):
+            binary(payload / "bin" / name, "arm64")
+        binary(self.sdl / "bin/SDL3.dll", "arm64")
+        for relative in ("plugins/platforms/qwindows.dll", "plugins/tls/qschannelbackend.dll",
+                         "plugins/multimedia/ffmpegmediaplugin.dll",
+                         *(f"bin/{name}" for name in windows.FFMPEG_DLLS.values())):
+            binary(self.target / relative, "arm64")
+            binary(payload / relative, "arm64")
+        qml = payload / "qml/QtQuick/qmldir"
+        qml.parent.mkdir(parents=True)
+        qml.touch()
+        binary(payload / "bin/vc_redist.arm64.exe", "x64")
+        windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        unexpected = binary(payload / "bin/windeployqt.exe", "x64")
+        with self.assertRaisesRegex(ValueError, "PE machine"):
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        unexpected.unlink()
+        dependency = binary(payload / "bin/avcodec-61.dll", "arm64", b"wrong build")
+        with self.assertRaisesRegex(ValueError, "not from the target SDK"):
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        dependency.unlink()
+        with self.assertRaisesRegex(ValueError, "Expected exactly one deployed avcodec"):
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,73 @@
+name: Windows patched Qt 6.11.3 qualification (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: Also cross-build and inspect Windows ARM64 (no ARM64 execution)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: ${{ matrix.arch == 'x64' && 'Native Windows x64' || 'Windows ARM64 cross-build on x64' }}
+    runs-on: windows-2022
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arm64 && '["x64","arm64"]' || '["x64"]') }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.0
+      CARGO_BUILD_JOBS: 4
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          vsversion: '2022'
+          toolset: '14.44'
+          sdk: '10.0.26100.0'
+          arch: amd64
+      - name: Install native test prerequisites
+        if: matrix.arch == 'x64'
+        run: .github/scripts/ensure-windows-media-foundation.ps1
+      - name: Set up Rust and libclang
+        run: |
+          $target = if ($env:TARGET_ARCH -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .github/scripts/ensure-windows-llvm.ps1
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+      - name: Stage reviewed inputs and build the native x64 SDK
+        run: |
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py sdk x64
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        if: matrix.arch == 'arm64'
+        with:
+          vsversion: '2022'
+          toolset: '14.44'
+          sdk: '10.0.26100.0'
+          arch: amd64_arm64
+      - name: Cross-build the ARM64 SDK using patched x64 host tools
+        if: matrix.arch == 'arm64'
+        run: python opennow-qt/packaging/qt-sdk/windows_qualification.py sdk arm64
+      - name: Build OpenNOW and validate the unsigned local deployment
+        run: python opennow-qt/packaging/qt-sdk/windows_qualification.py app $env:TARGET_ARCH
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}

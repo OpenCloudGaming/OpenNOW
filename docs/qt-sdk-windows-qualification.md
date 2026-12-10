@@ -1,0 +1,40 @@
+# Unsigned Windows Qt 6.11.3 qualification
+
+The Windows SDK qualification workflow is independent of the production
+Windows jobs. It uses a Windows Server 2022 x64 runner, the Visual Studio 2022
+14.44 toolset and Windows SDK 10.0.26100.0. The default job builds patched Qt
+and OpenNOW natively for x64, inspects a local CMake installation, and runs two
+x64 offscreen QML smoke tests from the build tree. The optional `arm64` input
+adds an independent job that builds the same patched x64 SDK as its host
+toolchain and cross-compiles the ARM64 Qt SDK and OpenNOW. It checks the ARM64
+deployment from x64 and never runs the ARM64 application, tests, or tools.
+
+Both jobs use the [reviewed Qt source stager](qt-sdk-qualification.md) and
+SHA-256-pinned source archives for SDL 3.2.30 and shared FFmpeg 7.1.6. That
+FFmpeg build is for Qt Multimedia only; it does not change the native
+streamer's Windows decode path. FFmpeg uses pinned NASM on x64 and disables
+assembly for MSVC ARM64 cross-compilation, following Qt's Windows provisioning
+approach. The qualification SDK uses Windows Schannel and does not pick up a
+runner Vulkan SDK. No prebuilt Qt SDK is downloaded. The short, fresh `oq`
+directory at the root of the runner's temporary drive is local to each job.
+
+OpenNOW's configure checks exact Qt/SDL versions, Qt package directories,
+and paths for imported libraries, private headers and host tools. The ARM64
+job queries the target SDK using its generated `qtpaths` batch wrapper, which
+invokes x64 `qtpaths` with the ARM64 SDK's configuration. Both jobs exercise
+the existing deployment logic and check for the app and Rust binaries, Qt
+plugins and QML imports, and matching SDL and Qt Multimedia FFmpeg binaries.
+The deployment check reads PE headers; it does not run the bundled Visual C++
+redistributable bootstrapper.
+
+The workflow emits logs and a qualification summary, not a package or
+artifact. There is no signing, installer creation, publication, or production
+SDK change. This does not establish ARM64 runtime readiness, an older Windows
+runtime floor, hardware decode or playback, live gameplay, or release readiness.
+
+Linux-side contract checks:
+
+```sh
+actionlint .github/workflows/qt-sdk-windows-qualification.yml
+python3 -m unittest discover -s opennow-qt/tests -p 'test_qt_sdk*.py'
+```
