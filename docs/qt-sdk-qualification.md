@@ -56,6 +56,11 @@ run cancels its older job for the same PR and target. Once the
 workflows are on `main`, they can also be dispatched manually on the intended
 branch or tag. No result from a different tree qualifies the release source.
 
+PR retries reuse only exact, verified installed SDKs for that PR. Cache misses
+build from the pinned sources and save the verified SDK before app and package
+checks run. Each attempt still builds and tests OpenNOW on that attempt's
+source. Manual dispatch and production do not consume these PR caches.
+
 ## Qualification gates
 
 The Linux x86_64 proof used Ubuntu 24.04, GCC, SDL 3.2.30 and a shared

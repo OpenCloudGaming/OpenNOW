@@ -68,10 +68,13 @@ jobs:
         run: |
           work="$RUNNER_TEMP/opennow-qt-sdk-qualification"
           bash .github/scripts/qualify-macos-qt-sdk.sh "$work" init
-          printf 'key=%s\n' "$(cat "$work/evidence/sdk-key.txt")" >> "$GITHUB_OUTPUT"
+          printf 'key=%s-pr-%s\n' "$(cat "$work/evidence/sdk-key.txt")" "$PR_NUMBER" >> "$GITHUB_OUTPUT"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
 
       - name: Look up the exact qualification SDK
         id: sdk-lookup
+        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
@@ -95,7 +98,7 @@ jobs:
           bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification" sdk "${SDK_CACHE_HIT:-false}"
 
       - name: Save the verified qualification SDK
-        if: steps.sdk-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'pull_request' && steps.sdk-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache

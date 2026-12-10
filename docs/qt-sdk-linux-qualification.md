@@ -41,7 +41,8 @@ rebuilding; remove that specific Actions cache entry before retrying.
 Saving before OpenNOW configure/build/smoke means a failed application
 audit does not discard the verified SDK. The key is scoped to the current
 ref, so labeling or rerunning the same PR can reuse its merge-ref cache
-when the SDK identity is unchanged. Production workflows do not read it.
+when the SDK identity is unchanged. Manual dispatch builds from source,
+and production workflows do not read the cache.
 
 The cold build retains the proven four-job limit on the 8-vCPU runner;
 no peak-memory measurements justify raising Qt's compiler concurrency.

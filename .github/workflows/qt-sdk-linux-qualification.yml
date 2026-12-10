@@ -64,6 +64,7 @@ jobs:
           echo "key=opennow-qt-qualification-linux-arm64-v1-$scope-$identity" >> "$GITHUB_OUTPUT"
       - name: Restore exact Linux ARM64 qualification SDK
         id: sdk-cache
+        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.sdk.outputs.root }}/sdk
@@ -91,7 +92,7 @@ jobs:
           QUALIFICATION_ROOT: ${{ steps.sdk.outputs.root }}
         run: bash .github/scripts/qualify-linux-arm64-qt-sdk.sh verify-sdk "$QUALIFICATION_ROOT"
       - name: Save verified Linux ARM64 qualification SDK
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'pull_request' && steps.sdk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.sdk.outputs.root }}/sdk

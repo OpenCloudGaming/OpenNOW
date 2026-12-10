@@ -35,7 +35,8 @@ the checksum-pinned SDK build/staging recipes and patch. OpenNOW code and
 qualification audits are not key inputs. GitHub's ordinary cache ref
 scoping applies: a same-repository PR can reuse its own prior qualification
 cache on another labeled run; cache entries written for a PR merge ref are
-not shared with other PRs. There is no prefix restore, system SDK fallback,
+not shared with other PRs. Manual dispatch builds from source. There is no
+prefix restore, system SDK fallback,
 or production/other-platform consumer. The local command above always
 builds from source.
 
