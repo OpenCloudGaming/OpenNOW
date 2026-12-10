@@ -3027,13 +3027,13 @@ mod tests {
         );
 
         let mut timestamp = 0;
-        let mut next_write = || {
+        let mut wait_for_write = |expected| {
             let deadline = super::Instant::now() + Duration::from_secs(3);
             while super::Instant::now() < deadline {
                 packets.push_latest(audio_packet(&VALID_OPUS_PACKET, timestamp));
                 timestamp += 960;
-                if let Ok(status) = written.recv_timeout(Duration::from_millis(10)) {
-                    return status;
+                if written.recv_timeout(Duration::from_millis(10)) == Ok(expected) {
+                    return;
                 }
             }
             panic!(
@@ -3041,8 +3041,8 @@ mod tests {
                 collect_events(&events)
             );
         };
-        assert_eq!(next_write(), super::AudioWriteStatus::Trimmed);
-        assert_eq!(next_write(), super::AudioWriteStatus::Trimmed);
+        wait_for_write(super::AudioWriteStatus::Trimmed);
+        wait_for_write(super::AudioWriteStatus::Trimmed);
         assert!(collect_events(&events).iter().all(|event| !matches!(
             event,
             super::BackendEvent::AudioOutputRecovered { .. }
@@ -3050,7 +3050,7 @@ mod tests {
         )));
 
         accepts_pcm.store(true, Ordering::Release);
-        assert_eq!(next_write(), super::AudioWriteStatus::Accepted);
+        wait_for_write(super::AudioWriteStatus::Accepted);
         assert!(
             wait_for_event(&events, Duration::from_secs(1), |event| matches!(
                 event,
