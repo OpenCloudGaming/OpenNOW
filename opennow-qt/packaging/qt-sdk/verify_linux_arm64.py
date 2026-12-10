@@ -11,6 +11,27 @@ QT_FFMPEG_SONAMES = {
 }
 FFMPEG_LIBRARY = re.compile(r"lib(?:avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale|postproc)\.so(?:\.|$)")
 HOST_LIBDIRS = (Path("/usr/lib"), Path("/lib"))
+REQUIRED_QT_PACKAGES = (
+    "Qt6", "Qt6Core", "Qt6Gui", "Qt6GuiPrivate", "Qt6Network", "Qt6Multimedia",
+    "Qt6Qml", "Qt6Quick", "Qt6QuickPrivate", "Qt6QuickControls2", "Qt6ShaderTools", "Qt6Test",
+)
+
+
+def verify_cache(cache, qt, sdl):
+    required = {f"{name}_DIR" for name in (*REQUIRED_QT_PACKAGES, "SDL3")}
+    found = set()
+    for key, value in re.findall(r"^((?:Qt6\w*|SDL3)_DIR):[^=]+=(.*)$",
+                                 cache.read_text(encoding="utf-8"), re.MULTILINE):
+        if key not in required and value == f"{key}-NOTFOUND":
+            continue
+        prefix = sdl if key == "SDL3_DIR" else qt
+        expected = prefix / "lib/cmake" / key.removesuffix("_DIR")
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir() or path.resolve() != expected:
+            raise ValueError(f"Unexpected package source: {key}={value}")
+        found.add(key)
+    if missing := required - found:
+        raise ValueError(f"Missing required CMake packages: {', '.join(sorted(missing))}")
 
 
 def output(*command):
@@ -136,13 +157,24 @@ def verify(app, qt, sdl, platform_plugins):
     print("Qt Multimedia resolves all five FFmpeg 7.1 SONAMEs from the Qt SDK; the streamer does not link them")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description="Verify the native Noble ARM64 qualification link closure")
-    for argument in ("app", "qt", "sdl", "platform_plugins"):
-        parser.add_argument(argument, type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command, arguments in (("cache", ("cache", "qt", "sdl")),
+                               ("installed", ("app", "qt", "sdl", "platform_plugins"))):
+        subparser = commands.add_parser(command)
+        for argument in arguments:
+            subparser.add_argument(argument, type=Path)
     args = parser.parse_args()
     try:
-        verify(args.app.resolve(), args.qt.resolve(), args.sdl.resolve(),
-               args.platform_plugins.read_text().strip().split(";"))
+        if args.command == "cache":
+            verify_cache(args.cache, args.qt.resolve(), args.sdl.resolve())
+        else:
+            verify(args.app.resolve(), args.qt.resolve(), args.sdl.resolve(),
+                   args.platform_plugins.read_text().strip().split(";"))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,7 @@ sdl="$root/sdl"
 ffmpeg="$root/qt-ffmpeg"
 qt="$root/qt"
 app="$root/app"
+audit="$repo/opennow-qt/packaging/qt-sdk/verify_linux_arm64.py"
 jobs=4
 cpus="$(python3 -c 'import os, sys; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(sys.argv[1])])))' "$jobs")"
 mkdir "$inputs" "$root/qt-build"
@@ -100,13 +101,7 @@ cmake -G Ninja -S "$repo/opennow-qt" -B "$root/app-build" \
   "-DCMAKE_PREFIX_PATH=$qt;$sdl" "-DQt6_DIR=$qt/lib/cmake/Qt6" "-DSDL3_DIR=$sdl/lib/cmake/SDL3" \
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF \
   -DBUILD_TESTING=OFF -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY=
-grep -E '^(Qt6[A-Za-z0-9]*|SDL3)_DIR:[^=]+=' "$root/app-build/CMakeCache.txt" |
-  while IFS='=' read -r key path; do
-    case "$key" in
-      Qt6*) [[ "$path/" == "$qt/lib/cmake/"* ]] ;;
-      SDL3*) [[ "$path" == "$sdl/lib/cmake/SDL3" ]] ;;
-    esac || { echo "Unexpected package source: $key=$path" >&2; exit 1; }
-  done
+python3 "$audit" cache "$root/app-build/CMakeCache.txt" "$qt" "$sdl"
 OPENNOW_FFMPEG_ARCHIVE="$inputs/ffmpeg-9.0.3.tar.xz" CARGO_BUILD_JOBS=2 \
   taskset --cpu-list "$cpus" cmake --build "$root/app-build" --parallel "$jobs"
 cmake --install "$root/app-build"
@@ -119,7 +114,7 @@ runtime=(
   QT_QPA_PLATFORM=offscreen QT_MEDIA_BACKEND=ffmpeg QT_QUICK_BACKEND=software
   SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
 )
-"${runtime[@]}" python3 "$repo/opennow-qt/packaging/qt-sdk/verify_linux_arm64.py" \
+"${runtime[@]}" python3 "$audit" installed \
   "$app" "$qt" "$sdl" "$root/platform-plugins.txt"
 "${runtime[@]}" python3 "$repo/opennow-qt/packaging/verify_linux_package.py" "$app/bin" --libdir lib
 "${runtime[@]}" timeout --kill-after=10s 90s "$app/bin/opennow-qt" \

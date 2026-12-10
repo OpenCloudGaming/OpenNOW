@@ -39,6 +39,38 @@ class LinuxArm64QualificationTests(unittest.TestCase):
         self.assertEqual(glibc, (2, 39))
         self.assertEqual(libraries, {"libQt6Core.so.6": self.qt_lib})
 
+    def test_cache_allows_absent_optional_qt_package_but_requires_in_sdk_paths(self):
+        cache = self.root / "CMakeCache.txt"
+        entries = {}
+        for name in (*verify_linux_arm64.REQUIRED_QT_PACKAGES, "SDL3"):
+            prefix = self.sdl if name == "SDL3" else self.qt
+            path = prefix / "lib/cmake" / name
+            path.mkdir(parents=True)
+            entries[f"{name}_DIR"] = str(path)
+        optional = "Qt6QmlCompilerPlusPrivateTools_DIR"
+        entries[optional] = f"{optional}-NOTFOUND"
+
+        def verify():
+            cache.write_text("\n".join(f"{key}:PATH={value}" for key, value in entries.items()))
+            verify_linux_arm64.verify_cache(cache, self.qt, self.sdl)
+
+        verify()
+        entries[optional] = str(self.sdl / "lib/cmake/SDL3")
+        with self.assertRaisesRegex(ValueError, "Unexpected package source"):
+            verify()
+        del entries[optional]
+        gui = self.qt / "lib/cmake/Qt6GuiPrivate"
+        gui.rmdir()
+        gui.symlink_to(self.sdl / "lib/cmake/SDL3", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Unexpected package source"):
+            verify()
+        entries["Qt6GuiPrivate_DIR"] = "Qt6GuiPrivate_DIR-NOTFOUND"
+        with self.assertRaisesRegex(ValueError, "Unexpected package source"):
+            verify()
+        del entries["Qt6GuiPrivate_DIR"]
+        with self.assertRaisesRegex(ValueError, "Missing required CMake packages: Qt6GuiPrivate_DIR"):
+            verify()
+
     def test_rejects_newer_glibc_and_non_arm64_objects(self):
         with self.assertRaisesRegex(ValueError, "GLIBC_2.40"):
             self.verify_elf("AArch64", ["2.9", "2.40"])
