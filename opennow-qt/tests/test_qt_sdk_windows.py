@@ -144,8 +144,12 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         qml = payload / "qml/QtQuick/qmldir"
         qml.parent.mkdir(parents=True)
         qml.touch()
+        redist = binary(payload / "bin/vc_redist.arm64.exe", "x64")
+        windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        redist.unlink()
+        with self.assertRaisesRegex(ValueError, r"Missing arm64 Visual C\+\+ runtime"):
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
         binary(payload / "bin/vcruntime140.dll", "arm64")
-        binary(payload / "bin/vc_redist.arm64.exe", "x64")
         windows.inspect_payload(payload, "arm64", self.target, self.sdl)
         unexpected = binary(payload / "bin/windeployqt.exe", "x64")
         with self.assertRaisesRegex(ValueError, "PE machine"):

@@ -328,8 +328,12 @@ def inspect_payload(payload, arch, target, sdl):
         raise ValueError("Deployed SDL3.dll is not from the pinned SDL3 build")
     if not any(payload.rglob("QtQuick/qmldir")):
         raise ValueError("QtQuick QML import is missing from the deployment")
-    require_machine(payload / "bin/vcruntime140.dll", arch)
     redists = {f"vc_redist.{arch}.exe", f"vcredist_{arch}.exe"}
+    app_local_crt = payload / "bin/vcruntime140.dll"
+    if not app_local_crt.is_file() and not any(
+        path.is_file() for name in redists for path in payload.rglob(name)
+    ):
+        raise ValueError(f"Missing {arch} Visual C++ runtime DLL or redistributable installer")
     for file in sorted(payload.rglob("*")):
         if file.is_file() and file.suffix.lower() in (".dll", ".exe") and file.name not in redists:
             require_machine(file, arch)

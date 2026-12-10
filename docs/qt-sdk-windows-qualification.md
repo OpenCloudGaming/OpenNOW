@@ -25,9 +25,10 @@ and paths for imported libraries, private headers and host tools. The ARM64
 job queries the target SDK using its generated `qtpaths` batch wrapper, which
 invokes x64 `qtpaths` with the ARM64 SDK's configuration. Both jobs exercise
 the existing deployment logic and check for the app and Rust binaries, Qt
-plugins and QML imports, and matching SDL, Visual C++ runtime DLLs and Qt
-Multimedia FFmpeg binaries. The deployment check reads PE headers; it does not
-run any Visual C++ redistributable bootstrapper.
+plugins and QML imports, matching SDL and Qt Multimedia FFmpeg binaries,
+and either a target-specific Visual C++ redistributable installer or an
+app-local CRT. The deployment check reads PE headers; it does not run the
+redistributable installer.
 
 The workflow emits logs and a qualification summary, not a package or
 artifact. There is no signing, installer creation, publication, or production
