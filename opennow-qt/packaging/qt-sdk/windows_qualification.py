@@ -308,7 +308,7 @@ def check_sdk_paths(manifest, host, target):
         raise ValueError(f"Missing concrete private header paths: {private}")
 
 
-def inspect_payload(payload, arch, target, sdl):
+def inspect_payload(payload, arch, target, sdl, vc_install):
     binaries = (REPO / "opennow-qt/packaging/windows-release-binaries.txt").read_text().splitlines()
     for name in (*binaries, "Qt6Core.dll", "Qt6Quick.dll", "Qt6Multimedia.dll", "SDL3.dll"):
         require_machine(payload / "bin" / name, arch)
@@ -329,11 +329,14 @@ def inspect_payload(payload, arch, target, sdl):
     if not any(payload.rglob("QtQuick/qmldir")):
         raise ValueError("QtQuick QML import is missing from the deployment")
     redists = {f"vc_redist.{arch}.exe", f"vcredist_{arch}.exe"}
+    installers = sorted({path for name in redists for path in payload.rglob(name) if path.is_file()})
     app_local_crt = payload / "bin/vcruntime140.dll"
-    if not app_local_crt.is_file() and not any(
-        path.is_file() for name in redists for path in payload.rglob(name)
-    ):
+    if not app_local_crt.is_file() and not installers:
         raise ValueError(f"Missing {arch} Visual C++ runtime DLL or redistributable installer")
+    for installer in installers:
+        sources = (vc_install / "Redist/MSVC").rglob(installer.name)
+        if not any(source.is_file() and digest(source) == digest(installer) for source in sources):
+            raise ValueError(f"{installer} does not match a Visual Studio {arch} redistributable")
     for file in sorted(payload.rglob("*")):
         if file.is_file() and file.suffix.lower() in (".dll", ".exe") and file.name not in redists:
             require_machine(file, arch)
@@ -400,7 +403,7 @@ def build_app(work, arch):
     run("git", "diff", "--exit-code", "--",
         *(manifest.with_name("Cargo.lock") for manifest in manifests), cwd=REPO)
     run("cmake", "--install", build, env=env)
-    inspect_payload(payload, arch, target, sdl)
+    inspect_payload(payload, arch, target, sdl, Path(env["VCINSTALLDIR"]))
     if arch == "x64":
         run("ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
             "-R", "^(qml-account-shortcuts|qml-stream-stats-v2-compact)$")

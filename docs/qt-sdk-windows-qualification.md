@@ -27,8 +27,9 @@ invokes x64 `qtpaths` with the ARM64 SDK's configuration. Both jobs exercise
 the existing deployment logic and check for the app and Rust binaries, Qt
 plugins and QML imports, matching SDL and Qt Multimedia FFmpeg binaries,
 and either a target-specific Visual C++ redistributable installer or an
-app-local CRT. The deployment check reads PE headers; it does not run the
-redistributable installer.
+app-local CRT. The deployment check matches installer bytes against the
+selected Visual Studio installation and checks PE machine types for the
+app and its libraries. It does not run the redistributable installer.
 
 The workflow emits logs and a qualification summary, not a package or
 artifact. There is no signing, installer creation, publication, or production

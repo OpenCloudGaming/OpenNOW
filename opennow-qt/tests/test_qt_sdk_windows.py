@@ -144,23 +144,28 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         qml = payload / "qml/QtQuick/qmldir"
         qml.parent.mkdir(parents=True)
         qml.touch()
-        redist = binary(payload / "bin/vc_redist.arm64.exe", "x64")
-        windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        vc = self.work / "VC"
+        source = binary(vc / "Redist/MSVC/14.44/vc_redist.arm64.exe", "x64")
+        redist = binary(payload / "bin/vc_redist.arm64.exe", "x64", b"unrelated executable")
+        with self.assertRaisesRegex(ValueError, "does not match a Visual Studio arm64 redistributable"):
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
+        redist.write_bytes(source.read_bytes())
+        windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         redist.unlink()
         with self.assertRaisesRegex(ValueError, r"Missing arm64 Visual C\+\+ runtime"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         binary(payload / "bin/vcruntime140.dll", "arm64")
-        windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+        windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         unexpected = binary(payload / "bin/windeployqt.exe", "x64")
         with self.assertRaisesRegex(ValueError, "PE machine"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         unexpected.unlink()
         dependency = binary(payload / "bin/avcodec-61.dll", "arm64", b"wrong build")
         with self.assertRaisesRegex(ValueError, "not from the target SDK"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
         dependency.unlink()
         with self.assertRaisesRegex(ValueError, "Expected exactly one deployed avcodec"):
-            windows.inspect_payload(payload, "arm64", self.target, self.sdl)
+            windows.inspect_payload(payload, "arm64", self.target, self.sdl, vc)
 
 
 if __name__ == "__main__":
