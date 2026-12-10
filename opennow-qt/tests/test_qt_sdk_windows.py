@@ -55,6 +55,28 @@ class WindowsSdkQualificationTests(unittest.TestCase):
                           "../ffmpeg-7.1.6/configure", "--prefix=/d/qualification outputs/ff-x64",
                           "&&", "../usr/bin/make.exe", "-j4", "install"])
 
+    def test_cmake_requires_the_selected_msvc_compiler(self):
+        tool_dir = self.work / "VS 2022/bin/Hostx64/arm64"
+        cl = binary(tool_dir / "cl.exe", "x64")
+        self.assertEqual(windows.msvc_cmake_options(tool_dir),
+                         [f"-DCMAKE_C_COMPILER={cl.as_posix()}", f"-DCMAKE_CXX_COMPILER={cl.as_posix()}"])
+        build = self.work / "build"
+        compiler = build / "CMakeFiles/3.31.6/CMakeCXXCompiler.cmake"
+        compiler.parent.mkdir(parents=True)
+
+        def configure(path, compiler_id):
+            compiler.write_text(f'set(CMAKE_CXX_COMPILER "{path}")\n'
+                                f'set(CMAKE_CXX_COMPILER_ID "{compiler_id}")\n')
+
+        configure(cl, "MSVC")
+        windows.require_msvc_cmake(build, tool_dir, ("CXX",))
+        configure(cl, "Clang")
+        with self.assertRaisesRegex(ValueError, "Expected MSVC"):
+            windows.require_msvc_cmake(build, tool_dir, ("CXX",))
+        configure(binary(self.work / "x64/cl.exe", "x64"), "MSVC")
+        with self.assertRaisesRegex(ValueError, "Expected .*arm64"):
+            windows.require_msvc_cmake(build, tool_dir, ("CXX",))
+
     def test_cmake_cannot_resolve_tools_from_target_or_libraries_from_host(self):
         cache = self.work / "CMakeCache.txt"
         wrapper = self.target / "bin/qtpaths6.bat"
