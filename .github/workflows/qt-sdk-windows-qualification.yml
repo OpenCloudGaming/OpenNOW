@@ -1,0 +1,141 @@
+name: Windows patched Qt 6.11.3 qualification (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: Also cross-build and inspect Windows ARM64 (no ARM64 execution)
+        type: boolean
+        default: false
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/workflows/qt-sdk-windows-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'Windows') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-windows-qualification-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    name: ${{ matrix.arch == 'x64' && 'Native Windows x64' || 'Windows ARM64 cross-build on x64' }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON((github.event_name == 'pull_request' || inputs.arm64) && '["x64","arm64"]' || '["x64"]') }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.0
+      CARGO_BUILD_JOBS: 4
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          vsversion: '2022'
+          toolset: '14.44'
+          sdk: '10.0.26100.0'
+          arch: amd64
+      - name: Initialize the local workspace and fingerprint the x64 SDK inputs
+        id: x64
+        run: |
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py key x64
+      - name: Restore the exact x64 SDK for this PR
+        if: github.event_name == 'pull_request'
+        id: x64_cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ steps.x64.outputs.path }}
+          key: opennow-qual-windows-pr-${{ github.event.pull_request.number }}-x64-${{ steps.x64.outputs.fingerprint }}
+      - name: Verify the restored x64 SDK
+        if: steps.x64_cache.outputs.cache-hit == 'true'
+        run: python opennow-qt/packaging/qt-sdk/windows_qualification.py validate x64 --fingerprint $env:SDK_FINGERPRINT
+        env:
+          SDK_FINGERPRINT: ${{ steps.x64.outputs.fingerprint }}
+      - name: Build and seal the x64 SDK on a cold cache
+        if: steps.x64_cache.outputs.cache-hit != 'true'
+        run: |
+          if ($env:CACHE_HIT) { throw 'Refusing a non-exact x64 SDK cache match' }
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py sdk x64 --fingerprint $env:SDK_FINGERPRINT
+        env:
+          CACHE_HIT: ${{ steps.x64_cache.outputs.cache-hit }}
+          SDK_FINGERPRINT: ${{ steps.x64.outputs.fingerprint }}
+      - name: Save the sealed x64 SDK for this PR
+        if: github.event_name == 'pull_request' && steps.x64_cache.outputs.cache-hit == ''
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ steps.x64.outputs.path }}
+          key: ${{ steps.x64_cache.outputs.cache-primary-key }}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: matrix.arch == 'arm64'
+        with:
+          vsversion: '2022'
+          toolset: '14.44'
+          sdk: '10.0.26100.0'
+          arch: amd64_arm64
+      - name: Fingerprint the ARM64 SDK inputs and x64 host dependency
+        if: matrix.arch == 'arm64'
+        id: arm64
+        run: python opennow-qt/packaging/qt-sdk/windows_qualification.py key arm64 --host-fingerprint $env:HOST_FINGERPRINT
+        env:
+          HOST_FINGERPRINT: ${{ steps.x64.outputs.fingerprint }}
+      - name: Restore the exact ARM64 SDK for this PR
+        if: matrix.arch == 'arm64' && github.event_name == 'pull_request'
+        id: arm64_cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ steps.arm64.outputs.path }}
+          key: opennow-qual-windows-pr-${{ github.event.pull_request.number }}-arm64-${{ steps.arm64.outputs.fingerprint }}
+      - name: Verify the restored ARM64 SDK
+        if: matrix.arch == 'arm64' && steps.arm64_cache.outputs.cache-hit == 'true'
+        run: python opennow-qt/packaging/qt-sdk/windows_qualification.py validate arm64 --fingerprint $env:SDK_FINGERPRINT
+        env:
+          SDK_FINGERPRINT: ${{ steps.arm64.outputs.fingerprint }}
+      - name: Cross-build and seal the ARM64 SDK on a cold cache
+        if: matrix.arch == 'arm64' && steps.arm64_cache.outputs.cache-hit != 'true'
+        run: |
+          if ($env:CACHE_HIT) { throw 'Refusing a non-exact ARM64 SDK cache match' }
+          python opennow-qt/packaging/qt-sdk/windows_qualification.py sdk arm64 --fingerprint $env:SDK_FINGERPRINT
+        env:
+          CACHE_HIT: ${{ steps.arm64_cache.outputs.cache-hit }}
+          SDK_FINGERPRINT: ${{ steps.arm64.outputs.fingerprint }}
+      - name: Save the sealed ARM64 SDK for this PR
+        if: matrix.arch == 'arm64' && github.event_name == 'pull_request' && steps.arm64_cache.outputs.cache-hit == ''
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ steps.arm64.outputs.path }}
+          key: ${{ steps.arm64_cache.outputs.cache-primary-key }}
+      - name: Install native test prerequisites
+        if: matrix.arch == 'x64'
+        run: .github/scripts/ensure-windows-media-foundation.ps1
+      - name: Set up Rust and libclang
+        run: |
+          $target = if ($env:TARGET_ARCH -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .github/scripts/ensure-windows-llvm.ps1
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+      - name: Build OpenNOW and validate the unsigned local deployment
+        run: python opennow-qt/packaging/qt-sdk/windows_app_qualification.py $env:TARGET_ARCH
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}

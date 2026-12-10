@@ -18,7 +18,7 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::sec1::ToSec1Point;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -969,7 +969,8 @@ fn a_continuous_stream_never_postpones_a_coalesced_event() {
     existing.public_key = keys.public_key().to_vec();
     existing.auth_secret = keys.auth_secret().to_vec();
     let mut frames: Vec<Vec<u8>> = session_chunks(Vec::new());
-    for index in 0..60 {
+    let message_count = 60;
+    for index in 0..message_count {
         frames.push(data_frame(
             &keys,
             &[
@@ -997,18 +998,39 @@ fn a_continuous_stream_never_postpones_a_coalesced_event() {
         ..harness.config()
     });
     harness.owner.start().unwrap();
-    let event = events_rx
-        .recv_timeout(Duration::from_millis(200))
-        .expect("a coalescing window must close while messages keep arriving");
-    match event {
-        PushEvent::LibraryChanged { changed_ids } => assert!(!changed_ids.is_empty()),
-        other => panic!("unexpected event {other:?}"),
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let expected_ids = (0..message_count)
+        .map(|index| format!("app-{index}"))
+        .collect::<BTreeSet<_>>();
+    let mut received_ids = BTreeSet::new();
+    let mut windows = 0;
+    while received_ids != expected_ids {
+        let event = events_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("every coalescing window must close while messages keep arriving");
+        let PushEvent::LibraryChanged { changed_ids } = event else {
+            panic!("unexpected event {event:?}");
+        };
+        assert!(!changed_ids.is_empty());
+        if windows == 0 {
+            assert!(
+                changed_ids.len() < message_count,
+                "the first window must close before the stream ends"
+            );
+        }
+        for id in changed_ids {
+            assert!(expected_ids.contains(&id), "unexpected changed ID {id}");
+            assert!(
+                received_ids.insert(id),
+                "changed IDs must not repeat across windows"
+            );
+        }
+        windows += 1;
     }
-    let mut events = 1;
-    while events_rx.recv_timeout(Duration::from_millis(80)).is_ok() {
-        events += 1;
-    }
-    assert!(events >= 2, "later windows must keep closing, saw {events}");
+    assert!(
+        windows >= 2,
+        "later windows must keep closing, saw {windows}"
+    );
     shutdown(&mut harness);
 }
 

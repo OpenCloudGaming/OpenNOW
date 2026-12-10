@@ -305,12 +305,31 @@ class CIWorkflowTest(unittest.TestCase):
             for runner in runners:
                 with self.subTest(workflow=workflow.name, runner=runner):
                     if runner == "macos-15-intel":
-                        self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
-                        self.assertIn("            macos-arch: x86_64\n", workflow.read_text())
+                        if workflow.name == "qt-sdk-macos-qualification.yml":
+                            self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
+                                          workflow.read_text())
+                        else:
+                            self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
+                            self.assertIn("            macos-arch: x86_64\n", workflow.read_text())
                         continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),
                     )
+
+    def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
+        for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):
+            with self.subTest(platform=platform):
+                text = (WORKFLOWS / f"qt-sdk-{platform}-qualification.yml").read_text()
+                self.assertIn("  workflow_dispatch:", text)
+                self.assertIn("  pull_request:\n    types: [labeled]\n", text)
+                self.assertIn("github.event.label.name == 'Testing'", text)
+                self.assertIn(f"github.event.label.name == '{label}'", text)
+                self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+                self.assertIn("      cancel-in-progress: true\n", text)
+                self.assertIn(f"qt-sdk-{platform}-qualification-${{{{ github.event.pull_request.number || github.ref }}}}", text)
+                self.assertIn("permissions:\n  contents: read\n", text)
+                for forbidden in ("  push:", "pull_request_target:", "environment:", "secrets.", "contents: write"):
+                    self.assertNotIn(forbidden, text)
 
     def test_rust_caches_survive_job_renames_and_later_test_failures(self):
         for path in (ROOT / ".github/actions/qt-unit-tests/action.yml", WORKFLOWS / "qt-build.yml"):
