@@ -1260,10 +1260,10 @@ impl GfnService {
             .iter()
             .filter_map(|account| account["userId"].as_str().map(str::to_owned))
             .collect();
-        if let Some(session) = &active {
-            if !ids.contains(&session.user.user_id) {
-                ids.push(session.user.user_id.clone());
-            }
+        if let Some(session) = &active
+            && !ids.contains(&session.user.user_id)
+        {
+            ids.push(session.user.user_id.clone());
         }
         let mut cleanup = Vec::new();
         for id in ids {
@@ -2086,8 +2086,13 @@ impl GfnService {
                 return Ok(active);
             }
             let (params, settings) = self.scoped_session_route(&json!({}), settings, session)?;
-            self.cloudmatch
-                .remote_sessions(&params, &settings, session, &self.device_id)?;
+            self.cloudmatch.remote_sessions(
+                &params,
+                &settings,
+                session,
+                &self.device_id,
+                Some(&hint.session_id),
+            )?;
             self.check_scope(session, generation)?;
             routing.discovery_owner = Some((
                 session.provider.idp_id.clone(),
@@ -2143,17 +2148,22 @@ impl GfnService {
         self.providers()?;
         let mut routing = crate::store_requests::lock(&self.session_routing)?;
         let _operation = crate::store_requests::lock(&self.auth_operation)?;
+        let session_hint = params["sessionId"].as_str();
         let (result, session, generation) = self.session_read_locked(|session, _| {
             let (mut params, settings) = self.scoped_session_route(params, settings, session)?;
             if routing.active_owner.as_ref().is_none_or(|owner| {
                 !owner.matches(session, params["sessionId"].as_str().unwrap_or(""))
-            }) {
-                if let Some(params) = params.as_object_mut() {
-                    params.remove("sessionId");
-                }
+            }) && let Some(params) = params.as_object_mut()
+            {
+                params.remove("sessionId");
             }
-            self.cloudmatch
-                .remote_sessions(&params, &settings, session, &self.device_id)
+            self.cloudmatch.remote_sessions(
+                &params,
+                &settings,
+                session,
+                &self.device_id,
+                session_hint,
+            )
         })?;
         routing.discovery_owner = Some((session.provider.idp_id, session.user.user_id, generation));
         Ok(result)
@@ -2852,10 +2862,9 @@ impl GfnService {
             .as_deref()
             .or(Some(tokens.access_token.as_str()))
             .and_then(user_from_jwt)
+            && (user.email.is_some() || user.avatar_url.is_some())
         {
-            if user.email.is_some() || user.avatar_url.is_some() {
-                return Ok(user);
-            }
+            return Ok(user);
         }
         let response = self
             .client
@@ -3521,10 +3530,10 @@ fn parse_store_marquee(payload: &Value, browse_by_id: &HashMap<String, Value>) -
                     }
                     "GameItem" => {
                         let Some(game) = app_to_game(&item["app"]).map(|mut game| {
-                            if game["heroImageUrl"].is_null() {
-                                if let Some(art) = marquee_hero_image(&item["app"]) {
-                                    game["heroImageUrl"] = Value::String(art);
-                                }
+                            if game["heroImageUrl"].is_null()
+                                && let Some(art) = marquee_hero_image(&item["app"])
+                            {
+                                game["heroImageUrl"] = Value::String(art);
                             }
                             game
                         }) else {

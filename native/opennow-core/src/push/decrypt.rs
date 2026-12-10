@@ -2,8 +2,7 @@ use crate::push::PushError;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use hkdf::Hkdf;
-use p256::ecdh;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use sha2::Sha256;
@@ -32,11 +31,7 @@ impl EceKeyPair {
         let mut auth_secret = vec![0_u8; AUTH_SECRET_BYTES];
         rand::rng().fill_bytes(&mut auth_secret);
         Ok(Self {
-            public: secret
-                .public_key()
-                .to_encoded_point(false)
-                .as_bytes()
-                .to_vec(),
+            public: secret.public_key().to_sec1_point(false).as_bytes().to_vec(),
             secret,
             auth_secret,
         })
@@ -55,7 +50,7 @@ impl EceKeyPair {
         }
         let secret = SecretKey::from_slice(private)
             .map_err(|_| PushError::new("push_key_invalid", "The stored push key is invalid"))?;
-        let derived = secret.public_key().to_encoded_point(false);
+        let derived = secret.public_key().to_sec1_point(false);
         if derived.as_bytes() != public {
             return Err(PushError::new(
                 "push_key_mismatch",
@@ -88,7 +83,7 @@ impl EceKeyPair {
                 "The message key header is not a valid public key",
             )
         })?;
-        let shared = ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), key.as_affine());
+        let shared = self.secret.diffie_hellman(&key);
         Ok(shared.raw_secret_bytes().to_vec())
     }
 }

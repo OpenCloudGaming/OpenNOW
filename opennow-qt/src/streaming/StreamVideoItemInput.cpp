@@ -800,6 +800,14 @@ void StreamVideoItem::hoverMoveEvent(QHoverEvent *event)
         event->ignore();
         return;
     }
+    // Qt Quick re-delivers the last hover position after frames while the
+    // mouse rests (frame-synchronous hover). Forwarding those repeats sends an
+    // unchanged absolute move per frame and pulls the remote pointer back to
+    // the mouse after anything else, such as a touch, has moved it.
+    if (event->position() == event->oldPosF()) {
+        event->accept();
+        return;
+    }
     // With no button held Qt does not call mouseMoveEvent for this item. Keep
     // the absolute GFN pointer current so remote hover and click hit-testing
     // use the same coordinates.
@@ -814,10 +822,9 @@ void StreamVideoItem::wheelEvent(QWheelEvent *event)
         event->ignore();
         return;
     }
-    if (!m_rawInputActive) {
+    const auto delta = event->angleDelta();
+    if (!m_rawInputActive && !delta.isNull()) {
         if (!m_relativeMouse) submitAbsoluteMouse(event->position());
-        const auto delta = event->pixelDelta().isNull() ? event->angleDelta()
-                                                        : event->pixelDelta();
         s_nativeRuntime->submitMouseWheel(
             static_cast<qint16>(std::clamp(delta.x(), -32768, 32767)),
             static_cast<qint16>(std::clamp(delta.y(), -32768, 32767)));
@@ -1168,8 +1175,9 @@ void StreamVideoItem::updateLocalCursor()
         unsetCursor();
         return;
     }
-    if (m_relativeMouse || (m_serverCursorComposited && !m_usesMacPointerCapture
-                           && m_manualRelativeMouse != false)) {
+    const bool manualAbsolute = m_usesMacPointerCapture ? !m_macPointerLockEnabled
+                                                       : m_manualRelativeMouse == false;
+    if (m_relativeMouse || (m_serverCursorComposited && !manualAbsolute)) {
         setCursor(Qt::BlankCursor);
         return;
     }

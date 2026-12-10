@@ -5,6 +5,9 @@ if(NOT CPACK_DEBIAN_PACKAGE_ARCHITECTURE MATCHES "^(amd64|arm64)$")
     message(FATAL_ERROR "Bundled DEBs require an amd64 or arm64 Linux build")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/LinuxWaylandPlugins.cmake")
+opennow_linux_platform_plugins("${OPENNOW_APPDIR}/usr/plugins" deployed_platforms)
+
 foreach(required IN ITEMS
     AppRun AppRun.wrapped apprun-hooks/linuxdeploy-plugin-qt-hook.sh
     usr/bin/opennow-qt usr/bin/opennow-core usr/bin/opennow-update-helper
@@ -13,9 +16,7 @@ foreach(required IN ITEMS
     usr/lib/libQt6Core.so.6 usr/lib/libSDL3.so.0
     usr/lib/libva-fallback/libva.so.2 usr/lib/libva-fallback/libva-drm.so.2
     usr/plugins/imageformats/libqsvg.so
-    usr/plugins/platforms/libqxcb.so usr/plugins/platforms/libqoffscreen.so
-    usr/plugins/platforms/libqwayland-egl.so usr/plugins/platforms/libqwayland-generic.so
-    usr/plugins/wayland-shell-integration/libxdg-shell.so
+    usr/plugins/platforms/libqxcb.so
     usr/qml/QtQuick/qmldir usr/qml/QtQuick/Controls/qmldir)
     if(NOT EXISTS "${OPENNOW_APPDIR}/${required}")
         message(FATAL_ERROR "The deployed Linux runtime is missing ${required}")

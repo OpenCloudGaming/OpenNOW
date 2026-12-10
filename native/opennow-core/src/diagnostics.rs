@@ -1,13 +1,17 @@
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod master;
+
 const ENTRY_LIMIT: usize = 1_200;
+const ENTRY_SUMMARY_BYTES: usize = 480;
+const ENTRY_LOG_BYTES: usize = 16 * 1024;
 const LOG_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
 
 pub fn stream_endpoint_evidence(session: &Value) -> Value {
@@ -199,22 +203,27 @@ fn graphics_adapter_evidence(capabilities: &Value) -> Option<Vec<Value>> {
 }
 
 pub fn runtime_failure_reason(value: &str) -> String {
+    let bounded = value.chars().take(4096).collect::<String>();
+    redact_trace(&bounded, 480)
+}
+
+fn redact_trace(value: &str, limit: usize) -> String {
     static SENSITIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = SENSITIVE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)(?:https?://|wss://|/home/|/users/|[a-z]:\\+users\\+)\S+|\bbearer\s+[^\s,;]+|\b[a-z_]*(?:token|authorization|password|secret)[a-z_]*\s*[\"']?\s*[:=]?\s*[\"']?\s*(?:bearer\s+)?[^\s,;]+"#).unwrap()
+        regex::Regex::new(concat!(
+            r#"(?i)(?:https?://|wss://|/home/|/users/|[a-z]:\\+users\\+)\S+"#,
+            r#"|\b(?:bearer|gfnjwt)\s+[^\s,;]+"#,
+            r#"|\b[a-z_]*(?:token|authorization|password|secret)[a-z_]*["']?\s*[:=]\s*"#,
+            r#"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|(?:(?:bearer|gfnjwt|basic)\s+)?[^\s,;]+)"#,
+        ))
+        .unwrap()
     });
-    let bounded: String = value
-        .chars()
-        .take(4096)
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    redact(&pattern.replace_all(&bounded, "[redacted]"), 480)
+    let normalized = if value.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(value.replace(char::is_control, " "))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    redact(&pattern.replace_all(&normalized, "[redacted]"), limit)
 }
 
 pub fn embedded_drop_evidence(params: &Value) -> Value {
@@ -253,20 +262,6 @@ struct Entry {
     detail: String,
 }
 
-const MASTER_SOURCES: &[(&str, &str, u64)] = &[
-    ("previous.log", "core", 250_000),
-    ("current.log", "core", 750_000),
-    ("qt-native.log.previous", "qt", 150_000),
-    ("qt-native.log", "qt", 350_000),
-    ("native-streamer.log.previous", "streamer", 150_000),
-    ("native-streamer.previous.log", "streamer", 150_000),
-    ("native-streamer.log", "streamer", 550_000),
-    ("core-process.log.previous", "process", 150_000),
-    ("core-process.log", "process", 250_000),
-];
-
-type LogStamp = Option<(u64, SystemTime)>;
-
 pub struct MasterLogWorker {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
@@ -295,7 +290,7 @@ pub struct DiagnosticsService {
     current_path: PathBuf,
     previous_path: PathBuf,
     entries: Mutex<VecDeque<Entry>>,
-    master_sources: Mutex<Vec<LogStamp>>,
+    master: Mutex<master::MasterLog>,
 }
 
 impl DiagnosticsService {
@@ -309,7 +304,7 @@ impl DiagnosticsService {
             current_path,
             previous_path,
             entries: Mutex::new(VecDeque::with_capacity(ENTRY_LIMIT)),
-            master_sources: Mutex::new(Vec::new()),
+            master: Mutex::default(),
         };
         service.rotate_log(0)?;
         Ok(service)
@@ -337,54 +332,11 @@ impl DiagnosticsService {
         })
     }
 
-    fn refresh_master_log(&self) -> io::Result<()> {
-        let mut previous = self
-            .master_sources
+    fn refresh_master_log(&self) -> io::Result<PathBuf> {
+        self.master
             .lock()
-            .expect("master diagnostics poisoned");
-        let stamps = MASTER_SOURCES
-            .iter()
-            .map(|(name, _, _)| {
-                let metadata = self.directory.join(name).metadata().ok()?;
-                Some((metadata.len(), metadata.modified().ok()?))
-            })
-            .collect::<Vec<_>>();
-        let path = self.directory.join("master.log");
-        if *previous == stamps && path.is_file() {
-            return Ok(());
-        }
-
-        let mut traces = Vec::new();
-        for (name, area, budget) in MASTER_SOURCES {
-            let Ok(tail) = log_tail(&self.directory.join(name), *budget) else {
-                continue;
-            };
-            // Ignore an incomplete append while another process owns the open file.
-            let complete = tail.rsplit_once('\n').map_or("", |(lines, _)| lines);
-            for line in complete.lines() {
-                let Some((timestamp, detail)) = line.split_once(' ') else {
-                    continue;
-                };
-                let Some(at_ms) = trace_timestamp(timestamp) else {
-                    continue;
-                };
-                traces.push((at_ms, area, runtime_failure_reason(detail)));
-            }
-        }
-        traces.sort_by_key(|(at_ms, area, _)| (*at_ms, *area));
-        let mut output = String::from(
-            "OpenNOW combined diagnostics · UTC epoch milliseconds
-",
-        );
-        for (at_ms, area, detail) in traces {
-            use std::fmt::Write as _;
-            let _ = writeln!(output, "{at_ms} [{area}] {detail}");
-        }
-        let temporary = path.with_extension("log.tmp");
-        fs::write(&temporary, output)?;
-        fs::rename(&temporary, &path)?;
-        *previous = stamps;
-        Ok(())
+            .expect("master diagnostics poisoned")
+            .refresh(&self.directory)
     }
 
     fn rotate_log(&self, incoming_bytes: u64) -> io::Result<()> {
@@ -417,18 +369,22 @@ impl DiagnosticsService {
     }
 
     pub fn record(&self, area: &str, event: &str, detail: impl AsRef<str>) {
+        let detail = redact_trace(detail.as_ref(), ENTRY_LOG_BYTES);
         let entry = Entry {
             at_ms: now_ms(),
             area: clean(area, 48),
             event: clean(event, 72),
-            detail: redact(detail.as_ref(), 480),
+            detail: redact(&detail, ENTRY_SUMMARY_BYTES),
         };
         let mut entries = self.entries.lock().expect("diagnostics poisoned");
         if entries.len() == ENTRY_LIMIT {
             entries.pop_front();
         }
         entries.push_back(entry.clone());
-        let line = format_entry(&entry);
+        let line = format!(
+            "{} [{}] {}: {detail}\n",
+            entry.at_ms, entry.area, entry.event
+        );
         if self.rotate_log(line.len() as u64).is_err() {
             return;
         }
@@ -499,61 +455,52 @@ impl DiagnosticsService {
 
     pub fn export_with_runtime(&self, runtime: Option<&Value>) -> io::Result<Value> {
         fs::create_dir_all(&self.directory)?;
-        let master_available = self.refresh_master_log().is_ok();
-        let path = self
-            .directory
-            .join(format!("opennow-diagnostics-{}.txt", now_ms()));
-        let temporary = path.with_extension("txt.tmp");
-        let mut output = String::from(
-            "OpenNOW Qt/Rust diagnostics\nSecrets, URLs, tokens, e-mail addresses and local user paths are redacted.\n\n",
-        );
-        if let Ok(previous) = log_tail(&self.previous_path, 500_000) {
-            output.push_str("Previous run\n------------\n");
-            output.push_str(&redact_log_tail(&previous, 500_000));
-            output.push_str("\n\n");
-        }
-        output.push_str("Current run\n-----------\n");
-        if let Ok(current) = log_tail(&self.current_path, 900_000) {
-            output.push_str(&redact_log_tail(&current, 900_000));
-        } else {
-            let entries = self.entries.lock().expect("diagnostics poisoned");
-            for entry in entries.iter() {
-                output.push_str(&format_entry(entry));
+        // Serialize export with the live master writer so the copy sees one
+        // complete snapshot, including any source appends since the last tick.
+        let mut master = self.master.lock().expect("master diagnostics poisoned");
+        let master_path = master.refresh(&self.directory)?;
+        let mut timestamp = now_ms();
+        let (path, temporary, file) = loop {
+            let path = self
+                .directory
+                .join(format!("opennow-diagnostics-{timestamp}.txt"));
+            let temporary = path.with_extension("txt.tmp");
+            if !path.try_exists()? {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)
+                {
+                    Ok(file) => break (path, temporary, file),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
+            timestamp += 1;
+        };
+        let mut output = BufWriter::new(file);
+        output.write_all(
+            b"OpenNOW Qt/Rust diagnostics\nSecrets, URLs, tokens, e-mail addresses and local user paths are redacted.\n\n",
+        )?;
+        io::copy(&mut fs::File::open(&master_path)?, &mut output)?;
+        drop(master);
         if let Some(runtime) = runtime {
-            output.push_str("\n\nStructured runtime snapshot\n---------------------------\n");
-            let rendered =
-                serde_json::to_string_pretty(runtime).unwrap_or_else(|_| "{}".to_owned());
-            output.push_str(&redact_lines(&rendered, 200_000));
-            output.push('\n');
+            output.write_all(b"\nStructured runtime snapshot\n---------------------------\n")?;
+            let mut runtime = runtime.clone();
+            redact_snapshot(&mut runtime);
+            serde_json::to_writer_pretty(&mut output, &runtime).map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
         }
-        // The embedded streamer does not run as a child of the core. Include its
-        // adjacent file sink explicitly, bounded and redacted like the RPC log.
-        for name in [
-            "native-streamer.log",
-            "native-streamer.log.previous",
-            "native-streamer.previous.log",
-            "qt-native.log",
-            "qt-native.log.previous",
-            "core-process.log",
-            "core-process.log.previous",
-        ] {
-            if let Ok(tail) = native_log_tail(&self.directory.join(name)) {
-                output.push_str(&format!(
-                    "\n\nNative media: {name}\n---------------------------\n"
-                ));
-                output.push_str(&redact_lines(&tail, 262_144));
-            }
-        }
-        fs::write(&temporary, output.as_bytes())?;
+        output.flush()?;
+        let size_bytes = output.get_ref().metadata()?.len();
+        drop(output);
         fs::rename(&temporary, &path)?;
         Ok(json!({
             "path": path.to_string_lossy(),
-            "sizeBytes": output.len(),
+            "sizeBytes": size_bytes,
             "redacted": true,
             "runtimeSnapshotIncluded": runtime.is_some(),
-            "masterLogPath": master_available.then(|| self.directory.join("master.log"))
+            "masterLogPath": master_path
         }))
     }
 
@@ -630,11 +577,24 @@ fn redact(value: &str, limit: usize) -> String {
     result
 }
 
-fn format_entry(entry: &Entry) -> String {
-    format!(
-        "{} [{}] {}: {}\n",
-        entry.at_ms, entry.area, entry.event, entry.detail
-    )
+fn redact_snapshot(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if ["token", "authorization", "password", "secret"]
+                    .iter()
+                    .any(|sensitive| key.to_ascii_lowercase().contains(sensitive))
+                {
+                    *value = json!("[redacted]");
+                } else {
+                    redact_snapshot(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_snapshot),
+        Value::String(text) => *text = redact_trace(text, usize::MAX),
+        _ => {}
+    }
 }
 
 fn acceptance_value_is_safe(value: &Value) -> bool {
@@ -694,36 +654,6 @@ fn log_tail(path: &Path, limit: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(tail).into_owned())
 }
 
-fn redact_log_tail(value: &str, limit: usize) -> String {
-    let complete = value.rsplit_once('\n').map_or("", |(lines, _)| lines);
-    let mut lines = Vec::new();
-    let mut remaining = limit;
-    for line in complete.lines().rev() {
-        let mut rendered = redact(line, usize::MAX);
-        rendered.push('\n');
-        if rendered.len() > remaining {
-            break;
-        }
-        remaining -= rendered.len();
-        lines.push(rendered);
-    }
-    lines.into_iter().rev().collect()
-}
-
-fn redact_lines(value: &str, limit: usize) -> String {
-    let mut output = String::new();
-    for line in value.lines() {
-        let remaining = limit.saturating_sub(output.len());
-        if remaining < 4 {
-            break;
-        }
-        let rendered = redact(line, remaining - 4);
-        output.push_str(&rendered);
-        output.push('\n');
-    }
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,179 +700,170 @@ mod tests {
         );
     }
 
-    fn exported_rpc_sections(service: &DiagnosticsService) -> (String, String) {
+    #[test]
+    fn master_and_export_keep_complete_rotated_history_and_long_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        let sources = [
+            ("previous.log", "old core"),
+            ("current.log", "new core"),
+            ("qt-native.log.previous", "old qt"),
+            ("qt-native.log", "new qt"),
+            ("native-streamer.log.previous", "old streamer"),
+            ("native-streamer.previous.log", "legacy streamer"),
+            ("native-streamer.log", "new streamer"),
+            ("core-process.log.previous", "old process"),
+            ("core-process.log", "new process"),
+        ];
+        let history = "40 retained diagnostic event café 🎮\n".repeat(28_000);
+        let long_detail = "packet counters ".repeat(400);
+        for (filename, marker) in sources {
+            fs::write(
+                service.directory.join(filename),
+                format!("10 {marker}\n{history}60 café {long_detail}done token=private-value\ncontinued line\n"),
+            )
+            .unwrap();
+        }
         let exported = service.export().unwrap();
+        let master = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert_eq!(exported["sizeBytes"].as_u64().unwrap(), text.len() as u64);
-        let (_, logs) = text.split_once("Previous run\n------------\n").unwrap();
-        let (previous, current) = logs.split_once("\n\nCurrent run\n-----------\n").unwrap();
-        (previous.to_owned(), current.to_owned())
+        assert!(master.len() > 8 * 1024 * 1024);
+        assert!(
+            text.ends_with(&master),
+            "export must contain the same timeline once"
+        );
+        for (_, marker) in sources {
+            assert_eq!(master.matches(marker).count(), 1);
+        }
+        assert_eq!(
+            master.matches("retained diagnostic event café 🎮").count(),
+            9 * 28_000
+        );
+        assert_eq!(
+            master
+                .matches(&format!("café {long_detail}done [redacted]"))
+                .count(),
+            9
+        );
+        assert_eq!(master.matches("continued line").count(), 9);
+        assert!(!text.contains("private-value"));
     }
 
     #[test]
-    fn diagnostics_export_preserves_newest_entries_in_both_oversized_rpc_logs() {
+    fn live_master_picks_up_partial_writes_late_entries_and_rotation() {
         let directory = tempfile::tempdir().unwrap();
         let service = DiagnosticsService::new(directory.path()).unwrap();
-        let history = "1 [rpc] old: historical entry\n".repeat(80_000);
-        fs::write(&service.current_path, &history).unwrap();
+        let native = service.directory.join("native-streamer.log");
+        fs::write(&native, "header without a timestamp\n1 first\n2 café").unwrap();
+        let master = service.refresh_master_log().unwrap();
+        assert!(
+            fs::read_to_string(&master)
+                .unwrap()
+                .contains("undated [streamer] header without a timestamp")
+        );
+        assert!(!fs::read_to_string(&master).unwrap().contains("café"));
+
+        let mut native_log = OpenOptions::new().append(true).open(&native).unwrap();
+        native_log.write_all(" 🎮\n3 third\n".as_bytes()).unwrap();
+        drop(native_log);
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(contents.contains("2 [streamer] café 🎮\n3 [streamer] third\n"));
+        assert_eq!(contents.matches("1 [streamer] first").count(), 1);
+
+        fs::write(&service.current_path, "2 core arrived late\n").unwrap();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(contents.find("core arrived late").unwrap() < contents.find("third").unwrap());
+
+        let previous = service.directory.join("native-streamer.log.previous");
+        fs::rename(&native, &previous).unwrap();
         fs::write(
-            &service.previous_path,
-            format!("{history}2 [streamer] prepare: previous incident\n"),
+            &native,
+            "4 after rotation\nlonger replacement file for the active source\n",
         )
         .unwrap();
-        service.record("streamer", "prepare", "latest incident");
-        let newest = fs::read_to_string(&service.current_path)
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .to_owned();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert_eq!(contents.matches("1 [streamer] first").count(), 1);
+        assert_eq!(contents.matches("4 [streamer] after rotation").count(), 1);
+    }
 
-        let (previous, current) = exported_rpc_sections(&service);
+    #[test]
+    fn master_rebuilds_when_the_active_source_is_replaced_or_master_is_edited() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        fs::write(&service.current_path, "1 original\n").unwrap();
+        let master = service.refresh_master_log().unwrap();
 
-        assert!(
-            current.ends_with(&format!("{newest}\n")),
-            "newest current entry missing"
+        fs::write(&service.current_path, "2 longer replacement\n").unwrap();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(!contents.contains("original"));
+        assert!(contents.contains("2 [core] longer replacement"));
+
+        let modified = fs::metadata(&master).unwrap().modified().unwrap();
+        let last_line_start = contents.trim_end_matches('\n').rfind('\n').unwrap() + 1;
+        let edited = format!(
+            "{}{}",
+            &contents[..last_line_start],
+            "x".repeat(contents.len() - last_line_start)
         );
-        assert!(previous.ends_with("2 [streamer] prepare: previous incident\n"));
-        assert!(current.len() <= 900_000);
-        assert!(previous.len() <= 500_000);
+        fs::write(&master, edited).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&master)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        service.refresh_master_log().unwrap();
+        assert_eq!(fs::read_to_string(master).unwrap(), contents);
     }
 
     #[test]
-    fn diagnostics_export_preserves_newest_rpc_entries_when_redaction_expands() {
+    fn core_disk_entries_preserve_details_beyond_the_ui_summary() {
         let directory = tempfile::tempdir().unwrap();
         let service = DiagnosticsService::new(directory.path()).unwrap();
-        let newest = "9 [streamer] prepare: incident-é token=x https://example.com user@example.com /home/alice/file\n";
-        for (path, limit) in [
-            (&service.current_path, 900_000),
-            (&service.previous_path, 500_000),
-        ] {
-            fs::write(path, format!("{}{newest}", "@\n".repeat(limit / 2))).unwrap();
-        }
-
-        let (previous, current) = exported_rpc_sections(&service);
-
-        for (section, limit) in [(current, 900_000), (previous, 500_000)] {
-            assert!(section.ends_with(
-                "9 [streamer] prepare: incident-é [redacted] [redacted] [redacted] [redacted]\n"
-            ));
-            assert!(section.len() <= limit);
-            assert!(section.starts_with("[redacted]\n"));
-            assert!(!section.contains('…'));
-            for sensitive in ["token=x", "example.com", "alice", "@"] {
-                assert!(!section.contains(sensitive));
-            }
-        }
+        service.record(
+            "streamer",
+            "detail",
+            format!("{} trailing-value", "stats ".repeat(300)),
+        );
+        let master = service.refresh_master_log().unwrap();
+        assert!(
+            fs::read_to_string(master)
+                .unwrap()
+                .contains("trailing-value")
+        );
+        assert!(
+            !service.snapshot()["entries"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("trailing-value")
+        );
     }
 
     #[test]
-    fn diagnostics_export_keeps_small_rpc_logs_redacted_and_in_order() {
+    fn diagnostics_export_keeps_the_complete_structured_runtime_snapshot() {
         let directory = tempfile::tempdir().unwrap();
         let service = DiagnosticsService::new(directory.path()).unwrap();
-        let log =
-            "1 [rpc] first: café\n2 [rpc] last: token=x user@example.com C:\\Users\\Alice\\file\n";
-        fs::write(&service.current_path, log).unwrap();
-        fs::write(&service.previous_path, log).unwrap();
-
-        let (previous, current) = exported_rpc_sections(&service);
-
-        let expected = "1 [rpc] first: café\n2 [rpc] last: [redacted] [redacted] [redacted]\n";
-        assert_eq!(current, expected);
-        assert_eq!(previous, expected);
-    }
-
-    #[test]
-    fn diagnostics_export_drops_rpc_tail_fragments_without_corrupting_utf8() {
-        let directory = tempfile::tempdir().unwrap();
-        let service = DiagnosticsService::new(directory.path()).unwrap();
-        for (path, limit) in [
-            (&service.current_path, 900_000),
-            (&service.previous_path, 500_000),
-        ] {
-            let log = format!(
-                "discarded-fragment {}\n7 [rpc] complete: café 🎮\n8 [rpc] partial: unfinished",
-                "é".repeat(limit / 2)
-            );
-            let start = log.len() - limit;
-            assert!(!log.is_char_boundary(start));
-            fs::write(path, log).unwrap();
-        }
-
-        let (previous, current) = exported_rpc_sections(&service);
-
-        assert_eq!(current, "7 [rpc] complete: café 🎮\n");
-        assert_eq!(previous, current);
-    }
-
-    #[test]
-    fn diagnostics_export_keeps_rpc_lines_at_the_exact_tail_boundary() {
-        let directory = tempfile::tempdir().unwrap();
-        let service = DiagnosticsService::new(directory.path()).unwrap();
-        let first = "2 [rpc] boundary: first retained\n";
-        let last = "3 [rpc] incident: newest\n";
-        for (path, limit) in [
-            (&service.current_path, 900_000),
-            (&service.previous_path, 500_000),
-        ] {
-            let tail = format!(
-                "{first}{}\n{last}",
-                "x".repeat(limit - first.len() - last.len() - 1)
-            );
-            assert_eq!(tail.len(), limit);
-            fs::write(path, format!("1 [rpc] discarded: old\n{tail}")).unwrap();
-        }
-
-        let (previous, current) = exported_rpc_sections(&service);
-
-        for (section, limit) in [(current, 900_000), (previous, 500_000)] {
-            assert!(section.starts_with(first));
-            assert!(section.ends_with(last));
-            assert_eq!(section.len(), limit);
-            assert_eq!(section.lines().count(), 3);
-        }
-    }
-
-    #[test]
-    fn diagnostics_export_does_not_truncate_an_oversized_rpc_line() {
-        let directory = tempfile::tempdir().unwrap();
-        let service = DiagnosticsService::new(directory.path()).unwrap();
-        for (path, limit) in [
-            (&service.current_path, 900_000),
-            (&service.previous_path, 500_000),
-        ] {
-            fs::write(path, format!("{}\n", "é".repeat(limit))).unwrap();
-        }
-
-        let (previous, current) = exported_rpc_sections(&service);
-
-        assert!(current.is_empty());
-        assert!(previous.is_empty());
-    }
-
-    #[test]
-    fn diagnostics_export_keeps_structured_runtime_prefix_budgeting() {
-        let directory = tempfile::tempdir().unwrap();
-        let service = DiagnosticsService::new(directory.path()).unwrap();
-        let entries = [
-            vec!["early-runtime-entry"; 20_000],
-            vec!["late-runtime-entry"],
-        ]
-        .concat();
-        let runtime = json!({"entries": entries});
-        let rendered = serde_json::to_string_pretty(&runtime).unwrap();
-        assert!(rendered.len() > 200_000);
-
+        let runtime = json!({
+            "entries": vec!["runtime entry"; 20_000],
+            "lastEntry": "final runtime sample",
+            "accessToken": "opaque-capture-value",
+        });
         let exported = service.export_with_runtime(Some(&runtime)).unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         let (_, section) = text
             .split_once("Structured runtime snapshot\n---------------------------\n")
             .unwrap();
-
-        assert_eq!(section, format!("{}\n", redact_lines(&rendered, 200_000)));
-        assert!(section.contains("early-runtime-entry"));
-        assert!(!section.contains("late-runtime-entry"));
-        assert!(section.len() <= 200_001);
+        assert!(section.len() > 200_000);
+        let snapshot: Value = serde_json::from_str(section).unwrap();
+        assert_eq!(snapshot["entries"], runtime["entries"]);
+        assert_eq!(snapshot["lastEntry"], runtime["lastEntry"]);
+        assert_eq!(snapshot["accessToken"], "[redacted]");
+        assert!(!text.contains("opaque-capture-value"));
     }
 
     #[test]
@@ -1054,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_export_includes_bounded_redacted_native_log() {
+    fn diagnostics_export_includes_complete_redacted_native_log() {
         let directory = env::temp_dir().join(format!("opennow-native-diagnostics-{}", now_ms()));
         let service = DiagnosticsService::new(&directory).unwrap();
         let path = directory.join("diagnostics/native-streamer.log");
@@ -1070,8 +991,8 @@ mod tests {
         assert!(tail.len() < 262_144);
         let exported = service.export().unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
-        assert!(text.contains("Native media: native-streamer.log"));
-        assert!(text.contains("decoder initialization failed"));
+        assert!(text.contains(&format!("undated [streamer] {}\n", "x".repeat(300_000))));
+        assert!(text.contains("undated [streamer] decoder initialization failed"));
         assert!(!text.contains("secret"));
         assert!(!text.contains("example.com"));
         let _ = fs::remove_dir_all(directory);
@@ -1117,8 +1038,7 @@ mod tests {
         assert!(text.contains("Structured runtime snapshot"));
         assert!(text.contains("opennow.acceptance"));
         assert!(text.contains("queueDropCount"));
-        assert!(text.contains("qt-native.log"));
-        assert!(text.contains("first handshake\nsecond [redacted]\n"));
+        assert!(text.contains("undated [qt] first handshake\nundated [qt] second [redacted]\n"));
         assert!(!text.contains("user@example.com"));
         assert!(!text.contains("/home/alice"));
         assert!(!text.contains("Alice"));
@@ -1264,6 +1184,8 @@ mod tests {
             "probe failed Bearer private-value",
             r#"probe failed {"Authorization": "Bearer private-value"}"#,
             r#"probe failed access_token: "private-value""#,
+            r#"probe failed authorization=GFNJWT private-value"#,
+            r#"probe failed password="unrelated private-value""#,
             r"probe failed device=C:\Users\Alice\video path=/Users/Alice/video",
         ] {
             let redacted = runtime_failure_reason(reason);

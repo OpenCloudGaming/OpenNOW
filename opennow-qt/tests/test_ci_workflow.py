@@ -45,13 +45,12 @@ class CIWorkflowTest(unittest.TestCase):
                     workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
                 self.assertIn("qtwaylandcompositor", workflow)
                 self.assertIn("EXTRA_QT_MODULES: waylandcompositor", workflow)
-                self.assertIn(
-                    "EXTRA_PLATFORM_PLUGINS: libqoffscreen.so;libqwayland-egl.so;libqwayland-generic.so",
-                    workflow,
-                )
-                for plugin in ("platforms/libqwayland-egl.so", "platforms/libqwayland-generic.so",
-                               "wayland-shell-integration/libxdg-shell.so"):
-                    self.assertIn(f"test -f build/AppDir/usr/plugins/{plugin}", workflow)
+                deploy = workflow.index("--plugin qt")
+                self.assertIn('"$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS', workflow[:deploy])
+                self.assertIn("SelectLinuxWaylandPlugins.cmake", workflow[:deploy])
+                self.assertIn('EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")', workflow[:deploy])
+                self.assertIn('-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins', workflow[deploy:])
+                self.assertIn("SelectLinuxWaylandPlugins.cmake", workflow[deploy:])
 
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()

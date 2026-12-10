@@ -22,7 +22,12 @@ HdrOutput::HdrOutput(QObject *parent) : QObject(parent)
 {
     m_waylandOutput = std::make_unique<WaylandHdrOutput>();
     connect(m_waylandOutput.get(), &WaylandHdrOutput::changed, this, [this] {
-        if (!m_waylandOutput->state().supported && m_supported) {
+        const bool outputSupported = m_waylandOutput->state().supported;
+#if defined(Q_OS_LINUX)
+        if (outputSupported && !m_probeTimer.isActive()) m_probeTimer.start();
+        else if (!outputSupported) m_probeTimer.stop();
+#endif
+        if (!outputSupported && m_supported) {
             m_supported = false;
             emit changed();
         }
@@ -84,7 +89,9 @@ void HdrOutput::attach(QQuickWindow *window)
     connect(window, &QWindow::widthChanged, this, &HdrOutput::invalidateDisplay);
     connect(window, &QWindow::heightChanged, this, &HdrOutput::invalidateDisplay);
 #endif
+#if !defined(Q_OS_LINUX)
     m_probeTimer.start();
+#endif
 }
 
 void HdrOutput::invalidateDisplay()

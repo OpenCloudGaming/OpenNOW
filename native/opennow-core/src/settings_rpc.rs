@@ -166,7 +166,7 @@ mod tests {
             assert_eq!(published[2]["name"], "settings.changed");
             assert_eq!(published[2]["payload"]["key"], second["key"]);
             assert_eq!(published[3]["id"], "second");
-            for pair in published.chunks_exact(2) {
+            for pair in published.as_chunks::<2>().0 {
                 assert_eq!(pair[1]["ok"], true);
                 assert_eq!(pair[1]["result"], pair[0]["payload"]);
                 let event = &pair[0]["payload"];

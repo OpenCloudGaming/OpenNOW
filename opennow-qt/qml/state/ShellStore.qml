@@ -636,10 +636,17 @@ QtObject {
             })
             root.selectedLaunchDecision = result.decision || ({status:"metadata_unconfirmed", message:""})
             if (root.selectedLaunchDecision.status !== "ready") {
-                root.streamState = "error"
                 root.streamMessage = root.selectedLaunchDecision.message || qsTr("Availability could not be confirmed. Refresh and try again.")
                 root.lastError = root.streamMessage
                 root.pendingLaunchParams = null
+                if (stage === "stop" && root.conflictSession && String(root.conflictSession.sessionId) === seatId) {
+                    if (storeOriginated)
+                        root.invalidateStoreLaunch()
+                    root.streamState = "conflict"
+                    AppController.showOverlay("session-conflict")
+                    return
+                }
+                root.streamState = "error"
                 if (storeOriginated)
                     root.failStoreLaunch(root.selectedLaunchDecision)
                 else
@@ -817,6 +824,8 @@ QtObject {
     property string updaterInstallRequestId: ""
     property string socialCapabilitiesRequestId: ""
     property string discordRequestId: ""
+    property bool discordActivityRequested: false
+    readonly property bool discordActivityWanted: Boolean(settings.discordRichPresence && activeSession)
     property double streamStartedAtMs: 0
     property double launchRequestedAtMs: 0
     property string feedbackRequestId: ""
@@ -2354,8 +2363,12 @@ QtObject {
     function syncDiscordPresence() {
         if (!ready || discordRequestId !== "")
             return
-        if (!Boolean(settings.discordRichPresence) || !activeSession) {
+        if (!discordActivityWanted) {
+            if (!discordActivityRequested)
+                return
             discordRequestId = CoreClient.request("discord.activity.clear", {}, 5000)
+            if (discordRequestId !== "")
+                discordActivityRequested = false
             return
         }
         const status = Number(activeSession.status || 0)
@@ -2369,6 +2382,19 @@ QtObject {
             queuePosition: Number(activeSession.queuePosition || 0),
             startTimestampMs: streamStartedAtMs
         }, 5000)
+        if (discordRequestId !== "")
+            discordActivityRequested = true
+    }
+
+    function finishDiscordRequest(failed) {
+        const requested = discordActivityRequested
+        discordRequestId = ""
+        // A failed clear may have left the previous activity set. Retry on the
+        // next state sync, or immediately send a changed intent.
+        if (failed && !requested)
+            discordActivityRequested = true
+        if (requested !== discordActivityWanted)
+            syncDiscordPresence()
     }
 
     function abandonSessionAdReports(sessionId) {
@@ -4195,6 +4221,8 @@ QtObject {
                 root.flushSessionAdReports()
             }
             else {
+                root.discordRequestId = ""
+                root.discordActivityRequested = false
                 root.invalidateStoreLaunch()
                 if (CoreClient.state === "failed") {
                     root.lastError = CoreClient.lastError
@@ -4491,7 +4519,7 @@ QtObject {
                 root.socialCapabilitiesRequestId = ""
                 root.socialCapabilities = result
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(false)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "sent"
@@ -4780,7 +4808,7 @@ QtObject {
                     reason: qsTr("Provider social capabilities could not be checked.")
                 })
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(true)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "error"

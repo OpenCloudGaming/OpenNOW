@@ -775,8 +775,7 @@ fn run_session(
                             if immediate_ack
                                 || (unacknowledged_persistent > 0
                                     && unacknowledged_persistent
-                                        % UNACKNOWLEDGED_PERSISTENT_STREAM_ACK
-                                        == 0)
+                                        .is_multiple_of(UNACKNOWLEDGED_PERSISTENT_STREAM_ACK))
                             {
                                 transport.send(
                                     &encode_stream_ack(Some(stream_id_in)),

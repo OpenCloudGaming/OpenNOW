@@ -1429,6 +1429,10 @@ impl MediaSession {
         };
         config.decoder_preference = decoder_preference;
         config.embedded_presentation = true;
+        // 200 ms at 120 fps: rides out a brief decoder or network stall; a
+        // backlog that does not drain is dropped by the session (STALE_BACKLOG)
+        // rather than kept as latency.
+        config.encoded_queue_depth = 24;
         config.stream_format.pixel_format = stream.color_quality.linux_pixel_format();
         if stream.hdr {
             config.stream_format.color_transfer =
@@ -1474,8 +1478,9 @@ impl MediaSession {
             return Err("negotiated 10-bit embedded Linux decode requires Vulkan Video or VAAPI P010 import".to_owned());
         }
         config.vulkan_device = vulkan_device;
-        let session = opennow_streamer_platform_linux::LinuxSession::start(config)
-            .map_err(|error| error.to_string())?;
+        let (session, output_ready) =
+            opennow_streamer_platform_linux::LinuxSession::start_with_output_notifications(config)
+                .map_err(|error| error.to_string())?;
         let shared = Arc::new(SharedPipeline {
             video: Arc::new(VideoQueue::new(video_queue_capacity(stream.fps))),
             audio: Arc::new(BoundedQueue::new(AUDIO_QUEUE_CAPACITY)),
@@ -1520,7 +1525,13 @@ impl MediaSession {
         let linux_monitor = match thread::Builder::new()
             .name("opennow-embedded-linux-frame-publisher".to_owned())
             .spawn(move || {
-                run_embedded_linux_monitor(monitor_shared, frames, producer, monitor_label)
+                run_embedded_linux_monitor(
+                    monitor_shared,
+                    frames,
+                    producer,
+                    monitor_label,
+                    output_ready,
+                )
             }) {
             Ok(worker) => worker,
             Err(error) => {
@@ -2795,6 +2806,16 @@ impl MediaControl {
         if already_stopped {
             return;
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Some(session) = self
+            .shared
+            .linux_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            session.notify_output();
+        }
         self.cut_recording(RecordingCutReason::Interrupted);
         self.shared.replay_tap.stop();
         self.shared.output.stop_microphone();
@@ -3385,8 +3406,34 @@ fn run_linux_video(shared: Arc<SharedPipeline>, host_commands: Sender<HostComman
     }
 }
 
+/// How long frames may be dropped waiting for a recovery keyframe before it is
+/// requested again; a lost request would otherwise leave the stream frozen.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const LINUX_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Tracks a recovery in progress: true when the keyframe request is due again.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn linux_keyframe_retry_due(
+    waiting_since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    match *waiting_since {
+        Some(since) if now.duration_since(since) >= LINUX_KEYFRAME_RETRY => {
+            *waiting_since = Some(now);
+            true
+        }
+        Some(_) => false,
+        None => {
+            *waiting_since = Some(now);
+            false
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_embedded_linux_video(shared: Arc<SharedPipeline>) {
+    // Set while frames are dropped waiting for a recovery keyframe.
+    let mut keyframe_wait: Option<std::time::Instant> = None;
     while let Some(frame) = shared.video.pop() {
         if shared.paused.load(Ordering::Acquire) {
             continue;
@@ -3427,10 +3474,14 @@ fn run_embedded_linux_video(shared: Arc<SharedPipeline>) {
                 if frame.keyframe {
                     shared.video_desynced.store(false, Ordering::Release);
                     shared.keyframe_requested.store(false, Ordering::Release);
+                    keyframe_wait = None;
                 }
             }
             Ok(opennow_streamer_platform_linux::PushOutcome::DroppedOldest) => {
                 shared.video_desynced.store(true, Ordering::Release);
+                if linux_keyframe_retry_due(&mut keyframe_wait, std::time::Instant::now()) {
+                    shared.keyframe_requested.store(false, Ordering::Release);
+                }
                 request_linux_keyframe(&shared, "embedded Linux decoder queue overflow");
             }
             Ok(opennow_streamer_platform_linux::PushOutcome::Paused) => {}
@@ -3525,19 +3576,29 @@ fn run_embedded_linux_monitor(
     publisher: crate::GraphicsFramePublisher,
     producer: crate::LinuxGpuFrameProducer,
     backend_label: &'static str,
+    output_ready: Receiver<()>,
 ) {
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    const DECODE_REPORT_INTERVAL: Duration = Duration::from_secs(1);
     let mut playback_started = false;
     let mut last_decode_timings_report = Instant::now();
     let mut reported_color = None;
-    while !shared.stopped.load(Ordering::Acquire) {
-        let report_decode_timings = last_decode_timings_report.elapsed() >= Duration::from_secs(1);
+    loop {
+        let wait = DECODE_REPORT_INTERVAL.saturating_sub(last_decode_timings_report.elapsed());
+        if output_ready.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+            break;
+        }
+        let report_decode_timings = last_decode_timings_report.elapsed() >= DECODE_REPORT_INTERVAL;
         let (frame, events, decode_timings) = {
             let session = shared
                 .linux_session
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if shared.stopped.load(Ordering::Acquire) {
+                break;
+            }
             let Some(session) = session.as_ref() else {
                 return;
             };
@@ -3627,10 +3688,10 @@ fn run_embedded_linux_monitor(
                 opennow_streamer_platform_linux::BackendEvent::NeedKeyframe => {
                     request_linux_keyframe(&shared, "Linux decoder requires a fresh keyframe");
                 }
-                opennow_streamer_platform_linux::BackendEvent::QueueOverflow { media } => {
+                opennow_streamer_platform_linux::BackendEvent::QueueOverflow { media, count } => {
                     let _ = shared
                         .feedback
-                        .send(MediaFeedback::QueueDropped { media, count: 1 });
+                        .send(MediaFeedback::QueueDropped { media, count });
                 }
                 opennow_streamer_platform_linux::BackendEvent::DeviceLost { subsystem, reason } => {
                     let _ = shared.feedback.send(MediaFeedback::DeviceLost {
@@ -3700,7 +3761,6 @@ fn run_embedded_linux_monitor(
                 | opennow_streamer_platform_linux::BackendEvent::AudioSelected(_) => {}
             }
         }
-        thread::sleep(Duration::from_millis(2));
     }
     stop_linux_session(&shared);
 }
@@ -3760,10 +3820,10 @@ fn run_linux_monitor(shared: Arc<SharedPipeline>, host_commands: Sender<HostComm
                 opennow_streamer_platform_linux::BackendEvent::NeedKeyframe => {
                     request_linux_keyframe(&shared, "Linux decoder requires a fresh keyframe");
                 }
-                opennow_streamer_platform_linux::BackendEvent::QueueOverflow { media } => {
+                opennow_streamer_platform_linux::BackendEvent::QueueOverflow { media, count } => {
                     let _ = shared
                         .feedback
-                        .send(MediaFeedback::QueueDropped { media, count: 1 });
+                        .send(MediaFeedback::QueueDropped { media, count });
                 }
                 opennow_streamer_platform_linux::BackendEvent::DeviceLost { subsystem, reason } => {
                     let _ = shared.feedback.send(MediaFeedback::DeviceLost {
@@ -3872,12 +3932,12 @@ fn request_linux_keyframe(shared: &SharedPipeline, reason: &str) {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn stop_linux_session(shared: &SharedPipeline) {
-    if let Some(mut session) = shared
+    let session = shared
         .linux_session
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .take()
-    {
+        .take();
+    if let Some(mut session) = session {
         let _ = session.stop();
     }
 }
@@ -4706,6 +4766,26 @@ mod tests {
         }
         assert!(H264Decoder::new().err().unwrap().contains("hardware-only"));
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keyframe_retry_rearms_after_the_interval() {
+        let start = std::time::Instant::now();
+        let mut waiting = None;
+        assert!(!linux_keyframe_retry_due(&mut waiting, start));
+        assert!(!linux_keyframe_retry_due(
+            &mut waiting,
+            start + LINUX_KEYFRAME_RETRY / 2
+        ));
+        assert!(linux_keyframe_retry_due(
+            &mut waiting,
+            start + LINUX_KEYFRAME_RETRY
+        ));
+        assert!(!linux_keyframe_retry_due(
+            &mut waiting,
+            start + LINUX_KEYFRAME_RETRY + LINUX_KEYFRAME_RETRY / 2
+        ));
     }
 
     #[test]

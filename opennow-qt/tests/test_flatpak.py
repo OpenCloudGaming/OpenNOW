@@ -169,10 +169,19 @@ class FlatpakTests(unittest.TestCase):
         self.assertEqual(len(archives), 1)
         archive = archives[0]
         self.assertNotIn("only-arches", archive)
-        self.assertEqual(archive["url"], "https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz")
-        self.assertEqual(len(archive["sha256"]), 64)
+        self.assertEqual(archive["url"], "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz")
+        self.assertEqual(archive["sha256"], "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da")
         patches = ROOT / "native/opennow-streamer/vendor/ffmpeg-sys-next/patches/v4l2-request"
         self.assertTrue(sorted(patches.glob("*.patch")))
+
+    def test_sdl3_uses_the_pinned_release_archive(self):
+        manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())
+        sdl = next(module for module in manifest["modules"] if module["name"] == "sdl3")
+        self.assertEqual(sdl["sources"], [{
+            "type": "archive",
+            "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.2.30/SDL3-3.2.30.tar.gz",
+            "sha256": "4c3b09330d866dc52eb65b66259a6684ad387252ca8c57901b3a2b534eb42e3d",
+        }])
 
     def test_export_excludes_oversized_icons_and_preserves_supported_icons(self):
         manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())

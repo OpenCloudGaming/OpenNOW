@@ -200,8 +200,8 @@ See the repository's `AGENTS.md` for the full ownership map and invariants.
 For Raspberry Pi 4 and Pi 5, see the [Raspberry Pi OS requirements and hardware
 acceptance checklist](../docs/raspberry-pi.md).
 
-Settings → About → Copy diagnostics exports a bounded report containing both
-`native-streamer.log` and `qt-native.log` from the core's diagnostics directory
+Settings → About → Copy diagnostics exports one text file combining the retained logs
+and runtime snapshot from the core's diagnostics directory
 (`%APPDATA%/OpenNOW/diagnostics` on Windows, or `OPENNOW_DATA_DIR/diagnostics`).
 Reproduce the problem, wait at least 10 seconds, then export before closing the app.
 
@@ -442,10 +442,11 @@ Useful development switches are `--route <name>`, `--overlay <name>`,
 `--reduced-motion`, `--core <path>` and `--screenshot <png-path>`. The test suite
 opens every route and overlay with QML warnings treated as failures.
 
-The diagnostics directory contains a redacted \`master.log\` with timestamp-ordered
-core RPC, Qt, native streamer, and child-process traces. It refreshes during the
-run and on export, with bounded history from each source. The diagnostics export
-also includes a structured runtime snapshot.
+The diagnostics directory contains a redacted `master.log` combining the complete retained
+core RPC, Qt, native streamer, and child-process logs, including rotated files.
+New entries are appended in timestamp order, and continuation lines stay with their event.
+Settings → About → Copy diagnostics saves one text file with the same timeline
+and the structured runtime snapshot.
 
 The desktop free-tier queue selector compares PrintedWaste queue estimates with
 local TCP latency before a new NVIDIA launch. The choice is session-local; “Use

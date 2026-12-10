@@ -336,7 +336,7 @@ QtObject {
             for (const scale of [0.9, 1.4]) {
                 DesktopTokens.uiScale = scale
                 const longGame = game("layout")
-                longGame.title = "A much longer game title: Complete Ultimate Edition"
+                longGame.title = "A much longer game title: Complete <Ultimate> Edition"
                 const card = cardComponent.createObject(screen, {game:longGame, owned:true})
                 const originalMode = AppController.inputMode
                 AppController.inputMode = "pointer"
@@ -347,6 +347,8 @@ QtObject {
                 AppController.inputMode = originalMode
                 const title = namedChild(card, "storeCardTitle")
                 const metadata = namedChild(card, "storeCardMetadata")
+                check(title.textFormat === Text.PlainText && title.text === longGame.title,
+                    "Store card did not display a literal catalog title")
                 check(title.color.toString() === Theme.label.toString(), "Store caption ignores theme")
                 check(title.y >= card.artHeight && metadata.y >= title.y + title.height
                     && metadata.y + metadata.height <= card.height,
@@ -441,11 +443,12 @@ QtObject {
         const pager = namedChild(weekly, "heroPager")
         actions.forceLayout()
         check(pager.y - actions.y - actions.height >= DesktopTokens.px(12),
-            "the compact hero did not leave space between its actions and progress indicators")
-        weekly.slideProgress = 0.5
-        weekly.nextSlide()
-        check(weekly.slideGame.id === editions[1].id && weekly.slideProgress === 0,
-            "Home did not advance the weekly hero and reset progress")
+            "the compact hero did not leave space between its actions and slide indicators")
+        const advanceTimer = Array.from(weekly.resources).find(resource => resource.objectName === "heroAdvanceTimer")
+        check(advanceTimer && advanceTimer.interval === 6000 && advanceTimer.repeat,
+            "Home does not use a six-second timer to rotate the weekly hero")
+        advanceTimer.triggered()
+        check(weekly.slideGame.id === editions[1].id, "the timer did not advance the weekly hero")
         weekly.nextSlide()
         check(weekly.slideGame.id === editions[0].id, "the weekly hero did not wrap")
         home.destroy()

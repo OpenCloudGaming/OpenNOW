@@ -52,6 +52,7 @@ private:
         std::array<double, 8> targetPrimariesValue{};
     };
     [[nodiscard]] static State stateForDescription(const Description &description);
+    void publish(State value);
     struct Private;
     std::unique_ptr<Private> d;
 };

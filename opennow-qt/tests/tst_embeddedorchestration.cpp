@@ -1088,6 +1088,75 @@ private slots:
         QCOMPARE(engine.evaluate(QStringLiteral("requests[0].params.sessionId")).toString(), QStringLiteral("browser-session"));
     }
 
+    void blockedReplacementOffersExplicitEndWithoutLaunching()
+    {
+        QJSEngine engine;
+        engine.installExtensions(QJSEngine::TranslationExtension);
+        QVERIFY(prepareLaunchGuards(engine));
+        for (const auto &name : {"resolveSessionConflict", "stopConflictingSession", "showSessionStopFailure"})
+            QVERIFY(loadShellFunction(engine, QString::fromLatin1(name)));
+        const auto shell = source(QStringLiteral("qml/state/ShellStore.qml"));
+        const auto handler = QRegularExpression(QStringLiteral(
+            "        function onResponseReceived\\([^\\n]*\\) \\{.*?\\n        \\}"),
+            QRegularExpression::DotMatchesEverythingOption).match(
+                shell.section(QStringLiteral("property Connections launchInspectionResponses:"), 1));
+        QVERIFY(handler.hasMatch());
+        QVERIFY(!engine.evaluate(handler.captured()).isError());
+        const auto result = engine.evaluate(QStringLiteral(R"JS(
+            var root = this, ready = true, streamBusy = false, streamStopRequestId = '', storeLaunchRequestId = '';
+            var streamState = 'conflict', streamMessage = '', lastError = '', forceNewAfterStop = false;
+            var conflictSession = {sessionId:'existing', streamingBaseUrl:'https://region'};
+            var pendingLaunchParams = {appId:'123',catalogAppId:'parent',variantId:'123',selectionIdentity:'selection',
+                authGeneration:0,actionGeneration:0,requestContextKey:''};
+            var requests = [], routes = [];
+            var CoreClient = {request:function(method,params){
+                requests.push({method:method,params:params}); return 'request-' + requests.length;
+            }};
+            var AppController = {overlay:'session-conflict', showOverlay:function(name){this.overlay=name;},
+                navigateFromLastPrimary:function(route){routes.push(route);}};
+            function matchesAuthScope(scope){return scope === 'current';}
+            catalogOwner.adoptGame = function(){};
+            resolveSessionConflict('new');
+            onResponseReceived('request-1', {scope:'current', appId:'parent',variantId:'123',
+                game:{id:'parent',variants:[{id:'123'}]},
+                decision:{status:'metadata_unconfirmed',message:'Replacement unavailable'}});
+        )JS"));
+        QVERIFY2(!result.isError(), qPrintable(result.toString()));
+        QCOMPARE(engine.evaluate(QStringLiteral("requests.length")).toInt(), 1);
+        QCOMPARE(engine.evaluate(QStringLiteral("requests[0].method")).toString(), QStringLiteral("catalog.launch.inspect"));
+        QCOMPARE(engine.evaluate(QStringLiteral("streamState")).toString(), QStringLiteral("conflict"));
+        QCOMPARE(engine.evaluate(QStringLiteral("AppController.overlay")).toString(), QStringLiteral("session-conflict"));
+        QCOMPARE(engine.evaluate(QStringLiteral("streamMessage")).toString(), QStringLiteral("Replacement unavailable"));
+        QCOMPARE(engine.evaluate(QStringLiteral("routes.length")).toInt(), 0);
+        QVERIFY(engine.evaluate(QStringLiteral("pendingLaunchParams === null")).toBool());
+
+        QVERIFY(!engine.evaluate(QStringLiteral("resolveSessionConflict('new')")).isError());
+        QCOMPARE(engine.evaluate(QStringLiteral("requests.length")).toInt(), 2);
+        QCOMPARE(engine.evaluate(QStringLiteral("requests[1].method")).toString(), QStringLiteral("session.stop"));
+        QCOMPARE(engine.evaluate(QStringLiteral("requests[1].params.sessionId")).toString(), QStringLiteral("existing"));
+        QVERIFY(engine.evaluate(QStringLiteral("pendingLaunchParams === null")).toBool());
+
+        QVERIFY(loadShellFunction(engine, QStringLiteral("onResponseReceived"), 8));
+        const auto stopped = engine.evaluate(QStringLiteral(R"JS(
+            var Qt = {callLater:function(){}};
+            var settingsOwner = {acceptResponse:function(){return false;}};
+            var onboardingOwner = {acceptResponse:function(){return false;}};
+            var activeSession = null, remoteSessions = [conflictSession], creates = 0;
+            function ownedSessionTermination(){return null;}
+            function finishArtworkRequest(){return false;}
+            function acceptStreamingSession(session){activeSession=session;}
+            function createPendingSession(){++creates;}
+            AppController.route = 'inserting';
+            AppController.navigate = function(route){this.route=route;};
+            onResponseReceived('request-2', {sessionId:'existing', session:null, stopped:true});
+        )JS"));
+        QVERIFY2(!stopped.isError(), qPrintable(stopped.toString()));
+        QCOMPARE(engine.evaluate(QStringLiteral("creates")).toInt(), 0);
+        QCOMPARE(engine.evaluate(QStringLiteral("requests.length")).toInt(), 2);
+        QCOMPARE(engine.evaluate(QStringLiteral("AppController.route")).toString(), QStringLiteral("home"));
+        QVERIFY(engine.evaluate(QStringLiteral("conflictSession === null && !forceNewAfterStop")).toBool());
+    }
+
     void refusedCreateLeavesRequestingState()
     {
         QJSEngine engine;

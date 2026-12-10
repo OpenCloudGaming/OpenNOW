@@ -287,11 +287,16 @@ unsafe fn initialize_xinput(
     {
         return Err("XInput2 extension is unavailable".to_owned());
     }
+    // The raw reader and the Qt/SDL window use separate X11 connections.
+    // XI 2.0 stops delivering raw events to the reader when the window grabs
+    // the pointer. Use XI 2.1 or let the window's input path handle capture.
     let mut major = 2;
-    let mut minor = 0;
-    if unsafe { (xi.XIQueryVersion)(display, &mut major, &mut minor) } != 0 || major < 2 {
+    let mut minor = 1;
+    if unsafe { (xi.XIQueryVersion)(display, &mut major, &mut minor) } != 0
+        || (major, minor) < (2, 1)
+    {
         return Err(format!(
-            "XInput2 2.0 is required (server reported {major}.{minor})"
+            "XInput2 2.1 is required for raw mouse capture during pointer grabs (server reported {major}.{minor})"
         ));
     }
     let mut mask = [0_u8; 4];

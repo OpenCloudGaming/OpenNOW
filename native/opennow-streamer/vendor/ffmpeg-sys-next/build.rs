@@ -128,18 +128,7 @@ impl ParseCallbacks for Callbacks {
     }
 }
 
-fn version() -> String {
-    let major: u8 = env::var("CARGO_PKG_VERSION_MAJOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let minor: u8 = env::var("CARGO_PKG_VERSION_MINOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-
-    format!("{major}.{minor}")
-}
+const FFMPEG_RELEASE: &str = "9.0.3";
 
 fn output() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").unwrap())
@@ -182,22 +171,22 @@ fn v4l2_request_patchset() -> String {
     format!("v4l2-request-{hash:016x}")
 }
 
-fn source() -> PathBuf {
+fn build_id() -> String {
     if use_v4l2_request() {
-        output().join(format!("ffmpeg-{}-{}", version(), v4l2_request_patchset()))
+        format!("{FFMPEG_RELEASE}-{}", v4l2_request_patchset())
     } else {
-        output().join(format!("ffmpeg-{}", version()))
+        FFMPEG_RELEASE.to_string()
     }
+}
+
+fn source() -> PathBuf {
+    output().join(format!("ffmpeg-{}", build_id()))
 }
 
 fn search() -> PathBuf {
     let mut absolute = env::current_dir().unwrap();
     absolute.push(output());
-    absolute.push(if use_v4l2_request() {
-        format!("dist-{}", v4l2_request_patchset())
-    } else {
-        "dist".to_string()
-    });
+    absolute.push(format!("dist-{}", build_id()));
 
     absolute
 }
@@ -227,11 +216,11 @@ fn apply_v4l2_request_patches(source_dir: &Path) -> io::Result<()> {
 }
 
 fn fetch() -> io::Result<()> {
+    let source_dir = source();
+    if source_dir.exists() {
+        fs::remove_dir_all(&source_dir)?;
+    }
     if let Some(archive) = env::var_os("OPENNOW_FFMPEG_ARCHIVE") {
-        let source_dir = source();
-        if source_dir.exists() {
-            fs::remove_dir_all(&source_dir)?;
-        }
         fs::create_dir_all(&source_dir)?;
         let status = Command::new("tar")
             .arg("--extract")
@@ -244,52 +233,25 @@ fn fetch() -> io::Result<()> {
         if !status.success() || !source_dir.join("configure").is_file() {
             return Err(io::Error::other("offline FFmpeg source extraction failed"));
         }
-        if use_v4l2_request() {
-            apply_v4l2_request_patches(&source_dir)?;
+    } else {
+        let mut git = Command::new("git");
+        if cfg!(target_os = "windows") {
+            git.args(["-c", "core.autocrlf=false"]);
         }
-        return Ok(());
-    }
-    if use_v4l2_request() {
-        let source_dir = source();
-        if source_dir.exists() {
-            fs::remove_dir_all(&source_dir)?;
-        }
-        let status = Command::new("git")
-            .arg("clone")
-            .arg("--depth=1")
-            .arg("-b")
-            .arg(format!("n{}", version()))
+        let status = git
+            .args(["clone", "--depth=1", "-b"])
+            .arg(format!("n{FFMPEG_RELEASE}"))
             .arg("https://github.com/FFmpeg/FFmpeg")
             .arg(&source_dir)
             .status()?;
         if !status.success() {
             return Err(io::Error::other("FFmpeg release fetch failed"));
         }
-        return apply_v4l2_request_patches(&source_dir);
     }
-    let output_base_path = output();
-    let clone_dest_dir = format!("ffmpeg-{}", version());
-    let _ = std::fs::remove_dir_all(output_base_path.join(&clone_dest_dir));
-    let status = Command::new("git")
-        .current_dir(&output_base_path)
-        .args(if cfg!(target_os = "windows") {
-            vec!["-c", "core.autocrlf=false"]
-        } else {
-            vec![]
-        })
-        .arg("clone")
-        .arg("--depth=1")
-        .arg("-b")
-        .arg(format!("release/{}", version()))
-        .arg("https://github.com/FFmpeg/FFmpeg")
-        .arg(&clone_dest_dir)
-        .status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("fetch failed"))
+    if use_v4l2_request() {
+        apply_v4l2_request_patches(&source_dir)?;
     }
+    Ok(())
 }
 
 fn switch(configure: &mut Command, feature: &str, name: &str) {

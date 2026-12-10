@@ -24,6 +24,7 @@ struct WaylandHdrOutput::Private
 {
     WaylandHdrOutput *q = nullptr;
     QPointer<QWindow> window;
+    QPointer<QScreen> observedScreen;
     std::vector<QMetaObject::Connection> windowConnections;
     std::vector<QMetaObject::Connection> screenConnections;
     mutable QMutex mutex;
@@ -32,27 +33,17 @@ struct WaylandHdrOutput::Private
     bool queued = false;
     bool surfaceAlive = false;
 
-    void publish(State value = {})
-    {
-        {
-            QMutexLocker lock(&mutex);
-            if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits
-                && snapshot.minimumNits == value.minimumNits
-                && snapshot.maximumNits == value.maximumNits
-                && snapshot.targetMinimumNits == value.targetMinimumNits
-                && snapshot.targetMaximumNits == value.targetMaximumNits
-                && snapshot.targetPrimaries == value.targetPrimaries)
-                return;
-            snapshot = value;
-        }
-        emit q->changed();
-    }
-
     void invalidate()
     {
+        observedScreen = eligibleScreen();
         ++generation;
-        publish();
+        q->publish({});
         schedule();
+    }
+
+    void windowGeometryChanged()
+    {
+        if (eligibleScreen() != observedScreen) invalidate();
     }
 
     void schedule()
@@ -142,7 +133,7 @@ struct WaylandHdrOutput::Private
             && screenOutput(outputScreen) == nativeOutput;
         const State result = validOutput ? stateForDescription(metadata) : State{};
         clearRequest();
-        if (current) publish(result);
+        if (current) q->publish(result);
         else schedule();
     }
 
@@ -263,14 +254,14 @@ struct WaylandHdrOutput::Private
 #ifdef OPENNOW_WAYLAND_HDR
         if (!registryReady || !managerReady || !manager) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         auto *screen = eligibleScreen();
         auto *native = screenOutput(screen);
         if (!native) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         if (outputScreen != screen || nativeOutput != native) {
@@ -375,6 +366,22 @@ WaylandHdrOutput::State WaylandHdrOutput::state() const
     return d->snapshot;
 }
 
+void WaylandHdrOutput::publish(State value)
+{
+    {
+        QMutexLocker lock(&d->mutex);
+        const auto &snapshot = d->snapshot;
+        if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits
+            && snapshot.minimumNits == value.minimumNits && snapshot.maximumNits == value.maximumNits
+            && snapshot.targetMinimumNits == value.targetMinimumNits
+            && snapshot.targetMaximumNits == value.targetMaximumNits
+            && snapshot.targetPrimaries == value.targetPrimaries)
+            return;
+        d->snapshot = value;
+    }
+    emit changed();
+}
+
 WaylandHdrOutput::State WaylandHdrOutput::stateForDescription(const Description &value)
 {
     if (!value.ready || !value.complete || !value.primaries || !value.pq || value.power || value.icc
@@ -411,6 +418,8 @@ bool WaylandHdrOutput::eventFilter(QObject *watched, QEvent *event)
             break;
         case QEvent::Move:
         case QEvent::Resize:
+            d->windowGeometryChanged();
+            break;
         case QEvent::Show:
         case QEvent::Hide:
         case QEvent::WindowStateChange:
