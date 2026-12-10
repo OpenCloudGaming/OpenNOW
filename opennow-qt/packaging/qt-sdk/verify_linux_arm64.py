@@ -67,6 +67,8 @@ def verify_elf(binary, roots):
                  re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", required_versions)), default=())
     if glibc > GLIBC_FLOOR:
         raise ValueError(f"{binary}: requires GLIBC_{'.'.join(map(str, glibc))}, newer than 2.39")
+    if re.search(r"^\s*Type:\s*REL(?:\s|$)", header, re.MULTILINE):
+        return {}, glibc
     dynamic = output("readelf", "-W", "-d", binary)
     for entries in re.findall(r"\((?:RPATH|RUNPATH)\).*?\[([^]]*)\]", dynamic):
         for entry in entries.split(":"):

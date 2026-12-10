@@ -88,6 +88,12 @@ class LinuxArm64QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an AArch64 ELF"):
             self.verify_elf("Advanced Micro Devices X86-64", ["2.39"])
 
+    def test_relocatable_sdk_objects_get_architecture_check_without_ldd(self):
+        with patch.object(verify_linux_arm64, "output",
+                          return_value="  Type: REL (Relocatable file)\n  Machine: AArch64\n") as output:
+            self.assertEqual(verify_linux_arm64.verify_elf(self.binary, (self.qt,)), ({}, ()))
+            output.assert_called_once_with("readelf", "-W", "-h", "-V", self.binary)
+
     def test_rejects_build_paths_and_relative_search_paths(self):
         for runpath in (str(self.root / "qt-ffmpeg/lib"), ":$ORIGIN/../lib", "$ORIGIN/../../app-build"):
             with self.subTest(runpath=runpath), self.assertRaisesRegex(ValueError, "unexpected runtime search path"):
