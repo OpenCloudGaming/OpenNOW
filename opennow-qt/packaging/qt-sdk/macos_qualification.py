@@ -229,6 +229,29 @@ def qml_plugin_images(root, images, qml_dir, plugin_dir):
     return plugins
 
 
+def normalize_qml_rpaths(root, arch):
+    root = root.resolve(strict=True)
+    images = read_mach_o(root, arch)
+    plugins = root / "Contents/PlugIns"
+    qml = root / "Contents/Resources/qml"
+    changed = False
+    for path in sorted(qml_plugin_images(root, images, qml, plugins)):
+        if path.parent != plugins:
+            continue
+        stale = [rpath for rpath in images[path].rpaths
+                 if re.fullmatch(r"@loader_path/(?:\.\./)+lib/?", rpath)
+                 and not (path.parent / rpath.removeprefix("@loader_path/")).resolve().is_relative_to(root)]
+        if not stale:
+            continue
+        args = [arg for rpath in stale for arg in ("-delete_rpath", rpath)]
+        subprocess.run(["install_name_tool", *args, path], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", path], check=True)
+        changed = True
+    if changed:
+        subprocess.run(["codesign", "--force", "--sign", "-", "--preserve-metadata=identifier,entitlements",
+                        root], check=True)
+
+
 def read_cmake_cache(path):
     entries = {}
     for line in path.read_text().splitlines():
@@ -312,7 +335,7 @@ def smoke(app):
 def main():
     parser = argparse.ArgumentParser(description="Verify native macOS Qt SDK qualification inputs and packages")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("sdk", "bundle"):
+    for name in ("sdk", "bundle", "normalize-bundle"):
         command = commands.add_parser(name)
         command.add_argument("tree", type=Path)
         command.add_argument("arch", choices=("arm64", "x86_64"))
@@ -327,6 +350,8 @@ def main():
     try:
         if args.command in {"sdk", "bundle"}:
             verify_tree(args.tree, args.arch, sdk=args.command == "sdk")
+        elif args.command == "normalize-bundle":
+            normalize_qml_rpaths(args.tree, args.arch)
         elif args.command == "ffmpeg-cache":
             verify_ffmpeg_cache(args.cache, args.prefix)
         elif args.command == "app-cache":

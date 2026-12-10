@@ -176,6 +176,8 @@ grep -E 'Using Qt multimedia with FFmpeg version "?7\.1\.6("? |$)' "$evidence/qt
 cmake --install "$build" --prefix "$work/stage"
 app="$work/stage/OpenNOW.app"
 test -d "$app"
+"$python" "$audit" normalize-bundle "$app" "$arch"
+codesign --verify --deep --strict "$app"
 name="OpenNOW-macos-$arch-Qt-6.11.3-qualification"
 zip="$work/$name.zip"
 dmg="$work/$name.dmg"

@@ -31,7 +31,9 @@ checks the FFmpeg headers/libraries chosen by Qt, moves the installed SDK
 away from its original source/build/install paths and tests it there,
 builds OpenNOW with the relocated Qt and private SDL prefix, and runs
 locked native Rust tests and the Qt offscreen/test-media checks. After
-installing OpenNOW it extracts the ZIP and mounts, verifies and copies
+installing OpenNOW, it removes stale SDK-relative run paths that escape
+the bundle from Qt QML plugins moved into `Contents/PlugIns`, then reseals
+the changed diagnostic bundle. It extracts the ZIP and mounts, verifies and copies
 out the read-only DMG. With the SDK and development prefixes not
 available at their original paths, it checks both relocated applications:
 

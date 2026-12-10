@@ -118,7 +118,7 @@ def require_machine(path, arch):
 
 
 def prefix_path(path, prefix):
-    if not path.resolve(strict=True).is_relative_to(prefix.resolve(strict=True)):
+    if not path.is_absolute() or not path.resolve(strict=True).is_relative_to(prefix.resolve(strict=True)):
         raise ValueError(f"{path} is outside the selected prefix {prefix}")
 
 
@@ -289,6 +289,25 @@ def check_cache(cache, host, target, sdl, qtpaths):
             require_path(Path(value), root / "lib/cmake" / package)
 
 
+def check_sdk_paths(manifest, host, target):
+    private = set()
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        kind, value = line.split("=", 1)
+        if kind in ("host", "target"):
+            path = Path(value)
+            prefix_path(path, host if kind == "host" else target)
+            if kind == "host":
+                require_machine(path, "x64")
+        elif kind in ("include:GuiPrivate", "include:QuickPrivate"):
+            for include in filter(None, value.split(";")):
+                prefix_path(Path(include), target)
+                private.add(kind)
+        else:
+            raise ValueError(f"Unexpected SDK path kind: {kind}")
+    if private != {"include:GuiPrivate", "include:QuickPrivate"}:
+        raise ValueError(f"Missing concrete private header paths: {private}")
+
+
 def inspect_payload(payload, arch, target, sdl):
     binaries = (REPO / "opennow-qt/packaging/windows-release-binaries.txt").read_text().splitlines()
     for name in (*binaries, "Qt6Core.dll", "Qt6Quick.dll", "Qt6Multimedia.dll", "SDL3.dll"):
@@ -372,11 +391,7 @@ def build_app(work, arch):
         *msvc_cmake_options(tool_dir, ("CXX",)), *args, env=env)
     require_msvc_cmake(build, tool_dir, ("CXX",))
     check_cache(build / "CMakeCache.txt", host, target, sdl, qtpaths)
-    for line in (build / "windows-sdk-paths.txt").read_text(encoding="utf-8").splitlines():
-        kind, path = line.split("=", 1)
-        prefix_path(Path(path), host if kind == "host" else target)
-        if kind == "host":
-            require_machine(Path(path), "x64")
+    check_sdk_paths(build / "windows-sdk-paths.txt", host, target)
     run("cmake", "--build", build, "--target", "opennow-qt", "--parallel", JOBS, env=env)
     run("git", "diff", "--exit-code", "--",
         *(manifest.with_name("Cargo.lock") for manifest in manifests), cwd=REPO)

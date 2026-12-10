@@ -105,6 +105,25 @@ class BundleAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "QML plugin outside"):
             audit.qml_plugin_images(self.root, self.images, qml, plugins)
 
+    @patch.object(subprocess, "run")
+    @patch.object(audit, "read_mach_o")
+    def test_normalize_removes_only_displaced_qt_qml_run_paths(self, read, run):
+        plugin = self.file("Contents/PlugIns/libquickplugin.dylib")
+        link = self.root / "Contents/Resources/qml/QtQuick" / plugin.name
+        link.parent.mkdir(parents=True)
+        link.symlink_to(f"../../../PlugIns/{plugin.name}")
+        stale = "@loader_path/../../../lib"
+        self.images[plugin] = audit.MachO("13.0", False,
+                                        [stale, "@loader_path/../../lib", "/external/lib"], [], None)
+        self.images[self.plugin].rpaths = [stale]
+        read.return_value = self.images
+        audit.normalize_qml_rpaths(self.root, "arm64")
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["install_name_tool", "-delete_rpath", stale, plugin],
+            ["codesign", "--force", "--sign", "-", plugin],
+            ["codesign", "--force", "--sign", "-", "--preserve-metadata=identifier,entitlements", self.root],
+        ])
+
     def test_rejects_unresolved_load_even_if_frameworks_contains_same_basename(self):
         self.images[self.plugin].loads = ["@loader_path/libavcodec.61.dylib"]
         with self.assertRaisesRegex(ValueError, "unresolved"):

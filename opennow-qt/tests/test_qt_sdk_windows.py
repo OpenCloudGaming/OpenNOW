@@ -113,6 +113,22 @@ class WindowsSdkQualificationTests(unittest.TestCase):
                     windows.check_cache(cache, self.host, self.target, self.sdl, wrapper)
                 packages[package] = original
 
+    def test_sdk_path_manifest_handles_empty_conditional_private_includes(self):
+        include = self.target / "include"
+        include.mkdir(parents=True)
+        host_tool = binary(self.host / "bin/rcc.exe", "x64")
+        target_lib = binary(self.target / "bin/Qt6Gui.dll", "arm64")
+        manifest = self.work / "windows-sdk-paths.txt"
+        base = f"host={host_tool}\ntarget={target_lib}\ninclude:GuiPrivate={include}\n"
+        manifest.write_text(base + f"include:QuickPrivate=\ninclude:QuickPrivate=;{include};\n")
+        windows.check_sdk_paths(manifest, self.host, self.target)
+        manifest.write_text(base + "include:QuickPrivate=\n")
+        with self.assertRaisesRegex(ValueError, "Missing concrete private header paths"):
+            windows.check_sdk_paths(manifest, self.host, self.target)
+        manifest.write_text(base + f"include:QuickPrivate={self.host}\n")
+        with self.assertRaisesRegex(ValueError, "outside the selected prefix"):
+            windows.check_sdk_paths(manifest, self.host, self.target)
+
     def test_deployment_rejects_wrong_machine_and_wrong_ffmpeg(self):
         payload = self.work / "payload"
         binaries = (windows.REPO / "opennow-qt/packaging/windows-release-binaries.txt").read_text()
