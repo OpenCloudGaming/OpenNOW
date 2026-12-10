@@ -1,15 +1,26 @@
 import importlib.util
+import os
 from pathlib import Path
+import shutil
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-VERIFIER = ROOT / "opennow-qt/packaging/qt-sdk/verify_linux_arm64.py"
-spec = importlib.util.spec_from_file_location("verify_linux_arm64", VERIFIER)
-verify_linux_arm64 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(verify_linux_arm64)
+
+
+def load_qualification_module(name):
+    path = ROOT / "opennow-qt/packaging/qt-sdk" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+verify_linux_arm64 = load_qualification_module("verify_linux_arm64")
+linux_arm64_sdk_cache = load_qualification_module("linux_arm64_sdk_cache")
 
 
 class LinuxArm64QualificationTests(unittest.TestCase):
@@ -106,6 +117,104 @@ class LinuxArm64QualificationTests(unittest.TestCase):
             verify_linux_arm64.verify_dependency_origin(
                 self.binary, "libavcodec.so.63", self.qt / "lib/libavcodec.so.63",
                 self.app, self.qt, self.sdl)
+
+    def test_sdk_only_audit_rejects_app_libraries_and_missing_package(self):
+        with self.assertRaisesRegex(ValueError, "libopennow_streamer_ffi.so resolved to unexpected"):
+            verify_linux_arm64.verify_dependency_origin(
+                self.qt_lib, "libopennow_streamer_ffi.so", self.app / "lib/libopennow_streamer_ffi.so",
+                None, self.qt, self.sdl)
+        with self.assertRaisesRegex(ValueError, "missing SDK CMake package Qt6"):
+            verify_linux_arm64.verify_sdk(self.qt, self.sdl, [])
+
+
+class LinuxArm64SdkCacheTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.sdk = self.root / "sdk"
+        self.qt = self.sdk / "qt"
+        self.sdl = self.sdk / "sdl"
+        self.qt.mkdir(parents=True)
+        self.sdl.mkdir()
+        self.qmake = self.qt / "qmake"
+        self.qmake.write_bytes(b"installed qmake")
+        self.qmake.chmod(0o755)
+        self.link = self.qt / "qmake6"
+        self.link.symlink_to("qmake")
+        (self.sdl / "sdl3.pc").write_bytes(b"installed sdl")
+        self.identity = self.root / "identity.json"
+        self.identity.write_text("pinned patched sources and native Noble host")
+
+    def test_exact_identity_and_installed_contents(self):
+        linux_arm64_sdk_cache.record(self.sdk, self.identity)
+        archive = self.root / "restored.tar"
+        with tarfile.open(archive, "w") as tar:
+            tar.add(self.sdk, arcname="sdk")
+        shutil.rmtree(self.sdk)
+        with tarfile.open(archive, "r") as tar:
+            tar.extractall(self.root, filter="data")
+        linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+        self.identity.write_text("different compiler, OS or build recipe")
+        with self.assertRaisesRegex(ValueError, "Cached SDK identity"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+
+    def test_rejects_mutated_mode_bytes_and_unexpected_files(self):
+        linux_arm64_sdk_cache.record(self.sdk, self.identity)
+        self.qmake.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "qt/qmake: SDK content"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+        self.qmake.chmod(0o755)
+        self.qmake.write_bytes(b"wrong qmake")
+        with self.assertRaisesRegex(ValueError, "qt/qmake: SDK content"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+        self.qmake.write_bytes(b"installed qmake")
+        (self.qt / "untracked").touch()
+        with self.assertRaisesRegex(ValueError, "qt/untracked: SDK content"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+
+    def test_rejects_missing_files_and_prefix_escapes(self):
+        linux_arm64_sdk_cache.record(self.sdk, self.identity)
+        self.link.unlink()
+        with self.assertRaisesRegex(ValueError, "qt/qmake6: SDK content"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+        self.link.symlink_to(self.sdl / "sdl3.pc")
+        with self.assertRaisesRegex(ValueError, "symlink leaves the selected qt SDK"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
+
+    def test_sdk_identity_depends_on_sdk_recipe_and_toolchain_not_app(self):
+        recipe = self.root / linux_arm64_sdk_cache.RECIPE_FILES[0]
+        for name in linux_arm64_sdk_cache.RECIPE_FILES:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        compiler = self.root / "gcc"
+        compiler.write_text("gcc first build")
+        with patch.dict(os.environ, {"CC": "gcc", "CXX": "g++", "LC_ALL": "C"}), \
+             patch.object(linux_arm64_sdk_cache, "BUILD_TOOLS", ()), \
+             patch.object(linux_arm64_sdk_cache.shutil, "which", return_value=str(compiler)), \
+             patch.object(linux_arm64_sdk_cache, "command", return_value="installed\tlibstdc++6\t14"):
+            original = linux_arm64_sdk_cache.sdk_identity(self.root, self.sdk)
+            (self.root / "opennow.cpp").write_text("application only")
+            self.assertEqual(original, linux_arm64_sdk_cache.sdk_identity(self.root, self.sdk))
+            recipe.write_text("different configure flags")
+            changed = linux_arm64_sdk_cache.sdk_identity(self.root, self.sdk)
+            self.assertNotEqual(original["recipe"], changed["recipe"])
+            compiler.write_text("gcc rebuilt with same --version output")
+            rebuilt = linux_arm64_sdk_cache.sdk_identity(self.root, self.sdk)
+            self.assertNotEqual(changed["tools"], rebuilt["tools"])
+            self.assertNotEqual(rebuilt["prefix"], linux_arm64_sdk_cache.sdk_identity(
+                self.root, self.root / "relocated-sdk")["prefix"])
+
+    def test_no_separate_build_tree_or_symlink_manifest(self):
+        (self.sdk / "qt-build").mkdir()
+        with self.assertRaisesRegex(ValueError, "expected only the Qt and SDL installations"):
+            linux_arm64_sdk_cache.record(self.sdk, self.identity)
+        (self.sdk / "qt-build").rmdir()
+        manifest = self.sdk / linux_arm64_sdk_cache.MANIFEST
+        manifest.symlink_to(self.identity)
+        with self.assertRaisesRegex(ValueError, "missing SDK manifest"):
+            linux_arm64_sdk_cache.verify(self.sdk, self.identity)
 
 
 if __name__ == "__main__":

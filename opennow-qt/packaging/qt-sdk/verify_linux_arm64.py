@@ -77,13 +77,13 @@ def verify_elf(binary, roots):
 
 
 def verify_dependency_origin(binary, name, location, app, qt, sdl):
-    allowed = (*HOST_LIBDIRS, app, qt, sdl)
+    allowed = (*HOST_LIBDIRS, qt, sdl) if app is None else (*HOST_LIBDIRS, app, qt, sdl)
     if name.startswith("libQt6"):
         allowed = (qt / "lib",)
     elif name.startswith("libSDL3"):
         allowed = (sdl / "lib",)
     elif name == "libopennow_streamer_ffi.so":
-        allowed = (app / "lib",)
+        allowed = () if app is None else (app / "lib",)
     elif FFMPEG_LIBRARY.match(name):
         if name not in QT_FFMPEG_SONAMES:
             raise ValueError(f"{binary}: unexpected FFmpeg ABI {name}")
@@ -111,16 +111,11 @@ def require_dependencies(binary, libraries, required):
         raise ValueError(f"{binary}: missing runtime libraries {', '.join(sorted(missing))}")
 
 
-def verify(app, qt, sdl, platform_plugins):
-    app_binary = app / "bin/opennow-qt"
-    streamer = app / "bin/opennow-streamer"
-    streamer_ffi = app / "lib/libopennow_streamer_ffi.so"
-    multimedia = qt / "plugins/multimedia/libffmpegmediaplugin.so"
+def sdk_binaries(qt, sdl, platform_plugins):
     required = {
-        app_binary, streamer, streamer_ffi, app / "bin/opennow-core",
-        app / "bin/opennow-update-helper", app / "bin/opennow-acceptance-verify",
         qt / "bin/qmake", qt / "libexec/qmlcachegen", qt / "libexec/qmlimportscanner",
-        multimedia, qt / "plugins/imageformats/libqsvg.so", qt / "plugins/platforms/libqxcb.so",
+        qt / "plugins/multimedia/libffmpegmediaplugin.so",
+        qt / "plugins/imageformats/libqsvg.so", qt / "plugins/platforms/libqxcb.so",
         qt / "plugins/wayland-shell-integration/libxdg-shell.so",
         sdl / "lib/libSDL3.so.0",
         *(qt / "plugins/platforms" / name for name in platform_plugins),
@@ -129,14 +124,17 @@ def verify(app, qt, sdl, platform_plugins):
         if not (qt / "qml" / module / "qmldir").is_file():
             raise ValueError(f"{qt}: missing QML module {module}")
 
-    roots = (app, qt, sdl)
-    elfs = set(binaries_in(app, ("bin", "lib")))
-    elfs.update(binaries_in(qt, ("bin", "lib", "libexec", "plugins", "qml")))
+    elfs = set(binaries_in(qt, ("bin", "lib", "libexec", "plugins", "qml")))
     elfs.update(binaries_in(sdl, ("lib",)))
+    return required, elfs
+
+
+def verify_closures(required, elfs, qt, sdl, app=None):
     for binary in sorted(required):
         if binary.resolve() not in elfs:
             raise ValueError(f"{binary}: missing qualification ELF")
 
+    roots = (qt, sdl) if app is None else (app, qt, sdl)
     closures = {}
     highest_glibc = ()
     for binary in sorted(elfs):
@@ -145,15 +143,39 @@ def verify(app, qt, sdl, platform_plugins):
             verify_dependency_origin(binary, name, location, app, qt, sdl)
         closures[binary] = libraries
         highest_glibc = max(highest_glibc, glibc)
+    multimedia = qt / "plugins/multimedia/libffmpegmediaplugin.so"
+    require_dependencies(multimedia, closures[multimedia.resolve()], QT_FFMPEG_SONAMES)
+    print(f"Verified {len(elfs)} AArch64 ELF objects, maximum GLIBC_{'.'.join(map(str, highest_glibc))}")
+    return closures
+
+
+def verify_sdk(qt, sdl, platform_plugins):
+    for package in (*REQUIRED_QT_PACKAGES, "SDL3"):
+        prefix = sdl if package == "SDL3" else qt
+        if not (prefix / "lib/cmake" / package / f"{package}Config.cmake").is_file():
+            raise ValueError(f"{prefix}: missing SDK CMake package {package}")
+    required, elfs = sdk_binaries(qt, sdl, platform_plugins)
+    verify_closures(required, elfs, qt, sdl)
+
+
+def verify(app, qt, sdl, platform_plugins):
+    app_binary = app / "bin/opennow-qt"
+    streamer = app / "bin/opennow-streamer"
+    streamer_ffi = app / "lib/libopennow_streamer_ffi.so"
+    required, elfs = sdk_binaries(qt, sdl, platform_plugins)
+    required.update({
+        app_binary, streamer, streamer_ffi, app / "bin/opennow-core",
+        app / "bin/opennow-update-helper", app / "bin/opennow-acceptance-verify",
+    })
+    elfs.update(binaries_in(app, ("bin", "lib")))
+    closures = verify_closures(required, elfs, qt, sdl, app)
     require_dependencies(app_binary, closures[app_binary.resolve()], {
         "libQt6Core.so.6", "libQt6Quick.so.6", "libQt6Qml.so.6", "libQt6Multimedia.so.6",
         "libSDL3.so.0", "libopennow_streamer_ffi.so",
     })
-    require_dependencies(multimedia, closures[multimedia.resolve()], QT_FFMPEG_SONAMES)
     for binary in (app_binary, streamer, streamer_ffi):
         if any(FFMPEG_LIBRARY.match(name) for name in closures[binary.resolve()]):
             raise ValueError(f"{binary}: shared FFmpeg leaked into the OpenNOW native link closure")
-    print(f"Verified {len(elfs)} AArch64 ELF objects, maximum GLIBC_{'.'.join(map(str, highest_glibc))}")
     print("Qt Multimedia resolves all five FFmpeg 7.1 SONAMEs from the Qt SDK; the streamer does not link them")
 
 
@@ -161,6 +183,7 @@ def main():
     parser = argparse.ArgumentParser(description="Verify the native Noble ARM64 qualification link closure")
     commands = parser.add_subparsers(dest="command", required=True)
     for command, arguments in (("cache", ("cache", "qt", "sdl")),
+                               ("sdk", ("qt", "sdl", "platform_plugins")),
                                ("installed", ("app", "qt", "sdl", "platform_plugins"))):
         subparser = commands.add_parser(command)
         for argument in arguments:
@@ -169,6 +192,9 @@ def main():
     try:
         if args.command == "cache":
             verify_cache(args.cache, args.qt.resolve(), args.sdl.resolve())
+        elif args.command == "sdk":
+            verify_sdk(args.qt.resolve(), args.sdl.resolve(),
+                       args.platform_plugins.read_text().strip().split(";"))
         else:
             verify(args.app.resolve(), args.qt.resolve(), args.sdl.resolve(),
                    args.platform_plugins.read_text().strip().split(";"))
