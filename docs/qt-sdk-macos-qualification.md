@@ -26,12 +26,38 @@ export OPENNOW_MACOS_ARCH=arm64 OPENNOW_RUST_TARGET=aarch64-apple-darwin
 bash .github/scripts/qualify-macos-qt-sdk.sh "$TMPDIR/opennow-qt-sdk-qualification"
 ```
 
-Inspect the `evidence` artifact from each job, even if it fails. The job
-checks the FFmpeg headers/libraries chosen by Qt, moves the installed SDK
-away from its original source/build/install paths and tests it there,
-builds OpenNOW with the relocated Qt and private SDL prefix, and runs
-locked native Rust tests and the Qt offscreen/test-media checks. After
-installing OpenNOW, it removes stale SDK-relative run paths that escape
+The workflow caches only the installed, relocated Qt and SDL prefixes
+(including Qt Multimedia's deployed FFmpeg dylibs), plus their provenance,
+inside a fresh private runner-temp directory. The exact key covers the
+native host and target architecture, macOS deployment target and runner OS
+build, selected Xcode/compiler and Apple SDK, build tools and flags, and
+the checksum-pinned SDK build/staging recipes and patch. OpenNOW code and
+qualification audits are not key inputs. GitHub's ordinary cache ref
+scoping applies: a same-repository PR can reuse its own prior qualification
+cache on another labeled run; cache entries written for a PR merge ref are
+not shared with other PRs. There is no prefix restore, system SDK fallback,
+or production/other-platform consumer. The local command above always
+builds from source.
+
+On a miss the job checks the FFmpeg inputs selected by Qt and moves
+both installed prefixes away from their original source/build/install
+paths. On both a miss and a hit the relocated SDK must pass Mach-O audits,
+a Qt version and prefix check, and an independent CMake configure/build/run
+probe against the private Qt and SDL packages. A hit additionally checks
+the saved build inputs, producing commit/tree and full prefix inventory
+before running SDK tools or loading its CMake files. The receipt checks
+integrity within GitHub's trusted cache scope; it is not a signature.
+Missing or invalid provenance on an exact hit fails qualification rather
+than falling back to another installation. The cache is saved after those SDK gates and
+before OpenNOW builds, so a later app or ZIP/DMG failure does not force
+another SDK build. Sources, build trees, probe, application, packages,
+and test outputs are never cached.
+
+Inspect the `evidence` artifact from each job, even if it fails. It includes
+the SDK input fingerprint, builder provenance, prefix sizes and fresh audit
+logs. Every run builds OpenNOW with the relocated Qt and private SDL
+prefix, and runs locked native Rust tests and the Qt offscreen/test-media
+checks. After installing OpenNOW, it removes stale SDK-relative run paths that escape
 the bundle from Qt QML plugins moved into `Contents/PlugIns`, then reseals
 the changed diagnostic bundle. It extracts the ZIP and mounts, verifies and copies
 out the read-only DMG. With the SDK and development prefixes not

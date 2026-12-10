@@ -217,6 +217,16 @@ def verify_tree(root, arch, sdk):
     print(f"Verified {len(images)} native {arch} Mach-O images in {root}")
 
 
+def verify_sdl_sdk(root, arch):
+    root = root.resolve(strict=True)
+    images = read_mach_o(root, arch)
+    main = require_image(root, images, root / "lib/libSDL3.0.dylib")
+    if images[main].identifier != "@rpath/libSDL3.0.dylib":
+        raise ValueError("Unexpected SDL SDK library install name")
+    audit_loads(root, images, main, [main])
+    print(f"Verified {len(images)} native {arch} Mach-O images in {root}")
+
+
 def qml_plugin_images(root, images, qml_dir, plugin_dir):
     plugins = set()
     for path in qml_dir.rglob("*.dylib"):
@@ -335,7 +345,7 @@ def smoke(app):
 def main():
     parser = argparse.ArgumentParser(description="Verify native macOS Qt SDK qualification inputs and packages")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("sdk", "bundle", "normalize-bundle"):
+    for name in ("sdk", "sdl-sdk", "bundle", "normalize-bundle"):
         command = commands.add_parser(name)
         command.add_argument("tree", type=Path)
         command.add_argument("arch", choices=("arm64", "x86_64"))
@@ -350,6 +360,8 @@ def main():
     try:
         if args.command in {"sdk", "bundle"}:
             verify_tree(args.tree, args.arch, sdk=args.command == "sdk")
+        elif args.command == "sdl-sdk":
+            verify_sdl_sdk(args.tree, args.arch)
         elif args.command == "normalize-bundle":
             normalize_qml_rpaths(args.tree, args.arch)
         elif args.command == "ffmpeg-cache":

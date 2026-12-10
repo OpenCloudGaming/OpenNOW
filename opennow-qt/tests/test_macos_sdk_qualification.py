@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import plistlib
 import subprocess
@@ -12,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "opennow-qt/packaging/qt-sdk"))
 import macos_qualification as audit
+import macos_sdk_cache as sdk_cache
 
 
 def load_commands(*commands):
@@ -210,6 +212,28 @@ class BuildContractTest(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertNotIn("install-qt-action", workflow)
 
+    def test_workflow_only_restores_exact_matches_and_saves_before_package_work(self):
+        workflow = (ROOT / ".github/workflows/qt-sdk-macos-qualification.yml").read_text()
+        lookup, restore, sdk, save, app = (
+            workflow.index(f"- name: {name}") for name in (
+                "Look up the exact qualification SDK", "Restore the exact qualification SDK",
+                "Build or reverify the relocated Qt and SDL SDK", "Save the verified qualification SDK",
+                "Build and verify the relocated OpenNOW packages",
+            )
+        )
+        self.assertLess(lookup, restore)
+        self.assertLess(restore, sdk)
+        self.assertLess(sdk, save)
+        self.assertLess(save, app)
+        self.assertIn("lookup-only: true", workflow[lookup:restore])
+        self.assertIn("steps.sdk-lookup.outputs.cache-hit == 'true'", workflow[restore:sdk])
+        self.assertIn("steps.sdk-restore.outputs.cache-hit", workflow[sdk:save])
+        self.assertIn("steps.sdk-restore.outputs.cache-hit != 'true'", workflow[save:app])
+        self.assertIn("uses: actions/cache/save@v4", workflow[save:app])
+        self.assertNotIn("restore-keys", workflow)
+        self.assertEqual(workflow.count("path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache"), 3)
+        self.assertEqual(workflow.count("key: ${{ steps.sdk-identity.outputs.key }}"), 3)
+
     def test_app_cache_rejects_one_preinstalled_qt_tool_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -265,6 +289,112 @@ class BuildContractTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("requires a native x86_64 macOS host", result.stderr)
             self.assertFalse(target.exists())
+
+
+class SdkCacheTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.cache = self.root / "sdk-cache"
+        self.cache.mkdir()
+        self.qt = self.cache / "qt-relocated"
+        self.sdl = self.cache / "sdl"
+        self.qt.mkdir()
+        self.sdl.mkdir()
+        self.qtpaths = self.qt / "qtpaths"
+        self.qtpaths.write_bytes(b"Qt tool")
+        self.qtpaths.chmod(0o755)
+        (self.qt / "qtpaths-link").symlink_to("qtpaths")
+        (self.sdl / "libSDL3.0.dylib").write_bytes(b"SDL dylib")
+        self.tools = {"host": "arm64", "target": "arm64", "deployment": "13.0",
+                      "cc": "/Xcode/clang", "sdk_path": "/Xcode/MacOSX15.5.sdk", "sdk_build": "24F74"}
+        self.flags = ["-DCMAKE_OSX_ARCHITECTURES=arm64"]
+        self.inputs = sdk_cache.identity(ROOT, self.tools, self.flags)
+
+    def test_fingerprint_changes_with_native_tools_flags_and_every_pinned_recipe(self):
+        key = sdk_cache.cache_key(self.inputs)
+        self.assertIn("-arm64-", key)
+        for field, value in (("host", "x86_64"), ("deployment", "14.0"), ("cc", "/other/clang"),
+                             ("sdk_path", "/other/MacOSX.sdk"), ("sdk_build", "different")):
+            with self.subTest(field=field):
+                self.assertNotEqual(key, sdk_cache.cache_key(
+                    sdk_cache.identity(ROOT, {**self.tools, field: value}, self.flags)))
+        self.assertNotEqual(key, sdk_cache.cache_key(
+            sdk_cache.identity(ROOT, self.tools, [*self.flags, "-DCMAKE_CXX_FLAGS=-O1"])))
+
+        repo = self.root / "repo"
+        for name in sdk_cache.SDK_INPUTS:
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / name).read_bytes())
+        for unrelated in ("opennow-qt/packaging/qt-sdk/macos_qualification.py",
+                          ".github/scripts/qualify-macos-qt-sdk.sh", "opennow-qt/CMakeLists.txt"):
+            path = repo / unrelated
+            path.write_text("app or audit-only changes")
+        self.assertEqual(key, sdk_cache.cache_key(sdk_cache.identity(repo, self.tools, self.flags)))
+        for name in sdk_cache.SDK_INPUTS:
+            path = repo / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            with self.subTest(recipe=name):
+                self.assertNotEqual(key, sdk_cache.cache_key(sdk_cache.identity(repo, self.tools, self.flags)))
+            path.write_bytes(original)
+
+    def test_relocated_record_keeps_builder_provenance_and_rejects_other_inputs(self):
+        original = sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        relocated = self.cache.rename(self.root / "restored-sdk")
+        self.assertEqual(sdk_cache.verify(relocated, self.inputs), original)
+        self.assertEqual(original["build_commit"], "a" * 40)
+        self.assertEqual(original["build_tree"], "b" * 40)
+        with self.assertRaisesRegex(ValueError, "does not match the selected build inputs"):
+            sdk_cache.verify(relocated, {**self.inputs, "cmake_flags": []})
+
+    def test_rejects_missing_manifest_and_mutated_content_or_mode(self):
+        with self.assertRaises(FileNotFoundError):
+            sdk_cache.verify(self.cache, self.inputs)
+        sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        self.qtpaths.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "inventory does not match"):
+            sdk_cache.verify(self.cache, self.inputs)
+        self.qtpaths.chmod(0o755)
+        self.qtpaths.write_bytes(b"other tool")
+        with self.assertRaisesRegex(ValueError, "inventory does not match"):
+            sdk_cache.verify(self.cache, self.inputs)
+
+    def test_rejects_escaped_symlink_roots_prefixes_and_manifests(self):
+        escaped = self.qt / "escape"
+        escaped.symlink_to("../sdl/libSDL3.0.dylib")
+        with self.assertRaisesRegex(ValueError, "escaping symlink"):
+            sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        escaped.unlink()
+        original = sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        link = self.root / "link"
+        link.symlink_to(self.cache, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "root must be a real directory"):
+            sdk_cache.verify(link, self.inputs)
+        provenance = self.cache / "provenance.json"
+        provenance.unlink()
+        external = self.root / "external-provenance.json"
+        external.write_text(json.dumps(original))
+        provenance.symlink_to(external)
+        with self.assertRaisesRegex(ValueError, "Invalid SDK cache provenance"):
+            sdk_cache.verify(self.cache, self.inputs)
+        provenance.unlink()
+        provenance.write_text(json.dumps(original))
+        relocated_qt = self.qt.rename(self.root / "external-qt")
+        self.qt.symlink_to(relocated_qt, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "prefix must be a real directory"):
+            sdk_cache.verify(self.cache, self.inputs)
+
+    def test_rejects_unexpected_top_level_or_special_file(self):
+        (self.cache / "workspace").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected SDK cache layout"):
+            sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        (self.cache / "workspace").rmdir()
+        (self.qt / "hardlink").hardlink_to(self.qtpaths)
+        with self.assertRaisesRegex(ValueError, "special file or hard link"):
+            sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
 
 
 if __name__ == "__main__":

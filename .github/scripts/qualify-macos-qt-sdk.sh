@@ -8,13 +8,20 @@ case "$arch:$rust_target" in
   *) echo "Invalid macOS architecture and Rust target: $arch, $rust_target" >&2; exit 1 ;;
 esac
 
-if [[ "$(uname -s):$(uname -m)" != "Darwin:$arch" ]] ||
+host=$(uname -m)
+if [[ "$(uname -s):$host" != "Darwin:$arch" ]] ||
     [[ "$(sysctl -in sysctl.proc_translated)" == 1 ]]; then
   echo "Qualification requires a native $arch macOS host" >&2
   exit 1
 fi
 
 requested=${1:?Pass a new absolute work directory outside the repository}
+phase=${2:-all}
+cache_hit=${3:-false}
+case "$phase:$cache_hit" in
+  all:false|init:false|sdk:false|sdk:true|app:false) ;;
+  *) echo "Invalid qualification phase or SDK cache status" >&2; exit 1 ;;
+esac
 if [[ "$requested" != /* ]]; then
   echo "Qualification work directory must be absolute" >&2
   exit 1
@@ -25,139 +32,155 @@ if git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "Qualification requires a work directory outside a Git checkout" >&2
   exit 1
 fi
-mkdir "$work"
-mkdir "$work"/{inputs,evidence,packages,empty-pkgconfig,ffmpeg-build,qt-build}
+if [[ "$phase" == all || "$phase" == init ]]; then
+  mkdir -m 700 "$work"
+  mkdir "$work"/{evidence,packages,empty-pkgconfig}
+elif [[ ! -d "$work" || -L "$work" || ! -O "$work" ]]; then
+  echo "Qualification requires its initialized private work directory" >&2
+  exit 1
+fi
 evidence="$work/evidence"
-exec > >(tee "$evidence/qualification.log") 2>&1
+exec > >(tee -a "$evidence/qualification.log") 2>&1
 
-while IFS= read -r name; do
-  case "$name" in
-    QT_*|QT6_*|Qt6*|QTDIR|QML*|DYLD_*|CMAKE_*|PKG_CONFIG_*|FFMPEG_*|SDL3_*|\
-    SDKROOT|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH|LIBRARY_PATH|\
-    ARCHFLAGS|CFLAGS|CPPFLAGS|CXXFLAGS|OBJCFLAGS|OBJCXXFLAGS|LDFLAGS|CC|CXX|MAKEFLAGS|MFLAGS|\
-    CARGO_BUILD_*|CARGO_TARGET_*|CARGO_ENCODED_RUSTFLAGS|RUSTFLAGS|RUSTDOCFLAGS|RUSTC|RUSTC_*|\
-    BINDGEN_EXTRA_CLANG_ARGS*|\
-    OPENNOW_DATA_DIR|OPENNOW_PICTURES_DIR|OPENNOW_CORE_PATH|OPENNOW_STREAMER_PATH)
-      unset "$name" ;;
-  esac
-done < <(compgen -e)
-
-export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
-export MACOSX_DEPLOYMENT_TARGET=13.0
+source "$repo/.github/scripts/build-macos-qt-sdk.sh"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.0}"
-SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-CC=$(xcrun --sdk macosx --find clang)
-CXX=$(xcrun --sdk macosx --find clang++)
-export SDKROOT CC CXX
 rust_linker="CARGO_TARGET_$(printf '%s' "$rust_target" | tr '[:lower:]-' '[:upper:]_')_LINKER"
 export "$rust_linker=$CC"
-export PKG_CONFIG_LIBDIR="$work/empty-pkgconfig"
-pkg_config=$(command -v pkg-config)
-ninja=$(command -v ninja)
-python=$(command -v python3)
 audit="$repo/opennow-qt/packaging/qt-sdk/macos_qualification.py"
+cache_tool="$repo/opennow-qt/packaging/qt-sdk/macos_sdk_cache.py"
 jobs=4
 
-git -C "$repo" rev-parse HEAD 'HEAD^{tree}'
-sw_vers
-xcodebuild -version | tee "$evidence/xcode.txt"
-grep -Fx 'Build version 16F6' "$evidence/xcode.txt"
-[[ "$(xcrun --sdk macosx --show-sdk-version)" == 15.5 ]]
-printf 'SDK=%s\narch=%s\nRust target=%s\nminimum macOS=%s\npkg-config=%s\n' \
-  "$SDKROOT" "$arch" "$rust_target" "$MACOSX_DEPLOYMENT_TARGET" "$pkg_config"
-"$CC" --version
-cmake --version | tee "$evidence/cmake.txt"
-grep -Fx 'cmake version 3.31.10' "$evidence/cmake.txt"
-"$ninja" --version | tee "$evidence/ninja.txt"
-grep -Ex '1\.13\.0(\.git\.kitware\.jobserver-pipe-1)?' "$evidence/ninja.txt"
-"$python" --version | grep -Fx 'Python 3.12.10'
-"$pkg_config" --version
-rustc -vV | tee "$evidence/rustc.txt"
-grep -Fx "host: $rust_target" "$evidence/rustc.txt"
-grep -Fx "release: $RUSTUP_TOOLCHAIN" "$evidence/rustc.txt"
-cargo --version
-
-inputs="$work/inputs"
-ffmpeg="$work/ffmpeg"
-sdl="$work/sdl"
-qt="$work/qt-relocated"
+sdk="$work/sdk-cache"
+sdl="$sdk/sdl"
+qt="$sdk/qt-relocated"
 build="$work/app-build"
-fetch() {
-  curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 \
-    --output "$inputs/${1##*/}" "$1"
+
+validate_tools() {
+  git -C "$repo" rev-parse HEAD 'HEAD^{tree}'
+  sw_vers
+  xcodebuild -version | tee "$evidence/xcode.txt"
+  grep -Fx 'Build version 16F6' "$evidence/xcode.txt"
+  sdk_version=$(xcrun --sdk macosx --show-sdk-version)
+  [[ "$sdk_version" == 15.5 ]]
+  printf 'SDK=%s\nhost=%s\ntarget=%s\nRust target=%s\nminimum macOS=%s\npkg-config=%s\n' \
+    "$SDKROOT" "$host" "$arch" "$rust_target" "$MACOSX_DEPLOYMENT_TARGET" "$pkg_config"
+  "$CC" --version | tee "$evidence/clang.txt"
+  "$CXX" --version | tee "$evidence/clangxx.txt"
+  cmake --version | tee "$evidence/cmake.txt"
+  grep -Fx 'cmake version 3.31.10' "$evidence/cmake.txt"
+  "$ninja" --version | tee "$evidence/ninja.txt"
+  grep -Ex '1\.13\.0(\.git\.kitware\.jobserver-pipe-1)?' "$evidence/ninja.txt"
+  "$python" --version | tee "$evidence/python.txt"
+  grep -Fx 'Python 3.12.10' "$evidence/python.txt"
+  "$pkg_config" --version | tee "$evidence/pkg-config.txt"
+  rustc -vV | tee "$evidence/rustc.txt"
+  grep -Fx "host: $rust_target" "$evidence/rustc.txt"
+  grep -Fx "release: $RUSTUP_TOOLCHAIN" "$evidence/rustc.txt"
+  cargo --version
 }
 
-qt_release=https://download.qt.io/official_releases/qt/6.11
-fetch "$qt_release/6.11.3/single/qt-everywhere-src-6.11.3.tar.xz"
-for patch in CVE-2026-116337-qtbase-6.11-0001.diff CVE-2026-116337-qtbase-6.11-0002.diff \
-  CVE-2026-131915-qtbase-6.11.zip CVE-2026-123706-qtdeclarative-6.11.diff; do
-  fetch "$qt_release/$patch"
-done
-src=$("$python" "$repo/opennow-qt/packaging/qt-sdk/stage_source.py" --cache "$inputs" --destination "$work/staged")
-printf 'Verified and staged Qt source: %s\n' "$src"
-fetch https://github.com/libsdl-org/SDL/releases/download/release-3.2.30/SDL3-3.2.30.tar.gz
-fetch https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
-(
-  cd "$inputs"
-  shasum -a 256 -c <<'SUMS'
-4c3b09330d866dc52eb65b66259a6684ad387252ca8c57901b3a2b534eb42e3d  SDL3-3.2.30.tar.gz
-d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f  ffmpeg-7.1.6.tar.xz
-SUMS
-)
-tar -xz -f "$inputs/SDL3-3.2.30.tar.gz" -C "$work"
-tar -xJ -f "$inputs/ffmpeg-7.1.6.tar.xz" -C "$work"
+identify_sdk() {
+  local output=$1
+  local flags=() flag sdk_settings sdk_build host_os_build pkg_config_sha make_version
+  for flag in "${target[@]}"; do
+    flags+=("--cmake-flag=$flag")
+  done
+  sdk_settings=$(shasum -a 256 -- "$SDKROOT/SDKSettings.json")
+  sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
+  host_os_build=$(sw_vers -buildVersion)
+  pkg_config_sha=$(shasum -a 256 -- "$pkg_config")
+  make_version=$(make --version)
+  "$python" "$cache_tool" identity "$repo" "$output" \
+    "host=$host" "target=$arch" "deployment=$MACOSX_DEPLOYMENT_TARGET" \
+    "host_os_build=$host_os_build" "developer_dir=$DEVELOPER_DIR" \
+    "xcode=$(cat "$evidence/xcode.txt")" "sdk_path=$SDKROOT" "sdk_version=$sdk_version" \
+    "sdk_build=$sdk_build" "sdk_settings=${sdk_settings%% *}" \
+    "cc=$CC" "cc_version=$(cat "$evidence/clang.txt")" \
+    "cxx=$CXX" "cxx_version=$(cat "$evidence/clangxx.txt")" \
+    "cmake=$(cat "$evidence/cmake.txt")" "ninja=$(cat "$evidence/ninja.txt")" \
+    "python=$(cat "$evidence/python.txt")" "pkg_config=$(cat "$evidence/pkg-config.txt")" \
+    "pkg_config_sha=${pkg_config_sha%% *}" "make=$make_version" "${flags[@]}"
+}
 
-target=(
-  "-DCMAKE_OSX_ARCHITECTURES=$arch" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
-  "-DCMAKE_OSX_SYSROOT=$SDKROOT" "-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX"
-  "-DCMAKE_MAKE_PROGRAM=$ninja" "-DPKG_CONFIG_EXECUTABLE=$pkg_config" '-DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF'
-  '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF' '-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF'
-  "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local;/opt/local;/Library/Frameworks;$HOME/Library/Frameworks"
-)
+verify_sdk() {
+  "$python" "$audit" sdk "$qt" "$arch" | tee "$evidence/sdk-mach-o.log"
+  "$python" "$audit" sdl-sdk "$sdl" "$arch" | tee "$evidence/sdl-mach-o.log"
+  [[ "$("$qt/bin/qtpaths" --qt-version)" == 6.11.3 ]]
+  [[ "$("$qt/bin/qtpaths" --query QT_INSTALL_PREFIX)" == "$qt" ]]
 
-(
-  cd "$work/ffmpeg-build"
-  "$work/ffmpeg-7.1.6/configure" --prefix="$ffmpeg" --target-os=darwin --arch="$arch" \
-    --cc="$CC" --cxx="$CXX" --ld="$CC" --sysroot="$SDKROOT" --enable-shared --disable-static \
-    --install-name-dir=@rpath --disable-autodetect --enable-videotoolbox --enable-audiotoolbox \
-    --disable-programs --disable-doc --disable-x86asm \
-    --extra-cflags="-arch $arch -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
-    --extra-ldflags="-arch $arch -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
-  make -j"$jobs"
-  make install
-)
+  mkdir "$work/sdk-probe"
+  cat > "$work/sdk-probe/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.24)
+project(QualificationSdkProbe LANGUAGES CXX)
+find_package(Qt6 6.11.3 EXACT REQUIRED COMPONENTS Quick QuickControls2 Gui Network Multimedia Test ShaderTools Svg)
+find_package(SDL3 3.2.30 EXACT REQUIRED CONFIG)
+add_executable(sdk-probe probe.cpp)
+target_link_libraries(sdk-probe PRIVATE Qt6::Core SDL3::SDL3)
+EOF
+  cat > "$work/sdk-probe/probe.cpp" <<'EOF'
+#include <QtCore/qglobal.h>
+#include <SDL3/SDL_version.h>
+#include <cstring>
 
-cmake -S "$work/SDL3-3.2.30" -B "$work/sdl-build" -G Ninja "${target[@]}" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$sdl" \
-  -DSDL_FRAMEWORK=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF
-cmake --build "$work/sdl-build" --parallel "$jobs"
-cmake --install "$work/sdl-build"
+int main() {
+    return std::strcmp(qVersion(), "6.11.3") == 0 && SDL_GetVersion() == SDL_VERSIONNUM(3, 2, 30) ? 0 : 1;
+}
+EOF
+  cmake -S "$work/sdk-probe" -B "$work/sdk-probe-build" -G Ninja "${target[@]}" \
+    -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$qt;$sdl" \
+    -DQt6_DIR="$qt/lib/cmake/Qt6" -DSDL3_DIR="$sdl/lib/cmake/SDL3"
+  "$python" "$audit" app-cache "$work/sdk-probe-build/CMakeCache.txt" "$qt" "$sdl"
+  cmake --build "$work/sdk-probe-build" --parallel "$jobs"
+  "$work/sdk-probe-build/sdk-probe"
+}
 
-(
-  cd "$work/qt-build"
-  PKG_CONFIG_LIBDIR="$ffmpeg/lib/pkgconfig" "$src/configure" \
-    -prefix "$work/qt-original" -cmake-generator Ninja \
-    -opensource -confirm-license -release -shared -nomake examples -nomake tests \
-    -submodules qtbase,qtshadertools,qtsvg,qtimageformats,qtdeclarative,qtmultimedia \
-    -skip qtlanguageserver -skip qtquick3d -skip qtquicktimeline \
-    -feature-relocatable -feature-ffmpeg -ffmpeg-dir "$ffmpeg" -ffmpeg-deploy -no-feature-gstreamer -- "${target[@]}"
-  "$python" "$audit" ffmpeg-cache CMakeCache.txt "$ffmpeg"
-  cmake --build . --parallel "$jobs"
-  cmake --install .
-)
-
-mv "$work/qt-original" "$qt"
-mv "$work/qt-build" "$work/qt-build.hidden"
-mv "$work/staged" "$work/staged.hidden"
-mv "$ffmpeg" "$ffmpeg.hidden"
-"$python" "$audit" sdk "$qt" "$arch" | tee "$evidence/sdk-mach-o.log"
-[[ "$("$qt/bin/qtpaths" --qt-version)" == 6.11.3 ]]
-[[ "$("$qt/bin/qtpaths" --query QT_INSTALL_PREFIX)" == "$qt" ]]
+if [[ "$phase" == all || "$phase" == init ]]; then
+  validate_tools
+  identify_sdk "$evidence/sdk-inputs.json" | tee "$evidence/sdk-key.txt"
+fi
+if [[ "$phase" == init ]]; then
+  exit 0
+fi
+if [[ "$phase" == all || "$phase" == sdk ]]; then
+  identity="$evidence/sdk-inputs.json"
+  if [[ "$phase" == sdk ]]; then
+    validate_tools
+    identify_sdk "$evidence/sdk-current-inputs.json"
+    if ! cmp -s "$identity" "$evidence/sdk-current-inputs.json"; then
+      echo "SDK build inputs changed after cache lookup" >&2
+      exit 1
+    fi
+    rm "$evidence/sdk-current-inputs.json"
+  fi
+  if [[ "$cache_hit" == true ]]; then
+    echo "Revalidating an exact SDK cache hit"
+    "$python" "$cache_tool" verify "$sdk" "$identity" | tee "$evidence/sdk-provenance.json"
+  else
+    if [[ -e "$sdk" || -L "$sdk" ]]; then
+      echo "Refusing to use an SDK cache without an exact hit" >&2
+      exit 1
+    fi
+    echo "Building the SDK from pinned sources"
+    build_sdk
+  fi
+  verify_sdk
+  if [[ "$cache_hit" != true ]]; then
+    "$python" "$cache_tool" record "$sdk" "$identity" \
+      "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$repo" rev-parse 'HEAD^{tree}')" \
+      | tee "$evidence/sdk-provenance.json"
+  fi
+  du -sh "$sdk" "$qt" "$sdl" | tee "$evidence/sdk-cache-size.log"
+  touch "$work/sdk-verified"
+fi
+if [[ "$phase" == sdk ]]; then
+  exit 0
+fi
+test -f "$work/sdk-verified"
 
 cd "$repo"
-cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target "$rust_target" \
+cargo test --manifest-path native/opennow-core/Cargo.toml --locked --jobs "$jobs" --target "$rust_target" \
   --target-dir "$work/core-tests"
-cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target "$rust_target" \
+cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --jobs "$jobs" --target "$rust_target" \
   --target-dir "$work/streamer-tests" -p opennow-streamer-platform-macos \
   -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
 
@@ -193,7 +216,7 @@ ditto "$work/mount/OpenNOW.app" "$work/unpacked-dmg/OpenNOW.app"
 hdiutil detach "$work/mount"
 trap - EXIT
 
-for prefix in "$qt" "$sdl" "$build" "$work/stage" "$work/sdl-build" "$work/ffmpeg-build"; do
+for prefix in "$sdk" "$build" "$work/stage" "$work/sdk-probe-build"; do
   mv "$prefix" "$prefix.hidden"
 done
 for format in zip dmg; do

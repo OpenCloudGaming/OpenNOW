@@ -5,6 +5,7 @@ on:
   pull_request:
     types: [labeled]
     paths:
+      - ".github/scripts/build-macos-qt-sdk.sh"
       - ".github/scripts/qualify-macos-qt-sdk.sh"
       - ".github/workflows/qt-sdk-macos-qualification.yml"
       - "opennow-qt/packaging/qt-sdk/**"
@@ -61,10 +62,49 @@ jobs:
           python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
           python3 -m pip --isolated install --only-binary=:all: 'cmake==3.31.10' 'ninja==1.13.0'
 
-      - name: Build and verify the patched SDK and relocated OpenNOW packages
+      - name: Identify the native qualification SDK
+        id: sdk-identity
         shell: bash
         run: |
-          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification"
+          work="$RUNNER_TEMP/opennow-qt-sdk-qualification"
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$work" init
+          printf 'key=%s\n' "$(cat "$work/evidence/sdk-key.txt")" >> "$GITHUB_OUTPUT"
+
+      - name: Look up the exact qualification SDK
+        id: sdk-lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+          lookup-only: true
+
+      - name: Restore the exact qualification SDK
+        id: sdk-restore
+        if: steps.sdk-lookup.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Build or reverify the relocated Qt and SDL SDK
+        shell: bash
+        env:
+          SDK_CACHE_HIT: ${{ steps.sdk-restore.outputs.cache-hit }}
+        run: |
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification" sdk "${SDK_CACHE_HIT:-false}"
+
+      - name: Save the verified qualification SDK
+        if: steps.sdk-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+
+      - name: Build and verify the relocated OpenNOW packages
+        shell: bash
+        run: |
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification" app
 
       - name: Upload qualification evidence
         if: always()
