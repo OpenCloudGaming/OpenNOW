@@ -1,0 +1,69 @@
+name: Patched Qt SDK qualification (macOS)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }} (native, non-release)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: blacksmith-6vcpu-macos-15
+            rust-target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-15-intel
+            rust-target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      OPENNOW_MACOS_ARCH: ${{ matrix.arch }}
+      OPENNOW_RUST_TARGET: ${{ matrix.rust-target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.88.0'
+          targets: ${{ matrix.rust-target }}
+
+      - name: Check qualification contracts and install build tools
+        shell: bash
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_qt_sdk_source.py'
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          python3 -m pip --isolated install --only-binary=:all: 'cmake==3.31.10' 'ninja==1.13.0'
+
+      - name: Build and verify the patched SDK and relocated OpenNOW packages
+        shell: bash
+        run: |
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification"
+
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-sdk-qualification-macos-${{ matrix.arch }}-evidence
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/evidence/
+          if-no-files-found: warn
+
+      - name: Upload verified non-release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-sdk-qualification-macos-${{ matrix.arch }}-unsigned
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/packages/
+          if-no-files-found: error
+          retention-days: 7

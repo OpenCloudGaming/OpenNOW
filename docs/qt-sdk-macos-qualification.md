@@ -1,0 +1,62 @@
+# Native macOS qualification for the patched Qt 6.11.3 SDK
+
+This is a non-release lane. It does not select the production SDK, use
+Developer ID credentials, notarize, or publish a release. Run the separate
+**Patched Qt SDK qualification (macOS)** workflow on the intended source ref
+after authorizing a run. It uses `blacksmith-6vcpu-macos-15` for Apple Silicon
+and `macos-15-intel` for Intel; neither row may cross-compile or use Rosetta.
+
+The workflow checks Xcode 16.4 (`16F6`), SDK 15.5, Python 3.12.10, CMake
+3.31.10, Ninja 1.13.0 and Rust 1.88.0. It records the native compiler, SDK,
+runner OS, source commit and tree, and host `pkg-config` version. It explicitly
+targets **macOS 13.0** for Qt, FFmpeg, SDL and OpenNOW. It builds the
+[checksum-verified staged Qt source](qt-sdk-qualification.md) with SDL3
+3.2.30 and shared FFmpeg 7.1.6, both from checksum-verified upstream
+archives. FFmpeg is for Qt Multimedia only; the macOS streamer uses
+VideoToolbox/Metal. This qualification uses no standalone x86 assembly, so
+it does not represent a tuned Intel FFmpeg build.
+
+To reproduce on a disposable native macOS host with those same tools and
+`pkg-config` on `PATH`, use an unused work directory outside any checkout:
+
+```sh
+export OPENNOW_MACOS_ARCH=arm64 OPENNOW_RUST_TARGET=aarch64-apple-darwin
+# On Intel: OPENNOW_MACOS_ARCH=x86_64 OPENNOW_RUST_TARGET=x86_64-apple-darwin
+bash .github/scripts/qualify-macos-qt-sdk.sh "$TMPDIR/opennow-qt-sdk-qualification"
+```
+
+Inspect the `evidence` artifact from each job, even if it fails. The job
+checks the FFmpeg headers/libraries chosen by Qt, moves the installed SDK
+away from its original source/build/install paths and tests it there,
+builds OpenNOW with the relocated Qt and private SDL prefix, and runs
+locked native Rust tests and the Qt offscreen/test-media checks. After
+installing OpenNOW it extracts the ZIP and mounts, verifies and copies
+out the read-only DMG. With the SDK and development prefixes not
+available at their original paths, it checks both relocated applications:
+
+- Every Mach-O must have exactly the native slice, compatible macOS
+  deployment metadata, and no external non-system linkage. The audit
+  checks symlinks, Mach-O load commands and loader run paths, including
+  Qt/QML plugins and both the bundled SDL and Qt Multimedia FFmpeg dylibs.
+- The app must verify with ad-hoc seals, boot the Cocoa home route with
+  FFmpeg **7.1.6** reporting initialization, pass the bundled verifier’s
+  `--help`, and complete the core and VideoToolbox-capable streamer
+  protocol handshakes. Ad-hoc seals are needed for relocated Apple
+  Silicon code, not proof of Gatekeeper acceptance. These packages are
+  **unsigned for distribution**, not signed release candidates.
+
+Both ZIP and DMG are retained alongside their SHA-256 checksums only on
+success. They are diagnostic packages, not the production DMG layout.
+Archive the evidence and match package hashes to the runs before any
+follow-up testing.
+
+Hosted macOS 15 results and Mach-O metadata do **not** establish Ventura
+runtime compatibility. On actual Intel and Apple Silicon **macOS 13.0**,
+test the exact hashed packages, cold Cocoa startup, helper handshakes,
+and real Captures thumbnail regeneration from a verified local recording
+with Qt Multimedia forced to FFmpeg. Then test an authenticated stream:
+VideoToolbox decode/Metal presentation, audio, input/controller, overlays,
+windowed/fullscreen transitions, reconnect and teardown. Record device
+model, exact OS version/build, architecture, hashes and results. Testing
+a later 13.x patch proves only that patch. Developer ID, notarization,
+Gatekeeper and signed live acceptance remain separate gates.
