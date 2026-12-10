@@ -225,6 +225,18 @@ impl<T> BoundedQueue<T> {
             .closed
     }
 
+    pub fn wait_for_close(&self, timeout: Duration) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| !state.closed)
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.closed
+    }
+
     pub fn close(&self) {
         let mut state = self
             .state
