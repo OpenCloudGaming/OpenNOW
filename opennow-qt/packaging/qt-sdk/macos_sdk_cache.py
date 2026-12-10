@@ -46,6 +46,7 @@ def inventory(root, names):
         raise ValueError(f"Unexpected SDK cache layout at {root}")
     digest = hashlib.sha256()
     count = size = 0
+    hardlinks = {}
 
     def walk(prefix, path):
         nonlocal count, size
@@ -61,11 +62,15 @@ def inventory(root, names):
             raise ValueError(f"SDK cache contains a privileged mode: {relative}")
         elif stat.S_ISDIR(mode):
             record = ("dir", relative, stat.S_IMODE(mode))
-        elif stat.S_ISREG(mode) and info.st_nlink == 1:
+        elif stat.S_ISREG(mode):
+            if info.st_nlink > 1:
+                key = (prefix, info.st_dev, info.st_ino)
+                paths, _ = hardlinks.setdefault(key, ([], info.st_nlink))
+                paths.append(relative)
             record = ("file", relative, stat.S_IMODE(mode), file_digest(path))
             size += info.st_size
         else:
-            raise ValueError(f"SDK cache contains a special file or hard link: {relative}")
+            raise ValueError(f"SDK cache contains a special file: {relative}")
         digest.update(json_bytes(record) + b"\n")
         count += 1
         if stat.S_ISDIR(mode):
@@ -77,6 +82,9 @@ def inventory(root, names):
         if not stat.S_ISDIR(prefix.lstat().st_mode):
             raise ValueError(f"SDK cache prefix must be a real directory: {prefix}")
         walk(prefix, prefix)
+    for paths, expected in hardlinks.values():
+        if len(paths) != expected:
+            raise ValueError(f"SDK cache contains a hard link leaving its prefix: {paths[0]}")
     return {"sha256": digest.hexdigest(), "entries": count, "bytes": size}
 
 

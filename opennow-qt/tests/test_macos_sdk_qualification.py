@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -387,13 +388,27 @@ class SdkCacheTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prefix must be a real directory"):
             sdk_cache.verify(self.cache, self.inputs)
 
-    def test_rejects_unexpected_top_level_or_special_file(self):
+    def test_rejects_unexpected_top_level_entry(self):
         (self.cache / "workspace").mkdir()
         with self.assertRaisesRegex(ValueError, "Unexpected SDK cache layout"):
             sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
-        (self.cache / "workspace").rmdir()
-        (self.qt / "hardlink").hardlink_to(self.qtpaths)
-        with self.assertRaisesRegex(ValueError, "special file or hard link"):
+
+    def test_allows_qt_tool_aliases_but_rejects_hardlinks_leaving_the_prefix(self):
+        (self.qt / "qtpaths6").hardlink_to(self.qtpaths)
+        provenance = sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
+        self.assertEqual(sdk_cache.verify(self.cache, self.inputs), provenance)
+        (self.root / "external").hardlink_to(self.qtpaths)
+        with self.assertRaisesRegex(ValueError, "hard link leaving"):
+            sdk_cache.verify(self.cache, self.inputs)
+        (self.root / "external").unlink()
+        (self.sdl / "cross-prefix").hardlink_to(self.qtpaths)
+        with self.assertRaisesRegex(ValueError, "hard link leaving"):
+            sdk_cache.verify(self.cache, self.inputs)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX special files")
+    def test_rejects_special_files(self):
+        os.mkfifo(self.qt / "fifo")
+        with self.assertRaisesRegex(ValueError, "special file"):
             sdk_cache.record(self.cache, self.inputs, "a" * 40, "b" * 40)
 
 
