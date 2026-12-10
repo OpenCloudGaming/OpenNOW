@@ -570,6 +570,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
       OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
+      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
       OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -603,7 +604,6 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
-      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
       - name: Cache Qt C++ compilation
         if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
