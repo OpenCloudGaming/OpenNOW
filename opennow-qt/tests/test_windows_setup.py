@@ -114,7 +114,8 @@ class WindowsSetupTests(unittest.TestCase):
             self.assertNotIn(".msi", workflow)
             self.assertIn("build-setup.ps1", workflow)
         self.assertIn("OpenNOW-Qt-%s-Windows-%s-setup.exe", candidate)
-        self.assertIn('[[ "$assets" -eq 16 ]]', candidate)
+        self.assertIn("OpenNOW-Qt-%s-Windows-%s.zip", candidate)
+        self.assertIn('[[ "$assets" -eq $(printf \'%s\\n\' "$expected" | wc -l) ]]', candidate)
         self.assertIn('pkexec', (APPLY / "managed.rs").read_text())
         self.assertIn("extract_dmg", (APPLY / "bundle.rs").read_text())
 

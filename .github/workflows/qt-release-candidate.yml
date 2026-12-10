@@ -799,6 +799,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: preflight
+    if: inputs.version != '1.0.7'
     strategy:
       fail-fast: false
       matrix:
@@ -814,6 +815,12 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: qt-update-signing
     needs: [preflight, linux, windows, macos, flatpak]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success' &&
+      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
+       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -843,7 +850,9 @@ jobs:
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            fi
             printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
@@ -853,7 +862,7 @@ jobs:
           [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]
           assets=$(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
             -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
-          [[ "$assets" -eq 16 ]]
+          [[ "$assets" -eq $(printf '%s\n' "$expected" | wc -l) ]]
 
           signing_dir=$(mktemp -d "$RUNNER_TEMP/opennow-update-signing.XXXXXX")
           trap 'rm -rf "$signing_dir"' EXIT

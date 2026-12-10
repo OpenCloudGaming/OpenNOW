@@ -85,8 +85,10 @@ the update-signing seed, and does not require a manually registered runner.
 - AppImages embed stable-channel update information and include versioned `.zsync` sidecars
   for external delta-update tools. Both sidecars receive manifests and release checksums.
 - The inventory job fails unless it finds both Windows ZIP/setup.exe pairs, both Linux AppImage/DEB pairs,
-  both Linux Flatpak bundles, both AppImage sidecars, both macOS ARM64 and Intel x64 DMG/ZIP pairs, and exactly one manifest per asset
-  (fourteen packages plus two sidecars). Windows `.msi` installers are no longer produced. It records the immutable commit and
+  both AppImage sidecars, both macOS ARM64 and Intel x64 DMG/ZIP pairs, and exactly one manifest per asset.
+  Both Linux Flatpak bundles are required except for **v1.0.7**, which skips Flatpak and rejects bundles or
+  manifests for them. The upstream runtime has not been verified with the required Qt fixes.
+  Windows `.msi` installers are no longer produced. It records the immutable commit and
   SHA-256 of every candidate file, plus `windowsSigningMode=unsigned` or
   `windowsSigningMode=authenticode`. Windows artifact bundles use the same mode as their suffix;
   package filenames stay unchanged for updater compatibility.
