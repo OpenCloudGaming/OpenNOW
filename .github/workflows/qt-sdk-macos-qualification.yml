@@ -2,28 +2,38 @@ name: Patched Qt SDK qualification (macOS)
 
 on:
   workflow_dispatch:
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/scripts/qualify-macos-qt-sdk.sh"
+      - ".github/workflows/qt-sdk-macos-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
 
 permissions:
   contents: read
 
 jobs:
   macos:
-    name: macOS ${{ matrix.arch }} (native, non-release)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'Testing' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    name: macOS ${{ matrix.macos-arch }} (native, non-release)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: arm64
+          - macos-arch: arm64
             runner: blacksmith-6vcpu-macos-15
             rust-target: aarch64-apple-darwin
-          - arch: x86_64
+          - macos-arch: x86_64
             runner: macos-15-intel
             rust-target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-      OPENNOW_MACOS_ARCH: ${{ matrix.arch }}
+      OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
       OPENNOW_RUST_TARGET: ${{ matrix.rust-target }}
     steps:
       - uses: actions/checkout@v4
@@ -56,14 +66,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qt-sdk-qualification-macos-${{ matrix.arch }}-evidence
+          name: qt-sdk-qualification-macos-${{ matrix.macos-arch }}-evidence
           path: ${{ runner.temp }}/opennow-qt-sdk-qualification/evidence/
           if-no-files-found: warn
 
       - name: Upload verified non-release packages
         uses: actions/upload-artifact@v4
         with:
-          name: qt-sdk-qualification-macos-${{ matrix.arch }}-unsigned
+          name: qt-sdk-qualification-macos-${{ matrix.macos-arch }}-unsigned
           path: ${{ runner.temp }}/opennow-qt-sdk-qualification/packages/
           if-no-files-found: error
           retention-days: 7

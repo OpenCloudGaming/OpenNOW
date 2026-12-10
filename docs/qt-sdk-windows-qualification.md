@@ -1,12 +1,14 @@
 # Unsigned Windows Qt 6.11.3 qualification
 
-The Windows SDK qualification workflow is independent of the production
-Windows jobs. It uses a Windows Server 2022 x64 runner, the Visual Studio 2022
+The [Windows SDK qualification workflow](qt-sdk-qualification.md#run-the-native-qualification-lanes)
+is independent of the production
+Windows jobs. It uses the Blacksmith Windows Server 2025 x64 runner, the Visual Studio 2022
 14.44 toolset and Windows SDK 10.0.26100.0. The default job builds patched Qt
 and OpenNOW natively for x64, inspects a local CMake installation, and runs two
 x64 offscreen QML smoke tests from the build tree. The optional `arm64` input
-adds an independent job that builds the same patched x64 SDK as its host
-toolchain and cross-compiles the ARM64 Qt SDK and OpenNOW. It checks the ARM64
+(or a labeled qualification PR) adds an independent job that builds the same
+patched x64 SDK as its host toolchain and cross-compiles the ARM64 Qt SDK and
+OpenNOW. It checks the ARM64
 deployment from x64 and never runs the ARM64 application, tests, or tools.
 
 Both jobs use the [reviewed Qt source stager](qt-sdk-qualification.md) and
@@ -23,9 +25,9 @@ and paths for imported libraries, private headers and host tools. The ARM64
 job queries the target SDK using its generated `qtpaths` batch wrapper, which
 invokes x64 `qtpaths` with the ARM64 SDK's configuration. Both jobs exercise
 the existing deployment logic and check for the app and Rust binaries, Qt
-plugins and QML imports, and matching SDL and Qt Multimedia FFmpeg binaries.
-The deployment check reads PE headers; it does not run the bundled Visual C++
-redistributable bootstrapper.
+plugins and QML imports, and matching SDL, Visual C++ runtime DLLs and Qt
+Multimedia FFmpeg binaries. The deployment check reads PE headers; it does not
+run any Visual C++ redistributable bootstrapper.
 
 The workflow emits logs and a qualification summary, not a package or
 artifact. There is no signing, installer creation, publication, or production

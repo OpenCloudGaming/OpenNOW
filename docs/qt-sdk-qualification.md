@@ -38,6 +38,22 @@ The recipient file retains its existing Qt copyright and license notice.
 A future distribution must include the corresponding Qt source, patches,
 and license notices.
 
+## Run the native qualification lanes
+
+These opt-in workflows do not sign or publish and do not change the
+production Qt SDK:
+
+- [macOS Intel and Apple Silicon](qt-sdk-macos-qualification.md)
+- [Windows x64 and ARM64 cross-build](qt-sdk-windows-qualification.md)
+- [Native Linux ARM64](qt-sdk-linux-qualification.md)
+
+Before the workflows are on `main`, add the `Testing` label to a reviewed
+same-repository PR that changes their inputs. This starts the jobs on the PR
+merge ref; record its source tree with the results. Pushes do not retrigger
+these builds: remove and reapply the label to test a changed head. Once the
+workflows are on `main`, they can also be dispatched manually on the intended
+branch or tag. No result from a different tree qualifies the release source.
+
 ## Qualification gates
 
 The Linux x86_64 proof used Ubuntu 24.04, GCC, SDL 3.2.30 and a shared

@@ -2,8 +2,9 @@
 
 This is a non-release lane. It does not select the production SDK, use
 Developer ID credentials, notarize, or publish a release. Run the separate
-**Patched Qt SDK qualification (macOS)** workflow on the intended source ref
-after authorizing a run. It uses `blacksmith-6vcpu-macos-15` for Apple Silicon
+**Patched Qt SDK qualification (macOS)**
+[workflow](qt-sdk-qualification.md#run-the-native-qualification-lanes) on the
+intended source ref. It uses `blacksmith-6vcpu-macos-15` for Apple Silicon
 and `macos-15-intel` for Intel; neither row may cross-compile or use Rosetta.
 
 The workflow checks Xcode 16.4 (`16F6`), SDK 15.5, Python 3.12.10, CMake

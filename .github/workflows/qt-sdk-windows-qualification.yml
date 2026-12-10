@@ -7,19 +7,28 @@ on:
         description: Also cross-build and inspect Windows ARM64 (no ARM64 execution)
         type: boolean
         default: false
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/workflows/qt-sdk-windows-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
 
 permissions:
   contents: read
 
 jobs:
   windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'Testing' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     name: ${{ matrix.arch == 'x64' && 'Native Windows x64' || 'Windows ARM64 cross-build on x64' }}
-    runs-on: windows-2022
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.arm64 && '["x64","arm64"]' || '["x64"]') }}
+        arch: ${{ fromJSON((github.event_name == 'pull_request' || inputs.arm64) && '["x64","arm64"]' || '["x64"]') }}
     defaults:
       run:
         shell: pwsh
@@ -35,7 +44,7 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           vsversion: '2022'
           toolset: '14.44'
@@ -57,7 +66,7 @@ jobs:
           python opennow-qt/packaging/qt-sdk/windows_qualification.py stage
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python opennow-qt/packaging/qt-sdk/windows_qualification.py sdk x64
-      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.arch == 'arm64'
         with:
           vsversion: '2022'

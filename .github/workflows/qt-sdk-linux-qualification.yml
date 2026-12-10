@@ -1,13 +1,23 @@
 name: Qt 6.11.3 native Linux ARM64 qualification
 
 on:
-  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/scripts/qualify-linux-arm64-qt-sdk.sh"
+      - ".github/workflows/qt-sdk-linux-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
 
 permissions:
   contents: read
 
 jobs:
   qualify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'Testing' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: blacksmith-8vcpu-ubuntu-2404-arm
     timeout-minutes: 180
     steps:

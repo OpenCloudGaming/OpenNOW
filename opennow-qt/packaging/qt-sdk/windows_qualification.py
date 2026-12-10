@@ -223,6 +223,7 @@ def build_sdk(work, arch):
         host = sdk_prefix(work, "x64")
         options += ["-qt-host-path", host.as_posix()]
         cmake_options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64",
+                          "-DQT_FORCE_BUILD_TOOLS=OFF",
                           f"-DQT_HOST_PATH_CMAKE_DIR={host.as_posix()}/lib/cmake"]
     run(source / "configure.bat", *options, "--", *cmake_options, cwd=build)
     run("cmake", "--build", build, "--parallel", JOBS)
@@ -279,11 +280,10 @@ def inspect_payload(payload, arch, target, sdl):
         raise ValueError("Deployed SDL3.dll is not from the pinned SDL3 build")
     if not any(payload.rglob("QtQuick/qmldir")):
         raise ValueError("QtQuick QML import is missing from the deployment")
-    redist = f"vc_redist.{arch}.exe"
-    if len(list(payload.rglob(redist))) != 1:
-        raise ValueError(f"Expected one {redist} bootstrapper in the deployment")
+    require_machine(payload / "bin/vcruntime140.dll", arch)
+    redists = {f"vc_redist.{arch}.exe", f"vcredist_{arch}.exe"}
     for file in sorted(payload.rglob("*")):
-        if file.is_file() and file.suffix.lower() in (".dll", ".exe") and file.name != redist:
+        if file.is_file() and file.suffix.lower() in (".dll", ".exe") and file.name not in redists:
             require_machine(file, arch)
 
 

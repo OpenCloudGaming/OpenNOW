@@ -92,6 +92,7 @@ class WindowsSdkQualificationTests(unittest.TestCase):
         qml = payload / "qml/QtQuick/qmldir"
         qml.parent.mkdir(parents=True)
         qml.touch()
+        binary(payload / "bin/vcruntime140.dll", "arm64")
         binary(payload / "bin/vc_redist.arm64.exe", "x64")
         windows.inspect_payload(payload, "arm64", self.target, self.sdl)
         unexpected = binary(payload / "bin/windeployqt.exe", "x64")
