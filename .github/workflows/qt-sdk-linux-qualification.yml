@@ -16,8 +16,11 @@ jobs:
   qualify:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.label.name == 'Testing' &&
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'Linux') &&
        github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-linux-qualification-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: blacksmith-8vcpu-ubuntu-2404-arm
     timeout-minutes: 180
     steps:

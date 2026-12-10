@@ -317,13 +317,16 @@ class CIWorkflowTest(unittest.TestCase):
                     )
 
     def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
-        for platform in ("linux", "macos", "windows"):
+        for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):
             with self.subTest(platform=platform):
                 text = (WORKFLOWS / f"qt-sdk-{platform}-qualification.yml").read_text()
                 self.assertIn("  workflow_dispatch:", text)
                 self.assertIn("  pull_request:\n    types: [labeled]\n", text)
                 self.assertIn("github.event.label.name == 'Testing'", text)
+                self.assertIn(f"github.event.label.name == '{label}'", text)
                 self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+                self.assertIn("      cancel-in-progress: true\n", text)
+                self.assertIn(f"qt-sdk-{platform}-qualification-${{{{ github.event.pull_request.number || github.ref }}}}", text)
                 self.assertIn("permissions:\n  contents: read\n", text)
                 for forbidden in ("  push:", "pull_request_target:", "environment:", "secrets.", "contents: write"):
                     self.assertNotIn(forbidden, text)

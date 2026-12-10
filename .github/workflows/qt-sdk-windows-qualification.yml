@@ -20,8 +20,11 @@ jobs:
   windows:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.label.name == 'Testing' &&
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'Windows') &&
        github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-windows-qualification-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
     name: ${{ matrix.arch == 'x64' && 'Native Windows x64' || 'Windows ARM64 cross-build on x64' }}
     runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 360

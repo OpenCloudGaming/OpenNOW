@@ -47,10 +47,12 @@ production Qt SDK:
 - [Windows x64 and ARM64 cross-build](qt-sdk-windows-qualification.md)
 - [Native Linux ARM64](qt-sdk-linux-qualification.md)
 
-Before the workflows are on `main`, add the `Testing` label to a reviewed
-same-repository PR that changes their inputs. This starts the jobs on the PR
-merge ref; record its source tree with the results. Pushes do not retrigger
-these builds: remove and reapply the label to test a changed head. Once the
+Before the workflows are on `main`, add the `Testing` label to run all lanes,
+or use `Linux`, `macOS`, or `Windows` to run only that platform, on a reviewed
+same-repository PR that changes their inputs. Jobs use the PR merge ref;
+record its source tree with the results. Pushes do not retrigger these
+builds: remove and reapply the relevant label to test a changed head. A new
+run cancels its older job for the same PR and target. Once the
 workflows are on `main`, they can also be dispatched manually on the intended
 branch or tag. No result from a different tree qualifies the release source.
 

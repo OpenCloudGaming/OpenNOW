@@ -16,8 +16,11 @@ jobs:
   macos:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.label.name == 'Testing' &&
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'macOS') &&
        github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-macos-qualification-${{ github.event.pull_request.number || github.ref }}-${{ matrix.macos-arch }}
+      cancel-in-progress: true
     name: macOS ${{ matrix.macos-arch }} (native, non-release)
     strategy:
       fail-fast: false
