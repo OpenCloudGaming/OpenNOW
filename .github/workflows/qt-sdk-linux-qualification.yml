@@ -1,0 +1,43 @@
+name: Qt 6.11.3 native Linux ARM64 qualification
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: blacksmith-8vcpu-ubuntu-2404-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require native Ubuntu 24.04 ARM64
+        run: |
+          . /etc/os-release
+          [[ "$ID/$VERSION_ID/$VERSION_CODENAME" == ubuntu/24.04/noble ]]
+          [[ "$(uname -m)" == aarch64 && "$(dpkg --print-architecture)" == arm64 ]]
+          [[ "$(getconf GNU_LIBC_VERSION)" == "glibc 2.39" ]]
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/linux-dependencies
+        with:
+          arch: aarch64
+      - name: Install Qt source build dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libbrotli-dev libegl-dev libfontconfig-dev \
+            libfreetype-dev libgbm-dev libgl-dev libicu-dev libjpeg-dev libpng-dev libssl-dev \
+            libx11-xcb-dev libxcb-cursor-dev libxcb-glx0-dev libxcb-icccm4-dev \
+            libxcb-image0-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev \
+            libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xinput-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Check qualification and staging contracts
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_qt_sdk*.py'
+      - name: Build and qualify Qt, SDL3 and installed OpenNOW
+        run: |
+          root="$(mktemp -d "$RUNNER_TEMP/qt-sdk-linux-arm64.XXXXXXXX")"
+          bash .github/scripts/qualify-linux-arm64-qt-sdk.sh "$root"

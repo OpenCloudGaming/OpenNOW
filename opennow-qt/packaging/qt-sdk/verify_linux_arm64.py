@@ -1,0 +1,148 @@
+import argparse
+from pathlib import Path
+import re
+import subprocess
+
+
+GLIBC_FLOOR = (2, 39)
+QT_FFMPEG_SONAMES = {
+    "libavcodec.so.61", "libavformat.so.61", "libavutil.so.59",
+    "libswresample.so.5", "libswscale.so.8",
+}
+FFMPEG_LIBRARY = re.compile(r"lib(?:avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale|postproc)\.so(?:\.|$)")
+HOST_LIBDIRS = (Path("/usr/lib"), Path("/lib"))
+
+
+def output(*command):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+    if result.returncode:
+        raise ValueError(f"{command[0]} failed for {command[-1]}:\n{result.stdout.rstrip()}")
+    return result.stdout
+
+
+def dependencies(binary, loader_output):
+    resolved = {}
+    for line in loader_output.strip().splitlines():
+        line = line.strip()
+        if line.startswith("linux-vdso.so.1 "):
+            continue
+        name, separator, location = line.partition(" => ")
+        if not separator:
+            location = name
+            name = Path(location.split(" ", 1)[0]).name
+        path, address, _ = location.rpartition(" (0x")
+        if not address or not Path(path).is_absolute():
+            raise ValueError(f"{binary}: unresolved or unexpected dependency: {line}")
+        resolved[name] = Path(path).resolve(strict=True)
+    return resolved
+
+
+def verify_elf(binary, roots):
+    header = output("readelf", "-W", "-h", "-V", binary)
+    if not re.search(r"^\s*Machine:\s*AArch64\s*$", header, re.MULTILINE):
+        raise ValueError(f"{binary}: not an AArch64 ELF")
+    required_versions = header.partition("Version needs section")[2]
+    glibc = max((tuple(map(int, version.split("."))) for version in
+                 re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", required_versions)), default=())
+    if glibc > GLIBC_FLOOR:
+        raise ValueError(f"{binary}: requires GLIBC_{'.'.join(map(str, glibc))}, newer than 2.39")
+    dynamic = output("readelf", "-W", "-d", binary)
+    for entries in re.findall(r"\((?:RPATH|RUNPATH)\).*?\[([^]]*)\]", dynamic):
+        for entry in entries.split(":"):
+            expanded = Path(entry.replace("${ORIGIN}", str(binary.parent)).replace("$ORIGIN", str(binary.parent)))
+            if not expanded.is_absolute() or not any(expanded.resolve().is_relative_to(root) for root in roots):
+                raise ValueError(f"{binary}: unexpected runtime search path {entry!r}")
+    return dependencies(binary, output("ldd", binary)), glibc
+
+
+def verify_dependency_origin(binary, name, location, app, qt, sdl):
+    allowed = (*HOST_LIBDIRS, app, qt, sdl)
+    if name.startswith("libQt6"):
+        allowed = (qt / "lib",)
+    elif name.startswith("libSDL3"):
+        allowed = (sdl / "lib",)
+    elif name == "libopennow_streamer_ffi.so":
+        allowed = (app / "lib",)
+    elif FFMPEG_LIBRARY.match(name):
+        if name not in QT_FFMPEG_SONAMES:
+            raise ValueError(f"{binary}: unexpected FFmpeg ABI {name}")
+        allowed = (qt / "lib",)
+    if not any(location.is_relative_to(root) for root in allowed):
+        raise ValueError(f"{binary}: {name} resolved to unexpected {location}")
+
+
+def binaries_in(prefix, directories):
+    for directory in directories:
+        for path in sorted((prefix / directory).rglob("*")):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    if stream.read(4) != b"\x7fELF":
+                        continue
+                target = path.resolve(strict=True)
+                if not target.is_relative_to(prefix):
+                    raise ValueError(f"{path}: ELF symlink leaves {prefix}")
+                yield target
+
+
+def require_dependencies(binary, libraries, required):
+    missing = required - libraries.keys()
+    if missing:
+        raise ValueError(f"{binary}: missing runtime libraries {', '.join(sorted(missing))}")
+
+
+def verify(app, qt, sdl, platform_plugins):
+    app_binary = app / "bin/opennow-qt"
+    streamer = app / "bin/opennow-streamer"
+    streamer_ffi = app / "lib/libopennow_streamer_ffi.so"
+    multimedia = qt / "plugins/multimedia/libffmpegmediaplugin.so"
+    required = {
+        app_binary, streamer, streamer_ffi, app / "bin/opennow-core",
+        app / "bin/opennow-update-helper", app / "bin/opennow-acceptance-verify",
+        qt / "bin/qmake", qt / "libexec/qmlcachegen", qt / "libexec/qmlimportscanner",
+        multimedia, qt / "plugins/imageformats/libqsvg.so", qt / "plugins/platforms/libqxcb.so",
+        qt / "plugins/wayland-shell-integration/libxdg-shell.so",
+        sdl / "lib/libSDL3.so.0",
+        *(qt / "plugins/platforms" / name for name in platform_plugins),
+    }
+    for module in ("QtQuick", "QtQuick/Controls", "QtMultimedia"):
+        if not (qt / "qml" / module / "qmldir").is_file():
+            raise ValueError(f"{qt}: missing QML module {module}")
+
+    roots = (app, qt, sdl)
+    elfs = set(binaries_in(app, ("bin", "lib")))
+    elfs.update(binaries_in(qt, ("bin", "lib", "libexec", "plugins", "qml")))
+    elfs.update(binaries_in(sdl, ("lib",)))
+    for binary in sorted(required):
+        if binary.resolve() not in elfs:
+            raise ValueError(f"{binary}: missing qualification ELF")
+
+    closures = {}
+    highest_glibc = ()
+    for binary in sorted(elfs):
+        libraries, glibc = verify_elf(binary, roots)
+        for name, location in libraries.items():
+            verify_dependency_origin(binary, name, location, app, qt, sdl)
+        closures[binary] = libraries
+        highest_glibc = max(highest_glibc, glibc)
+    require_dependencies(app_binary, closures[app_binary.resolve()], {
+        "libQt6Core.so.6", "libQt6Quick.so.6", "libQt6Qml.so.6", "libQt6Multimedia.so.6",
+        "libSDL3.so.0", "libopennow_streamer_ffi.so",
+    })
+    require_dependencies(multimedia, closures[multimedia.resolve()], QT_FFMPEG_SONAMES)
+    for binary in (app_binary, streamer, streamer_ffi):
+        if any(FFMPEG_LIBRARY.match(name) for name in closures[binary.resolve()]):
+            raise ValueError(f"{binary}: shared FFmpeg leaked into the OpenNOW native link closure")
+    print(f"Verified {len(elfs)} AArch64 ELF objects, maximum GLIBC_{'.'.join(map(str, highest_glibc))}")
+    print("Qt Multimedia resolves all five FFmpeg 7.1 SONAMEs from the Qt SDK; the streamer does not link them")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Verify the native Noble ARM64 qualification link closure")
+    for argument in ("app", "qt", "sdl", "platform_plugins"):
+        parser.add_argument(argument, type=Path)
+    args = parser.parse_args()
+    try:
+        verify(args.app.resolve(), args.qt.resolve(), args.sdl.resolve(),
+               args.platform_plugins.read_text().strip().split(";"))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{error}\n")
