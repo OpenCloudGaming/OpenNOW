@@ -41,13 +41,33 @@ private slots:
     {
         QVERIFY(!WaylandHdrOutput::stateForDescription({}).supported);
         for (bool Description::*field : {&Description::ready, &Description::complete,
-                 &Description::primaries, &Description::pq, &Description::luminances,
-                 &Description::targetLuminance}) {
+                 &Description::primaries, &Description::pq, &Description::luminances}) {
             auto value = hdrDescription();
             value.*field = false;
             const auto state = WaylandHdrOutput::stateForDescription(value);
             QVERIFY(!state.supported);
             QCOMPARE(state.whiteNits, 203.0f);
+        }
+    }
+
+    void omittedTargetLuminanceUsesEncodingHeadroomWithoutPublishingTarget()
+    {
+        auto value = hdrDescription();
+        value.targetLuminance = false;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        value.targetMinimum = value.targetMaximum = nan;
+        const auto state = WaylandHdrOutput::stateForDescription(value);
+        QVERIFY(state.supported);
+        QVERIFY(!state.targetLuminanceProvided);
+        QCOMPARE(state.whiteNits, 203.0f);
+        QCOMPARE(state.minimumNits, 0.005f);
+        QCOMPARE(state.maximumNits, 10000.0f);
+        QCOMPARE(state.targetMinimumNits, 0.0f);
+        QCOMPARE(state.targetMaximumNits, 0.0f);
+
+        for (double peak : {80.0, 203.0, 10001.0, nan}) {
+            value.maximum = peak;
+            QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         }
     }
 
@@ -105,6 +125,7 @@ private slots:
         value.targetMaximum = 620;
         const auto state = WaylandHdrOutput::stateForDescription(value);
         QVERIFY(state.supported);
+        QVERIFY(state.targetLuminanceProvided);
         QCOMPARE(state.whiteNits, 203.0f);
         QCOMPARE(state.minimumNits, 0.005f);
         QCOMPARE(state.maximumNits, 10000.0f);
