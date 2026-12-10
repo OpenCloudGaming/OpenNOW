@@ -1,4 +1,5 @@
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import shlex
 import struct
 import sys
 import tempfile
@@ -44,6 +45,15 @@ class WindowsSdkQualificationTests(unittest.TestCase):
                           + output.replace(str(self.target), str(self.host))):
             with self.assertRaisesRegex(ValueError, "Expected"):
                 windows.validate_qtpaths(qtpaths, self.target)
+
+    def test_ffmpeg_build_enters_build_directory_after_msys_login(self):
+        build = PureWindowsPath(r"D:\qualification outputs\ff-build")
+        prefix = PureWindowsPath(r"D:\qualification outputs\ff-x64")
+        configure = ["sh", "../ffmpeg-7.1.6/configure", f"--prefix={windows.msys_path(prefix)}"]
+        self.assertEqual(shlex.split(windows.ffmpeg_build_command(build, configure)),
+                         ["cd", "--", "/d/qualification outputs/ff-build", "&&", "sh",
+                          "../ffmpeg-7.1.6/configure", "--prefix=/d/qualification outputs/ff-x64",
+                          "&&", "../usr/bin/make.exe", "-j4", "install"])
 
     def test_cmake_cannot_resolve_tools_from_target_or_libraries_from_host(self):
         cache = self.work / "CMakeCache.txt"

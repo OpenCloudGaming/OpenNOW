@@ -156,6 +156,14 @@ def require_msvc(arch):
     return tool_dir
 
 
+def msys_path(path):
+    return f"/{path.drive[0].lower()}{path.as_posix()[2:]}"
+
+
+def ffmpeg_build_command(build, args):
+    return f"cd -- {shlex.quote(msys_path(build))} && {shlex.join(args)} && ../usr/bin/make.exe -j{JOBS} install"
+
+
 def build_ffmpeg(work, arch, tool_dir):
     prefix = work / f"ff-{arch}"
     build = work / "ff-build"
@@ -164,9 +172,8 @@ def build_ffmpeg(work, arch, tool_dir):
     env = os.environ.copy()
     env.update(MSYSTEM="MSYS", MSYS2_PATH_TYPE="inherit")
     env["PATH"] = str(work / NASM) + os.pathsep + env["PATH"]
-    msys_prefix = f"/{prefix.drive[0].lower()}{prefix.as_posix()[2:]}"
     args = [
-        "sh", f"../{FFMPEG}/configure", f"--prefix={msys_prefix}", "--toolchain=msvc",
+        "sh", f"../{FFMPEG}/configure", f"--prefix={msys_path(prefix)}", "--toolchain=msvc",
         "--enable-shared", "--disable-static", "--disable-programs", "--disable-doc",
         "--disable-debug", "--disable-autodetect", "--enable-d3d11va", "--disable-vulkan",
         "--disable-avdevice", "--disable-avfilter", "--enable-pic",
@@ -180,7 +187,7 @@ def build_ffmpeg(work, arch, tool_dir):
         args += ["--arch=arm64", "--enable-cross-compile", "--disable-asm", "--host-cc=sh host-cl"]
     else:
         args += ["--arch=x86_64"]
-    run(msys, "-lc", f"{shlex.join(args)} && ../usr/bin/make.exe -j{JOBS} install", cwd=build, env=env)
+    run(msys, "-lc", ffmpeg_build_command(build, args), env=env)
     for component, dll in FFMPEG_DLLS.items():
         if not (prefix / "bin" / f"{component}.lib").is_file():
             raise ValueError(f"Missing MSVC FFmpeg import library: {component}.lib")
