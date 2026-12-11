@@ -557,7 +557,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
           - arch: x64
