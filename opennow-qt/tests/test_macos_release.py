@@ -485,7 +485,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         macos = workflow.split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
         self.assertIn("needs: [preflight, linux, windows, macos, flatpak]", workflow)
-        for required in ("blacksmith-6vcpu-macos-15", "environment: qt-production-release",
+        for required in ("os: macos-15\n", "environment: qt-production-release",
                          'CMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH"',
                          "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=", "--locked", "ctest --test-dir",
                          'mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.unavailable"',
@@ -499,6 +499,14 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         self.assertNotIn("softprops/action-gh-release", workflow)
         for name in RELEASE.SECRET_NAMES:
             self.assertIn("secrets." + name, macos)
+
+    def test_production_candidate_does_not_require_ccache_on_intel(self):
+        macos = WORKFLOW.read_text().split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
+        self.assertIn("OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}", macos)
+        cache = macos.split("- name: Cache Qt C++ compilation\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'", cache)
+        for language in ("C", "CXX"):
+            self.assertIn(f'-DCMAKE_{language}_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER"', macos)
 
 
 if __name__ == "__main__":

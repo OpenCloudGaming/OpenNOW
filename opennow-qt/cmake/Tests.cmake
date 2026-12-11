@@ -1429,9 +1429,10 @@ if(BUILD_TESTING)
         Qt6::Test Qt6::Core Qt6::Gui SDL3::SDL3)
     add_test(NAME opennow-controllerinput-tests
              COMMAND opennow-controllerinput-tests -o -,txt)
+    # The virtual joystick scenarios together can exceed 30 seconds on Intel macOS CI.
     set_tests_properties(opennow-controllerinput-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        TIMEOUT 30
+        TIMEOUT 60
     )
     qt_add_executable(opennow-controllernavigation-tests
         tests/tst_controllernavigation.cpp
