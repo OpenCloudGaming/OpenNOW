@@ -328,7 +328,7 @@ class MacOSSigningCommandTest(unittest.TestCase):
                 self.assertEqual(command.call_count, 2)
                 self.assertEqual(command.call_args_list[0], command.call_args_list[1])
                 self.assertEqual(command.call_args.kwargs["timeout"], 60)
-                sleep.assert_called_once_with(RELEASE.STAPLER_RETRY_DELAYS[0])
+                sleep.assert_called_once_with(RELEASE.APPLE_SERVICE_RETRY_DELAYS[0])
 
     def test_stapler_retry_exhaustion_fails_with_both_diagnostic_streams(self):
         result = subprocess.CompletedProcess([], 68, "CloudKit lookup failed", "connection lost")
@@ -337,8 +337,8 @@ class MacOSSigningCommandTest(unittest.TestCase):
                     patch.object(RELEASE.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, f"stapler {action} failed.*CloudKit lookup failed connection lost"):
                     RELEASE.run("xcrun", "stapler", action, "app")
-                self.assertEqual(command.call_count, len(RELEASE.STAPLER_RETRY_DELAYS) + 1)
-                self.assertEqual([call.args[0] for call in sleep.call_args_list], list(RELEASE.STAPLER_RETRY_DELAYS))
+                self.assertEqual(command.call_count, len(RELEASE.APPLE_SERVICE_RETRY_DELAYS) + 1)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], list(RELEASE.APPLE_SERVICE_RETRY_DELAYS))
 
     def test_invalid_missing_or_revoked_tickets_are_not_retried(self):
         for action in ("staple", "validate"):
@@ -393,12 +393,36 @@ class MacOSSigningCommandTest(unittest.TestCase):
         values = {name: f"private-fixture-{index}" for index, name in enumerate(RELEASE.SECRET_NAMES)}
         detail = "unable to build chain to self-signed root\n" + "\n".join(values.values())
         result = subprocess.CompletedProcess([], 1, "", detail)
-        with patch.dict(os.environ, values), patch.object(RELEASE.subprocess, "run", return_value=result):
+        with patch.dict(os.environ, values), patch.object(RELEASE.subprocess, "run", return_value=result) as command, \
+                patch.object(RELEASE.time, "sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "unable to build chain") as error:
-                RELEASE.run("codesign", "--force", "--sign", values["OPENNOW_MACOS_SIGN_IDENTITY"], "app")
+                RELEASE.run("codesign", "--force", "--sign", values["OPENNOW_MACOS_SIGN_IDENTITY"], "--timestamp", "app")
+        command.assert_called_once()
+        sleep.assert_not_called()
         for value in values.values():
             self.assertNotIn(value, str(error.exception))
         self.assertNotIn("\n", str(error.exception))
+
+    def test_codesign_retries_known_timestamp_responses_with_the_same_signing_options(self):
+        args = ("codesign", "--force", "--sign", "Developer ID fixture", "--timestamp", "app")
+        for detail in ("The timestamp service is not available.", "A timestamp was expected but was not found."):
+            results = [subprocess.CompletedProcess([], 1, "", detail),
+                       subprocess.CompletedProcess([], 0, "", "")]
+            with self.subTest(detail=detail), patch.object(RELEASE.subprocess, "run", side_effect=results) as command, \
+                    patch.object(RELEASE.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(RELEASE.run(*args), "")
+                self.assertEqual(command.call_count, 2)
+                self.assertEqual(command.call_args_list[0], command.call_args_list[1])
+                sleep.assert_called_once_with(RELEASE.APPLE_SERVICE_RETRY_DELAYS[0])
+
+    def test_codesign_timestamp_retry_exhaustion_still_fails_signing(self):
+        result = subprocess.CompletedProcess([], 1, "", "The timestamp service is not available.")
+        with patch.object(RELEASE.subprocess, "run", return_value=result) as command, \
+                patch.object(RELEASE.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "timestamp service is not available"):
+                RELEASE.run("codesign", "--force", "--sign", "Developer ID fixture", "--timestamp", "app")
+        self.assertEqual(command.call_count, len(RELEASE.APPLE_SERVICE_RETRY_DELAYS) + 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], list(RELEASE.APPLE_SERVICE_RETRY_DELAYS))
 
     def test_timeout_does_not_expose_command_arguments_or_captured_secrets(self):
         password = "fixture-private-password"

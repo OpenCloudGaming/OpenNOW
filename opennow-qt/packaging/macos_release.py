@@ -28,13 +28,18 @@ MACHO_MAGIC = {bytes.fromhex(value) for value in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",
 )}
-STAPLER_RETRY_DELAYS = (5, 15, 30)
+APPLE_SERVICE_RETRY_DELAYS = (5, 15, 30)
+CODESIGN_TIMESTAMP_ERRORS = (
+    "The timestamp service is not available.",
+    "A timestamp was expected but was not found.",
+)
 
 
 def run(*args):
     stapler = args[:2] == ("xcrun", "stapler") and len(args) >= 3 and args[2] in {"staple", "validate"}
+    timestamp_signing = args[:2] == ("codesign", "--force") and "--timestamp" in args
     label = f"{args[0]} {args[1]}" + (f" {args[2]}" if stapler else "")
-    delays = STAPLER_RETRY_DELAYS if stapler else ()
+    delays = APPLE_SERVICE_RETRY_DELAYS if stapler or timestamp_signing else ()
     for attempt in range(len(delays) + 1):
         try:
             result = subprocess.run(
@@ -56,9 +61,11 @@ def run(*args):
             detail = " ".join(detail.split())[:4000]
             if detail:
                 message += f": {detail}"
-        # EX_NOHOST includes transient ticket-service failures. Missing, invalid,
-        # or revoked tickets and command timeouts must continue to fail immediately.
-        if stapler and result.returncode == 68 and attempt < len(delays):
+        ticket_service_error = stapler and result.returncode == 68
+        timestamp_service_error = timestamp_signing and any(
+            error in result.stderr for error in CODESIGN_TIMESTAMP_ERRORS
+        )
+        if (ticket_service_error or timestamp_service_error) and attempt < len(delays):
             print(f"{message}; retrying in {delays[attempt]}s ({attempt + 1}/{len(delays)} retries)", flush=True)
             time.sleep(delays[attempt])
             continue
