@@ -557,7 +557,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
           - arch: x64
@@ -570,6 +570,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
       OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
+      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
+      OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -603,6 +605,7 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
+        if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
           key: qt-ci-macos-${{ matrix.arch }}
@@ -636,7 +639,8 @@ jobs:
         run: |
           cmake -S opennow-qt -B build/opennow-qt-release \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
@@ -799,6 +803,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: preflight
+    if: inputs.version != '1.0.7'
     strategy:
       fail-fast: false
       matrix:
@@ -814,6 +819,12 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: qt-update-signing
     needs: [preflight, linux, windows, macos, flatpak]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success' &&
+      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
+       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -843,7 +854,9 @@ jobs:
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            fi
             printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
@@ -853,7 +866,7 @@ jobs:
           [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]
           assets=$(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
             -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
-          [[ "$assets" -eq 16 ]]
+          [[ "$assets" -eq $(printf '%s\n' "$expected" | wc -l) ]]
 
           signing_dir=$(mktemp -d "$RUNNER_TEMP/opennow-update-signing.XXXXXX")
           trap 'rm -rf "$signing_dir"' EXIT

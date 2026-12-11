@@ -34,7 +34,7 @@ class MacOSBuildContractTest(unittest.TestCase):
                 workflow = (QT_SOURCE.parent / ".github/workflows" / filename).read_text()
                 macos = workflow.split("  macos:\n", 1)[1] if filename == "qt-release-candidate.yml" else workflow
                 for arch, native, target, runner in (
-                        ("arm64", "arm64", "aarch64-apple-darwin", "blacksmith-6vcpu-macos-15"),
+                        ("arm64", "arm64", "aarch64-apple-darwin", "macos-15"),
                         ("x64", "x86_64", "x86_64-apple-darwin", "macos-15-intel")):
                     if filename == "qt-build.yml":
                         runner = "blacksmith-6vcpu-macos-15"
@@ -143,13 +143,17 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/contract.txt" CONTENT
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("must match the macOS Qt architecture", result.stderr)
 
-    def test_ffi_requests_relocatable_install_name(self):
+    def test_ffi_uses_relative_install_name_without_rust_toolchain_rpath(self):
         result, build = self.configure()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rule = (build / "CMakeFiles/opennow-streamer-ffi-build.dir/build.make").read_text()
-        self.assertIn("cargo rustc", rule)
-        self.assertIn("-- -C rpath=yes", rule)
+        self.assertIn("cargo build", rule)
+        self.assertNotIn("rpath=yes", rule)
         self.assertIn("--target aarch64-apple-darwin", rule)
+        self.assertIn(str(QT_SOURCE / "cmake/NativeRuntime.cmake"), rule)
+        build_script = QT_SOURCE.parent / "native/opennow-streamer/crates/opennow-streamer-ffi/build.rs"
+        self.assertIn(str(build_script), rule)
+        self.assertIn("-install_name,@rpath/libopennow_streamer_ffi.dylib", build_script.read_text())
 
     def test_bundle_explicitly_installs_native_helpers(self):
         result, build = self.configure()

@@ -125,7 +125,7 @@ void HdrOutput::publish(State state)
         state.supported = state.supported && wayland.supported;
 #endif
         DisplayData next;
-        if (wayland.supported) {
+        if (wayland.supported && wayland.targetLuminanceProvided) {
             next.available = true;
             next.minimumNits = double(wayland.targetMinimumNits);
             next.maximumNits = double(wayland.targetMaximumNits);

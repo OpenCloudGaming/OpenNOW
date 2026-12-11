@@ -16,7 +16,9 @@ workflow path, event, completed-success status and exact source SHA, then downlo
 only that run's named complete-candidate artifact.
 
 The release contains thirteen packages: Windows x64/ARM64 portable ZIP and setup.exe,
-Linux x64/ARM64 AppImage, DEB, and Flatpak, macOS Apple Silicon DMG and ZIP, and Intel x64 DMG.
+Linux x64/ARM64 AppImage and DEB, macOS Apple Silicon DMG and ZIP, and Intel x64 DMG.
+Both Linux Flatpak bundles are included except for **v1.0.7**. Its upstream runtime has not been
+verified with the required Qt fixes, so existing Flatpak installations do not receive v1.0.7.
 Both macOS DMGs require macOS 13+ and are Developer ID-signed and notarized. The release also includes two
 AppImage `.zsync` sidecars, fifteen exact sibling Ed25519 manifests, `RELEASE-INFO.json`,
 and `SHA256SUMS` (32 files). The candidate's isolated signer signs the complete inventory.

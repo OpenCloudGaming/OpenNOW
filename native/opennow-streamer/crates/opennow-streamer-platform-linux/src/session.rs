@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::{AudioSink, OpusDecoder, open_audio_fallback, open_audio_sink};
+use crate::audio::{
+    AUDIO_WRITE_TIMEOUT, AudioSink, AudioWriteStatus, OpusDecoder, open_audio_fallback,
+    open_audio_sink,
+};
 use crate::queue::{BoundedQueue, QueuePop, QueuePush};
 use crate::timing::{DecodeTimingProbe, DecodeTimings};
 use crate::video::{VideoDecoder, open_v4l2};
@@ -305,7 +308,14 @@ impl LinuxSession {
                 match thread::Builder::new()
                     .name("opennow-linux-audio".to_owned())
                     .spawn(move || {
-                        run_audio_worker(audio_config, queue, events, unavailable, audio_start_tx)
+                        run_audio_worker(
+                            audio_config,
+                            queue,
+                            events,
+                            unavailable,
+                            audio_start_tx,
+                            open_audio_sink,
+                        )
                     }) {
                     Ok(worker) => worker,
                     Err(error) => {
@@ -1088,6 +1098,7 @@ fn run_audio_worker(
     events: EventQueue,
     unavailable: Arc<AtomicBool>,
     startup: mpsc::SyncSender<Result<AudioBackend>>,
+    open_sink: impl Fn(&AudioConfig) -> Result<Box<dyn AudioSink + Send>>,
 ) {
     let mut opus = match OpusDecoder::open(&config) {
         Ok(decoder) => decoder,
@@ -1096,16 +1107,17 @@ fn run_audio_worker(
             return;
         }
     };
-    let mut sink: Box<dyn AudioSink + Send> = match open_audio_sink(&config) {
+    let open = || open_sink(&config);
+    let sink = match open() {
         Ok(sink) => sink,
         Err(error) => {
             let _ = startup.send(Err(error));
             return;
         }
     };
-    let mut backend = sink.backend();
-    let _ = startup.send(Ok(backend));
-    emit(&events, BackendEvent::AudioSelected(backend));
+    let mut output = AudioOutput::new(sink);
+    let _ = startup.send(Ok(output.backend));
+    emit(&events, BackendEvent::AudioSelected(output.backend));
     let mut recovery = AudioRecovery {
         consecutive_rejections: 0,
         rejections: 0,
@@ -1125,7 +1137,7 @@ fn run_audio_worker(
                         &packets,
                         &events,
                         &unavailable,
-                        backend,
+                        output.backend,
                         &recovery,
                         format!("the Opus decoder could not be rebuilt: {error}"),
                     );
@@ -1138,7 +1150,6 @@ fn run_audio_worker(
             QueuePop::TimedOut => continue,
             QueuePop::Closed => break,
         };
-        let cancelled = || packets.is_closed();
         let concealed = match opus.conceal_before(&packet) {
             Ok(pcm) => pcm,
             Err(error) => {
@@ -1151,7 +1162,7 @@ fn run_audio_worker(
                             &packets,
                             &events,
                             &unavailable,
-                            backend,
+                            output.backend,
                             &recovery,
                             format!("the audio decoder rejected {} packets", recovery.rejections),
                         );
@@ -1162,17 +1173,13 @@ fn run_audio_worker(
             }
         };
         if !concealed.is_empty() {
-            match write_audio(
-                &mut sink,
-                &mut backend,
-                &config,
-                &events,
-                concealed,
-                &cancelled,
-            ) {
-                Ok(()) => {}
+            match output.write_or_reopen(&config, &events, &packets, concealed, &open) {
+                Ok(false) => {}
+                Ok(true) => continue,
                 Err(AudioWriteError::Closed) => return,
-                Err(AudioWriteError::Failed { backend, reason }) => {
+                Err(AudioWriteError::Failed {
+                    backend, reason, ..
+                }) => {
                     audio_unavailable(
                         &packets,
                         &events,
@@ -1200,7 +1207,7 @@ fn run_audio_worker(
                             &packets,
                             &events,
                             &unavailable,
-                            backend,
+                            output.backend,
                             &recovery,
                             format!("the audio decoder rejected {} packets", recovery.rejections),
                         );
@@ -1210,10 +1217,12 @@ fn run_audio_worker(
                 continue;
             }
         };
-        match write_audio(&mut sink, &mut backend, &config, &events, pcm, &cancelled) {
-            Ok(()) => {}
+        match output.write_or_reopen(&config, &events, &packets, pcm, &open) {
+            Ok(_) => {}
             Err(AudioWriteError::Closed) => return,
-            Err(AudioWriteError::Failed { backend, reason }) => {
+            Err(AudioWriteError::Failed {
+                backend, reason, ..
+            }) => {
                 audio_unavailable(
                     &packets,
                     &events,
@@ -1249,21 +1258,175 @@ enum AudioWriteError {
     Failed {
         backend: AudioBackend,
         reason: String,
+        stalled: bool,
     },
 }
 
-fn write_audio(
-    sink: &mut Box<dyn AudioSink + Send>,
-    backend: &mut AudioBackend,
-    config: &AudioConfig,
-    events: &EventQueue,
-    pcm: &[f32],
-    cancelled: &dyn Fn() -> bool,
-) -> std::result::Result<(), AudioWriteError> {
-    if let Err(error) = sink.write(pcm, cancelled) {
+const AUDIO_REOPEN_LIMIT: u32 = 6;
+const AUDIO_REOPEN_HEALTHY_AFTER: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct AudioOutputRetry {
+    attempts: u32,
+    accepted: Option<(Instant, Instant)>,
+}
+
+impl AudioOutputRetry {
+    fn next_delay(&mut self) -> Option<Duration> {
+        self.accepted = None;
+        if self.attempts == AUDIO_REOPEN_LIMIT {
+            return None;
+        }
+        let delay = Duration::from_millis(500 << self.attempts.min(3));
+        self.attempts += 1;
+        Some(delay)
+    }
+
+    fn record_accepted(&mut self, now: Instant) {
+        if self.attempts == 0 {
+            return;
+        }
+        let (first, last) = self.accepted.get_or_insert((now, now));
+        if now.duration_since(*last) >= AUDIO_WRITE_TIMEOUT {
+            *first = now;
+        }
+        *last = now;
+        if now.duration_since(*first) >= AUDIO_REOPEN_HEALTHY_AFTER {
+            *self = Self::default();
+        }
+    }
+}
+
+struct AudioOutput {
+    sink: Option<Box<dyn AudioSink + Send>>,
+    backend: AudioBackend,
+    recovery_from: Option<AudioBackend>,
+    retry: AudioOutputRetry,
+}
+
+impl AudioOutput {
+    fn new(sink: Box<dyn AudioSink + Send>) -> Self {
+        Self {
+            backend: sink.backend(),
+            sink: Some(sink),
+            recovery_from: None,
+            retry: AudioOutputRetry::default(),
+        }
+    }
+
+    fn write_or_reopen(
+        &mut self,
+        config: &AudioConfig,
+        events: &EventQueue,
+        packets: &BoundedQueue<AudioPacket>,
+        pcm: &[f32],
+        open: &impl Fn() -> Result<Box<dyn AudioSink + Send>>,
+    ) -> std::result::Result<bool, AudioWriteError> {
+        if pcm.is_empty() {
+            return Ok(false);
+        }
+        match self.write(config, events, pcm, &|| packets.is_closed()) {
+            Ok(status) => {
+                if status == AudioWriteStatus::Accepted {
+                    self.retry.record_accepted(Instant::now());
+                } else {
+                    self.retry.accepted = None;
+                }
+                Ok(false)
+            }
+            Err(AudioWriteError::Failed {
+                backend,
+                reason,
+                stalled: true,
+            }) => {
+                self.reopen(events, packets, open, backend, reason)?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn reopen(
+        &mut self,
+        events: &EventQueue,
+        packets: &BoundedQueue<AudioPacket>,
+        open: &impl Fn() -> Result<Box<dyn AudioSink + Send>>,
+        backend: AudioBackend,
+        reason: String,
+    ) -> std::result::Result<(), AudioWriteError> {
+        drop(self.sink.take());
+        while let Some(delay) = self.retry.next_delay() {
+            if packets.wait_for_close(delay) {
+                return Err(AudioWriteError::Closed);
+            }
+            let opened = open();
+            if packets.is_closed() {
+                return Err(AudioWriteError::Closed);
+            }
+            match opened {
+                Ok(sink) => {
+                    self.recovery_from.get_or_insert(self.backend);
+                    if self.backend != sink.backend() {
+                        self.backend = sink.backend();
+                        emit(events, BackendEvent::AudioSelected(self.backend));
+                    }
+                    self.sink = Some(sink);
+                    let count = packets.remove_where(|_| true);
+                    if count > 0 {
+                        emit(
+                            events,
+                            BackendEvent::QueueOverflow {
+                                media: "audio",
+                                count,
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) => emit(
+                    events,
+                    BackendEvent::AudioOutputError {
+                        backend,
+                        message: error.to_string(),
+                    },
+                ),
+            }
+        }
+        if packets.is_closed() {
+            return Err(AudioWriteError::Closed);
+        }
+        Err(AudioWriteError::Failed {
+            backend,
+            reason: format!("stalled output exhausted its reopen attempts: {reason}"),
+            stalled: true,
+        })
+    }
+    fn write(
+        &mut self,
+        config: &AudioConfig,
+        events: &EventQueue,
+        pcm: &[f32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<AudioWriteStatus, AudioWriteError> {
+        let Self {
+            sink,
+            backend,
+            recovery_from,
+            ..
+        } = self;
+        let sink = sink.as_mut().expect("active audio output");
         if cancelled() {
             return Err(AudioWriteError::Closed);
         }
+        let written = sink.write(pcm, cancelled);
+        if cancelled() {
+            return Err(AudioWriteError::Closed);
+        }
+        let error = match written {
+            Ok(status) => return Ok(confirm_audio_write(events, recovery_from, *backend, status)),
+            Err(error) => error,
+        };
+        let mut stalled = matches!(error, Error::OutputStalled { .. });
         let message = error.to_string();
         emit(
             events,
@@ -1274,64 +1437,59 @@ fn write_audio(
         );
         let restarted = sink.restart().and_then(|restarted| {
             if restarted {
-                sink.write(pcm, cancelled)?;
+                sink.write(pcm, cancelled).map(Some)
+            } else {
+                Ok(None)
             }
-            Ok(restarted)
         });
         if cancelled() {
             return Err(AudioWriteError::Closed);
         }
         match restarted {
-            Ok(true) => {
+            Ok(Some(status)) => {
+                recovery_from.get_or_insert(*backend);
+                return Ok(confirm_audio_write(events, recovery_from, *backend, status));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                stalled |= matches!(error, Error::OutputStalled { .. });
                 emit(
                     events,
-                    BackendEvent::AudioOutputRecovered {
-                        from: *backend,
-                        to: *backend,
+                    BackendEvent::AudioOutputError {
+                        backend: *backend,
+                        message: error.to_string(),
                     },
                 );
-                return Ok(());
             }
-            Ok(false) => {}
-            Err(error) => emit(
-                events,
-                BackendEvent::AudioOutputError {
-                    backend: *backend,
-                    message: error.to_string(),
-                },
-            ),
         }
         match open_audio_fallback(config, *backend) {
             Ok(mut fallback) => {
                 let fallback_backend = fallback.backend();
-                if let Err(fallback_error) = fallback.write(pcm, cancelled) {
-                    if cancelled() {
-                        return Err(AudioWriteError::Closed);
-                    }
+                let written = fallback.write(pcm, cancelled);
+                if cancelled() {
+                    return Err(AudioWriteError::Closed);
+                }
+                let status = written.map_err(|error| {
+                    let reason = error.to_string();
                     emit(
                         events,
                         BackendEvent::AudioOutputError {
                             backend: fallback_backend,
-                            message: fallback_error.to_string(),
+                            message: reason.clone(),
                         },
                     );
-                    return Err(AudioWriteError::Failed {
+                    AudioWriteError::Failed {
                         backend: fallback_backend,
-                        reason: fallback_error.to_string(),
-                    });
-                }
+                        reason,
+                        stalled: stalled || matches!(error, Error::OutputStalled { .. }),
+                    }
+                })?;
                 let lost_backend = *backend;
                 *backend = fallback_backend;
                 *sink = fallback;
                 emit(events, BackendEvent::AudioSelected(*backend));
-                emit(
-                    events,
-                    BackendEvent::AudioOutputRecovered {
-                        from: lost_backend,
-                        to: fallback_backend,
-                    },
-                );
-                return Ok(());
+                recovery_from.get_or_insert(lost_backend);
+                return Ok(confirm_audio_write(events, recovery_from, *backend, status));
             }
             Err(fallback_error) => {
                 emit(
@@ -1343,12 +1501,26 @@ fn write_audio(
                 );
             }
         }
-        return Err(AudioWriteError::Failed {
+        Err(AudioWriteError::Failed {
             backend: *backend,
             reason: message,
-        });
+            stalled,
+        })
     }
-    Ok(())
+}
+
+fn confirm_audio_write(
+    events: &EventQueue,
+    recovery_from: &mut Option<AudioBackend>,
+    to: AudioBackend,
+    status: AudioWriteStatus,
+) -> AudioWriteStatus {
+    if status == AudioWriteStatus::Accepted
+        && let Some(from) = recovery_from.take()
+    {
+        emit(events, BackendEvent::AudioOutputRecovered { from, to });
+    }
+    status
 }
 
 fn open_preferred_decoder(
@@ -2335,7 +2507,11 @@ mod tests {
             self.backend
         }
 
-        fn write(&mut self, _: &[f32], _: &dyn Fn() -> bool) -> crate::Result<()> {
+        fn write(
+            &mut self,
+            _: &[f32],
+            _: &dyn Fn() -> bool,
+        ) -> crate::Result<super::AudioWriteStatus> {
             Err(crate::Error::backend(
                 crate::Subsystem::Alsa,
                 "test sink rejected PCM",
@@ -2361,6 +2537,20 @@ mod tests {
         thread::JoinHandle<()>,
     ) {
         use_audio_failure_fixture();
+        spawn_audio_worker_with(config, super::open_audio_sink)
+    }
+
+    fn spawn_audio_worker_with(
+        config: super::AudioConfig,
+        open: impl Fn(&super::AudioConfig) -> crate::Result<Box<dyn super::AudioSink + Send>>
+        + Send
+        + 'static,
+    ) -> (
+        Arc<super::BoundedQueue<super::AudioPacket>>,
+        Arc<AtomicBool>,
+        super::EventQueue,
+        thread::JoinHandle<()>,
+    ) {
         let packets = Arc::new(super::BoundedQueue::new(64));
         let unavailable = Arc::new(AtomicBool::new(false));
         let events: super::EventQueue = Arc::new(super::BoundedQueue::new(512));
@@ -2372,7 +2562,7 @@ mod tests {
             thread::Builder::new()
                 .name("opennow-test-audio-policy".to_owned())
                 .spawn(move || {
-                    super::run_audio_worker(config, packets, events, unavailable, startup_tx)
+                    super::run_audio_worker(config, packets, events, unavailable, startup_tx, open)
                 })
                 .expect("audio worker")
         };
@@ -2760,6 +2950,185 @@ mod tests {
         worker.join().expect("audio worker thread");
     }
 
+    struct StalledAudioSink(mpsc::Sender<()>);
+
+    impl super::AudioSink for StalledAudioSink {
+        fn backend(&self) -> crate::AudioBackend {
+            crate::AudioBackend::PipeWire
+        }
+
+        fn write(
+            &mut self,
+            _: &[f32],
+            _: &dyn Fn() -> bool,
+        ) -> crate::Result<super::AudioWriteStatus> {
+            Err(crate::Error::OutputStalled {
+                subsystem: crate::Subsystem::PipeWire,
+                reason: "simulated output timeout",
+            })
+        }
+    }
+
+    impl Drop for StalledAudioSink {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn audio_worker_reopens_after_a_stall_without_confirming_trimmed_pcm() {
+        struct ReopenedSink {
+            accepts_pcm: Arc<AtomicBool>,
+            writes: mpsc::Sender<super::AudioWriteStatus>,
+        }
+
+        impl super::AudioSink for ReopenedSink {
+            fn backend(&self) -> crate::AudioBackend {
+                crate::AudioBackend::PipeWire
+            }
+
+            fn write(
+                &mut self,
+                _: &[f32],
+                _: &dyn Fn() -> bool,
+            ) -> crate::Result<super::AudioWriteStatus> {
+                let status = if self.accepts_pcm.load(Ordering::Acquire) {
+                    super::AudioWriteStatus::Accepted
+                } else {
+                    super::AudioWriteStatus::Trimmed
+                };
+                self.writes.send(status).expect("observe PCM");
+                Ok(status)
+            }
+        }
+
+        let (dropped, was_dropped) = mpsc::channel();
+        let (writes, written) = mpsc::channel();
+        let accepts_pcm = Arc::new(AtomicBool::new(false));
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let accept = Arc::clone(&accepts_pcm);
+        let (packets, unavailable, events, worker) = spawn_audio_worker_with(
+            audio_worker_config("unused", crate::AudioBackendPreference::PipeWireOnly),
+            move |_| match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(Box::new(StalledAudioSink(dropped.clone()))),
+                1 => {
+                    was_dropped.try_recv().expect("close before reopening");
+                    Err(crate::Error::unavailable(
+                        crate::Subsystem::PipeWire,
+                        "output temporarily unavailable",
+                    ))
+                }
+                2 => Ok(Box::new(ReopenedSink {
+                    accepts_pcm: Arc::clone(&accept),
+                    writes: writes.clone(),
+                })),
+                _ => panic!("unexpected extra reopen"),
+            },
+        );
+
+        let mut timestamp = 0;
+        let mut wait_for_write = |expected| {
+            let deadline = super::Instant::now() + Duration::from_secs(3);
+            while super::Instant::now() < deadline {
+                packets.push_latest(audio_packet(&VALID_OPUS_PACKET, timestamp));
+                timestamp += 960;
+                if written.recv_timeout(Duration::from_millis(10)) == Ok(expected) {
+                    return;
+                }
+            }
+            panic!(
+                "worker did not resume output: {:?}",
+                collect_events(&events)
+            );
+        };
+        wait_for_write(super::AudioWriteStatus::Trimmed);
+        wait_for_write(super::AudioWriteStatus::Trimmed);
+        assert!(collect_events(&events).iter().all(|event| !matches!(
+            event,
+            super::BackendEvent::AudioOutputRecovered { .. }
+                | super::BackendEvent::AudioUnavailable { .. }
+        )));
+
+        accepts_pcm.store(true, Ordering::Release);
+        wait_for_write(super::AudioWriteStatus::Accepted);
+        assert!(
+            wait_for_event(&events, Duration::from_secs(1), |event| matches!(
+                event,
+                super::BackendEvent::AudioOutputRecovered { .. }
+            ))
+            .iter()
+            .any(|event| matches!(
+                event,
+                super::BackendEvent::AudioOutputRecovered {
+                    from: crate::AudioBackend::PipeWire,
+                    to: crate::AudioBackend::PipeWire,
+                }
+            ))
+        );
+        assert!(!unavailable.load(Ordering::Acquire));
+        packets.close();
+        worker.join().expect("audio worker thread");
+    }
+
+    #[test]
+    fn audio_worker_shutdown_cancels_stall_backoff_without_disabling_audio() {
+        let (dropped, was_dropped) = mpsc::channel();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens = Arc::clone(&attempts);
+        let (packets, unavailable, events, worker) = spawn_audio_worker_with(
+            audio_worker_config("unused", crate::AudioBackendPreference::PipeWireOnly),
+            move |_| {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(StalledAudioSink(dropped.clone())))
+            },
+        );
+        packets.push(audio_packet(&VALID_OPUS_PACKET, 0));
+        was_dropped
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release stalled sink before backoff");
+        packets.close();
+        let deadline = super::Instant::now() + Duration::from_millis(250);
+        while !worker.is_finished() && super::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            worker.is_finished(),
+            "shutdown must not wait for the backoff"
+        );
+        worker.join().expect("audio worker thread");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "no reopen on shutdown");
+        assert!(!unavailable.load(Ordering::Acquire));
+        assert!(collect_events(&events).iter().all(|event| !matches!(
+            event,
+            super::BackendEvent::AudioOutputRecovered { .. }
+                | super::BackendEvent::AudioUnavailable { .. }
+        )));
+    }
+
+    #[test]
+    fn audio_reopen_budget_requires_sustained_accepted_pcm_to_reset() {
+        let mut retry = super::AudioOutputRetry::default();
+        let start = super::Instant::now();
+        let tick = Duration::from_millis(100);
+        let mut now = start;
+        for delay in [500, 1000, 2000, 4000, 4000, 4000] {
+            assert_eq!(retry.next_delay(), Some(Duration::from_millis(delay)));
+            now += Duration::from_millis(delay);
+            for _ in 0..70 {
+                retry.record_accepted(now);
+                now += tick;
+            }
+            now += Duration::from_secs(30);
+            retry.record_accepted(now);
+        }
+        assert_eq!(retry.next_delay(), None);
+        for _ in 0..=100 {
+            retry.record_accepted(now);
+            now += tick;
+        }
+        assert_eq!(retry.next_delay(), Some(Duration::from_millis(500)));
+    }
+
     #[test]
     fn audio_output_restart_is_bounded_and_reports_only_accepted_output() {
         struct RestartingSink {
@@ -2773,10 +3142,14 @@ mod tests {
                 crate::AudioBackend::PipeWire
             }
 
-            fn write(&mut self, _: &[f32], _: &dyn Fn() -> bool) -> crate::Result<()> {
+            fn write(
+                &mut self,
+                _: &[f32],
+                _: &dyn Fn() -> bool,
+            ) -> crate::Result<super::AudioWriteStatus> {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 if self.accepts_restarted_output && self.restarts.load(Ordering::Relaxed) > 0 {
-                    Ok(())
+                    Ok(super::AudioWriteStatus::Accepted)
                 } else {
                     Err(crate::Error::DeviceLost {
                         subsystem: crate::Subsystem::PipeWire,
@@ -2799,20 +3172,12 @@ mod tests {
             };
             let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut sink: Box<dyn super::AudioSink + Send> = Box::new(RestartingSink {
+            let mut output = super::AudioOutput::new(Box::new(RestartingSink {
                 accepts_restarted_output,
                 restarts: Arc::clone(&restarts),
                 writes: Arc::clone(&writes),
-            });
-            let mut backend = crate::AudioBackend::PipeWire;
-            let result = super::write_audio(
-                &mut sink,
-                &mut backend,
-                &config,
-                &events,
-                &[0.0; 960],
-                &|| false,
-            );
+            }));
+            let result = output.write(&config, &events, &[0.0; 960], &|| false);
             assert_eq!(result.is_ok(), accepts_restarted_output);
             assert_eq!(restarts.load(Ordering::Relaxed), 1);
             assert_eq!(writes.load(Ordering::Relaxed), 2);
@@ -2849,13 +3214,13 @@ mod tests {
             ..super::AudioConfig::default()
         };
         let pcm = [0.0f32; 960 * 2];
-        let mut sink = rejecting_output_sink(crate::AudioBackend::PipeWire);
-        let mut backend = crate::AudioBackend::PipeWire;
+        let mut output =
+            super::AudioOutput::new(rejecting_output_sink(crate::AudioBackend::PipeWire));
         assert!(
-            super::write_audio(&mut sink, &mut backend, &config, &events, &pcm, &|| false).is_ok(),
+            output.write(&config, &events, &pcm, &|| false).is_ok(),
             "the ALSA fallback must accept output"
         );
-        assert_eq!(backend, crate::AudioBackend::Alsa);
+        assert_eq!(output.backend, crate::AudioBackend::Alsa);
         let observed = collect_events(&events);
         assert_eq!(
             observed
@@ -2902,18 +3267,16 @@ mod tests {
             ..super::AudioConfig::default()
         };
         let pcm = [0.0f32; 960 * 2];
-        let mut sink = rejecting_output_sink(crate::AudioBackend::PipeWire);
-        let mut backend = crate::AudioBackend::PipeWire;
         for _ in 0..2 {
+            let mut output =
+                super::AudioOutput::new(rejecting_output_sink(crate::AudioBackend::PipeWire));
             assert!(
-                super::write_audio(&mut sink, &mut backend, &config, &events, &pcm, &|| false)
-                    .is_ok(),
+                output.write(&config, &events, &pcm, &|| false).is_ok(),
                 "the ALSA fallback must accept output"
             );
-            assert_eq!(backend, crate::AudioBackend::Alsa);
+            assert_eq!(output.backend, crate::AudioBackend::Alsa);
             assert!(
-                super::write_audio(&mut sink, &mut backend, &config, &events, &pcm, &|| false)
-                    .is_ok(),
+                output.write(&config, &events, &pcm, &|| false).is_ok(),
                 "the selected sink must keep accepting output"
             );
             let accepted = collect_events(&events);
@@ -2928,8 +3291,6 @@ mod tests {
                 1,
                 "an accepted replacement reports recovery once, saw {accepted:?}"
             );
-            sink = rejecting_output_sink(crate::AudioBackend::PipeWire);
-            backend = crate::AudioBackend::PipeWire;
         }
         let observed = collect_events(&events);
         assert!(
@@ -2964,14 +3325,13 @@ mod tests {
             ),
         ] {
             let events: super::EventQueue = Arc::new(super::BoundedQueue::new(32));
-            let mut sink = rejecting_output_sink(crate::AudioBackend::PipeWire);
-            let mut backend = crate::AudioBackend::PipeWire;
+            let mut output =
+                super::AudioOutput::new(rejecting_output_sink(crate::AudioBackend::PipeWire));
             assert!(
-                super::write_audio(&mut sink, &mut backend, &config, &events, &pcm, &|| false)
-                    .is_err(),
+                output.write(&config, &events, &pcm, &|| false).is_err(),
                 "{scenario} must not accept output"
             );
-            assert_eq!(backend, crate::AudioBackend::PipeWire, "{scenario}");
+            assert_eq!(output.backend, crate::AudioBackend::PipeWire, "{scenario}");
             let observed = collect_events(&events);
             assert!(
                 observed.iter().all(|event| !matches!(

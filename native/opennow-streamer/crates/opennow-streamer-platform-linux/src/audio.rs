@@ -21,7 +21,7 @@ const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
 const SND_PCM_NONBLOCK: c_int = 1;
-const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const PIPEWIRE_RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const PIPEWIRE_LEAD_MS: usize = 40;
 // pw-cat drains its pipe only in real time, so audio queued past the lead is permanent
@@ -375,10 +375,16 @@ unsafe fn opus_error(strerror: OpusStrError, code: c_int) -> String {
 
 pub(crate) trait AudioSink {
     fn backend(&self) -> AudioBackend;
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()>;
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus>;
     fn restart(&mut self) -> Result<bool> {
         Ok(false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioWriteStatus {
+    Accepted,
+    Trimmed,
 }
 
 pub(crate) fn open_audio_sink(config: &AudioConfig) -> Result<Box<dyn AudioSink + Send>> {
@@ -570,7 +576,7 @@ impl AudioSink for AlsaSink {
         AudioBackend::Alsa
     }
 
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus> {
         let mut offset = 0;
         let deadline = Instant::now() + AUDIO_WRITE_TIMEOUT;
         while offset < pcm.len() {
@@ -578,9 +584,9 @@ impl AudioSink for AlsaSink {
                 return Err(Error::QueueClosed);
             }
             if Instant::now() >= deadline {
-                return Err(Error::DeviceLost {
+                return Err(Error::OutputStalled {
                     subsystem: Subsystem::Alsa,
-                    reason: "PCM output did not complete within 250 ms".to_owned(),
+                    reason: "PCM output did not complete within 250 ms",
                 });
             }
             let samples = &pcm[offset..pcm.len().min(offset + self.silence.len())];
@@ -629,7 +635,7 @@ impl AudioSink for AlsaSink {
             }
             offset += written as usize * self.channels;
         }
-        Ok(())
+        Ok(AudioWriteStatus::Accepted)
     }
 }
 
@@ -874,7 +880,7 @@ impl AudioSink for PipeWireSink {
         AudioBackend::PipeWire
     }
 
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus> {
         let process = self.process.as_mut().ok_or_else(|| Error::DeviceLost {
             subsystem: Subsystem::PipeWire,
             reason: "pw-cat is not running".to_owned(),
@@ -905,12 +911,12 @@ impl AudioSink for PipeWireSink {
         {
             let since = *self.trimming_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= AUDIO_WRITE_TIMEOUT {
-                return Err(Error::DeviceLost {
+                return Err(Error::OutputStalled {
                     subsystem: Subsystem::PipeWire,
-                    reason: "pw-cat input did not drain within 250 ms".to_owned(),
+                    reason: "pw-cat input did not drain within 250 ms",
                 });
             }
-            return Ok(());
+            return Ok(AudioWriteStatus::Trimmed);
         }
         self.trimming_since = None;
         write_pipewire_pcm(
@@ -921,7 +927,7 @@ impl AudioSink for PipeWireSink {
             cancelled,
             &mut self.playout,
         )?;
-        Ok(())
+        Ok(AudioWriteStatus::Accepted)
     }
 
     fn restart(&mut self) -> Result<bool> {
@@ -964,9 +970,9 @@ fn write_pipewire_pcm(
             return Err(Error::QueueClosed);
         }
         if Instant::now() >= deadline {
-            return Err(Error::DeviceLost {
+            return Err(Error::OutputStalled {
                 subsystem: Subsystem::PipeWire,
-                reason: "pw-cat input did not drain within 250 ms".to_owned(),
+                reason: "pw-cat input did not drain within 250 ms",
             });
         }
         let partial_sample_bytes = offset % mem::size_of::<f32>();
@@ -1128,17 +1134,29 @@ mod tests {
         })
         .expect("ALSA null output");
         sink.recover = recover;
-        for writei in [blocked as SndPcmWriteI, suspended as SndPcmWriteI] {
+        for (writei, stalls) in [
+            (blocked as SndPcmWriteI, true),
+            (suspended as SndPcmWriteI, false),
+        ] {
             sink.writei = writei;
             let start = Instant::now();
             let result = sink.write(&[0.0; 960], &|| start.elapsed() >= Duration::from_secs(1));
             assert!(
                 matches!(
-                    result,
-                    Err(Error::DeviceLost {
-                        subsystem: Subsystem::Alsa,
-                        ..
-                    })
+                    (stalls, &result),
+                    (
+                        true,
+                        Err(Error::OutputStalled {
+                            subsystem: Subsystem::Alsa,
+                            ..
+                        })
+                    ) | (
+                        false,
+                        Err(Error::DeviceLost {
+                            subsystem: Subsystem::Alsa,
+                            ..
+                        })
+                    )
                 ),
                 "{result:?}"
             );
@@ -1154,7 +1172,7 @@ mod tests {
         let start = Instant::now();
         let result = sink.write(&[0.25; 1920], &|| start.elapsed() >= Duration::from_secs(1));
         assert!(
-            matches!(result, Err(Error::DeviceLost { .. })),
+            matches!(result, Err(Error::OutputStalled { .. })),
             "{result:?}"
         );
         sink.command = pipewire_test_command("exec cat > /dev/null");
@@ -1211,7 +1229,7 @@ mod tests {
                 start.elapsed() >= Duration::from_secs(1)
             });
             assert!(
-                matches!(result, Err(Error::DeviceLost { .. })),
+                matches!(result, Err(Error::OutputStalled { .. })),
                 "{result:?}"
             );
             let pid = sink.process.as_ref().unwrap().child.id();
@@ -1592,12 +1610,12 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::DeviceLost {
+                Err(Error::OutputStalled {
                     subsystem: Subsystem::PipeWire,
                     ..
                 })
             ),
-            "a stalled output must report device loss, got {result:?}"
+            "a stalled output must report a stall, got {result:?}"
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
@@ -1627,7 +1645,7 @@ mod tests {
             &mut PlayoutClock::new(48_000, 2),
         );
         assert!(
-            matches!(result, Err(Error::DeviceLost { .. })),
+            matches!(result, Err(Error::OutputStalled { .. })),
             "{result:?}"
         );
     }
@@ -1671,16 +1689,22 @@ mod tests {
         assert_eq!(queued(&sink), 40);
         sink.max_queued = 32;
         let start = Instant::now();
-        sink.write(&[0.25; 4], &|| false)
-            .expect("backlog past the cap");
+        assert_eq!(
+            sink.write(&[0.25; 4], &|| false)
+                .expect("backlog past the cap"),
+            AudioWriteStatus::Trimmed,
+        );
         assert_eq!(queued(&sink), 40, "audio past the cap must be dropped");
         assert!(
             start.elapsed() < Duration::from_millis(50),
             "dropping must not block"
         );
         sink.max_queued = usize::MAX;
-        sink.write(&[0.25; 4], &|| false)
-            .expect("backlog above the lead");
+        assert_eq!(
+            sink.write(&[0.25; 4], &|| false)
+                .expect("backlog above the lead"),
+            AudioWriteStatus::Trimmed,
+        );
         assert_eq!(
             queued(&sink),
             40,
@@ -1690,7 +1714,7 @@ mod tests {
         assert!(
             matches!(
                 sink.write(&[0.25; 4], &|| false),
-                Err(Error::DeviceLost { .. })
+                Err(Error::OutputStalled { .. })
             ),
             "a pipe that never drains is a stalled pw-cat"
         );
@@ -2006,7 +2030,7 @@ mod tests {
             start.elapsed() >= Duration::from_secs(2)
         });
         assert!(
-            matches!(result, Err(Error::DeviceLost { .. })),
+            matches!(result, Err(Error::OutputStalled { .. })),
             "{result:?}"
         );
         assert!(sink.restart().expect("restart stopped pw-cat"));
