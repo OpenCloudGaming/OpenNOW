@@ -3373,6 +3373,7 @@
     "versionUpgrade": "%1  →  %2 · %3",
     "downloadAmount": "%1 de %2 MB",
     "paletteDetail": "Comprueba actualizaciones, canales y notas de versión",
-    "checking": "Comprobando actualizaciones"
+    "checking": "Comprobando actualizaciones",
+    "checkFailed": "No se pudo comprobar actualizaciones"
   }
 }
