@@ -1037,7 +1037,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     authSession = activeSession,
                     savedAccounts = authStore.state.value.sessions.map { session -> session.toSavedAccount() },
                     initializing = false,
-                    launchPhase = "",
+                    launchPhase = if (it.streamStatus == "idle") "" else it.launchPhase,
                     // refreshAfterAuth runs on the next line, so the Store is about to load. Carrying
                     // a stale false in here renders the empty state over a fetch that is starting.
                     loadingGames = activeSession != null,
@@ -4530,6 +4530,44 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 preferredStartedAtMs = timerStartedAtMs,
             ),
         )
+
+    internal fun launchFromGameHomeShortcut(shortcut: GameHomeShortcut) {
+        val snapshot = state.value
+        if (snapshot.streamStatus != "idle") {
+            val current = snapshot.streamGame
+            if (current != null && gameTrackingKey(current) == shortcut.gameKey &&
+                current.variants.getOrNull(current.selectedVariantIndex)?.id == shortcut.variantId
+            ) {
+                if (snapshot.streamLaunchMinimized) restoreStreamLaunch()
+                return
+            }
+        }
+
+        val context = localizedAndroidContext(getApplication())
+        if (!canSwitchCloudAccount() || snapshot.pendingGfnMembershipActivation) {
+            Toast.makeText(context, R.string.game_shortcut_launch_busy, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        // The shortcut always starts a GFN game, including when Boosteroid was last open.
+        if (boosteroid?.active == true) boosteroid.switchAway()
+        if (snapshot.authSession == null || shouldShowSetupFlow(snapshot.settings)) {
+            val message = if (snapshot.authSession == null) R.string.game_shortcut_sign_in
+                else R.string.game_shortcut_finish_setup
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val catalog = sequenceOf(snapshot.libraryGames, snapshot.games, snapshot.catalogResult.games)
+            .flatMap { it.asSequence() }
+        val game = shortcut.launchGame(catalog)
+        clearSelectedGame()
+        if (game.requiresMembershipUpgrade()) {
+            Toast.makeText(context, R.string.catalog_membership_upgrade_required, Toast.LENGTH_LONG).show()
+            return
+        }
+        play(game, skipStoreChoice = true)
+    }
 
     fun handleExternalLaunchIntent(intent: Intent?) {
         if (intent == null) return

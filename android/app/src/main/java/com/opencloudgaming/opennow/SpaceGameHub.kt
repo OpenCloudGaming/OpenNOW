@@ -55,6 +55,7 @@ internal fun SpaceGameHub(
     removeEnabled: Boolean,
     onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)? = null,
+    allowHomeShortcut: Boolean = false,
     onDismiss: () -> Unit,
     tvProfile: Boolean = false,
 ) {
@@ -144,6 +145,7 @@ internal fun SpaceGameHub(
                                         }
                                     }
                                 }
+                                if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
                                 GameAvailabilityBanner(game.availability(defaultVariantId), compact = compact)
                             }
                         } else {

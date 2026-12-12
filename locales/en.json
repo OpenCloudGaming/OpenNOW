@@ -833,6 +833,13 @@
     "store_ad_privacy_choices": "Ad privacy choices",
     "store_ad_privacy_unavailable": "Could not open ad privacy choices. Try again."
   },
+  "androidGameShortcuts": {
+    "game_shortcut_add_to_home_screen": "Add to home screen",
+    "game_shortcut_pin_failed": "Could not add the game shortcut. Try again from OpenNOW.",
+    "game_shortcut_sign_in": "Sign in to GeForce NOW, then tap the game shortcut again.",
+    "game_shortcut_finish_setup": "Finish setting up OpenNOW, then tap the game shortcut again.",
+    "game_shortcut_launch_busy": "Finish the current launch or session before starting another game."
+  },
   "androidBoosteroid": {
     "boosteroid_name": "Boosteroid",
     "login_service_nvidia": "NVIDIA",

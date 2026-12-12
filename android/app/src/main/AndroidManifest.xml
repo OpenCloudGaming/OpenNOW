@@ -132,6 +132,10 @@
                 <data android:scheme="http" android:host="127.0.0.1" android:port="9096" />
             </intent-filter>
         </activity>
+        <activity-alias
+            android:name=".GameHomeShortcutEntry"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"

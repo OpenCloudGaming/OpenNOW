@@ -128,6 +128,41 @@ class OnScreenControlsSettingsInstrumentedTest {
         }
     }
 
+    @Test fun gameLayoutPickerOnlyOffersHudGenerationWhenSupported() {
+        var supported = false
+        var checks = 0
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                GameTouchLayoutPicker(
+                    gameTitle = "Test game",
+                    layouts = GameTouchLayouts(),
+                    onSelect = {},
+                    onCreate = {},
+                    onDelete = {},
+                    onAdd = { _, _ -> },
+                    hudBase = AndroidTouchSettings(),
+                    checkHudSupport = {
+                        checks += 1
+                        supported
+                    },
+                )
+            }
+        }
+
+        val generate = compose.onNodeWithText("Generate HUD with AI")
+        compose.onNodeWithText("Touch layouts").performClick()
+        compose.runOnIdle { assertEquals(1, checks) }
+        generate.assertDoesNotExist()
+        compose.onNodeWithText("Import layout").assertIsDisplayed()
+        compose.onNodeWithText("New layout").assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+
+        compose.runOnIdle { supported = true }
+        compose.onNodeWithText("Touch layouts").performClick()
+        generate.assertIsEnabled().performClick()
+        compose.onNodeWithText("Choose screenshot").assertIsDisplayed()
+    }
+
     private fun show(
         initial: AndroidTouchSettings = AndroidTouchSettings(),
         fontScale: Float = 1f,

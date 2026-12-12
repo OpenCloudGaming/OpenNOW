@@ -1549,6 +1549,8 @@ private fun MainShell(
                     val onAddToLibrary = if (state.boosteroid.active && !isGameInLibrary(game)) {
                         { viewModel.addBoosteroidLibraryGame(game) }
                     } else null
+                    val allowHomeShortcut = !tvProfile && !state.settings.demoMode && state.authSession != null &&
+                        !state.boosteroid.active && !game.isBoosteroidGame
                     ControllerModalOverlay(onDismissRequest = viewModel::clearSelectedGame) {
                         // Keep details in the app's window so the activated artwork and destination
                         // banner share coordinates and the first visible frame follows the haptic.
@@ -1567,6 +1569,7 @@ private fun MainShell(
                             removeEnabled = state.removingLibraryGameId == null,
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
+                            allowHomeShortcut = allowHomeShortcut,
                             onDismiss = viewModel::clearSelectedGame,
                         ) else GameDetailsSheet(
                             game = game,
@@ -1584,6 +1587,7 @@ private fun MainShell(
                             removeEnabled = state.removingLibraryGameId == null,
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
+                            allowHomeShortcut = allowHomeShortcut,
                             onDismiss = viewModel::clearSelectedGame,
                         )
                     }

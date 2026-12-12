@@ -3501,6 +3501,7 @@ internal fun GameDetailsSheet(
     removeEnabled: Boolean = true,
     onRemove: (() -> Unit)? = null,
     onAddToLibrary: (() -> Unit)? = null,
+    allowHomeShortcut: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val requestLaunch = rememberGameDetailsLaunchActions(
@@ -3717,6 +3718,7 @@ internal fun GameDetailsSheet(
                         removeEnabled = removeEnabled,
                         onRemove = onRemove,
                         onAddToLibrary = onAddToLibrary,
+                        allowHomeShortcut = allowHomeShortcut,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3736,6 +3738,7 @@ internal fun GameDetailsSheet(
                         removeEnabled = removeEnabled,
                         onRemove = onRemove,
                         onAddToLibrary = onAddToLibrary,
+                        allowHomeShortcut = allowHomeShortcut,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3785,6 +3788,7 @@ private fun GameDetailsLandscapeContent(
     removeEnabled: Boolean,
     onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)?,
+    allowHomeShortcut: Boolean,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
@@ -3915,6 +3919,7 @@ private fun GameDetailsLandscapeContent(
                         game = game,
                         defaultVariantId = defaultVariantId,
                         description = description,
+                        allowHomeShortcut = allowHomeShortcut,
                     )
                 }
             } else {
@@ -3929,6 +3934,7 @@ private fun GameDetailsLandscapeContent(
                         game = game,
                         defaultVariantId = defaultVariantId,
                         description = description,
+                        allowHomeShortcut = allowHomeShortcut,
                     )
                 }
                 Row(
@@ -3992,7 +3998,9 @@ private fun GameDetailsCompactInfoContent(
     game: GameInfo,
     defaultVariantId: String?,
     description: String?,
+    allowHomeShortcut: Boolean,
 ) {
+    if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
     GameAvailabilityBanner(game.availability(defaultVariantId), compact = true)
     OwnershipStatusRow(game = game, compact = true)
     MembershipUpgradeNotice(game)
@@ -4025,6 +4033,7 @@ private fun GameDetailsScrollableContent(
     removeEnabled: Boolean,
     onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)?,
+    allowHomeShortcut: Boolean,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
@@ -4101,6 +4110,7 @@ private fun GameDetailsScrollableContent(
             item {
                 Column(Modifier.padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val description = gameDescriptionForDetails(game)
+                    if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
                     GameAvailabilityBanner(game.availability(defaultVariantId), compact = false)
                     OwnershipStatusRow(game = game, compact = false)
                     MembershipUpgradeNotice(game)

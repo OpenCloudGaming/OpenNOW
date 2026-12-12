@@ -125,7 +125,7 @@ internal fun GameTouchHudDialog(
             } else {
                 TextButton(enabled = screenshot != null && !busy, onClick = {
                     val source = screenshot ?: return@TextButton
-                    if (!gameTouchHudGeneratorSupported()) return@TextButton
+                    if (!hasGameTouchHudRequiredSdk()) return@TextButton
                     progress = R.string.game_touch_layout_hud_generating
                     error = null
                     scope.launch {

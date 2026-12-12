@@ -169,6 +169,7 @@ val generateTouchButtonResources = tasks.register("generateTouchButtonResources"
             (source["androidStreamVideo"] as Map<*, *>) +
             (source["androidQueueSelector"] as Map<*, *>) +
             (source["androidSetup"] as Map<*, *>) +
+            (source["androidGameShortcuts"] as Map<*, *>) +
             (source["androidBoosteroid"] as Map<*, *>) +
             (source["androidStoreAds"] as Map<*, *>) +
             (source["androidMonetization"] as Map<*, *>)

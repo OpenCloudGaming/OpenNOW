@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -63,6 +64,7 @@ internal fun GameTouchLayoutPicker(
     onDelete: (String) -> Unit,
     onAdd: ((String, AndroidTouchSettings) -> Unit)? = null,
     hudBase: AndroidTouchSettings? = null,
+    checkHudSupport: suspend () -> Boolean = ::isGameTouchHudSupported,
 ) {
     val context = LocalContext.current
     var open by rememberSaveable { mutableStateOf(false) }
@@ -71,12 +73,20 @@ internal fun GameTouchLayoutPicker(
     var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
     var importing by rememberSaveable { mutableStateOf(false) }
     var generating by rememberSaveable { mutableStateOf(false) }
+    val hudSupported = if (open && onAdd != null) {
+        produceState(false) { value = checkHudSupport() }.value
+    } else {
+        false
+    }
     val selected = layouts.selected
     val defaultName = stringResource(R.string.game_touch_layout_default)
     ControlNavigationRow(
         label = stringResource(R.string.game_touch_layouts),
         value = selected?.name ?: defaultName,
-        onClick = { open = true },
+        onClick = {
+            generating = false
+            open = true
+        },
     )
     val deleting = deletingId?.let { id -> layouts.layouts.firstOrNull { it.id == id } }
     when {
@@ -128,7 +138,7 @@ internal fun GameTouchLayoutPicker(
                 open = false
             },
         )
-        generating && onAdd != null && hudBase != null && gameTouchHudGeneratorSupported() -> GameTouchHudDialog(
+        generating && onAdd != null && hudBase != null && hudSupported -> GameTouchHudDialog(
             gameTitle = gameTitle.orEmpty(),
             onDismiss = { generating = false },
             onSave = { layoutName, buttons ->
@@ -164,7 +174,7 @@ internal fun GameTouchLayoutPicker(
                             TextButton(onClick = { importing = true }) {
                                 Text(stringResource(R.string.game_touch_layout_import))
                             }
-                            if (gameTouchHudGeneratorSupported()) {
+                            if (hudSupported) {
                                 TextButton(onClick = { generating = true }, enabled = hudBase != null) {
                                     Text(stringResource(R.string.game_touch_layout_generate))
                                 }
@@ -188,7 +198,7 @@ internal fun GameTouchLayoutPicker(
                             }
                         }
                     }
-                    if (onAdd != null && gameTouchHudGeneratorSupported() && hudBase == null) {
+                    if (hudSupported && hudBase == null) {
                         Text(stringResource(R.string.game_touch_layout_generate_keyboard_hint),
                             style = MaterialTheme.typography.bodySmall)
                     }

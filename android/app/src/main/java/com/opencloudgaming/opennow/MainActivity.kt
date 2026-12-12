@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
     private var systemWallpaperWindowVisible: Boolean? = null
     private var startupDataReady = false
     private var pendingExternalLaunchIntent: Intent? = null
+    private var handledGameShortcutIntent = false
     private var pendingLocalNetworkIntent: Intent? = null
     private val localNetworkPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -103,7 +104,11 @@ class MainActivity : ComponentActivity() {
         }
         volumeControlStream = AudioManager.STREAM_MUSIC
         val openNowApplication = application as OpenNowApplication
-        pendingExternalLaunchIntent = intent
+        handledGameShortcutIntent = savedInstanceState?.getBoolean(STATE_GAME_SHORTCUT_HANDLED) == true
+        pendingExternalLaunchIntent = intent.takeUnless {
+            GameHomeShortcut.isLaunchIntent(it) &&
+                (handledGameShortcutIntent || it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)
+        }
         setContent {
             var ready by remember { mutableStateOf(false) }
             LaunchedEffect(openNowApplication) {
@@ -180,6 +185,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handledGameShortcutIntent = false
         if (startupDataReady) {
             handleExternalLaunchIntent(intent)
         } else {
@@ -187,7 +193,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_GAME_SHORTCUT_HANDLED, handledGameShortcutIntent)
+    }
+
     private fun handleExternalLaunchIntent(intent: Intent) {
+        if (GameHomeShortcut.isLaunchIntent(intent)) {
+            handledGameShortcutIntent = true
+            GameHomeShortcut.fromIntent(intent, packageName)?.let(viewModel::launchFromGameHomeShortcut)
+            return
+        }
         if (isLocalTvPairUri(intent.data) && !hasAndroidLocalNetworkAccess()) {
             pendingLocalNetworkIntent = intent
             localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
@@ -880,6 +896,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         private const val MAIN_ACTIVITY_LOG_TAG = "OpenNOWMainActivity"
+        private const val STATE_GAME_SHORTCUT_HANDLED = "gameShortcutHandled"
         private const val STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS = 500L
         private const val STREAM_SYSTEM_UI_INPUT_REAPPLY_MS = 250L
         private const val POINTER_CAPTURE_RETRY_INTERVAL_MS = 1_000L

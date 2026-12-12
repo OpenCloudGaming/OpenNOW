@@ -1,0 +1,128 @@
+package com.opencloudgaming.opennow
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.util.Base64
+import androidx.annotation.RequiresApi
+import coil3.imageLoader
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
+import coil3.size.Scale
+import coil3.toBitmap
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+
+private const val SHORTCUT_ACTION = "com.opencloudgaming.opennow.action.LAUNCH_GAME_SHORTCUT"
+private const val SHORTCUT_ENTRY = "com.opencloudgaming.opennow.GameHomeShortcutEntry"
+private const val SHORTCUT_GAME = "game"
+
+/** Enough public catalog data to start a launch before the catalog has loaded. */
+@Serializable
+internal data class GameHomeShortcut(
+    val gameId: String,
+    val title: String,
+    val variantId: String,
+    val store: String,
+    val uuid: String? = null,
+    val launchAppId: String? = null,
+    val playType: String? = null,
+    val membershipTierLabel: String? = null,
+) {
+    constructor(game: GameInfo, variant: GameVariant) : this(
+        game.id, game.title, variant.id, variant.store, game.uuid, game.launchAppId, game.playType,
+        game.membershipTierLabel,
+    )
+
+    val gameKey: String get() = uuid?.takeIf { it.isNotBlank() } ?: launchAppId?.takeIf { it.isNotBlank() } ?: gameId
+
+    // Keep the shortcut ID stable across catalog refreshes while allowing a separate icon per store.
+    val id: String get() {
+        val digest = MessageDigest.getInstance("SHA-256").digest("$gameKey\u0000$variantId".toByteArray())
+        return "gfn-" + Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    fun launchGame(catalog: Sequence<GameInfo>): GameInfo {
+        for (game in catalog) {
+            if (game.id != gameId && gameTrackingKey(game) != gameKey) continue
+            val index = game.variants.indexOfFirst { it.id == variantId }
+            if (index >= 0) return game.copy(selectedVariantIndex = index)
+        }
+        return GameInfo(
+            id = gameId,
+            uuid = uuid,
+            launchAppId = launchAppId,
+            title = title,
+            playType = playType,
+            membershipTierLabel = membershipTierLabel,
+            variants = listOf(GameVariant(id = variantId, store = store)),
+        )
+    }
+
+    fun toIntent(packageName: String): Intent = Intent(SHORTCUT_ACTION)
+        .setComponent(ComponentName(packageName, SHORTCUT_ENTRY))
+        .putExtra(SHORTCUT_GAME, OpenNowJson.encodeToString(this))
+
+    companion object {
+        fun isLaunchIntent(intent: Intent): Boolean = intent.action == SHORTCUT_ACTION
+
+        fun fromIntent(intent: Intent, packageName: String): GameHomeShortcut? {
+            // Require the private alias even when another app sends this action to MainActivity.
+            if (!isLaunchIntent(intent) || intent.component != ComponentName(packageName, SHORTCUT_ENTRY)) return null
+            val payload = intent.getStringExtra(SHORTCUT_GAME) ?: return null
+            return runCatching { OpenNowJson.decodeFromString<GameHomeShortcut>(payload) }.getOrNull()
+                ?.takeIf { it.gameId.isNotBlank() && it.title.isNotBlank() && it.variantId.isNotBlank() }
+        }
+    }
+}
+
+internal fun supportsGameHomeShortcutPinning(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        context.getSystemService(ShortcutManager::class.java)?.isRequestPinShortcutSupported == true
+
+internal suspend fun requestGameHomeShortcut(context: Context, game: GameInfo, variant: GameVariant): Boolean =
+    withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return@withContext false
+        val manager = context.getSystemService(ShortcutManager::class.java) ?: return@withContext false
+        if (!manager.isRequestPinShortcutSupported) return@withContext false
+
+        val shortcut = GameHomeShortcut(game, variant)
+        val icon = withTimeoutOrNull(1_000L) {
+            loadGameHomeShortcutIcon(context, game, minOf(manager.iconMaxWidth, manager.iconMaxHeight))
+        } ?: Icon.createWithResource(context, R.drawable.opennow_icon)
+        runCatching {
+            val info = ShortcutInfo.Builder(context, shortcut.id)
+                .setShortLabel(game.title)
+                .setIcon(icon)
+                .setIntent(shortcut.toIntent(context.packageName))
+                .build()
+            manager.requestPinShortcut(info, null)
+        }.getOrDefault(false)
+    }
+
+@RequiresApi(Build.VERSION_CODES.O)
+private suspend fun loadGameHomeShortcutIcon(context: Context, game: GameInfo, size: Int): Icon? {
+    if (size <= 0) return null
+    val url = catalogCardImageUrl(game, tvProfile = false, requestWidth = size) ?: return null
+    val request = ImageRequest.Builder(context)
+        .data(url)
+        .size(size)
+        .scale(Scale.FILL)
+        .allowHardware(false)
+        .build()
+    val result = context.imageLoader.execute(request) as? SuccessResult ?: return null
+    val bitmap = result.image.toBitmap()
+    val side = minOf(size, bitmap.width, bitmap.height)
+    val square = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+    return Icon.createWithBitmap(square)
+}
