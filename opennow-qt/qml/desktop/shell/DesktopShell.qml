@@ -6,12 +6,11 @@ FocusScope {
     id: root
     default property alias contentData: contentHost.data
     property string route: "home"
-    readonly property bool settingsPage: route.indexOf("settings") === 0
+    readonly property bool settingsPage: route.indexOf("settings") === 0 || route === "controllers"
     readonly property int headerHeight: settingsPage ? DesktopTokens.px(60) : DesktopTokens.topBarHeight
-    readonly property int footerHeight: DesktopTokens.px(40)
     property string title: qsTr("Home")
     property string subtitle: qsTr("Your library")
-    property bool searchVisible: route !== "settings" && route.indexOf("settings-") !== 0 && route !== "friends"
+    property bool searchVisible: !settingsPage && route !== "friends"
     property string searchText: ""
     readonly property bool railCollapsed: ShellStore.settings.desktopRailCollapsed !== false
     // A pinned sidebar reserves space; only transient hover expansion overlays.
@@ -19,6 +18,18 @@ FocusScope {
     signal routeRequested(string route)
     signal consoleModeRequested()
     signal commandPaletteRequested()
+    signal accountSwitcherClosed()
+    property bool accountSwitcherAllowed: true
+    property bool accountSwitcherOpen: false
+    onAccountSwitcherAllowedChanged: if (!accountSwitcherAllowed) accountSwitcherOpen = false
+    onAccountSwitcherOpenChanged: if (!accountSwitcherOpen) accountSwitcherClosed()
+
+    function openAccountSwitcher() {
+        if (!accountSwitcherAllowed || !ShellStore.signedIn)
+            return
+        sidebar.closeOverlay()
+        accountSwitcherOpen = true
+    }
 
     anchors.fill: parent
     focus: true
@@ -26,23 +37,6 @@ FocusScope {
     function persistRailCollapsed(collapsed) {
         ShellStore.applySetting("desktopRailCollapsed", collapsed)
         ShellStore.setSetting("desktopRailCollapsed", collapsed)
-    }
-
-    function regionStatusText() {
-        const selected = String(ShellStore.settings.region || "")
-        if (selected === "")
-            return qsTr("AUTO REGION")
-        const regions = ShellStore.regions || []
-        for (let i = 0; i < regions.length; ++i) {
-            if (regions[i].name === selected || regions[i].url === selected) {
-                const ping = ShellStore.regionPingResults ? ShellStore.regionPingResults[regions[i].url] : undefined
-                const name = String(regions[i].name || selected)
-                if (ping === undefined || ping === null || ping === "")
-                    return name.toUpperCase()
-                return name.toUpperCase() + " · " + ping + " ms"
-            }
-        }
-        return selected.toUpperCase()
     }
 
     function activeSessionPrompt() {
@@ -55,7 +49,8 @@ FocusScope {
             : qsTr("Active session running · Resume?")
     }
 
-    DesktopBackdrop { anchors.fill: parent }
+    Rectangle { anchors.fill: parent; color: DesktopTokens.shell; visible: root.settingsPage }
+    DesktopBackdrop { anchors.fill: parent; visible: !root.settingsPage }
 
     Item {
         id: main
@@ -65,6 +60,7 @@ FocusScope {
 
         Rectangle {
             id: header
+            z: 1
             width: parent.width; height: root.headerHeight
             readonly property real availableWidth: Math.max(0, width - DesktopTokens.px(48))
             color: DesktopTokens.topBar
@@ -73,7 +69,8 @@ FocusScope {
                 id: heading
                 objectName: "desktopHeaderHeading"
                 x: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter
-                width: Math.max(0, (search.visible ? search.x : activeSessionButton.visible ? activeSessionButton.x : parent.width - DesktopTokens.px(14)) - x - DesktopTokens.px(10))
+                width: Math.max(0, (updateChip.visible ? updateChip.x : search.visible ? search.x
+                    : activeSessionButton.visible ? activeSessionButton.x : parent.width - DesktopTokens.px(14)) - x - DesktopTokens.px(10))
                 height: headerTitle.implicitHeight
                 Text {
                     id: headerTitle
@@ -86,11 +83,28 @@ FocusScope {
                 Text {
                     x: headerTitle.width + DesktopTokens.px(10)
                     width: Math.max(0, parent.width - x)
-                    visible: width >= DesktopTokens.px(90)
+                    visible: !root.settingsPage && width >= DesktopTokens.px(90)
                     anchors.baseline: headerTitle.baseline
                     text: root.subtitle; elide: Text.ElideRight
                     color: DesktopTokens.textMuted; font.family: DesktopTokens.monoFont
                     font.pixelSize: DesktopTokens.captionSize; font.weight: Font.DemiBold; font.letterSpacing: 0.45
+                }
+            }
+            DesktopUpdateChip {
+                id: updateChip
+                z: 1
+                anchors.right: search.visible ? search.left : activeSessionButton.visible ? activeSessionButton.left : parent.right
+                anchors.rightMargin: DesktopTokens.px(search.visible || activeSessionButton.visible ? 10 : 24)
+                anchors.verticalCenter: parent.verticalCenter
+                visible: attention !== "" && header.width >= DesktopTokens.px(660)
+                panelOpen: updatePanel.opened
+                onClicked: updatePanel.opened ? updatePanel.close() : updatePanel.open()
+                onVisibleChanged: if (!visible) updatePanel.close()
+                DesktopUpdatePanel {
+                    id: updatePanel
+                    x: updateChip.width - width
+                    y: updateChip.height + DesktopTokens.px(8)
+                    onSettingsRequested: root.routeRequested("settings-updates")
                 }
             }
             TextField {
@@ -155,44 +169,22 @@ FocusScope {
             id: contentHost
             x: 0; y: root.headerHeight
             width: parent.width
-            height: parent.height - root.headerHeight - root.footerHeight
+            height: parent.height - root.headerHeight
             clip: true
         }
 
-        Rectangle {
-            id: footer
-            anchors.bottom: parent.bottom
-            width: parent.width
-            height: root.footerHeight
-            color: DesktopTokens.statusBar
-            clip: true
-            readonly property bool compactHints: true
-            Rectangle { width: parent.width; height: 1; color: DesktopTokens.seam }
-            Row { id: shortcutHints; x: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter; spacing: DesktopTokens.px(footer.compactHints ? 8 : 16)
-                DesktopKeyHint { compact: footer.compactHints; keyText: qsTr("Arrows"); shortcut: "Arrows"; label: qsTr("Move") }
-                DesktopKeyHint { compact: footer.compactHints; keyText: qsTr("Enter"); shortcut: "Enter"; label: qsTr("Play") }
-                DesktopKeyHint { compact: footer.compactHints; keyText: "/"; label: qsTr("Search") }
-                DesktopKeyHint { compact: footer.compactHints; keyText: qsTr("Ctrl K"); shortcut: "Ctrl K"; label: qsTr("Commands") }
-                DesktopKeyHint { compact: footer.compactHints; keyText: "?"; label: qsTr("All shortcuts") }
-            }
-            Row { anchors.right: parent.right; anchors.rightMargin: DesktopTokens.px(24); anchors.verticalCenter: parent.verticalCenter; spacing: DesktopTokens.px(10)
-                visible: x >= shortcutHints.x + shortcutHints.width + DesktopTokens.px(16)
-                Rectangle { width: 8; height: 8; radius: 4; color: DesktopTokens.green }
-                Text { text: root.regionStatusText(); color: DesktopTokens.textBody; font.family: DesktopTokens.monoFont; font.pixelSize: DesktopTokens.px(11); font.weight: Font.DemiBold; font.letterSpacing: 0.4 }
-                Rectangle { width: 1; height: DesktopTokens.px(16); color: DesktopTokens.seam }
-                Text { text: String(ShellStore.settings.themePack || "nocturne").toUpperCase() + qsTr(" THEME"); color: DesktopTokens.textMuted; font.family: DesktopTokens.monoFont; font.pixelSize: DesktopTokens.px(11); font.weight: Font.DemiBold; font.letterSpacing: 0.4 }
-            }
-        }
+
     }
 
     Rectangle {
         id: railScrim
+        objectName: "desktopRailScrim"
         x: root.contentInset
         width: root.width - root.contentInset
         height: root.height
         z: 20
         color: "transparent"
-        visible: sidebar.overlayOpen
+        visible: sidebar.hoverExpanded
         TapHandler { onTapped: sidebar.closeOverlay() }
     }
 
@@ -209,6 +201,24 @@ FocusScope {
             sidebar.closeOverlay()
             collectionDialog.open()
         }
+        onAccountSwitcherRequested: root.openAccountSwitcher()
+    }
+
+    Shortcut {
+        objectName: "accountSwitcherShortcut"
+        sequence: "Ctrl+Shift+A"
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: root.accountSwitcherAllowed && ShellStore.signedIn && root.visible
+            && root.route !== "settings-shortcuts"
+        onActivated: root.accountSwitcherOpen ? root.accountSwitcherOpen = false : root.openAccountSwitcher()
+    }
+
+    DesktopAccountSwitcher {
+        anchors.fill: parent
+        z: 60
+        opened: root.accountSwitcherOpen
+        onCloseRequested: root.accountSwitcherOpen = false
     }
 
     DesktopCollectionDialog {

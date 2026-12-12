@@ -128,100 +128,130 @@ impl ParseCallbacks for Callbacks {
     }
 }
 
-fn version() -> String {
-    let major: u8 = env::var("CARGO_PKG_VERSION_MAJOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let minor: u8 = env::var("CARGO_PKG_VERSION_MINOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-
-    format!("{major}.{minor}")
-}
+const FFMPEG_RELEASE: &str = "9.0.3";
 
 fn output() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").unwrap())
 }
-
-const RPI_FFMPEG_REVISION: &str = "f43bd9dafd9349b6824ee1fdcd967662fcc94c20";
 
 fn use_v4l2_request() -> bool {
     env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
 }
 
-fn source() -> PathBuf {
-    if use_v4l2_request() {
-        output().join(format!("ffmpeg-rpi-{RPI_FFMPEG_REVISION}"))
-    } else {
-        output().join(format!("ffmpeg-{}", version()))
+fn v4l2_request_patches() -> io::Result<Vec<PathBuf>> {
+    let directory = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("patches")
+        .join("v4l2-request");
+    let mut patches = fs::read_dir(&directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    patches.retain(|path| {
+        path.extension()
+            .is_some_and(|extension| extension == "patch")
+    });
+    patches.sort();
+    if patches.is_empty() {
+        return Err(io::Error::other(format!(
+            "no V4L2 request patches in {}",
+            directory.display()
+        )));
     }
+    Ok(patches)
+}
+
+fn v4l2_request_patchset() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for patch in v4l2_request_patches().expect("V4L2 request patches must be readable") {
+        let name = patch.file_name().unwrap().as_encoded_bytes().to_vec();
+        for byte in name.into_iter().chain(fs::read(&patch).unwrap()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("v4l2-request-{hash:016x}")
+}
+
+fn build_id() -> String {
+    if use_v4l2_request() {
+        format!("{FFMPEG_RELEASE}-{}", v4l2_request_patchset())
+    } else {
+        FFMPEG_RELEASE.to_string()
+    }
+}
+
+fn source() -> PathBuf {
+    output().join(format!("ffmpeg-{}", build_id()))
 }
 
 fn search() -> PathBuf {
     let mut absolute = env::current_dir().unwrap();
     absolute.push(output());
-    absolute.push(if use_v4l2_request() {
-        format!("dist-rpi-{RPI_FFMPEG_REVISION}")
-    } else {
-        "dist".to_string()
-    });
+    absolute.push(format!("dist-{}", build_id()));
 
     absolute
 }
 
-fn fetch() -> io::Result<()> {
-    if use_v4l2_request() {
-        let source_dir = source();
-        if source_dir.exists() {
-            fs::remove_dir_all(&source_dir)?;
+fn apply_v4l2_request_patches(source_dir: &Path) -> io::Result<()> {
+    for patch in v4l2_request_patches()? {
+        let status = Command::new("patch")
+            .current_dir(source_dir)
+            .args([
+                "-p1",
+                "--batch",
+                "--forward",
+                "--fuzz=0",
+                "--silent",
+                "--input",
+            ])
+            .arg(&patch)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "applying {} to FFmpeg failed",
+                patch.display()
+            )));
         }
-        fs::create_dir_all(&source_dir)?;
-        for args in [
-            vec!["init"],
-            vec![
-                "fetch",
-                "--depth=1",
-                "https://github.com/jc-kynesim/rpi-ffmpeg.git",
-                RPI_FFMPEG_REVISION,
-            ],
-            vec!["checkout", "--detach", RPI_FFMPEG_REVISION],
-        ] {
-            let status = Command::new("git")
-                .current_dir(&source_dir)
-                .args(args)
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other("pinned Raspberry Pi FFmpeg fetch failed"));
-            }
-        }
-        return Ok(());
     }
-    let output_base_path = output();
-    let clone_dest_dir = format!("ffmpeg-{}", version());
-    let _ = std::fs::remove_dir_all(output_base_path.join(&clone_dest_dir));
-    let status = Command::new("git")
-        .current_dir(&output_base_path)
-        .args(if cfg!(target_os = "windows") {
-            vec!["-c", "core.autocrlf=false"]
-        } else {
-            vec![]
-        })
-        .arg("clone")
-        .arg("--depth=1")
-        .arg("-b")
-        .arg(format!("release/{}", version()))
-        .arg("https://github.com/FFmpeg/FFmpeg")
-        .arg(&clone_dest_dir)
-        .status()?;
+    Ok(())
+}
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("fetch failed"))
+fn fetch() -> io::Result<()> {
+    let source_dir = source();
+    if source_dir.exists() {
+        fs::remove_dir_all(&source_dir)?;
     }
+    if let Some(archive) = env::var_os("OPENNOW_FFMPEG_ARCHIVE") {
+        fs::create_dir_all(&source_dir)?;
+        let status = Command::new("tar")
+            .arg("--extract")
+            .arg("--file")
+            .arg(archive)
+            .arg("--strip-components=1")
+            .arg("--directory")
+            .arg(&source_dir)
+            .status()?;
+        if !status.success() || !source_dir.join("configure").is_file() {
+            return Err(io::Error::other("offline FFmpeg source extraction failed"));
+        }
+    } else {
+        let mut git = Command::new("git");
+        if cfg!(target_os = "windows") {
+            git.args(["-c", "core.autocrlf=false"]);
+        }
+        let status = git
+            .args(["clone", "--depth=1", "-b"])
+            .arg(format!("n{FFMPEG_RELEASE}"))
+            .arg("https://github.com/FFmpeg/FFmpeg")
+            .arg(&source_dir)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("FFmpeg release fetch failed"));
+        }
+    }
+    if use_v4l2_request() {
+        apply_v4l2_request_patches(&source_dir)?;
+    }
+    Ok(())
 }
 
 fn switch(configure: &mut Command, feature: &str, name: &str) {
@@ -823,14 +853,12 @@ fn build(sysroot: Option<&str>) -> io::Result<()> {
     enable!(configure, "BUILD_VULKAN", "vulkan");
 
     // other external libraries
-    enable!(configure, "BUILD_LIB_DRM", "libdrm");
+    enable!(configure, "BUILD_DRM", "libdrm");
     if use_v4l2_request() {
         configure.args([
             "--enable-libdrm",
             "--enable-libudev",
             "--enable-v4l2-request",
-            "--enable-v4l2-m2m",
-            "--enable-sand",
         ]);
     }
     enable!(configure, "BUILD_NVENC", "nvenc");
@@ -869,11 +897,17 @@ fn build(sysroot: Option<&str>) -> io::Result<()> {
     if use_v4l2_request() {
         for (header, required) in [
             ("config.h", "#define CONFIG_V4L2_REQUEST 1"),
-            ("config.h", "#define CONFIG_V4L2_M2M 1"),
-            ("config.h", "#define CONFIG_SAND 1"),
+            (
+                "config_components.h",
+                "#define CONFIG_H264_V4L2REQUEST_HWACCEL 1",
+            ),
             (
                 "config_components.h",
                 "#define CONFIG_HEVC_V4L2REQUEST_HWACCEL 1",
+            ),
+            (
+                "config_components.h",
+                "#define CONFIG_AV1_V4L2REQUEST_HWACCEL 1",
             ),
         ] {
             if !fs::read_to_string(source_dir.join(header))?
@@ -881,7 +915,7 @@ fn build(sysroot: Option<&str>) -> io::Result<()> {
                 .any(|line| line == required)
             {
                 return Err(io::Error::other(format!(
-                    "Raspberry Pi FFmpeg configuration is missing {required}"
+                    "V4L2 request FFmpeg configuration is missing {required}"
                 )));
             }
         }
@@ -1195,6 +1229,13 @@ fn link_to_libraries(statik: bool, target_os: &str) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    println!("cargo:rerun-if-env-changed=OPENNOW_FFMPEG_ARCHIVE");
+    if let Some(archive) = env::var_os("OPENNOW_FFMPEG_ARCHIVE") {
+        println!(
+            "cargo:rerun-if-changed={}",
+            PathBuf::from(archive).display()
+        );
+    }
 
     let statik = env::var("CARGO_FEATURE_STATIC").is_ok();
     let ffmpeg_major_version: u32 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
@@ -1203,14 +1244,19 @@ fn main() {
     let sysroot = find_sysroot();
     let include_paths: Vec<PathBuf> = if env::var("CARGO_FEATURE_BUILD").is_ok() {
         if use_v4l2_request() {
-            println!("cargo:rpi=true");
+            println!("cargo:rerun-if-changed=patches/v4l2-request");
         }
         println!(
             "cargo:rustc-link-search=native={}",
             search().join("lib").to_string_lossy()
         );
         link_to_libraries(statik, &target_os);
-        if fs::metadata(search().join("lib").join("libavutil.a")).is_err() {
+        let offline_archive = env::var_os("OPENNOW_FFMPEG_ARCHIVE").is_some();
+        if offline_archive || fs::metadata(search().join("lib").join("libavutil.a")).is_err() {
+            if offline_archive && search().exists() {
+                fs::remove_dir_all(search())
+                    .expect("failed to remove previous offline FFmpeg build");
+            }
             fs::create_dir_all(output()).expect("failed to create build directory");
             fetch().unwrap();
             build(sysroot.as_deref()).unwrap();

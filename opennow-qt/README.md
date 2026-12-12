@@ -5,6 +5,54 @@ or newer and uses SDL3 for controller input. A bundled Rust process owns setting
 and is the start of the shell-neutral application core. See
 `docs/qt-migration.md` for the migration history and remaining release checklist.
 
+For a sandboxed Linux x86_64 package, follow [Build and install the Flatpak](packaging/flatpak/README.md).
+The separate **Qt Flatpak build** workflow produces an installable bundle without publishing a release.
+
+If Linux Stream settings show no usable video backend, follow
+[Troubleshoot unavailable Linux video backends](../docs/linux-video-backends.md).
+
+On a Windows hybrid laptop, Stream settings → Graphics processor lists each GPU's
+hardware decode codecs. Automatic uses the first high-performance adapter that
+can decode, so a discrete GPU without a decoder does not hide the integrated GPU.
+
+On Linux Wayland with Vulkan, OpenNOW owns the title bar and resize edges. Startup
+sets `Qt::FramelessWindowHint` before creating the native surface, so Qt does not
+negotiate compositor decorations. This avoids duplicate or missing controls when
+the compositor changes its preferred decoration mode. Other graphics backends
+and window systems keep their native decoration behavior.
+
+## Graceful quit requests
+
+`opennow-qt --request-quit` contacts the running instance for the same user and application-data scope. It does not start a window or a core process and does not require a display connection. Pass this flag by itself, through the same installed executable or Flatpak launcher used to start OpenNOW.
+
+The running Qt window asks for confirmation even when idle quit confirmation is disabled. Confirming ends the cloud session and waits for native recording finalization before closing. Normal window-close behavior remains disconnect-only. The command returns `0` and prints `opennow-quit-complete` only after the confirmed session shutdown and application teardown complete, `2` when the user cancels, and `1` for an unavailable endpoint, a busy request, disconnect, or the 120-second deadline. Callers must check the completion marker as well as the exit code because older releases ignore the flag. A failed request never authorizes process termination.
+
+Linux acceptance coverage runs with `ctest --test-dir build/opennow-qt -R qml-requested-quit --output-on-failure`. It exercises the real secondary executable and single-instance connection with fixture core and native responses, including cancellation, failed cloud stops, and delayed recording completion in desktop/console and windowed/fullscreen modes. Add `--smoke-exit-interactive` to the fixture's application arguments to operate its two confirmations manually. Real cloud-session and recorder I/O still require gameplay validation.
+
+## Hardware-only Linux builds
+
+To forbid software video decoding and software graphics composition, configure with
+`-DNO_SOFT_RENDERING=ON`. The option defaults to `OFF` and is supported only on Linux.
+
+```sh
+cmake -S opennow-qt -B build/opennow-qt -DCMAKE_BUILD_TYPE=Debug -DNO_SOFT_RENDERING=ON
+cmake --build build/opennow-qt
+```
+
+This build policy applies to both the embedded streamer and the bundled standalone
+streamer. Settings and environment variables cannot enable software decoding.
+Missing or incompatible hardware produces an error instead of a software fallback.
+Qt must use Vulkan on a physical device classified as an integrated, discrete, or
+virtual GPU, including after scene-graph recreation. CPU and unknown devices are rejected.
+A graphics-only Vulkan GPU can compose video decoded by separate hardware such as V4L2.
+
+FFmpeg remains linked because hardware decoder paths also use it. The option does
+not remove all software codec code from dependencies, eliminate CPU work, or add
+support for a particular board. STM32MP257F acceptance still requires testing the
+exact image, kernel, media and GPU drivers, and decoded-frame import on the device.
+Verify that frames reach the display, then disable the hardware device and confirm
+that startup or streaming fails without CPU decoding or composition.
+
 ## CI checks and manual builds
 
 Pull requests and pushes to `dev` or `main` run workflow lint, packaging-contract
@@ -15,7 +63,7 @@ syntax checks, and the headless-compatible `ci-unit` Qt tests. The Qt check comp
 bundled FFmpeg. Rust test binaries and the SDL3 test dependency still need compiling;
 Rust, Qt, and SDL caches reduce repeated work.
 General-purpose check and package jobs use Blacksmith runners. The isolated
-release-signing job remains on `opennow-release-signer`.
+release-signing jobs run on `blacksmith-2vcpu-ubuntu-2404`.
 
 The upstream Rust cache action automatically uses Blacksmith's colocated cache.
 Platform-specific shared keys survive job renames, and dependency caches are saved
@@ -31,6 +79,37 @@ matrix, including macOS; platform-specific steps handle its app bundle and reloc
 Required status names are `linux-x64`, `windows-x64`, and `macos-arm64`. Keep all
 three required in the repository's branch rules. Each also fails if shared checks
 fail or are cancelled, and manual packaging waits for every platform to pass.
+
+### Linux installation layout
+
+Linux installs use GNUInstallDirs. Executables go in `CMAKE_INSTALL_BINDIR`, and
+`libopennow_streamer_ffi.so` goes in `CMAKE_INSTALL_LIBDIR`. The installed Qt
+executable finds the library through an origin-relative RPATH, including `lib64`
+and multiarch layouts. Relative install directories support `cmake --install
+--prefix` overrides. Absolute directories also work at the configured prefix.
+If one directory is absolute and the other is relative, changing the prefix at
+install time is rejected before files are installed. Reconfigure with the intended
+prefix or make both directories relative.
+
+For example, stage a multiarch installation without writing into the host `/usr`:
+
+```sh
+cmake -S opennow-qt -B build/opennow-qt -DCMAKE_INSTALL_PREFIX=/usr \
+  -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu
+cmake --build build/opennow-qt
+DESTDIR="$PWD/build/stage" cmake --install build/opennow-qt
+python3 opennow-qt/packaging/verify_linux_package.py build/stage/usr/bin \
+  --libdir lib/x86_64-linux-gnu
+```
+
+The verifier's `--libdir` is relative to the executable directory's parent, not
+an absolute filesystem path. With `--deb`, the same value is relative to `/usr`
+inside the extracted distribution DEB. AppImage and bundled-DEB assembly explicitly
+use `lib`; ordinary CMake installs retain the configured libdir. Distribution
+installs use the system Qt and SDL3 runtime, while AppImage and bundled DEB builds
+deploy their private runtime and plugins.
+
+### Local Qt tests
 
 To run the test-only Qt suite locally after configuring a Debug build:
 
@@ -67,9 +146,9 @@ no signing environment. No separate supporter-build workflow is needed.
 After a successful run, download
 `opennow-qt-<version>-complete-unsigned` from the run's **Artifacts** section.
 Versions use `<project-version>-nightly.<run-number>.<attempt>` even when release
-publishing is disabled. The complete archive contains Windows x64/ARM64 MSI installers and
-portable ZIPs, Linux x64/ARM64 AppImages and DEBs, the Apple Silicon macOS DMG, `SHA256SUMS`,
-and source-commit metadata. The macOS ARM64 validation ZIP is a separate artifact.
+publishing is disabled. The complete archive contains Windows x64/ARM64 setup.exe installers and
+portable ZIPs, Linux x64/ARM64 AppImages and DEBs, Apple Silicon and Intel x64 macOS DMGs, `SHA256SUMS`,
+and source-commit metadata. Each macOS architecture's validation ZIP is a separate artifact.
 Artifacts expire after 14 days.
 
 These default no-key builds have no platform publisher signatures and require manual downloads
@@ -78,8 +157,8 @@ signer described in the [signing setup guide](../docs/update-signing-setup.md); 
 [nightly release runbook](../docs/qt-nightly-release.md) for the publishing command. Users of
 earlier no-key nightlies must manually install an update-enabled build once before verified
 in-app updates can work. Windows may show a SmartScreen warning; macOS packages are not notarized.
-Windows ARM64 is cross-built rather than runtime-tested. Linux DEBs require Qt 6.8+ and SDL3;
-AppImages are the portable option. Download the files and distribute them through
+Windows ARM64 is cross-built rather than runtime-tested. Release Linux DEBs bundle Qt and SDL3
+for Ubuntu 24.04 / Linux Mint 22.x; AppImages are the portable option. Download the files and distribute them through
 your supporter channel. **Actions artifacts in this public repository are not
 private or supporter-access-controlled**, even though they do not appear in Releases.
 
@@ -121,8 +200,8 @@ See the repository's `AGENTS.md` for the full ownership map and invariants.
 For Raspberry Pi 4 and Pi 5, see the [Raspberry Pi OS requirements and hardware
 acceptance checklist](../docs/raspberry-pi.md).
 
-Settings → About → Copy diagnostics exports a bounded report containing both
-`native-streamer.log` and `qt-native.log` from the core's diagnostics directory
+Settings → About → Copy diagnostics exports one text file combining the retained logs
+and runtime snapshot from the core's diagnostics directory
 (`%APPDATA%/OpenNOW/diagnostics` on Windows, or `OPENNOW_DATA_DIR/diagnostics`).
 Reproduce the problem, wait at least 10 seconds, then export before closing the app.
 
@@ -227,20 +306,37 @@ cpack --config build/opennow-qt/CPackConfig.cmake -G 'DragNDrop;ZIP' -B build/qt
 CMake selects the matching Rust target; an explicitly supplied
 `OPENNOW_RUST_TARGET` must agree with the Qt architecture. The app bundle carries
 the core, acceptance verifier, standalone capability probe, embedded streamer
-dylib, and deployed Qt/SDL3 libraries. The FFI dylib uses an `@rpath` install name
+dylib, macOS AWDL helper, and deployed Qt/SDL3 libraries. The FFI dylib uses an `@rpath` install name
 so it can load outside the build tree.
 The app explicitly links Qt Svg so macdeployqt includes the SVG image plugin used
 by the QML icons; the relocated-bundle check requires that plugin to be present.
 
-The manual `macos-arm64` package matrix entry builds and tests the native Apple Silicon
-stack, then checks both a relocated ZIP and an app copied from the mounted DMG with development
-dependencies hidden. The Apple Silicon DMG is part of the public nightly inventory; the ZIP
-remains a separate CI validation artifact. These applications have no Developer ID signature or
+The manual `macos-arm64` and `macos-x64` package matrix entries build and test the native Apple Silicon
+and Intel stacks, then check both a relocated ZIP and an app copied from the mounted DMG with development
+dependencies hidden. Both DMGs are part of the public nightly inventory; the ZIPs
+remain separate CI validation artifacts. These applications have no Developer ID signature or
 notarization and require manual updates. See
 [`qt-nightly-release.md`](../docs/qt-nightly-release.md) for installation warnings and the
-Windows MSI/portable ZIP contract. Offscreen tests cover shell and FFI
+Windows setup.exe/portable ZIP contract. Offscreen tests cover shell and FFI
 contracts; real VideoToolbox/Metal presentation, audio, input capture, and login
 still require macOS hardware and a GFN account.
+
+The macOS-only `opennow-awdl-helper` crate uses Rust's standard library and `libc`.
+CMake builds it for the configured Qt architecture and Debug or Release profile,
+without the streamer's media features. It is bundled at
+`Contents/Helpers/opennow-awdl-helper`; its LaunchDaemon template is
+`Contents/Resources/opennow-awdl.plist`. Packaging does not install a privileged
+service on the build host or the user's Mac.
+
+AWDL suppression during streaming is opt-in and off by default. Installing the
+helper requires a separate administrator approval. The helper keeps `awdl0` down
+while OpenNOW holds a streaming lease, then restores the state it changed when
+the last lease ends. AirDrop, AirPlay, Sidecar, Universal Control, and other
+Continuity features can stop working for all users while suppression is active.
+See [the macOS AWDL helper contract](../docs/macos-awdl-helper.md) for installation
+requirements, signing limitations, crash recovery, and removal. Run the
+[macOS acceptance checks](../docs/qt-acceptance.md#macos-awdl-helper) before relying
+on the feature on a real Mac.
 
 Relative mouse mode uses native CoreGraphics pointer capture on macOS, not repeated
 cursor warps. F8 (or the configured pointer-lock shortcut) explicitly locks or
@@ -260,12 +356,17 @@ the server/client cursor handoff.
 
 ### First-run onboarding
 
-New profiles enter setup after provider sign-in. The flow covers the 1.0.0 beta
-notice, desktop or console mode, streaming preferences, optional frame generation,
-macOS-only MetalFX upscaling, and optional GitHub Sponsors support. Existing
-profiles migrate with onboarding completed and retain their preferences.
+New profiles enter setup after provider sign-in. Setup asks one question per
+screen: **Mode** (desktop or console, with the beta notice and a bug-report link),
+**Picture** (resolution and frame rate up front; HDR, codec and bitrate under
+**Fine-tune**), **Network check** (macOS only), optional **Boost** (frame generation
+and upscaling, with **Skip for now**), and **Ready** (a summary plus an optional
+GitHub Sponsors card). A segmented progress bar in the header shows the steps for
+the current platform. Existing profiles migrate with onboarding completed and
+retain their preferences.
 
-Choices stay in a local draft until **Finish setup** or **Skip setup**. Both actions
+Choices stay in a local draft until **Finish and open library** or **Skip setup**.
+**Skip for now** on Boost discards only the staged boost choices. Both actions
 save the current choices, then persist `onboardingCompleted` last. If a write fails,
 setup keeps the draft and presents the error for retry. Selecting console mode does
 not replace the wizard while its settings are being saved. No payment or diagnostic
@@ -283,18 +384,11 @@ stepper as Settings. Selection still edits the onboarding draft rather than savi
 immediately. Short pages center within the available content area; longer pages
 remain scrollable, including keyboard focus inside the expanded resolution picker.
 
-On macOS, setup requires the `awdl0` interface to be down. Boost offers an explicit,
-confirmed disable action using the macOS administrator prompt. Finish and Skip
-both check the current interface state, with a fresh check before sending the
-completion-marker write after the other settings. Enabled, unreadable and busy
-states block completion and return to Boost without discarding the draft. A
-confirmed absent interface needs no change; other platforms have no AWDL requirement.
-Re-enabling AWDL from the card undoes the network change and blocks completion again.
-OpenNOW never disables AWDL automatically, stores administrator credentials, or
-installs a service. Disabling AWDL can interrupt AirDrop, AirPlay, Sidecar and other
-Continuity features for all users. macOS may re-enable it after the check; OpenNOW
-does not enforce its state after setup. An interface-down reading is not proof of
-zero AWDL radio traffic or a guaranteed fix for streaming stutter.
+On macOS, the Network check offers the optional AWDL helper described above.
+Leaving suppression off, declining administrator approval, or having no helper
+does not block setup or streaming. OpenNOW never saves administrator credentials.
+An interface-down reading is not proof of zero AWDL radio traffic or a guaranteed
+fix for streaming stutter.
 
 Run persistence and whole-app acceptance without an account:
 
@@ -306,23 +400,24 @@ QT_QPA_PLATFORM=offscreen build/opennow-qt/opennow-qt \
   --reduced-motion --screenshot /absolute/path/onboarding.png
 ```
 
-`--onboarding-step` accepts 0 through 5. Add `--smoke-light-theme` or
+`--onboarding-step` accepts 0 through 3 (Mode, Picture, Boost, Ready) where the
+Network check is absent. Add `--smoke-light-theme` or
 `--onboarding-ui-scale 1.25` to inspect alternate appearances. For the existing
 provider sign-in screen, replace `--onboarding-step 0` with `--onboarding-login`.
 Add `--onboarding-ui-check` to verify centering and draft resolution selection, and
-`--onboarding-resolution-expanded --onboarding-step 2` to exercise the expanded
+`--onboarding-resolution-expanded --onboarding-step 1` to exercise the expanded
 picker. Use `--onboarding-replay-check` to verify the Settings confirmation,
 cancellation and failed-save retry; add `--onboarding-replay-dialog` for a dialog
 screenshot. These replay UI fixtures do not restart the test process.
-Add `--onboarding-awdl-check --onboarding-step 3` to exercise the macOS card with an
-injected controller on any platform. This checks confirmation, cancellation,
+Add `--onboarding-awdl-check --onboarding-step 2` to exercise the macOS Network check
+with an injected controller on any platform. This checks confirmation, cancellation,
 restore, busy, error and unsupported states without changing a network interface.
 These switches run only with the smoke fixture; they do not start provider login,
 open donation links, or write account settings. Real provider approval and native
 MetalFX output still require the corresponding account and macOS device.
 
-Capture every setup step in desktop, compact 1.25×, and light appearances, plus
-desktop and compact login, for visual comparison with the Paper design:
+Capture every setup step in desktop, compact 1.25×, and light appearances, the
+macOS Network check, plus desktop and compact login, for visual comparison with the Paper design:
 
 ```sh
 bash scripts/capture-qt-onboarding.sh build/opennow-qt/opennow-qt /absolute/path/onboarding-review
@@ -346,6 +441,25 @@ QT_QPA_PLATFORM=offscreen ./build/opennow-qt/opennow-qt \
 Useful development switches are `--route <name>`, `--overlay <name>`,
 `--reduced-motion`, `--core <path>` and `--screenshot <png-path>`. The test suite
 opens every route and overlay with QML warnings treated as failures.
+
+The diagnostics directory contains a redacted `master.log` combining the complete retained
+core RPC, Qt, native streamer, and child-process logs, including rotated files.
+New entries are appended in timestamp order, and continuation lines stay with their event.
+Settings → About → Copy diagnostics saves one text file with the same timeline
+and the structured runtime snapshot.
+
+The desktop free-tier queue selector compares PrintedWaste queue estimates with
+local TCP latency before a new NVIDIA launch. The choice is session-local; “Use
+default region” preserves the saved region. “Don't show again” persists the opt-out,
+which can be reversed under Settings → Network → Free-tier queue selector.
+Paid, unknown-tier, alliance, and console-mode launches do not show this dialog.
+
+Run `ctest --test-dir build/opennow-qt --output-on-failure -R 'queueselector|qml-queue-selector'`
+for state, interaction, layout, attribution-link, and launch-routing coverage.
+`--smoke-test --desktop --route home --smoke-queue-selector --queue-selector-preview
+--screenshot <absolute-png-path>` captures public-safe sample queues in the real
+desktop shell. Add `--queue-selector-large`, `--smoke-light-theme`, or
+`--smoke-width 960 --smoke-height 540` to check scaling, appearance, and compact layout.
 
 Run `ctest --test-dir build/opennow-qt --output-on-failure -R 'theme-tests|qml-theme-settings'`
 to check all built-in packs in both appearances, accent contrast, preview restoration,
@@ -377,23 +491,49 @@ on direct launch.
 
 ### Local frame generation (experimental)
 
-The desktop Streaming settings and console Video settings offer **Off** (default) or **2×**.
-This is local video interpolation, not a higher GeForce NOW tier or a change to the negotiated
-stream FPS. A 60 FPS stream targets 120 displayed FPS only with a sufficiently fast local GPU
-and a display running at approximately 120 Hz or higher. Input and game simulation remain at
-the source rate. Interpolation adds presentation latency and can artifact around fast motion,
-thin geometry, transparency, repeated textures, and the game's HUD.
-Generation is limited to a nominal 120 FPS target: source cadences faster than 60 FPS (with a
-small arrival-jitter margin) bypass interpolation and report `source-rate-limit`. In particular,
-a 120 FPS source is never doubled to 240, even on a 240 Hz or faster display. Normal source
-presentation is not capped or renegotiated by this guard.
+Windows and non-Windows releases use the motion engine by default. The capability test must
+pass before frame generation can be selected. An application filename or model directory
+does not change engine selection.
 
-The Qt render-thread helper samples native GPU textures into two retained histories, estimates
-bidirectional motion through three reduced-resolution pyramids, and synthesizes one midpoint.
+The experimental FlyHigh prototype is unavailable until its asynchronous GPU completion and
+resource-lifetime bridge can be verified. On Windows, `OPENNOW_FLYHIGH=1` explicitly selects
+that prototype, but initialization reports unavailable before loading any DLL or submitting
+GPU work, including through the direct self-test. Staging an engine and models does not
+bypass this gate. Normal motion frame generation needs neither a bundle nor an environment
+flag; an explicit FlyHigh request fails closed without silently switching engines.
+
+The Windows release workflows and install rules do not currently acquire, pin, or package
+FlyHigh or its models. A release bundle requires an owner-approved engine and model version,
+artifact checksums, redistribution rights, and dependency/license packaging rules. CMake does
+not copy a developer checkout, and `OPENNOW_FLYHIGH_ENGINE` and `OPENNOW_FLYHIGH_DIR` are no
+longer supported. No engine binaries or weights are supplied by these build rules.
+Any future engine artifact also needs matching, reviewable bridge source for the required
+`fh_copy_output_d3d11` and `fh_release_d3d11_target` exports. An upstream engine revision alone
+does not establish compatibility or safe GPU completion and resource lifetime behavior.
+The retained loader policy requires `flyhigh.dll` beside the executable and a `flyhigh`
+subdirectory containing `graph.json`, `flyhighfg.json`, and `flyhighfg.bin`. It restricts DLL
+dependencies to the application directory and Windows System32; these checks remain required
+after the bridge contract is implemented, but do not establish that contract by themselves.
+Tests also default to motion.
+`OPENNOW_FLYHIGH=0` or `OPENNOW_FRAME_GENERATION_ENGINE=motion` explicitly selects motion.
+
+Frame generation is local video interpolation. It does not change the negotiated stream FPS,
+input rate, or game simulation. See [Native frame generation](../docs/fg-legacy.md#levels-target-fps-display-refresh-and-the-capability-test)
+for the current modes, multipliers, display constraints, and capability-test requirements.
+
+The motion engine's Qt render-thread helper samples native GPU textures into two retained
+histories, estimates bidirectional motion through three reduced-resolution pyramids, and synthesizes generated frames.
+The pyramids filter the source footprint before downsampling. Motion refinement considers distinct
+neighboring coarse vectors rather than blending vectors across object boundaries, and avoids
+counting overlapping search candidates twice. The motion search samples explicit mip level zero,
+matching its non-mipmapped textures. This avoids implicit texture derivatives in divergent search
+loops, which can make the Windows shader compiler unroll the search and stall. Synthesis
+checks each direction against the full-resolution source pair, so a reliable direction can supply
+a region when the other fails.
 Unreliable regions and detected scene cuts use the actual current image. OpenNOW's overlays
 are composed afterward on the existing video surface. There is no CPU image readback, separate
-presenter, neural model, or additional runtime dependency. The Off path allocates no interpolation
-resources. Source frame identifiers, protocol feedback, audio, and source-stream recording are
+presenter, neural model, or additional runtime dependency in the motion engine. The Off path
+allocates no interpolation resources. Source frame identifiers, protocol feedback, audio, and source-stream recording are
 unchanged.
 
 The helper accepts single-sample RGBA8 and RGB10A2 textures with renderable RGBA16F flow targets,
@@ -406,7 +546,9 @@ when per-frame timestamps are unusable. Zero-duration arrivals remain in that bo
 bursts without a usable cadence fall back rather than inventing a rate. Raw source timestamps and
 IDs are never rewritten. An undrained original frame triggers a two-second cooldown
 instead of growing a queue. Device/surface changes and toggling the mode clear interpolation
-history. Unsupported GPU resources leave normal streaming active.
+history. Unsupported GPU resources leave normal streaming active. A failed resource configuration
+does not retry allocations every frame. Changing the source size or format resets that failure
+and rebuilds history, so returning to a supported configuration can recover without toggling 2×.
 
 The statistics overlay keeps **STREAM FPS** as the source measurement and adds **LOCAL OUTPUT
 FPS** when 2× is selected. The latter counts newly selected video outputs at Qt's `frameSwapped`
@@ -432,13 +574,15 @@ ctest --test-dir build/opennow-qt --output-on-failure \
 On Linux, installing `xvfb` and Mesa Vulkan drivers lets CTest run the actual shader tests through
 Xvfb. Without Xvfb, the offscreen platform can skip Vulkan coverage. Set
 `OPENNOW_FRAMEGEN_VALIDATION=1` with the Khronos validation layer installed to check Vulkan
-resource use. The tests cover translated images versus a crossfade, cut fallback, 10-bit values,
-resource recreation, pacing, and the settings-to-surface bindings. Software Vulkan correctness
+resource use. The tests cover translated images versus a crossfade, independently moving objects,
+stationary HUD regions over camera motion, cut fallback, 10-bit values, resource recreation,
+pacing, and the settings-to-surface bindings. Software Vulkan correctness
 does not establish a physical GPU's 8.33 ms presentation budget.
 The Linux/Windows `opennow-nativeframegeneration-tests` target drives the production native render
 callback with injected FFI frames and real adopted-device Vulkan/D3D11 textures. It checks absent,
 repeated, and grouped PTS, generated/original scheduling across `frameSwapped`, pixel readback,
-Off, discontinuity diagnostics, metadata preservation, and resource release. Windows uses a
+Off, discontinuity diagnostics, metadata preservation, resource release, and automatic recovery
+after an unsupported source size changes to a supported one. Windows uses a
 D3D11 software device for deterministic CI coverage. It is not a network session, hardware
 swapchain test, or sustained output-FPS benchmark.
 Moving-image rows also require the presented midpoint to differ from the current source and
@@ -539,6 +683,10 @@ ordering to release a held controller.
 The public-safe `--smoke-test --route stream --smoke-input-capture-error` fixture
 renders the shared error banner over the existing stream item. Add `--desktop` for
 the desktop shell and `--screenshot /absolute/path.png` to save visual evidence.
+Use `--smoke-test --route stream --smoke-pointer-lock` to preview the macOS unlocked
+hint and enable control on any platform. The hint lasts six seconds after unlocking
+or starting a session with pointer lock off. Menus dismiss it without replaying it
+when gameplay resumes. This fixture does not exercise native capture.
 Offscreen and nested compositor tests do not replace live Windows/X11/Wayland
 controller and mouse acceptance on real streaming sessions.
 
@@ -550,6 +698,21 @@ and `--smoke-test --desktop --route stream --overlay desktop-stream-menu
 `--console`, `settings-input`, and `guide-session` respectively. The
 `--smoke-microphone` acceptance workload checks state, commands and reconnect mute
 preservation against a mock runtime.
+
+Settings → Audio contains two independent, default-off background options.
+**Mute when out of focus** silences local playback while another app is active and
+restores it on return. It does not pause video, microphone capture, or recording.
+**Background stream reminder** requests taskbar or dock attention every five minutes
+while a session is streaming in the background. Returning to OpenNOW, ending the
+stream, or disabling the option stops the timer. Desktop support determines how
+the attention request appears; this is not an AFK-timeout warning or anti-AFK control.
+
+Run `ctest --test-dir build/opennow-qt -R qml-background-stream --output-on-failure`
+to check toggles, focus transitions, reminder cancellation, and runtime restart state.
+For live acceptance, enable both options and switch apps during a stream in windowed
+and fullscreen modes, with the stream menu open and closed. Check silence on leaving,
+audio restoration on return, uninterrupted video and recording, and attention after
+five minutes away. Repeat with each option disabled independently.
 
 Settings → Controls → **Clipboard paste** enables local-to-stream plain-text paste
 with Ctrl+V (Command+V on macOS). The console Controls page exposes the same persisted
@@ -649,7 +812,7 @@ The versioned Rust core owns settings, NVIDIA device login and token refresh,
 OS-protected accounts, PINs, catalogs, subscriptions, regions and latency tests,
 account connections, persistent storage, CloudMatch lifecycle/recovery/ads,
 NVST session orchestration, diagnostics, media listing, Discord, telemetry,
-feedback and update discovery. The protocol-v6 native streamer is linked into
+feedback and update discovery. The protocol-v7 native streamer is linked into
 the Qt executable as an in-process Rust library. It owns NVST RTSPS negotiation,
 Mjolnir video, the ICE/DTLS/SCTP control bundle, decode, audio and native input.
 Qt/QML owns stream status, stats, menus, recovery, failure and fullscreen
@@ -661,9 +824,17 @@ window. CPack installs the Qt executable, `opennow-core`, the runtime library
 and `opennow-streamer` for the core's capability probe. Qt streaming still runs
 in process through the runtime library, not in the probe executable. CI produces
 the platform packages from that layout.
-The screenshot shortcut captures the exact stream region, and F12 records the
-negotiated H.264/H.265/AV1 source stream plus Opus audio atomically into Matroska
-before generating a media thumbnail.
+F12 records the negotiated H.264/H.265/AV1 source stream plus Opus audio atomically
+into Matroska.
+
+The screenshot shortcut, Ctrl+F11 by default, saves a PNG of the video frame before
+Qt composes local menus, statistics, capture indicators, or other windows. Only an
+explicit screenshot request performs GPU readback. One screenshot may be in flight,
+with a five-second frame timeout, and the image is bounded to 3840×2160 while
+preserving its aspect ratio. PNG encoding and disk writes run off the render and GUI
+threads. HDR video is tone-mapped to SDR for PNG output. Screenshots fail rather than
+falling back to a desktop grab when no video frame is available. Neither screenshots
+nor source recordings remove GFN or game UI already encoded into the server's video.
 
 Settings → Recording exposes source capture information, the recordings folder,
 editable recording/clipping shortcuts, and an opt-in replay buffer. Replay is off
@@ -674,6 +845,19 @@ F12 still starts/stops a manual recording. Both bindings also appear under Contr
 enabling it or changing its limits takes effect next session.
 Both stream interfaces show a recording timer and transient clip results above the
 same video item without taking focus or opening a blocking overlay.
+
+If a manual recording encounters stream discontinuity, recording-queue overflow,
+or a stream interruption, it stops and finalizes the valid prefix already written
+to the muxer. The capture notice distinguishes this early save from normal
+completion. Manual recording continues in a new file after a discontinuity or
+reconnect while the same cloud session remains active, including interruptions
+before the first usable keyframe. Press F12 to cancel continuation while recovery
+is pending. Ending the cloud session clears recording intent. Queue overflow and
+storage failures stop recording without automatic retry. No file is saved before a
+usable video keyframe, and write, finalization, or publication errors remain
+failures. Publication uses a same-directory no-replace rename, not a hard link or
+copy. A filesystem that cannot perform that operation reports a save failure.
+Replay buffering and its discontinuity policy are unchanged.
 
 Recording and clips use the incoming resolution, frame rate, codec and bitrate.
 There is no independent scaling or encoding pass; change Stream settings to change

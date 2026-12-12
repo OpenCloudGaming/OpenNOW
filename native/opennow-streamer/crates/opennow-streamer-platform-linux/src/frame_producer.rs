@@ -428,15 +428,24 @@ struct DmaBufKey {
 
 pub struct ImportedNv12Frame {
     pub image: u64,
+    /// Separate chroma image when the planes were imported as two single-plane
+    /// images (P010 on drivers without 10-bit multi-planar formats); 0 otherwise.
+    pub chroma_image: u64,
     pub luma_view: u64,
     pub chroma_view: u64,
     pub modifier: u64,
+    /// Height the image was created with, which may exceed the visible height
+    /// when the decoder pads the picture. Sampling must be scaled by
+    /// `visible / coded` so the padding rows stay off screen.
+    pub coded_height: u32,
     pub external_queue_family: u32,
     pub render_queue_family: u32,
     image_handle: vk::Image,
     luma_view_handle: vk::ImageView,
     chroma_view_handle: vk::ImageView,
     memory: vk::DeviceMemory,
+    chroma_image_handle: Option<vk::Image>,
+    chroma_memory: Option<vk::DeviceMemory>,
     device: ash::Device,
     source: Arc<DecodedVideoFrame>,
 }
@@ -467,6 +476,12 @@ impl Drop for ImportedNv12Frame {
             self.device.destroy_image_view(self.luma_view_handle, None);
             self.device.destroy_image(self.image_handle, None);
             self.device.free_memory(self.memory, None);
+            if let Some(image) = self.chroma_image_handle {
+                self.device.destroy_image(image, None);
+            }
+            if let Some(memory) = self.chroma_memory {
+                self.device.free_memory(memory, None);
+            }
         }
     }
 }
@@ -477,7 +492,6 @@ pub struct LinuxFrameProducer {
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     render: VulkanRenderDevice,
-    dmabuf_import_supported: bool,
     imported: HashMap<DmaBufKey, Weak<ImportedNv12Frame>>,
     renderers: HashMap<GpuTextureFormat, RendererResources>,
     slots: Vec<Option<FrameSlotResources>>,
@@ -506,6 +520,10 @@ struct CpuUploadResources {
     chroma: GpuImage,
     staging_buffer: vk::Buffer,
     staging_memory: vk::DeviceMemory,
+    /// Host address for the staging allocation. Mapping once avoids the
+    /// per-frame `vkMapMemory`/`vkUnmapMemory` round trip on the software path.
+    /// Stored as an address so the producer keeps its previous thread bounds.
+    staging_mapped: usize,
     initialized: bool,
 }
 
@@ -565,20 +583,26 @@ impl LinuxFrameProducer {
             )
         };
         let physical_device = vk::PhysicalDevice::from_raw(render.physical_device as u64);
+        if !crate::vulkan_device::physical_device_allowed(
+            unsafe { instance.get_physical_device_properties(physical_device) }.device_type,
+        ) {
+            return Err(Error::unavailable(
+                Subsystem::Vulkan,
+                "hardware-only build forbids software Vulkan devices",
+            ));
+        }
         let device = unsafe {
             ash::Device::load(
                 instance.fp_v1_0(),
                 vk::Device::from_raw(render.device as u64),
             )
         };
-        let dmabuf_import_supported = render.dmabuf_import_enabled;
         Ok(Self {
             _entry: entry,
             instance,
             physical_device,
             device,
             render,
-            dmabuf_import_supported,
             imported: HashMap::new(),
             renderers: HashMap::new(),
             slots: (0..slot_count).map(|_| None).collect(),
@@ -715,48 +739,32 @@ impl LinuxFrameProducer {
                 source: frame,
             }));
         }
-        let mut gpu_error = None;
-        if frame
-            .dmabuf
-            .as_ref()
-            .is_some_and(|frame| sand::is_sand(frame))
-        {
-            if !self.render.dmabuf_buffer_import_enabled {
-                return Err(Error::unavailable(
-                    Subsystem::Vulkan,
-                    "SAND DMA-BUF requires Qt Vulkan external buffer import and foreign queue ownership support",
-                ));
+        match dmabuf_import_route(&frame, self.render)? {
+            DmaBufImportRoute::Sand => {
+                sand::import(&self.instance, self.physical_device, &self.device, frame)
+                    .map(PreparedLinuxFrame::Sand)
             }
-            return sand::import(&self.instance, self.physical_device, &self.device, frame)
-                .map(PreparedLinuxFrame::Sand);
-        }
-        if self.dmabuf_import_supported && frame.dmabuf.is_some() {
-            match self.import_dmabuf(Arc::clone(&frame)) {
-                Ok(imported) => return Ok(PreparedLinuxFrame::DmaBuf(imported)),
-                Err(error) => gpu_error = Some(error),
+            DmaBufImportRoute::Image => self
+                .import_dmabuf(Arc::clone(&frame))
+                .map(PreparedLinuxFrame::DmaBuf),
+            // CPU planes are accepted only from an explicitly CPU-backed decoder,
+            // never as an automatic substitute for failed native GPU interop.
+            DmaBufImportRoute::None
+                if frame.planes.len() == 2
+                    && frame.format.pixel_format == PixelFormat::Nv12
+                    && frame.format.color_transfer == crate::ColorTransfer::Sdr =>
+            {
+                Ok(PreparedLinuxFrame::Cpu(CpuNv12Frame {
+                    luma: frame.planes[0].clone(),
+                    chroma: frame.planes[1].clone(),
+                    source: frame,
+                }))
             }
+            DmaBufImportRoute::None => Err(Error::unavailable(
+                Subsystem::Vulkan,
+                "decoded frame carries neither a GPU surface nor CPU NV12 SDR planes; implicit CPU readback is disabled",
+            )),
         }
-        // CPU planes are accepted only from an explicitly CPU-backed decoder,
-        // never as an automatic substitute for failed native GPU interop.
-        if frame.vulkan.is_none()
-            && frame.dmabuf.is_none()
-            && frame.planes.len() == 2
-            && frame.format.pixel_format == PixelFormat::Nv12
-            && frame.format.color_transfer == crate::ColorTransfer::Sdr
-        {
-            return Ok(PreparedLinuxFrame::Cpu(CpuNv12Frame {
-                luma: frame.planes[0].clone(),
-                chroma: frame.planes[1].clone(),
-                source: frame,
-            }));
-        }
-        if let Some(error) = gpu_error {
-            return Err(error);
-        }
-        Err(Error::unavailable(
-            Subsystem::Vulkan,
-            "decoded GPU frame cannot be imported by Qt's Vulkan device; implicit CPU readback is disabled",
-        ))
     }
 
     fn wait_for_decode(&mut self, frame: &VulkanVideoFrame) -> Result<()> {
@@ -820,8 +828,14 @@ impl LinuxFrameProducer {
             chroma_offset: chroma.offset,
             chroma_pitch: chroma.pitch,
         };
-        if let Some(imported) = self.imported.get(&key).and_then(Weak::upgrade) {
-            return Ok(imported);
+        // FreeBSD DMA-BUF descriptors carry no per-buffer inode, so (device, inode) cannot
+        // tell buffers apart there: the cache would hand back the first imported image for
+        // every later frame and the picture would freeze. Import each frame instead.
+        let cacheable = !cfg!(target_os = "freebsd");
+        if cacheable {
+            if let Some(imported) = self.imported.get(&key).and_then(Weak::upgrade) {
+                return Ok(imported);
+            }
         }
         self.imported
             .retain(|_, imported| imported.strong_count() != 0);
@@ -837,7 +851,9 @@ impl LinuxFrameProducer {
             chroma,
             source,
         )?);
-        self.imported.insert(key, Arc::downgrade(&imported));
+        if cacheable {
+            self.imported.insert(key, Arc::downgrade(&imported));
+        }
         Ok(imported)
     }
 
@@ -1229,13 +1245,21 @@ impl LinuxFrameProducer {
                     vk::ImageMemoryBarrier::default()
                         .old_layout(vk::ImageLayout::GENERAL)
                         .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                        // The producer is V4L2/VA-API, not another Vulkan device, so
+                        // ownership comes from the foreign queue family. `EXTERNAL`
+                        // would promise a matching release from a Vulkan device that
+                        // never happens, leaving the contents undefined.
+                        .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                         .dst_queue_family_index(self.render.queue_family)
                         .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)
                         .image(vk::Image::from_raw(frame.image))
                         .subresource_range(image_color_range()),
                 );
+                if frame.chroma_image != 0 {
+                    let barrier = *acquire.last().expect("luma barrier pushed");
+                    acquire.push(barrier.image(vk::Image::from_raw(frame.chroma_image)));
+                }
             }
             PreparedLinuxFrame::Cpu(_) | PreparedLinuxFrame::Sand(_) => {}
         }
@@ -1302,7 +1326,23 @@ impl LinuxFrameProducer {
                 &[],
             );
             let constants = ConversionConstants {
-                texture_scale: [1.0, 1.0],
+                // A DMA-BUF import may be taller than the visible picture when
+                // the decoder pads it; sample only the visible rows.
+                texture_scale: match prepared {
+                    PreparedLinuxFrame::DmaBuf(frame) if frame.coded_height > 0 => [
+                        1.0,
+                        frame.source.format.height as f32 / frame.coded_height as f32,
+                    ],
+                    _ => [1.0, 1.0],
+                },
+                chroma_offset: crate::StreamFormat {
+                    chroma_location,
+                    ..prepared.source().format
+                }
+                .chroma_offset(match prepared {
+                    PreparedLinuxFrame::DmaBuf(frame) => Some(frame.coded_height),
+                    _ => None,
+                }),
                 color_matrix: match color_matrix {
                     crate::ColorMatrix::Bt601 => 0,
                     crate::ColorMatrix::Bt709 => 1,
@@ -1322,16 +1362,9 @@ impl LinuxFrameProducer {
                     PreparedLinuxFrame::DmaBuf(frame)
                         if frame.source.format.pixel_format == PixelFormat::P010 =>
                     {
-                        10
+                        if frame.chroma_image != 0 { 16 } else { 10 }
                     }
                     _ => 8,
-                },
-                chroma_offset_x: if chroma_location == crate::ChromaLocation::Left
-                    && !prepared.source().format.pixel_format.is_444()
-                {
-                    0.5 / width as f32
-                } else {
-                    0.0
                 },
             };
             let constants = std::slice::from_raw_parts(
@@ -1373,17 +1406,27 @@ impl LinuxFrameProducer {
                         .subresource_range(image_color_range())
                 }));
             }
-            PreparedLinuxFrame::DmaBuf(frame) => release.push(
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(self.render.queue_family)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                    .image(vk::Image::from_raw(frame.image))
-                    .subresource_range(image_color_range()),
-            ),
+            PreparedLinuxFrame::DmaBuf(frame) => {
+                release.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(self.render.queue_family)
+                        // Released back to the foreign V4L2/VA-API producer; see the
+                        // matching acquire barrier above.
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .dst_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .image(vk::Image::from_raw(frame.image))
+                        .subresource_range(image_color_range()),
+                );
+                if frame.chroma_image != 0 {
+                    let barrier = *release.last().expect("luma barrier pushed");
+                    release.push(barrier.image(vk::Image::from_raw(frame.chroma_image)));
+                }
+            }
             PreparedLinuxFrame::Cpu(_) | PreparedLinuxFrame::Sand(_) => {}
         }
         unsafe {
@@ -1408,6 +1451,9 @@ impl LinuxFrameProducer {
                 self.device.destroy_image_view(view, None);
             }
             if let Some(cpu) = resources.cpu.take() {
+                if cpu.staging_mapped != 0 {
+                    self.device.unmap_memory(cpu.staging_memory);
+                }
                 self.device.destroy_buffer(cpu.staging_buffer, None);
                 self.device.free_memory(cpu.staging_memory, None);
                 destroy_gpu_image(&self.device, cpu.chroma);
@@ -1423,10 +1469,10 @@ impl LinuxFrameProducer {
 #[repr(C)]
 struct ConversionConstants {
     texture_scale: [f32; 2],
+    chroma_offset: [f32; 2],
     color_matrix: u32,
     full_range: u32,
     sample_bits: u32,
-    chroma_offset_x: f32,
 }
 
 impl Drop for LinuxFrameProducer {
@@ -1649,13 +1695,35 @@ fn create_cpu_upload_resources(
         )
     }
     .map_err(|error| vk_error("allocate NV12 upload buffer", error))?;
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }
-        .map_err(|error| vk_error("bind NV12 upload buffer", error))?;
+    if let Err(error) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        unsafe {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+            destroy_gpu_image(device, chroma);
+            destroy_gpu_image(device, luma);
+        }
+        return Err(vk_error("bind NV12 upload buffer", error));
+    }
+    let staging_mapped = match unsafe {
+        device.map_memory(memory, 0, requirements.size, vk::MemoryMapFlags::empty())
+    } {
+        Ok(mapped) => mapped as usize,
+        Err(error) => {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+                destroy_gpu_image(device, chroma);
+                destroy_gpu_image(device, luma);
+            }
+            return Err(vk_error("map NV12 upload buffer", error));
+        }
+    };
     Ok(CpuUploadResources {
         luma,
         chroma,
         staging_buffer: buffer,
         staging_memory: memory,
+        staging_mapped,
         initialized: false,
     })
 }
@@ -1669,25 +1737,21 @@ fn upload_cpu_nv12(
     height: u32,
 ) -> Result<()> {
     let luma_len = width as usize * height as usize;
-    let total_len = luma_len + luma_len / 2;
-    let mapped = unsafe {
-        device.map_memory(
-            resources.staging_memory,
-            0,
-            total_len as u64,
-            vk::MemoryMapFlags::empty(),
-        )
+    if resources.staging_mapped == 0 {
+        return Err(Error::backend(
+            Subsystem::Vulkan,
+            "NV12 upload buffer is not mapped",
+        ));
     }
-    .map_err(|error| vk_error("map NV12 upload buffer", error))?;
     unsafe {
-        copy_plane_rows(&frame.luma, mapped.cast(), width as usize, height as usize);
+        let mapped = resources.staging_mapped as *mut u8;
+        copy_plane_rows(&frame.luma, mapped, width as usize, height as usize);
         copy_plane_rows(
             &frame.chroma,
-            mapped.cast::<u8>().add(luma_len),
+            mapped.add(luma_len),
             width as usize,
             height as usize / 2,
         );
-        device.unmap_memory(resources.staging_memory);
     }
     let source_stage = if resources.initialized {
         vk::PipelineStageFlags::FRAGMENT_SHADER
@@ -1783,8 +1847,15 @@ fn upload_cpu_nv12(
 }
 
 unsafe fn copy_plane_rows(plane: &FramePlane, destination: *mut u8, row_bytes: usize, rows: usize) {
-    for row in 0..rows {
-        unsafe {
+    if row_bytes == 0 || rows == 0 {
+        return;
+    }
+    unsafe {
+        if plane.stride == row_bytes {
+            std::ptr::copy_nonoverlapping(plane.data.as_ptr(), destination, row_bytes * rows);
+            return;
+        }
+        for row in 0..rows {
             std::ptr::copy_nonoverlapping(
                 plane.data.as_ptr().add(row * plane.stride),
                 destination.add(row * row_bytes),
@@ -1969,6 +2040,36 @@ fn validate_direct_frame(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmaBufImportRoute {
+    None,
+    Image,
+    Sand,
+}
+
+fn dmabuf_import_route(
+    frame: &DecodedVideoFrame,
+    render: VulkanRenderDevice,
+) -> Result<DmaBufImportRoute> {
+    let Some(dmabuf) = frame.dmabuf.as_ref() else {
+        return Ok(DmaBufImportRoute::None);
+    };
+    if sand::is_sand(dmabuf) {
+        if !render.dmabuf_buffer_import_enabled {
+            return Err(Error::ImportUnsupported(
+                "SAND DMA-BUF requires Qt Vulkan external buffer import and foreign queue ownership support".to_owned(),
+            ));
+        }
+        return Ok(DmaBufImportRoute::Sand);
+    }
+    if !render.dmabuf_import_enabled {
+        return Err(Error::ImportUnsupported(
+            "the decoder produced a DMA-BUF frame but Qt's Vulkan device did not enable the DMA-BUF image import contract; implicit CPU readback is disabled".to_owned(),
+        ));
+    }
+    Ok(DmaBufImportRoute::Image)
+}
+
 fn yuv_dmabuf_layout(
     frame: &DmaBufFrame,
     pixel_format: PixelFormat,
@@ -2051,17 +2152,46 @@ fn import_nv12_dmabuf(
         ));
     }
     let p010 = source.format.pixel_format == PixelFormat::P010;
+    if p010 && !multi_planar_p010_samples(instance, physical_device, modifier) {
+        return import_p010_planes(
+            instance,
+            physical_device,
+            device,
+            render_queue_family,
+            fd,
+            object_size,
+            modifier,
+            luma,
+            chroma,
+            source,
+        );
+    }
+    // The image must be created at the buffer's *coded* height, not the visible
+    // one. Drivers are not required to honour the explicit plane offsets below
+    // and may derive the chroma base from the image extent instead; when the
+    // decoder pads the picture (1080 -> 1088) a visible-height extent then puts
+    // the chroma plane `pitch * padding` bytes early, tinting the image with a
+    // vertically displaced copy of its own colour. Deriving the coded height
+    // from the distance between the exporter's own plane offsets keeps both
+    // readings identical.
+    let coded_height = crate::format::nv12_coded_height(&luma, &chroma, source.format.height);
+    // `size` must be 0 in every plane layout
+    // (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267). Passing a
+    // real size makes the layout invalid, and a driver may then ignore the
+    // explicit offsets and derive its own from the image extent. For a decoder
+    // whose buffer is padded taller than the visible picture (1080 -> 1088),
+    // that puts the chroma plane a few rows off and tints the image.
     let plane_layouts = [
         vk::SubresourceLayout {
             offset: luma.offset as u64,
-            size: object_size.saturating_sub(luma.offset) as u64,
+            size: 0,
             row_pitch: luma.pitch as u64,
             array_pitch: 0,
             depth_pitch: 0,
         },
         vk::SubresourceLayout {
             offset: chroma.offset as u64,
-            size: object_size.saturating_sub(chroma.offset) as u64,
+            size: 0,
             row_pitch: chroma.pitch as u64,
             array_pitch: 0,
             depth_pitch: 0,
@@ -2084,7 +2214,7 @@ fn import_nv12_dmabuf(
         })
         .extent(vk::Extent3D {
             width: source.format.width,
-            height: source.format.height,
+            height: coded_height,
             depth: 1,
         })
         .mip_levels(1)
@@ -2197,12 +2327,274 @@ fn import_nv12_dmabuf(
         luma_view: luma_view.as_raw(),
         chroma_view: chroma_view.as_raw(),
         modifier,
-        external_queue_family: vk::QUEUE_FAMILY_EXTERNAL,
+        coded_height,
+        external_queue_family: vk::QUEUE_FAMILY_FOREIGN_EXT,
         render_queue_family,
         image_handle: image,
         luma_view_handle: luma_view,
         chroma_view_handle: chroma_view,
         memory,
+        chroma_image: 0,
+        chroma_image_handle: None,
+        chroma_memory: None,
+        device: device.clone(),
+        source,
+    })
+}
+
+/// Whether P010 can be imported as one multi-planar image with this modifier:
+/// the format must be sampleable with the modifier and the 10-bit plane views
+/// must exist. An image of a format the driver cannot sample reads as zeros.
+fn multi_planar_p010_samples(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    modifier: u64,
+) -> bool {
+    let format = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+    let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+    unsafe {
+        instance.get_physical_device_format_properties2(physical_device, format, &mut properties)
+    };
+    let mut modifiers = vec![
+        vk::DrmFormatModifierPropertiesEXT::default();
+        list.drm_format_modifier_count as usize
+    ];
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+        .drm_format_modifier_properties(&mut modifiers);
+    let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+    unsafe {
+        instance.get_physical_device_format_properties2(physical_device, format, &mut properties)
+    };
+    let sampled = modifiers.iter().any(|entry| {
+        entry.drm_format_modifier == modifier
+            && entry
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+    });
+    sampled
+        && [
+            vk::Format::R10X6_UNORM_PACK16,
+            vk::Format::R10X6G10X6_UNORM_2PACK16,
+        ]
+        .into_iter()
+        .all(|view| {
+            let features =
+                unsafe { instance.get_physical_device_format_properties(physical_device, view) };
+            (features.optimal_tiling_features | features.linear_tiling_features)
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+        })
+}
+
+/// Import one plane of a YUV DMA-BUF as its own single-plane image.
+#[allow(clippy::too_many_arguments)]
+fn import_plane_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    fd: RawFd,
+    object_size: usize,
+    modifier: u64,
+    plane: DmaBufPlane,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> Result<(vk::Image, vk::DeviceMemory)> {
+    let plane_layouts = [vk::SubresourceLayout {
+        offset: plane.offset as u64,
+        size: 0,
+        row_pitch: plane.pitch as u64,
+        array_pitch: 0,
+        depth_pitch: 0,
+    }];
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut drm_modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .plane_layouts(&plane_layouts);
+    let image_info = vk::ImageCreateInfo::default()
+        .push_next(&mut external)
+        .push_next(&mut drm_modifier)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&image_info, None) }
+        .map_err(|error| vk_error("create DMA-BUF plane image", error))?;
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let fd_loader = ash::khr::external_memory_fd::Device::new(instance, device);
+    let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+    if let Err(error) = unsafe {
+        fd_loader.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            fd,
+            &mut fd_properties,
+        )
+    } {
+        unsafe { device.destroy_image(image, None) };
+        return Err(vk_error("query DMA-BUF memory properties", error));
+    }
+    let memory_bits = requirements.memory_type_bits & fd_properties.memory_type_bits;
+    let properties = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let Some(memory_type) =
+        (0..properties.memory_type_count).find(|index| memory_bits & (1 << index) != 0)
+    else {
+        unsafe { device.destroy_image(image, None) };
+        return Err(Error::unavailable(
+            Subsystem::Vulkan,
+            "no memory type can import DMA-BUF",
+        ));
+    };
+    let imported_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if imported_fd < 0 {
+        unsafe { device.destroy_image(image, None) };
+        return Err(Error::backend(
+            Subsystem::Vulkan,
+            format!(
+                "duplicate DMA-BUF failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        .fd(imported_fd);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let allocation = vk::MemoryAllocateInfo::default()
+        .push_next(&mut import)
+        .push_next(&mut dedicated)
+        .allocation_size(requirements.size.max(object_size as u64))
+        .memory_type_index(memory_type);
+    let memory = match unsafe { device.allocate_memory(&allocation, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            unsafe {
+                libc::close(imported_fd);
+                device.destroy_image(image, None);
+            }
+            return Err(vk_error("import DMA-BUF plane memory", error));
+        }
+    };
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(vk_error("bind DMA-BUF plane memory", error));
+    }
+    Ok((image, memory))
+}
+
+/// P010 as two single-plane images (R16 luma, R16G16 chroma) over the same
+/// DMA-BUF, the way libplacebo imports it, for drivers without the multi-planar
+/// format (Turnip on Adreno 740). The 10-bit samples sit in the high bits of
+/// each 16-bit word, so they read as 16-bit.
+#[allow(clippy::too_many_arguments)]
+fn import_p010_planes(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    render_queue_family: u32,
+    fd: RawFd,
+    object_size: usize,
+    modifier: u64,
+    luma: DmaBufPlane,
+    chroma: DmaBufPlane,
+    source: Arc<DecodedVideoFrame>,
+) -> Result<ImportedNv12Frame> {
+    let coded_height = crate::format::nv12_coded_height(&luma, &chroma, source.format.height);
+    let width = source.format.width;
+    let (luma_image, luma_memory) = import_plane_image(
+        instance,
+        physical_device,
+        device,
+        fd,
+        object_size,
+        modifier,
+        luma,
+        vk::Format::R16_UNORM,
+        width,
+        coded_height,
+    )?;
+    let (chroma_image, chroma_memory) = match import_plane_image(
+        instance,
+        physical_device,
+        device,
+        fd,
+        object_size,
+        modifier,
+        chroma,
+        vk::Format::R16G16_UNORM,
+        width.div_ceil(2),
+        coded_height.div_ceil(2),
+    ) {
+        Ok(planes) => planes,
+        Err(error) => {
+            unsafe {
+                device.destroy_image(luma_image, None);
+                device.free_memory(luma_memory, None);
+            }
+            return Err(error);
+        }
+    };
+    let cleanup = |views: &[vk::ImageView]| unsafe {
+        for view in views {
+            device.destroy_image_view(*view, None);
+        }
+        device.destroy_image(chroma_image, None);
+        device.free_memory(chroma_memory, None);
+        device.destroy_image(luma_image, None);
+        device.free_memory(luma_memory, None);
+    };
+    let luma_view = match create_plane_view(
+        device,
+        luma_image,
+        vk::Format::R16_UNORM,
+        vk::ImageAspectFlags::COLOR,
+    ) {
+        Ok(view) => view,
+        Err(error) => {
+            cleanup(&[]);
+            return Err(error);
+        }
+    };
+    let chroma_view = match create_plane_view(
+        device,
+        chroma_image,
+        vk::Format::R16G16_UNORM,
+        vk::ImageAspectFlags::COLOR,
+    ) {
+        Ok(view) => view,
+        Err(error) => {
+            cleanup(&[luma_view]);
+            return Err(error);
+        }
+    };
+    Ok(ImportedNv12Frame {
+        image: luma_image.as_raw(),
+        chroma_image: chroma_image.as_raw(),
+        luma_view: luma_view.as_raw(),
+        chroma_view: chroma_view.as_raw(),
+        modifier,
+        coded_height,
+        external_queue_family: vk::QUEUE_FAMILY_FOREIGN_EXT,
+        render_queue_family,
+        image_handle: luma_image,
+        luma_view_handle: luma_view,
+        chroma_view_handle: chroma_view,
+        memory: luma_memory,
+        chroma_image_handle: Some(chroma_image),
+        chroma_memory: Some(chroma_memory),
         device: device.clone(),
         source,
     })
@@ -2248,8 +2640,35 @@ fn decode_readiness(result: std::result::Result<(), vk::Result>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod chroma_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_nv12_rows_copy_as_one_span() {
+        let mut destination = [0u8; 6];
+        let plane = FramePlane {
+            data: Arc::from([1u8, 2, 3, 4, 5, 6].as_slice()),
+            stride: 3,
+            rows: 2,
+        };
+        unsafe { copy_plane_rows(&plane, destination.as_mut_ptr(), 3, 2) };
+        assert_eq!(destination, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn padded_nv12_rows_skip_the_stride_gap() {
+        let mut destination = [0u8; 4];
+        let plane = FramePlane {
+            data: Arc::from([1u8, 2, 9, 3, 4, 9].as_slice()),
+            stride: 3,
+            rows: 2,
+        };
+        unsafe { copy_plane_rows(&plane, destination.as_mut_ptr(), 2, 2) };
+        assert_eq!(destination, [1, 2, 3, 4]);
+    }
 
     #[test]
     fn embedded_output_format_preserves_source_precision() {
@@ -2440,6 +2859,112 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan implementation; runs with Mesa lavapipe without /dev/dri"]
+    fn recording_a_dmabuf_frame_without_the_import_contract_is_unsupported_on_every_attempt() {
+        unsafe {
+            let entry = ash::Entry::load().unwrap();
+            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+            let instance = entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default().application_info(&application),
+                    None,
+                )
+                .unwrap();
+            let physical = instance.enumerate_physical_devices().unwrap()[0];
+            let family = instance
+                .get_physical_device_queue_family_properties(physical)
+                .iter()
+                .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .unwrap() as u32;
+            let priorities = [1.0];
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities)];
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
+                    None,
+                )
+                .unwrap();
+            let queue = device.get_device_queue(family, 0);
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                    None,
+                )
+                .unwrap();
+            let commands = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .unwrap();
+            device
+                .begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let render = VulkanRenderDevice {
+                instance: instance.handle().as_raw() as usize,
+                physical_device: physical.as_raw() as usize,
+                device: device.handle().as_raw() as usize,
+                queue: queue.as_raw() as usize,
+                queue_family: family,
+                dmabuf_import_enabled: false,
+                dmabuf_buffer_import_enabled: false,
+            };
+            let producer = LinuxGpuFrameProducer::new(3).unwrap();
+            for attempt in 0..2 {
+                let frame = producer
+                    .frame(DecodedVideoFrame {
+                        format: crate::StreamFormat::video_default(64, 64).unwrap(),
+                        planes: Vec::new(),
+                        dmabuf: Some(Arc::new(DmaBufFrame::new(
+                            vec![crate::DmaBufObject {
+                                fd: 0,
+                                size: 8192,
+                                format_modifier: 0,
+                            }],
+                            vec![crate::DmaBufLayer {
+                                format: DRM_FORMAT_NV12,
+                                planes: vec![
+                                    DmaBufPlane {
+                                        object_index: 0,
+                                        offset: 0,
+                                        pitch: 64,
+                                    },
+                                    DmaBufPlane {
+                                        object_index: 0,
+                                        offset: 4096,
+                                        pitch: 64,
+                                    },
+                                ],
+                            }],
+                            Arc::new(()),
+                        ))),
+                        vulkan: None,
+                        timestamp_us: attempt + 1,
+                    })
+                    .unwrap();
+                let error = frame
+                    .record(render, commands[0].as_raw() as usize, 0)
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, Error::ImportUnsupported(reason) if reason.contains("DMA-BUF image import contract")),
+                    "{error}"
+                );
+                frame.render_resources().retire().unwrap();
+            }
+            device.end_command_buffer(commands[0]).unwrap();
+            drop(producer);
+            device.destroy_command_pool(pool, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan implementation; runs with Mesa lavapipe without /dev/dri"]
     fn retired_render_resources_survive_session_drop_and_borrowed_device_destruction() {
         unsafe {
             let entry = ash::Entry::load().unwrap();
@@ -2540,7 +3065,8 @@ mod tests {
                     .producer
                     .as_ref()
                     .unwrap()
-                    .dmabuf_import_supported
+                    .render
+                    .dmabuf_import_enabled
             );
             resources.retire().unwrap();
             resources.retire().unwrap();
@@ -3111,6 +3637,77 @@ mod tests {
         format.pixel_format = PixelFormat::P010;
         format.color_transfer = crate::ColorTransfer::Sdr;
         assert!(LinuxTextureColorSpace::from_format(format).is_err());
+    }
+
+    #[test]
+    fn dmabuf_frames_without_the_enabled_import_contract_are_deterministically_unsupported() {
+        let layer = |format| crate::DmaBufLayer {
+            format,
+            planes: vec![
+                DmaBufPlane {
+                    object_index: 0,
+                    offset: 0,
+                    pitch: 64,
+                },
+                DmaBufPlane {
+                    object_index: 0,
+                    offset: 4096,
+                    pitch: 64,
+                },
+            ],
+        };
+        let frame = |dmabuf_layer: Option<crate::DmaBufLayer>| DecodedVideoFrame {
+            format: crate::StreamFormat::video_default(64, 64).unwrap(),
+            planes: Vec::new(),
+            dmabuf: dmabuf_layer.map(|layer| {
+                Arc::new(DmaBufFrame::new(
+                    vec![crate::DmaBufObject {
+                        fd: 0,
+                        size: 8192,
+                        format_modifier: 0,
+                    }],
+                    vec![layer],
+                    Arc::new(()),
+                ))
+            }),
+            vulkan: None,
+            timestamp_us: 1,
+        };
+        let render = |image: bool, buffer: bool| VulkanRenderDevice {
+            instance: 1,
+            physical_device: 1,
+            device: 1,
+            queue: 1,
+            queue_family: 0,
+            dmabuf_import_enabled: image,
+            dmabuf_buffer_import_enabled: buffer,
+        };
+        let nv12 = frame(Some(layer(DRM_FORMAT_NV12)));
+        let sand = frame(Some(layer(u32::from_le_bytes(*b"P030"))));
+        let cpu = frame(None);
+
+        assert!(matches!(
+            dmabuf_import_route(&nv12, render(false, true)),
+            Err(Error::ImportUnsupported(_))
+        ));
+        assert_eq!(
+            dmabuf_import_route(&nv12, render(true, false)).unwrap(),
+            DmaBufImportRoute::Image
+        );
+        assert!(matches!(
+            dmabuf_import_route(&sand, render(true, false)),
+            Err(Error::ImportUnsupported(_))
+        ));
+        assert_eq!(
+            dmabuf_import_route(&sand, render(false, true)).unwrap(),
+            DmaBufImportRoute::Sand
+        );
+        for (image, buffer) in [(false, false), (true, true)] {
+            assert_eq!(
+                dmabuf_import_route(&cpu, render(image, buffer)).unwrap(),
+                DmaBufImportRoute::None
+            );
+        }
     }
 
     #[test]

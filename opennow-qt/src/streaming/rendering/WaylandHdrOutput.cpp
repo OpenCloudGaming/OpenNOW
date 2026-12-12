@@ -24,6 +24,7 @@ struct WaylandHdrOutput::Private
 {
     WaylandHdrOutput *q = nullptr;
     QPointer<QWindow> window;
+    QPointer<QScreen> observedScreen;
     std::vector<QMetaObject::Connection> windowConnections;
     std::vector<QMetaObject::Connection> screenConnections;
     mutable QMutex mutex;
@@ -32,22 +33,17 @@ struct WaylandHdrOutput::Private
     bool queued = false;
     bool surfaceAlive = false;
 
-    void publish(State value = {})
-    {
-        {
-            QMutexLocker lock(&mutex);
-            if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits)
-                return;
-            snapshot = value;
-        }
-        emit q->changed();
-    }
-
     void invalidate()
     {
+        observedScreen = eligibleScreen();
         ++generation;
-        publish();
+        q->publish({});
         schedule();
+    }
+
+    void windowGeometryChanged()
+    {
+        if (eligibleScreen() != observedScreen) invalidate();
     }
 
     void schedule()
@@ -66,8 +62,7 @@ struct WaylandHdrOutput::Private
         auto *screen = window->screen();
         const QRect frame = window->frameGeometry();
         if (!screen || frame.isEmpty() || !screen->geometry().contains(frame)) return nullptr;
-        const auto screens = QGuiApplication::screens();
-        if (screens.size() != 1 || !screens.contains(screen)) return nullptr;
+        if (!QGuiApplication::screens().contains(screen)) return nullptr;
         return screen;
     }
 
@@ -138,8 +133,17 @@ struct WaylandHdrOutput::Private
             && screenOutput(outputScreen) == nativeOutput;
         const State result = validOutput ? stateForDescription(metadata) : State{};
         clearRequest();
-        if (current) publish(result);
+        if (current) q->publish(result);
         else schedule();
+    }
+
+    static std::array<double, 8> chromaticities(int32_t r_x, int32_t r_y, int32_t g_x,
+        int32_t g_y, int32_t b_x, int32_t b_y, int32_t w_x, int32_t w_y)
+    {
+        constexpr double scale = 1'000'000.0;
+        return {double(r_x) / scale, double(r_y) / scale, double(g_x) / scale,
+            double(g_y) / scale, double(b_x) / scale, double(b_y) / scale,
+            double(w_x) / scale, double(w_y) / scale};
     }
 
     static void informationDone(void *data, wp_image_description_info_v1 *)
@@ -166,8 +170,13 @@ struct WaylandHdrOutput::Private
                 close(fd);
                 static_cast<Private *>(data)->metadata.icc = true;
             },
-            [](void *data, wp_image_description_info_v1 *, int32_t, int32_t, int32_t, int32_t,
-               int32_t, int32_t, int32_t, int32_t) { static_cast<Private *>(data)->metadata.primaries = true; },
+            [](void *data, wp_image_description_info_v1 *, int32_t r_x, int32_t r_y,
+               int32_t g_x, int32_t g_y, int32_t b_x, int32_t b_y, int32_t w_x, int32_t w_y) {
+                auto *d = static_cast<Private *>(data);
+                d->metadata.primaries = true;
+                d->metadata.primariesValue =
+                    chromaticities(r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y);
+            },
             [](void *, wp_image_description_info_v1 *, uint32_t) {},
             [](void *data, wp_image_description_info_v1 *, uint32_t) {
                 static_cast<Private *>(data)->metadata.power = true;
@@ -182,8 +191,13 @@ struct WaylandHdrOutput::Private
                 d->metadata.maximum = max;
                 d->metadata.white = ref;
             },
-            [](void *, wp_image_description_info_v1 *, int32_t, int32_t, int32_t, int32_t,
-               int32_t, int32_t, int32_t, int32_t) {},
+            [](void *data, wp_image_description_info_v1 *, int32_t r_x, int32_t r_y,
+               int32_t g_x, int32_t g_y, int32_t b_x, int32_t b_y, int32_t w_x, int32_t w_y) {
+                auto *d = static_cast<Private *>(data);
+                d->metadata.targetPrimaries = true;
+                d->metadata.targetPrimariesValue =
+                    chromaticities(r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y);
+            },
             [](void *data, wp_image_description_info_v1 *, uint32_t min, uint32_t max) {
                 auto *d = static_cast<Private *>(data);
                 d->metadata.targetLuminance = true;
@@ -240,14 +254,14 @@ struct WaylandHdrOutput::Private
 #ifdef OPENNOW_WAYLAND_HDR
         if (!registryReady || !managerReady || !manager) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         auto *screen = eligibleScreen();
         auto *native = screenOutput(screen);
         if (!native) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         if (outputScreen != screen || nativeOutput != native) {
@@ -352,18 +366,52 @@ WaylandHdrOutput::State WaylandHdrOutput::state() const
     return d->snapshot;
 }
 
+void WaylandHdrOutput::publish(State value)
+{
+    {
+        QMutexLocker lock(&d->mutex);
+        const auto &snapshot = d->snapshot;
+        if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits
+            && snapshot.targetLuminanceProvided == value.targetLuminanceProvided
+            && snapshot.minimumNits == value.minimumNits && snapshot.maximumNits == value.maximumNits
+            && snapshot.targetMinimumNits == value.targetMinimumNits
+            && snapshot.targetMaximumNits == value.targetMaximumNits
+            && snapshot.targetPrimaries == value.targetPrimaries)
+            return;
+        d->snapshot = value;
+    }
+    emit changed();
+}
+
 WaylandHdrOutput::State WaylandHdrOutput::stateForDescription(const Description &value)
 {
     if (!value.ready || !value.complete || !value.primaries || !value.pq || value.power || value.icc
-        || !value.luminances || !value.targetLuminance || !std::isfinite(value.white)
+        || !value.luminances || !std::isfinite(value.white)
         || value.white < 80.0 || value.white > 500.0 || !std::isfinite(value.minimum)
         || value.minimum < 0.0 || value.minimum >= value.white || !std::isfinite(value.maximum)
-        || value.maximum < value.white || value.maximum > 10000.0
-        || !std::isfinite(value.targetMinimum) || value.targetMinimum < 0.0
-        || value.targetMinimum >= value.white || !std::isfinite(value.targetMaximum)
-        || value.targetMaximum <= value.white || value.targetMaximum > 10000.0)
+        || value.maximum < value.white || value.maximum > 10000.0)
         return {};
-    return {true, float(value.white)};
+    State state;
+    if (value.targetLuminance) {
+        if (!std::isfinite(value.targetMinimum) || value.targetMinimum < 0.0
+            || value.targetMinimum >= value.white || !std::isfinite(value.targetMaximum)
+            || value.targetMaximum <= value.white || value.targetMaximum > 10000.0)
+            return {};
+        state.targetLuminanceProvided = true;
+        state.targetMinimumNits = float(value.targetMinimum);
+        state.targetMaximumNits = float(value.targetMaximum);
+    } else if (value.maximum <= value.white) {
+        return {};
+    }
+    const auto &primaries = value.targetPrimaries ? value.targetPrimariesValue : value.primariesValue;
+    for (double coordinate : primaries)
+        if (!std::isfinite(coordinate) || coordinate < 0.0 || coordinate > 1.0) return {};
+    state.supported = true;
+    state.whiteNits = float(value.white);
+    state.minimumNits = float(value.minimum);
+    state.maximumNits = float(value.maximum);
+    state.targetPrimaries = primaries;
+    return state;
 }
 
 bool WaylandHdrOutput::eventFilter(QObject *watched, QEvent *event)
@@ -377,6 +425,8 @@ bool WaylandHdrOutput::eventFilter(QObject *watched, QEvent *event)
             break;
         case QEvent::Move:
         case QEvent::Resize:
+            d->windowGeometryChanged();
+            break;
         case QEvent::Show:
         case QEvent::Hide:
         case QEvent::WindowStateChange:

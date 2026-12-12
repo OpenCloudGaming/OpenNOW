@@ -72,6 +72,7 @@ pub enum ColorPrimaries {
 pub enum ChromaLocation {
     Left,
     Center,
+    TopLeft,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,17 +88,26 @@ pub struct StreamFormat {
 }
 
 impl StreamFormat {
+    pub(crate) fn chroma_offset(self, coded_height: Option<u32>) -> [f32; 2] {
+        if self.pixel_format.is_444() {
+            return [0.0, 0.0];
+        }
+        let x = 0.5 / self.width.max(1) as f32;
+        let y = 0.5 / coded_height.unwrap_or(self.height).max(self.height).max(1) as f32;
+        match self.chroma_location {
+            ChromaLocation::Left => [x, 0.0],
+            ChromaLocation::Center => [0.0, 0.0],
+            ChromaLocation::TopLeft => [x, y],
+        }
+    }
+
     pub fn video_default(width: u32, height: u32) -> Result<Self> {
         let format = Self {
             width,
             height,
             pixel_format: PixelFormat::Nv12,
             color_range: ColorRange::Limited,
-            color_matrix: if height > 576 {
-                ColorMatrix::Bt709
-            } else {
-                ColorMatrix::Bt601
-            },
+            color_matrix: ColorMatrix::Bt709,
             chroma_location: ChromaLocation::Left,
             color_transfer: ColorTransfer::Sdr,
             color_primaries: ColorPrimaries::Bt709,
@@ -220,6 +230,39 @@ pub struct DmaBufPlane {
 pub struct DmaBufLayer {
     pub format: u32,
     pub planes: Vec<DmaBufPlane>,
+}
+
+/// Number of luma rows an NV12/P010 DMA-BUF is coded at, which may exceed the
+/// visible height when the decoder pads the picture: the Apple AVD block emits
+/// 1088 rows for a 1080p stream, putting the chroma plane at `pitch * 1088`.
+///
+/// Both plane offsets are relative to the same object, so the row count is the
+/// distance *between* them over the luma pitch. Dividing `chroma.offset` alone
+/// would inflate the result for any layout whose luma plane does not start at
+/// offset 0, which the importers accept.
+///
+/// Anything that does not describe a cleanly padded pair falls back to the
+/// visible height, leaving the import exactly as it was before: a zero pitch, a
+/// chroma plane in another object or not after the luma one, a gap that is not
+/// a whole number of rows, or a row count below the visible height.
+pub(crate) fn nv12_coded_height(
+    luma: &DmaBufPlane,
+    chroma: &DmaBufPlane,
+    visible_height: u32,
+) -> u32 {
+    if luma.pitch == 0 || luma.object_index != chroma.object_index {
+        return visible_height;
+    }
+    let Some(gap) = chroma.offset.checked_sub(luma.offset) else {
+        return visible_height;
+    };
+    if gap == 0 || gap % luma.pitch != 0 {
+        return visible_height;
+    }
+    match u32::try_from(gap / luma.pitch) {
+        Ok(rows) if rows >= visible_height => rows,
+        _ => visible_height,
+    }
 }
 
 /// A decoded hardware frame exported through DRM PRIME. `owner` retains the
@@ -517,6 +560,114 @@ impl DecodedVideoFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chroma_offsets_preserve_vertical_siting_and_coded_extent() {
+        for pixel_format in [
+            PixelFormat::Nv12,
+            PixelFormat::I420,
+            PixelFormat::P010,
+            PixelFormat::Nv24,
+            PixelFormat::P410,
+        ] {
+            for (chroma_location, expected) in [
+                (ChromaLocation::Left, [0.5 / 1920.0, 0.0]),
+                (ChromaLocation::Center, [0.0, 0.0]),
+                (ChromaLocation::TopLeft, [0.5 / 1920.0, 0.5 / 1088.0]),
+            ] {
+                let format = StreamFormat {
+                    pixel_format,
+                    chroma_location,
+                    ..StreamFormat::video_default(1920, 1080).unwrap()
+                };
+                assert_eq!(
+                    format.chroma_offset(Some(1088)),
+                    if pixel_format.is_444() {
+                        [0.0, 0.0]
+                    } else {
+                        expected
+                    }
+                );
+                if !pixel_format.is_444() && chroma_location == ChromaLocation::TopLeft {
+                    assert_eq!(format.chroma_offset(None), [0.5 / 1920.0, 0.5 / 1080.0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sdr_defaults_remain_bt709_when_resolution_changes() {
+        for (width, height) in [(1920, 1080), (1280, 720), (960, 540), (640, 480)] {
+            for format in [
+                StreamFormat::video_default(width, height).unwrap(),
+                StreamFormat::h264_default(width, height).unwrap(),
+            ] {
+                assert_eq!(format.color_matrix, ColorMatrix::Bt709);
+                assert_eq!(format.color_primaries, ColorPrimaries::Bt709);
+                assert_eq!(format.color_range, ColorRange::Limited);
+                assert_eq!(format.color_transfer, ColorTransfer::Sdr);
+            }
+        }
+    }
+
+    fn plane(offset: usize, pitch: usize) -> DmaBufPlane {
+        DmaBufPlane {
+            object_index: 0,
+            offset,
+            pitch,
+        }
+    }
+
+    #[test]
+    fn coded_height_is_the_gap_between_the_planes_not_the_chroma_offset() {
+        // Apple AVD pads 1080 to 1088 and starts luma at 0.
+        assert_eq!(
+            nv12_coded_height(&plane(0, 1920), &plane(1920 * 1088, 1920), 1080),
+            1088
+        );
+        // The same buffer placed after a header: deriving from `chroma.offset`
+        // alone would report 1089 rows and scale sampling by 1080/1089.
+        assert_eq!(
+            nv12_coded_height(&plane(1920, 1920), &plane(1920 + 1920 * 1088, 1920), 1080),
+            1088
+        );
+    }
+
+    #[test]
+    fn coded_height_falls_back_to_the_visible_height_for_unusable_layouts() {
+        // Unpadded: the gap is exactly the visible height.
+        assert_eq!(
+            nv12_coded_height(&plane(0, 1920), &plane(1920 * 1080, 1920), 1080),
+            1080
+        );
+        // Not a whole number of rows.
+        assert_eq!(
+            nv12_coded_height(&plane(0, 1920), &plane(1920 * 1088 + 7, 1920), 1080),
+            1080
+        );
+        // Fewer rows than the visible picture.
+        assert_eq!(
+            nv12_coded_height(&plane(0, 1920), &plane(1920 * 1000, 1920), 1080),
+            1080
+        );
+        // Chroma before luma, chroma coincident with luma, and a zero pitch.
+        assert_eq!(
+            nv12_coded_height(&plane(1920 * 1088, 1920), &plane(0, 1920), 1080),
+            1080
+        );
+        assert_eq!(
+            nv12_coded_height(&plane(0, 1920), &plane(0, 1920), 1080),
+            1080
+        );
+        assert_eq!(
+            nv12_coded_height(&plane(0, 0), &plane(1920 * 1088, 0), 1080),
+            1080
+        );
+        // Separate objects: the offsets are not comparable.
+        let mut chroma = plane(1920 * 1088, 1920);
+        chroma.object_index = 1;
+        assert_eq!(nv12_coded_height(&plane(0, 1920), &chroma, 1080), 1080);
+    }
 
     #[test]
     fn full_resolution_chroma_accepts_odd_dimensions_but_requires_gpu_storage() {

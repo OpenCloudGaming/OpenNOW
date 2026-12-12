@@ -4,11 +4,13 @@ import OpenNOW
 Column {
     id: root
     required property var game
+    readonly property Item playButton: playButtonFace
     spacing: 7
 
     Text {
         width: parent.width
         text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game")
+        textFormat: Text.PlainText
         color: Theme.mediaForeground
         elide: Text.ElideRight
         font.family: DesktopTokens.bodyFont
@@ -17,6 +19,8 @@ Column {
     }
 
     Rectangle {
+        id: playButtonFace
+        objectName: "desktopPosterPlay"
         width: parent.width
         height: 32
         radius: 8

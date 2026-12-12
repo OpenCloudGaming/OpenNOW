@@ -28,20 +28,20 @@ FocusScope {
         return (game.availableStores || []).join(" ").toLocaleLowerCase()
     }
     function hasRtx(game) {
-        const blob = ((game.genres || []).join(" ") + " " + String(game.title || "") + " " + String(game.nvidiaTech || "")).toLocaleLowerCase()
-        return blob.indexOf("rtx") >= 0 || blob.indexOf("ray tracing") >= 0
+        return DesktopTokens.gameFeatures(game).indexOf("rtx") >= 0
     }
     function hasController(game) {
         const controls = (game.supportedControls || []).join(" ").toLocaleLowerCase()
         return controls.indexOf("gamepad") >= 0 || controls.indexOf("controller") >= 0
     }
     function isReady(game) {
-        return Boolean(game.isInLibrary || game.isAvailable)
+        return game.playabilityState === "PLAYABLE" && (game.variants || []).some(variant =>
+            variant.gfnStatus === "AVAILABLE" && variant.playStatus !== "NOT_PLAYABLE" && !variant.stateDetails)
     }
     function favoriteLabel() {
         if (root.contextGame && ShellStore.isFavorite(root.contextGame))
-            return qsTr("Remove from favourites")
-        return qsTr("Add to favourites")
+            return qsTr("Remove from Home")
+        return qsTr("Pin to Home")
     }
     function hideLabel() {
         if (root.contextGame && ShellStore.isHidden(root.contextGame))
@@ -70,7 +70,7 @@ FocusScope {
     }
     function filteredGames() {
         const query = searchQuery.trim().toLocaleLowerCase()
-        const source = ShellStore.catalogGames || []
+        const source = activeFilter === "cloud-favorites" ? ShellStore.remoteFavorites : ShellStore.catalogGames || []
         const result = []
         for (let index = 0; index < source.length; ++index) {
             const game = source[index]
@@ -103,10 +103,26 @@ FocusScope {
         return result
     }
     readonly property var games: filteredGames()
+    readonly property bool waitingForGames: root.games.length === 0
+        && (root.activeFilter === "cloud-favorites" ? ShellStore.remoteFavoritesState === "loading"
+            : ShellStore.catalogInitialLoading)
+    readonly property var filters: [
+        {key:"all", label:qsTr("All"), count:root.countWhere(function(game) { return !root.isHiddenGame(game) })},
+        {key:"cloud-favorites", label:qsTr("GeForce NOW favorites"), count:ShellStore.remoteFavorites.length},
+        {key:"ready", label:qsTr("Available versions"), count:root.countWhere(root.isReady)},
+        {key:"rtx", label:"RTX", count:root.countWhere(root.hasRtx)},
+        {key:"controller", label:qsTr("Controller"), count:root.countWhere(root.hasController)},
+        {key:"steam", label:"Steam", count:root.countStore("steam")},
+        {key:"epic", label:"Epic", count:root.countStore("epic")},
+        {key:"gog", label:"GOG", count:root.countStore("gog")},
+        {key:"hidden", label:qsTr("Hidden"), count:root.countHidden()}
+    ]
     readonly property real tileScale: Math.max(0.75, Math.min(1.5, Number(ShellStore.settings.posterSizeScale || 1.05))) / 1.05
     readonly property int libraryColumns: Math.max(1, Math.floor((grid.width + 10) / (156 * tileScale)))
     readonly property int libraryCellW: Math.max(1, Math.floor(grid.width / libraryColumns))
-    readonly property int libraryCellH: Math.round(libraryCellW * 214 / 146)
+    // The delegate's artwork keeps a 2:3 aspect inside a 6px gutter; derive the
+    // cell from that geometry so the outline and overlay never clip at scale.
+    readonly property int libraryCellH: Math.round((libraryCellW - 12) * 198 / 132) + 12
 
     function editCollection(mode, game) {
         collectionDialog.mode = mode
@@ -169,27 +185,54 @@ FocusScope {
         }
     }
 
-    Flow {
-        id: filterRow
+    Rectangle {
+        id: catalogNotice
+        objectName: "libraryCompletenessNotice"
         x: 24
         y: collectionToolbar.y + collectionToolbar.height + 14
         width: parent.width - 48
+        height: visible ? Math.max(58, noticeText.implicitHeight + 24) : 0
+        visible: root.activeFilter === "cloud-favorites" || (ShellStore.catalogSource === "account-library" && ShellStore.catalogState !== "ready")
+        radius: 10
+        color: DesktopTokens.surface
+        border.color: DesktopTokens.seam
+        Text {
+            id: noticeText
+            x: 14; y: 12; width: parent.width - noticeAction.width - 42
+            text: root.activeFilter === "cloud-favorites" ? (ShellStore.remoteFavoritesError || qsTr("GeForce NOW favorites may show only part of your favorites. Refresh to check for updates. Home pins are separate.")) : ShellStore.catalogError || (ShellStore.catalogComplete
+                ? qsTr("Refreshing the library. Your last complete library is still shown.")
+                : qsTr("Loading your library. The games shown so far are only part of it."))
+            wrapMode: Text.WordWrap
+            color: DesktopTokens.textMuted
+            font.family: DesktopTokens.bodyFont
+            font.pixelSize: 13
+        }
+        DesktopButton {
+            id: noticeAction
+            anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
+            text: root.activeFilter === "cloud-favorites" ? qsTr("Refresh") : ShellStore.catalogNextCursor ? qsTr("Continue") : qsTr("Retry")
+            visible: root.activeFilter === "cloud-favorites" || (ShellStore.catalogRequestId === "" && ShellStore.catalogError !== "")
+            enabled: root.activeFilter !== "cloud-favorites" || ShellStore.remoteFavoritesState !== "loading"
+            onClicked: root.activeFilter === "cloud-favorites" ? ShellStore.refreshCloudFavorites() : ShellStore.continueCatalog()
+        }
+    }
+
+    Flow {
+        id: filterRow
+        x: 24
+        y: catalogNotice.y + catalogNotice.height + (catalogNotice.visible ? 12 : 0)
+        width: parent.width - 48
         spacing: 8
         Repeater {
-            model: [
-                {key:"all", label:qsTr("All"), count:root.countWhere(function(game) { return !root.isHiddenGame(game) })},
-                {key:"ready", label:qsTr("Ready to play"), count:root.countWhere(root.isReady)},
-                {key:"rtx", label:"RTX", count:root.countWhere(root.hasRtx)},
-                {key:"controller", label:qsTr("Controller"), count:root.countWhere(root.hasController)},
-                {key:"steam", label:"Steam", count:root.countStore("steam")},
-                {key:"epic", label:"Epic", count:root.countStore("epic")},
-                {key:"gog", label:"GOG", count:root.countStore("gog")},
-                {key:"hidden", label:qsTr("Hidden"), count:root.countHidden()}
-            ]
+            // Count changes must update labels without destroying focused or
+            // hovered controls while the library refreshes.
+            model: root.filters.length
             delegate: Button {
                 id: filterButton
-                required property var modelData
-                visible: modelData.key !== "hidden" || root.countHidden() > 0
+                required property int index
+                readonly property var modelData: root.filters[index]
+                objectName: "libraryFilter-" + modelData.key
+                visible: modelData.key !== "hidden" || modelData.count > 0
                 height: 40
                 implicitHeight: 40
                 implicitWidth: Math.max(84, chipRow.implicitWidth + 28)
@@ -275,6 +318,7 @@ FocusScope {
         model: root.games
         focus: true
         boundsBehavior: Flickable.StopAtBounds
+        Accessible.description: root.waitingForGames ? qsTr("Loading…") : ""
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         delegate: DesktopPoster {
             required property var modelData
@@ -298,11 +342,30 @@ FocusScope {
         }
     }
 
+    Item {
+        objectName: "libraryLoadingSkeleton"
+        anchors.fill: grid
+        clip: true
+        visible: root.waitingForGames
+
+        Repeater {
+            model: root.waitingForGames ? root.libraryColumns * Math.min(4,
+                Math.ceil(Math.max(0, grid.height) / Math.max(1, root.libraryCellH))) : 0
+            DesktopPosterSkeleton {
+                required property int index
+                x: (index % root.libraryColumns) * root.libraryCellW + 6
+                y: Math.floor(index / root.libraryColumns) * root.libraryCellH + 6
+                width: Math.max(1, root.libraryCellW - 12)
+                height: Math.max(1, root.libraryCellH - 12)
+            }
+        }
+    }
+
     Column {
         anchors.centerIn: grid
         width: Math.min(grid.width - 48, 460)
         spacing: 12
-        visible: root.games.length === 0
+        visible: root.games.length === 0 && !root.waitingForGames
         Text {
             width: parent.width
             text: root.collection ? qsTr("No games in this view") : qsTr("No games found")
@@ -368,7 +431,6 @@ FocusScope {
                 width: parent.width; height: 36; radius: 9
                 color: playHover.hovered ? "#FFFFFF" : "#F2FFFFFF"
                 Text { x: 12; anchors.verticalCenter: parent.verticalCenter; text: "▶  " + qsTr("Play"); color: "#0B0F1A"; font.family: DesktopTokens.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Black }
-                KeyboardGlyph { anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; shortcut: "Enter"; keySize: 20; ink: "#0B0F1A"; Accessible.name: qsTr("Enter") }
                 HoverHandler { id: playHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: root.activateContext("play") }
             }

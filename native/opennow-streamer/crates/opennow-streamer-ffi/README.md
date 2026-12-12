@@ -7,11 +7,142 @@ This crate exposes `opennow-streamer-core::Engine` as a C-compatible in-process 
 - Initialize every `OpenNowStreamerConfig` field, set `abi_version` to `OPENNOW_STREAMER_FFI_ABI_VERSION`, and set `struct_size` to `sizeof(OpenNowStreamerConfig)`.
 - `opennow_streamer_create` writes one owned opaque handle to `output`. On failure it writes `NULL` when the supplied config header is readable.
 - `opennow_streamer_send` copies one serialized JSON protocol command before returning. `OPENNOW_STREAMER_OK` means the bounded command queue accepted it, not that the protocol command succeeded. Parse errors and protocol results arrive at `response_callback`.
+- Concurrent sends serialize cancellation, startup-token capture and bounded queue admission together. Stop and shutdown cancel an in-flight startup even if the command queue is full. Destroy cancels startup before waiting for its worker.
 - Values returned directly by `Engine::handle` go to `response_callback`. Unsolicited engine events go to `event_callback`. Each byte slice is UTF-8 JSON and is valid only for the duration of that callback.
 - `frame_available_callback` is separate from the protocol callbacks. It only asks the shell to schedule a render; it carries no frame or protocol payload and may run on a decoder thread.
 - Response and event callbacks each run serially on their own dispatcher thread, so the two callbacks may overlap. They must return promptly and must not re-enter this handle. `user_data` must remain valid until `opennow_streamer_destroy` returns.
 - `opennow_streamer_destroy` consumes the handle exactly once, waits for the engine and both callback queues to drain, and then returns. No call may race with destroy. A null handle is rejected; reusing a destroyed pointer is caller-side undefined behavior.
 - Every exported function catches Rust panics before they can unwind through the C ABI. A worker-thread panic closes the command queue.
+
+### Sender frame timing (ABI 18)
+
+Rebuild Qt and the native library together. ABI 18 combines sender timing with the
+session-scoped cursor callback. It rejects earlier ABI-17 test libraries, whose cursor
+callback did not carry the producer's start identity.
+
+`OpenNowStreamerFrameInfo` appends sender generation, scene epoch, frame index and raw timing
+fields. Acquisition correlates the concrete GPU token's PTS with one encoded video source.
+The bounded registry holds at most 1,024 sources for two seconds. Matching uses the backend's
+exact precision: Windows and macOS truncate to 100ns ticks, and Linux truncates to microseconds.
+Capture and sender presentation clocks never replace RTP or decoder PTS.
+
+`sender_timing_flags` identifies which raw fields are present. `OPENNOW_STREAMER_FRAME_TIMING_CAPTURE`
+means a recognized timing sample, including capture time zero. The frame index is valid whenever
+this bit is set. `OPENNOW_STREAMER_FRAME_TIMING_PACED` means the raw paced flag is present,
+not that its value is true. `sender_paced` preserves the raw byte as a `uint32_t`.
+`OPENNOW_STREAMER_FRAME_TIMING_PRESENTATION` marks a present sender presentation timestamp,
+including zero. Without a unique exact match, all appended fields are zero.
+
+The presentation config's `sender_pacing` is 0 for unknown, 1 for recognized timing with an
+absent or zero paced flag, and 2 for a nonzero flag. Recognized unpaced timing does not prove
+Cloud G-Sync activation. Pacing changes advance the scene epoch and clear source correlations
+and feedback histories. Duplicate PTS, precision collisions, stale sources, discontinuities,
+decoder recovery, scene invalidation and session changes suppress unsafe correlations.
+
+### Measured presentation feedback (introduced in ABI 16)
+
+Rebuild Qt and the native library together. Initialize presentation config/sample structures
+with `OPENNOW_STREAMER_PRESENTATION_VERSION` and their C size. The config getter reads active
+session generation, observation epoch, stream FPS, resolved Cloud G-Sync and effective feedback
+mode without using the engine command queue. Scene-graph shutdown, decoder epoch changes,
+recovery and mode changes invalidate observations; samples must retain the epoch from their draw.
+
+Samples use the corrected `RecordedFrame.presentation_time_ns`, never the acquisition sequence.
+Only explicitly platform-presented observations with all four timing validity bits can update
+feedback. Qt queued and Present-return kinds remain distinct and do not enable feedback.
+`completion_age_ns` is elapsed time from the platform observation to the FFI call. Together
+with `render_present_to_complete_ns`, it reconstructs render-present in native monotonic time.
+`render_duration_ns` is the host's measured CPU rendering interval, not measured GPU service time
+or a claim of exact parity with NVIDIA's renderer. No endpoint reports physical scanout completion.
+
+Windows source timestamps are matched exactly after Media Foundation's 100ns rounding.
+Unknown/zero timestamps, collisions and unsupported backends suppress reports. The collector
+keeps bounded histories and requires measured positive source cadence. Offset 16 is a jitter
+standard-deviation estimate plus a render mean/standard-deviation estimate, independently
+clamped by explicitly negotiated mode-1 settings. It excludes admission latency and presentation
+wait. This implementation uses bounded sample windows, not NVIDIA's exact exponential filter.
+Offset 20 is the bounded-window mean of measured presentation delay. Missing/unsupported
+estimator settings or insufficient measurements suppress the whole timing-v5 report rather
+than send fabricated defaults. A known VSync-off interval is zero; unknown interval is invalid.
+
+### Session-scoped cursors (ABI 16)
+
+Rebuild Qt and the native library together. `cursor_callback` now uses
+`OpenNowStreamerCursorCallback`, which receives the producer's UTF-8 `start_id`
+and its length before the unchanged binary cursor payload and its length.
+Both slices are borrowed only for the callback duration. Cursor delivery uses
+its own bounded dispatcher and may overlap responses and events. Consumers must
+copy the identity with the payload and reject cursors whose identity does not
+match their active start command, including callbacks delivered after a restart.
+
+### Generic flight controls and wheels (ABI 15)
+
+These exports were introduced in ABI 15. Rebuild Qt and the native library together
+with the current ABI version. The generic-HID exports are
+`opennow_streamer_replace_generic_hid_inventory`,
+`opennow_streamer_submit_generic_hid_report`,
+`opennow_streamer_take_generic_hid_output`, and
+`opennow_streamer_get_generic_hid_admissions`.
+
+The admission query takes a versioned `OpenNowGenericHidAdmissions` snapshot initialized
+with `OPENNOW_STREAMER_GENERIC_HID_VERSION` and its C size. It returns at most eight
+rows keyed by slot and incarnation: Pending until a sent attach receives a valid
+control-1 response, Admitted after acceptance, or Declined after refusal. Detach
+fallback and session replacement reset admission to Pending without inventing acceptance.
+
+Inventory rows use versioned `OpenNowGenericHidInterface` structures. Each row identifies
+one interface of a source slot and carries the source incarnation, VID, PID, revision,
+and a descriptor byte slice. Rows with the same slot must agree on device identity.
+Replacement is atomic. There are at most eight sources and 16 interfaces per source,
+with descriptors of at most 4,096 bytes. Empty descriptors retain explicit detach-on-pause
+fallback behavior. The caller's descriptor memory is copied before the call returns.
+
+`OpenNowGenericHidReport` submits an owned copy of at most 256 bytes. Normal input uses
+operation 0. Output and feature responses use their corresponding operation and an error
+byte. Source incarnations and interfaces are validated before queue admission. Each source
+has a 64-report, 16-KiB bound; overflow faults the source and preserves its release path.
+
+Before calling `opennow_streamer_take_generic_hid_output`, initialize the output's
+`version` to `OPENNOW_STREAMER_GENERIC_HID_VERSION` and `struct_size` to its C size.
+It returns `OK` with one copied command, or `CLOSED` when no command is pending.
+The output queue holds at most 32 commands and 8 KiB. The Qt host executes physical
+HID operations on its input worker, never inside an FFI callback or graphics callback.
+
+Capture closure generates descriptor-derived releases before forwarding stops. Missing
+or unsafe descriptors use detach and reattach instead. Session and device identity checks
+prevent old reports and outputs from reaching a replacement device. See
+[`docs/flight-controls.md`](../../../../docs/flight-controls.md) for wire semantics and
+the physical checks still required.
+
+### Server timers and termination (ABI 13)
+
+Rebuild Qt and the native library together with the current ABI 18. Structure layouts and callback
+ownership are unchanged. `event_callback` now delivers generation-scoped
+`session-timer` events with `startId`, `timerType`, `secondsLeft` and `active`.
+Timer type 4 warns of idle expiry; type 5 clears the warning. Successful gameplay
+input also clears an active warning with a type-4 event whose `active` is false.
+The shell displays this state above its existing video item without changing capture
+or media ownership.
+
+Server termination uses the existing error and stopped-status events. Their
+`termination` object has `source: "nvst-server"`, `startId`, `code: "server-terminated"`,
+the original `wireCode`, optional `reason` and `extendedCode`, and `resumable`.
+The wire result and the application's termination reason are different namespaces.
+Unknown classification fields are null; the shell retains CloudMatch reconciliation
+for these rather than guessing that the session has ended. A false `resumable` is
+authoritative and must prevent automatic native restarts and seat-resume attempts.
+Lifecycle timers coalesce to their latest state when the callback queue is full;
+terminal delivery waits on that bounded queue from the stopped session's event worker,
+never from the network or render thread.
+
+### Deterministic presentation incompatibility (ABI 12)
+
+`opennow_streamer_record_frame` returns `OPENNOW_STREAMER_GRAPHICS_UNSUPPORTED` when the decoder's
+output kind cannot be imported with the graphics context's enabled capabilities, for example a
+DMA-BUF frame on a Vulkan context without `OPENNOW_STREAMER_GRAPHICS_CAP_VULKAN_DMABUF_IMPORT`.
+The same decoder and device fail identically on every attempt, so the host must not restart the
+media transport for it. `OPENNOW_STREAMER_RENDER_FAILED` remains the status for failures that a
+fresh device, surface, or session may clear. Rebuild Qt and the native library together.
 
 ### Windows adapter selection (ABI 10)
 
@@ -53,6 +184,17 @@ reservation through the ordered transport command queue. A second paste or a ful
 256-entry capture queue returns `QUEUE_FULL` without admitting any text, evicting
 gameplay input, or triggering the control-overflow shutdown. `OK` acknowledges whole
 local admission, not delivery to or insertion by the remote application.
+
+Deferred discrete input and paste share one ordered transport FIFO. One accepted
+paste keeps its single-flight reservation until all encoded chunks are admitted,
+cancelled, or the session stops. A paste retains at most 65,536 UTF-8 bytes plus
+bounded wire framing; the separate encoded-text bound is 128 KiB. Later gameplay
+input cannot overtake it, and successful prefixes are never resent. Cancellation
+discards only the remaining text and preserves queued key/button releases.
+Temporary SCTP pressure retries without ending media. If a second paste or an
+oversized encoded batch is rejected locally, ABI 13 emits a generation-scoped
+`text-input-error` event with `startId` and `reason`; Qt displays nonterminal retry
+feedback without including text contents in diagnostics.
 
 Capture loss, input unavailability, and session teardown cancel text still pending
 in capture or transport. Readiness changes are generation-scoped, so stale session
@@ -137,6 +279,16 @@ The returned texture dimensions describe the actual output;
 timestamps, color precision, frame-slot ownership, and scene-graph retirement
 remain unchanged. Qt must refresh the target after resize, fullscreen, or display
 scale changes, and must not infer source video geometry from upscaled textures.
+
+Qt publishes the decoded display size after a successful frame recording, using
+the actual recorded size for the Windows pending-frame path and retaining the
+decoded source size when MetalFX changes the texture size. Updates are coalesced
+and tagged with Qt's presentation generation, so a queued resize from a stopped
+or replaced session cannot change the next session's geometry. The existing video
+item uses the requested profile only until decoded dimensions arrive, then uses
+the decoded size for aspect fitting, pointer mapping and confinement. A decoded
+resize does not recreate the item, transport or session. This does not change the
+FFI layout or equate texture-slot generations with presentation generations.
 
 ### HDR texture metadata (introduced in ABI 6)
 

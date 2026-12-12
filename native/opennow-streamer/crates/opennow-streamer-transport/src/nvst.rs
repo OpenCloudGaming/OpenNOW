@@ -6,7 +6,7 @@
 //! use the negotiated DTLS bundle. NVIDIA's systematic Reed-Solomon video FEC is repaired before
 //! access-unit assembly so isolated UDP loss does not flush the hardware decoder reference chain.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::nvst_audio_jitter::{AudioJitterBuffer, AudioPacket};
 use aes::cipher::{BlockEncrypt, KeyIvInit, StreamCipher};
 use aes::{Aes128, Aes256};
 use crc32fast::hash as crc32;
@@ -29,6 +30,10 @@ use thiserror::Error;
 
 use super::nvst_microphone::{MICROPHONE_QUEUE_CAPACITY, MicrophoneQueue};
 use super::nvst_network::is_vpn_interface;
+use super::nvst_server_control::{
+    ControlKeepaliveHealth, FramePacingFeedbackMode, NvstServerTermination, NvstSessionTimer,
+    ServerControlDiagnostics, ServerControlMessage, server_control_messages,
+};
 use str0m::channel::ChannelId;
 use str0m::config::Fingerprint;
 use str0m::format::{Codec, FormatParams};
@@ -36,19 +41,37 @@ use str0m::media::{Frequency, MediaKind, Mid};
 use str0m::net::{Protocol as RtcProtocol, Receive};
 use str0m::rtp::{RtpHeader as BundleRtpHeader, Ssrc};
 use str0m::stats::CandidatePairStats;
-use str0m::{Candidate, Event, IceCreds, Input, Output, Rtc, RtcConfig};
+use str0m::{
+    Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc, RtcConfig, RtcError,
+};
 
+use super::frame_stage_timing::FrameStageTimingsAccumulator;
+use super::nvst_bandwidth::{BandwidthEstimator, PacketBandwidthSample};
 use super::nvst_control::{
-    DEFAULT_FRAME_TIME_US, QOS_REPORT_INTERVAL, QOS_WARM_UP, QosReport, frame_ack,
-    frame_pacing_report, idr_request,
+    FRAME_ACK_PAYLOAD_LEN, MAX_NACK_PACKET_COUNT, QOS_REPORT_INTERVAL, QosPacketSnapshot,
+    QosReport, frame_ack, frame_invalidation_range, frame_pacing_report, idr_request, nack_v2,
 };
 use super::nvst_cursor::{CursorCommand, NvstCursorCapture, valid_cursor_channel_message};
+use super::nvst_haptics::NvstHaptics;
 use super::nvst_input::{
-    NvstInputChannelState, NvstInputChannels, NvstInputCodec, native_input_type_is_motion,
-    native_input_type_name, native_input_types, next_control_keepalive, server_cursor_messages,
+    GenericHidMessage, NvstEncodedInput, NvstInputChannelState, NvstInputChannels, NvstInputCodec,
+    NvstInputWrite, SonyDeviceControl, for_each_generic_hid_message, for_each_sony_output,
+    generic_hid_command, native_input_type_is_motion, native_input_type_name, native_input_types,
+    next_control_keepalive, server_cursor_messages, sony_device_change_command,
+    sony_report_command,
 };
+use super::nvst_input_delivery::{NvstInputDelivery, NvstInputDeliveryError};
+pub use super::nvst_invalidation::NvstFrameType;
+use super::nvst_invalidation::{FrameInvalidation, FrameInvalidationFeedback};
 use super::{
-    EncodedMediaFrame, MediaConsumer, TransportError, deliver_media_frame, install_crypto,
+    EncodedMediaFrame, MediaConsumer, SenderFrameTiming, TransportError, deliver_media_frame,
+    install_crypto,
+};
+use opennow_streamer_hid::generic::{GenericError, GenericOutbound, GenericSession};
+use opennow_streamer_hid::generic_runtime::{GenericIngress, GenericRuntime};
+use opennow_streamer_hid::{
+    DRAIN_PER_ITERATION, EndpointToken, HidOutbound, HidRuntime, HidSession, IngressItem,
+    SonyCapability,
 };
 
 const RTP_FIXED_HEADER_LEN: usize = 12;
@@ -70,15 +93,20 @@ const GFN_SRTCP_SALT_LABEL: u8 = 0x05;
 const SRTCP_ENCRYPTED_FLAG: u32 = 0x8000_0000;
 const RTCP_SENDER_SSRC: u32 = 0x4f4e_4f57; // "ONOW"
 const SRTCP_RR_INTERVAL: Duration = Duration::from_secs(1);
-// Poll at the official retry cadence so a 4 ms NACK retry is not silently rounded
-// up to the old 10 ms control-loop interval.
 const RTCP_RECOVERY_INTERVAL: Duration = Duration::from_millis(4);
 const NACK_RETRY_INTERVAL: Duration = Duration::from_millis(4);
+// Gaps in separate FEC blocks need a report each; one per 4 ms tick would stagger them.
+const MAX_NACK_REPORTS_PER_TICK: usize = 8;
+const DEFAULT_NACK_RTT: Duration = Duration::from_millis(30);
 const NACK_TRACKING_TIMEOUT: Duration = Duration::from_millis(52);
 const MAX_NACK_ATTEMPTS: u8 = 3;
-const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
-const MAX_PENDING_NACK_RANGES: usize = 16;
+const RFI_BACKSTOP_TIMEOUT: Duration = Duration::from_millis(250);
+const IDR_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_PENDING_NACK_PACKETS: usize = 2048;
 const MAX_PENDING_FRAME_ACKS: usize = 512;
+pub const MAX_CONTROL_REPORT_BYTES: usize = 1_071;
+pub const MIN_CONTROL_REPORT_BYTES: usize = 4 + FRAME_ACK_PAYLOAD_LEN;
+const FRAME_ACK_RECORD_LEN: usize = 4 + FRAME_ACK_PAYLOAD_LEN;
 const STREAM_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_STREAM_PINGS: usize = 64;
 
@@ -88,12 +116,12 @@ struct StreamPingTracker {
 }
 
 #[derive(Default)]
-struct IceResponseTracker {
+pub(crate) struct IceResponseTracker {
     requests: VecDeque<([u8; 12], bool)>,
 }
 
 impl IceResponseTracker {
-    fn sent(&mut self, packet: &[u8]) {
+    pub(crate) fn sent(&mut self, packet: &[u8]) {
         if !looks_like_stun(packet) || packet[..2] != STUN_BINDING_REQUEST.to_be_bytes() {
             return;
         }
@@ -107,7 +135,7 @@ impl IceResponseTracker {
         self.requests.push_back((transaction_id, false));
     }
 
-    fn accept(&mut self, packet: &[u8], remote_password: &str) -> bool {
+    pub(crate) fn accept(&mut self, packet: &[u8], remote_password: &str) -> bool {
         if !looks_like_stun(packet)
             || packet[..2] != STUN_BINDING_SUCCESS_RESPONSE.to_be_bytes()
             || STUN_HEADER_LEN + usize::from(u16::from_be_bytes([packet[2], packet[3]]))
@@ -177,7 +205,6 @@ fn verbose_diagnostics_enabled() -> bool {
             .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
     })
 }
-const MAX_NACK_PACKET_COUNT: usize = 64;
 const MAX_NACK_FCI_ENTRIES: usize = MAX_NACK_PACKET_COUNT.div_ceil(17);
 // At 120 FPS several FEC blocks can arrive during a single retransmission round trip. Keep them
 // ordered instead of throwing away the incomplete head block when its successor arrives.
@@ -189,6 +216,7 @@ const NVST_FEC_RTP_HEADER_ALLOWANCE: usize = 16;
 const DEFAULT_NVST_VIDEO_PACKET_SIZE: usize = 1_280;
 const MIN_NVST_VIDEO_PACKET_SIZE: usize = 256;
 const MAX_NVST_VIDEO_PACKET_SIZE: usize = 65_519;
+const UDP_HEADER_BYTES: usize = 8;
 // Match the official client's bounded NACK/dejitter envelope: it keeps up to
 // 1,024 RTP packets available for late or retransmitted packets and permits a
 // 2,048-entry NACK queue. A 32-packet window is only a few milliseconds at
@@ -222,6 +250,8 @@ const STUN_MAGIC_COOKIE: u32 = 0x2112_a442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS_RESPONSE: u16 = 0x0101;
 const STUN_ATTR_USERNAME: u16 = 0x0006;
+#[cfg(test)]
+const STUN_ATTR_PRIORITY: u16 = 0x0024;
 const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_ATTR_FINGERPRINT: u16 = 0x8028;
@@ -388,8 +418,10 @@ struct ReceptionTiming {
     first_rtp_timestamp: u32,
     last_rtp_timestamp: u32,
     latest_rtp_timestamp: Option<u32>,
+    qos_packet_snapshot: Option<QosPacketSnapshot>,
     last_transit: i64,
     jitter: f64,
+    bandwidth: BandwidthEstimator,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,19 +438,197 @@ struct CompletedFrameFeedback {
     frame_number: u32,
     bytes: u32,
     accepted_at: Instant,
+    assembled_at: Option<Instant>,
+    packet_timing: Option<FramePacketTiming>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PendingNackRange {
-    first: u64,
-    last: u64,
+struct FramePacketTiming {
+    frame_number: u32,
+    first_at: Instant,
+    assembled: bool,
+}
+
+impl CompletedFrameFeedback {
+    fn command(&self, origin: Instant) -> super::nvst_control::NvstControlCommand {
+        let first_packet_time_ms = self.packet_timing.map(|timing| {
+            timing
+                .first_at
+                .saturating_duration_since(origin)
+                .as_secs_f64()
+                * 1_000.0
+        });
+        frame_ack(self.frame_number, first_packet_time_ms, self.bytes)
+    }
+}
+
+struct ControlReportBatch {
+    max_bytes: usize,
+    bytes: Vec<u8>,
+    queued_at: Option<Instant>,
+    frames: Vec<CompletedFrameFeedback>,
+    qos: Option<QosReport>,
+    last_qos_report: QosReport,
+    last_qos_send: Instant,
+    frame_acks_sent: u64,
+    qos_reports_sent: u64,
+    last_ack_frame: Option<u32>,
+}
+
+impl ControlReportBatch {
+    fn new(now: Instant, max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            bytes: Vec::with_capacity(max_bytes),
+            queued_at: None,
+            frames: Vec::with_capacity(max_bytes / FRAME_ACK_RECORD_LEN),
+            qos: None,
+            last_qos_report: QosReport::default(),
+            last_qos_send: now - QOS_REPORT_INTERVAL,
+            frame_acks_sent: 0,
+            qos_reports_sent: 0,
+            last_ack_frame: None,
+        }
+    }
+
+    fn fits(&self, record_len: usize) -> bool {
+        self.bytes.len().saturating_add(record_len) <= self.max_bytes
+    }
+
+    fn append(&mut self, record: &[u8], now: Instant) {
+        assert!(self.fits(record.len()));
+        self.queued_at.get_or_insert(now);
+        self.bytes.extend_from_slice(record);
+    }
+
+    fn append_ack(&mut self, frame: CompletedFrameFeedback, record: &[u8], now: Instant) {
+        self.append(record, now);
+        self.frames.push(frame);
+    }
+
+    fn append_qos(&mut self, report: QosReport, record: &[u8], now: Instant) {
+        self.append(record, now);
+        self.qos = Some(report);
+    }
+
+    fn flush_due(&self, now: Instant) -> bool {
+        self.qos.is_some()
+            || self.queued_at.is_some_and(|queued_at| {
+                now.saturating_duration_since(queued_at) >= QOS_REPORT_INTERVAL
+            })
+    }
+
+    fn flush(
+        &mut self,
+        now: Instant,
+        feedback: &NvstFeedbackState,
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        if self.bytes.is_empty() {
+            return true;
+        }
+        if !send(&self.bytes) {
+            return false;
+        }
+        for frame in self.frames.drain(..) {
+            feedback
+                .frame_stage_timings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_ack_queued(frame.assembled_at, frame.accepted_at, now);
+            self.frame_acks_sent = self.frame_acks_sent.saturating_add(1);
+            self.last_ack_frame = Some(frame.frame_number);
+        }
+        if let Some(report) = self.qos.take() {
+            self.last_qos_report = report;
+            self.last_qos_send = now;
+            self.qos_reports_sent = self.qos_reports_sent.saturating_add(1);
+        }
+        self.bytes.clear();
+        self.queued_at = None;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingNack {
     requested_at: Instant,
     last_sent_at: Option<Instant>,
     attempts: u8,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+enum VideoStartup {
+    #[default]
+    Immediate,
+    WaitingForPlay,
+    PlayComplete(Instant),
+}
+
+const RECENT_NETWORK_MAX_SAMPLE_GAP: Duration = Duration::from_secs(3);
+const RECENT_NETWORK_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetworkCounters {
+    ssrc: u32,
+    base: u32,
+    highest: u32,
+    received: u32,
+}
+
+#[derive(Debug, Default)]
+struct RecentNetworkMetrics {
+    previous: Option<(Instant, NetworkCounters)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StreamSocket {
+    Bundle,
+    Video,
+}
+
+impl RecentNetworkMetrics {
+    fn sample(&mut self, now: Instant, counters: NetworkCounters) -> Option<f64> {
+        if counters.ssrc == 0 || counters.base == u32::MAX || counters.highest < counters.base {
+            self.previous = None;
+            return None;
+        }
+        if let Some((sampled_at, previous)) = self.previous {
+            if now < sampled_at {
+                return None;
+            }
+            if counters.ssrc != previous.ssrc
+                || counters.base != previous.base
+                || counters.highest < previous.highest
+                || counters.received < previous.received
+            {
+                self.previous = Some((now, counters));
+                return None;
+            } else if counters.received == previous.received {
+                return None;
+            } else if now.duration_since(sampled_at) > RECENT_NETWORK_MAX_SAMPLE_GAP {
+                self.previous = Some((now, counters));
+                return None;
+            } else if now.duration_since(sampled_at) < RECENT_NETWORK_SAMPLE_INTERVAL {
+                return None;
+            }
+            let expected = counters.highest - previous.highest;
+            let received = counters.received - previous.received;
+            self.previous = Some((now, counters));
+            return (expected > 0).then(|| {
+                f64::from(expected.saturating_sub(received)) * 100.0 / f64::from(expected)
+            });
+        }
+        self.previous = Some((now, counters));
+        None
+    }
+}
+
 #[derive(Debug)]
 pub struct NvstFeedbackState {
+    pub(crate) idle_warning_active: AtomicBool,
+    frame_pacing_enabled: AtomicBool,
+    presentation: Mutex<Arc<crate::presentation_timing::PresentationTimingState>>,
     pub haptics: crate::NvstHaptics,
     /// Bound video stream SSRC (0 until the first packet is authenticated).
     video_ssrc: AtomicU32,
@@ -427,42 +637,202 @@ pub struct NvstFeedbackState {
     base_sequence: AtomicU32,
     received_packets: AtomicU32,
     report_prior: Mutex<(u32, u32)>,
+    recent_network_metrics: Mutex<RecentNetworkMetrics>,
+    bundle_receive_bytes: AtomicU64,
+    authenticated_transport_ready: AtomicBool,
+    video_receive_bytes: AtomicU64,
     reception_timing: Mutex<ReceptionTiming>,
     ice_ping: Mutex<Option<(Instant, Duration)>>,
     video_ping: Mutex<Option<(Instant, Duration)>>,
     bundle_ping: Mutex<Option<(Instant, Duration)>>,
     /// Remains set through send attempts until assembly receives a fresh keyframe.
     keyframe_needed: AtomicBool,
-    /// Missing extended RTP sequence ranges awaiting RFC 4585 generic NACK.
-    pending_nacks: Mutex<VecDeque<PendingNackRange>>,
-    completed_frames: AtomicU32,
+    pub(crate) frame_invalidation: FrameInvalidationFeedback,
+    pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
+    nack_overflows: AtomicU64,
+    last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
     pending_frame_acks: Mutex<VecDeque<CompletedFrameFeedback>>,
+    frame_packet_timings: Mutex<VecDeque<FramePacketTiming>>,
+    frame_stage_timings: Mutex<FrameStageTimingsAccumulator>,
+    video_startup: Mutex<VideoStartup>,
 }
 
 impl Default for NvstFeedbackState {
     fn default() -> Self {
         Self {
+            idle_warning_active: AtomicBool::new(false),
+            frame_pacing_enabled: AtomicBool::new(true),
+            presentation: Mutex::new(Arc::new(
+                crate::presentation_timing::PresentationTimingState::default(),
+            )),
             haptics: crate::NvstHaptics::default(),
             video_ssrc: AtomicU32::new(0),
             highest_sequence: AtomicU32::new(0),
             base_sequence: AtomicU32::new(u32::MAX),
             received_packets: AtomicU32::new(0),
             report_prior: Mutex::new((0, 0)),
+            recent_network_metrics: Mutex::new(RecentNetworkMetrics::default()),
+            bundle_receive_bytes: AtomicU64::new(0),
+            authenticated_transport_ready: AtomicBool::new(false),
+            video_receive_bytes: AtomicU64::new(0),
             reception_timing: Mutex::new(ReceptionTiming::default()),
             ice_ping: Mutex::new(None),
             video_ping: Mutex::new(None),
             bundle_ping: Mutex::new(None),
             keyframe_needed: AtomicBool::new(false),
-            pending_nacks: Mutex::new(VecDeque::new()),
-            completed_frames: AtomicU32::new(0),
+            frame_invalidation: FrameInvalidationFeedback::default(),
+            pending_nacks: Mutex::new(BTreeMap::new()),
+            nack_overflows: AtomicU64::new(0),
+            last_sender_frame: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             pending_frame_acks: Mutex::new(VecDeque::new()),
+            frame_packet_timings: Mutex::new(VecDeque::new()),
+            frame_stage_timings: Mutex::new(FrameStageTimingsAccumulator::default()),
+            video_startup: Mutex::new(VideoStartup::Immediate),
         }
     }
 }
 
 impl NvstFeedbackState {
+    pub fn bind_presentation(
+        &self,
+        presentation: Arc<crate::presentation_timing::PresentationTimingState>,
+    ) {
+        *self.presentation.lock().unwrap_or_else(|e| e.into_inner()) = presentation;
+    }
+
+    pub fn presentation(&self) -> Arc<crate::presentation_timing::PresentationTimingState> {
+        Arc::clone(&self.presentation.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn pacing_feedback_mode(&self) -> u32 {
+        u32::from(self.frame_pacing_enabled.load(Ordering::Acquire))
+    }
+
+    pub fn activate_presentation(
+        &self,
+        generation: u64,
+        fps: u32,
+        cloud_gsync: bool,
+        windows_pts: bool,
+    ) {
+        let presentation = self.presentation.lock().unwrap_or_else(|e| e.into_inner());
+        presentation.activate(
+            generation,
+            fps,
+            cloud_gsync,
+            self.pacing_feedback_mode(),
+            windows_pts,
+        );
+    }
+
+    fn receive_server_control(
+        &self,
+        bytes: &[u8],
+        diagnostics: &mut ServerControlDiagnostics,
+        events: &Sender<NvstReceiveEvent>,
+    ) -> bool {
+        for message in server_control_messages(bytes) {
+            match message {
+                Ok(ServerControlMessage::Timer(timer)) => {
+                    self.idle_warning_active
+                        .store(timer.active, Ordering::Release);
+                    let _ = events.send(NvstReceiveEvent::SessionTimer(timer));
+                }
+                Ok(ServerControlMessage::Termination { wire_code, extra }) => {
+                    self.idle_warning_active.store(false, Ordering::Release);
+                    let _ = events.send(NvstReceiveEvent::ServerTermination(
+                        NvstServerTermination::from_wire(wire_code, extra),
+                    ));
+                    return true;
+                }
+                Ok(ServerControlMessage::FramePacingMode { stream_index, mode }) => {
+                    if stream_index == 0 {
+                        self.frame_pacing_enabled
+                            .store(mode == FramePacingFeedbackMode::Interval, Ordering::Release);
+                        self.presentation().set_feedback_mode(u32::from(
+                            mode == FramePacingFeedbackMode::Interval,
+                        ));
+                    } else {
+                        diagnostics.invalid_stream = diagnostics.invalid_stream.saturating_add(1);
+                    }
+                }
+                Ok(ServerControlMessage::Unhandled) => {}
+                Ok(ServerControlMessage::Unknown(code)) => {
+                    diagnostics.unknown = diagnostics.unknown.saturating_add(1);
+                    diagnostics.last_unknown = Some(code);
+                }
+                Err(_) => diagnostics.malformed = diagnostics.malformed.saturating_add(1),
+            }
+        }
+        false
+    }
+
+    pub fn authenticated_transport_ready(&self) -> bool {
+        self.authenticated_transport_ready.load(Ordering::Acquire)
+            || self.socket_receive_bytes() > 0
+    }
+
+    fn wait_for_play(&self) {
+        *self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = VideoStartup::WaitingForPlay;
+    }
+
+    fn complete_play(&self, now: Instant) {
+        let mut startup = self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*startup, VideoStartup::WaitingForPlay) {
+            *startup = VideoStartup::PlayComplete(now);
+        }
+    }
+
+    fn video_timeout_origin(&self, default: Instant) -> Option<Instant> {
+        match *self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            VideoStartup::Immediate => Some(default),
+            VideoStartup::WaitingForPlay => None,
+            VideoStartup::PlayComplete(at) => Some(at.max(default)),
+        }
+    }
+
+    fn record_socket_receive(
+        &self,
+        socket: StreamSocket,
+        peer_matches: bool,
+        authenticated: bool,
+        length: usize,
+    ) {
+        if !peer_matches || !authenticated {
+            return;
+        }
+        let counter = match socket {
+            StreamSocket::Bundle => &self.bundle_receive_bytes,
+            StreamSocket::Video => &self.video_receive_bytes,
+        };
+        let mut bytes = counter.load(Ordering::Relaxed);
+        loop {
+            let next = bytes.saturating_add(length as u64);
+            match counter.compare_exchange_weak(bytes, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => bytes = current,
+            }
+        }
+    }
+
+    pub fn socket_receive_bytes(&self) -> u64 {
+        self.bundle_receive_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.video_receive_bytes.load(Ordering::Relaxed))
+    }
+
     fn update_ice_ping(
         &self,
         pair: Option<&CandidatePairStats>,
@@ -496,6 +866,10 @@ impl NvstFeedbackState {
     }
 
     pub fn ping_ms(&self, now: Instant) -> Option<f64> {
+        self.ping(now).map(|elapsed| elapsed.as_secs_f64() * 1000.0)
+    }
+
+    fn ping(&self, now: Instant) -> Option<Duration> {
         [&self.ice_ping, &self.video_ping, &self.bundle_ping]
             .into_iter()
             .find_map(|sample| {
@@ -505,11 +879,23 @@ impl NvstFeedbackState {
                     .filter(|(received, _)| {
                         now.saturating_duration_since(*received) < STREAM_PING_TIMEOUT
                     })
-                    .map(|(_, elapsed)| elapsed.as_secs_f64() * 1000.0)
+                    .map(|(_, elapsed)| elapsed)
             })
     }
 
+    #[cfg(test)]
     fn publish_stream(&self, ssrc: u32, highest_sequence: u32, rtp_timestamp: u32, now: Instant) {
+        self.publish_stream_packet(ssrc, highest_sequence, rtp_timestamp, now, None);
+    }
+
+    fn publish_stream_packet(
+        &self,
+        ssrc: u32,
+        highest_sequence: u32,
+        rtp_timestamp: u32,
+        now: Instant,
+        video: Option<(u32, u32, usize, bool, bool, bool)>,
+    ) {
         self.video_ssrc.store(ssrc, Ordering::Release);
         let _ = self.base_sequence.compare_exchange(
             u32::MAX,
@@ -525,6 +911,46 @@ impl NvstFeedbackState {
             .reception_timing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if timing
+            .qos_packet_snapshot
+            .is_some_and(|previous| previous.ssrc != ssrc)
+        {
+            timing.bandwidth = BandwidthEstimator::default();
+            timing.first_arrival = None;
+            timing.latest_rtp_timestamp = None;
+            timing.jitter = 0.0;
+            timing.last_transit = 0;
+        }
+        if let Some((frame_number, sequence, bytes, started, ended, parity)) = video {
+            if parity {
+                timing.bandwidth.observe_parity(frame_number, sequence);
+            } else {
+                timing.bandwidth.observe(PacketBandwidthSample {
+                    frame_number,
+                    sequence,
+                    timestamp: rtp_timestamp,
+                    bytes,
+                    started,
+                    ended,
+                    received_at: now,
+                });
+            }
+        }
+        timing.qos_packet_snapshot = Some(match timing.qos_packet_snapshot {
+            Some(previous) if previous.ssrc == ssrc && previous.received < u32::MAX => {
+                QosPacketSnapshot {
+                    highest: previous.highest.max(highest_sequence),
+                    received: previous.received + 1,
+                    ..previous
+                }
+            }
+            _ => QosPacketSnapshot {
+                ssrc,
+                base: highest_sequence,
+                highest: highest_sequence,
+                received: 1,
+            },
+        });
         if timing
             .latest_rtp_timestamp
             .is_none_or(|latest| rtp_timestamp.wrapping_sub(latest) as i32 > 0)
@@ -564,31 +990,27 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(queued) = pending.iter_mut().find(|queued| {
-            first_missing_index <= queued.last.saturating_add(1)
-                && last_missing_index.saturating_add(1) >= queued.first
-        }) {
-            let first = queued.first.min(first_missing_index);
-            let last = queued.last.max(last_missing_index);
-            if first != queued.first || last != queued.last {
-                queued.first = first;
-                queued.last = last;
-                queued.requested_at = now;
-                queued.last_sent_at = None;
-                queued.attempts = 0;
-            }
-            return;
-        }
-        if pending.len() == MAX_PENDING_NACK_RANGES {
-            pending.pop_front();
-        }
-        pending.push_back(PendingNackRange {
-            first: first_missing_index,
-            last: last_missing_index,
-            requested_at: now,
-            last_sent_at: None,
-            attempts: 0,
+        pending.retain(|_, packet| {
+            now.saturating_duration_since(packet.requested_at) < NACK_TRACKING_TIMEOUT
         });
+        for index in first_missing_index..=last_missing_index {
+            if pending.contains_key(&index) {
+                continue;
+            }
+            if pending.len() == MAX_PENDING_NACK_PACKETS {
+                self.nack_overflows.fetch_add(1, Ordering::Relaxed);
+                self.request_keyframe();
+                break;
+            }
+            pending.insert(
+                index,
+                PendingNack {
+                    requested_at: now,
+                    last_sent_at: None,
+                    attempts: 0,
+                },
+            );
+        }
     }
 
     fn resolve_nack(&self, received_index: u64) -> bool {
@@ -596,36 +1018,14 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut updated = VecDeque::with_capacity(pending.len().saturating_add(1));
-        let mut resolved = false;
-        while let Some(range) = pending.pop_front() {
-            if received_index < range.first || received_index > range.last {
-                updated.push_back(range);
-                continue;
-            }
-            // A naturally reordered packet can fill the gap before feedback
-            // leaves the client. Remove it either way, but count it as a NACK
-            // recovery only after at least one request was actually sent.
-            resolved |= range.last_sent_at.is_some();
-            if range.first < received_index {
-                updated.push_back(PendingNackRange {
-                    last: received_index - 1,
-                    ..range
-                });
-            }
-            if received_index < range.last {
-                updated.push_back(PendingNackRange {
-                    first: received_index + 1,
-                    ..range
-                });
-            }
-        }
-        *pending = updated;
-        resolved
+        pending
+            .remove(&received_index)
+            .is_some_and(|packet| packet.last_sent_at.is_some())
     }
 
     fn publish_completed_frame(&self, frame: &EncodedVideoAccessUnit) {
-        self.completed_frames.fetch_add(1, Ordering::AcqRel);
+        self.last_sender_frame
+            .store(frame.frame_index, Ordering::Release);
         self.completed_frame_bytes.fetch_add(
             u64::try_from(frame.bytes.len()).unwrap_or(u64::MAX),
             Ordering::AcqRel,
@@ -643,7 +1043,79 @@ impl NvstFeedbackState {
         }
     }
 
+    pub fn publish_assembled_frame(&self, frame_number: u32, assembled_at: Instant) {
+        self.frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_assembly(frame_number, assembled_at);
+    }
+
+    fn record_frame_packet(&self, frame_number: u32, received_at: Instant) {
+        let mut timings = self
+            .frame_packet_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(timing) = timings
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.frame_number == frame_number)
+        {
+            if !timing.assembled {
+                timing.first_at = timing.first_at.min(received_at);
+            }
+            return;
+        }
+        if timings.len() == MAX_PENDING_FRAME_ACKS {
+            timings.pop_front();
+        }
+        timings.push_back(FramePacketTiming {
+            frame_number,
+            first_at: received_at,
+            assembled: false,
+        });
+    }
+
+    fn complete_frame_packets(&self, frame_number: u32) {
+        let mut timings = self
+            .frame_packet_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(timing) = timings
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.frame_number == frame_number)
+        {
+            timing.assembled = true;
+        }
+    }
+
+    pub fn retire_undelivered_frame(&self, frame_number: u32) {
+        self.frame_packet_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| entry.frame_number != frame_number);
+        self.frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire_undelivered(frame_number);
+    }
+
     pub fn publish_accepted_frame(&self, frame_number: u32, bytes: u32, accepted_at: Instant) {
+        let packet_timing = {
+            let mut timings = self
+                .frame_packet_timings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            timings
+                .iter()
+                .position(|entry| entry.frame_number == frame_number && entry.assembled)
+                .and_then(|position| timings.remove(position))
+        };
+        let assembled_at = self
+            .frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_admission(frame_number, accepted_at);
         let mut pending = self
             .pending_frame_acks
             .lock()
@@ -655,7 +1127,34 @@ impl NvstFeedbackState {
             frame_number,
             bytes,
             accepted_at,
+            assembled_at,
+            packet_timing,
         });
+    }
+
+    pub fn last_assembled_frame_at(&self) -> Option<Instant> {
+        self.frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_assembled_at()
+    }
+
+    pub fn frame_stage_timings(&self) -> crate::FrameStageTimings {
+        self.frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+    }
+
+    pub fn reset_frame_stage_epoch(&self) {
+        self.frame_stage_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset_epoch(Instant::now());
+        self.reception_timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bandwidth = BandwidthEstimator::default();
     }
 
     fn take_completed_frame(&self) -> Option<CompletedFrameFeedback> {
@@ -665,27 +1164,53 @@ impl NvstFeedbackState {
             .pop_front()
     }
 
-    fn completed_frame_snapshot(&self) -> (u32, u32, u32) {
+    fn completed_frame_snapshot(&self) -> (u32, u32) {
         (
-            self.completed_frames.load(Ordering::Acquire),
+            self.last_sender_frame.load(Ordering::Acquire),
             self.completed_frame_bytes.load(Ordering::Acquire) as u32,
-            self.reception_timing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .latest_rtp_timestamp
-                .unwrap_or(0),
         )
     }
 
-    fn qos_report(&self, previous: &QosReport, warmed_up: bool) -> QosReport {
-        let (frames_received, bytes_received, rtp_timestamp) = self.completed_frame_snapshot();
+    #[cfg(test)]
+    fn qos_report(&self, previous: &QosReport, elapsed: Duration) -> QosReport {
+        self.qos_report_at(previous, elapsed, Instant::now())
+    }
+
+    fn qos_report_at(&self, previous: &QosReport, elapsed: Duration, now: Instant) -> QosReport {
+        let (sender_frame_number, bytes_received) = self.completed_frame_snapshot();
+        let timing = self
+            .reception_timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let packet_snapshot = timing.qos_packet_snapshot;
+        let bandwidth = timing.bandwidth.report(now);
+        drop(timing);
+        let loss_per_ten_thousand = previous
+            .packet_snapshot
+            .zip(packet_snapshot)
+            .filter(|(prior, current)| {
+                prior.ssrc == current.ssrc
+                    && prior.base == current.base
+                    && current.highest >= prior.highest
+                    && current.received >= prior.received
+            })
+            .map_or(0, |(prior, current)| {
+                let expected = current.highest - prior.highest;
+                let received = current.received - prior.received;
+                if expected == 0 {
+                    return 0;
+                }
+                ((u64::from(expected.saturating_sub(received)) * 10_000) / u64::from(expected))
+                    as u16
+            });
         QosReport {
             sequence: previous.sequence.wrapping_add(1),
-            frames_received,
+            sender_frame_number,
             bytes_received,
-            rtp_timestamp,
-            previous_bytes_received: previous.bytes_received,
-            warmed_up,
+            loss_per_ten_thousand,
+            client_time_90khz: elapsed.as_millis().wrapping_mul(90) as u32,
+            packet_snapshot,
+            bandwidth,
         }
     }
 
@@ -707,6 +1232,31 @@ impl NvstFeedbackState {
             .saturating_add(1);
         let loss = f64::from(report.cumulative_lost.max(0)) * 100.0 / f64::from(expected.max(1));
         Some((f64::from(report.jitter) / 90.0, loss.clamp(0.0, 100.0)))
+    }
+
+    pub fn recent_network_metrics(&self, now: Instant) -> Option<(f64, f64)> {
+        let mut recent = self
+            .recent_network_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_counters = || NetworkCounters {
+            ssrc: self.video_ssrc.load(Ordering::Acquire),
+            base: self.base_sequence.load(Ordering::Acquire),
+            highest: self.highest_sequence.load(Ordering::Acquire),
+            received: self.received_packets.load(Ordering::Acquire),
+        };
+        let counters = read_counters();
+        if counters != read_counters() {
+            return None;
+        }
+        let loss = recent.sample(now, counters)?;
+        let jitter = self
+            .reception_timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jitter
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
+        Some((f64::from(jitter) / 90.0, loss))
     }
 
     fn report_snapshot(&self, update_interval: bool) -> Option<RtcpReportBlock> {
@@ -766,51 +1316,65 @@ impl NvstFeedbackState {
         control_open: bool,
     ) -> (bool, bool) {
         if !self.keyframe_request_pending()
-            || now.saturating_duration_since(last_attempt) < KEYFRAME_REQUEST_COOLDOWN
+            || now.saturating_duration_since(last_attempt) < IDR_RETRY_INTERVAL
         {
             return (false, false);
         }
         (rtcp_open && self.stream_snapshot().is_some(), control_open)
     }
 
-    fn take_nack(&self, now: Instant) -> Option<(u64, u64)> {
+    fn take_nack(&self, now: Instant, retry_rtt: Option<Duration>) -> Option<(u64, u64)> {
+        let (retry_interval, max_attempts) =
+            retry_rtt.map_or((NACK_RETRY_INTERVAL, MAX_NACK_ATTEMPTS), |rtt| {
+                let attempts = if rtt.is_zero() {
+                    MAX_NACK_ATTEMPTS
+                } else {
+                    (NACK_TRACKING_TIMEOUT.as_nanos() / rtt.as_nanos())
+                        .clamp(1, u128::from(MAX_NACK_ATTEMPTS)) as u8
+                };
+                (rtt.saturating_add(NACK_RETRY_INTERVAL), attempts)
+            });
         let mut pending = self
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.retain(|range| {
-            now.saturating_duration_since(range.requested_at) < NACK_TRACKING_TIMEOUT
+        pending.retain(|_, packet| {
+            now.saturating_duration_since(packet.requested_at) < NACK_TRACKING_TIMEOUT
         });
-        let index = pending.iter().position(|range| {
-            range.attempts < MAX_NACK_ATTEMPTS
-                && range.last_sent_at.is_none_or(|last_sent| {
-                    now.saturating_duration_since(last_sent) >= NACK_RETRY_INTERVAL
+        let eligible = |packet: &PendingNack| {
+            packet.attempts < max_attempts
+                && packet.last_sent_at.is_none_or(|last_sent| {
+                    now.saturating_duration_since(last_sent) >= retry_interval
                 })
-        })?;
-        let mut range = pending.remove(index)?;
-        let send_last = range.last.min(
-            range
-                .first
-                .saturating_add((MAX_NACK_PACKET_COUNT.saturating_sub(1)) as u64),
-        );
-        if send_last < range.last {
-            pending.insert(
-                index,
-                PendingNackRange {
-                    first: send_last + 1,
-                    last: range.last,
-                    requested_at: range.requested_at,
-                    last_sent_at: None,
-                    attempts: 0,
-                },
-            );
-            range.last = send_last;
+        };
+        // A gap not requested yet goes before retries, which could otherwise fill every tick.
+        let anchor = *pending
+            .iter()
+            .filter(|(_, packet)| eligible(packet))
+            .min_by_key(|(_, packet)| packet.last_sent_at.is_some())?
+            .0;
+        // Retries due just before it still travel in the same report.
+        let mut first = anchor;
+        for (&index, packet) in pending
+            .range(..anchor)
+            .rev()
+            .take(MAX_NACK_PACKET_COUNT - 1)
+        {
+            if index + 1 != first || !eligible(packet) {
+                break;
+            }
+            first = index;
         }
-        range.last_sent_at = Some(now);
-        range.attempts = range.attempts.saturating_add(1);
-        let result = (range.first, range.last);
-        pending.insert(index, range);
-        Some(result)
+        let mut last = first;
+        for (&index, packet) in pending.range_mut(first..).take(MAX_NACK_PACKET_COUNT) {
+            if index > last.saturating_add(1) || !eligible(packet) {
+                break;
+            }
+            packet.last_sent_at = Some(now);
+            packet.attempts = packet.attempts.saturating_add(1);
+            last = index;
+        }
+        Some((first, last))
     }
 
     fn mark_nack_send_failed(&self, first: u64, last: u64) {
@@ -818,12 +1382,9 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(range) = pending
-            .iter_mut()
-            .find(|range| range.first == first && range.last == last)
-        {
-            range.last_sent_at = None;
-            range.attempts = range.attempts.saturating_sub(1);
+        for (_, packet) in pending.range_mut(first..=last) {
+            packet.last_sent_at = None;
+            packet.attempts = packet.attempts.saturating_sub(1);
         }
     }
 
@@ -832,6 +1393,15 @@ impl NvstFeedbackState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Drops the requests the reorder queue gave up on; later gaps keep their attempts.
+    fn forget_nacks_through(&self, last_abandoned_index: u64) {
+        let mut pending = self
+            .pending_nacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = pending.split_off(&last_abandoned_index.saturating_add(1));
     }
 }
 
@@ -844,6 +1414,7 @@ pub type SharedNvstFeedback = Arc<NvstFeedbackState>;
 /// `AEAD_AES_256_GCM`; every SRTP profile requires an explicit `srtpSaltHex`.
 #[derive(Clone)]
 pub struct NvstVideoConfig {
+    pub recovery_policy: crate::NvstRecoveryPolicy,
     client_udp_port: u16,
     video_peer: SocketAddr,
     video_peer_port_end: Option<u16>,
@@ -851,15 +1422,24 @@ pub struct NvstVideoConfig {
     srtp: NvstSrtpMaterial,
     ping_payload: Vec<u8>,
     ping_version: Option<u8>,
+    bundle_natt_remote_username: Option<String>,
     stun_credentials: Option<NvstStunCredentials>,
     remote_dtls_fingerprint: Option<String>,
     /// The peer assigned RTCP feedback to the `rtcp1` SCTP data channel. When true, the
     /// dedicated Mjolnir socket must not send a second raw SRTCP Receiver Report.
     rtcp_on_sctp: bool,
+    qos_timings_v5: bool,
+    frame_pacing_feedback: bool,
+    presentation_estimator: Option<crate::presentation_timing::PresentationEstimatorConfig>,
+    max_control_report_bytes: usize,
+    hid_device_mask: u32,
     /// Dedicated NATT-only video (Mjolnir) socket port in the official two-socket
     /// cloud model. When set, video RTP/SRTP arrives on this socket while the
     /// ICE/DTLS bundle socket only carries control/audio keepalive traffic.
     mjolnir_udp_port: Option<u16>,
+    /// GFN unified-socket mode: Mjolnir video SRTP shares the ICE/DTLS bundle socket
+    /// instead of a dedicated video socket, so the bundle demuxes raw video RTP.
+    unified_socket: bool,
     codec: NvstVideoCodec,
     audio_track: Option<NvstAudioTrack>,
     microphone_available: bool,
@@ -869,7 +1449,6 @@ pub struct NvstVideoConfig {
     max_access_unit_bytes: usize,
     timeout: Duration,
     startup_timeout: Duration,
-    frame_time_us: u32,
     /// Negotiated `x-nv-video[0].packetSize`; FEC shards are this plus 16 RTP bytes.
     video_packet_size: usize,
     /// Feedback plane shared with the ICE/DTLS bundle (cloned configs share it).
@@ -887,13 +1466,25 @@ impl fmt::Debug for NvstVideoConfig {
             .field("srtp", &self.srtp)
             .field("ping_payload_len", &self.ping_payload.len())
             .field("ping_version", &self.ping_version)
+            .field(
+                "bundle_natt_remote_username",
+                &self
+                    .bundle_natt_remote_username
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
             .field("stun_credentials", &self.stun_credentials)
             .field(
                 "remote_dtls_fingerprint_bytes",
                 &self.remote_dtls_fingerprint.as_ref().map(String::len),
             )
             .field("rtcp_on_sctp", &self.rtcp_on_sctp)
+            .field("qos_timings_v5", &self.qos_timings_v5)
+            .field("frame_pacing_feedback", &self.frame_pacing_feedback)
+            .field("max_control_report_bytes", &self.max_control_report_bytes)
+            .field("hid_device_mask", &self.hid_device_mask)
             .field("mjolnir_udp_port", &self.mjolnir_udp_port)
+            .field("unified_socket", &self.unified_socket)
             .field("codec", &self.codec)
             .field("audio_track", &self.audio_track)
             .field("expected_payload_type", &self.expected_payload_type)
@@ -902,7 +1493,6 @@ impl fmt::Debug for NvstVideoConfig {
             .field("max_access_unit_bytes", &self.max_access_unit_bytes)
             .field("timeout", &self.timeout)
             .field("startup_timeout", &self.startup_timeout)
-            .field("frame_time_us", &self.frame_time_us)
             .field("video_packet_size", &self.video_packet_size)
             .finish()
     }
@@ -1136,24 +1726,69 @@ impl NvstVideoConfig {
             });
         }
         let ping_version = optional_u8(object, "pingVersion")?;
+        let bundle_natt_remote_username = optional_string(object, "bundleNattRemoteUsername")?
+            .map(|value| {
+                if value.is_empty()
+                    || value.len() > MAX_ICE_CREDENTIAL_BYTES
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() && byte != b':')
+                    || ping_version != Some(6)
+                {
+                    return Err(NvstConfigError::OutOfRange {
+                        field: "bundleNattRemoteUsername",
+                    });
+                }
+                Ok(value.to_owned())
+            })
+            .transpose()?;
         let remote_dtls_fingerprint =
             optional_string(object, "remoteDtlsFingerprint")?.map(str::to_owned);
-        let rtcp_on_sctp = match object.get("rtcpOnSctp") {
-            Some(Value::Bool(value)) => *value,
+        let rtcp_on_sctp = optional_bool(object, "rtcpOnSctp")?.unwrap_or(false);
+        let feedback_version = optional_u8(object, "qosFeedbackVersion")?;
+        let timings_version = optional_u8(object, "qosTimingsVersion")?;
+        let blob_version = optional_u8(object, "qosBlobStatsVersion")?;
+        for (field, version, minimum) in [
+            ("qosFeedbackVersion", feedback_version, 7),
+            ("qosTimingsVersion", timings_version, 5),
+            ("qosBlobStatsVersion", blob_version, 9),
+        ] {
+            if version.is_some_and(|version| version < minimum) {
+                return Err(NvstConfigError::OutOfRange { field });
+            }
+        }
+        let qos_timings_v5 = timings_version.is_some() && blob_version.is_some();
+        let frame_pacing_feedback = match optional_u8(object, "framePacingFeedbackMode")? {
+            Some(0) => false,
+            Some(1) => true,
             Some(_) => {
-                return Err(NvstConfigError::InvalidFieldType {
-                    field: "rtcpOnSctp",
-                    expected: "boolean",
+                return Err(NvstConfigError::OutOfRange {
+                    field: "framePacingFeedbackMode",
                 });
             }
-            None => false,
+            None => !qos_timings_v5,
         };
+        let max_control_report_bytes =
+            optional_usize(object, "maxQosMessagesSize")?.unwrap_or(MAX_CONTROL_REPORT_BYTES);
+        if max_control_report_bytes < MIN_CONTROL_REPORT_BYTES {
+            return Err(NvstConfigError::OutOfRange {
+                field: "maxQosMessagesSize",
+            });
+        }
+        let max_control_report_bytes = max_control_report_bytes.min(MAX_CONTROL_REPORT_BYTES);
         let mjolnir_udp_port = optional_u16(object, "mjolnirUdpPort")?;
         if mjolnir_udp_port == Some(0) {
             return Err(NvstConfigError::OutOfRange {
                 field: "mjolnirUdpPort",
             });
         }
+        let unified_socket = optional_bool(object, "unifiedSocket")?.unwrap_or(false);
+        if unified_socket && mjolnir_udp_port.is_some() {
+            return Err(NvstConfigError::OutOfRange {
+                field: "unifiedSocket",
+            });
+        }
+        let hid_device_mask = optional_u32(object, "hidDeviceMask")?.unwrap_or(0);
         let stun_credentials = if ping_version == Some(6) || remote_dtls_fingerprint.is_some() {
             Some(NvstStunCredentials {
                 local_username_fragment: required_ice_credential(
@@ -1215,6 +1850,15 @@ impl NvstVideoConfig {
             && remote_dtls_fingerprint.is_some()
             && stun_credentials.is_some();
         Ok(Self {
+            recovery_policy: object
+                .get("recoveryPolicy")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| NvstConfigError::InvalidFieldType {
+                    field: "recoveryPolicy",
+                    expected: "a recovery policy object",
+                })?
+                .unwrap_or_default(),
             client_udp_port,
             video_peer: SocketAddr::new(peer_ip, video_peer_port),
             video_peer_port_end,
@@ -1222,10 +1866,19 @@ impl NvstVideoConfig {
             srtp,
             ping_payload,
             ping_version,
+            bundle_natt_remote_username,
             stun_credentials,
             remote_dtls_fingerprint,
             rtcp_on_sctp,
+            qos_timings_v5,
+            frame_pacing_feedback,
+            presentation_estimator: object
+                .get("presentationEstimator")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            max_control_report_bytes,
             mjolnir_udp_port,
+            unified_socket,
+            hid_device_mask,
             codec,
             audio_track,
             microphone_available,
@@ -1235,9 +1888,11 @@ impl NvstVideoConfig {
             max_access_unit_bytes,
             timeout,
             startup_timeout,
-            frame_time_us: DEFAULT_FRAME_TIME_US,
             video_packet_size,
-            feedback: Arc::new(NvstFeedbackState::default()),
+            feedback: Arc::new(NvstFeedbackState {
+                frame_pacing_enabled: AtomicBool::new(frame_pacing_feedback),
+                ..NvstFeedbackState::default()
+            }),
         })
     }
 
@@ -1248,6 +1903,14 @@ impl NvstVideoConfig {
     /// Shared feedback plane (RTCP-over-SCTP state) for this session.
     pub fn feedback(&self) -> SharedNvstFeedback {
         self.feedback.clone()
+    }
+
+    pub fn bind_presentation(
+        &self,
+        presentation: Arc<crate::presentation_timing::PresentationTimingState>,
+    ) {
+        presentation.configure_estimator(self.presentation_estimator.clone());
+        self.feedback.bind_presentation(presentation);
     }
 
     pub fn video_peer(&self) -> SocketAddr {
@@ -1294,8 +1957,18 @@ impl NvstVideoConfig {
         self.rtcp_on_sctp
     }
 
+    pub fn hid_device_mask(&self) -> u32 {
+        self.hid_device_mask
+    }
+
     pub fn mjolnir_udp_port(&self) -> Option<u16> {
         self.mjolnir_udp_port
+    }
+
+    /// Unified-socket video is still Mjolnir video: it recovers through the private
+    /// NACK-v2 and control IDR dialect, not bundle RTCP Generic NACK/PLI.
+    fn carries_mjolnir_video(&self) -> bool {
+        self.mjolnir_udp_port.is_some() || self.unified_socket
     }
 }
 
@@ -1441,6 +2114,20 @@ fn optional_u64(
     }
 }
 
+fn optional_bool(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<Option<bool>, NvstConfigError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(NvstConfigError::InvalidFieldType {
+            field,
+            expected: "boolean",
+        }),
+    }
+}
+
 fn optional_u16(
     object: &serde_json::Map<String, Value>,
     field: &'static str,
@@ -1545,6 +2232,9 @@ pub struct EncodedVideoAccessUnit {
     pub timestamp: u32,
     pub frame_index: u32,
     pub first_stream_packet_index: u32,
+    /// GameStream frame-header frame type; `None` when the stream carries no frame header.
+    pub frame_type: Option<NvstFrameType>,
+    pub sender_timing: Option<SenderFrameTiming>,
     pub keyframe: bool,
     pub contiguous: bool,
     pub bytes: Vec<u8>,
@@ -1555,7 +2245,87 @@ pub enum NvstReceiverState {
     Running,
     Paused,
     RecoveryRequired,
-    Stopped,
+    Stopped(NvstStopCause),
+}
+
+/// Why a receiver worker stopped. Carries only operation names and OS error codes, never
+/// endpoints or payloads, so it can reach diagnostics and the reported error message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvstStopCause {
+    Requested,
+    ControllerClosed,
+    UpstreamGateClosed,
+    MediaConsumerClosed,
+    InputDeliveryFailed,
+    HidOutputBlocked,
+    RandomnessUnavailable,
+    Socket {
+        operation: &'static str,
+        kind: std::io::ErrorKind,
+        os_code: Option<i32>,
+    },
+    WebRtc {
+        operation: &'static str,
+        error: &'static str,
+    },
+}
+
+impl NvstStopCause {
+    fn socket(operation: &'static str, error: &std::io::Error) -> Self {
+        Self::Socket {
+            operation,
+            kind: error.kind(),
+            os_code: error.raw_os_error(),
+        }
+    }
+
+    fn webrtc(operation: &'static str, error: &RtcError) -> Self {
+        let error = match error {
+            RtcError::RemoteSdp(_) | RtcError::Sdp(_) => "sdp",
+            RtcError::Rtp(_) | RtcError::Packet(..) => "rtp",
+            RtcError::Io(_) => "io",
+            RtcError::Dtls(_) => "dtls",
+            RtcError::Net(_) => "net",
+            RtcError::Ice(_) => "ice",
+            RtcError::Sctp(_) => "sctp",
+            _ => "other",
+        };
+        Self::WebRtc { operation, error }
+    }
+}
+
+impl std::fmt::Display for NvstStopCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Requested => formatter.write_str("cause=requested"),
+            Self::ControllerClosed => formatter.write_str("cause=controller-closed"),
+            Self::UpstreamGateClosed => formatter.write_str("cause=upstream-gate-closed"),
+            Self::MediaConsumerClosed => formatter.write_str("cause=media-consumer-closed"),
+            Self::InputDeliveryFailed => formatter.write_str("cause=input-delivery-failed"),
+            Self::HidOutputBlocked => formatter.write_str("cause=hid-output-blocked"),
+            Self::RandomnessUnavailable => formatter.write_str("cause=randomness-unavailable"),
+            Self::Socket {
+                operation,
+                kind,
+                os_code,
+            } => {
+                write!(
+                    formatter,
+                    "cause=socket operation={operation} kind={kind:?}"
+                )?;
+                match os_code {
+                    Some(code) => write!(formatter, " os_code={code}"),
+                    None => formatter.write_str(" os_code=none"),
+                }
+            }
+            Self::WebRtc { operation, error } => {
+                write!(
+                    formatter,
+                    "cause=webrtc operation={operation} error={error}"
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1587,6 +2357,7 @@ pub enum NvstDropReason {
     Unsupported(NvstUnsupportedFeature),
     AwaitingStartOfFrame,
     FrameDiscontinuity,
+    MalformedFrameHeader,
     MissingAnnexBStartCode,
     InvalidLastPacketPayloadLength {
         reported: usize,
@@ -1621,6 +2392,10 @@ pub enum NvstRecovery {
     Timeout {
         idle_for: Duration,
     },
+    FrameProgress {
+        idle_for: Duration,
+        last_assembled_frame_index: Option<u32>,
+    },
 }
 
 /// All receive decisions are explicit so callers can collect operational metrics without
@@ -1630,13 +2405,90 @@ pub enum NvstReceiveEvent {
     Frame(EncodedVideoAccessUnit),
     TransportReady(&'static str),
     InputReady(u16),
-    InputUnavailable(String),
+    InputUnavailable(&'static str),
+    UserInput,
+    TextRejected(&'static str),
+    SessionTimer(NvstSessionTimer),
+    ServerTermination(NvstServerTermination),
     MicrophoneError(String),
     Cursor(Vec<u8>),
     CursorCapture(bool),
     Dropped(NvstDropReason),
     RecoveryNeeded(NvstRecovery),
+    FrameProgressStall {
+        idle_for: Duration,
+        last_assembled_frame_index: Option<u32>,
+        recovery_required: bool,
+    },
+    FrameProgressResumed,
     Lifecycle(NvstReceiverState),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvstFrameProgressPolicy {
+    pub stall: Duration,
+    pub keyframe_grace: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NvstFrameProgressStage {
+    #[default]
+    Tracking,
+    KeyframePending,
+    RecoveryRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvstFrameProgress {
+    pub authenticated_packets: u64,
+    pub last_authenticated_packet: Option<Instant>,
+    pub assembled_frames_total: u64,
+    pub last_assembled_frame_index: Option<u32>,
+    pub last_assembled_at: Option<Instant>,
+    pub stage: NvstFrameProgressStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvstFrameProgressEvent {
+    KeyframeRequested {
+        idle_for: Duration,
+        last_assembled_frame_index: Option<u32>,
+    },
+    RecoveryNeeded {
+        idle_for: Duration,
+        last_assembled_frame_index: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameProgressWatchdog {
+    first_authenticated_at: Option<Instant>,
+    first_keyframe_assembled: bool,
+    last_assembled_frame_index: Option<u32>,
+    stage: NvstFrameProgressStage,
+    keyframe_requested_at: Option<Instant>,
+}
+
+impl FrameProgressWatchdog {
+    fn authenticated(&mut self, now: Instant) {
+        self.first_authenticated_at.get_or_insert(now);
+    }
+
+    fn assembled(&mut self, frame_index: u32, keyframe: bool) -> bool {
+        self.last_assembled_frame_index = Some(frame_index);
+        if !self.first_keyframe_assembled && !keyframe {
+            return false;
+        }
+        self.first_keyframe_assembled = true;
+        let closed_episode = self.stage != NvstFrameProgressStage::Tracking;
+        self.stage = NvstFrameProgressStage::Tracking;
+        self.keyframe_requested_at = None;
+        closed_episode
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2245,6 +3097,77 @@ fn build_rtcp_nack(
     packet
 }
 
+fn send_pending_nack(
+    feedback: &NvstFeedbackState,
+    now: Instant,
+    rtc: &mut Rtc,
+    channels: NvstInputChannels,
+    mjolnir: bool,
+    sender_ssrc: u32,
+    media_ssrc: u32,
+) -> bool {
+    let Some(channel) = (if mjolnir {
+        Some(channels.control_partial)
+    } else {
+        channels.rtcp
+    }) else {
+        return false;
+    };
+    if rtc.channel(channel).is_none() {
+        return false;
+    }
+    let retry_rtt = mjolnir.then(|| feedback.ping(now).unwrap_or(DEFAULT_NACK_RTT));
+    let Some((first, last)) = feedback.take_nack(now, retry_rtt) else {
+        return false;
+    };
+    let admitted = if mjolnir {
+        let missing: Vec<u16> = (first..=last).map(|index| index as u16).collect();
+        nack_v2(0, &missing)
+            .is_some_and(|command| channels.send_partial_control(rtc, &command.encoded()))
+    } else {
+        channels.send_rtcp(rtc, &build_rtcp_nack(sender_ssrc, media_ssrc, first, last))
+    };
+    if admitted {
+        let format = if mjolnir {
+            "private-v2"
+        } else {
+            "rtcp-generic"
+        };
+        eprintln!(
+            "NVST NACK sent format={format} channel={} mediaSsrc={media_ssrc} missing={first}..={last}",
+            channels.label(channel),
+        );
+    } else {
+        feedback.mark_nack_send_failed(first, last);
+    }
+    admitted
+}
+
+fn send_pending_frame_invalidation(
+    feedback: &NvstFeedbackState,
+    now: Instant,
+    rtc: &mut Rtc,
+    channels: NvstInputChannels,
+) {
+    let Some((first, last)) = feedback.frame_invalidation.take() else {
+        return;
+    };
+    if !channels.send_control(rtc, &frame_invalidation_range(first, last, 0).encoded()) {
+        feedback.frame_invalidation.restore((first, last));
+        return;
+    }
+    feedback.frame_invalidation.record_sent(now);
+    opennow_streamer_protocol::log::log_async(
+        "INFO",
+        "nvst-rfi",
+        &format!("invalidation sent frames={first}..={last}"),
+    );
+}
+
+fn uses_rtcp_video_feedback(mjolnir: bool, rtcp_channel_open: bool) -> bool {
+    !mjolnir && rtcp_channel_open
+}
+
 #[derive(Clone)]
 struct ReplayWindow {
     highest_index: Option<u64>,
@@ -2389,14 +3312,119 @@ struct VideoAccessUnitAssembler {
     codec: NvstVideoCodec,
     current_frame: Option<u32>,
     first_stream_packet_index: Option<u32>,
-    keyframe_hint: bool,
-    last_packet_payload_length: Option<usize>,
-    expected_access_unit_length: Option<usize>,
     invalid_av1_length_logged: bool,
     first_start_payload_logged: bool,
     first_access_unit_logged: bool,
     bytes: Vec<u8>,
     max_access_unit_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GsFrameHeader {
+    frame_type: NvstFrameType,
+}
+
+impl GsFrameHeader {
+    fn parse(payload: &[u8], header_size: usize) -> Option<Self> {
+        let frame_type = match payload {
+            [0x47, 0x53, _, value, ..] if header_size >= 4 => {
+                NvstFrameType::from_wire(value & 0x0f)
+            }
+            [0x01 | 0x81, _, _, value, ..] if header_size > 0 => NvstFrameType::from_wire(*value),
+            _ => return None,
+        };
+        Some(Self { frame_type })
+    }
+}
+
+const MAX_SENDER_EXTENSION_BYTES: usize = 1024;
+const MAX_ASSEMBLED_FRAME_PREFIX_BYTES: usize = u8::MAX as usize + 4 + MAX_SENDER_EXTENSION_BYTES;
+
+struct AssembledVideoPayload<'a> {
+    bytes: &'a [u8],
+    frame_type: Option<NvstFrameType>,
+    sender_timing: Option<SenderFrameTiming>,
+    expected_access_unit_length: Option<usize>,
+}
+
+fn assembled_video_payload(
+    codec: NvstVideoCodec,
+    payload: &[u8],
+) -> Result<AssembledVideoPayload<'_>, NvstDropReason> {
+    let invalid = NvstDropReason::MalformedFrameHeader;
+    if let [version, header_size, ..] = payload
+        && version & 0x7f == 1
+        && *header_size != 0
+    {
+        let header_size = usize::from(*header_size);
+        if header_size < 8 || payload.len() < header_size {
+            return Err(NvstDropReason::MissingAnnexBStartCode);
+        }
+        let mut timing = SenderFrameTiming {
+            capture_time_us: u32::from_le_bytes(payload[4..8].try_into().expect("header checked")),
+            ..SenderFrameTiming::default()
+        };
+        let mut expected_access_unit_length = None;
+        let mut codec_offset = header_size;
+        if version & 0x80 != 0 {
+            let length = payload
+                .get(header_size..header_size + 4)
+                .ok_or(invalid.clone())?;
+            let length = u32::from_le_bytes(length.try_into().expect("length checked")) as usize;
+            if length > MAX_SENDER_EXTENSION_BYTES {
+                return Err(invalid);
+            }
+            codec_offset += 4 + length;
+            let mut extensions = payload
+                .get(header_size + 4..codec_offset)
+                .ok_or(invalid.clone())?;
+            while !extensions.is_empty() {
+                let header = extensions.get(..4).ok_or(invalid.clone())?;
+                let tag = u16::from_le_bytes([header[0], header[1]]);
+                let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+                let value = extensions.get(4..4 + length).ok_or(invalid.clone())?;
+                match tag {
+                    0x200 => timing.sender_paced = Some(*value.first().ok_or(invalid.clone())?),
+                    0x201 => {
+                        let time = value.get(..8).ok_or(invalid.clone())?;
+                        timing.presentation_time_us = Some(u64::from_le_bytes(
+                            time.try_into().expect("timestamp length checked"),
+                        ));
+                    }
+                    0x202 => {
+                        let length = value.get(..4).ok_or(invalid.clone())?;
+                        expected_access_unit_length = Some(u32::from_le_bytes(
+                            length.try_into().expect("AU length checked"),
+                        ) as usize);
+                    }
+                    _ => {}
+                }
+                extensions = &extensions[4 + length..];
+            }
+        }
+        let bytes = &payload[codec_offset..];
+        if bytes.is_empty() {
+            return Err(invalid);
+        }
+        return Ok(AssembledVideoPayload {
+            bytes,
+            frame_type: Some(NvstFrameType::from_wire(payload[3] & 0x0f)),
+            sender_timing: Some(timing),
+            expected_access_unit_length,
+        });
+    }
+    let bytes =
+        video_picture_payload(codec, payload).ok_or(NvstDropReason::MissingAnnexBStartCode)?;
+    if bytes.is_empty() {
+        return Err(NvstDropReason::MissingAnnexBStartCode);
+    }
+    Ok(AssembledVideoPayload {
+        bytes,
+        frame_type: GsFrameHeader::parse(payload, payload.len() - bytes.len())
+            .map(|header| header.frame_type),
+        sender_timing: None,
+        expected_access_unit_length: None,
+    })
 }
 
 impl VideoAccessUnitAssembler {
@@ -2405,9 +3433,6 @@ impl VideoAccessUnitAssembler {
             codec,
             current_frame: None,
             first_stream_packet_index: None,
-            keyframe_hint: false,
-            last_packet_payload_length: None,
-            expected_access_unit_length: None,
             invalid_av1_length_logged: false,
             first_start_payload_logged: false,
             first_access_unit_logged: false,
@@ -2419,9 +3444,6 @@ impl VideoAccessUnitAssembler {
     fn reset(&mut self) {
         self.current_frame = None;
         self.first_stream_packet_index = None;
-        self.keyframe_hint = false;
-        self.last_packet_payload_length = None;
-        self.expected_access_unit_length = None;
         self.bytes.clear();
     }
 
@@ -2436,41 +3458,8 @@ impl VideoAccessUnitAssembler {
                 NvstUnsupportedFeature::FecRepair,
             ));
         }
-        let mut frame_header_size = 0;
-        let mut picture_payload = payload;
         if header.is_start_of_frame() {
             self.reset();
-            self.keyframe_hint = payload.get(3).is_some_and(|value| *value == 2);
-            picture_payload = video_picture_payload(self.codec, payload)
-                .ok_or(NvstDropReason::MissingAnnexBStartCode)?;
-            frame_header_size = payload.len() - picture_payload.len();
-            if !self.first_start_payload_logged {
-                self.first_start_payload_logged = true;
-                eprintln!(
-                    "NVST first {} start payload: frame={} bytes={} frameHeader={} raw={}",
-                    self.codec.label(),
-                    header.frame_index,
-                    payload.len(),
-                    frame_header_size,
-                    diagnostic_hex(payload, 64),
-                );
-            }
-            if self.codec == NvstVideoCodec::Av1 {
-                match payload.first() {
-                    Some(0x01) => {
-                        self.last_packet_payload_length = payload
-                            .get(4..6)
-                            .map(|length| usize::from(u16::from_le_bytes([length[0], length[1]])));
-                    }
-                    Some(0x81) => {
-                        self.expected_access_unit_length = payload.get(16..20).map(|length| {
-                            u32::from_le_bytes([length[0], length[1], length[2], length[3]])
-                                as usize
-                        });
-                    }
-                    _ => {}
-                }
-            }
             self.current_frame = Some(header.frame_index);
             self.first_stream_packet_index = Some(header.stream_packet_index);
         } else if self.current_frame != Some(header.frame_index) {
@@ -2478,46 +3467,80 @@ impl VideoAccessUnitAssembler {
             return Err(NvstDropReason::AwaitingStartOfFrame);
         }
 
-        // GFN pads the final packet to its FEC block size. AVC/HEVC Annex B
-        // decoders tolerate those trailing zeroes, while AV1 decoders require
-        // exact access units. The short header's bytes 4..6 describe the final
-        // packet; the cloud 0x81 header instead advertises the complete AV1
-        // access-unit size in bytes 16..20 and is handled after assembly below.
-        if self.codec == NvstVideoCodec::Av1
-            && header.is_end_of_frame()
-            && let Some(reported) = self.last_packet_payload_length
-        {
-            let exact_payload_length = reported.checked_sub(frame_header_size);
-            if let Some(exact_payload_length) = exact_payload_length
-                && exact_payload_length > 0
-                && exact_payload_length <= picture_payload.len()
-            {
-                picture_payload = &picture_payload[..exact_payload_length];
-            } else if !self.invalid_av1_length_logged {
-                self.invalid_av1_length_logged = true;
-                eprintln!(
-                    "NVST AV1 final-packet length hint ignored: reported={reported} frameHeader={frame_header_size} available={}",
-                    picture_payload.len()
-                );
-            }
+        let mut raw_limit = self
+            .max_access_unit_bytes
+            .saturating_add(MAX_ASSEMBLED_FRAME_PREFIX_BYTES);
+        if self.codec == NvstVideoCodec::Av1 && header.is_end_of_frame() {
+            raw_limit = raw_limit.saturating_add(MAX_NVST_VIDEO_PACKET_SIZE);
         }
-
-        let remaining = self.max_access_unit_bytes.saturating_sub(self.bytes.len());
-        if picture_payload.len() > remaining {
+        let remaining = raw_limit.saturating_sub(self.bytes.len());
+        if payload.len() > remaining {
             self.reset();
             return Err(NvstDropReason::AccessUnitTooLarge {
                 limit: self.max_access_unit_bytes,
             });
         }
-        self.bytes.extend_from_slice(picture_payload);
+        let final_packet_start = self.bytes.len();
+        self.bytes.extend_from_slice(payload);
         if !header.is_end_of_frame() {
             return Ok(None);
         }
 
         let mut bytes = std::mem::take(&mut self.bytes);
-        if self.codec == NvstVideoCodec::Av1
-            && let Some(reported) = self.expected_access_unit_length
-        {
+        let parsed = match assembled_video_payload(self.codec, &bytes) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.reset();
+                return Err(reason);
+            }
+        };
+        let frame_header_size = bytes.len() - parsed.bytes.len();
+        let frame_type = parsed.frame_type;
+        let sender_timing = parsed.sender_timing;
+        let expected_access_unit_length = parsed.expected_access_unit_length;
+        if !self.first_start_payload_logged {
+            self.first_start_payload_logged = true;
+            eprintln!(
+                "NVST first {} assembled payload: frame={} bytes={} frameHeader={} raw={}",
+                self.codec.label(),
+                header.frame_index,
+                bytes.len(),
+                frame_header_size,
+                diagnostic_hex(&bytes, 64),
+            );
+        }
+        let legacy_av1 = self.codec == NvstVideoCodec::Av1
+            && sender_timing.is_none()
+            && bytes.get(1) == Some(&0);
+        if legacy_av1 && bytes.first() == Some(&0x01) {
+            let reported = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+            let final_header_size = frame_header_size.saturating_sub(final_packet_start);
+            if reported > final_header_size && reported <= payload.len() {
+                bytes.truncate(final_packet_start + reported);
+            } else if !self.invalid_av1_length_logged {
+                self.invalid_av1_length_logged = true;
+                eprintln!(
+                    "NVST AV1 final-packet length hint ignored: reported={reported} frameHeader={final_header_size} available={}",
+                    payload.len().saturating_sub(final_header_size),
+                );
+            }
+        }
+        let expected_access_unit_length = if legacy_av1 && bytes.first() == Some(&0x81) {
+            Some(
+                u32::from_le_bytes(bytes[16..20].try_into().expect("legacy header checked"))
+                    as usize,
+            )
+        } else {
+            expected_access_unit_length.filter(|length| *length != 0)
+        };
+        bytes.drain(..frame_header_size);
+        if sender_timing.is_none() && bytes.len() > self.max_access_unit_bytes {
+            self.reset();
+            return Err(NvstDropReason::AccessUnitTooLarge {
+                limit: self.max_access_unit_bytes,
+            });
+        }
+        if let Some(reported) = expected_access_unit_length {
             if reported > 0 && reported <= bytes.len() {
                 bytes.truncate(reported);
             } else {
@@ -2530,15 +3553,21 @@ impl VideoAccessUnitAssembler {
                 });
             }
         }
+        if bytes.len() > self.max_access_unit_bytes {
+            self.reset();
+            return Err(NvstDropReason::AccessUnitTooLarge {
+                limit: self.max_access_unit_bytes,
+            });
+        }
         strip_trailing_access_unit_delimiter(self.codec, &mut bytes);
         if !self.first_access_unit_logged {
             self.first_access_unit_logged = true;
             eprintln!(
-                "NVST first {} access unit: frame={} bytes={} keyframeHint={} raw={}",
+                "NVST first {} access unit: frame={} bytes={} frameType={:?} raw={}",
                 self.codec.label(),
                 header.frame_index,
                 bytes.len(),
-                self.keyframe_hint,
+                frame_type,
                 diagnostic_hex(&bytes, 64),
             );
         }
@@ -2552,7 +3581,13 @@ impl VideoAccessUnitAssembler {
             timestamp,
             frame_index: header.frame_index,
             first_stream_packet_index,
-            keyframe: video_access_unit_is_keyframe(self.codec, &bytes, self.keyframe_hint),
+            frame_type,
+            sender_timing,
+            keyframe: video_access_unit_is_keyframe(
+                self.codec,
+                &bytes,
+                frame_type == Some(NvstFrameType::I),
+            ),
             contiguous: true,
             bytes,
         }))
@@ -2648,6 +3683,8 @@ struct RtpReorderBuffer {
 struct ReorderResult {
     ready: Vec<RtpPacket>,
     nack: Option<(u64, u64)>,
+    /// Gaps behind the head of the FEC queue.
+    later_nacks: Vec<(u64, u64)>,
     recovery: Option<NvstRecovery>,
     dropped: Option<NvstDropReason>,
     fec_repaired: usize,
@@ -2676,6 +3713,7 @@ impl RtpReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::StaleRtpPacket { index }),
                 fec_repaired: 0,
@@ -2685,6 +3723,7 @@ impl RtpReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::DuplicateRtpPacket { index }),
                 fec_repaired: 0,
@@ -2702,6 +3741,14 @@ impl RtpReorderBuffer {
             self.gap_wait = None;
         }
         self.packets.insert(index, packet);
+        self.drain(now, recovery)
+    }
+
+    fn poll_deadline(&mut self, now: Instant) -> ReorderResult {
+        self.drain(now, None)
+    }
+
+    fn drain(&mut self, now: Instant, mut recovery: Option<NvstRecovery>) -> ReorderResult {
         let mut ready = Vec::new();
         let mut nack = None;
         loop {
@@ -2745,6 +3792,7 @@ impl RtpReorderBuffer {
                 first_missing_index: expected,
                 last_missing_index: first_available - 1,
             });
+            ready.clear();
             self.next_index = Some(first_available);
             self.gap_wait = None;
             nack = None;
@@ -2752,6 +3800,7 @@ impl RtpReorderBuffer {
         ReorderResult {
             ready,
             nack,
+            later_nacks: Vec::new(),
             recovery,
             dropped: None,
             fec_repaired: 0,
@@ -2802,6 +3851,10 @@ struct FecBlock {
     base_index: u64,
     shards: Vec<Option<RtpPacket>>,
     repair_failed: bool,
+    /// When its first packet arrived or, for a block that fills a hole, the first block behind it.
+    arrived_at: Instant,
+    /// When a later block arrived or reconstruction failed: the start of its NACK wait.
+    stalled_since: Option<Instant>,
 }
 
 struct Gf256Tables {
@@ -3021,13 +4074,15 @@ fn reconstruct_nvst_cauchy_data(
 }
 
 impl FecBlock {
-    fn new(layout: FecPacketLayout, packet_index: u64) -> Self {
+    fn new(layout: FecPacketLayout, packet_index: u64, now: Instant) -> Self {
         let total = layout.data_shards + layout.parity_shards;
         Self {
             layout,
             base_index: packet_index.saturating_sub(layout.shard_index as u64),
             shards: (0..total).map(|_| None).collect(),
             repair_failed: false,
+            arrived_at: now,
+            stalled_since: None,
         }
     }
 
@@ -3066,6 +4121,23 @@ impl FecBlock {
             self.base_index + first as u64,
             self.base_index + first as u64 + length.saturating_sub(1) as u64,
         ))
+    }
+
+    /// The leading missing data runs that, once retransmitted, let the block be reconstructed.
+    fn missing_runs_to_complete(&self) -> Vec<(u64, u64)> {
+        let present = self.shards.iter().flatten().count();
+        let mut shortfall = self.layout.data_shards.saturating_sub(present);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for shard in (0..self.layout.data_shards).filter(|&shard| self.shards[shard].is_none()) {
+            let index = self.base_index + shard as u64;
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == index => *last = index,
+                _ if shortfall == 0 => break,
+                _ => runs.push((index, index)),
+            }
+            shortfall = shortfall.saturating_sub(1);
+        }
+        runs
     }
 
     fn insert(&mut self, layout: FecPacketLayout, packet: RtpPacket) -> Option<NvstDropReason> {
@@ -3215,7 +4287,6 @@ impl FecBlock {
 struct FecReorderBuffer {
     blocks: BTreeMap<u64, FecBlock>,
     completed_through: Option<u64>,
-    gap_wait: Option<(u64, Instant)>,
     shard_len: usize,
 }
 
@@ -3224,7 +4295,6 @@ impl FecReorderBuffer {
         Self {
             blocks: BTreeMap::new(),
             completed_through: None,
-            gap_wait: None,
             shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE,
         }
     }
@@ -3232,7 +4302,6 @@ impl FecReorderBuffer {
     fn reset(&mut self) {
         self.blocks.clear();
         self.completed_through = None;
-        self.gap_wait = None;
     }
 
     fn push(&mut self, packet: RtpPacket, layout: FecPacketLayout, now: Instant) -> ReorderResult {
@@ -3244,19 +4313,22 @@ impl FecReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: None,
                 fec_repaired: 0,
             };
         }
+        let created = !self.blocks.contains_key(&packet_base);
         let block = self
             .blocks
             .entry(packet_base)
-            .or_insert_with(|| FecBlock::new(layout, packet.index));
+            .or_insert_with(|| FecBlock::new(layout, packet.index, now));
         if !block.matches(layout, packet.index) {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped: Some(NvstDropReason::Unsupported(
                     NvstUnsupportedFeature::FecRepair,
@@ -3269,49 +4341,84 @@ impl FecReorderBuffer {
             return ReorderResult {
                 ready: Vec::new(),
                 nack: None,
+                later_nacks: Vec::new(),
                 recovery: None,
                 dropped,
                 fec_repaired: 0,
             };
         }
 
+        let later_nacks = if created {
+            self.start_gap_waits(packet_base, now)
+        } else {
+            Vec::new()
+        };
+        let mut result = self.poll_deadline(now);
+        result.later_nacks = later_nacks;
+        result
+    }
+
+    /// A packet from a new block proves that what earlier blocks lack was lost, not delayed.
+    /// Their NACK waits start now and run side by side. Returns the gaps to request.
+    fn start_gap_waits(&mut self, new_base: u64, now: Instant) -> Vec<(u64, u64)> {
+        let mut nacks = Vec::new();
+        let mut expected = self.completed_through;
+        for block in self.blocks.range_mut(..new_base).map(|(_, block)| block) {
+            if block.stalled_since.is_none() {
+                block.stalled_since = Some(now);
+                nacks.append(&mut block.missing_runs_to_complete());
+            }
+            expected = Some(block.base_index + block.shards.len() as u64);
+        }
+        if let Some(expected) = expected
+            && new_base > expected
+            && new_base - expected < MAX_REORDER_WINDOW as u64
+        {
+            nacks.push((expected, new_base - 1));
+        }
+        // A block that fills a hole was overtaken when the first block behind it arrived.
+        let overtaken_at = self
+            .blocks
+            .range(new_base + 1..)
+            .map(|(_, block)| block.arrived_at)
+            .min();
+        if let (Some(overtaken_at), Some(block)) = (overtaken_at, self.blocks.get_mut(&new_base)) {
+            block.arrived_at = overtaken_at;
+            block.stalled_since = Some(overtaken_at);
+        }
+        nacks
+    }
+
+    /// Reports at most one discontinuity per call, after the packets completed ahead of it.
+    /// Waits overlap, so the caller polls again while a call makes progress.
+    fn poll_deadline(&mut self, now: Instant) -> ReorderResult {
         let mut result = ReorderResult {
             ready: Vec::new(),
             nack: None,
+            later_nacks: Vec::new(),
             recovery: None,
             dropped: None,
             fec_repaired: 0,
         };
-        loop {
-            let Some((&base, head)) = self.blocks.first_key_value() else {
-                self.gap_wait = None;
-                break;
-            };
-
+        while let Some((&base, head)) = self.blocks.first_key_value() {
             if let Some(expected) = self.completed_through
                 && base > expected
             {
-                result.nack = Some((expected, base - 1));
-                let started = match self.gap_wait {
-                    Some((waiting_for, started)) if waiting_for == expected => started,
-                    _ => {
-                        self.gap_wait = Some((expected, now));
-                        now
-                    }
-                };
-                if now.saturating_duration_since(started) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+                if now.saturating_duration_since(head.arrived_at) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
                     && base.saturating_sub(expected) < MAX_REORDER_WINDOW as u64
                     && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                 {
+                    result.nack = Some((expected, base - 1));
+                    break;
+                }
+                if result.recovery.is_some() || !result.ready.is_empty() {
                     break;
                 }
                 result.recovery = Some(NvstRecovery::PacketGap {
                     first_missing_index: expected,
                     last_missing_index: base - 1,
                 });
-                result.nack = None;
                 self.completed_through = Some(base);
-                self.gap_wait = None;
                 continue;
             }
 
@@ -3330,12 +4437,12 @@ impl FecReorderBuffer {
                         result.ready.append(&mut ready);
                         result.fec_repaired += repaired;
                         self.completed_through = Some(completed_through);
-                        self.gap_wait = None;
                         continue;
                     }
                     Err(reason) => {
                         let mut pending = repair_backup.expect("failed repair has missing data");
                         pending.repair_failed = true;
+                        pending.stalled_since = Some(now);
                         let (first_missing, last_missing) = pending
                             .first_missing_data_run()
                             .expect("failed FEC reconstruction has missing data");
@@ -3351,37 +4458,29 @@ impl FecReorderBuffer {
                         );
                         self.blocks.insert(base, pending);
                         result.nack = Some((first_missing, last_missing));
-                        self.gap_wait = Some((first_missing, now));
                         break;
                     }
                 }
             }
 
             // A later block proves that the head block has stopped arriving normally. Ask for
-            // only the first contiguous missing run and retain all subsequent blocks while the
+            // the first contiguous missing run and retain all subsequent blocks while the
             // retransmission is in flight.
-            if self.blocks.len() == 1 {
+            let Some(stalled_since) = head.stalled_since else {
                 break;
-            }
-            let (first_missing, last_missing) = head
-                .first_missing_data_run()
-                .expect("an incomplete FEC block has missing data");
-            result.nack = Some((first_missing, last_missing));
-            let started = match self.gap_wait {
-                Some((waiting_for, started)) if waiting_for == first_missing => started,
-                _ => {
-                    self.gap_wait = Some((first_missing, now));
-                    now
-                }
             };
             let block_span = self
                 .blocks
                 .last_key_value()
                 .map_or(0, |(&last_base, _)| last_base.saturating_sub(base));
-            if now.saturating_duration_since(started) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+            if now.saturating_duration_since(stalled_since) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
                 && block_span < MAX_REORDER_WINDOW as u64
                 && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
             {
+                result.nack = head.first_missing_data_run();
+                break;
+            }
+            if result.recovery.is_some() || !result.ready.is_empty() {
                 break;
             }
 
@@ -3396,10 +4495,8 @@ impl FecReorderBuffer {
                 first_missing_index,
                 last_missing_index,
             });
-            result.nack = None;
             self.completed_through =
                 Some(base + (failed.layout.data_shards + failed.layout.parity_shards) as u64);
-            self.gap_wait = None;
             // Emit any complete successors after the assembler has been marked discontinuous.
         }
         result
@@ -3523,6 +4620,8 @@ pub struct NvstVideoReceiver {
     timeout_origin: Instant,
     last_authenticated_packet: Option<Instant>,
     initial_timeout_pending: bool,
+    frame_progress: FrameProgressWatchdog,
+    frame_invalidation: FrameInvalidation,
 }
 
 impl NvstVideoReceiver {
@@ -3557,6 +4656,8 @@ impl NvstVideoReceiver {
             timeout_origin: Instant::now(),
             last_authenticated_packet: None,
             initial_timeout_pending: true,
+            frame_progress: FrameProgressWatchdog::default(),
+            frame_invalidation: FrameInvalidation::default(),
         }
     }
 
@@ -3597,12 +4698,12 @@ impl NvstVideoReceiver {
         Some(NvstReceiveEvent::Lifecycle(self.state))
     }
 
-    pub fn stop(&mut self) -> Option<NvstReceiveEvent> {
-        if self.state == NvstReceiverState::Stopped {
+    pub fn stop(&mut self, cause: NvstStopCause) -> Option<NvstReceiveEvent> {
+        if matches!(self.state, NvstReceiverState::Stopped(_)) {
             return None;
         }
         self.reset_media_state();
-        self.state = NvstReceiverState::Stopped;
+        self.state = NvstReceiverState::Stopped(cause);
         Some(NvstReceiveEvent::Lifecycle(self.state))
     }
 
@@ -3612,9 +4713,10 @@ impl NvstVideoReceiver {
         if self.state != NvstReceiverState::Running {
             return None;
         }
-        let last_packet = self
-            .last_authenticated_packet
-            .unwrap_or(self.timeout_origin);
+        let last_packet = self.config.feedback.video_timeout_origin(
+            self.last_authenticated_packet
+                .unwrap_or(self.timeout_origin),
+        )?;
         let idle_for = now.saturating_duration_since(last_packet);
         let timeout = if self.initial_timeout_pending {
             self.config.startup_timeout
@@ -3629,6 +4731,68 @@ impl NvstVideoReceiver {
         Some(NvstReceiveEvent::RecoveryNeeded(NvstRecovery::Timeout {
             idle_for,
         }))
+    }
+
+    pub fn frame_progress(&self) -> NvstFrameProgress {
+        let stage = self.config.feedback().frame_stage_timings();
+        NvstFrameProgress {
+            authenticated_packets: self.authenticated_packets,
+            last_authenticated_packet: self.last_authenticated_packet,
+            assembled_frames_total: stage.assembled_frames_total,
+            last_assembled_frame_index: self.frame_progress.last_assembled_frame_index,
+            last_assembled_at: stage.last_assembled_at,
+            stage: self.frame_progress.stage,
+        }
+    }
+
+    pub fn poll_frame_progress(
+        &mut self,
+        now: Instant,
+        policy: NvstFrameProgressPolicy,
+    ) -> Option<NvstFrameProgressEvent> {
+        if self.state != NvstReceiverState::Running || self.initial_timeout_pending {
+            return None;
+        }
+        let assembled_at = self.config.feedback().last_assembled_frame_at();
+        let epoch_at = self.frame_progress.first_authenticated_at;
+        let base = if !self.frame_progress.first_keyframe_assembled {
+            epoch_at?
+        } else {
+            match (assembled_at, epoch_at) {
+                (Some(assembled), Some(epoch)) => assembled.max(epoch),
+                (Some(assembled), None) => assembled,
+                (None, epoch) => epoch?,
+            }
+        };
+        let base = self.config.feedback.video_timeout_origin(base)?;
+        let idle_for = now.saturating_duration_since(base);
+        match self.frame_progress.stage {
+            NvstFrameProgressStage::Tracking => {
+                if idle_for < policy.stall {
+                    return None;
+                }
+                self.frame_progress.stage = NvstFrameProgressStage::KeyframePending;
+                self.frame_progress.keyframe_requested_at = Some(now);
+                self.config.feedback.request_keyframe();
+                Some(NvstFrameProgressEvent::KeyframeRequested {
+                    idle_for,
+                    last_assembled_frame_index: self.frame_progress.last_assembled_frame_index,
+                })
+            }
+            NvstFrameProgressStage::KeyframePending => {
+                let grace_started = self.frame_progress.keyframe_requested_at.unwrap_or(now);
+                if now.saturating_duration_since(grace_started) < policy.keyframe_grace {
+                    return None;
+                }
+                self.frame_progress.stage = NvstFrameProgressStage::RecoveryRequired;
+                self.state = NvstReceiverState::RecoveryRequired;
+                Some(NvstFrameProgressEvent::RecoveryNeeded {
+                    idle_for,
+                    last_assembled_frame_index: self.frame_progress.last_assembled_frame_index,
+                })
+            }
+            NvstFrameProgressStage::RecoveryRequired => None,
+        }
     }
 
     pub fn process_datagram(
@@ -3649,7 +4813,7 @@ impl NvstVideoReceiver {
             NvstReceiverState::Paused => {
                 return vec![NvstReceiveEvent::Dropped(NvstDropReason::Paused)];
             }
-            NvstReceiverState::Stopped => {
+            NvstReceiverState::Stopped(_) => {
                 return vec![NvstReceiveEvent::Dropped(NvstDropReason::Stopped)];
             }
             NvstReceiverState::RecoveryRequired => {
@@ -3685,21 +4849,50 @@ impl NvstVideoReceiver {
                 actual: packet.header.ssrc,
             })];
         }
+        if let Some(extension) = packet.header.gs_video_header {
+            let frame_number =
+                u32::from_le_bytes(extension[4..8].try_into().expect("GS header length"));
+            self.config.feedback.record_frame_packet(frame_number, now);
+        }
         self.bound_ssrc.get_or_insert(packet.header.ssrc);
         self.last_authenticated_packet = Some(now);
-        self.initial_timeout_pending = false;
+        if !self.initial_timeout_pending || self.config.feedback.video_timeout_origin(now).is_some()
+        {
+            self.initial_timeout_pending = false;
+            self.frame_progress.authenticated(now);
+        }
+        self.frame_invalidation
+            .poll_backstop(now, RFI_BACKSTOP_TIMEOUT, &self.config.feedback);
         self.authenticated_packets += 1;
         let sequence = u32::try_from(packet.index & 0xffff_ffff).unwrap_or(u32::MAX);
+        let reordered =
+            self.authenticated_packets > 1 && sequence <= self.highest_sequence_received;
         self.highest_sequence_received = self.highest_sequence_received.max(sequence);
-        self.config.feedback.publish_stream(
+        let retransmitted = self.config.feedback.resolve_nack(packet.index);
+        if retransmitted {
+            self.recovered_retransmissions += 1;
+        }
+        let video = (!retransmitted && !reordered)
+            .then(|| packet.header.payload(&packet.plaintext).ok())
+            .flatten()
+            .and_then(|payload| NvVideoPacket::parse(&packet.header, payload).ok())
+            .map(|(video, payload)| {
+                (
+                    video.frame_index,
+                    sequence,
+                    payload.len(),
+                    video.is_start_of_frame(),
+                    video.is_end_of_frame(),
+                    video.is_fec,
+                )
+            });
+        self.config.feedback.publish_stream_packet(
             packet.header.ssrc,
             self.highest_sequence_received,
             packet.header.timestamp,
             now,
+            video,
         );
-        if self.config.feedback.resolve_nack(packet.index) {
-            self.recovered_retransmissions += 1;
-        }
 
         let result = if let Some(layout) = FecPacketLayout::from_packet(&packet) {
             if layout.shard_index >= layout.data_shards {
@@ -3709,15 +4902,54 @@ impl NvstVideoReceiver {
             if layout.shard_index < layout.data_shards
                 && matches!(result.dropped, Some(NvstDropReason::Unsupported(_)))
             {
-                self.invalidate_picture();
+                self.invalidate_picture(now);
             }
-            result
+            return self.consume_fec_result(result, now);
         } else {
             self.reorder.push(packet, now)
         };
+        self.consume_reorder_result(result, now)
+    }
+
+    pub fn poll_recovery(&mut self, now: Instant) -> Vec<NvstReceiveEvent> {
+        if self.state != NvstReceiverState::Running {
+            return Vec::new();
+        }
+        self.frame_invalidation
+            .poll_backstop(now, RFI_BACKSTOP_TIMEOUT, &self.config.feedback);
+        let reordered = self.reorder.poll_deadline(now);
+        let mut events = self.consume_reorder_result(reordered, now);
+        let fec = self.fec_reorder.poll_deadline(now);
+        events.extend(self.consume_fec_result(fec, now));
+        events
+    }
+
+    fn consume_fec_result(
+        &mut self,
+        mut result: ReorderResult,
+        now: Instant,
+    ) -> Vec<NvstReceiveEvent> {
+        let mut events = Vec::new();
+        loop {
+            let progressed = result.recovery.is_some() || !result.ready.is_empty();
+            events.extend(self.consume_reorder_result(result, now));
+            if !progressed {
+                return events;
+            }
+            result = self.fec_reorder.poll_deadline(now);
+        }
+    }
+
+    fn consume_reorder_result(
+        &mut self,
+        result: ReorderResult,
+        now: Instant,
+    ) -> Vec<NvstReceiveEvent> {
         self.fec_repaired_packets += result.fec_repaired as u64;
         let mut events = Vec::new();
-        if let Some((first_missing_index, last_missing_index)) = result.nack {
+        for (first_missing_index, last_missing_index) in
+            result.nack.into_iter().chain(result.later_nacks)
+        {
             self.config
                 .feedback
                 .request_nack(first_missing_index, last_missing_index, now);
@@ -3730,15 +4962,24 @@ impl NvstVideoReceiver {
         }
         if let Some(recovery) = result.recovery {
             self.packet_gap_recoveries += 1;
-            self.invalidate_picture();
-            self.config.feedback.clear_nacks();
+            self.invalidate_picture(now);
+            if let NvstRecovery::PacketGap {
+                last_missing_index, ..
+            } = recovery
+            {
+                self.config
+                    .feedback
+                    .forget_nacks_through(last_missing_index);
+            } else {
+                self.config.feedback.clear_nacks();
+            }
             events.push(NvstReceiveEvent::RecoveryNeeded(recovery));
         }
         for packet in result.ready {
             let payload = match packet.header.payload(&packet.plaintext) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    self.invalidate_picture();
+                    self.invalidate_picture(now);
                     events.push(NvstReceiveEvent::Dropped(NvstDropReason::MalformedRtp(
                         error,
                     )));
@@ -3748,7 +4989,7 @@ impl NvstVideoReceiver {
             let (mut nv_packet, media) = match NvVideoPacket::parse(&packet.header, payload) {
                 Ok(value) => value,
                 Err(error) => {
-                    self.invalidate_picture();
+                    self.invalidate_picture(now);
                     events.push(NvstReceiveEvent::Dropped(NvstDropReason::MalformedRtp(
                         error,
                     )));
@@ -3774,7 +5015,7 @@ impl NvstVideoReceiver {
                 // A new SOF before EOF means the previous reference frame was
                 // incomplete even when RTP sequence numbers were continuous.
                 // Never let the following P-frame look contiguous to the decoder.
-                self.invalidate_picture();
+                self.invalidate_picture(now);
                 self.config.feedback.clear_nacks();
                 events.push(NvstReceiveEvent::Dropped(
                     NvstDropReason::FrameDiscontinuity,
@@ -3787,7 +5028,7 @@ impl NvstVideoReceiver {
                     last.wrapping_add(1) & STREAM_PACKET_INDEX_MASK != nv_packet.stream_packet_index
                 })
             {
-                self.invalidate_picture();
+                self.invalidate_picture(now);
                 events.push(NvstReceiveEvent::Dropped(
                     NvstDropReason::FrameDiscontinuity,
                 ));
@@ -3799,15 +5040,36 @@ impl NvstVideoReceiver {
                 .push(nv_packet, packet.header.timestamp, media)
             {
                 Ok(Some(mut frame)) => {
-                    frame.contiguous = self.next_frame_contiguous;
+                    let loss_before = !self.next_frame_contiguous;
                     self.next_frame_contiguous = true;
+                    if !self.frame_invalidation.admit(
+                        &mut frame,
+                        loss_before,
+                        now,
+                        &self.config.feedback,
+                    ) {
+                        self.config.feedback.publish_completed_frame(&frame);
+                        self.config
+                            .feedback
+                            .retire_undelivered_frame(frame.frame_index);
+                        continue;
+                    }
                     self.frames_emitted += 1;
+                    if self
+                        .frame_progress
+                        .assembled(frame.frame_index, frame.keyframe)
+                    {
+                        events.push(NvstReceiveEvent::FrameProgressResumed);
+                    }
                     self.config.feedback.publish_completed_frame(&frame);
+                    self.config
+                        .feedback
+                        .complete_frame_packets(frame.frame_index);
                     events.push(NvstReceiveEvent::Frame(frame));
                 }
                 Ok(None) => {}
                 Err(reason) => {
-                    self.invalidate_picture();
+                    self.invalidate_picture(now);
                     events.push(NvstReceiveEvent::Dropped(reason));
                 }
             }
@@ -3815,11 +5077,13 @@ impl NvstVideoReceiver {
         events
     }
 
-    fn invalidate_picture(&mut self) {
+    fn invalidate_picture(&mut self, now: Instant) {
         self.assembler.reset();
         self.last_stream_packet_index = None;
         self.next_frame_contiguous = false;
-        self.config.feedback.request_keyframe();
+        if !self.frame_invalidation.lose(now) {
+            self.config.feedback.request_keyframe();
+        }
     }
 
     /// Returns an SRTCP Receiver Report to send to the video peer, at most once per
@@ -3837,7 +5101,7 @@ impl NvstVideoReceiver {
     /// depend on when buffered log lines happen to flush.
     pub fn stats_line(&self, origin: Instant) -> String {
         format!(
-            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} gaps={} ssrc={:?}",
+            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
             origin.elapsed().as_secs_f64(),
             self.authenticated_packets,
             self.fec_packets,
@@ -3846,7 +5110,15 @@ impl NvstVideoReceiver {
             self.replay_rejections,
             self.stale_packets,
             self.recovered_retransmissions,
+            self.config
+                .feedback
+                .pending_nacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            self.config.feedback.nack_overflows.load(Ordering::Relaxed),
             self.packet_gap_recoveries,
+            self.config.feedback.frame_invalidation.stats(),
             self.bound_ssrc,
         )
     }
@@ -3862,7 +5134,7 @@ impl NvstVideoReceiver {
             NvstReceiverState::Paused => {
                 return vec![NvstReceiveEvent::Dropped(NvstDropReason::Paused)];
             }
-            NvstReceiverState::Stopped => {
+            NvstReceiverState::Stopped(_) => {
                 return vec![NvstReceiveEvent::Dropped(NvstDropReason::Stopped)];
             }
             NvstReceiverState::RecoveryRequired => {
@@ -3872,7 +5144,10 @@ impl NvstVideoReceiver {
         }
         self.bound_ssrc.get_or_insert(ssrc);
         self.last_authenticated_packet = Some(now);
-        self.initial_timeout_pending = false;
+        if !self.initial_timeout_pending || self.config.feedback.video_timeout_origin(now).is_some()
+        {
+            self.initial_timeout_pending = false;
+        }
         // The bundle path cannot assemble video: the Mjolnir frame metadata lives
         // in the `0x4753` RTP extension, which str0m does not surface. The official
         // cloud path delivers video exclusively on the raw Mjolnir socket, so bundle
@@ -3887,6 +5162,15 @@ impl NvstVideoReceiver {
         self.assembler.reset();
         self.last_stream_packet_index = None;
         self.next_frame_contiguous = false;
+        self.config
+            .feedback
+            .frame_packet_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.config.feedback().reset_frame_stage_epoch();
+        self.frame_progress.reset();
+        self.frame_invalidation.reset(&self.config.feedback);
     }
 }
 
@@ -4000,7 +5284,7 @@ fn xor_mapped_address(source: SocketAddr, transaction_id: &[u8; 12]) -> Vec<u8> 
     value
 }
 
-fn find_stun_attribute(packet: &[u8], wanted_type: u16) -> Option<(usize, &[u8])> {
+pub(crate) fn find_stun_attribute(packet: &[u8], wanted_type: u16) -> Option<(usize, &[u8])> {
     let mut offset = STUN_HEADER_LEN;
     while offset + 4 <= packet.len() {
         let attribute_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
@@ -4109,6 +5393,10 @@ fn handle_stun_datagram(
     }
 }
 
+#[path = "nvst_commands.rs"]
+mod commands;
+use commands::{COMMANDS_PER_ITERATION, CommandReceiver, CommandSender, command_queue};
+
 enum UdpReceiverCommand {
     SendText {
         text: opennow_streamer_protocol::text_input::UnicodeText,
@@ -4121,13 +5409,13 @@ enum UdpReceiverCommand {
         bytes: Vec<u8>,
         reply: Option<mpsc::SyncSender<Result<(), TransportError>>>,
     },
-    Stop,
+    Stop(NvstStopCause),
 }
 
 /// Owns the bounded UDP receive worker. Frames go through the same bounded `MediaConsumer` used
 /// by WebRTC, so a slow decoder cannot make UDP receive unbounded.
 pub struct NvstUdpReceiverSession {
-    commands: Sender<UdpReceiverCommand>,
+    commands: CommandSender,
     join: Option<JoinHandle<()>>,
     input_ready: Arc<AtomicBool>,
     microphone: Arc<Mutex<MicrophoneQueue>>,
@@ -4135,7 +5423,7 @@ pub struct NvstUdpReceiverSession {
 
 #[derive(Clone)]
 pub struct NvstUdpReceiverControl {
-    commands: Sender<UdpReceiverCommand>,
+    commands: CommandSender,
     input_ready: Arc<AtomicBool>,
     microphone: Arc<Mutex<MicrophoneQueue>>,
 }
@@ -4193,7 +5481,9 @@ impl NvstUdpReceiverSession {
         if let Ok(mut queue) = self.microphone.lock() {
             queue.close();
         }
-        let _ = self.commands.send(UdpReceiverCommand::Stop);
+        let _ = self
+            .commands
+            .send(UdpReceiverCommand::Stop(NvstStopCause::Requested));
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -4270,8 +5560,8 @@ impl NvstUdpReceiverControl {
 
     /// Queues latency-sensitive locally captured input without waiting for the
     /// receive worker to round-trip an acknowledgement. Readiness is still
-    /// checked before enqueueing and the ordered command channel preserves the
-    /// exact keyboard/button/motion sequence.
+    /// checked before bounded admission. Motion may be dropped under pressure;
+    /// discrete input keeps its order or terminates the session on exhaustion.
     pub fn queue_input(
         &self,
         bytes: Vec<u8>,
@@ -4290,7 +5580,7 @@ impl NvstUdpReceiverControl {
             .lock()
             .map_err(|_| NvstUdpReceiverError::Closed)?
             .close();
-        self.send(UdpReceiverCommand::Stop)
+        self.send(UdpReceiverCommand::Stop(NvstStopCause::Requested))
     }
 
     fn send(&self, command: UdpReceiverCommand) -> Result<(), NvstUdpReceiverError> {
@@ -4305,7 +5595,9 @@ impl Drop for NvstUdpReceiverSession {
         if let Ok(mut queue) = self.microphone.lock() {
             queue.close();
         }
-        let _ = self.commands.send(UdpReceiverCommand::Stop);
+        let _ = self
+            .commands
+            .send(UdpReceiverCommand::Stop(NvstStopCause::Requested));
     }
 }
 
@@ -4359,18 +5651,25 @@ pub fn nvst_video_packet_size(peer: IpAddr) -> std::io::Result<usize> {
     Ok(packet_size)
 }
 
+fn wire_overhead_bytes(peer: IpAddr) -> usize {
+    let ip_header_bytes = if peer.is_ipv4() { 20 } else { 40 };
+    ip_header_bytes + UDP_HEADER_BYTES + NVST_FEC_RTP_HEADER_ALLOWANCE + SRTP_AEAD_AES_GCM_TAG_LEN
+}
+
+pub fn measured_video_packet_size(datagram_size: usize, peer: IpAddr) -> Option<usize> {
+    let ip_header_bytes = if peer.is_ipv4() { 20 } else { 40 };
+    let route_mtu = datagram_size
+        .checked_add(UDP_HEADER_BYTES)?
+        .checked_add(ip_header_bytes)?;
+    video_packet_size_for_vpn_mtu(peer, Some(route_mtu)).ok()
+}
+
 fn video_packet_size_for_vpn_mtu(peer: IpAddr, route_mtu: Option<usize>) -> std::io::Result<usize> {
     let Some(route_mtu) = route_mtu else {
         return Ok(DEFAULT_NVST_VIDEO_PACKET_SIZE);
     };
-    let ip_header_bytes = if peer.is_ipv4() { 20 } else { 40 };
-    let udp_header_bytes = 8;
-    let overhead = ip_header_bytes
-        + udp_header_bytes
-        + NVST_FEC_RTP_HEADER_ALLOWANCE
-        + SRTP_AEAD_AES_GCM_TAG_LEN;
     let packet_size = route_mtu
-        .saturating_sub(overhead)
+        .saturating_sub(wire_overhead_bytes(peer))
         .min(DEFAULT_NVST_VIDEO_PACKET_SIZE)
         / 16
         * 16;
@@ -4549,7 +5848,7 @@ fn routed_host_addr(peer: Option<SocketAddr>, local: SocketAddr) -> SocketAddr {
     local
 }
 
-fn logical_ice_addr(addr: SocketAddr, loopback_octet: u8) -> SocketAddr {
+pub fn logical_ice_addr(addr: SocketAddr, loopback_octet: u8) -> SocketAddr {
     match addr.ip() {
         IpAddr::V4(ip) if ip.is_link_local() => SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, loopback_octet)),
@@ -4594,6 +5893,13 @@ fn bind_nvst_udp_socket(bind_ip: IpAddr, port: u16) -> std::io::Result<UdpSocket
     // delivery indeterminate. Keep this exact exclusive socket through ANNOUNCE.
     #[cfg(windows)]
     set_exclusive_udp_address(&socket)?;
+    // ICMP port unreachable must not become WSAECONNRESET. Hole-punch pings
+    // run before the peer socket exists; that reset was exiting the receiver
+    // and closing the HID endpoint.
+    #[cfg(windows)]
+    if let Err(error) = disable_udp_connreset(&socket) {
+        log_udp_error("disable-connreset", port, &error);
+    }
     if let Err(error) = socket.set_recv_buffer_size(NVST_UDP_RECEIVE_BUFFER_BYTES) {
         log_udp_error("receive-buffer", port, &error);
         eprintln!(
@@ -4648,6 +5954,76 @@ fn set_exclusive_udp_address(socket: &Socket) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn disable_udp_connreset(socket: &Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_UDP_CONNRESET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
+    };
+
+    let disabled: windows_sys::core::BOOL = 0;
+    let mut bytes_returned = 0_u32;
+    // SAFETY: socket is live and `disabled` outlives this synchronous ioctl.
+    // FALSE restores the pre-Windows 2000 behavior: ICMP port unreachable is
+    // discarded instead of failing the next recv/send with WSAECONNRESET.
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as _,
+            SIO_UDP_CONNRESET,
+            (&disabled as *const windows_sys::core::BOOL).cast(),
+            std::mem::size_of_val(&disabled) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        // SAFETY: read the calling thread's Winsock error immediately on failure.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    Ok(())
+}
+
+fn idle_ms(last: Option<Instant>, now: Instant) -> String {
+    last.map_or_else(
+        || "none".to_owned(),
+        |last| now.saturating_duration_since(last).as_millis().to_string(),
+    )
+}
+
+/// Failure-time bundle state: when each direction last moved, so a report can tell whether
+/// ingress stopped at the socket, the SCTP association, or downstream of both.
+#[derive(Debug, Default)]
+struct BundleLiveness {
+    last_inbound: Option<Instant>,
+    last_peer_inbound: Option<Instant>,
+    last_outbound: Option<Instant>,
+    last_channel_data: Option<Instant>,
+    ice_state: Option<IceConnectionState>,
+    port_unreachable: u64,
+    channels_closed: u64,
+}
+
+impl BundleLiveness {
+    fn snapshot(&self, now: Instant) -> String {
+        format!(
+            "rx_idle_ms={} peer_rx_idle_ms={} tx_idle_ms={} sctp_rx_idle_ms={} ice_state={} port_unreachable={} channels_closed={}",
+            idle_ms(self.last_inbound, now),
+            idle_ms(self.last_peer_inbound, now),
+            idle_ms(self.last_outbound, now),
+            idle_ms(self.last_channel_data, now),
+            self.ice_state
+                .map_or_else(|| "none".to_owned(), |state| format!("{state:?}")),
+            self.port_unreachable,
+            self.channels_closed,
+        )
+    }
+}
+
 fn log_udp_error(operation: &str, local_port: u16, error: &std::io::Error) {
     // Structured OS codes, never endpoints, payloads, or ICE credentials.
     opennow_streamer_protocol::log::log_async(
@@ -4659,6 +6035,114 @@ fn log_udp_error(operation: &str, local_port: u16, error: &std::io::Error) {
             error.raw_os_error()
         ),
     );
+}
+
+/// Windows reports ICMP port unreachable for an earlier UDP send as
+/// `WSAECONNRESET` (`ErrorKind::ConnectionReset`). A hole-punch ping toward a
+/// peer that is not listening yet is expected. Stopping the receiver on that
+/// error exits the thread and closes the HID endpoint.
+fn udp_icmp_port_unreachable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ConnectionReset
+}
+
+fn udp_receive_is_idle(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+#[derive(Default)]
+struct UdpKeepaliveState {
+    pings_sent: u64,
+    ping_tracker: StreamPingTracker,
+    first_failure: Option<Instant>,
+    failed_attempts: u64,
+    deferred_total: u64,
+}
+
+impl UdpKeepaliveState {
+    fn record_send(
+        &mut self,
+        result: std::io::Result<usize>,
+        transaction_id: Option<[u8; 12]>,
+        now: Instant,
+        budget: Duration,
+        operation: &'static str,
+        local_port: u16,
+    ) -> std::io::Result<()> {
+        const WSAENOBUFS: i32 = 10055;
+        match result {
+            Ok(_) => {
+                if let Some(first_failure) = self.first_failure.take() {
+                    opennow_streamer_protocol::log::log_async(
+                        "INFO",
+                        "nvst-udp",
+                        &format!(
+                            "operation={operation} local_port={local_port} keepalive_send=recovered failed_attempts={} failure_ms={}",
+                            self.failed_attempts,
+                            now.saturating_duration_since(first_failure).as_millis(),
+                        ),
+                    );
+                }
+                self.failed_attempts = 0;
+                self.pings_sent += 1;
+                if let Some(transaction_id) = transaction_id {
+                    self.ping_tracker.sent(transaction_id, now);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(first_failure) = self.first_failure
+                    && now.saturating_duration_since(first_failure) >= budget
+                {
+                    opennow_streamer_protocol::log::log_async(
+                        "WARN",
+                        "nvst-udp",
+                        &format!(
+                            "operation={operation} local_port={local_port} keepalive_send=exhausted failed_attempts={} failure_ms={} budget_ms={}",
+                            self.failed_attempts.saturating_add(1),
+                            now.saturating_duration_since(first_failure).as_millis(),
+                            budget.as_millis(),
+                        ),
+                    );
+                    return Err(error);
+                }
+                if udp_icmp_port_unreachable(&error) {
+                    if self.first_failure.is_some() {
+                        self.failed_attempts = self.failed_attempts.saturating_add(1);
+                    }
+                    return Ok(());
+                }
+                if error.raw_os_error() != Some(WSAENOBUFS)
+                    && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    )
+                {
+                    return Err(error);
+                }
+                self.failed_attempts = self.failed_attempts.saturating_add(1);
+                self.first_failure.get_or_insert(now);
+                self.deferred_total = self.deferred_total.saturating_add(1);
+                if self.failed_attempts == 1 {
+                    log_udp_error(operation, local_port, &error);
+                    opennow_streamer_protocol::log::log_async(
+                        "WARN",
+                        "nvst-udp",
+                        &format!(
+                            "operation={operation} local_port={local_port} keepalive_send=deferred budget_ms={} retry=next-scheduled-keepalive",
+                            budget.as_millis(),
+                        ),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Reserves the dedicated NATT-only video (Mjolnir) socket. The native streamer
@@ -4792,8 +6276,17 @@ pub fn spawn_nvst_udp_receiver(
     config: NvstVideoConfig,
     media_consumer: MediaConsumer,
     event_sender: Sender<NvstReceiveEvent>,
+    hid_runtime: Arc<HidRuntime>,
 ) -> Result<NvstUdpReceiverSession, NvstUdpReceiverError> {
-    spawn_nvst_udp_receiver_with_socket(config, media_consumer, event_sender, None, None)
+    spawn_nvst_udp_receiver_with_socket(
+        config,
+        media_consumer,
+        event_sender,
+        None,
+        None,
+        hid_runtime,
+        None,
+    )
 }
 
 pub fn spawn_nvst_udp_receiver_with_socket(
@@ -4802,6 +6295,8 @@ pub fn spawn_nvst_udp_receiver_with_socket(
     event_sender: Sender<NvstReceiveEvent>,
     reserved_socket: Option<UdpSocket>,
     reserved_rtc: Option<Rtc>,
+    hid_runtime: Arc<HidRuntime>,
+    upstream_ready: Option<Receiver<()>>,
 ) -> Result<NvstUdpReceiverSession, NvstUdpReceiverError> {
     let bind_ip = match config.video_peer.ip() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -4840,7 +6335,11 @@ pub fn spawn_nvst_udp_receiver_with_socket(
         config,
         media_consumer,
         event_sender,
-        rtc,
+        NvstWorkerSetup {
+            rtc,
+            hid_runtime: Some(hid_runtime),
+            upstream_ready,
+        },
     )
 }
 
@@ -4874,7 +6373,11 @@ pub fn spawn_nvst_mjolnir_receiver(
         config,
         media_consumer,
         event_sender,
-        None,
+        NvstWorkerSetup {
+            rtc: None,
+            hid_runtime: None,
+            upstream_ready: None,
+        },
     )
 }
 
@@ -4885,28 +6388,44 @@ struct NvstReceiverOutputs {
     microphone: Arc<Mutex<MicrophoneQueue>>,
 }
 
+struct NvstWorkerSetup {
+    rtc: Option<Rtc>,
+    hid_runtime: Option<Arc<HidRuntime>>,
+    upstream_ready: Option<Receiver<()>>,
+}
+
 fn spawn_receiver_thread(
     name: &str,
     socket: UdpSocket,
     config: NvstVideoConfig,
     media_consumer: MediaConsumer,
     event_sender: Sender<NvstReceiveEvent>,
-    rtc: Option<Rtc>,
+    setup: NvstWorkerSetup,
 ) -> Result<NvstUdpReceiverSession, NvstUdpReceiverError> {
+    if setup.rtc.is_some() && setup.upstream_ready.is_some() {
+        config.feedback.wait_for_play();
+    }
     socket
         .set_read_timeout(Some(UDP_RECEIVE_POLL_INTERVAL))
         .map_err(NvstUdpReceiverError::Configure)?;
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = command_queue();
     let input_ready = Arc::new(AtomicBool::new(false));
     let worker_input_ready = input_ready.clone();
     let microphone = Arc::new(Mutex::new(MicrophoneQueue::new(
-        config.microphone_available() && rtc.is_some(),
+        config.microphone_available() && setup.rtc.is_some(),
     )));
     let worker_microphone = microphone.clone();
     let transport_origin = Instant::now();
+    let endpoint = setup
+        .hid_runtime
+        .as_ref()
+        .map(|runtime| (Arc::clone(runtime), runtime.open_endpoint()));
+    let worker_endpoint = endpoint.clone();
     let join = thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
+            let _endpoint_guard =
+                worker_endpoint.map(|(runtime, token)| EndpointGuard { runtime, token });
             run_nvst_udp_receiver(
                 socket,
                 config,
@@ -4918,14 +6437,19 @@ fn spawn_receiver_thread(
                     microphone: worker_microphone.clone(),
                 },
                 transport_origin,
-                rtc,
+                setup,
             );
             worker_input_ready.store(false, Ordering::Release);
             if let Ok(mut queue) = worker_microphone.lock() {
                 queue.close();
             }
         })
-        .map_err(NvstUdpReceiverError::Spawn)?;
+        .map_err(|error| {
+            if let Some((runtime, token)) = endpoint {
+                runtime.close_endpoint(token);
+            }
+            NvstUdpReceiverError::Spawn(error)
+        })?;
     Ok(NvstUdpReceiverSession {
         commands,
         join: Some(join),
@@ -5044,6 +6568,56 @@ fn matches_audio_track(track: &NvstAudioTrack, payload_type: u8, ssrc: u32) -> b
 }
 
 #[derive(Default)]
+struct NvstAudioStreams {
+    authenticated: VecDeque<u32>,
+    provisional: Option<u32>,
+}
+
+impl NvstAudioStreams {
+    fn admit(&mut self, rtc: &mut Rtc, track: &NvstAudioTrack, datagram: &[u8]) -> bool {
+        let Some(ssrc) = peek_rtp_ssrc(datagram) else {
+            return false;
+        };
+        if ssrc == 0
+            || !peek_rtp_payload_type(datagram)
+                .is_some_and(|payload_type| matches_audio_track(track, payload_type, ssrc))
+        {
+            return false;
+        }
+        self.finish_poll(rtc);
+        if !self.authenticated.contains(&ssrc) {
+            rtc.direct_api().expect_stream_rx(
+                Ssrc::from(ssrc),
+                None,
+                Mid::from(track.mid.as_str()),
+                None,
+            );
+            self.provisional = Some(ssrc);
+        }
+        true
+    }
+
+    fn authenticated(&mut self, rtc: &mut Rtc, ssrc: u32) {
+        if self.provisional != Some(ssrc) {
+            return;
+        }
+        self.provisional = None;
+        if self.authenticated.len() == 2
+            && let Some(retired) = self.authenticated.pop_front()
+        {
+            rtc.direct_api().remove_stream_rx(Ssrc::from(retired));
+        }
+        self.authenticated.push_back(ssrc);
+    }
+
+    fn finish_poll(&mut self, rtc: &mut Rtc) {
+        if let Some(rejected) = self.provisional.take() {
+            rtc.direct_api().remove_stream_rx(Ssrc::from(rejected));
+        }
+    }
+}
+
+#[derive(Default)]
 struct NvstAudioReceiver {
     last_sequence: Option<(u32, u16)>,
     discontinuity_pending: bool,
@@ -5075,6 +6649,7 @@ impl NvstAudioReceiver {
         let mut frames = Vec::with_capacity(missing_packets.min(MAX_REDUNDANT_AUDIO_BLOCKS) + 1);
         let mut append = |payload: Arc<[u8]>, timestamp: u32| {
             frames.push(EncodedMediaFrame {
+                sender_timing: None,
                 mid: track.mid.clone(),
                 codec: "opus".to_owned(),
                 payload,
@@ -5085,6 +6660,7 @@ impl NvstAudioReceiver {
                 received_at_us,
                 keyframe: false,
                 contiguous: true,
+                ssrc: Some(*header.ssrc),
             });
         };
         let recovered_packets = if *header.payload_type == GFN_RED_PAYLOAD_TYPE {
@@ -5199,7 +6775,7 @@ fn finish_nvst_input_handshake(
             .unwrap_or(u64::MAX);
         if !channels.send_activation(rtc, timestamp_us) {
             let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
-                "input activation could not be queued".to_owned(),
+                "input activation could not be queued",
             ));
             return false;
         }
@@ -5222,14 +6798,803 @@ fn finish_nvst_input_handshake(
     true
 }
 
+fn classify_nvst_unready_input(
+    rtc: &mut Rtc,
+    channels: Option<NvstInputChannels>,
+    message: &NvstEncodedInput,
+) -> NvstInputWrite {
+    if !rtc.is_alive()
+        || channels.is_some_and(|channels| !channels.encoded_channel_is_open(rtc, message))
+    {
+        NvstInputWrite::Closed
+    } else {
+        NvstInputWrite::Deferred
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_nvst_captured_input(
+    codec: &mut NvstInputCodec,
+    delivery: &mut NvstInputDelivery,
+    bytes: &[u8],
+    timestamp_us: u64,
+    reply: Option<mpsc::SyncSender<Result<(), TransportError>>>,
+    input_ready: &AtomicBool,
+    event_sender: &Sender<NvstReceiveEvent>,
+    idle_warning_active: &AtomicBool,
+    mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
+) -> bool {
+    let result = delivery.submit(codec, bytes, timestamp_us, |message| {
+        let outcome = send(message);
+        report_nvst_user_input(message, outcome, idle_warning_active, event_sender);
+        outcome
+    });
+    if let Err(error) = &result {
+        match error {
+            NvstInputDeliveryError::Encoding(error) => {
+                eprintln!("NVST input packet rejected: {error}")
+            }
+            NvstInputDeliveryError::Exhausted => eprintln!("NVST pending input queue exhausted"),
+            NvstInputDeliveryError::Closed => eprintln!("NVST input channel closed"),
+        }
+    }
+    let failed = result.is_err();
+    if let Some(reply) = reply {
+        let _ = reply.send(result.map_err(|_| TransportError::Closed));
+    }
+    if !failed {
+        return true;
+    }
+    input_ready.store(false, Ordering::Release);
+    let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+        "discrete input delivery failed; stopping to prevent stuck input",
+    ));
+    false
+}
+
+fn report_nvst_user_input(
+    message: &NvstEncodedInput,
+    outcome: NvstInputWrite,
+    idle_warning_active: &AtomicBool,
+    event_sender: &Sender<NvstReceiveEvent>,
+) {
+    if outcome.is_sent()
+        && message.is_meaningful()
+        && idle_warning_active.swap(false, Ordering::AcqRel)
+    {
+        let _ = event_sender.send(NvstReceiveEvent::UserInput);
+    }
+}
+
+struct EndpointGuard {
+    runtime: Arc<HidRuntime>,
+    token: EndpointToken,
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        self.runtime.close_endpoint(self.token);
+    }
+}
+
+const SONY_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(50);
+
+fn queue_hid_shutdown(
+    hid_session: &mut HidSession,
+    channels: NvstInputChannels,
+    rtc: &mut Rtc,
+) -> bool {
+    let mut queued = true;
+    for outbound in hid_session.retire_all() {
+        let command = match outbound {
+            HidOutbound::Release { low_id, bytes } => sony_report_command(low_id, &bytes),
+            HidOutbound::Removal { low_id } => {
+                sony_device_change_command(SonyDeviceControl::Removal, low_id)
+            }
+            HidOutbound::Attach { .. } | HidOutbound::Report { .. } => None,
+        };
+        if let Some(command) = command {
+            queued &= channels.send_control_teardown(rtc, &command);
+        }
+    }
+    queued
+}
+
+fn send_generic_hid_actions(
+    session: &mut GenericSession,
+    actions: Vec<GenericOutbound>,
+    mut send: impl FnMut(&[u8], bool) -> bool,
+) -> bool {
+    for action in actions {
+        let teardown = matches!(
+            action,
+            GenericOutbound::Detach { .. } | GenericOutbound::Report { release: true, .. }
+        );
+        let Some(command) = generic_hid_command(&action) else {
+            return false;
+        };
+        if !send(&command, teardown) {
+            return false;
+        }
+        session.sent(&action);
+    }
+    true
+}
+
+fn pump_generic_hid_pending(
+    runtime: &GenericRuntime,
+    session: &mut GenericSession,
+    release_epoch: &mut u64,
+    mut send: impl FnMut(&[u8], bool) -> bool,
+) -> bool {
+    let (capture, current_epoch) = runtime.capture_state();
+    if *release_epoch != current_epoch {
+        let releases = session.set_capture(false);
+        if !send_generic_hid_actions(session, releases, &mut send) {
+            return false;
+        }
+        *release_epoch = current_epoch;
+    }
+    let (inventory, _) = runtime.inventory_snapshot();
+    let actions = session.reconcile(&inventory, capture);
+    if !send_generic_hid_actions(session, actions, &mut send) {
+        return false;
+    }
+    for item in runtime.drain(32) {
+        let actions = match item {
+            GenericIngress::Report(report) => session.report(report).into_iter().collect(),
+            GenericIngress::Fault { slot, incarnation } => session.fault(slot, incarnation),
+            GenericIngress::Release { .. } => Vec::new(),
+        };
+        if !send_generic_hid_actions(session, actions, &mut send) {
+            return false;
+        }
+    }
+    runtime.publish_admissions(session);
+    true
+}
+
+fn store_generic_hid_message(
+    session: &mut GenericSession,
+    runtime: &GenericRuntime,
+    message: GenericHidMessage<'_>,
+    send: impl FnMut(&[u8], bool) -> bool,
+) -> bool {
+    match message {
+        GenericHidMessage::Response {
+            request_id,
+            control,
+            opaque,
+            device_id,
+        } => {
+            session.handle_response(request_id, control, opaque, device_id);
+            runtime.publish_admissions(session);
+        }
+        GenericHidMessage::Output {
+            device_id,
+            interface,
+            operation,
+            bytes,
+        } => {
+            if let Some(output) = session.output(device_id, interface, operation, bytes) {
+                let (slot, incarnation) = (output.slot, output.incarnation);
+                match runtime.push_output(output) {
+                    Ok(())
+                    | Err(
+                        GenericError::Inactive | GenericError::Unbound | GenericError::StaleSource,
+                    ) => {}
+                    Err(_) => {
+                        let actions = session.fault(slot, incarnation);
+                        runtime.publish_admissions(session);
+                        return send_generic_hid_actions(session, actions, send);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod generic_hid_tests {
+    use super::*;
+    use opennow_streamer_hid::generic::{GenericDevice, GenericInterface, GenericReport};
+
+    fn device(incarnation: u64) -> GenericDevice {
+        GenericDevice {
+            slot: 0,
+            incarnation,
+            vendor: 0x044f,
+            product: 0x0402,
+            revision: 0x0100,
+            interfaces: vec![GenericInterface {
+                number: 2,
+                descriptor: vec![
+                    0x05, 0x01, 0x09, 0x04, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15,
+                    0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
+                    0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0,
+                ],
+            }],
+        }
+    }
+
+    fn report(axis: u8) -> GenericReport {
+        GenericReport {
+            slot: 0,
+            incarnation: 1,
+            interface: 2,
+            operation: 0,
+            error: false,
+            bytes: vec![0xff, axis],
+        }
+    }
+
+    fn runtime() -> GenericRuntime {
+        let runtime = GenericRuntime::new();
+        runtime.replace_inventory(vec![device(1)]).unwrap();
+        runtime.bind_session(1);
+        runtime.set_capture(true);
+        runtime
+    }
+
+    fn admit(runtime: &GenericRuntime, session: &mut GenericSession) {
+        assert!(pump_generic_hid_pending(
+            runtime,
+            session,
+            &mut 0,
+            |_, teardown| {
+                assert!(!teardown);
+                true
+            }
+        ));
+        session.handle_response(10, 1, 0, 42);
+        assert!(session.output(42, 2, 0, &[1]).is_some());
+    }
+
+    #[test]
+    fn generic_admission_publication_tracks_server_response_and_pause_detach() {
+        use opennow_streamer_hid::generic::GenericAdmission;
+        for control in [0, 1, 2, 255] {
+            let runtime = runtime();
+            let mut source = device(1);
+            source.interfaces[0].descriptor.clear();
+            runtime.replace_inventory(vec![source]).unwrap();
+            let mut session = GenericSession::new(1);
+            let mut release_epoch = 0;
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut release_epoch,
+                |_, _| true
+            ));
+            assert_eq!(
+                runtime.admissions_snapshot()[0].admission,
+                GenericAdmission::Pending
+            );
+            assert!(store_generic_hid_message(
+                &mut session,
+                &runtime,
+                GenericHidMessage::Response {
+                    request_id: 10,
+                    control,
+                    opaque: u32::MAX,
+                    device_id: 42,
+                },
+                |_, _| true
+            ));
+            let expected = if control == 1 {
+                GenericAdmission::Admitted
+            } else {
+                GenericAdmission::Declined
+            };
+            assert_eq!(runtime.admissions_snapshot()[0].admission, expected);
+            if control != 1 {
+                continue;
+            }
+            runtime.set_capture(false);
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut release_epoch,
+                |_, teardown| teardown
+            ));
+            let status = runtime.admissions_snapshot()[0];
+            assert_eq!(status.incarnation, 1);
+            assert_eq!(status.admission, GenericAdmission::Pending);
+            runtime.set_capture(true);
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut release_epoch,
+                |_, teardown| !teardown
+            ));
+            assert_eq!(
+                runtime.admissions_snapshot()[0].admission,
+                GenericAdmission::Pending
+            );
+        }
+    }
+
+    #[test]
+    fn generic_registration_accepts_only_pending_sent_control_one_and_rejects_stale_ack() {
+        let runtime = runtime();
+        let mut session = GenericSession::new(1);
+        assert!(!pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| false
+        ));
+        session.handle_response(10, 1, 0, 42);
+        assert!(session.output(42, 2, 0, &[1]).is_none());
+        for (control, opaque, returned) in [(3, 0, 42), (1, 0, 255), (1, 0, 9)] {
+            let mut session = GenericSession::new(1);
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut 0,
+                |_, _| true
+            ));
+            session.handle_response(99, 1, 0, 42);
+            assert!(session.output(42, 2, 0, &[1]).is_none());
+            session.handle_response(10, control, opaque, returned);
+            assert!(session.output(returned, 2, 0, &[1]).is_none());
+        }
+        let mut session = GenericSession::new(1);
+        admit(&runtime, &mut session);
+        let actions = session.retire_all();
+        assert!(send_generic_hid_actions(
+            &mut session,
+            actions,
+            |_, teardown| teardown
+        ));
+        runtime.replace_inventory(vec![device(2)]).unwrap();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| true
+        ));
+        session.handle_response(10, 1, 0, 43);
+        assert!(session.output(43, 2, 0, &[1]).is_none());
+        session.handle_response(11, 1, 0xf, 44);
+        assert_eq!(session.output(44, 2, 0, &[1]).unwrap().incarnation, 2);
+    }
+
+    #[test]
+    fn generic_release_uses_last_successful_send_and_precedes_collapsed_capture_reports() {
+        let runtime = runtime();
+        let mut session = GenericSession::new(1);
+        admit(&runtime, &mut session);
+        runtime.submit_report(report(0xa5)).unwrap();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| true
+        ));
+        runtime.submit_report(report(0x55)).unwrap();
+        assert!(!pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| false
+        ));
+        runtime.set_capture(false);
+        runtime.set_capture(true);
+        runtime.submit_report(report(0x66)).unwrap();
+        let mut sent = vec![];
+        let mut epoch = 0;
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut epoch,
+            |command, teardown| {
+                sent.push((command.to_vec(), teardown));
+                true
+            }
+        ));
+        assert_eq!(epoch, 1);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(&sent[0].0[12..], &[0, 0xa5]);
+        assert!(sent[0].1);
+        assert_eq!(&sent[1].0[12..], &[0xff, 0x66]);
+        assert!(!sent[1].1);
+        runtime.set_capture(false);
+        assert!(!pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut epoch,
+            |_, _| false
+        ));
+        assert_eq!(epoch, 1);
+    }
+
+    #[test]
+    fn generic_wire_response_and_empty_get_error_round_trip_without_sony_haptics() {
+        let runtime = runtime();
+        let mut session = GenericSession::new(1);
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| true
+        ));
+        let response = [0x06, 0x02, 0x0b, 0, 0x1a, 0, 0, 0, 10, 1, 0, 0, 0, 0xf, 42];
+        for_each_generic_hid_message(&response, |message| {
+            assert!(store_generic_hid_message(
+                &mut session,
+                &runtime,
+                message,
+                |_, _| true
+            ));
+        });
+        assert!(session.output(42, 2, 0, &[1]).is_some());
+        let get = [0x06, 0x02, 0x0a, 0, 0x11, 0, 0, 0, 42, 2, 3, 1, 0, 1];
+        for_each_generic_hid_message(&get, |message| {
+            assert!(store_generic_hid_message(
+                &mut session,
+                &runtime,
+                message,
+                |_, _| true
+            ));
+        });
+        let output = runtime.take_output().unwrap();
+        assert_eq!(output.bytes, [1, 0, 1]);
+        runtime
+            .submit_report(GenericReport {
+                slot: output.slot,
+                incarnation: output.incarnation,
+                interface: output.interface,
+                operation: output.operation,
+                error: true,
+                bytes: vec![],
+            })
+            .unwrap();
+        let mut sent = vec![];
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |command, teardown| {
+                assert!(!teardown);
+                sent.push(command.to_vec());
+                true
+            }
+        ));
+        assert_eq!(
+            sent,
+            vec![vec![0x0d, 0x02, 8, 0, 0x22, 0x11, 0, 0, 0, 42, 1, 3]]
+        );
+        runtime.submit_report(report(0xa5)).unwrap();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| true
+        ));
+        runtime.set_capture(false);
+        sent.clear();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |command, teardown| {
+                assert!(teardown);
+                sent.push(command.to_vec());
+                true
+            }
+        ));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(&sent[0][12..], &[0, 0xa5]);
+    }
+
+    #[test]
+    fn generic_drain_is_bounded_and_fault_or_inventory_removal_releases_before_detach() {
+        let runtime = runtime();
+        let mut session = GenericSession::new(1);
+        admit(&runtime, &mut session);
+        for _ in 0..40 {
+            runtime.submit_report(report(0x77)).unwrap();
+        }
+        let mut count = 0;
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| {
+                count += 1;
+                true
+            }
+        ));
+        assert_eq!(count, 32);
+        assert_eq!(runtime.drain(32).len(), 8);
+        for _ in 0..64 {
+            runtime.submit_report(report(0x77)).unwrap();
+        }
+        assert_eq!(
+            runtime.submit_report(report(0x77)),
+            Err(GenericError::Overflow)
+        );
+        let mut sent = vec![];
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |command, teardown| {
+                sent.push(command.to_vec());
+                assert!(teardown);
+                true
+            }
+        ));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(&sent[0][12..], &[0, 0x77]);
+        assert_eq!(&sent[1][12..14], &[42, 3]);
+        assert!(session.output(42, 2, 0, &[1]).is_none());
+        runtime.replace_inventory(vec![device(2)]).unwrap();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |_, _| true
+        ));
+        session.handle_response(11, 1, 0, 43);
+        runtime.replace_inventory(vec![]).unwrap();
+        sent.clear();
+        assert!(pump_generic_hid_pending(
+            &runtime,
+            &mut session,
+            &mut 0,
+            |command, teardown| {
+                sent.push(command.to_vec());
+                assert!(teardown);
+                true
+            }
+        ));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(&sent[0][12..14], &[43, 3]);
+    }
+
+    #[test]
+    fn generic_outputs_are_typed_and_overflow_retires_source_or_reports_queue_failure() {
+        for queues_release in [true, false] {
+            let runtime = runtime();
+            let mut session = GenericSession::new(1);
+            admit(&runtime, &mut session);
+            runtime.submit_report(report(0xa5)).unwrap();
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut 0,
+                |_, _| true
+            ));
+            for _ in 0..32 {
+                assert!(store_generic_hid_message(
+                    &mut session,
+                    &runtime,
+                    GenericHidMessage::Output {
+                        device_id: 42,
+                        interface: 2,
+                        operation: 3,
+                        bytes: &[1, 0, 1],
+                    },
+                    |_, _| panic!("valid output should not send transport response")
+                ));
+            }
+            let mut sent = vec![];
+            assert_eq!(
+                store_generic_hid_message(
+                    &mut session,
+                    &runtime,
+                    GenericHidMessage::Output {
+                        device_id: 42,
+                        interface: 2,
+                        operation: 3,
+                        bytes: &[1, 0, 1],
+                    },
+                    |command, teardown| {
+                        sent.push(command.to_vec());
+                        assert!(teardown);
+                        queues_release
+                    }
+                ),
+                queues_release
+            );
+            assert!(session.output(42, 2, 0, &[1]).is_none());
+            assert_eq!(sent.len(), if queues_release { 2 } else { 1 });
+            let output = runtime.take_output().unwrap();
+            assert_eq!(
+                (
+                    output.slot,
+                    output.incarnation,
+                    output.interface,
+                    output.operation
+                ),
+                (0, 1, 2, 3)
+            );
+            assert_eq!(output.bytes, [1, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn generic_shutdown_queues_release_and_detach_and_invalid_descriptor_uses_detach() {
+        for valid_descriptor in [true, false] {
+            let runtime = runtime();
+            if !valid_descriptor {
+                let mut entry = device(1);
+                entry.interfaces[0].descriptor.clear();
+                runtime.replace_inventory(vec![entry]).unwrap();
+            }
+            let mut session = GenericSession::new(1);
+            admit(&runtime, &mut session);
+            runtime.submit_report(report(0xa5)).unwrap();
+            assert!(pump_generic_hid_pending(
+                &runtime,
+                &mut session,
+                &mut 0,
+                |_, _| true
+            ));
+            let mut sent = vec![];
+            let actions = session.retire_all();
+            assert!(send_generic_hid_actions(
+                &mut session,
+                actions,
+                |command, teardown| {
+                    sent.push(command.to_vec());
+                    assert!(teardown);
+                    true
+                }
+            ));
+            assert_eq!(sent.len(), if valid_descriptor { 2 } else { 1 });
+            assert_eq!(&sent.last().unwrap()[12..14], &[42, 3]);
+            runtime.unbind_session(1);
+            assert!(runtime.take_output().is_none());
+            assert!(session.retire_all().is_empty());
+        }
+    }
+}
+
+fn forward_rtc_outputs<F: FnMut(&Output)>(rtc: &mut Rtc, mut transmit: F, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        match rtc.poll_output() {
+            Ok(output @ Output::Transmit(_)) => transmit(&output),
+            Ok(_) | Err(_) => break,
+        }
+    }
+}
+
+fn pump_hid_pending(
+    hid_runtime: &HidRuntime,
+    hid_session: &mut HidSession,
+    input_codec: &mut NvstInputCodec,
+    channels: NvstInputChannels,
+    rtc: &mut Rtc,
+    published_mask: &mut u16,
+    timestamp_us: u64,
+) -> bool {
+    if hid_runtime.session_generation().is_none() {
+        return true;
+    }
+    let (inventory, inventory_epoch) = hid_runtime.inventory_snapshot();
+    let mut attaches = Vec::new();
+    for item in hid_session.reconcile(&inventory) {
+        match item {
+            HidOutbound::Release { low_id, bytes } => {
+                if let Some(command) = sony_report_command(low_id, &bytes)
+                    && !channels.send_control_teardown(rtc, &command)
+                {
+                    return false;
+                }
+            }
+            HidOutbound::Removal { low_id } => {
+                if let Some(command) =
+                    sony_device_change_command(SonyDeviceControl::Removal, low_id)
+                    && !channels.send_control_teardown(rtc, &command)
+                {
+                    return false;
+                }
+            }
+            HidOutbound::Attach { low_id } => attaches.push(low_id),
+            HidOutbound::Report { .. } => {}
+        }
+    }
+    let mask = hid_session.rich_slot_mask();
+    hid_runtime.set_session_admission(mask, inventory_epoch);
+    if mask != *published_mask {
+        let retirement = input_codec.set_rich_slot_mask(mask, timestamp_us);
+        let mut failed = false;
+        for message in &retirement {
+            if !channels.send_encoded(rtc, message).is_sent() {
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            *published_mask = mask;
+        } else {
+            return false;
+        }
+    }
+    for low_id in attaches {
+        if let Some(command) = sony_device_change_command(SonyDeviceControl::Attach, low_id)
+            && !channels.send_control(rtc, &command)
+        {
+            return false;
+        }
+    }
+    let mut published = true;
+    for item in hid_runtime.drain(DRAIN_PER_ITERATION) {
+        let (slot, faulted, observed_at_us) = match item {
+            IngressItem::Snapshot(snapshot) => {
+                if let Some((low_id, bytes)) = hid_session.build_report(&snapshot)
+                    && let Some(command) = sony_report_command(low_id, &bytes)
+                    && !channels.send_control(rtc, &command)
+                {
+                    published = false;
+                }
+                continue;
+            }
+            IngressItem::Release {
+                slot,
+                observed_at_us,
+                ..
+            } => (slot, false, observed_at_us),
+            IngressItem::Fault {
+                slot,
+                observed_at_us,
+                ..
+            } => (slot, true, observed_at_us),
+        };
+        hid_session.observe_slot(slot, observed_at_us);
+        if let Some((low_id, bytes)) = hid_session.release_snapshot(slot)
+            && let Some(command) = sony_report_command(low_id, &bytes)
+            && !channels.send_control_teardown(rtc, &command)
+        {
+            published = false;
+        }
+        if faulted {
+            eprintln!(
+                "Sony source in slot {slot} overflowed its bounded mailbox and was neutralized"
+            );
+        }
+    }
+    published
+}
+
+fn store_sony_output(
+    hid_session: &mut HidSession,
+    hid_runtime: &HidRuntime,
+    low_id: u8,
+    operation: &[u8],
+    haptics: &NvstHaptics,
+) {
+    let Some(rumble) = hid_session.take_output(operation, low_id) else {
+        return;
+    };
+    if !hid_runtime.output_admitted(rumble.slot) {
+        return;
+    }
+    haptics.store_sony(rumble);
+}
+
 fn run_nvst_webrtc_bundle(
     socket: UdpSocket,
     config: NvstVideoConfig,
-    commands: Receiver<UdpReceiverCommand>,
+    commands: CommandReceiver,
     outputs: NvstReceiverOutputs,
     transport_origin: Instant,
-    mut rtc: Rtc,
+    setup: NvstWorkerSetup,
+    mut send_keepalive: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>,
 ) {
+    let NvstWorkerSetup {
+        rtc: Some(mut rtc),
+        hid_runtime,
+        upstream_ready,
+    } = setup
+    else {
+        unreachable!("WebRTC bundle requires an RTC instance");
+    };
     let NvstReceiverOutputs {
         media_consumer,
         event_sender,
@@ -5238,39 +7603,44 @@ fn run_nvst_webrtc_bundle(
     } = outputs;
     let bundle_peer = config.bundle_peer();
     let local_port = socket.local_addr().map_or(0, |addr| addr.port());
-    let ping_payload = b"PING";
-    log_udp_receiver_start("bundle", &socket, bundle_peer, &config, ping_payload);
+    let ping_payload = config
+        .bundle_natt_remote_username
+        .clone()
+        .unwrap_or_else(|| "PING".to_owned());
+    log_udp_receiver_start(
+        "bundle",
+        &socket,
+        bundle_peer,
+        &config,
+        ping_payload.as_bytes(),
+    );
     let stun_credentials = config.stun_credentials.clone();
-    // Feedback plane shared with the Mjolnir video receiver: it publishes the
-    // stream SSRC/sequence and recovery requests; this bundle sends the RTCP
-    // Receiver Reports / NACK / PLI over the `rtcp1` SCTP data channel.
     let feedback = config.feedback();
-    // Arm startup before either feedback channel opens. In particular, control
-    // IDR must work even if no video packet has arrived to identify its SSRC.
-    feedback.request_keyframe();
     let audio_track = config.audio_track().cloned();
-    let frame_time_us = config.frame_time_us;
     // With a dedicated Mjolnir video socket the bundle only carries
     // control/audio keepalive traffic; the Mjolnir receiver owns the media
     // timeout, so the bundle must not raise a spurious media recovery.
+    let unified_socket = config.unified_socket;
     let owns_media_timeout = config.mjolnir_udp_port.is_none();
+    let mjolnir = config.carries_mjolnir_video();
+    let hid_device_mask = config.hid_device_mask();
     let physical_local = socket.local_addr().ok().map_or_else(
         || bundle_peer,
         |local| routed_host_addr(Some(bundle_peer), local),
     );
     let receive_destination = logical_ice_addr(physical_local, 1);
     let receive_source = logical_ice_addr(bundle_peer, 2);
+    let max_control_report_bytes = config.max_control_report_bytes;
     let mut receiver = NvstVideoReceiver::new(config);
     let mut video_delivery_gap = false;
     let mut datagram = vec![0_u8; 65_536];
     let mut inbound_datagrams = 0_u64;
     let mut outbound_datagrams = 0_u64;
-    let mut hole_punch_pings = 0_u64;
-    let mut ping_tracker = StreamPingTracker::default();
+    let mut keepalive = UdpKeepaliveState::default();
     let mut ice_responses = IceResponseTracker::default();
     let mut ice_ping_responses = 0;
     let mut last_hole_punch = Instant::now() - PING_INTERVAL_BEFORE_CONNECTION;
-    let mut seen_ssrcs = HashSet::new();
+    let mut audio_streams = NvstAudioStreams::default();
     let mut dtls_ready = false;
     let mut microphone_generation = 0;
     let mut microphone_sequence = 0_u64;
@@ -5282,51 +7652,144 @@ fn run_nvst_webrtc_bundle(
     let rtcp_sender_ssrc = RTCP_SENDER_SSRC;
     let mut last_rtcp_send = Instant::now() - SRTCP_RR_INTERVAL;
     let mut last_recovery_send = Instant::now();
-    let mut last_keyframe_attempt = Instant::now() - KEYFRAME_REQUEST_COOLDOWN;
+    let mut last_keyframe_attempt = Instant::now() - IDR_RETRY_INTERVAL;
     let mut keyframe_attempts = 0_u64;
     let mut last_keyframe_attempt_log: Option<Instant> = None;
     let mut rtcp_reports_sent = 0_u64;
-    let mut last_qos_report = QosReport::default();
-    let mut last_qos_send = Instant::now() - QOS_REPORT_INTERVAL;
-    let mut last_frame_pacing_send = Instant::now() - QOS_REPORT_INTERVAL;
+    let mut control_reports = ControlReportBatch::new(Instant::now(), max_control_report_bytes);
     let control_stats_origin = Instant::now();
     let mut last_control_stats_log = Instant::now();
-    let mut frame_acks_sent = 0_u64;
     let mut frame_pacing_reports_sent = 0_u64;
-    let mut qos_reports_sent = 0_u64;
-    let mut last_ack_frame = None;
     let mut sctp_started_at: Option<Instant> = None;
     let mut input_channels: Option<NvstInputChannels> = None;
+    let mut hid_session = hid_runtime.as_ref().map(|_| {
+        HidSession::new(SonyCapability {
+            server_mask: hid_device_mask,
+            ..SonyCapability::default()
+        })
+    });
+    let mut hid_published_mask = 0_u16;
+    let mut generic_session = hid_runtime
+        .as_ref()
+        .map(|runtime| GenericSession::new(runtime.session_generation().unwrap_or(0)));
+    let mut generic_release_epoch = 0;
     let mut input_state = NvstInputChannelState::default();
     let mut input_codec = NvstInputCodec::default();
+    let mut input_delivery = NvstInputDelivery::default();
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
     let mut cursor_capture = NvstCursorCapture::default();
     let mut control_keepalive_at = next_control_keepalive(Instant::now());
-    let mut input_timeout_reported = false;
+    let mut control_keepalive_health = ControlKeepaliveHealth::default();
+    let mut server_control_diagnostics = ServerControlDiagnostics::default();
+    let mut upstream_ready = upstream_ready;
+    let mut upstream_allowed = upstream_ready.is_none();
+    let mut pending_input_version = None;
     let mut audio_receiver = NvstAudioReceiver::default();
-    loop {
-        loop {
+    let mut audio_jitter = audio_track
+        .as_ref()
+        .map(|track| AudioJitterBuffer::new(track.clock_rate_hz));
+    let mut last_audio_jitter_log = Instant::now();
+    let mut liveness = BundleLiveness::default();
+    'bundle: loop {
+        let now = Instant::now();
+        if let Some(ready) = upstream_ready.as_ref() {
+            match ready.try_recv() {
+                Ok(()) => {
+                    feedback.complete_play(now);
+                    upstream_allowed = true;
+                    upstream_ready = None;
+                    control_keepalive_at = now;
+                    if sctp_started {
+                        sctp_started_at = Some(now);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::UpstreamGateClosed),
+                    );
+                    break 'bundle;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if upstream_allowed
+            && let Some(channels) = input_channels
+            && let Some(version) = pending_input_version.take()
+        {
+            if !input_state.activation_sent() {
+                cursor_capture.activate(now);
+                let _ = event_sender.send(NvstReceiveEvent::CursorCapture(true));
+            }
+            finish_nvst_input_handshake(
+                &mut input_state,
+                channels,
+                &mut rtc,
+                transport_origin,
+                &input_ready,
+                &event_sender,
+                version,
+            );
+        }
+        for _ in 0..COMMANDS_PER_ITERATION {
             match commands.try_recv() {
                 Ok(UdpReceiverCommand::Pause) => forward_optional(&event_sender, receiver.pause()),
                 Ok(UdpReceiverCommand::Resume) => {
                     forward_optional(&event_sender, receiver.resume())
                 }
                 Ok(UdpReceiverCommand::Recover) => {
+                    opennow_streamer_protocol::log::log_async(
+                        "WARN",
+                        "nvst-bundle",
+                        &format!(
+                            "recovery-snapshot {} inbound={inbound_datagrams} outbound={outbound_datagrams} dtls_ready={dtls_ready} sctp_started={sctp_started} input_ready={}",
+                            liveness.snapshot(Instant::now()),
+                            input_ready.load(Ordering::Acquire),
+                        ),
+                    );
                     forward_optional(&event_sender, receiver.recover())
                 }
                 Ok(UdpReceiverCommand::SendText { text, timestamp_us }) => {
-                    if !text.is_cancelled()
-                        && input_state.is_ready()
-                        && let Some(channels) = input_channels
-                        && !channels.send_text(&mut rtc, &text, timestamp_us)
-                    {
-                        eprintln!("NVST text submission rejected by reliable channel");
+                    let result = input_delivery.submit_text(text, timestamp_us, |message| {
+                        let outcome = if upstream_allowed
+                            && input_state.is_ready()
+                            && let Some(channels) = input_channels
+                        {
+                            input_state.send_encoded(channels, &mut rtc, message)
+                        } else {
+                            classify_nvst_unready_input(&mut rtc, input_channels, message)
+                        };
+                        report_nvst_user_input(
+                            message,
+                            outcome,
+                            &feedback.idle_warning_active,
+                            &event_sender,
+                        );
+                        outcome
+                    });
+                    match result {
+                        Ok(()) => {}
+                        Err(NvstInputDeliveryError::Exhausted) => {
+                            let _ = event_sender
+                                .send(NvstReceiveEvent::TextRejected("paste-queue-full"));
+                        }
+                        Err(_) => {
+                            input_ready.store(false, Ordering::Release);
+                            let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                                "text input channel closed",
+                            ));
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::InputDeliveryFailed),
+                            );
+                            break 'bundle;
+                        }
                     }
                 }
                 Ok(UdpReceiverCommand::SendInput { bytes, reply }) => {
-                    let mut sent = true;
-                    if input_state.is_ready()
+                    if upstream_allowed
+                        && input_state.is_ready()
                         && let Some(channels) = input_channels
                     {
                         let input_types = native_input_types(&bytes);
@@ -5379,66 +7842,126 @@ fn run_nvst_webrtc_bundle(
                             .as_micros()
                             .try_into()
                             .unwrap_or(u64::MAX);
-                        let previous_input_codec = input_codec.clone();
-                        match input_codec.encode(&bytes, timestamp_us) {
-                            Ok(messages) => {
-                                for message in messages {
-                                    if should_log {
-                                        eprintln!(
-                                            "NVST encoded input tx: route={:?} bytes={} raw={}",
-                                            message.route,
-                                            message.bytes.len(),
-                                            diagnostic_hex(&message.bytes, 128),
-                                        );
-                                    }
-                                    if !channels.send_encoded(&mut rtc, &message) {
-                                        sent = false;
-                                        input_codec = previous_input_codec;
-                                        eprintln!(
-                                            "NVST input packet could not be queued on {:?}",
-                                            message.route
-                                        );
-                                        break;
-                                    }
+                        if !send_nvst_captured_input(
+                            &mut input_codec,
+                            &mut input_delivery,
+                            &bytes,
+                            timestamp_us,
+                            reply,
+                            &input_ready,
+                            &event_sender,
+                            &feedback.idle_warning_active,
+                            |message| {
+                                if should_log {
+                                    eprintln!(
+                                        "NVST encoded input tx: route={:?} bytes={} raw={}",
+                                        message.route,
+                                        message.bytes.len(),
+                                        diagnostic_hex(&message.bytes, 128),
+                                    );
                                 }
-                            }
-                            Err(error) => {
-                                sent = false;
-                                eprintln!("NVST input packet rejected: {error}");
-                            }
+                                input_state.send_encoded(channels, &mut rtc, message)
+                            },
+                        ) {
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::InputDeliveryFailed),
+                            );
+                            break 'bundle;
                         }
                     } else {
-                        sent = false;
-                    }
-                    if let Some(reply) = reply {
-                        let _ = reply.send(if sent {
-                            Ok(())
-                        } else {
-                            Err(TransportError::InputNotReady)
-                        });
+                        let timestamp_us = transport_origin
+                            .elapsed()
+                            .as_micros()
+                            .try_into()
+                            .unwrap_or(u64::MAX);
+                        if !send_nvst_captured_input(
+                            &mut input_codec,
+                            &mut input_delivery,
+                            &bytes,
+                            timestamp_us,
+                            reply,
+                            &input_ready,
+                            &event_sender,
+                            &feedback.idle_warning_active,
+                            |message| {
+                                classify_nvst_unready_input(&mut rtc, input_channels, message)
+                            },
+                        ) {
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::InputDeliveryFailed),
+                            );
+                            break 'bundle;
+                        }
                     }
                 }
-                Ok(UdpReceiverCommand::Stop) | Err(TryRecvError::Disconnected) => {
-                    rtc.disconnect();
-                    forward_optional(&event_sender, receiver.stop());
-                    return;
+                command @ (Ok(UdpReceiverCommand::Stop(_)) | Err(TryRecvError::Disconnected)) => {
+                    let cause = match command {
+                        Ok(UdpReceiverCommand::Stop(cause)) => cause,
+                        _ => NvstStopCause::ControllerClosed,
+                    };
+                    if matches!(cause, NvstStopCause::InputDeliveryFailed) {
+                        input_ready.store(false, Ordering::Release);
+                        let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                            "discrete input admission exhausted; stopping to prevent stuck input",
+                        ));
+                    }
+                    opennow_streamer_protocol::log::log_async(
+                        "INFO",
+                        "nvst-bundle",
+                        &format!(
+                            "stop-snapshot {cause} {} inbound={inbound_datagrams} outbound={outbound_datagrams} dtls_ready={dtls_ready} sctp_started={sctp_started}",
+                            liveness.snapshot(Instant::now()),
+                        ),
+                    );
+                    forward_optional(&event_sender, receiver.stop(cause));
+                    break 'bundle;
                 }
                 Err(TryRecvError::Empty) => break,
             }
         }
 
+        if upstream_allowed
+            && let Some(channels) = input_channels
+            && input_delivery
+                .flush(|message| {
+                    let outcome = if input_state.is_ready() {
+                        input_state.send_encoded(channels, &mut rtc, message)
+                    } else {
+                        classify_nvst_unready_input(&mut rtc, Some(channels), message)
+                    };
+                    report_nvst_user_input(
+                        message,
+                        outcome,
+                        &feedback.idle_warning_active,
+                        &event_sender,
+                    );
+                    outcome
+                })
+                .is_err()
+        {
+            input_ready.store(false, Ordering::Release);
+            let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                "discrete input delivery failed; stopping to prevent stuck input",
+            ));
+            forward_optional(
+                &event_sender,
+                receiver.stop(NvstStopCause::InputDeliveryFailed),
+            );
+            break 'bundle;
+        }
+
         // Official first burst is three ICE Binding Requests, plus NATT
         // ping-string PING. After DTLS they keep pinging at 100ms.
-        let now = Instant::now();
-        if input_state.control_is_open() && now >= control_keepalive_at {
-            if let Some(channels) = input_channels
-                && !channels.send_keepalive(&mut rtc, 0)
-            {
-                eprintln!("NVST control keepalive could not be queued");
+        if upstream_allowed && input_state.control_is_open() && now >= control_keepalive_at {
+            if let Some(channels) = input_channels {
+                control_keepalive_health.record(channels.send_keepalive(&mut rtc, 0));
             }
             control_keepalive_at = next_control_keepalive(now);
         }
-        if let Some(channels) = input_channels
+        if upstream_allowed
+            && let Some(channels) = input_channels
             && cursor_capture.update(now, |command| match command {
                 CursorCommand::Capture(enabled) => {
                     channels.send_mouse_cursor_capture(&mut rtc, enabled)
@@ -5448,11 +7971,77 @@ fn run_nvst_webrtc_bundle(
         {
             let _ = event_sender.send(NvstReceiveEvent::CursorCapture(false));
         }
-        if !input_timeout_reported && input_state.handshake_timed_out(sctp_started_at, now) {
-            input_timeout_reported = true;
+        if upstream_allowed
+            && input_state.is_ready()
+            && input_delivery.is_empty()
+            && let (Some(hid_runtime), Some(hid_session), Some(channels)) =
+                (hid_runtime.as_ref(), hid_session.as_mut(), input_channels)
+        {
+            let timestamp_us = now
+                .duration_since(transport_origin)
+                .as_micros()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            if !pump_hid_pending(
+                hid_runtime,
+                hid_session,
+                &mut input_codec,
+                channels,
+                &mut rtc,
+                &mut hid_published_mask,
+                timestamp_us,
+            ) {
+                input_ready.store(false, Ordering::Release);
+                let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                    "sony hid output could not be queued; stopping to prevent stuck input",
+                ));
+                forward_optional(
+                    &event_sender,
+                    receiver.stop(NvstStopCause::HidOutputBlocked),
+                );
+                break 'bundle;
+            }
+        }
+        if upstream_allowed
+            && input_state.is_ready()
+            && let (Some(runtime), Some(session), Some(channels)) = (
+                hid_runtime.as_ref(),
+                generic_session.as_mut(),
+                input_channels,
+            )
+            && !pump_generic_hid_pending(
+                &runtime.generic,
+                session,
+                &mut generic_release_epoch,
+                |command, teardown| {
+                    if teardown {
+                        channels.send_control_teardown(&mut rtc, command)
+                    } else {
+                        channels.send_control(&mut rtc, command)
+                    }
+                },
+            )
+        {
+            input_ready.store(false, Ordering::Release);
             let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
-                "input handshake timed out".to_owned(),
+                "generic hid output could not be queued; stopping to prevent stuck input",
             ));
+            forward_optional(
+                &event_sender,
+                receiver.stop(NvstStopCause::HidOutputBlocked),
+            );
+            break 'bundle;
+        }
+        if upstream_allowed && input_state.handshake_timed_out(sctp_started_at, now) {
+            let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                "input handshake timed out",
+            ));
+            input_ready.store(false, Ordering::Release);
+            forward_optional(
+                &event_sender,
+                receiver.stop(NvstStopCause::InputDeliveryFailed),
+            );
+            break 'bundle;
         }
         let ping_interval = if dtls_ready {
             PING_INTERVAL_AFTER_CONNECTION
@@ -5470,9 +8059,15 @@ fn run_nvst_webrtc_bundle(
                         let ice = build_stun_binding_request(credentials, &ice_tid);
                         ice_bytes = ice.len();
                         if let Err(error) = socket.send_to(&ice, bundle_peer) {
+                            if udp_icmp_port_unreachable(&error) {
+                                continue;
+                            }
                             eprintln!("NVST ICE send failed: {error}");
-                            forward_optional(&event_sender, receiver.stop());
-                            return;
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::socket("bundle-ice-send", &error)),
+                            );
+                            break 'bundle;
                         }
                     }
                 }
@@ -5481,25 +8076,37 @@ fn run_nvst_webrtc_bundle(
             let natt = if getrandom::fill(&mut natt_tid).is_ok() {
                 let natt = build_natt_hole_punch_request(
                     &credentials.local_username_fragment,
-                    ping_payload,
+                    ping_payload.as_bytes(),
                     &credentials.remote_password,
                     &natt_tid,
                 );
                 let sent_at = Instant::now();
-                if let Err(error) = socket.send_to(&natt, bundle_peer) {
+                let result = send_keepalive(&socket, &natt, bundle_peer);
+                let sent = result.is_ok();
+                if let Err(error) = keepalive.record_send(
+                    result,
+                    Some(natt_tid),
+                    sent_at,
+                    receiver.config.timeout,
+                    "bundle-natt-send",
+                    local_port,
+                ) {
+                    log_udp_error("bundle-natt-send", local_port, &error);
                     eprintln!("NVST NATT send failed: {error}");
-                    forward_optional(&event_sender, receiver.stop());
-                    return;
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::socket("bundle-natt-send", &error)),
+                    );
+                    break 'bundle;
                 }
-                ping_tracker.sent(natt_tid, sent_at);
-                Some(natt)
+                sent.then_some(natt)
             } else {
                 None
             };
-            hole_punch_pings += 1;
-            if hole_punch_pings == 1 || hole_punch_pings % 50 == 0 {
+            if natt.is_some() && (keepalive.pings_sent == 1 || keepalive.pings_sent % 50 == 0) {
                 eprintln!(
-                    "NVST hole-punch ping={hole_punch_pings} dest={bundle_peer} iceBurst={} iceBytes={ice_bytes} nattBytes={} credentials=redacted",
+                    "NVST hole-punch ping={} dest={bundle_peer} iceBurst={} iceBytes={ice_bytes} nattBytes={} credentials=redacted",
+                    keepalive.pings_sent,
                     if dtls_ready { 0 } else { 3 },
                     natt.as_ref().map_or(0, Vec::len),
                 );
@@ -5507,94 +8114,153 @@ fn run_nvst_webrtc_bundle(
             last_hole_punch = now;
         }
 
-        if control_partial_open && let Some(channels) = input_channels {
-            while let Some(frame) = feedback.take_completed_frame() {
-                if now.duration_since(last_frame_pacing_send) >= QOS_REPORT_INTERVAL {
-                    // Packet-completion intervals are intentionally bursty and are not display
-                    // pacing error. Feeding that network jitter into the server PID made its
-                    // encoder cadence oscillate. Until a real vsync timestamp is available,
-                    // report a neutral error exactly as the unavailable ACK stage metrics do.
-                    let pacing =
-                        frame_pacing_report(frame.frame_number, frame_time_us, 0).encoded();
-                    if channels.send_partial_control(&mut rtc, &pacing) {
-                        frame_pacing_reports_sent = frame_pacing_reports_sent.saturating_add(1);
-                    }
-                    last_frame_pacing_send = now;
-                }
-                let client_time_ms = frame
-                    .accepted_at
-                    .saturating_duration_since(transport_origin)
-                    .as_secs_f64()
-                    * 1_000.0;
-                let ack = frame_ack(
-                    frame.frame_number,
-                    client_time_ms,
-                    frame.bytes,
-                    frame_time_us,
-                    None,
-                )
-                .encoded();
-                if !channels.send_partial_control(&mut rtc, &ack) {
-                    break;
-                }
-                frame_acks_sent = frame_acks_sent.saturating_add(1);
-                last_ack_frame = Some(frame.frame_number);
-            }
-        }
-
-        if control_partial_open
-            && now.duration_since(last_qos_send) >= QOS_REPORT_INTERVAL
+        if upstream_allowed
+            && control_partial_open
             && let Some(channels) = input_channels
         {
-            let report = feedback.qos_report(
-                &last_qos_report,
-                now.saturating_duration_since(transport_origin) >= QOS_WARM_UP,
-            );
-            let command = report.command().encoded();
-            if channels.send_partial_control(&mut rtc, &command) {
-                last_qos_report = report;
-                qos_reports_sent = qos_reports_sent.saturating_add(1);
+            let mut writable = !control_reports.flush_due(now)
+                || control_reports.flush(now, &feedback, |bytes| {
+                    channels.send_partial_control(&mut rtc, bytes)
+                });
+            while writable {
+                if !control_reports.fits(FRAME_ACK_RECORD_LEN) {
+                    writable = control_reports.flush(now, &feedback, |bytes| {
+                        channels.send_partial_control(&mut rtc, bytes)
+                    });
+                    if !writable {
+                        break;
+                    }
+                }
+                let Some(frame) = feedback.take_completed_frame() else {
+                    break;
+                };
+                let ack = frame.command(transport_origin).encoded();
+                control_reports.append_ack(frame, &ack, now);
+                if !control_reports.fits(FRAME_ACK_RECORD_LEN) {
+                    writable = control_reports.flush(now, &feedback, |bytes| {
+                        channels.send_partial_control(&mut rtc, bytes)
+                    });
+                }
             }
-            last_qos_send = now;
+            if writable
+                && feedback.presentation().send_due(now, |report| {
+                    channels.send_partial_control(&mut rtc, &frame_pacing_report(report).encoded())
+                })
+            {
+                frame_pacing_reports_sent = frame_pacing_reports_sent.saturating_add(1);
+            }
+            if writable
+                && control_reports.qos.is_none()
+                && now.duration_since(control_reports.last_qos_send) >= QOS_REPORT_INTERVAL
+            {
+                let report = feedback.qos_report_at(
+                    &control_reports.last_qos_report,
+                    now.saturating_duration_since(transport_origin),
+                    now,
+                );
+                let command = report.command().encoded();
+                if !control_reports.fits(command.len()) {
+                    writable = control_reports.flush(now, &feedback, |bytes| {
+                        channels.send_partial_control(&mut rtc, bytes)
+                    });
+                }
+                if writable {
+                    control_reports.append_qos(report, &command, now);
+                    let _ = control_reports.flush(now, &feedback, |bytes| {
+                        channels.send_partial_control(&mut rtc, bytes)
+                    });
+                }
+            }
         }
 
         if now.duration_since(last_control_stats_log) >= Duration::from_secs(10) {
+            let input_stats = input_delivery.snapshot();
+            opennow_streamer_protocol::log::log_async(
+                "INFO",
+                "nvst-input",
+                &format!(
+                    "pendingMessages={} pendingBytes={} pendingTextMessages={} pendingTextBytes={} deferredWrites={} droppedMotion={}",
+                    input_stats.pending_messages,
+                    input_stats.pending_bytes,
+                    input_stats.pending_text_messages,
+                    input_stats.pending_text_bytes,
+                    input_stats.deferred_writes,
+                    input_stats.dropped_motion,
+                ),
+            );
+            opennow_streamer_protocol::log::log_async(
+                "INFO",
+                "nvst-control",
+                &format!(
+                    "keepaliveFailures={} keepaliveConsecutiveFailures={} keepaliveRecoveries={} unknownCommands={} lastUnknownCommand={:?} malformedCommands={} invalidStreamCommands={}",
+                    control_keepalive_health.failures,
+                    control_keepalive_health.consecutive_failures,
+                    control_keepalive_health.recoveries,
+                    server_control_diagnostics.unknown,
+                    server_control_diagnostics.last_unknown,
+                    server_control_diagnostics.malformed,
+                    server_control_diagnostics.invalid_stream,
+                ),
+            );
             opennow_streamer_protocol::log::log_async(
                 "INFO",
                 "nvst-bundle",
                 &format!(
-                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} outbound={outbound_datagrams} pings={hole_punch_pings} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={frame_acks_sent} pacing={frame_pacing_reports_sent} qos={qos_reports_sent}",
+                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} outbound={outbound_datagrams} pings={} keepalive_deferred={} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={} pacing={frame_pacing_reports_sent} qos={} videoBytesAssembled={} qosBweKbps={} qosUtilPercent={} qosOwdUs={} qosJitterUs={}",
                     receiver.stats_line(control_stats_origin),
-                    bundle_peer.port()
+                    bundle_peer.port(),
+                    keepalive.pings_sent,
+                    keepalive.deferred_total,
+                    control_reports.frame_acks_sent,
+                    control_reports.qos_reports_sent,
+                    feedback.completed_frame_bytes.load(Ordering::Acquire),
+                    control_reports.last_qos_report.bandwidth.estimate_kbps,
+                    control_reports
+                        .last_qos_report
+                        .bandwidth
+                        .utilization_percent,
+                    control_reports.last_qos_report.bandwidth.queue_delay_us,
+                    control_reports.last_qos_report.bandwidth.jitter_us,
                 ),
             );
             eprintln!(
-                "NVST control-stats elapsed={:.1}s frameAck={frame_acks_sent} lastAck={last_ack_frame:?} pacing={frame_pacing_reports_sent} qos={qos_reports_sent}",
+                "NVST control-stats elapsed={:.1}s frameAck={} lastAck={:?} pacing={frame_pacing_reports_sent} qos={} assembledBytesAtLastQos={} qosBweKbps={} qosUtilPercent={} qosOwdUs={} qosJitterUs={}",
                 now.saturating_duration_since(control_stats_origin)
                     .as_secs_f64(),
+                control_reports.frame_acks_sent,
+                control_reports.last_ack_frame,
+                control_reports.qos_reports_sent,
+                control_reports.last_qos_report.bytes_received,
+                control_reports.last_qos_report.bandwidth.estimate_kbps,
+                control_reports
+                    .last_qos_report
+                    .bandwidth
+                    .utilization_percent,
+                control_reports.last_qos_report.bandwidth.queue_delay_us,
+                control_reports.last_qos_report.bandwidth.jitter_us,
+            );
+            eprintln!(
+                "NVST frame-stage-timings {}",
+                feedback.frame_stage_timings().log_line()
             );
             last_control_stats_log = now;
         }
 
-        // Send RTCP feedback over the rtcp1 SCTP channel once it is open and the
-        // Mjolnir receiver has bound the video stream. A Receiver Report goes out
-        // every second.
-        if rtcp_channel_open
+        if upstream_allowed
+            && uses_rtcp_video_feedback(mjolnir, rtcp_channel_open)
             && now.duration_since(last_rtcp_send) >= SRTCP_RR_INTERVAL
-            && let Some(channel_id) = rtcp_channel
             && let Some(report_block) = feedback.report_snapshot(true)
         {
-            let mut channel = rtc.channel(channel_id);
-            if let Some(channel) = channel.as_mut() {
-                let report = build_rtcp_receiver_report(rtcp_sender_ssrc, report_block);
-                if channel.write(true, &report).unwrap_or(false) {
-                    rtcp_reports_sent += 1;
-                    if rtcp_reports_sent == 1 || rtcp_reports_sent % 10 == 0 {
-                        eprintln!(
-                            "NVST rtcp1 RR sent={rtcp_reports_sent} mediaSsrc={} highestSeq={}",
-                            report_block.media_ssrc, report_block.highest_sequence,
-                        );
-                    }
+            let report = build_rtcp_receiver_report(rtcp_sender_ssrc, report_block);
+            let admitted =
+                input_channels.is_some_and(|channels| channels.send_rtcp(&mut rtc, &report));
+            if admitted {
+                rtcp_reports_sent += 1;
+                if rtcp_reports_sent == 1 || rtcp_reports_sent % 10 == 0 {
+                    eprintln!(
+                        "NVST rtcp1 RR sent={rtcp_reports_sent} mediaSsrc={} highestSeq={}",
+                        report_block.media_ssrc, report_block.highest_sequence,
+                    );
                 }
             }
             last_rtcp_send = now;
@@ -5603,30 +8269,33 @@ fn run_nvst_webrtc_bundle(
         // Loss feedback cannot wait for the one-second Receiver Report cadence:
         // request retransmission while the reorder buffer still holds later
         // packets, then request a keyframe if bounded recovery was exhausted.
-        if now.duration_since(last_recovery_send) >= RTCP_RECOVERY_INTERVAL
+        if upstream_allowed
+            && now.duration_since(last_recovery_send) >= RTCP_RECOVERY_INTERVAL
             && let Some((media_ssrc, _)) = feedback.stream_snapshot()
         {
-            if rtcp_channel_open
-                && let Some(channel_id) = rtcp_channel
-                && let Some(mut channel) = rtc.channel(channel_id)
-            {
-                if let Some((first_missing_index, last_missing_index)) = feedback.take_nack(now) {
-                    let nack = build_rtcp_nack(
+            if let Some(channels) = input_channels {
+                for _ in 0..MAX_NACK_REPORTS_PER_TICK {
+                    if !send_pending_nack(
+                        &feedback,
+                        now,
+                        &mut rtc,
+                        channels,
+                        mjolnir,
                         rtcp_sender_ssrc,
                         media_ssrc,
-                        first_missing_index,
-                        last_missing_index,
-                    );
-                    if channel.write(true, &nack).unwrap_or(false) {
-                        eprintln!(
-                            "NVST rtcp1 NACK sent for mediaSsrc={media_ssrc} missing={first_missing_index}..={last_missing_index}"
-                        );
-                    } else {
-                        feedback.mark_nack_send_failed(first_missing_index, last_missing_index);
+                    ) {
+                        break;
                     }
                 }
             }
             last_recovery_send = now;
+        }
+
+        if upstream_allowed
+            && input_state.control_is_open()
+            && let Some(channels) = input_channels
+        {
+            send_pending_frame_invalidation(&feedback, now, &mut rtc, channels);
         }
 
         // Do not gate control IDR on stream_snapshot(): it is needed most when
@@ -5635,19 +8304,15 @@ fn run_nvst_webrtc_bundle(
         let (try_pli, try_idr) = feedback.keyframe_request_routes(
             now,
             last_keyframe_attempt,
-            rtcp_channel_open,
+            uses_rtcp_video_feedback(mjolnir, rtcp_channel_open),
             input_state.control_is_open(),
         );
-        if try_pli || try_idr {
+        if upstream_allowed && (try_pli || try_idr) {
             let mut pli_queued = false;
-            if try_pli
-                && let Some((media_ssrc, _)) = feedback.stream_snapshot()
-                && let Some(channel_id) = rtcp_channel
-                && let Some(mut channel) = rtc.channel(channel_id)
-            {
-                pli_queued = channel
-                    .write(true, &build_rtcp_pli(rtcp_sender_ssrc, media_ssrc))
-                    .unwrap_or(false);
+            if try_pli && let Some((media_ssrc, _)) = feedback.stream_snapshot() {
+                let pli = build_rtcp_pli(rtcp_sender_ssrc, media_ssrc);
+                pli_queued =
+                    input_channels.is_some_and(|channels| channels.send_rtcp(&mut rtc, &pli));
             }
             let idr_queued = try_idr
                 && input_channels.is_some_and(|channels| {
@@ -5673,11 +8338,11 @@ fn run_nvst_webrtc_bundle(
         }
 
         let mut microphone_queue = microphone.lock().unwrap_or_else(|error| error.into_inner());
-        if microphone_generation != microphone_queue.generation {
+        if upstream_allowed && microphone_generation != microphone_queue.generation {
             microphone_generation = microphone_queue.generation;
             rtc.direct_api().remove_stream_tx(Ssrc::from(1));
         }
-        if dtls_ready {
+        if upstream_allowed && dtls_ready {
             while let Some(frame) = microphone_queue.pop(Instant::now()) {
                 rtc.direct_api()
                     .declare_stream_tx(Ssrc::from(1), None, Mid::from("2"), None)
@@ -5693,9 +8358,13 @@ fn run_nvst_webrtc_bundle(
         }
         let timeout = loop {
             match rtc.poll_output() {
-                Ok(Output::Timeout(timeout)) => break timeout,
+                Ok(Output::Timeout(timeout)) => {
+                    audio_streams.finish_poll(&mut rtc);
+                    break timeout;
+                }
                 Ok(Output::Transmit(transmit)) => {
                     outbound_datagrams += 1;
+                    liveness.last_outbound = Some(Instant::now());
                     let kind = if looks_like_stun(&transmit.contents) {
                         "stun"
                     } else if looks_like_dtls(&transmit.contents) {
@@ -5713,6 +8382,9 @@ fn run_nvst_webrtc_bundle(
                         );
                     }
                     if let Err(error) = socket.send_to(&transmit.contents, bundle_peer) {
+                        if udp_icmp_port_unreachable(&error) {
+                            continue;
+                        }
                         if peek_rtp_ssrc(&transmit.contents) == Some(1) {
                             microphone_queue.close();
                             microphone_generation = microphone_queue.generation;
@@ -5722,8 +8394,11 @@ fn run_nvst_webrtc_bundle(
                             continue;
                         }
                         eprintln!("NVST WebRTC send failed: {error}");
-                        forward_optional(&event_sender, receiver.stop());
-                        return;
+                        forward_optional(
+                            &event_sender,
+                            receiver.stop(NvstStopCause::socket("bundle-webrtc-send", &error)),
+                        );
+                        break 'bundle;
                     }
                     ice_responses.sent(&transmit.contents);
                     // Official ICE-on WebRtcTransport skips setupDtls until a real
@@ -5737,6 +8412,7 @@ fn run_nvst_webrtc_bundle(
                         Instant::now(),
                     ),
                     Event::IceConnectionStateChange(state) => {
+                        liveness.ice_state = Some(state);
                         opennow_streamer_protocol::log::log_async(
                             "INFO",
                             "nvst-ice",
@@ -5748,48 +8424,37 @@ fn run_nvst_webrtc_bundle(
                     }
                     Event::Connected => {
                         dtls_ready = true;
+                        feedback
+                            .authenticated_transport_ready
+                            .store(true, Ordering::Release);
                         let _ = event_sender.send(NvstReceiveEvent::TransportReady("dtls"));
                         eprintln!("NVST DTLS handshake complete; waiting for SRTP/Mjolnir");
                         if !sctp_started {
                             sctp_started = true;
                             sctp_started_at = Some(Instant::now());
                             rtc.direct_api().start_sctp(true);
-                            let channels = NvstInputChannels::create(&mut rtc);
-                            rtcp_channel = Some(channels.rtcp);
+                            let channels = NvstInputChannels::create(&mut rtc, !mjolnir);
+                            rtcp_channel = channels.rtcp;
                             input_channels = Some(channels);
                             let _ = event_sender.send(NvstReceiveEvent::TransportReady("sctp"));
-                            eprintln!("NVST SCTP started with the eight-channel Bifrost profile");
+                            eprintln!(
+                                "NVST SCTP started with {} data channels",
+                                6 + usize::from(channels.cursor.is_some())
+                                    + usize::from(channels.rtcp.is_some())
+                            );
                         }
                     }
                     Event::ChannelOpen(id, label) => {
                         eprintln!("NVST data channel open: id={id:?} label={label}");
                         if let Some(channels) = input_channels {
                             if id == channels.control_reliable {
-                                if !channels.send_keepalive(&mut rtc, 0) {
-                                    eprintln!("NVST initial control keepalive could not be queued");
-                                }
-                                control_keepalive_at = next_control_keepalive(Instant::now());
+                                control_keepalive_at = Instant::now();
                             }
                             if id == channels.control_partial {
                                 control_partial_open = true;
                             }
                             if let Some(version) = input_state.channel_opened(channels, id) {
-                                if !input_state.activation_sent() {
-                                    cursor_capture.activate(Instant::now());
-                                    let _ =
-                                        event_sender.send(NvstReceiveEvent::CursorCapture(true));
-                                }
-                                if !finish_nvst_input_handshake(
-                                    &mut input_state,
-                                    channels,
-                                    &mut rtc,
-                                    transport_origin,
-                                    &input_ready,
-                                    &event_sender,
-                                    version,
-                                ) {
-                                    continue;
-                                }
+                                pending_input_version = Some(version);
                             }
                         }
                         if Some(id) == rtcp_channel {
@@ -5797,6 +8462,7 @@ fn run_nvst_webrtc_bundle(
                         }
                     }
                     Event::ChannelData(data) => {
+                        liveness.last_channel_data = Some(Instant::now());
                         if let Some(channels) = input_channels
                             && channels.contains(data.id)
                         {
@@ -5804,9 +8470,62 @@ fn run_nvst_webrtc_bundle(
                             if data.id == channels.control_reliable
                                 || data.id == channels.control_partial
                             {
+                                if feedback.receive_server_control(
+                                    &data.data,
+                                    &mut server_control_diagnostics,
+                                    &event_sender,
+                                ) {
+                                    input_ready.store(false, Ordering::Release);
+                                    break 'bundle;
+                                }
                                 feedback.haptics.receive(&data.data);
                             }
-                            let cursor_messages = if data.id == channels.cursor {
+                            if data.id == channels.control_reliable
+                                && let (Some(hid_session), Some(hid_runtime)) =
+                                    (hid_session.as_mut(), hid_runtime.as_ref())
+                            {
+                                for_each_sony_output(&data.data, |low_id, operation| {
+                                    store_sony_output(
+                                        hid_session,
+                                        hid_runtime,
+                                        low_id,
+                                        operation,
+                                        &feedback.haptics,
+                                    );
+                                });
+                            }
+                            if data.id == channels.control_reliable
+                                && let (Some(session), Some(runtime)) =
+                                    (generic_session.as_mut(), hid_runtime.as_ref())
+                            {
+                                let mut queued = true;
+                                for_each_generic_hid_message(&data.data, |message| {
+                                    if queued {
+                                        queued = store_generic_hid_message(
+                                            session,
+                                            &runtime.generic,
+                                            message,
+                                            |command, teardown| {
+                                                if teardown {
+                                                    channels
+                                                        .send_control_teardown(&mut rtc, command)
+                                                } else {
+                                                    channels.send_control(&mut rtc, command)
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                if !queued {
+                                    input_ready.store(false, Ordering::Release);
+                                    forward_optional(
+                                        &event_sender,
+                                        receiver.stop(NvstStopCause::HidOutputBlocked),
+                                    );
+                                    break 'bundle;
+                                }
+                            }
+                            let cursor_messages = if Some(data.id) == channels.cursor {
                                 Vec::new()
                             } else {
                                 server_cursor_messages(&data.data)
@@ -5836,7 +8555,7 @@ fn run_nvst_webrtc_bundle(
                                 }
                             }
 
-                            if data.id == channels.cursor {
+                            if Some(data.id) == channels.cursor {
                                 if !valid_cursor_channel_message(&data.data) {
                                     eprintln!(
                                         "NVST malformed cursor-channel notification ignored: bytes={}",
@@ -5871,21 +8590,7 @@ fn run_nvst_webrtc_bundle(
                             && let Some(version) =
                                 input_state.channel_data(channels, data.id, &data.data)
                         {
-                            if !input_state.activation_sent() {
-                                cursor_capture.activate(Instant::now());
-                                let _ = event_sender.send(NvstReceiveEvent::CursorCapture(true));
-                            }
-                            if !finish_nvst_input_handshake(
-                                &mut input_state,
-                                channels,
-                                &mut rtc,
-                                transport_origin,
-                                &input_ready,
-                                &event_sender,
-                                version,
-                            ) {
-                                continue;
-                            }
+                            pending_input_version = Some(version);
                         } else if Some(data.id) == rtcp_channel {
                             eprintln!(
                                 "NVST rtcp1 inbound: id={:?} binary={} bytes={}",
@@ -5896,20 +8601,34 @@ fn run_nvst_webrtc_bundle(
                         }
                     }
                     Event::ChannelClose(id) => {
+                        liveness.channels_closed += 1;
+                        opennow_streamer_protocol::log::log_async(
+                            "WARN",
+                            "nvst-sctp",
+                            &format!(
+                                "channel-close label={} {}",
+                                input_channels.map_or("unknown", |channels| channels.label(id)),
+                                liveness.snapshot(Instant::now()),
+                            ),
+                        );
                         if let Some(channels) = input_channels {
                             if id == channels.control_reliable {
                                 cursor_capture.reset();
                             }
-                            let input_channel_closed = id == channels.input_partial;
-                            if input_state.channel_closed(channels, id) || input_channel_closed {
+                            if input_state.channel_closed(channels, id) {
                                 input_ready.store(false, Ordering::Release);
-                                let reason = if input_channel_closed {
+                                let reason = if id == channels.input_partial {
                                     "partially reliable input data channel closed"
                                 } else {
                                     "reliable input data channel closed"
                                 };
-                                let _ = event_sender
-                                    .send(NvstReceiveEvent::InputUnavailable(reason.to_owned()));
+                                let _ =
+                                    event_sender.send(NvstReceiveEvent::InputUnavailable(reason));
+                                forward_optional(
+                                    &event_sender,
+                                    receiver.stop(NvstStopCause::InputDeliveryFailed),
+                                );
+                                break 'bundle;
                             }
                         }
                         if input_channels.is_some_and(|channels| id == channels.control_partial) {
@@ -5926,55 +8645,45 @@ fn run_nvst_webrtc_bundle(
                             matches_audio_track(audio, outer_payload_type, *packet.header.ssrc)
                         });
                         if is_audio {
-                            let audio = audio_track.as_ref().expect("audio track checked above");
+                            audio_streams.authenticated(&mut rtc, *packet.header.ssrc);
                             let received_at_us = packet
                                 .timestamp
                                 .saturating_duration_since(transport_origin)
                                 .as_micros()
                                 .try_into()
                                 .unwrap_or(u64::MAX);
-                            let frames = match audio_receiver.depacketize(
-                                audio,
-                                &packet.header,
-                                packet.payload,
-                                received_at_us,
-                            ) {
-                                Ok(frames) => frames,
-                                Err(reason) => {
-                                    let _ = event_sender.send(NvstReceiveEvent::Dropped(reason));
-                                    continue;
-                                }
-                            };
-                            for frame in frames {
-                                match audio_receiver.deliver(&media_consumer, frame) {
-                                    Ok(()) | Err(TransportError::MediaConsumerBackpressured) => {}
-                                    Err(_) => {
-                                        let _ = event_sender.send(NvstReceiveEvent::Dropped(
-                                            NvstDropReason::MediaConsumerClosed,
-                                        ));
-                                        rtc.disconnect();
-                                        forward_optional(&event_sender, receiver.stop());
-                                        return;
-                                    }
-                                }
+                            if let Some(jitter) = audio_jitter.as_mut() {
+                                jitter.push(
+                                    AudioPacket {
+                                        header: packet.header,
+                                        payload: packet.payload,
+                                        received_at_us,
+                                    },
+                                    Instant::now(),
+                                );
                             }
                         } else {
+                            let received_at = Instant::now();
                             for event in receiver.process_mjolnir_payload(
                                 *packet.header.ssrc,
                                 packet.header.timestamp,
                                 &packet.payload,
-                                Instant::now(),
+                                received_at,
                             ) {
                                 if !forward_receive_event(
                                     &media_consumer,
                                     &event_sender,
+                                    &feedback,
                                     transport_origin,
+                                    received_at,
                                     &mut video_delivery_gap,
                                     event,
                                 ) {
-                                    rtc.disconnect();
-                                    forward_optional(&event_sender, receiver.stop());
-                                    return;
+                                    forward_optional(
+                                        &event_sender,
+                                        receiver.stop(NvstStopCause::MediaConsumerClosed),
+                                    );
+                                    break 'bundle;
                                 }
                             }
                         }
@@ -5983,31 +8692,85 @@ fn run_nvst_webrtc_bundle(
                 },
                 Err(error) => {
                     eprintln!("NVST WebRTC bundle failed: {error}");
-                    forward_optional(&event_sender, receiver.stop());
-                    return;
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::webrtc("poll-output", &error)),
+                    );
+                    break 'bundle;
                 }
             }
         };
 
         drop(microphone_queue);
+        if let (Some(jitter), Some(track)) = (audio_jitter.as_mut(), audio_track.as_ref()) {
+            while let Some(packet) = jitter.pop(Instant::now()) {
+                let frames = match audio_receiver.depacketize(
+                    track,
+                    &packet.header,
+                    packet.payload,
+                    packet.received_at_us,
+                ) {
+                    Ok(frames) => frames,
+                    Err(reason) => {
+                        let _ = event_sender.send(NvstReceiveEvent::Dropped(reason));
+                        continue;
+                    }
+                };
+                for frame in frames {
+                    match audio_receiver.deliver(&media_consumer, frame) {
+                        Ok(()) | Err(TransportError::MediaConsumerBackpressured) => {}
+                        Err(_) => {
+                            let _ = event_sender.send(NvstReceiveEvent::Dropped(
+                                NvstDropReason::MediaConsumerClosed,
+                            ));
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::MediaConsumerClosed),
+                            );
+                            break 'bundle;
+                        }
+                    }
+                }
+            }
+            if last_audio_jitter_log.elapsed() >= Duration::from_secs(1) {
+                opennow_streamer_protocol::log::log_async(
+                    "INFO",
+                    "audio-jitter",
+                    &format!(
+                        "target_ms={} queued={} stats={:?}",
+                        jitter.target_ms(),
+                        jitter.len(),
+                        jitter.stats
+                    ),
+                );
+                last_audio_jitter_log = Instant::now();
+            }
+        }
         let wait = timeout
             .saturating_duration_since(Instant::now())
             .min(CONTROL_RECEIVE_POLL_INTERVAL);
         if wait.is_zero() {
             if let Err(error) = rtc.handle_input(Input::Timeout(Instant::now())) {
                 eprintln!("NVST WebRTC timer failed: {error}");
-                forward_optional(&event_sender, receiver.stop());
-                return;
+                forward_optional(
+                    &event_sender,
+                    receiver.stop(NvstStopCause::webrtc("timer", &error)),
+                );
+                break 'bundle;
             }
         } else {
             if let Err(error) = socket.set_read_timeout(Some(wait)) {
                 eprintln!("NVST UDP timeout configuration failed: {error}");
-                forward_optional(&event_sender, receiver.stop());
-                return;
+                forward_optional(
+                    &event_sender,
+                    receiver.stop(NvstStopCause::socket("bundle-read-timeout", &error)),
+                );
+                break 'bundle;
             }
             match socket.recv_from(&mut datagram) {
                 Ok((length, source)) => {
                     inbound_datagrams += 1;
+                    liveness.last_inbound = Some(Instant::now());
                     if inbound_datagrams == 1 {
                         log_udp_first_inbound(
                             "bundle",
@@ -6028,9 +8791,11 @@ fn run_nvst_webrtc_bundle(
                     if source != bundle_peer {
                         continue;
                     }
+                    liveness.last_peer_inbound = liveness.last_inbound;
+                    feedback.record_socket_receive(StreamSocket::Bundle, true, dtls_ready, length);
                     if let Some(credentials) = stun_credentials.as_ref() {
                         let received_at = Instant::now();
-                        if let Some(elapsed) = ping_tracker.receive(
+                        if let Some(elapsed) = keepalive.ping_tracker.receive(
                             &datagram[..length],
                             source,
                             credentials,
@@ -6040,28 +8805,47 @@ fn run_nvst_webrtc_bundle(
                         }
                     }
                     if datagram[..length] == *b"PING" {
-                        if let Err(error) = socket.send_to(b"PONG", source) {
+                        if let Err(error) = socket.send_to(b"PONG", source)
+                            && !udp_icmp_port_unreachable(&error)
+                        {
                             eprintln!("NVST PONG send failed: {error}");
-                            forward_optional(&event_sender, receiver.stop());
-                            return;
+                            forward_optional(
+                                &event_sender,
+                                receiver.stop(NvstStopCause::socket("bundle-pong-send", &error)),
+                            );
+                            break 'bundle;
                         }
                         continue;
                     }
                     if looks_like_rtp(&datagram[..length])
-                        && let Some(ssrc) = peek_rtp_ssrc(&datagram[..length])
-                        && seen_ssrcs.insert(ssrc)
+                        && (!dtls_ready
+                            || !audio_track.as_ref().is_some_and(|audio| {
+                                audio_streams.admit(&mut rtc, audio, &datagram[..length])
+                            }))
                     {
-                        let mid = audio_track
-                            .as_ref()
-                            .filter(|audio| {
-                                peek_rtp_payload_type(&datagram[..length]).is_some_and(
-                                    |payload_type| matches_audio_track(audio, payload_type, ssrc),
-                                )
-                            })
-                            .map_or_else(|| Mid::from("0"), |audio| Mid::from(audio.mid.as_str()));
-                        rtc.direct_api()
-                            .expect_stream_rx(Ssrc::from(ssrc), None, mid, None);
-                        eprintln!("NVST expecting SSRC {ssrc} on bundle mid={mid}");
+                        if unified_socket {
+                            let received_at = Instant::now();
+                            for event in
+                                receiver.process_datagram(source, &datagram[..length], received_at)
+                            {
+                                if !forward_receive_event(
+                                    &media_consumer,
+                                    &event_sender,
+                                    &feedback,
+                                    transport_origin,
+                                    received_at,
+                                    &mut video_delivery_gap,
+                                    event,
+                                ) {
+                                    forward_optional(
+                                        &event_sender,
+                                        receiver.stop(NvstStopCause::MediaConsumerClosed),
+                                    );
+                                    break 'bundle;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     let destination = receive_destination;
                     let contents = match datagram[..length].try_into() {
@@ -6086,28 +8870,56 @@ fn run_nvst_webrtc_bundle(
                         },
                     )) {
                         eprintln!("NVST WebRTC handle_input failed: {error}");
-                        forward_optional(&event_sender, receiver.stop());
-                        return;
+                        forward_optional(
+                            &event_sender,
+                            receiver.stop(NvstStopCause::webrtc("receive", &error)),
+                        );
+                        break 'bundle;
                     }
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
+                Err(error) if udp_receive_is_idle(&error) => {
+                    if udp_icmp_port_unreachable(&error) {
+                        liveness.port_unreachable += 1;
+                        if liveness.port_unreachable == 1 {
+                            log_udp_error("bundle-receive-port-unreachable", local_port, &error);
+                        }
+                        thread::sleep(CONTROL_RECEIVE_POLL_INTERVAL);
+                    }
                     let _ = rtc.handle_input(Input::Timeout(Instant::now()));
                 }
                 Err(error) => {
                     log_udp_error("bundle-receive", local_port, &error);
-                    forward_optional(&event_sender, receiver.stop());
-                    return;
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::socket("bundle-receive", &error)),
+                    );
+                    break 'bundle;
                 }
             }
         }
 
+        let now = Instant::now();
+        if unified_socket {
+            for event in receiver.poll_recovery(now) {
+                if !forward_receive_event(
+                    &media_consumer,
+                    &event_sender,
+                    &feedback,
+                    transport_origin,
+                    now,
+                    &mut video_delivery_gap,
+                    event,
+                ) {
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::MediaConsumerClosed),
+                    );
+                    break 'bundle;
+                }
+            }
+        }
         let timeout = if owns_media_timeout {
-            receiver.poll_timeout(Instant::now())
+            receiver.poll_timeout(now)
         } else {
             None
         };
@@ -6116,22 +8928,103 @@ fn run_nvst_webrtc_bundle(
                 "NVST WebRTC timeout counters: inbound={inbound_datagrams}, dtlsReady={dtls_ready}"
             );
         }
+        let packets_stalled = timeout.is_some();
         forward_optional(&event_sender, timeout);
+        if unified_socket && !packets_stalled {
+            forward_frame_progress(&mut receiver, &event_sender, now);
+        }
     }
+    input_ready.store(false, Ordering::Release);
+    let timestamp_us = transport_origin
+        .elapsed()
+        .as_micros()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    let neutral_input = input_delivery.take_neutral_input(timestamp_us);
+    if let Some(channels) = input_channels {
+        let mut neutral_queued = true;
+        for message in neutral_input {
+            neutral_queued &= channels.send_control_teardown(&mut rtc, &message.bytes);
+        }
+        if !neutral_queued {
+            opennow_streamer_protocol::log::log_async(
+                "WARN",
+                "nvst-input",
+                "input neutralization could not be fully queued on the closing reliable channel; session is terminal",
+            );
+        }
+    }
+    let mut shutdown_queued = true;
+    if let (Some(hid_session), Some(channels)) = (hid_session.as_mut(), input_channels) {
+        shutdown_queued &= queue_hid_shutdown(hid_session, channels, &mut rtc);
+    }
+    if let (Some(session), Some(channels)) = (generic_session.as_mut(), input_channels) {
+        let actions = session.retire_all();
+        shutdown_queued &= send_generic_hid_actions(session, actions, |command, _| {
+            channels.send_control_teardown(&mut rtc, command)
+        });
+    }
+    forward_rtc_outputs(
+        &mut rtc,
+        |output| {
+            if let Output::Transmit(transmit) = output {
+                let _ = socket.send_to(&transmit.contents, bundle_peer);
+            }
+        },
+        SONY_SHUTDOWN_FLUSH_BUDGET,
+    );
+    if let Some(hid_runtime) = hid_runtime.as_ref()
+        && let Some(generation) = hid_runtime.session_generation()
+    {
+        hid_runtime.unbind_session(generation);
+    }
+    if !shutdown_queued {
+        input_ready.store(false, Ordering::Release);
+        let _ = event_sender.send(NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(
+            NvstStopCause::HidOutputBlocked,
+        )));
+    }
+    rtc.disconnect();
 }
 
 fn run_nvst_udp_receiver(
     socket: UdpSocket,
     config: NvstVideoConfig,
-    commands: Receiver<UdpReceiverCommand>,
+    commands: CommandReceiver,
     outputs: NvstReceiverOutputs,
     transport_origin: Instant,
-    rtc: Option<Rtc>,
+    setup: NvstWorkerSetup,
 ) {
-    if let Some(rtc) = rtc {
-        run_nvst_webrtc_bundle(socket, config, commands, outputs, transport_origin, rtc);
+    if setup.rtc.is_some() {
+        run_nvst_webrtc_bundle(
+            socket,
+            config,
+            commands,
+            outputs,
+            transport_origin,
+            setup,
+            |socket, packet, peer| socket.send_to(packet, peer),
+        );
         return;
     }
+    run_nvst_video_receiver(
+        socket,
+        config,
+        commands,
+        outputs,
+        transport_origin,
+        |socket, packet, peer| socket.send_to(packet, peer),
+    );
+}
+
+fn run_nvst_video_receiver(
+    socket: UdpSocket,
+    config: NvstVideoConfig,
+    commands: CommandReceiver,
+    outputs: NvstReceiverOutputs,
+    transport_origin: Instant,
+    mut send_keepalive: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>,
+) {
     let local_port = socket.local_addr().map_or(0, |addr| addr.port());
     log_udp_receiver_start(
         "video",
@@ -6145,14 +9038,14 @@ fn run_nvst_udp_receiver(
         event_sender,
         ..
     } = outputs;
+    let feedback = config.feedback();
     let mut receiver = NvstVideoReceiver::new(config);
     let mut video_delivery_gap = false;
     let stun_credentials = receiver.config.stun_credentials.clone();
     let mut datagram = vec![0_u8; 65_536];
     let mut peer_seen = false;
     let mut last_ping = Instant::now() - PING_INTERVAL_BEFORE_CONNECTION;
-    let mut pings_sent = 0_u64;
-    let mut ping_tracker = StreamPingTracker::default();
+    let mut keepalive = UdpKeepaliveState::default();
     let mut inbound_datagrams = 0_u64;
     let mut handled_stun = 0_u64;
     let mut invalid_stun = 0_u64;
@@ -6161,8 +9054,10 @@ fn run_nvst_udp_receiver(
     let mut receiver_reports_sent = 0_u64;
     let stats_origin = Instant::now();
     let mut last_stats_log = Instant::now();
+    let mut last_inbound_at = None;
+    let mut port_unreachable = 0_u64;
     loop {
-        loop {
+        for _ in 0..COMMANDS_PER_ITERATION {
             match commands.try_recv() {
                 Ok(UdpReceiverCommand::Pause) => forward_optional(&event_sender, receiver.pause()),
                 Ok(UdpReceiverCommand::Resume) => {
@@ -6177,8 +9072,12 @@ fn run_nvst_udp_receiver(
                         let _ = reply.send(Err(TransportError::InputNotReady));
                     }
                 }
-                Ok(UdpReceiverCommand::Stop) | Err(TryRecvError::Disconnected) => {
-                    forward_optional(&event_sender, receiver.stop());
+                command @ (Ok(UdpReceiverCommand::Stop(_)) | Err(TryRecvError::Disconnected)) => {
+                    let cause = match command {
+                        Ok(UdpReceiverCommand::Stop(cause)) => cause,
+                        _ => NvstStopCause::ControllerClosed,
+                    };
+                    forward_optional(&event_sender, receiver.stop(cause));
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -6199,7 +9098,10 @@ fn run_nvst_udp_receiver(
                 let mut transaction_id = [0_u8; 12];
                 if let Err(error) = getrandom::fill(&mut transaction_id) {
                     eprintln!("NVST NATT transaction generation failed: {error}");
-                    forward_optional(&event_sender, receiver.stop());
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::RandomnessUnavailable),
+                    );
                     return;
                 }
                 let ping = build_natt_hole_punch_request(
@@ -6209,34 +9111,50 @@ fn run_nvst_udp_receiver(
                     &transaction_id,
                 );
                 let sent_at = Instant::now();
-                for port in receiver.config.video_peer_ports() {
-                    let peer = SocketAddr::new(receiver.config.video_peer.ip(), port);
-                    if let Err(error) = socket.send_to(&ping, peer) {
-                        log_udp_error("video-natt-send", local_port, &error);
-                        eprintln!("NVST NATT send failed: {error}");
-                        forward_optional(&event_sender, receiver.stop());
-                        return;
-                    }
-                    pings_sent += 1;
+                if let Err(error) = keepalive.record_send(
+                    send_keepalive(&socket, &ping, receiver.config.video_peer),
+                    Some(transaction_id),
+                    sent_at,
+                    receiver.config.timeout,
+                    "video-natt-send",
+                    local_port,
+                ) {
+                    log_udp_error("video-natt-send", local_port, &error);
+                    eprintln!("NVST NATT send failed: {error}");
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::socket("video-natt-send", &error)),
+                    );
+                    return;
                 }
-                ping_tracker.sent(transaction_id, sent_at);
             } else {
-                for port in receiver.config.video_peer_ports() {
-                    let peer = SocketAddr::new(receiver.config.video_peer.ip(), port);
-                    if let Err(error) = socket.send_to(&receiver.config.ping_payload, peer) {
-                        log_udp_error("video-ping-send", local_port, &error);
-                        eprintln!("NVST ping send failed: {error}");
-                        forward_optional(&event_sender, receiver.stop());
-                        return;
-                    }
-                    pings_sent += 1;
+                if let Err(error) = keepalive.record_send(
+                    send_keepalive(
+                        &socket,
+                        &receiver.config.ping_payload,
+                        receiver.config.video_peer,
+                    ),
+                    None,
+                    now,
+                    receiver.config.timeout,
+                    "video-ping-send",
+                    local_port,
+                ) {
+                    log_udp_error("video-ping-send", local_port, &error);
+                    eprintln!("NVST ping send failed: {error}");
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::socket("video-ping-send", &error)),
+                    );
+                    return;
                 }
             }
             last_ping = now;
         }
 
+        let inbound_before = inbound_datagrams;
         match socket.recv_from(&mut datagram) {
-            Ok((length, source)) => {
+            Ok((length, source)) => 'datagram: {
                 inbound_datagrams += 1;
                 if inbound_datagrams == 1 {
                     log_udp_first_inbound(
@@ -6253,14 +9171,24 @@ fn run_nvst_udp_receiver(
                     );
                 }
                 let expected_source = receiver.config.accepts_video_source(source);
+                let authenticated_before = receiver.last_authenticated_packet.is_some();
+                feedback.record_socket_receive(
+                    StreamSocket::Video,
+                    expected_source,
+                    authenticated_before,
+                    length,
+                );
                 if !expected_source {
                     wrong_source += 1;
                 }
                 if expected_source && let Some(credentials) = stun_credentials.as_ref() {
                     let received_at = Instant::now();
-                    if let Some(elapsed) =
-                        ping_tracker.receive(&datagram[..length], source, credentials, received_at)
-                    {
+                    if let Some(elapsed) = keepalive.ping_tracker.receive(
+                        &datagram[..length],
+                        source,
+                        credentials,
+                        received_at,
+                    ) {
                         receiver
                             .config
                             .feedback()
@@ -6272,58 +9200,100 @@ fn run_nvst_udp_receiver(
                             peer_seen = true;
                             if let Some(response) = response
                                 && let Err(error) = socket.send_to(&response, source)
+                                && !udp_icmp_port_unreachable(&error)
                             {
                                 eprintln!("NVST STUN response send failed: {error}");
-                                forward_optional(&event_sender, receiver.stop());
+                                forward_optional(
+                                    &event_sender,
+                                    receiver.stop(NvstStopCause::socket(
+                                        "video-stun-response-send",
+                                        &error,
+                                    )),
+                                );
                                 return;
                             }
-                            continue;
+                            break 'datagram;
                         }
                         StunDatagram::Invalid => {
                             invalid_stun += 1;
-                            continue;
+                            break 'datagram;
                         }
                         StunDatagram::NotStun => non_stun += 1,
                     }
                 }
-                let events = receiver.process_datagram(source, &datagram[..length], Instant::now());
+                let received_at = Instant::now();
+                let events = receiver.process_datagram(source, &datagram[..length], received_at);
+                if !authenticated_before {
+                    feedback.record_socket_receive(
+                        StreamSocket::Video,
+                        expected_source,
+                        receiver.last_authenticated_packet.is_some(),
+                        length,
+                    );
+                }
                 for event in events {
                     if !forward_receive_event(
                         &media_consumer,
                         &event_sender,
+                        &feedback,
                         transport_origin,
+                        received_at,
                         &mut video_delivery_gap,
                         event,
                     ) {
-                        forward_optional(&event_sender, receiver.stop());
+                        forward_optional(
+                            &event_sender,
+                            receiver.stop(NvstStopCause::MediaConsumerClosed),
+                        );
                         return;
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if udp_receive_is_idle(&error) => {
+                if udp_icmp_port_unreachable(&error) {
+                    port_unreachable += 1;
+                    if port_unreachable == 1 {
+                        log_udp_error("video-receive-port-unreachable", local_port, &error);
+                    }
+                    thread::sleep(UDP_RECEIVE_POLL_INTERVAL);
+                }
+            }
             Err(error) => {
                 log_udp_error("video-receive", local_port, &error);
-                forward_optional(&event_sender, receiver.stop());
+                forward_optional(
+                    &event_sender,
+                    receiver.stop(NvstStopCause::socket("video-receive", &error)),
+                );
                 return;
             }
         }
         let now = Instant::now();
+        if inbound_datagrams != inbound_before {
+            last_inbound_at = Some(now);
+        }
         if let Some(report) = receiver.poll_receiver_report(now) {
             if let Err(error) = socket.send_to(&report, receiver.config.video_peer) {
-                eprintln!("NVST receiver report send failed: {error}");
-                forward_optional(&event_sender, receiver.stop());
-                return;
+                if !udp_icmp_port_unreachable(&error) {
+                    eprintln!("NVST receiver report send failed: {error}");
+                    forward_optional(
+                        &event_sender,
+                        receiver.stop(NvstStopCause::socket("video-receiver-report-send", &error)),
+                    );
+                    return;
+                }
+            } else {
+                receiver_reports_sent += 1;
             }
-            receiver_reports_sent += 1;
         }
         if now.duration_since(last_stats_log) >= Duration::from_secs(10) {
             last_stats_log = now;
+            let pings_sent = keepalive.pings_sent;
+            let keepalive_deferred = keepalive.deferred_total;
             opennow_streamer_protocol::log::log_async(
                 "INFO",
                 "nvst-video",
                 &format!(
-                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} pings={pings_sent} rr={receiver_reports_sent} stun_ok={handled_stun} stun_invalid={invalid_stun} wrong_source={wrong_source}",
+                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} pings={pings_sent} keepalive_deferred={keepalive_deferred} rr={receiver_reports_sent} stun_ok={handled_stun} stun_invalid={invalid_stun} wrong_source={wrong_source}",
                     receiver.stats_line(stats_origin),
                     receiver.config.video_peer.port()
                 ),
@@ -6333,14 +9303,33 @@ fn run_nvst_udp_receiver(
                 receiver.stats_line(stats_origin),
             );
         }
+        for event in receiver.poll_recovery(now) {
+            if !forward_receive_event(
+                &media_consumer,
+                &event_sender,
+                &feedback,
+                transport_origin,
+                now,
+                &mut video_delivery_gap,
+                event,
+            ) {
+                forward_optional(
+                    &event_sender,
+                    receiver.stop(NvstStopCause::MediaConsumerClosed),
+                );
+                return;
+            }
+        }
         let timeout = receiver.poll_timeout(now);
         if timeout.is_some() {
+            let pings_sent = keepalive.pings_sent;
             opennow_streamer_protocol::log::log_async(
                 "WARN",
                 "nvst-video",
                 &format!(
-                    "media-timeout local_port={local_port} peer_port={} inbound={inbound_datagrams} pings={pings_sent} stun_ok={handled_stun} wrong_source={wrong_source} {} firewall_status=unknown",
+                    "media-timeout local_port={local_port} peer_port={} inbound={inbound_datagrams} rx_idle_ms={} port_unreachable={port_unreachable} pings={pings_sent} stun_ok={handled_stun} wrong_source={wrong_source} {} firewall_status=unknown",
                     receiver.config.video_peer.port(),
+                    idle_ms(last_inbound_at, now),
                     receiver.stats_line(stats_origin)
                 ),
             );
@@ -6355,7 +9344,59 @@ fn run_nvst_udp_receiver(
                 );
             }
         }
+        let packets_stalled = timeout.is_some();
         forward_optional(&event_sender, timeout);
+        if !packets_stalled {
+            forward_frame_progress(&mut receiver, &event_sender, now);
+        }
+    }
+}
+
+fn forward_frame_progress(
+    receiver: &mut NvstVideoReceiver,
+    event_sender: &Sender<NvstReceiveEvent>,
+    now: Instant,
+) {
+    if let Some(event) = receiver.poll_frame_progress(
+        now,
+        NvstFrameProgressPolicy {
+            stall: receiver.config.timeout,
+            keyframe_grace: receiver.config.timeout,
+        },
+    ) {
+        match event {
+            NvstFrameProgressEvent::KeyframeRequested {
+                idle_for,
+                last_assembled_frame_index,
+            } => {
+                opennow_streamer_protocol::log::log_async(
+                    "WARN",
+                    "nvst-video",
+                    &format!("produced-frame stall idle_for={idle_for:?}; requested a keyframe"),
+                );
+                let _ = event_sender.send(NvstReceiveEvent::FrameProgressStall {
+                    idle_for,
+                    last_assembled_frame_index,
+                    recovery_required: false,
+                });
+            }
+            NvstFrameProgressEvent::RecoveryNeeded {
+                idle_for,
+                last_assembled_frame_index,
+            } => {
+                let _ = event_sender.send(NvstReceiveEvent::FrameProgressStall {
+                    idle_for,
+                    last_assembled_frame_index,
+                    recovery_required: true,
+                });
+                let _ = event_sender.send(NvstReceiveEvent::RecoveryNeeded(
+                    NvstRecovery::FrameProgress {
+                        idle_for,
+                        last_assembled_frame_index,
+                    },
+                ));
+            }
+        }
     }
 }
 
@@ -6368,12 +9409,15 @@ fn forward_optional(sender: &Sender<NvstReceiveEvent>, event: Option<NvstReceive
 fn forward_receive_event(
     media_consumer: &MediaConsumer,
     event_sender: &Sender<NvstReceiveEvent>,
+    feedback: &SharedNvstFeedback,
     transport_origin: Instant,
+    delivered_at: Instant,
     delivery_gap: &mut bool,
     event: NvstReceiveEvent,
 ) -> bool {
     if let NvstReceiveEvent::Frame(frame) = event {
         let media_frame = EncodedMediaFrame {
+            sender_timing: frame.sender_timing,
             mid: "nvst-video-0".to_owned(),
             codec: frame.codec.label().to_owned(),
             payload: Arc::from(frame.bytes),
@@ -6388,13 +9432,17 @@ fn forward_receive_event(
                 .unwrap_or(u64::MAX),
             keyframe: frame.keyframe,
             contiguous: frame.contiguous && !*delivery_gap,
+            ssrc: None,
         };
+        let frame_index = frame.frame_index;
+        feedback.publish_assembled_frame(frame_index, delivered_at);
         let (reason, keep_running) = match deliver_media_frame(media_consumer, media_frame) {
             Ok(()) => {
                 *delivery_gap = false;
                 return true;
             }
             Err(TransportError::MediaConsumerBackpressured) => {
+                feedback.retire_undelivered_frame(frame_index);
                 // This is loss AFTER assembly. Preserve it until a frame really
                 // reaches the decoder; requesting an IDR alone leaves dependent
                 // frames decoding against a missing reference in the meantime.
@@ -6402,9 +9450,13 @@ fn forward_receive_event(
                 (NvstDropReason::MediaConsumerBackpressured, true)
             }
             Err(TransportError::MediaConsumerClosed) => {
+                feedback.retire_undelivered_frame(frame_index);
                 (NvstDropReason::MediaConsumerClosed, false)
             }
-            Err(_) => (NvstDropReason::MediaConsumerClosed, false),
+            Err(_) => {
+                feedback.retire_undelivered_frame(frame_index);
+                (NvstDropReason::MediaConsumerClosed, false)
+            }
         };
         let _ = event_sender.send(NvstReceiveEvent::Dropped(reason));
         return keep_running;
@@ -6418,9 +9470,195 @@ mod tests {
     static PREFERRED_NVST_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn stop_causes_report_operation_and_os_code_without_endpoints() {
+        use super::NvstStopCause;
+
+        let error = std::io::Error::from_raw_os_error(10054);
+        let cause = NvstStopCause::socket("bundle-receive", &error);
+        assert_eq!(
+            cause.to_string(),
+            format!(
+                "cause=socket operation=bundle-receive kind={:?} os_code=10054",
+                error.kind()
+            )
+        );
+        let error = std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "203.0.113.9:5004 private",
+        );
+        let cause = NvstStopCause::socket("video-ping-send", &error).to_string();
+        assert_eq!(
+            cause,
+            "cause=socket operation=video-ping-send kind=ConnectionAborted os_code=none"
+        );
+        assert!(!cause.contains("203.0.113.9") && !cause.contains("private"));
+        assert_eq!(
+            NvstStopCause::webrtc(
+                "receive",
+                &str0m::RtcError::RemoteSdp("203.0.113.9 private".to_owned())
+            )
+            .to_string(),
+            "cause=webrtc operation=receive error=sdp"
+        );
+        assert_eq!(
+            NvstStopCause::InputDeliveryFailed.to_string(),
+            "cause=input-delivery-failed"
+        );
+    }
+
+    #[test]
+    fn bundle_liveness_snapshot_reports_idle_ages_per_direction() {
+        use super::BundleLiveness;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            BundleLiveness::default().snapshot(now),
+            "rx_idle_ms=none peer_rx_idle_ms=none tx_idle_ms=none sctp_rx_idle_ms=none ice_state=none port_unreachable=0 channels_closed=0"
+        );
+        let liveness = BundleLiveness {
+            last_inbound: Some(now - Duration::from_millis(2_100)),
+            last_peer_inbound: Some(now - Duration::from_millis(2_100)),
+            last_outbound: Some(now - Duration::from_millis(40)),
+            last_channel_data: Some(now - Duration::from_millis(9_500)),
+            ice_state: Some(str0m::IceConnectionState::Completed),
+            port_unreachable: 3,
+            channels_closed: 2,
+        };
+        assert_eq!(
+            liveness.snapshot(now),
+            "rx_idle_ms=2100 peer_rx_idle_ms=2100 tx_idle_ms=40 sctp_rx_idle_ms=9500 ice_state=Completed port_unreachable=3 channels_closed=2"
+        );
+    }
+
+    #[test]
+    fn stream_socket_receive_byte_counts_saturate_without_losing_updates() {
+        use super::{NvstFeedbackState, StreamSocket};
+        use std::sync::atomic::Ordering;
+
+        let feedback = NvstFeedbackState::default();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let feedback = &feedback;
+                scope.spawn(move || {
+                    for _ in 0..1_000 {
+                        feedback.record_socket_receive(StreamSocket::Bundle, true, true, 7);
+                    }
+                });
+            }
+        });
+        assert_eq!(feedback.socket_receive_bytes(), 56_000);
+
+        feedback
+            .bundle_receive_bytes
+            .store(u64::MAX - 1, Ordering::Relaxed);
+        feedback.record_socket_receive(StreamSocket::Bundle, true, true, 0);
+        assert_eq!(feedback.socket_receive_bytes(), u64::MAX - 1);
+        feedback.record_socket_receive(StreamSocket::Bundle, true, true, 2);
+        assert_eq!(feedback.socket_receive_bytes(), u64::MAX);
+        feedback.record_socket_receive(StreamSocket::Bundle, true, true, 1);
+        assert_eq!(feedback.socket_receive_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn stream_socket_receive_counts_peer_datagram_lengths_once_across_sockets() {
+        use super::{NvstFeedbackState, StreamSocket};
+
+        let feedback = NvstFeedbackState::default();
+        feedback.record_socket_receive(StreamSocket::Bundle, false, true, 99_000);
+        feedback.record_socket_receive(StreamSocket::Bundle, true, false, 88_000);
+        assert_eq!(feedback.socket_receive_bytes(), 0);
+
+        let bundle_control = 1_300;
+        let bundle_audio = 800;
+        let video_data = 1_400;
+        let video_fec = 300;
+        let video_retransmission = 1_400;
+        feedback.record_socket_receive(StreamSocket::Bundle, true, true, bundle_control);
+        feedback.record_socket_receive(StreamSocket::Bundle, true, true, bundle_audio);
+        feedback.record_socket_receive(StreamSocket::Video, true, true, video_data);
+        feedback.record_socket_receive(StreamSocket::Video, true, true, video_fec);
+        feedback.record_socket_receive(StreamSocket::Video, true, true, video_retransmission);
+        feedback.record_socket_receive(StreamSocket::Video, false, true, 77_000);
+        assert_eq!(feedback.socket_receive_bytes(), 5_200);
+        assert_eq!(NvstFeedbackState::default().socket_receive_bytes(), 0);
+    }
+
+    #[test]
+    fn continuous_motion_cannot_starve_network_keepalive_or_stop() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config = config();
+        config.video_peer = server.local_addr().unwrap();
+        config.client_udp_port = client.local_addr().unwrap().port();
+        let (media, _frames) = mpsc::sync_channel(1);
+        let (events, _received) = mpsc::channel();
+        let session = spawn_nvst_mjolnir_receiver(client, config, media, events).unwrap();
+        session.input_ready.store(true, Ordering::Release);
+        let control = session.control();
+        let producer_control = control.clone();
+        let (done, finished) = mpsc::sync_channel(1);
+        let producer = thread::spawn(move || {
+            let mut motion = vec![0; 22];
+            motion[..4].copy_from_slice(&7_u32.to_le_bytes());
+            while producer_control.queue_input(motion.clone(), true).is_ok() {}
+            done.send(()).unwrap();
+        });
+        let mut packet = [0; 2048];
+        server.recv_from(&mut packet).unwrap();
+        server.recv_from(&mut packet).unwrap();
+        let stopped_at = Instant::now();
+        control.stop().unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        producer.join().unwrap();
+        session.stop();
+        assert!(stopped_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn outer_input_admission_is_bounded_before_worker_drain() {
+        let (commands, receiver) = command_queue();
+        let control = NvstUdpReceiverControl {
+            commands,
+            input_ready: Arc::new(AtomicBool::new(true)),
+            microphone: Arc::new(Mutex::new(MicrophoneQueue::new(false))),
+        };
+        let mut rejected = false;
+        for _ in 0..257 {
+            let mut key = vec![0; 18];
+            key[..4].copy_from_slice(&3_u32.to_le_bytes());
+            rejected |= control.queue_input(key, false).is_err();
+        }
+        assert!(
+            rejected,
+            "discrete overflow must settle instead of growing the queue"
+        );
+        drop(receiver);
+    }
+
+    #[test]
+    fn outer_stop_preempts_queued_input() {
+        let (commands, receiver) = command_queue();
+        let control = NvstUdpReceiverControl {
+            commands,
+            input_ready: Arc::new(AtomicBool::new(true)),
+            microphone: Arc::new(Mutex::new(MicrophoneQueue::new(false))),
+        };
+        control.queue_input(vec![0; 18], false).unwrap();
+        control.stop().unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(UdpReceiverCommand::Stop(_))
+        ));
+    }
+
+    #[test]
     fn typed_text_queue_preserves_order_reservation_and_readiness() {
         use opennow_streamer_protocol::text_input::{TextInputError, TextInputSlot};
-        let (commands, receiver) = std::sync::mpsc::channel();
+        let (commands, receiver) = command_queue();
         let control = super::NvstUdpReceiverControl {
             commands,
             input_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6471,14 +9709,34 @@ mod tests {
         include!("nvst_audio_tests.rs");
     }
 
+    mod input_lifecycle_tests {
+        include!("nvst_input_lifecycle_tests.rs");
+    }
+
     mod ping_tests {
         include!("nvst_ping_tests.rs");
     }
     mod recovery_tests {
         include!("nvst_recovery_tests.rs");
     }
+    mod progress_tests {
+        include!("nvst_progress_tests.rs");
+    }
     mod qos_tests {
         include!("nvst_qos_tests.rs");
+    }
+    mod budget_tests {
+        include!("nvst_budget_tests.rs");
+    }
+    mod server_control_tests {
+        include!("nvst_server_control_tests.rs");
+    }
+    mod nack_tests {
+        include!("nvst_nack_tests.rs");
+    }
+
+    mod sender_timing_tests {
+        include!("nvst_sender_timing_tests.rs");
     }
     use super::*;
     use serde_json::json;
@@ -6488,10 +9746,390 @@ mod tests {
     const TEST_PEER: &str = "192.0.2.20";
 
     #[test]
+    fn asynchronous_discrete_input_write_rejection_requests_terminal_shutdown() {
+        for input_type in [3_u32, 4, 8, 9, 10] {
+            let mut packet = vec![0; if input_type == 10 { 22 } else { 18 }];
+            packet[..4].copy_from_slice(&input_type.to_le_bytes());
+            let mut codec = NvstInputCodec::default();
+            let mut delivery = NvstInputDelivery::default();
+            let ready = AtomicBool::new(true);
+            let (events, received) = mpsc::channel();
+            let mut writes = 0;
+            assert!(send_nvst_captured_input(
+                &mut codec,
+                &mut delivery,
+                &packet,
+                1,
+                None,
+                &ready,
+                &events,
+                &AtomicBool::new(false),
+                |message| {
+                    writes += 1;
+                    assert_eq!(
+                        message.route,
+                        super::super::nvst_input::NvstInputRoute::ControlReliable
+                    );
+                    NvstInputWrite::Deferred
+                },
+            ));
+            assert_eq!(writes, 1);
+            assert!(ready.load(Ordering::Acquire));
+            assert!(received.try_recv().is_err());
+            let mut retry_writes = 0;
+            delivery
+                .flush(|_| {
+                    retry_writes += 1;
+                    NvstInputWrite::Sent
+                })
+                .unwrap();
+            assert_eq!(retry_writes, 1);
+        }
+    }
+
+    #[test]
+    fn asynchronous_motion_write_rejection_remains_nonterminal() {
+        for (input_type, length) in [(5_u32, 26), (7, 22)] {
+            let mut packet = vec![0; length];
+            packet[..4].copy_from_slice(&input_type.to_le_bytes());
+            let ready = AtomicBool::new(true);
+            let (events, received) = mpsc::channel();
+            let mut writes = 0;
+            assert!(send_nvst_captured_input(
+                &mut NvstInputCodec::default(),
+                &mut NvstInputDelivery::default(),
+                &packet,
+                1,
+                None,
+                &ready,
+                &events,
+                &AtomicBool::new(false),
+                |_| {
+                    writes += 1;
+                    NvstInputWrite::Deferred
+                },
+            ));
+            assert_eq!(writes, 1);
+            assert!(ready.load(Ordering::Acquire));
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn synchronous_input_write_rejection_preserves_error_reply() {
+        let mut packet = vec![0; 18];
+        packet[..4].copy_from_slice(&4_u32.to_le_bytes());
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        let (reply, result) = mpsc::sync_channel(1);
+        assert!(!send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
+            &packet,
+            1,
+            Some(reply),
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| NvstInputWrite::Closed,
+        ));
+        assert!(matches!(
+            result.try_recv().unwrap(),
+            Err(TransportError::Closed)
+        ));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::InputUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn asynchronous_discrete_input_success_keeps_session_ready() {
+        let mut packet = vec![0; 18];
+        packet[..4].copy_from_slice(&4_u32.to_le_bytes());
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        let mut writes = 0;
+        let warning = AtomicBool::new(true);
+        assert!(send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
+            &packet,
+            1,
+            None,
+            &ready,
+            &events,
+            &warning,
+            |_| {
+                writes += 1;
+                NvstInputWrite::Sent
+            },
+        ));
+        assert_eq!(writes, 1);
+        assert!(ready.load(Ordering::Acquire));
+        assert!(!warning.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::UserInput
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn deferred_input_clears_idle_warning_only_when_it_is_written_and_only_once() {
+        let mut packet = vec![0; 18];
+        packet[..4].copy_from_slice(&4_u32.to_le_bytes());
+        let mut delivery = NvstInputDelivery::default();
+        let ready = AtomicBool::new(true);
+        let warning = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        let (reply, result) = mpsc::sync_channel(1);
+        assert!(send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut delivery,
+            &packet,
+            1,
+            Some(reply),
+            &ready,
+            &events,
+            &warning,
+            |_| NvstInputWrite::Deferred,
+        ));
+        assert!(result.try_recv().unwrap().is_ok());
+        assert!(warning.load(Ordering::Acquire));
+        assert!(received.try_recv().is_err());
+        delivery
+            .flush(|message| {
+                report_nvst_user_input(message, NvstInputWrite::Sent, &warning, &events);
+                NvstInputWrite::Sent
+            })
+            .unwrap();
+        assert!(!warning.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::UserInput
+        ));
+        assert!(send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut delivery,
+            &packet,
+            2,
+            None,
+            &ready,
+            &events,
+            &warning,
+            |_| NvstInputWrite::Sent,
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn heartbeat_empty_gamepad_and_nonmeaningful_success_do_not_clear_idle_warning() {
+        let warning = AtomicBool::new(true);
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        let mut gamepad = vec![0; 38];
+        gamepad[..4].copy_from_slice(&12_u32.to_le_bytes());
+        let mut haptics = vec![0; 6];
+        haptics[..4].copy_from_slice(&13_u32.to_le_bytes());
+        let mut locks = vec![0; 5];
+        locks[..4].copy_from_slice(&19_u32.to_le_bytes());
+        for packet in [2_u32.to_le_bytes().to_vec(), gamepad, haptics, locks] {
+            assert!(send_nvst_captured_input(
+                &mut NvstInputCodec::default(),
+                &mut NvstInputDelivery::default(),
+                &packet,
+                1,
+                None,
+                &ready,
+                &events,
+                &warning,
+                |_| NvstInputWrite::Sent,
+            ));
+            assert!(warning.load(Ordering::Acquire));
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn exhausted_pending_input_requests_shutdown_even_with_a_synchronous_reply() {
+        let mut packet = vec![0; 18];
+        packet[..4].copy_from_slice(&4_u32.to_le_bytes());
+        let mut delivery = NvstInputDelivery::default();
+        let mut codec = NvstInputCodec::default();
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        for _ in 0..256 {
+            assert!(send_nvst_captured_input(
+                &mut codec,
+                &mut delivery,
+                &packet,
+                1,
+                None,
+                &ready,
+                &events,
+                &AtomicBool::new(false),
+                |_| NvstInputWrite::Deferred,
+            ));
+        }
+        let (reply, result) = mpsc::sync_channel(1);
+        assert!(!send_nvst_captured_input(
+            &mut codec,
+            &mut delivery,
+            &packet,
+            1,
+            Some(reply),
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| NvstInputWrite::Deferred,
+        ));
+        assert!(matches!(
+            result.try_recv().unwrap(),
+            Err(TransportError::Closed)
+        ));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::InputUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn motion_does_not_hide_a_closed_input_transport() {
+        let mut motion = vec![0; 22];
+        motion[..4].copy_from_slice(&7_u32.to_le_bytes());
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        assert!(!send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
+            &motion,
+            1,
+            None,
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| NvstInputWrite::Closed,
+        ));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::InputUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn asynchronous_malformed_input_requests_shutdown_without_channel_write() {
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        assert!(!send_nvst_captured_input(
+            &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
+            &[4, 0, 0, 0],
+            1,
+            None,
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| panic!("malformed input must not reach the channel"),
+        ));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::InputUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn input_write_rejection_restores_gamepad_codec_after_partial_batch() {
+        let mut packet = vec![0; 38];
+        packet[..4].copy_from_slice(&12_u32.to_le_bytes());
+        packet[4..6].copy_from_slice(&26_u16.to_le_bytes());
+        packet[8..10].copy_from_slice(&0x0101_u16.to_le_bytes());
+        let expected = NvstInputCodec::default().encode(&packet, 1).unwrap();
+        assert_eq!(expected.len(), 2);
+        let mut codec = NvstInputCodec::default();
+        let mut delivery = NvstInputDelivery::default();
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        let mut writes = 0;
+        assert!(send_nvst_captured_input(
+            &mut codec,
+            &mut delivery,
+            &packet,
+            1,
+            None,
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| {
+                writes += 1;
+                if writes == 1 {
+                    NvstInputWrite::Sent
+                } else {
+                    NvstInputWrite::Deferred
+                }
+            },
+        ));
+        assert_eq!(writes, 2);
+        assert!(ready.load(Ordering::Acquire));
+        assert!(received.try_recv().is_err());
+        let mut retried = Vec::new();
+        delivery
+            .flush(|message| {
+                retried.push(message.clone());
+                NvstInputWrite::Sent
+            })
+            .unwrap();
+        assert_eq!(retried, expected[1..]);
+        let next = codec.encode(&packet, 1).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_ne!(next[0], expected[1]);
+    }
+
+    #[test]
+    fn input_encoding_rejection_restores_gamepad_codec_after_partial_mutation() {
+        let mut gamepad = vec![0; 38];
+        gamepad[..4].copy_from_slice(&12_u32.to_le_bytes());
+        gamepad[4..6].copy_from_slice(&26_u16.to_le_bytes());
+        gamepad[8..10].copy_from_slice(&0x0101_u16.to_le_bytes());
+        let expected = NvstInputCodec::default().encode(&gamepad, 1).unwrap();
+        let mut packet = vec![0x23];
+        packet.extend_from_slice(&1_u64.to_be_bytes());
+        for event in [&gamepad[..], &4_u32.to_le_bytes()[..]] {
+            packet.push(0x21);
+            packet.extend_from_slice(&(event.len() as u16).to_be_bytes());
+            packet.extend_from_slice(event);
+        }
+        let mut codec = NvstInputCodec::default();
+        let ready = AtomicBool::new(true);
+        let (events, received) = mpsc::channel();
+        assert!(!send_nvst_captured_input(
+            &mut codec,
+            &mut NvstInputDelivery::default(),
+            &packet,
+            1,
+            None,
+            &ready,
+            &events,
+            &AtomicBool::new(false),
+            |_| panic!("invalid batch must not reach the channel"),
+        ));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            NvstReceiveEvent::InputUnavailable(_)
+        ));
+        assert_eq!(codec.encode(&gamepad, 1).unwrap(), expected);
+    }
+
+    #[test]
     fn startup_keyframe_control_request_does_not_wait_for_video_ssrc() {
         let feedback = NvstFeedbackState::default();
         let now = Instant::now();
-        let previous = now - KEYFRAME_REQUEST_COOLDOWN;
+        let previous = now - IDR_RETRY_INTERVAL;
         feedback.request_keyframe();
         assert_eq!(feedback.stream_snapshot(), None);
         assert_eq!(
@@ -6523,6 +10161,44 @@ mod tests {
     }
 
     #[test]
+    fn healthy_startup_does_not_request_idr() {
+        let feedback = NvstFeedbackState::default();
+        let now = Instant::now();
+        assert!(!feedback.keyframe_request_pending());
+        assert_eq!(
+            feedback.keyframe_request_routes(now, now - IDR_RETRY_INTERVAL, true, true,),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn mjolnir_recovery_uses_control_idr_without_rtcp_pli() {
+        let feedback = NvstFeedbackState::default();
+        let now = Instant::now();
+        feedback.publish_stream(7, 10, 90_000, now);
+        feedback.request_keyframe();
+        let previous = now - IDR_RETRY_INTERVAL;
+        assert_eq!(
+            feedback.keyframe_request_routes(
+                now,
+                previous,
+                uses_rtcp_video_feedback(true, true),
+                true,
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            feedback.keyframe_request_routes(
+                now,
+                previous,
+                uses_rtcp_video_feedback(false, true),
+                true,
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
     fn network_telemetry_preserves_rtcp_interval_and_reports_real_loss() {
         let feedback = NvstFeedbackState::default();
         assert_eq!(feedback.network_metrics(), None);
@@ -6538,6 +10214,220 @@ mod tests {
         assert!(report.fraction_lost > 0);
     }
 
+    fn network_counters(highest: u32, received: u32) -> NetworkCounters {
+        NetworkCounters {
+            ssrc: 7,
+            base: 100,
+            highest,
+            received,
+        }
+    }
+
+    #[test]
+    fn recent_network_loss_recovers_on_the_next_healthy_interval() {
+        let mut recent = RecentNetworkMetrics::default();
+        let now = Instant::now();
+        assert_eq!(recent.sample(now, network_counters(100, 1)), None);
+        assert_eq!(
+            recent.sample(now + Duration::from_secs(1), network_counters(110, 6)),
+            Some(50.0)
+        );
+        for second in 2..=4 {
+            assert_eq!(
+                recent.sample(
+                    now + Duration::from_secs(u64::from(second)),
+                    network_counters(100 + second * 10, second * 10 - 4),
+                ),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn recent_network_sampling_is_bounded_and_does_not_manufacture_intervals() {
+        let mut recent = RecentNetworkMetrics::default();
+        let now = Instant::now();
+        for millis in 0..=10_000 {
+            let result = recent.sample(
+                now + Duration::from_millis(u64::from(millis)),
+                network_counters(100 + millis, 1 + millis),
+            );
+            assert_eq!(result, (millis > 0 && millis % 1000 == 0).then_some(0.0));
+            assert_eq!(
+                recent.previous.unwrap().0,
+                now + Duration::from_secs(u64::from(millis / 1000))
+            );
+        }
+        let previous = recent.previous;
+        for second in 10..=20 {
+            assert_eq!(
+                recent.sample(
+                    now + Duration::from_secs(second),
+                    network_counters(10_100, 10_001)
+                ),
+                None
+            );
+            assert_eq!(recent.previous, previous);
+        }
+        assert_eq!(
+            recent.sample(
+                now + Duration::from_secs(21),
+                network_counters(10_110, 10_011)
+            ),
+            None
+        );
+        assert_eq!(recent.previous.unwrap().0, now + Duration::from_secs(21));
+        assert_eq!(
+            recent.sample(
+                now + Duration::from_secs(22),
+                network_counters(10_120, 10_021)
+            ),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn recent_network_sampling_rejects_stale_and_nonadvancing_times() {
+        let mut recent = RecentNetworkMetrics::default();
+        let now = Instant::now();
+        assert_eq!(recent.sample(now, network_counters(100, 1)), None);
+        assert_eq!(recent.sample(now, network_counters(110, 11)), None);
+        assert_eq!(
+            recent.sample(now - Duration::from_secs(1), network_counters(110, 11)),
+            None
+        );
+        assert_eq!(recent.previous, Some((now, network_counters(100, 1))));
+        assert_eq!(
+            recent.sample(
+                now + RECENT_NETWORK_MAX_SAMPLE_GAP + Duration::from_millis(1),
+                network_counters(110, 11)
+            ),
+            None
+        );
+        assert_eq!(recent.previous.unwrap().1, network_counters(110, 11));
+    }
+
+    #[test]
+    fn recent_network_loss_clamps_late_recovery_and_requires_traffic() {
+        let mut recent = RecentNetworkMetrics::default();
+        let now = Instant::now();
+        assert_eq!(recent.sample(now, network_counters(110, 6)), None);
+        assert_eq!(
+            recent.sample(now + Duration::from_secs(1), network_counters(110, 11)),
+            None
+        );
+        assert_eq!(
+            recent.sample(now + Duration::from_secs(2), network_counters(120, 26)),
+            Some(0.0)
+        );
+        let previous = recent.previous;
+        assert_eq!(
+            recent.sample(now + Duration::from_secs(3), network_counters(130, 26)),
+            None
+        );
+        assert_eq!(recent.previous, previous);
+    }
+
+    #[test]
+    fn recent_network_sampling_resets_on_stream_and_counter_epoch_changes() {
+        let now = Instant::now();
+        for replacement in [
+            NetworkCounters {
+                ssrc: 8,
+                ..network_counters(120, 16)
+            },
+            NetworkCounters {
+                base: 101,
+                ..network_counters(120, 16)
+            },
+            network_counters(105, 16),
+            network_counters(120, 2),
+        ] {
+            let mut recent = RecentNetworkMetrics::default();
+            recent.sample(now, network_counters(100, 1));
+            assert_eq!(
+                recent.sample(now + Duration::from_secs(1), network_counters(110, 6)),
+                Some(50.0)
+            );
+            assert_eq!(
+                recent.sample(now + Duration::from_secs(2), replacement),
+                None
+            );
+            assert_eq!(
+                recent.previous,
+                Some((now + Duration::from_secs(2), replacement))
+            );
+            assert_eq!(
+                recent.sample(
+                    now + Duration::from_secs(3),
+                    NetworkCounters {
+                        highest: replacement.highest + 10,
+                        received: replacement.received + 10,
+                        ..replacement
+                    }
+                ),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn recent_network_sampling_clears_unbound_and_invalid_counters() {
+        let now = Instant::now();
+        for invalid in [
+            NetworkCounters {
+                ssrc: 0,
+                ..network_counters(110, 6)
+            },
+            NetworkCounters {
+                base: u32::MAX,
+                ..network_counters(110, 6)
+            },
+            network_counters(99, 6),
+        ] {
+            let mut recent = RecentNetworkMetrics::default();
+            recent.sample(now, network_counters(100, 1));
+            assert_eq!(recent.sample(now + Duration::from_secs(1), invalid), None);
+            assert!(recent.previous.is_none());
+        }
+    }
+
+    #[test]
+    fn recent_network_telemetry_preserves_cumulative_metrics_and_rtcp_intervals() {
+        let feedback = NvstFeedbackState::default();
+        let now = Instant::now();
+        assert_eq!(feedback.recent_network_metrics(now), None);
+        feedback.publish_stream(7, 100, 90_000, now);
+        assert_eq!(feedback.recent_network_metrics(now), None);
+        assert_eq!(feedback.report_snapshot(true).unwrap().fraction_lost, 0);
+        feedback.publish_stream(7, 102, 93_000, now + Duration::from_secs(1));
+        let recent = feedback
+            .recent_network_metrics(now + Duration::from_secs(1))
+            .unwrap();
+        assert!(recent.0 > 0.0);
+        assert_eq!(recent.1, 50.0);
+        assert_eq!(*feedback.report_prior.lock().unwrap(), (1, 1));
+        assert_eq!(
+            feedback.recent_network_metrics(now + Duration::from_secs(1)),
+            None
+        );
+        let cumulative = feedback.network_metrics().unwrap();
+        assert_eq!(recent.0, cumulative.0);
+        assert!((cumulative.1 - 100.0 / 3.0).abs() < 0.001);
+        let report = feedback.report_snapshot(true).unwrap();
+        assert_eq!(report.fraction_lost, 128);
+        assert_eq!(report.cumulative_lost, 1);
+        for second in 2..=4 {
+            let at = now + Duration::from_secs(u64::from(second));
+            feedback.publish_stream(7, 101 + second, 90_000 + second * 3_000, at);
+            let recent = feedback.recent_network_metrics(at).unwrap();
+            assert_eq!(recent.1, 0.0);
+        }
+        assert!(feedback.network_metrics().unwrap().1 > 0.0);
+        assert_eq!(*feedback.report_prior.lock().unwrap(), (3, 2));
+        assert_eq!(feedback.report_snapshot(true).unwrap().fraction_lost, 0);
+    }
+
     #[test]
     fn keyframe_retries_are_bounded_and_stop_only_on_assembled_keyframe() {
         let feedback = NvstFeedbackState::default();
@@ -6545,7 +10435,7 @@ mod tests {
         feedback.request_keyframe();
         feedback.publish_stream(7, 10, 90_000, now);
         assert_eq!(
-            feedback.keyframe_request_routes(now, now - KEYFRAME_REQUEST_COOLDOWN, true, true),
+            feedback.keyframe_request_routes(now, now - IDR_RETRY_INTERVAL, true, true),
             (true, true)
         );
         // Queue success is not completion. The same cooldown applies if the
@@ -6557,23 +10447,25 @@ mod tests {
         );
         assert_eq!(
             feedback.keyframe_request_routes(
-                now + KEYFRAME_REQUEST_COOLDOWN - Duration::from_millis(1),
+                now + IDR_RETRY_INTERVAL - Duration::from_millis(1),
                 now,
                 true,
                 true
             ),
             (false, false)
         );
-        let retry_at = now + KEYFRAME_REQUEST_COOLDOWN;
+        let retry_at = now + IDR_RETRY_INTERVAL;
         assert_eq!(
             feedback.keyframe_request_routes(retry_at, now, true, true),
             (true, true)
         );
         let mut frame = EncodedVideoAccessUnit {
+            sender_timing: None,
             codec: NvstVideoCodec::H264,
             timestamp: 90_000,
             frame_index: 42,
             first_stream_packet_index: 10,
+            frame_type: None,
             keyframe: false,
             contiguous: true,
             bytes: vec![0, 0, 0, 1, 0x41],
@@ -6600,16 +10492,21 @@ mod tests {
     fn video_delivery_preserves_the_server_frame_index_for_feedback() {
         let (media_consumer, media_receiver) = std::sync::mpsc::sync_channel(1);
         let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let feedback: SharedNvstFeedback = Arc::new(NvstFeedbackState::default());
         assert!(forward_receive_event(
             &media_consumer,
             &event_sender,
+            &feedback,
+            Instant::now(),
             Instant::now(),
             &mut false,
             NvstReceiveEvent::Frame(EncodedVideoAccessUnit {
+                sender_timing: None,
                 codec: NvstVideoCodec::Av1,
                 timestamp: 90_000,
                 frame_index: 2_417,
                 first_stream_packet_index: 90,
+                frame_type: None,
                 keyframe: false,
                 contiguous: true,
                 bytes: vec![0x12, 0],
@@ -6617,19 +10514,78 @@ mod tests {
         ));
         let delivered = media_receiver.recv().expect("video frame");
         assert_eq!(delivered.frame_index, Some(2_417));
+        assert_eq!(feedback.frame_stage_timings().pending_deliveries, 1);
+    }
+
+    #[test]
+    fn consumer_admission_before_the_assembly_call_returns_still_matches() {
+        const FRAMES: u32 = 64;
+        let (media_consumer, media_receiver) =
+            std::sync::mpsc::sync_channel(usize::try_from(FRAMES).expect("frame count"));
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let feedback: SharedNvstFeedback = Arc::new(NvstFeedbackState::default());
+        let consumer_feedback = Arc::clone(&feedback);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for _ in 0..FRAMES {
+                    let frame: EncodedMediaFrame = media_receiver.recv().expect("video frame");
+                    consumer_feedback.publish_accepted_frame(
+                        frame.frame_index.expect("sender frame index"),
+                        frame.payload.len() as u32,
+                        Instant::now(),
+                    );
+                }
+            });
+            for frame_index in 1..=FRAMES {
+                let mut delivery_gap = false;
+                assert!(forward_receive_event(
+                    &media_consumer,
+                    &event_sender,
+                    &feedback,
+                    Instant::now(),
+                    Instant::now(),
+                    &mut delivery_gap,
+                    NvstReceiveEvent::Frame(EncodedVideoAccessUnit {
+                        sender_timing: None,
+                        codec: NvstVideoCodec::H265,
+                        timestamp: frame_index * 3_000,
+                        frame_index,
+                        first_stream_packet_index: frame_index,
+                        frame_type: None,
+                        keyframe: frame_index == 1,
+                        contiguous: true,
+                        bytes: vec![0, 0, 0, 1, 0x26],
+                    }),
+                ));
+            }
+        });
+        let timings = feedback.frame_stage_timings();
+        assert_eq!(
+            timings.unmatched_admissions, 0,
+            "an admission that lands before the assembly call returns must still match"
+        );
+        assert_eq!(timings.admitted_frames_total, u64::from(FRAMES));
+        assert_eq!(timings.pending_deliveries, 0);
+        let delivery = timings
+            .delivery_to_admission
+            .expect("every delivery produced a matched sample");
+        assert!(delivery.max_ms >= 0.0);
     }
 
     #[test]
     fn transient_video_consumer_backpressure_does_not_stop_receiver() {
         let (media_consumer, media_receiver) = std::sync::mpsc::sync_channel(1);
         let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let feedback: SharedNvstFeedback = Arc::new(NvstFeedbackState::default());
         let mut delivery_gap = false;
-        let frame = || {
+        let frame = |frame_index: u32| {
             NvstReceiveEvent::Frame(EncodedVideoAccessUnit {
+                sender_timing: None,
                 codec: NvstVideoCodec::H265,
-                timestamp: 90_000,
-                frame_index: 1,
-                first_stream_packet_index: 1,
+                timestamp: frame_index * 3_000,
+                frame_index,
+                first_stream_packet_index: frame_index,
+                frame_type: None,
                 keyframe: true,
                 contiguous: true,
                 bytes: vec![0, 0, 0, 1, 0x26],
@@ -6639,16 +10595,20 @@ mod tests {
         assert!(forward_receive_event(
             &media_consumer,
             &event_sender,
+            &feedback,
+            Instant::now(),
             Instant::now(),
             &mut delivery_gap,
-            frame(),
+            frame(1),
         ));
         assert!(forward_receive_event(
             &media_consumer,
             &event_sender,
+            &feedback,
+            Instant::now(),
             Instant::now(),
             &mut delivery_gap,
-            frame(),
+            frame(2),
         ));
         assert!(matches!(
             event_receiver.recv().expect("backpressure event"),
@@ -6656,21 +10616,35 @@ mod tests {
         ));
         assert!(delivery_gap);
         assert!(media_receiver.recv().unwrap().contiguous);
+        let timings = feedback.frame_stage_timings();
+        assert_eq!(
+            timings.pending_deliveries, 1,
+            "the delivered frame is still awaiting admission feedback"
+        );
+        assert_eq!(timings.assembled_frames_total, 2);
+        assert_eq!(
+            timings.undelivered_frames_total, 1,
+            "an assembled frame the consumer refused is counted, not left pending"
+        );
         assert!(forward_receive_event(
             &media_consumer,
             &event_sender,
+            &feedback,
+            Instant::now(),
             Instant::now(),
             &mut delivery_gap,
-            frame(),
+            frame(3),
         ));
         assert!(!media_receiver.recv().unwrap().contiguous);
         assert!(!delivery_gap);
         assert!(forward_receive_event(
             &media_consumer,
             &event_sender,
+            &feedback,
+            Instant::now(),
             Instant::now(),
             &mut delivery_gap,
-            frame(),
+            frame(4),
         ));
         assert!(media_receiver.recv().unwrap().contiguous);
     }
@@ -6693,6 +10667,149 @@ mod tests {
 
     fn config() -> NvstVideoConfig {
         NvstVideoConfig::from_legacy_handoff(&legacy_handoff(), None).expect("valid config")
+    }
+
+    #[test]
+    fn recovery_policy_handoff_is_optional_typed_and_preserved() {
+        assert_eq!(
+            config().recovery_policy,
+            crate::NvstRecoveryPolicy::default()
+        );
+        let mut handoff = legacy_handoff();
+        handoff["recoveryPolicy"] = json!({"refPicInvalidation":false,"streamRecoveryType":2,"framesWithInvalidRefThreshold":4});
+        let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+        assert_eq!(config.recovery_policy.ref_pic_invalidation, Some(false));
+        assert_eq!(config.recovery_policy.stream_recovery_type, Some(2));
+        handoff["recoveryPolicy"] = json!({"refPicInvalidation":"1"});
+        assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+    }
+
+    #[test]
+    fn readiness_requires_dtls_or_authenticated_peer_media() {
+        let feedback = NvstFeedbackState::default();
+        assert!(!feedback.authenticated_transport_ready());
+        feedback.record_socket_receive(StreamSocket::Video, false, true, 10);
+        feedback.record_socket_receive(StreamSocket::Video, true, false, 10);
+        assert!(!feedback.authenticated_transport_ready());
+        feedback.record_socket_receive(StreamSocket::Video, true, true, 10);
+        assert!(feedback.authenticated_transport_ready());
+        let feedback = NvstFeedbackState::default();
+        feedback
+            .authenticated_transport_ready
+            .store(true, Ordering::Release);
+        assert!(feedback.authenticated_transport_ready());
+    }
+
+    #[test]
+    fn qos_handoff_rejects_versions_without_encoders_and_selects_v5_timings() {
+        let mut handoff = legacy_handoff();
+        assert!(
+            !NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .qos_timings_v5
+        );
+
+        for (field, unsupported) in [
+            ("qosFeedbackVersion", 6),
+            ("qosTimingsVersion", 4),
+            ("qosBlobStatsVersion", 8),
+        ] {
+            handoff[field] = serde_json::json!(unsupported);
+            assert!(matches!(
+                NvstVideoConfig::from_legacy_handoff(&handoff, None),
+                Err(NvstConfigError::OutOfRange { field: rejected }) if rejected == field
+            ));
+            handoff.as_object_mut().unwrap().remove(field);
+        }
+        handoff["qosFeedbackVersion"] = serde_json::json!(7);
+        handoff["qosTimingsVersion"] = serde_json::json!(5);
+        handoff["qosBlobStatsVersion"] = serde_json::json!(9);
+        assert!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .qos_timings_v5
+        );
+        assert!(
+            !NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .frame_pacing_feedback
+        );
+        handoff["framePacingFeedbackMode"] = serde_json::json!(1);
+        assert!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .frame_pacing_feedback
+        );
+        handoff["framePacingFeedbackMode"] = serde_json::json!(0);
+        assert!(
+            !NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .frame_pacing_feedback
+        );
+        handoff["framePacingFeedbackMode"] = serde_json::json!(2);
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::OutOfRange {
+                field: "framePacingFeedbackMode"
+            })
+        ));
+        handoff
+            .as_object_mut()
+            .unwrap()
+            .remove("framePacingFeedbackMode");
+        handoff["qosFeedbackVersion"] = serde_json::json!(8);
+        handoff["qosTimingsVersion"] = serde_json::json!(6);
+        handoff["qosBlobStatsVersion"] = serde_json::json!(10);
+        assert!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .qos_timings_v5
+        );
+        handoff["qosBlobStatsVersion"] = serde_json::json!("9");
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::InvalidFieldType {
+                field: "qosBlobStatsVersion",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn qos_message_size_handoff_defaults_clamps_and_rejects_unusable_values() {
+        let mut handoff = legacy_handoff();
+        assert_eq!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                .unwrap()
+                .max_control_report_bytes,
+            MAX_CONTROL_REPORT_BYTES
+        );
+        for (offered, selected) in [(106, 106), (212, 212), (1071, 1071), (4000, 1071)] {
+            handoff["maxQosMessagesSize"] = serde_json::json!(offered);
+            assert_eq!(
+                NvstVideoConfig::from_legacy_handoff(&handoff, None)
+                    .unwrap()
+                    .max_control_report_bytes,
+                selected
+            );
+        }
+        for offered in [0, 56, 105] {
+            handoff["maxQosMessagesSize"] = serde_json::json!(offered);
+            assert!(matches!(
+                NvstVideoConfig::from_legacy_handoff(&handoff, None),
+                Err(NvstConfigError::OutOfRange {
+                    field: "maxQosMessagesSize"
+                })
+            ));
+        }
+        handoff["maxQosMessagesSize"] = serde_json::json!("212");
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::InvalidFieldType {
+                field: "maxQosMessagesSize",
+                ..
+            })
+        ));
     }
 
     fn peer() -> SocketAddr {
@@ -6824,6 +10941,24 @@ mod tests {
     }
 
     #[test]
+    fn handoff_carries_the_negotiated_hid_device_mask() {
+        let mut handoff = legacy_handoff();
+        assert_eq!(config().hid_device_mask(), 0);
+        handoff["hidDeviceMask"] = json!(0x5);
+        let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).expect("valid config");
+        assert_eq!(config.hid_device_mask(), 0x5);
+        handoff["hidDeviceMask"] = json!(u32::MAX);
+        let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).expect("valid config");
+        assert_eq!(config.hid_device_mask(), u32::MAX);
+        handoff["hidDeviceMask"] = json!(-1);
+        assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+        handoff["hidDeviceMask"] = json!(u64::from(u32::MAX) + 1);
+        assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+        handoff["hidDeviceMask"] = json!("5");
+        assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+    }
+
+    #[test]
     fn handoff_uses_distinct_routable_bundle_peer_when_supplied() {
         let mut handoff = legacy_handoff();
         handoff["videoPeerIp"] = json!("169.254.0.21");
@@ -6939,6 +11074,107 @@ mod tests {
         assert_eq!(config.ping_version, Some(6));
         assert!(config.stun_credentials.is_some());
         assert!(!format!("{config:?}").contains("local-password-value-01"));
+    }
+
+    #[test]
+    fn bundle_natt_identity_is_optional_bounded_and_role_specific() {
+        let mut handoff = legacy_handoff();
+        handoff["pingVersion"] = json!(6);
+        handoff["localIceUsernameFragment"] = json!("loc1");
+        handoff["localIcePassword"] = json!("local-password-value-01");
+        handoff["remoteIceUsernameFragment"] = json!("remote01");
+        handoff["remoteIcePassword"] = json!("remote-password-with-36-byte-value-001");
+        let previous = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+        assert_eq!(previous.bundle_natt_remote_username, None);
+        assert_eq!(previous.ping_payload, b"PING");
+
+        handoff["bundleNattRemoteUsername"] = json!("server47999");
+        let negotiated = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+        assert_eq!(
+            negotiated.bundle_natt_remote_username.as_deref(),
+            Some("server47999")
+        );
+        assert_eq!(negotiated.ping_payload, previous.ping_payload);
+        assert!(!format!("{negotiated:?}").contains("server47999"));
+        for invalid in [
+            json!(""),
+            json!("server:47999"),
+            json!("server\n47999"),
+            json!("a".repeat(MAX_ICE_CREDENTIAL_BYTES + 1)),
+        ] {
+            handoff["bundleNattRemoteUsername"] = invalid;
+            assert!(matches!(
+                NvstVideoConfig::from_legacy_handoff(&handoff, None),
+                Err(NvstConfigError::OutOfRange {
+                    field: "bundleNattRemoteUsername"
+                })
+            ));
+        }
+        handoff["bundleNattRemoteUsername"] = json!(123);
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::InvalidFieldType {
+                field: "bundleNattRemoteUsername",
+                ..
+            })
+        ));
+        handoff["bundleNattRemoteUsername"] = json!("server47999");
+        handoff["pingVersion"] = json!(5);
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::OutOfRange {
+                field: "bundleNattRemoteUsername"
+            })
+        ));
+    }
+
+    #[test]
+    fn negotiated_bundle_natt_identity_reaches_udp_without_replacing_video_identity() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let bundle = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut remote = create_nvst_bundle_rtc(&server).unwrap();
+        let mut config = config();
+        config.client_udp_port = bundle.local_addr().unwrap().port();
+        config.video_peer = server.local_addr().unwrap();
+        config.remote_dtls_fingerprint =
+            Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
+        config.stun_credentials = Some(stun_credentials());
+        config.ping_payload = b"video47998".to_vec();
+        config.bundle_natt_remote_username = Some("server47999".to_owned());
+        let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, _event_receiver) = mpsc::channel();
+        let session = spawn_nvst_udp_receiver_with_socket(
+            config,
+            media_consumer,
+            event_sender,
+            Some(bundle),
+            None,
+            Arc::new(HidRuntime::new()),
+            None,
+        )
+        .unwrap();
+        let mut datagram = [0_u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline, "negotiated bundle NATT probe");
+            let (length, _) = server.recv_from(&mut datagram).unwrap();
+            let (_, username) =
+                find_stun_attribute(&datagram[..length], STUN_ATTR_USERNAME).unwrap();
+            if username == b"remote01:loc1" {
+                continue;
+            }
+            assert_eq!(username, b"server47999:loc1");
+            assert!(valid_stun_fingerprint(&datagram[..length]));
+            assert!(valid_stun_message_integrity(
+                &datagram[..length],
+                stun_credentials().remote_password.as_bytes()
+            ));
+            break;
+        }
+        session.stop();
     }
 
     #[test]
@@ -7123,6 +11359,45 @@ mod tests {
         assert_eq!(bundle_addr.port(), video_addr.port() + 1);
     }
 
+    #[test]
+    fn udp_receive_keeps_timeouts_and_windows_port_unreachable_alive() {
+        let timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "poll");
+        let interrupted = std::io::Error::new(std::io::ErrorKind::Interrupted, "signal");
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "icmp");
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "fatal");
+        assert!(udp_receive_is_idle(&timeout));
+        assert!(udp_receive_is_idle(&interrupted));
+        assert!(udp_receive_is_idle(&reset));
+        assert!(!udp_receive_is_idle(&refused));
+        assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn nvst_udp_socket_survives_a_ping_to_a_closed_peer() {
+        let socket = bind_nvst_udp_socket(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).expect("bind");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
+        let closed = {
+            let probe = UdpSocket::bind("127.0.0.1:0").expect("probe");
+            let port = probe.local_addr().expect("probe address").port();
+            drop(probe);
+            SocketAddr::from(([127, 0, 0, 1], port))
+        };
+        socket.send_to(b"ping", closed).expect("send");
+        let mut buffer = [0_u8; 64];
+        let error = socket
+            .recv_from(&mut buffer)
+            .expect_err("closed peer has no datagram");
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "ICMP port unreachable must not reset the NVST UDP socket: {error}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_udp_reservation_rejects_port_sharing() {
@@ -7135,6 +11410,679 @@ mod tests {
             "a sharing socket must not steal the reserved port"
         );
         assert!(bind_nvst_udp_socket(address.ip(), address.port()).is_err());
+    }
+
+    #[test]
+    fn icmp_port_unreachable_is_an_idle_udp_receive() {
+        let reset =
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "icmp port unreachable");
+        assert!(udp_icmp_port_unreachable(&reset));
+        assert!(udp_receive_is_idle(&reset));
+        assert!(udp_receive_is_idle(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout",
+        )));
+        assert!(udp_receive_is_idle(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "would block",
+        )));
+        assert!(!udp_receive_is_idle(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "aborted",
+        )));
+        assert!(!udp_icmp_port_unreachable(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout",
+        )));
+    }
+
+    fn spawn_video_with_keepalive_fault(
+        socket: UdpSocket,
+        config: NvstVideoConfig,
+        media_consumer: MediaConsumer,
+        event_sender: Sender<NvstReceiveEvent>,
+        send_keepalive: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>
+        + Send
+        + 'static,
+    ) -> NvstUdpReceiverSession {
+        socket
+            .set_read_timeout(Some(UDP_RECEIVE_POLL_INTERVAL))
+            .unwrap();
+        let (commands, receiver) = command_queue();
+        let input_ready = Arc::new(AtomicBool::new(false));
+        let microphone = Arc::new(Mutex::new(MicrophoneQueue::new(false)));
+        let outputs = NvstReceiverOutputs {
+            media_consumer,
+            event_sender,
+            input_ready: input_ready.clone(),
+            microphone: microphone.clone(),
+        };
+        let join = thread::spawn(move || {
+            run_nvst_video_receiver(
+                socket,
+                config,
+                receiver,
+                outputs,
+                Instant::now(),
+                send_keepalive,
+            );
+        });
+        NvstUdpReceiverSession {
+            commands,
+            join: Some(join),
+            input_ready,
+            microphone,
+        }
+    }
+
+    fn spawn_bundle_with_keepalive_fault(
+        socket: UdpSocket,
+        mut config: NvstVideoConfig,
+        media_consumer: MediaConsumer,
+        event_sender: Sender<NvstReceiveEvent>,
+        send_keepalive: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>
+        + Send
+        + 'static,
+    ) -> NvstUdpReceiverSession {
+        let mut remote = create_nvst_bundle_rtc(&socket).unwrap();
+        config.remote_dtls_fingerprint =
+            Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
+        let rtc =
+            prepare_nvst_webrtc_bundle(&socket, &config, create_nvst_bundle_rtc(&socket).unwrap())
+                .unwrap();
+        let (commands, receiver) = command_queue();
+        let input_ready = Arc::new(AtomicBool::new(false));
+        let microphone = Arc::new(Mutex::new(MicrophoneQueue::new(false)));
+        let outputs = NvstReceiverOutputs {
+            media_consumer,
+            event_sender,
+            input_ready: input_ready.clone(),
+            microphone: microphone.clone(),
+        };
+        let join = thread::spawn(move || {
+            run_nvst_webrtc_bundle(
+                socket,
+                config,
+                receiver,
+                outputs,
+                Instant::now(),
+                NvstWorkerSetup {
+                    rtc: Some(rtc),
+                    hid_runtime: None,
+                    upstream_ready: None,
+                },
+                send_keepalive,
+            );
+        });
+        NvstUdpReceiverSession {
+            commands,
+            join: Some(join),
+            input_ready,
+            microphone,
+        }
+    }
+
+    #[test]
+    fn bundle_keepalive_single_resource_failure_preserves_receive_and_cadence() {
+        for error in [
+            std::io::Error::from_raw_os_error(10055),
+            std::io::Error::from(std::io::ErrorKind::Interrupted),
+            std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        ] {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let client_address = client.local_addr().unwrap();
+            let mut config = config();
+            config.video_peer = server.local_addr().unwrap();
+            config.stun_credentials = Some(stun_credentials());
+            config.unified_socket = true;
+            let packet = protect_for_test(
+                &test_srtp(&config),
+                build_plaintext_rtp(
+                    1,
+                    FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA,
+                    42,
+                    &[0, 0, 1, 0x65],
+                ),
+                0,
+            );
+            server.send_to(&packet, client_address).unwrap();
+            let (media_consumer, media_receiver) = mpsc::sync_channel(1);
+            let (event_sender, event_receiver) = mpsc::channel();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let worker_attempts = attempts.clone();
+            let mut first_error = Some(error);
+            let session = spawn_bundle_with_keepalive_fault(
+                client,
+                config,
+                media_consumer,
+                event_sender,
+                move |socket, packet, peer| {
+                    worker_attempts.lock().unwrap().push(Instant::now());
+                    if let Some(error) = first_error.take() {
+                        Err(error)
+                    } else {
+                        socket.send_to(packet, peer)
+                    }
+                },
+            );
+            let frame = media_receiver.recv_timeout(Duration::from_secs(2));
+            assert!(
+                frame.is_ok(),
+                "failed bundle keepalive must not discard video: {frame:?}; events={:?}",
+                event_receiver.try_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(frame.unwrap().frame_index, Some(42));
+            let mut datagram = [0; 2048];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < deadline, "next scheduled NATT succeeds");
+                let (length, source) = server.recv_from(&mut datagram).unwrap();
+                assert_eq!(source, client_address);
+                let packet = &datagram[..length];
+                if find_stun_attribute(packet, STUN_ATTR_USERNAME)
+                    .is_some_and(|(_, username)| username == b"PING:loc1")
+                {
+                    assert!(valid_stun_fingerprint(packet));
+                    assert!(valid_stun_message_integrity(
+                        packet,
+                        stun_credentials().remote_password.as_bytes()
+                    ));
+                    break;
+                }
+            }
+            assert!(!event_receiver.try_iter().any(|event| matches!(
+                event,
+                NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(_))
+            )));
+            session.stop();
+            let attempts = attempts.lock().unwrap();
+            assert!(attempts.len() >= 2);
+            assert!(
+                attempts[1].duration_since(attempts[0])
+                    >= PING_INTERVAL_BEFORE_CONNECTION - CONTROL_RECEIVE_POLL_INTERVAL
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_keepalive_persistent_resource_failure_stops_despite_inbound_control() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_address = client.local_addr().unwrap();
+        let mut config = config();
+        config.video_peer = server.local_addr().unwrap();
+        config.stun_credentials = Some(stun_credentials());
+        config.mjolnir_udp_port = Some(49005);
+        config.timeout = MIN_TIMEOUT;
+        let budget = config.timeout;
+        let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, event_receiver) = mpsc::channel();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let worker_attempts = attempts.clone();
+        let inbound = server.try_clone().unwrap();
+        let session = spawn_bundle_with_keepalive_fault(
+            client,
+            config,
+            media_consumer,
+            event_sender,
+            move |_, _, _| {
+                inbound.send_to(b"PING", client_address).unwrap();
+                worker_attempts.lock().unwrap().push(Instant::now());
+                Err(std::io::Error::from_raw_os_error(10055))
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pongs = 0;
+        let mut datagram = [0; 2048];
+        loop {
+            assert!(Instant::now() < deadline, "persistent failures must stop");
+            if let Ok((length, _)) = server.recv_from(&mut datagram)
+                && &datagram[..length] == b"PONG"
+            {
+                pongs += 1;
+            }
+            if let Ok(event) = event_receiver.try_recv() {
+                assert!(
+                    matches!(
+                        event,
+                        NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(
+                            NvstStopCause::Socket {
+                                operation: "bundle-natt-send",
+                                os_code: Some(10055),
+                                ..
+                            }
+                        ))
+                    ),
+                    "unexpected event: {event:?}"
+                );
+                break;
+            }
+        }
+        session.stop();
+        assert!(pongs > 0, "control receive must continue while sends defer");
+        let attempts = attempts.lock().unwrap();
+        assert!(attempts.len() > 1);
+        assert!(attempts.last().unwrap().duration_since(attempts[0]) >= budget);
+        assert!(
+            attempts
+                .windows(2)
+                .all(|pair| pair[1].duration_since(pair[0])
+                    >= PING_INTERVAL_BEFORE_CONNECTION - CONTROL_RECEIVE_POLL_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn bundle_keepalive_permanent_send_failures_remain_terminal() {
+        for error in [
+            std::io::Error::from_raw_os_error(10051),
+            std::io::Error::from_raw_os_error(10065),
+            std::io::Error::from_raw_os_error(10022),
+            std::io::Error::from_raw_os_error(10038),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from(std::io::ErrorKind::ConnectionAborted),
+            std::io::Error::from(std::io::ErrorKind::TimedOut),
+        ] {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut config = config();
+            config.video_peer = client.local_addr().unwrap();
+            config.stun_credentials = Some(stun_credentials());
+            let code = error.raw_os_error();
+            let kind = error.kind();
+            let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+            let (event_sender, event_receiver) = mpsc::channel();
+            let mut error = Some(error);
+            let session = spawn_bundle_with_keepalive_fault(
+                client,
+                config,
+                media_consumer,
+                event_sender,
+                move |_, _, _| Err(error.take().expect("permanent failure must not retry")),
+            );
+            let event = event_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            session.stop();
+            assert!(
+                matches!(event, NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(NvstStopCause::Socket { operation: "bundle-natt-send", kind: actual_kind, os_code, })) if actual_kind == kind && os_code == code),
+                "unexpected event: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_keepalive_single_resource_failure_preserves_receive_and_cadence() {
+        for (error, authenticated_ping) in [
+            (std::io::Error::from_raw_os_error(10055), true),
+            (std::io::Error::from(std::io::ErrorKind::Interrupted), true),
+            (std::io::Error::from(std::io::ErrorKind::WouldBlock), true),
+            (std::io::Error::from_raw_os_error(10055), false),
+            (std::io::Error::from(std::io::ErrorKind::Interrupted), false),
+            (std::io::Error::from(std::io::ErrorKind::WouldBlock), false),
+        ] {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let client_address = client.local_addr().unwrap();
+            let mut config = config();
+            config.video_peer = server.local_addr().unwrap();
+            config.stun_credentials = authenticated_ping.then(stun_credentials);
+            let ping_payload = config.ping_payload.clone();
+            let packet = protect_for_test(
+                &test_srtp(&config),
+                build_plaintext_rtp(
+                    1,
+                    FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA,
+                    42,
+                    &[0, 0, 1, 0x65],
+                ),
+                0,
+            );
+            server.send_to(&packet, client_address).unwrap();
+            let (media_consumer, media_receiver) = mpsc::sync_channel(1);
+            let (event_sender, event_receiver) = mpsc::channel();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let worker_attempts = attempts.clone();
+            let mut first_error = Some(error);
+            let session = spawn_video_with_keepalive_fault(
+                client,
+                config,
+                media_consumer,
+                event_sender,
+                move |socket, packet, peer| {
+                    worker_attempts.lock().unwrap().push(Instant::now());
+                    if let Some(error) = first_error.take() {
+                        Err(error)
+                    } else {
+                        socket.send_to(packet, peer)
+                    }
+                },
+            );
+            let frame = media_receiver.recv_timeout(Duration::from_secs(2));
+            assert!(
+                frame.is_ok(),
+                "a failed keepalive must not discard queued video: {frame:?}; events={:?}",
+                event_receiver.try_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(frame.unwrap().frame_index, Some(42));
+            let mut datagram = [0; 512];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (length, source) = loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "next scheduled keepalive succeeds"
+                );
+                let received = server
+                    .recv_from(&mut datagram)
+                    .expect("next scheduled keepalive succeeds");
+                if (authenticated_ping && looks_like_stun(&datagram[..received.0]))
+                    || (!authenticated_ping && datagram[..received.0] == ping_payload)
+                {
+                    break received;
+                }
+            };
+            assert_eq!(source, client_address);
+            if authenticated_ping {
+                assert!(valid_stun_fingerprint(&datagram[..length]));
+            } else {
+                assert_eq!(datagram[..length], ping_payload);
+            }
+            session.stop();
+            let attempts = attempts.lock().unwrap();
+            assert!(attempts.len() >= 2);
+            assert!(
+                attempts[1].duration_since(attempts[0])
+                    >= PING_INTERVAL_BEFORE_CONNECTION - UDP_RECEIVE_POLL_INTERVAL
+            );
+        }
+    }
+
+    #[test]
+    fn video_keepalive_persistent_resource_failure_stops_despite_inbound_video() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_address = client.local_addr().unwrap();
+        let mut config = config();
+        config.video_peer = server.local_addr().unwrap();
+        config.stun_credentials = Some(stun_credentials());
+        config.timeout = MIN_TIMEOUT;
+        let budget = config.timeout;
+        let srtp = test_srtp(&config);
+        let binding = build_authenticated_stun_packet(
+            STUN_BINDING_REQUEST,
+            &[0x11; 12],
+            stun_credentials().local_password.as_bytes(),
+            &[(STUN_ATTR_USERNAME, b"loc1:remote01".to_vec())],
+        );
+        server.send_to(&binding, client_address).unwrap();
+        let (media_consumer, media_receiver) = mpsc::sync_channel(64);
+        let (event_sender, event_receiver) = mpsc::channel();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let worker_attempts = attempts.clone();
+        let mut sequence = 1;
+        let session = spawn_video_with_keepalive_fault(
+            client,
+            config,
+            media_consumer,
+            event_sender,
+            move |_, _, _| {
+                let packet = protect_for_test(
+                    &srtp,
+                    build_plaintext_rtp(
+                        sequence,
+                        FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA,
+                        u32::from(sequence),
+                        &[0, 0, 1, 0x65],
+                    ),
+                    0,
+                );
+                server.send_to(&packet, client_address).unwrap();
+                sequence += 1;
+                worker_attempts.lock().unwrap().push(Instant::now());
+                Err(std::io::Error::from_raw_os_error(10055))
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        thread::sleep(budget + PING_INTERVAL_AFTER_CONNECTION);
+        let mut frames = 0;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "persistent failures must terminate"
+            );
+            if let Ok(event) = event_receiver.recv_timeout(PING_INTERVAL_BEFORE_CONNECTION) {
+                assert!(
+                    matches!(
+                        event,
+                        NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(
+                            NvstStopCause::Socket {
+                                operation: "video-natt-send",
+                                os_code: Some(10055),
+                                ..
+                            }
+                        ))
+                    ),
+                    "unexpected event: {event:?}"
+                );
+                break;
+            }
+            for frame in media_receiver.try_iter() {
+                frames += 1;
+                assert_eq!(frame.frame_index, Some(frames));
+            }
+        }
+        session.stop();
+        for frame in media_receiver.try_iter() {
+            frames += 1;
+            assert_eq!(frame.frame_index, Some(frames));
+        }
+        let attempts = attempts.lock().unwrap();
+        assert!(
+            frames > 0,
+            "receive must continue during deferred keepalives"
+        );
+        assert!(attempts.len() > 1);
+        assert!(attempts.last().unwrap().duration_since(attempts[0]) >= budget);
+        assert!(
+            attempts
+                .windows(2)
+                .all(|pair| pair[1].duration_since(pair[0])
+                    >= PING_INTERVAL_AFTER_CONNECTION - UDP_RECEIVE_POLL_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn video_keepalive_permanent_send_failures_remain_terminal() {
+        for error in [
+            std::io::Error::from_raw_os_error(10051),
+            std::io::Error::from_raw_os_error(10065),
+            std::io::Error::from_raw_os_error(10022),
+            std::io::Error::from_raw_os_error(10038),
+            std::io::Error::from_raw_os_error(1),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from(std::io::ErrorKind::ConnectionAborted),
+            std::io::Error::from(std::io::ErrorKind::TimedOut),
+        ] {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut config = config();
+            config.stun_credentials = Some(stun_credentials());
+            let code = error.raw_os_error();
+            let kind = error.kind();
+            let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+            let (event_sender, event_receiver) = mpsc::channel();
+            let mut error = Some(error);
+            let session = spawn_video_with_keepalive_fault(
+                client,
+                config,
+                media_consumer,
+                event_sender,
+                move |_, _, _| Err(error.take().expect("permanent failure must not retry")),
+            );
+            let event = event_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            session.stop();
+            assert!(
+                matches!(event, NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(NvstStopCause::Socket { operation: "video-natt-send", kind: actual_kind, os_code, })) if actual_kind == kind && os_code == code)
+            );
+        }
+    }
+
+    #[test]
+    fn video_keepalive_records_only_successful_sends_and_resets_failure_budget() {
+        let origin = Instant::now();
+        let budget = MIN_TIMEOUT;
+        let mut state = UdpKeepaliveState::default();
+        for (index, error) in [
+            std::io::Error::from_raw_os_error(10055),
+            std::io::Error::from(std::io::ErrorKind::Interrupted),
+            std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state
+                .record_send(
+                    Err(error),
+                    Some([index as u8; 12]),
+                    origin,
+                    budget,
+                    "video-natt-send",
+                    0,
+                )
+                .unwrap();
+            assert_eq!(state.pings_sent, 0);
+            assert!(state.ping_tracker.pending.is_empty());
+        }
+        assert_eq!(state.first_failure, Some(origin));
+        assert_eq!(state.failed_attempts, 4);
+        assert_eq!(state.deferred_total, 3);
+        let sent_at = origin + budget - Duration::from_millis(1);
+        state
+            .record_send(
+                Ok(128),
+                Some([9; 12]),
+                sent_at,
+                budget,
+                "video-natt-send",
+                0,
+            )
+            .unwrap();
+        assert_eq!(state.first_failure, None);
+        assert_eq!(state.failed_attempts, 0);
+        assert_eq!(state.pings_sent, 1);
+        assert_eq!(
+            state
+                .ping_tracker
+                .pending
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![([9; 12], sent_at)]
+        );
+        let new_failure = origin + budget;
+        state
+            .record_send(
+                Err(std::io::Error::from_raw_os_error(10055)),
+                Some([10; 12]),
+                new_failure,
+                budget,
+                "video-natt-send",
+                0,
+            )
+            .unwrap();
+        assert_eq!(state.first_failure, Some(new_failure));
+        assert!(
+            state
+                .record_send(
+                    Err(std::io::Error::from_raw_os_error(10055)),
+                    Some([11; 12]),
+                    new_failure + budget,
+                    budget,
+                    "video-natt-send",
+                    0
+                )
+                .is_err()
+        );
+        assert_eq!(state.pings_sent, 1);
+        assert_eq!(state.ping_tracker.pending.len(), 1);
+    }
+
+    #[test]
+    fn video_keepalive_icmp_errors_do_not_create_tracking_or_extend_resource_deadline() {
+        let origin = Instant::now();
+        let mut state = UdpKeepaliveState::default();
+        state
+            .record_send(
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                Some([1; 12]),
+                origin,
+                MIN_TIMEOUT,
+                "video-natt-send",
+                0,
+            )
+            .unwrap();
+        assert_eq!(state.first_failure, None);
+        assert_eq!(state.failed_attempts, 0);
+        assert_eq!(state.pings_sent, 0);
+        assert!(state.ping_tracker.pending.is_empty());
+        state
+            .record_send(
+                Err(std::io::Error::from_raw_os_error(10055)),
+                Some([2; 12]),
+                origin,
+                MIN_TIMEOUT,
+                "video-natt-send",
+                0,
+            )
+            .unwrap();
+        assert!(
+            state
+                .record_send(
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                    Some([3; 12]),
+                    origin + MIN_TIMEOUT,
+                    MIN_TIMEOUT,
+                    "video-natt-send",
+                    0
+                )
+                .is_err()
+        );
+        assert!(state.ping_tracker.pending.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ping_to_a_closed_udp_port_does_not_reset_the_socket() {
+        let socket = bind_nvst_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).expect("bind");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let closed_port = {
+            let ephemeral = UdpSocket::bind("127.0.0.1:0").expect("ephemeral");
+            let port = ephemeral.local_addr().expect("ephemeral addr").port();
+            drop(ephemeral);
+            port
+        };
+        socket
+            .send_to(b"PING", SocketAddr::from(([127, 0, 0, 1], closed_port)))
+            .expect("ping closed port");
+        let mut buffer = [0_u8; 64];
+        let error = socket
+            .recv_from(&mut buffer)
+            .expect_err("closed peer produces no datagram");
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "ICMP port unreachable must not surface as {error}"
+        );
     }
 
     #[cfg(windows)]
@@ -7241,6 +12189,45 @@ mod tests {
             assert!(
                 video_packet_size_for_vpn_mtu("192.0.2.1".parse().unwrap(), Some(mtu)).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn measured_datagram_sizes_map_to_wire_budget_packet_sizes() {
+        for (address, datagram_size, expected) in [
+            ("192.0.2.1", 1_340_usize, Some(1_280)),
+            ("192.0.2.1", 1_300, Some(1_264)),
+            ("192.0.2.1", 1_216, Some(1_184)),
+            ("2001:db8::1", 1_340, Some(1_280)),
+            ("2001:db8::1", 1_300, Some(1_264)),
+            ("192.0.2.1", 300, Some(256)),
+            ("192.0.2.1", 65_535, Some(1_280)),
+            ("192.0.2.1", 0, None),
+            ("2001:db8::1", 0, None),
+        ] {
+            let peer: IpAddr = address.parse().unwrap();
+            assert_eq!(
+                measured_video_packet_size(datagram_size, peer),
+                expected,
+                "{address} {datagram_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn measured_datagrams_never_exceed_the_route_derived_packet_size() {
+        for peer in ["192.0.2.1", "2001:db8::1"] {
+            let peer: IpAddr = peer.parse().unwrap();
+            let route_derived = video_packet_size_for_vpn_mtu(peer, Some(1_500)).unwrap();
+            for datagram_size in [320_usize, 700, 1_000, 1_216, 1_300, 1_340, 1_400] {
+                let measured = measured_video_packet_size(datagram_size, peer);
+                assert_eq!(
+                    measured,
+                    Some(((datagram_size - 32) / 16 * 16).min(1_280)),
+                    "{peer} {datagram_size}"
+                );
+                assert!(measured.unwrap() <= route_derived);
+            }
         }
     }
 
@@ -7426,14 +12413,14 @@ mod tests {
         }))
         .expect("valid NVST context")
         .expect("NVST handoff");
-        assert_eq!(configured.frame_time_us, DEFAULT_FRAME_TIME_US);
+        assert_eq!(configured.feedback().pacing_feedback_mode(), 1);
         let capped = parse_nvst_video_handoff(&json!({
             "nvstVideo": legacy_handoff(),
             "settings": { "fps": 360 }
         }))
         .expect("valid high-FPS NVST context")
         .expect("NVST handoff");
-        assert_eq!(capped.frame_time_us, DEFAULT_FRAME_TIME_US);
+        assert_eq!(capped.feedback().pacing_feedback_mode(), 1);
         assert!(matches!(
             parse_nvst_video_handoff(&json!({ "nvstTransport": { "tracks": [] } })),
             Err(NvstConfigError::MissingNvstVideoHandoff)
@@ -7957,7 +12944,11 @@ mod tests {
         };
         let mut assembler = VideoAccessUnitAssembler::new(NvstVideoCodec::H264, 4096);
         let frame = assembler
-            .push(header, 90_000, &[0x81, 0x08, 0, 0, 0, 1, 0x61, 0xaa])
+            .push(
+                header,
+                90_000,
+                &[0x01, 0x08, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x61, 0xaa],
+            )
             .expect("source packet")
             .expect("complete frame");
         assert_eq!(frame.bytes, [0, 0, 0, 1, 0x61, 0xaa]);
@@ -8008,17 +12999,18 @@ mod tests {
             0,
         );
         let mut receiver = NvstVideoReceiver::new(config);
+        let origin = Instant::now();
         assert!(
             receiver
-                .process_datagram(peer(), &first, Instant::now())
+                .process_datagram(peer(), &first, origin + Duration::from_millis(5))
                 .is_empty()
         );
         assert!(
             receiver
-                .process_datagram(peer(), &last, Instant::now())
+                .process_datagram(peer(), &last, origin + Duration::from_millis(13))
                 .is_empty()
         );
-        let events = receiver.process_datagram(peer(), &middle, Instant::now());
+        let events = receiver.process_datagram(peer(), &middle, origin + Duration::from_millis(11));
         assert_eq!(events.len(), 1);
         let NvstReceiveEvent::Frame(frame) = &events[0] else {
             panic!("expected frame, got {events:?}");
@@ -8026,15 +13018,19 @@ mod tests {
         assert_eq!(frame.frame_index, 9);
         assert!(frame.keyframe);
         assert_eq!(frame.bytes, [0, 0, 0, 1, 0x65, 0xaa, 0xbb]);
-        assert_eq!(feedback.take_nack(Instant::now()), None);
-        assert_eq!(feedback.completed_frame_snapshot(), (1, 7, frame.timestamp));
+        assert_eq!(feedback.take_nack(Instant::now(), None), None);
+        assert_eq!(feedback.completed_frame_snapshot(), (frame.frame_index, 7));
         assert!(feedback.take_completed_frame().is_none());
-        feedback.publish_accepted_frame(frame.frame_index, 7, Instant::now());
+        feedback.publish_accepted_frame(frame.frame_index, 7, origin + Duration::from_millis(30));
         let pending_ack = feedback
             .take_completed_frame()
             .expect("accepted frame acknowledgment");
         assert_eq!(pending_ack.frame_number, 9);
         assert_eq!(pending_ack.bytes, 7);
+        let ack = pending_ack.command(origin);
+        assert_eq!(&ack.payload[12..20], &5.0_f64.to_le_bytes());
+        assert_eq!(&ack.payload[56..60], &[0; 4]);
+        assert_eq!(&ack.payload[72..76], &7_u32.to_le_bytes());
     }
 
     #[test]
@@ -8054,6 +13050,266 @@ mod tests {
         }
         assert_eq!(last.frame_number, 514);
         assert_eq!(last.bytes, 514);
+    }
+
+    #[test]
+    fn frame_ack_timing_ignores_unauthenticated_packets_and_unknown_frames() {
+        let config = config();
+        let feedback = config.feedback();
+        let crypto = test_srtp(&config);
+        let packet = protect_for_test(
+            &crypto,
+            build_plaintext_rtp(10, FLAG_SOF | FLAG_EOF, 42, &[0, 0, 0, 1, 0x65, 0xaa]),
+            0,
+        );
+        let mut invalid = packet.clone();
+        *invalid.last_mut().unwrap() ^= 1;
+        let mut receiver = NvstVideoReceiver::new(config);
+        let origin = Instant::now();
+        assert!(matches!(
+            receiver.process_datagram(peer(), &invalid, origin + Duration::from_millis(1))[..],
+            [NvstReceiveEvent::Dropped(_)]
+        ));
+        let events = receiver.process_datagram(peer(), &packet, origin + Duration::from_millis(7));
+        assert!(matches!(events[..], [NvstReceiveEvent::Frame(_)]));
+        feedback.publish_accepted_frame(42, 6, origin + Duration::from_millis(20));
+        let ack = feedback.take_completed_frame().unwrap().command(origin);
+        assert_eq!(&ack.payload[12..20], &7.0_f64.to_le_bytes());
+        assert_eq!(&ack.payload[56..60], &[0; 4]);
+
+        feedback.publish_accepted_frame(43, 6, origin + Duration::from_millis(21));
+        let unknown = feedback.take_completed_frame().unwrap().command(origin);
+        assert_eq!(&unknown.payload[12..20], &[0; 8]);
+        assert_eq!(&unknown.payload[56..60], &[0; 4]);
+    }
+
+    #[test]
+    fn frame_ack_packet_timing_is_bounded_and_retired_on_drop() {
+        let feedback = NvstFeedbackState::default();
+        let origin = Instant::now();
+        for frame in 0..=MAX_PENDING_FRAME_ACKS as u32 {
+            feedback.record_frame_packet(frame, origin + Duration::from_millis(u64::from(frame)));
+        }
+        let timings = feedback.frame_packet_timings.lock().unwrap();
+        assert_eq!(timings.len(), MAX_PENDING_FRAME_ACKS);
+        assert_eq!(timings.front().unwrap().frame_number, 1);
+        drop(timings);
+        feedback.complete_frame_packets(1);
+        feedback.retire_undelivered_frame(1);
+        assert!(
+            feedback
+                .frame_packet_timings
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.frame_number != 1)
+        );
+    }
+
+    #[test]
+    fn control_report_batch_concatenates_existing_records_within_1071_bytes() {
+        let now = Instant::now();
+        let feedback = NvstFeedbackState::default();
+        let mut batch = ControlReportBatch::new(now, MAX_CONTROL_REPORT_BYTES);
+        let mut expected = Vec::new();
+        for number in 1..=9 {
+            let frame = CompletedFrameFeedback {
+                frame_number: number,
+                bytes: number,
+                accepted_at: now,
+                assembled_at: None,
+                packet_timing: None,
+            };
+            let record = frame_ack(number, Some(12.0), number).encoded();
+            assert_eq!(record.len(), FRAME_ACK_RECORD_LEN);
+            batch.append_ack(frame, &record, now);
+            expected.extend_from_slice(&record);
+        }
+        let report = feedback.qos_report(&QosReport::default(), Duration::from_millis(50));
+        let qos_record = report.command().encoded();
+        assert!(batch.fits(qos_record.len()));
+        batch.append_qos(report, &qos_record, now);
+        expected.extend_from_slice(&qos_record);
+        assert!(expected.len() <= MAX_CONTROL_REPORT_BYTES);
+        assert!(!batch.fits(FRAME_ACK_RECORD_LEN));
+        assert!(batch.flush(now, &feedback, |bytes| bytes == expected));
+        assert_eq!(batch.frame_acks_sent, 9);
+        assert_eq!(batch.qos_reports_sent, 1);
+        assert_eq!(batch.last_ack_frame, Some(9));
+        assert_eq!(batch.last_qos_report.sequence, 1);
+        assert!(batch.bytes.is_empty());
+    }
+
+    #[test]
+    fn full_control_batch_flushes_before_collecting_another_ack() {
+        let now = Instant::now();
+        let feedback = NvstFeedbackState::default();
+        let mut batch = ControlReportBatch::new(now, MAX_CONTROL_REPORT_BYTES);
+        for number in 1..=10 {
+            let frame = CompletedFrameFeedback {
+                frame_number: number,
+                bytes: 1,
+                accepted_at: now,
+                assembled_at: None,
+                packet_timing: None,
+            };
+            batch.append_ack(frame, &frame_ack(number, Some(0.0), 1).encoded(), now);
+        }
+        assert_eq!(batch.bytes.len(), 10 * FRAME_ACK_RECORD_LEN);
+        assert!(!batch.fits(FRAME_ACK_RECORD_LEN));
+        assert!(!batch.fits(QosReport::default().command().encoded().len()));
+        assert!(batch.flush(now, &feedback, |bytes| bytes.len() == 1_060));
+        assert!(batch.fits(FRAME_ACK_RECORD_LEN));
+        assert_eq!(batch.frame_acks_sent, 10);
+    }
+
+    #[test]
+    fn lower_control_cap_flushes_at_boundary_and_preserves_failed_batch_for_retry() {
+        let now = Instant::now();
+        let feedback = NvstFeedbackState::default();
+        let mut batch = ControlReportBatch::new(now, 2 * FRAME_ACK_RECORD_LEN);
+        for number in 1..=2 {
+            batch.append_ack(
+                CompletedFrameFeedback {
+                    frame_number: number,
+                    bytes: 1,
+                    accepted_at: now,
+                    assembled_at: None,
+                    packet_timing: None,
+                },
+                &frame_ack(number, Some(0.0), 1).encoded(),
+                now,
+            );
+        }
+        assert_eq!(batch.bytes.len(), batch.max_bytes);
+        assert!(!batch.fits(FRAME_ACK_RECORD_LEN));
+        let pending = batch.bytes.clone();
+        assert!(!batch.flush(now, &feedback, |bytes| {
+            assert_eq!(bytes, pending);
+            false
+        }));
+        assert_eq!(batch.bytes, pending);
+        assert_eq!(batch.frames.len(), 2);
+        assert_eq!(batch.frame_acks_sent, 0);
+        assert!(batch.flush(now, &feedback, |bytes| {
+            assert_eq!(bytes, pending);
+            true
+        }));
+        assert_eq!(batch.frame_acks_sent, 2);
+        assert_eq!(batch.last_ack_frame, Some(2));
+        assert!(batch.fits(FRAME_ACK_RECORD_LEN));
+
+        let mut minimum = ControlReportBatch::new(now, MIN_CONTROL_REPORT_BYTES);
+        let record = frame_ack(3, Some(0.0), 1).encoded();
+        assert!(minimum.fits(record.len()));
+        minimum.append_ack(
+            CompletedFrameFeedback {
+                frame_number: 3,
+                bytes: 1,
+                accepted_at: now,
+                assembled_at: None,
+                packet_timing: None,
+            },
+            &record,
+            now,
+        );
+        assert!(!minimum.fits(1));
+        assert!(minimum.flush(now, &feedback, |bytes| bytes == record));
+        assert_eq!(minimum.last_ack_frame, Some(3));
+
+        let report = feedback.qos_report(&minimum.last_qos_report, QOS_REPORT_INTERVAL);
+        let qos_bytes = report.command().encoded();
+        assert!(minimum.fits(qos_bytes.len()));
+        minimum.append_qos(report, &qos_bytes, now + QOS_REPORT_INTERVAL);
+        assert!(
+            !minimum.flush(now + QOS_REPORT_INTERVAL, &feedback, |bytes| {
+                assert_eq!(bytes, qos_bytes);
+                false
+            })
+        );
+        assert_eq!(minimum.qos_reports_sent, 0);
+        assert_eq!(minimum.last_qos_report.sequence, 0);
+        assert_eq!(minimum.bytes, qos_bytes);
+        assert!(
+            minimum.flush(now + QOS_REPORT_INTERVAL, &feedback, |bytes| {
+                assert_eq!(bytes, qos_bytes);
+                true
+            })
+        );
+        assert_eq!(minimum.qos_reports_sent, 1);
+        assert_eq!(minimum.last_qos_report.sequence, 1);
+    }
+
+    #[test]
+    fn failed_control_batch_retries_without_committing_ack_or_qos() {
+        let now = Instant::now();
+        let feedback = NvstFeedbackState::default();
+        let mut batch = ControlReportBatch::new(now, MAX_CONTROL_REPORT_BYTES);
+        let frame = CompletedFrameFeedback {
+            frame_number: 42,
+            bytes: 7,
+            accepted_at: now,
+            assembled_at: None,
+            packet_timing: None,
+        };
+        let ack = frame_ack(42, Some(0.0), 7).encoded();
+        batch.append_ack(frame, &ack, now);
+        assert!(!batch.flush_due(now + QOS_REPORT_INTERVAL - Duration::from_nanos(1)));
+        assert!(batch.flush_due(now + QOS_REPORT_INTERVAL));
+        let qos = feedback.qos_report(&batch.last_qos_report, QOS_REPORT_INTERVAL);
+        let qos_bytes = qos.command().encoded();
+        batch.append_qos(qos, &qos_bytes, now + QOS_REPORT_INTERVAL);
+        let mut expected = ack;
+        expected.extend_from_slice(&qos_bytes);
+        assert!(!batch.flush(now + QOS_REPORT_INTERVAL, &feedback, |bytes| {
+            assert_eq!(bytes, expected);
+            false
+        }));
+        assert_eq!(batch.frame_acks_sent, 0);
+        assert_eq!(batch.qos_reports_sent, 0);
+        assert_eq!(batch.last_qos_report.sequence, 0);
+        assert!(batch.flush_due(now + QOS_REPORT_INTERVAL));
+        assert!(batch.flush(
+            now + QOS_REPORT_INTERVAL + Duration::from_millis(1),
+            &feedback,
+            |bytes| {
+                assert_eq!(bytes, expected);
+                true
+            }
+        ));
+        assert_eq!(batch.frame_acks_sent, 1);
+        assert_eq!(batch.qos_reports_sent, 1);
+        assert_eq!(batch.last_qos_report.sequence, 1);
+        assert_eq!(
+            batch.last_qos_send,
+            now + QOS_REPORT_INTERVAL + Duration::from_millis(1)
+        );
+        assert!(!batch.flush_due(batch.last_qos_send));
+        assert_eq!(
+            feedback
+                .qos_report(&batch.last_qos_report, QOS_REPORT_INTERVAL * 2)
+                .sequence,
+            2
+        );
+    }
+
+    #[test]
+    fn failed_batch_stays_bounded_while_new_frame_queue_evicts_oldest() {
+        let now = Instant::now();
+        let feedback = NvstFeedbackState::default();
+        let mut batch = ControlReportBatch::new(now, MAX_CONTROL_REPORT_BYTES);
+        feedback.publish_accepted_frame(1, 1, now);
+        let first = feedback.take_completed_frame().unwrap();
+        batch.append_ack(first, &frame_ack(1, Some(0.0), 1).encoded(), now);
+        assert!(!batch.flush(now, &feedback, |_| false));
+        for number in 2..=u32::try_from(MAX_PENDING_FRAME_ACKS + 3).unwrap() {
+            feedback.publish_accepted_frame(number, 1, now);
+        }
+        assert_eq!(batch.frames.len(), 1);
+        assert_eq!(batch.bytes.len(), FRAME_ACK_RECORD_LEN);
+        assert_eq!(feedback.take_completed_frame().unwrap().frame_number, 4);
+        assert!(batch.flush(now, &feedback, |_| true));
+        assert_eq!(batch.last_ack_frame, Some(1));
     }
 
     #[test]
@@ -8435,7 +13691,7 @@ mod tests {
             plaintext,
             origin: RtpPacketOrigin::Authenticated,
         };
-        let mut block = FecBlock::new(layout(0), base_index);
+        let mut block = FecBlock::new(layout(0), base_index, Instant::now());
         assert_eq!(block.insert(layout(0), packet(0, data[0].clone())), None);
         assert_eq!(block.insert(layout(2), packet(2, data[2].clone())), None);
         assert_eq!(block.insert(layout(3), packet(3, data[3].clone())), None);
@@ -8529,7 +13785,7 @@ mod tests {
             plaintext,
             origin: RtpPacketOrigin::Authenticated,
         };
-        let mut block = FecBlock::new(layout(0), base_index);
+        let mut block = FecBlock::new(layout(0), base_index, Instant::now());
         assert_eq!(block.insert(layout(1), packet(1, parity[0].clone())), None);
         assert!(block.has_enough_shards());
 
@@ -8656,8 +13912,8 @@ mod tests {
         for packet in &packets {
             let _ = receiver.process_datagram(peer(), packet, Instant::now());
         }
-        assert_eq!(feedback.take_nack(Instant::now()), Some((2, 2)));
-        assert_eq!(feedback.take_nack(Instant::now()), None);
+        assert_eq!(feedback.take_nack(Instant::now(), None), Some((2, 2)));
+        assert_eq!(feedback.take_nack(Instant::now(), None), None);
     }
 
     #[test]
@@ -8884,6 +14140,28 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_rtcp_flag_does_not_strand_bundle_loss_feedback() {
+        for rtcp_on_sctp in [false, true] {
+            let mut handoff = legacy_handoff();
+            handoff["rtcpOnSctp"] = json!(rtcp_on_sctp);
+            let config =
+                NvstVideoConfig::from_legacy_handoff(&handoff, None).expect("valid config");
+            assert_eq!(config.rtcp_on_sctp(), rtcp_on_sctp);
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = NvstInputChannels::create(&mut rtc, config.mjolnir_udp_port.is_none());
+            assert!(channels.rtcp.is_some());
+
+            handoff["mjolnirUdpPort"] = json!(49006);
+            let config =
+                NvstVideoConfig::from_legacy_handoff(&handoff, None).expect("valid config");
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = NvstInputChannels::create(&mut rtc, config.mjolnir_udp_port.is_none());
+            assert!(channels.rtcp.is_none());
+            assert!(channels.cursor.is_none());
+        }
+    }
+
+    #[test]
     fn duplicate_rtp_timestamps_do_not_inflate_interarrival_jitter() {
         let feedback = NvstFeedbackState::default();
         let now = Instant::now();
@@ -8933,16 +14211,16 @@ mod tests {
         let now = Instant::now();
         feedback.request_nack(10, 100, now);
         feedback.resolve_nack(12);
-        assert_eq!(feedback.take_nack(now), Some((10, 11)));
-        assert_eq!(feedback.take_nack(now), Some((13, 76)));
-        assert_eq!(feedback.take_nack(now), Some((77, 100)));
-        assert_eq!(feedback.take_nack(now), None);
+        assert_eq!(feedback.take_nack(now, None), Some((10, 11)));
+        assert_eq!(feedback.take_nack(now, None), Some((13, 76)));
+        assert_eq!(feedback.take_nack(now, None), Some((77, 100)));
+        assert_eq!(feedback.take_nack(now, None), None);
 
         feedback.clear_nacks();
         feedback.request_nack(10, 100, now);
-        assert_eq!(feedback.take_nack(now), Some((10, 73)));
-        assert_eq!(feedback.take_nack(now), Some((74, 100)));
-        assert_eq!(feedback.take_nack(now), None);
+        assert_eq!(feedback.take_nack(now, None), Some((10, 73)));
+        assert_eq!(feedback.take_nack(now, None), Some((74, 100)));
+        assert_eq!(feedback.take_nack(now, None), None);
     }
 
     #[test]
@@ -8954,11 +14232,14 @@ mod tests {
 
         feedback.request_nack(42, 42, now);
 
-        assert_eq!(feedback.take_nack(now), Some((42, 42)));
+        assert_eq!(feedback.take_nack(now, None), Some((42, 42)));
         feedback.request_nack(42, 42, now + Duration::from_millis(1));
-        assert_eq!(feedback.take_nack(now + NACK_RETRY_INTERVAL / 2), None);
+        assert_eq!(
+            feedback.take_nack(now + NACK_RETRY_INTERVAL / 2, None),
+            None
+        );
         assert!(feedback.resolve_nack(42));
-        assert_eq!(feedback.take_nack(now + NACK_RETRY_INTERVAL), None);
+        assert_eq!(feedback.take_nack(now + NACK_RETRY_INTERVAL, None), None);
     }
 
     #[test]
@@ -8969,12 +14250,15 @@ mod tests {
 
         for attempt in 0..MAX_NACK_ATTEMPTS {
             assert_eq!(
-                feedback.take_nack(now + NACK_RETRY_INTERVAL * u32::from(attempt)),
+                feedback.take_nack(now + NACK_RETRY_INTERVAL * u32::from(attempt), None),
                 Some((7, 7))
             );
         }
-        assert_eq!(feedback.take_nack(now + NACK_RETRY_INTERVAL * 4), None);
-        assert_eq!(feedback.take_nack(now + NACK_TRACKING_TIMEOUT), None);
+        assert_eq!(
+            feedback.take_nack(now + NACK_RETRY_INTERVAL * 4, None),
+            None
+        );
+        assert_eq!(feedback.take_nack(now + NACK_TRACKING_TIMEOUT, None), None);
     }
 
     #[test]
@@ -9007,8 +14291,16 @@ mod tests {
             Some(NvstReceiveEvent::Lifecycle(NvstReceiverState::Running))
         );
         assert_eq!(
-            receiver.stop(),
-            Some(NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped))
+            receiver.stop(NvstStopCause::Requested),
+            Some(NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(
+                NvstStopCause::Requested
+            )))
+        );
+        assert_eq!(receiver.stop(NvstStopCause::MediaConsumerClosed), None);
+        assert_eq!(
+            receiver.state(),
+            NvstReceiverState::Stopped(NvstStopCause::Requested),
+            "the first stop cause must survive later teardown paths"
         );
         assert!(matches!(
             receiver
@@ -9021,15 +14313,38 @@ mod tests {
     #[test]
     fn startup_without_authenticated_packets_times_out() {
         let mut receiver = NvstVideoReceiver::new(config());
-        receiver.timeout_origin = Instant::now() - Duration::from_secs(1);
+        let feedback = receiver.config.feedback();
+        let origin = receiver.timeout_origin;
+        let deadline = origin + receiver.config.startup_timeout;
+
+        assert!(!feedback.keyframe_request_pending());
+        assert_eq!(
+            feedback.keyframe_request_routes(deadline, origin, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            receiver.poll_frame_progress(
+                deadline,
+                NvstFrameProgressPolicy {
+                    stall: receiver.config.timeout,
+                    keyframe_grace: receiver.config.timeout,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            receiver.poll_timeout(deadline - Duration::from_millis(1)),
+            None
+        );
 
         assert!(matches!(
-            receiver.poll_timeout(Instant::now()),
+            receiver.poll_timeout(deadline),
             Some(NvstReceiveEvent::RecoveryNeeded(
                 NvstRecovery::Timeout { .. }
             ))
         ));
         assert_eq!(receiver.state(), NvstReceiverState::RecoveryRequired);
+        assert!(!feedback.keyframe_request_pending());
     }
 
     #[test]
@@ -9279,6 +14594,9 @@ mod tests {
                 let first_port = first.local_addr().unwrap().port();
                 let second_port = second.local_addr().unwrap().port();
                 let server = if use_second_port { &second } else { &first };
+                first
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 server
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -9294,6 +14612,7 @@ mod tests {
                 let mut config = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
                 config.stun_credentials = Some(stun_credentials());
                 config.ping_payload = b"setup-ping".to_vec();
+                let feedback = config.feedback();
                 let packet = protect_for_test(
                     &test_srtp(&config),
                     build_plaintext_rtp(
@@ -9310,9 +14629,9 @@ mod tests {
                     spawn_nvst_mjolnir_receiver(client, config, media_consumer, event_sender)
                         .unwrap();
                 let mut datagram = [0_u8; 512];
-                let (length, client_address) = server
+                let (length, client_address) = first
                     .recv_from(&mut datagram)
-                    .expect("NAT probe to selected server port");
+                    .expect("NAT probe to first server port");
                 let (_, username) =
                     find_stun_attribute(&datagram[..length], STUN_ATTR_USERNAME).unwrap();
                 assert_eq!(username, b"setup-ping:loc1");
@@ -9351,6 +14670,7 @@ mod tests {
                 assert_eq!(frame.frame_index, Some(42));
                 assert!(frame.keyframe);
                 session.stop();
+                assert_eq!(feedback.socket_receive_bytes(), packet.len() as u64);
             }
         }
     }
@@ -9391,6 +14711,8 @@ mod tests {
             media_consumer.clone(),
             event_sender.clone(),
             Some(bundle),
+            None,
+            Arc::new(HidRuntime::new()),
             None,
         )
         .unwrap();
@@ -9435,6 +14757,320 @@ mod tests {
         bundle_session.stop();
     }
 
+    fn unified_bundle_frame(unified_socket: bool) -> Option<u32> {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bundle = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bundle_address = bundle.local_addr().unwrap();
+        let mut remote = create_nvst_bundle_rtc(&server).unwrap();
+        let mut config = config();
+        config.client_udp_port = bundle_address.port();
+        config.mjolnir_udp_port = None;
+        config.unified_socket = unified_socket;
+        config.video_peer = server.local_addr().unwrap();
+        config.remote_dtls_fingerprint =
+            Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
+        config.stun_credentials = Some(stun_credentials());
+        let packet = protect_for_test(
+            &test_srtp(&config),
+            build_plaintext_rtp(
+                1,
+                FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA,
+                42,
+                &[0, 0, 1, 0x65],
+            ),
+            0,
+        );
+        let (media_consumer, media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, _event_receiver) = mpsc::channel();
+        let bundle_session = spawn_nvst_udp_receiver_with_socket(
+            config,
+            media_consumer,
+            event_sender,
+            Some(bundle),
+            None,
+            Arc::new(HidRuntime::new()),
+            None,
+        )
+        .unwrap();
+        server.send_to(&packet, bundle_address).unwrap();
+        let frame = media_receiver
+            .recv_timeout(Duration::from_millis(500))
+            .ok()
+            .and_then(|frame| frame.frame_index);
+        bundle_session.stop();
+        frame
+    }
+
+    #[test]
+    fn unified_socket_bundle_demuxes_raw_mjolnir_video() {
+        assert_eq!(unified_bundle_frame(true), Some(42));
+        assert_eq!(unified_bundle_frame(false), None);
+    }
+
+    #[test]
+    fn unified_socket_handoff_rejects_a_dedicated_video_socket() {
+        let mut handoff = legacy_handoff();
+        handoff["unifiedSocket"] = json!(true);
+        handoff["mjolnirUdpPort"] = json!(49005);
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::OutOfRange {
+                field: "unifiedSocket"
+            })
+        ));
+        handoff["mjolnirUdpPort"] = Value::Null;
+        let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+        assert!(config.unified_socket);
+        assert_eq!(config.mjolnir_udp_port(), None);
+        assert!(config.carries_mjolnir_video());
+        handoff["unifiedSocket"] = json!(false);
+        let bundle_only = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+        assert!(!bundle_only.carries_mjolnir_video());
+        handoff["unifiedSocket"] = json!(true);
+        handoff["unifiedSocket"] = json!("yes");
+        assert!(matches!(
+            NvstVideoConfig::from_legacy_handoff(&handoff, None),
+            Err(NvstConfigError::InvalidFieldType {
+                field: "unifiedSocket",
+                ..
+            })
+        ));
+    }
+
+    fn play_gate_loopback(accept_play: bool) {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let mut client_rtc = create_nvst_bundle_rtc(&client).unwrap();
+        let mut server_rtc = create_nvst_bundle_rtc(&server).unwrap();
+        let client_identity = nvst_local_bundle_identity(&mut client_rtc);
+        let server_identity = nvst_local_bundle_identity(&mut server_rtc);
+        let credentials = stun_credentials();
+        server_rtc
+            .add_local_candidate(Candidate::host(logical_ice_addr(server_addr, 2), "udp").unwrap());
+        server_rtc.add_remote_candidate(
+            Candidate::host(logical_ice_addr(client_addr, 1), "udp").unwrap(),
+        );
+        {
+            let mut api = server_rtc.direct_api();
+            api.set_ice_controlling(false);
+            api.set_local_ice_credentials(IceCreds {
+                ufrag: credentials.remote_username_fragment.clone(),
+                pass: credentials.remote_password.clone(),
+            });
+            api.set_remote_ice_credentials(IceCreds {
+                ufrag: credentials.local_username_fragment.clone(),
+                pass: credentials.local_password.clone(),
+            });
+            api.set_remote_fingerprint(
+                parse_nvst_fingerprint(&client_identity.dtls_fingerprint).unwrap(),
+            );
+            api.start_dtls(false).unwrap();
+        }
+        let mut config = config();
+        config.client_udp_port = client_addr.port();
+        config.video_peer = server_addr;
+        config.remote_dtls_fingerprint = Some(server_identity.dtls_fingerprint);
+        config.stun_credentials = Some(credentials);
+        let feedback = config.feedback();
+        assert!(!feedback.authenticated_transport_ready());
+        let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, event_receiver) = mpsc::channel();
+        let (play_sender, play_receiver) = mpsc::sync_channel(1);
+        let session = spawn_nvst_udp_receiver_with_socket(
+            config,
+            media_consumer,
+            event_sender,
+            Some(client),
+            Some(client_rtc),
+            Arc::new(HidRuntime::new()),
+            Some(play_receiver),
+        )
+        .unwrap();
+
+        let mut version_sent = false;
+        let mut app_messages = Vec::new();
+        let mut input_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut packet = [0_u8; 65_536];
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            if let Ok((length, source)) = server.recv_from(&mut packet) {
+                assert_eq!(source, client_addr);
+                if !looks_like_stun(&packet[..length])
+                    || find_stun_attribute(&packet[..length], STUN_ATTR_PRIORITY).is_some()
+                {
+                    server_rtc
+                        .handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: RtcProtocol::Udp,
+                                source: logical_ice_addr(client_addr, 1),
+                                destination: logical_ice_addr(server_addr, 2),
+                                contents: packet[..length].try_into().unwrap(),
+                            },
+                        ))
+                        .unwrap();
+                }
+            }
+            server_rtc.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match server_rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(transmit) => {
+                        server.send_to(&transmit.contents, client_addr).unwrap();
+                    }
+                    Output::Event(Event::Connected) => server_rtc.direct_api().start_sctp(false),
+                    Output::Event(Event::ChannelOpen(id, label))
+                        if label == "control_channel_reliable" =>
+                    {
+                        version_sent = server_rtc
+                            .channel(id)
+                            .unwrap()
+                            .write(true, &[0x0e, 0x02, 0x02, 0x00])
+                            .unwrap();
+                    }
+                    Output::Event(Event::ChannelData(data)) => app_messages.push(data.data),
+                    _ => {}
+                }
+            }
+            while let Ok(event) = event_receiver.try_recv() {
+                if matches!(event, NvstReceiveEvent::InputReady(2)) {
+                    input_ready = true;
+                }
+            }
+            if version_sent {
+                break;
+            }
+        }
+        assert!(version_sent, "SCTP version exchange must precede PLAY");
+        assert!(
+            feedback.authenticated_transport_ready(),
+            "DTLS readiness must precede PLAY"
+        );
+        assert!(
+            feedback.video_timeout_origin(Instant::now()).is_none(),
+            "DTLS readiness must not start the video watchdog before PLAY"
+        );
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            let now = Instant::now();
+            if let Ok((length, _)) = server.recv_from(&mut packet) {
+                if !looks_like_stun(&packet[..length]) && !looks_like_dtls(&packet[..length]) {
+                    server_rtc
+                        .handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: RtcProtocol::Udp,
+                                source: logical_ice_addr(client_addr, 1),
+                                destination: logical_ice_addr(server_addr, 2),
+                                contents: packet[..length].try_into().unwrap(),
+                            },
+                        ))
+                        .unwrap();
+                }
+            }
+            server_rtc.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match server_rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(transmit) => {
+                        server.send_to(&transmit.contents, client_addr).unwrap();
+                    }
+                    Output::Event(Event::ChannelData(data)) => app_messages.push(data.data),
+                    _ => {}
+                }
+            }
+            while let Ok(event) = event_receiver.try_recv() {
+                assert!(!matches!(event, NvstReceiveEvent::InputReady(_)));
+            }
+        }
+        assert!(app_messages.is_empty(), "application data preceded PLAY");
+        assert!(!input_ready, "input-ready event preceded PLAY");
+        assert!(!session.input_ready.load(Ordering::Acquire));
+        if accept_play {
+            play_sender.try_send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until && (!input_ready || app_messages.is_empty()) {
+                let now = Instant::now();
+                if let Ok((length, _)) = server.recv_from(&mut packet)
+                    && !looks_like_stun(&packet[..length])
+                {
+                    server_rtc
+                        .handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: RtcProtocol::Udp,
+                                source: logical_ice_addr(client_addr, 1),
+                                destination: logical_ice_addr(server_addr, 2),
+                                contents: packet[..length].try_into().unwrap(),
+                            },
+                        ))
+                        .unwrap();
+                }
+                server_rtc.handle_input(Input::Timeout(now)).unwrap();
+                loop {
+                    match server_rtc.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(transmit) => {
+                            server.send_to(&transmit.contents, client_addr).unwrap();
+                        }
+                        Output::Event(Event::ChannelData(data)) => app_messages.push(data.data),
+                        _ => {}
+                    }
+                }
+                while let Ok(event) = event_receiver.try_recv() {
+                    input_ready |= matches!(event, NvstReceiveEvent::InputReady(2));
+                }
+            }
+            assert!(input_ready, "accepted PLAY must publish input readiness");
+            assert!(
+                feedback.video_timeout_origin(Instant::now()).is_some(),
+                "accepted PLAY must start the shared video watchdog clock"
+            );
+            assert!(
+                !app_messages.is_empty(),
+                "accepted PLAY must send activation"
+            );
+        } else {
+            drop(play_sender);
+            let until = Instant::now() + Duration::from_secs(1);
+            let mut stopped = false;
+            while Instant::now() < until {
+                if let Ok(event) = event_receiver.recv_timeout(Duration::from_millis(50)) {
+                    stopped |= matches!(
+                        event,
+                        NvstReceiveEvent::Lifecycle(NvstReceiverState::Stopped(
+                            NvstStopCause::UpstreamGateClosed
+                        ))
+                    );
+                    assert!(!matches!(event, NvstReceiveEvent::InputReady(_)));
+                    if stopped {
+                        break;
+                    }
+                }
+            }
+            assert!(stopped, "failed PLAY must stop the bundle worker");
+            assert!(!session.input_ready.load(Ordering::Acquire));
+            assert!(app_messages.is_empty());
+        }
+        session.stop();
+    }
+
+    #[test]
+    fn delayed_play_gates_sctp_application_messages_and_input_activation() {
+        play_gate_loopback(true);
+    }
+
+    #[test]
+    fn failed_play_closes_the_gate_without_input_activation() {
+        play_gate_loopback(false);
+    }
+
     #[test]
     fn udp_receiver_repeats_the_negotiated_ping_before_media_arrives() {
         let server = UdpSocket::bind("127.0.0.1:0").expect("server socket");
@@ -9459,6 +15095,8 @@ mod tests {
             media_consumer,
             event_sender,
             Some(client_reservation),
+            None,
+            Arc::new(HidRuntime::new()),
             None,
         )
         .expect("UDP receiver");
@@ -9509,14 +15147,63 @@ mod tests {
     }
 
     #[test]
+    fn video_natt_targets_first_port_while_media_accepts_the_range() {
+        for authenticated in [false, true] {
+            let (first, second) = (0..64)
+                .find_map(|_| {
+                    let first = UdpSocket::bind("127.0.0.1:0").ok()?;
+                    let next = first.local_addr().ok()?.port().checked_add(1)?;
+                    let second = UdpSocket::bind(("127.0.0.1", next)).ok()?;
+                    Some((first, second))
+                })
+                .expect("consecutive UDP ports");
+            first
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut config = config();
+            config.client_udp_port = client.local_addr().unwrap().port();
+            config.video_peer = first.local_addr().unwrap();
+            config.video_peer_port_end = Some(second.local_addr().unwrap().port());
+            config.ping_payload = b"setup-ping".to_vec();
+            config.stun_credentials = authenticated.then(stun_credentials);
+            assert!(config.accepts_video_source(second.local_addr().unwrap()));
+            let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+            let (event_sender, _event_receiver) = mpsc::channel();
+            let session =
+                spawn_nvst_mjolnir_receiver(client, config, media_consumer, event_sender).unwrap();
+
+            let mut datagram = [0_u8; 512];
+            let (length, _) = first.recv_from(&mut datagram).expect("first port NATT");
+            if authenticated {
+                let (_, username) = find_stun_attribute(&datagram[..length], STUN_ATTR_USERNAME)
+                    .expect("NATT identity");
+                assert_eq!(username, b"setup-ping:loc1");
+            } else {
+                assert_eq!(&datagram[..length], b"setup-ping");
+            }
+            assert!(
+                second.recv_from(&mut datagram).is_err(),
+                "no NATT to later ports"
+            );
+            session.stop();
+        }
+    }
+
+    #[test]
     fn h264_frame_queue_is_bounded_and_prefers_current_frames() {
         let mut queue = BoundedFrameQueue::new(2);
         for frame_index in 1..=3 {
             queue.push(EncodedVideoAccessUnit {
+                sender_timing: None,
                 codec: NvstVideoCodec::H264,
                 timestamp: frame_index,
                 frame_index,
                 first_stream_packet_index: frame_index,
+                frame_type: None,
                 keyframe: false,
                 contiguous: true,
                 bytes: vec![frame_index as u8],

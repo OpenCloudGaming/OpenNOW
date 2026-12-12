@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-const RELEASES_URL: &str =
-    "https://api.github.com/repos/OpenCloudGaming/OpenNOW/releases?per_page=20";
+const RELEASES_URL: &str = "https://api.github.com/repos/OpenCloudGaming/OpenNOW/releases";
 const RELEASES_PAGE: &str = "https://github.com/OpenCloudGaming/OpenNOW/releases";
 const RELEASE_ASSET_PREFIX: &str = "https://github.com/OpenCloudGaming/OpenNOW/releases/download/";
+const MAXIMUM_RELEASE_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AvailableUpdate {
@@ -36,6 +36,12 @@ struct DownloadedUpdate {
     sha256: String,
 }
 
+#[derive(Clone, Copy)]
+struct DownloadProgress {
+    received_bytes: u64,
+    total_bytes: u64,
+}
+
 #[derive(Clone)]
 struct State {
     status: &'static str,
@@ -47,6 +53,7 @@ struct State {
     last_checked_at: Option<u128>,
     available: Option<AvailableUpdate>,
     downloaded: Option<DownloadedUpdate>,
+    download_progress: Option<DownloadProgress>,
     transaction: Option<update_apply::PreparedUpdate>,
 }
 
@@ -85,17 +92,39 @@ impl UpdaterService {
         let staging_dir = data_dir.join("updates");
         fs::create_dir_all(&staging_dir)
             .map_err(|error| format!("Could not create the update staging directory: {error}"))?;
-        let (transaction, status, message) = match read_prepared_update(&staging_dir) {
-            Ok(transaction) => (
-                transaction,
-                "idle",
-                "Ready to check GitHub Releases".to_owned(),
-            ),
-            Err(error) => (
-                None,
-                "failed",
-                format!("Could not recover update status: {error}"),
-            ),
+        let (transaction, status, message) = if let Some(message) =
+            update_apply::external_update_message()
+        {
+            (None, "unsupported", message.to_owned())
+        } else {
+            match update_apply::windows_installer_replacement_message() {
+                Ok(Some(message)) => (None, "not-available", message.to_owned()),
+                Err(error) => (
+                    None,
+                    "failed",
+                    format!(
+                        "Could not determine whether Windows Installer owns this installation: {error}"
+                    ),
+                ),
+                Ok(None) => match read_prepared_update(&staging_dir) {
+                    Ok(transaction) => (
+                        transaction,
+                        "idle",
+                        "Ready to check GitHub Releases".to_owned(),
+                    ),
+                    Err(error) => {
+                        // A corrupt transaction must not block every future launch. Report it
+                        // once for this session, then drop the unreadable persistence so the
+                        // next startup begins clean. Diagnostics remain in the message.
+                        let _ = fs::remove_file(staging_dir.join("active-apply.json"));
+                        (
+                            None,
+                            "failed",
+                            format!("Could not recover update status: {error}"),
+                        )
+                    }
+                },
+            }
         };
         Ok(Self {
             client,
@@ -112,6 +141,7 @@ impl UpdaterService {
                 last_checked_at: None,
                 available: None,
                 downloaded: None,
+                download_progress: None,
                 transaction,
             }),
         })
@@ -137,10 +167,18 @@ impl UpdaterService {
     }
 
     pub fn request_failed(&self, message: &str) {
+        if update_apply::windows_installer_replacement_message()
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
         let mut state = self.state.lock().expect("updater state poisoned");
         if !matches!(
             state.status,
-            "checking"
+            "unsupported"
+                | "checking"
                 | "downloading"
                 | "preparing"
                 | "awaiting-exit"
@@ -153,6 +191,19 @@ impl UpdaterService {
     }
 
     pub fn check(&self, params: &Value) -> Result<Value, String> {
+        if update_apply::external_update_message().is_some() {
+            return Ok(self.state());
+        }
+        if let Some(message) = update_apply::windows_installer_replacement_message()? {
+            let mut state = self.state.lock().expect("updater state poisoned");
+            state.status = "not-available";
+            state.available = None;
+            state.available_version = None;
+            state.downloaded = None;
+            state.transaction = None;
+            state.message = message.to_owned();
+            return Ok(state_json(&state));
+        }
         let _operation = self.begin_operation()?;
         let channel = params["channel"]
             .as_str()
@@ -166,24 +217,8 @@ impl UpdaterService {
             state.transaction = None;
             state.message = "Checking GitHub Releases…".to_owned();
         }
-        let releases = self
-            .client
-            .get(RELEASES_URL)
-            .header(USER_AGENT, "OpenNOW-Qt/0.5")
-            .header(ACCEPT, "application/vnd.github+json")
-            .send()
-            .map_err(|error| friendly_network_error(&error.to_string()))
-            .and_then(|response| {
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "GitHub Releases returned HTTP {}",
-                        response.status().as_u16()
-                    ));
-                }
-                response
-                    .json::<Vec<Release>>()
-                    .map_err(|_| "GitHub Releases returned invalid metadata".to_owned())
-            });
+        let _ = fs::remove_file(self.staging_dir.join("active-apply.json"));
+        let releases = self.fetch_releases(RELEASES_URL);
         let releases = match releases {
             Ok(releases) => releases,
             Err(error) => {
@@ -195,7 +230,8 @@ impl UpdaterService {
         };
         let current = parse_version(crate::version::APPLICATION_VERSION)
             .ok_or_else(|| "Current application version is invalid".to_owned())?;
-        let release = select_release(&releases, channel, current);
+        let release = select_installable_release(&releases, channel, &current)
+            .or_else(|| select_release(&releases, channel, current));
         let mut state = self.state.lock().expect("updater state poisoned");
         state.last_checked_at = Some(now_ms());
         // Reading release notes is independent of installing a newer version.
@@ -204,14 +240,10 @@ impl UpdaterService {
         if let Some(release) = release {
             let version = release.tag_name.trim_start_matches('v').to_owned();
             let compatible = compatible_asset(&release.assets).cloned();
-            let manifest_url = compatible.as_ref().and_then(|asset| {
-                let expected = format!("{}.manifest.json", asset.name);
-                release
-                    .assets
-                    .iter()
-                    .find(|candidate| candidate.name == expected && trusted_asset_url(candidate))
-                    .map(|candidate| candidate.browser_download_url.clone())
-            });
+            let manifest_url = compatible
+                .as_ref()
+                .and_then(|asset| manifest_asset(release, asset))
+                .map(|manifest| manifest.browser_download_url.clone());
             state.status = "available";
             state.available_version = Some(version.clone());
             state.release_url = trusted_release_url(&release.html_url)
@@ -231,24 +263,78 @@ impl UpdaterService {
                 )
             } else if embedded_update_key().is_err() {
                 format!(
-                    "OpenNOW {version} is available; this validation build has no pinned update signing key."
+                    "OpenNOW {version} is available; this build has no pinned update signing key. Install a signed-update build manually once to enable future automatic updates."
                 )
             } else {
                 format!("OpenNOW {version} is available with signed update metadata.")
             };
         } else {
-            state.status = "not-available";
+            let has_release = select_latest_release(&releases, channel).is_some();
+            state.status = if has_release {
+                "not-available"
+            } else {
+                "error"
+            };
             state.available_version = None;
             state.available = None;
-            state.message = "OpenNOW is up to date.".to_owned();
+            state.message = if has_release {
+                "OpenNOW is up to date.".to_owned()
+            } else {
+                format!(
+                    "No published releases were found for the {channel} update channel. Try again later."
+                )
+            };
         }
         restore_downloaded_status(&mut state);
         Ok(state_json(&state))
     }
 
-    pub fn download(&self) -> Result<Value, String> {
+    fn fetch_releases(&self, releases_url: &str) -> Result<Vec<Release>, String> {
+        let mut releases = Vec::new();
+        for (url, latest) in [
+            (format!("{releases_url}?per_page=100"), false),
+            (format!("{releases_url}/latest"), true),
+        ] {
+            let response = self
+                .client
+                .get(url)
+                .timeout(Duration::from_secs(10))
+                .header(
+                    USER_AGENT,
+                    concat!("OpenNOW-Qt/", env!("CARGO_PKG_VERSION")),
+                )
+                .header(ACCEPT, "application/vnd.github+json")
+                .send()
+                .map_err(|error| friendly_network_error(&error.to_string()))?;
+            if latest && response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(format!(
+                    "GitHub Releases returned HTTP {}",
+                    response.status().as_u16()
+                ));
+            }
+            let bytes = read_bounded(response, MAXIMUM_RELEASE_METADATA_BYTES)?;
+            if latest {
+                let release: Release = serde_json::from_slice(&bytes)
+                    .map_err(|_| "GitHub Releases returned invalid metadata".to_owned())?;
+                releases.retain(|existing: &Release| existing.tag_name != release.tag_name);
+                releases.push(release);
+            } else {
+                releases = serde_json::from_slice(&bytes)
+                    .map_err(|_| "GitHub Releases returned invalid metadata".to_owned())?;
+            }
+        }
+        Ok(releases)
+    }
+
+    /// Downloads and verifies the available package. on_progress receives the
+    /// updater state each time the received byte count crosses another whole
+    /// percent of the signed size, so the shell can show determinate progress.
+    pub fn download(&self, on_progress: &dyn Fn(Value)) -> Result<Value, String> {
         let _operation = self.begin_operation()?;
-        let available = {
+        let (available, started) = {
             let mut state = self.state.lock().expect("updater state poisoned");
             let available = state
                 .available
@@ -258,9 +344,35 @@ impl UpdaterService {
             state.status = "downloading";
             state.transaction = None;
             state.message = format!("Downloading OpenNOW {}…", available.version);
-            available
+            state.download_progress = Some(DownloadProgress {
+                received_bytes: 0,
+                total_bytes: available.asset.size,
+            });
+            (available, state_json(&state))
         };
-        match self.download_verified(&available) {
+        on_progress(started);
+        let _ = fs::remove_file(self.staging_dir.join("active-apply.json"));
+        let mut reported_percent = 0;
+        let result = self.download_verified(&available, &mut |received_bytes| {
+            let percent = download_percent(received_bytes, available.asset.size);
+            let snapshot = {
+                let mut state = self.state.lock().expect("updater state poisoned");
+                state.download_progress = Some(DownloadProgress {
+                    received_bytes,
+                    total_bytes: available.asset.size,
+                });
+                (percent > reported_percent).then(|| state_json(&state))
+            };
+            if let Some(snapshot) = snapshot {
+                reported_percent = percent;
+                on_progress(snapshot);
+            }
+        });
+        self.state
+            .lock()
+            .expect("updater state poisoned")
+            .download_progress = None;
+        match result {
             Ok(downloaded) => {
                 let mut state = self.state.lock().expect("updater state poisoned");
                 state.status = "downloaded";
@@ -299,6 +411,7 @@ impl UpdaterService {
                 "Verifying and preparing a complete replacement before shutdown.".to_owned();
             state.transaction = None;
         }
+        let _ = fs::remove_file(self.staging_dir.join("active-apply.json"));
         let result = (|| {
             verify_downloaded_file(&downloaded)?;
             let application = std::env::var_os("OPENNOW_APP_EXECUTABLE")
@@ -331,6 +444,7 @@ impl UpdaterService {
             state.status = "failed";
             state.message = format!("Update preparation failed; OpenNOW remains open: {error}");
             state.transaction = None;
+            let _ = fs::remove_file(self.staging_dir.join("active-apply.json"));
             return Err(error);
         }
         Ok(self.state())
@@ -347,6 +461,12 @@ impl UpdaterService {
     }
 
     fn begin_operation(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        if let Some(message) = update_apply::external_update_message() {
+            return Err(message.to_owned());
+        }
+        if let Some(message) = update_apply::windows_installer_replacement_message()? {
+            return Err(message.to_owned());
+        }
         let operation = self
             .operation
             .try_lock()
@@ -360,7 +480,11 @@ impl UpdaterService {
         Ok(operation)
     }
 
-    fn download_verified(&self, available: &AvailableUpdate) -> Result<DownloadedUpdate, String> {
+    fn download_verified(
+        &self,
+        available: &AvailableUpdate,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<DownloadedUpdate, String> {
         let key = embedded_update_key()?;
         let manifest_response = self
             .client
@@ -392,7 +516,7 @@ impl UpdaterService {
         let final_path = self.staging_dir.join(&manifest.asset);
         let partial_path = self.staging_dir.join(format!(".{}.part", manifest.asset));
         let _ = fs::remove_file(&partial_path);
-        let result = write_verified_asset(response, &partial_path, &manifest);
+        let result = write_verified_asset(response, &partial_path, &manifest, progress);
         if let Err(error) = result {
             let _ = fs::remove_file(&partial_path);
             return Err(error);
@@ -437,12 +561,22 @@ fn state_json(state: &State) -> Value {
         "releaseUrl": state.release_url,
         "message": state.message,
         "lastCheckedAt": state.last_checked_at.map(|value| value.to_string()),
-        "canCheck": !matches!(state.status, "checking" | "downloading" | "preparing" | "awaiting-exit" | "applying" | "restarting" | "installing" | "managed-pending" | "reboot-required"),
+        "downloadProgress": state.download_progress.map(|progress| json!({
+            "receivedBytes": progress.received_bytes,
+            "totalBytes": progress.total_bytes,
+        })),
+        "canCheck": !matches!(state.status, "unsupported" | "checking" | "downloading" | "preparing" | "awaiting-exit" | "applying" | "restarting" | "installing" | "managed-pending" | "reboot-required"),
         "canDownload": can_download,
         "canInstall": matches!(state.status, "downloaded" | "error" | "available" | "not-available" | "failed" | "rolled-back") && state.downloaded.is_some(),
         "exitRequired": state.status == "awaiting-exit",
         "installVersion": state.transaction.as_ref().map(|transaction| &transaction.version),
-        "updateSource": "github-releases",
+        "updateSource": if state.status != "unsupported" {
+            "github-releases"
+        } else if cfg!(target_os = "freebsd") {
+            "freebsd-package"
+        } else {
+            "flatpak"
+        },
         "signaturePolicy": if embedded_update_key().is_ok() { "ed25519-pinned" } else { "unconfigured-fail-closed" }
     })
 }
@@ -521,11 +655,15 @@ fn reconcile_transaction(state: &mut State, staging_dir: &Path) {
             state.message =
                 "The update helper outcome is missing or does not match the prepared version."
                     .to_owned();
+            // Terminal: report once for this launch, then drop persistence so the next
+            // startup does not re-show the same failure dialog.
+            clear_finished_transaction(state, staging_dir);
             return;
         }
         Err(error) => {
             state.status = "failed";
             state.message = error;
+            clear_finished_transaction(state, staging_dir);
             return;
         }
     };
@@ -562,14 +700,7 @@ fn reconcile_transaction(state: &mut State, staging_dir: &Path) {
                 state.message = format!("Could not recover native update completion: {error}");
             }
         }
-        state.transaction = None;
-        match fs::remove_file(staging_dir.join("active-apply.json")) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => state.message.push_str(&format!(
-                "; could not remove the completed update transaction: {error}"
-            )),
-        }
+        clear_finished_transaction(state, staging_dir);
         return;
     }
     if matches!(
@@ -585,11 +716,13 @@ fn reconcile_transaction(state: &mut State, staging_dir: &Path) {
             Ok(false) => {
                 state.status = "failed";
                 state.message = "The update helper stopped before completing the transaction. OpenNOW will not close automatically.".to_owned();
+                clear_finished_transaction(state, staging_dir);
                 return;
             }
             Err(error) => {
                 state.status = "failed";
                 state.message = format!("Could not confirm update helper ownership: {error}");
+                clear_finished_transaction(state, staging_dir);
                 return;
             }
         }
@@ -606,6 +739,26 @@ fn reconcile_transaction(state: &mut State, staging_dir: &Path) {
         OutcomeStatus::RebootRequired => "reboot-required",
     };
     state.message = outcome.message;
+    if matches!(
+        outcome.status,
+        OutcomeStatus::Completed | OutcomeStatus::RolledBack | OutcomeStatus::Failed
+    ) {
+        // Terminal helper outcomes are reported for this launch only. Clearing the
+        // persisted transaction prevents the same failure dialog on every restart,
+        // matching the managed-recovery behavior documented in core-protocol.md.
+        clear_finished_transaction(state, staging_dir);
+    }
+}
+
+fn clear_finished_transaction(state: &mut State, staging_dir: &Path) {
+    state.transaction = None;
+    match fs::remove_file(staging_dir.join("active-apply.json")) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => state.message.push_str(&format!(
+            "; could not remove the completed update transaction: {error}"
+        )),
+    }
 }
 
 fn restore_downloaded_status(state: &mut State) {
@@ -639,6 +792,39 @@ fn select_latest_release<'a>(releases: &'a [Release], channel: &str) -> Option<&
         .map(|(release, _)| release)
 }
 
+fn select_installable_release<'a>(
+    releases: &'a [Release],
+    channel: &str,
+    current: &Version,
+) -> Option<&'a Release> {
+    releases
+        .iter()
+        .filter(|release| !release.draft && (channel == "nightly" || !release.prerelease))
+        .filter_map(|release| parse_version(&release.tag_name).map(|version| (release, version)))
+        .filter(|(_, version)| {
+            (channel == "nightly" || version.pre.is_empty())
+                && version.cmp_precedence(current).is_gt()
+        })
+        .filter(|(release, _)| {
+            compatible_asset(&release.assets)
+                .and_then(|asset| manifest_asset(release, asset))
+                .is_some()
+        })
+        .max_by(|(_, left), (_, right)| left.cmp_precedence(right))
+        .map(|(release, _)| release)
+}
+
+fn manifest_asset<'a>(release: &'a Release, asset: &Asset) -> Option<&'a Asset> {
+    let expected_name = format!("{}.manifest.json", asset.name);
+    let expected_url = format!("{}.manifest.json", asset.browser_download_url);
+    release.assets.iter().find(|manifest| {
+        manifest.name == expected_name
+            && manifest.browser_download_url == expected_url
+            && manifest.size > 0
+            && manifest.size <= MAXIMUM_MANIFEST_BYTES
+    })
+}
+
 fn update_highlights(state: &mut State, release: Option<&Release>) {
     state.notes_version =
         release.map(|release| release.tag_name.trim_start_matches('v').to_owned());
@@ -664,17 +850,30 @@ fn update_highlights(state: &mut State, release: Option<&Release>) {
 
 fn compatible_asset(assets: &[Asset]) -> Option<&Asset> {
     let extension = update_apply::compatible_package_extension().ok()?;
-    let os_aliases: &[&str] = if cfg!(target_os = "windows") {
-        &["win", "windows"]
-    } else if cfg!(target_os = "macos") {
-        &["mac", "macos", "darwin"]
-    } else {
-        &["linux"]
+    compatible_asset_for_target(
+        assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        extension,
+    )
+}
+
+fn compatible_asset_for_target<'a>(
+    assets: &'a [Asset],
+    os: &str,
+    architecture: &str,
+    extension: &str,
+) -> Option<&'a Asset> {
+    let os_aliases: &[&str] = match os {
+        "windows" => &["win", "windows"],
+        "macos" => &["mac", "macos", "darwin"],
+        "linux" => &["linux"],
+        _ => return None,
     };
-    let arch_aliases: &[&str] = if cfg!(target_arch = "aarch64") {
-        &["arm64", "aarch64"]
-    } else {
-        &["x64", "x86_64", "amd64"]
+    let arch_aliases: &[&str] = match architecture {
+        "aarch64" => &["arm64", "aarch64"],
+        "x86_64" => &["x64", "x86_64", "amd64"],
+        _ => return None,
     };
     assets.iter().find(|asset| {
         let name = asset.name.to_ascii_lowercase();
@@ -684,7 +883,9 @@ fn compatible_asset(assets: &[Asset]) -> Option<&Asset> {
         trusted_asset_url(asset)
             && safe_asset_name(&asset.name)
             && name.contains("qt")
-            && os_aliases.iter().any(|alias| name.contains(alias))
+            && name
+                .split(['-', '_', '.'])
+                .any(|token| os_aliases.contains(&token))
             && arch_aliases.iter().any(|alias| name.contains(alias))
             && package
             && asset.size > 0
@@ -701,10 +902,18 @@ fn manifest_matches_release(manifest: &UpdateManifest, available: &AvailableUpda
         && manifest.size <= MAXIMUM_UPDATE_BYTES
 }
 
+fn download_percent(received_bytes: u64, total_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    (u128::from(received_bytes.min(total_bytes)) * 100 / u128::from(total_bytes)) as u64
+}
+
 fn write_verified_asset(
-    mut response: Response,
+    mut response: impl Read,
     path: &Path,
     manifest: &UpdateManifest,
+    progress: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
     let mut output = fs::File::create(path)
         .map_err(|error| format!("Could not create the staged update: {error}"))?;
@@ -728,6 +937,7 @@ fn write_verified_asset(
         output
             .write_all(&buffer[..count])
             .map_err(|error| format!("Could not write the staged update: {error}"))?;
+        progress(total);
     }
     output
         .sync_all()
@@ -832,6 +1042,163 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use ed25519_dalek::{Signer as _, SigningKey};
 
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_updates_are_external_even_with_cached_native_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let updates = directory.path().join("updates");
+        fs::create_dir(&updates).unwrap();
+        let persisted = updates.join("active-apply.json");
+        fs::write(&persisted, b"partial host update transaction").unwrap();
+        let updater = UpdaterService::new(directory.path()).unwrap();
+        let message = update_apply::external_update_message().unwrap();
+        assert!(message.contains("pkg upgrade"));
+        assert!(!updater.installation_pending());
+        for state in [updater.state(), updater.check(&json!({})).unwrap()] {
+            assert_eq!(state["status"], "unsupported");
+            assert_eq!(state["updateSource"], "freebsd-package");
+            assert_eq!(state["message"], message);
+            for capability in ["canCheck", "canDownload", "canInstall", "exitRequired"] {
+                assert_eq!(state[capability], false);
+            }
+            assert!(state["installVersion"].is_null());
+        }
+        updater.request_failed("A generic failure must not replace the update instruction");
+        assert_eq!(updater.state()["message"], message);
+        assert_eq!(updater.download(&|_| {}).unwrap_err(), message);
+        assert_eq!(
+            updater.install(&json!({"confirmed": true})).unwrap_err(),
+            message
+        );
+        assert_eq!(
+            fs::read(&persisted).unwrap(),
+            b"partial host update transaction"
+        );
+        assert_eq!(fs::read_dir(&updates).unwrap().count(), 1);
+        assert_eq!(
+            update_apply::compatible_package_extension().unwrap_err(),
+            message
+        );
+        let package = directory.path().join("OpenNOW.txz");
+        let application = directory.path().join("OpenNOW");
+        assert_eq!(
+            update_apply::detect_install_kind(&application, &package).unwrap_err(),
+            message
+        );
+        let prepared = update_apply::PreparedUpdate {
+            plan_path: directory.path().join("plan.json"),
+            outcome_path: directory.path().join("outcome.json"),
+            version: "1.2.3".to_owned(),
+        };
+        assert_eq!(
+            update_apply::launch_prepared_update(&prepared).unwrap_err(),
+            message
+        );
+        assert_eq!(
+            update_apply::run_helper(&prepared.plan_path).unwrap_err(),
+            message
+        );
+        assert!(!directory.path().join("apply.lock").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flatpak_updates_are_external_even_with_cached_native_updates() {
+        if std::env::var_os("OPENNOW_FLATPAK_UPDATER_TEST").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "updater::tests::flatpak_updates_are_external_even_with_cached_native_updates",
+                    "--nocapture",
+                ])
+                .env("OPENNOW_FLATPAK_UPDATER_TEST", "1")
+                .env("FLATPAK_ID", "io.github.opencloudgaming.OpenNOW")
+                .env("APPIMAGE", "/host/OpenNOW.AppImage")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let updates = directory.path().join("updates");
+        fs::create_dir(&updates).unwrap();
+        let persisted = updates.join("active-apply.json");
+        fs::write(&persisted, b"partial host update transaction").unwrap();
+        let updater = UpdaterService::new(directory.path()).unwrap();
+        let message = update_apply::external_update_message().unwrap();
+        assert!(message.contains("flatpak update io.github.opencloudgaming.OpenNOW"));
+        assert!(!updater.installation_pending());
+        for state in [updater.state(), updater.check(&json!({})).unwrap()] {
+            assert_eq!(state["status"], "unsupported");
+            assert_eq!(state["updateSource"], "flatpak");
+            assert_eq!(state["message"], message);
+            for capability in ["canCheck", "canDownload", "canInstall", "exitRequired"] {
+                assert_eq!(state[capability], false);
+            }
+            assert!(state["installVersion"].is_null());
+        }
+        updater.request_failed("A generic failure must not replace the update instruction");
+        assert_eq!(updater.state()["message"], message);
+        assert_eq!(updater.download(&|_| {}).unwrap_err(), message);
+        assert_eq!(
+            updater.install(&json!({"confirmed": true})).unwrap_err(),
+            message
+        );
+        assert_eq!(
+            fs::read(&persisted).unwrap(),
+            b"partial host update transaction"
+        );
+        assert_eq!(fs::read_dir(&updates).unwrap().count(), 1);
+        assert_eq!(
+            update_apply::compatible_package_extension().unwrap_err(),
+            message
+        );
+        for (name, kind) in [
+            ("OpenNOW.AppImage", update_apply::InstallKind::AppImage),
+            ("OpenNOW.deb", update_apply::InstallKind::DebianPackage),
+        ] {
+            let package = directory.path().join(name);
+            let application = directory.path().join("OpenNOW");
+            assert_eq!(
+                update_apply::detect_install_kind(&application, &package).unwrap_err(),
+                message
+            );
+            assert_eq!(
+                update_apply::prepare_update(update_apply::PrepareRequest {
+                    package,
+                    expected_version: "1.2.3".to_owned(),
+                    application_executable: application,
+                    application_pid: std::process::id(),
+                    core_pid: std::process::id(),
+                    kind,
+                    data_dir: directory.path().to_path_buf(),
+                })
+                .unwrap_err(),
+                message
+            );
+        }
+        let prepared = update_apply::PreparedUpdate {
+            plan_path: directory.path().join("plan.json"),
+            outcome_path: directory.path().join("outcome.json"),
+            version: "1.2.3".to_owned(),
+        };
+        assert_eq!(
+            update_apply::launch_prepared_update(&prepared).unwrap_err(),
+            message
+        );
+        assert_eq!(
+            update_apply::run_helper(&prepared.plan_path).unwrap_err(),
+            message
+        );
+        assert!(!directory.path().join("apply.lock").exists());
+    }
+
     fn persisted_managed_fixture(
         directory: &Path,
         status: update_apply::OutcomeStatus,
@@ -876,6 +1243,7 @@ mod tests {
         prepared
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn a_live_native_installer_keeps_persisted_updates_blocking() {
         for status in [
@@ -896,6 +1264,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn a_live_helper_keeps_native_recovery_blocking() {
         use fs2::FileExt;
@@ -923,6 +1292,7 @@ mod tests {
         assert_eq!(updater.state()["canCheck"], true);
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn finished_native_installer_verification_failure_unblocks_and_clears_persistence() {
         let directory = tempfile::tempdir().unwrap();
@@ -952,6 +1322,7 @@ mod tests {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn missing_native_installer_identity_requires_a_proven_reboot_before_recovery() {
         let directory = tempfile::tempdir().unwrap();
@@ -984,6 +1355,7 @@ mod tests {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn reboot_warning_allows_sessions_but_blocks_update_operations_until_boot_change() {
         let directory = tempfile::tempdir().unwrap();
@@ -1015,6 +1387,7 @@ mod tests {
         assert!(!directory.path().join("updates/active-apply.json").exists());
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn persisted_apply_outcomes_require_a_live_helper_before_quit() {
         let directory = tempfile::tempdir().unwrap();
@@ -1037,6 +1410,9 @@ mod tests {
             update_apply::OutcomeStatus::Installing,
             update_apply::OutcomeStatus::AwaitingStartup,
         ] {
+            // Terminal failures clear persistence after the first report, so each
+            // stale-helper case needs fresh persistence to exercise the same path.
+            save_prepared_update(&updates, &prepared).unwrap();
             fs::write(
                 &prepared.outcome_path,
                 serde_json::to_vec(&update_apply::UpdateOutcome {
@@ -1054,9 +1430,54 @@ mod tests {
             assert_eq!(updater.state()["status"], "failed");
             assert_eq!(updater.state()["exitRequired"], false);
             assert!(!updater.installation_pending());
+            // The failure is reported for this launch only; the next startup begins
+            // clean instead of re-showing the same dialog.
+            assert!(!updates.join("active-apply.json").exists());
         }
     }
 
+    #[cfg(not(target_os = "freebsd"))]
+    #[test]
+    fn terminal_helper_outcomes_are_reported_once_then_cleared() {
+        for (outcome, expected) in [
+            (update_apply::OutcomeStatus::Failed, "failed"),
+            (update_apply::OutcomeStatus::RolledBack, "rolled-back"),
+            (update_apply::OutcomeStatus::Completed, "succeeded"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let updates = directory.path().join("updates");
+            fs::create_dir(&updates).unwrap();
+            let prepared = update_apply::PreparedUpdate {
+                plan_path: directory.path().join("plan.json"),
+                outcome_path: directory.path().join("outcome.json"),
+                version: "1.1.0".to_owned(),
+            };
+            save_prepared_update(&updates, &prepared).unwrap();
+            fs::write(
+                &prepared.outcome_path,
+                serde_json::to_vec(&update_apply::UpdateOutcome {
+                    schema_version: 1,
+                    version: prepared.version.clone(),
+                    status: outcome,
+                    message: "Terminal helper result".to_owned(),
+                    installed_version: None,
+                    restarted_process: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let updater = UpdaterService::new(directory.path()).unwrap();
+            assert_eq!(updater.state()["status"], expected);
+            assert!(!updater.installation_pending());
+            assert!(!updates.join("active-apply.json").exists());
+            let restarted = UpdaterService::new(directory.path()).unwrap();
+            assert_eq!(restarted.state()["status"], "idle");
+            assert_eq!(restarted.state()["canCheck"], true);
+            assert!(!restarted.installation_pending());
+        }
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn corrupt_update_status_does_not_prevent_core_startup() {
         let directory = tempfile::tempdir().unwrap();
@@ -1070,6 +1491,11 @@ mod tests {
         assert_eq!(updater.state()["status"], "failed");
         assert_eq!(updater.state()["exitRequired"], false);
         assert_eq!(updater.state()["canCheck"], true);
+        // Corrupt persistence is dropped after the first report so the next launch
+        // starts clean instead of failing forever.
+        assert!(!directory.path().join("updates/active-apply.json").exists());
+        let restarted = UpdaterService::new(directory.path()).unwrap();
+        assert_eq!(restarted.state()["status"], "idle");
     }
 
     #[test]
@@ -1095,6 +1521,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn install_requires_consent_before_accessing_packages() {
         let path =
@@ -1113,6 +1540,7 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn overlapping_update_operations_are_rejected_without_mutating_state() {
         let path =
@@ -1122,7 +1550,7 @@ mod tests {
         let before = updater.state();
         for result in [
             updater.check(&json!({"channel":"invalid"})),
-            updater.download(),
+            updater.download(&|_| {}),
             updater.install(&json!({"confirmed":true})),
         ] {
             assert_eq!(
@@ -1136,7 +1564,7 @@ mod tests {
         updater.state.lock().unwrap().status = "installing";
         for result in [
             updater.check(&json!({"channel":"invalid"})),
-            updater.download(),
+            updater.download(&|_| {}),
             updater.install(&json!({"confirmed":true})),
         ] {
             assert_eq!(
@@ -1156,6 +1584,140 @@ mod tests {
             prerelease,
             assets: vec![],
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_update(version: &str, prerelease: bool) -> Release {
+        let mut release = release(version, prerelease);
+        let architecture = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let extension = update_apply::compatible_package_extension().unwrap();
+        let name = format!(
+            "OpenNOW-Qt-{}-Linux-{architecture}.{extension}",
+            version.trim_start_matches('v')
+        );
+        release.assets = [name.clone(), format!("{name}.manifest.json")]
+            .into_iter()
+            .map(|name| Asset {
+                browser_download_url: format!("{RELEASE_ASSET_PREFIX}{version}/{name}"),
+                name,
+                size: 128,
+            })
+            .collect();
+        release
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn incomplete_releases_do_not_hide_a_compatible_signed_update() {
+        let mut releases = vec![linux_update("v1.1.0", false), linux_update("v1.2.0", false)];
+        releases[1].assets.pop();
+        assert_eq!(
+            select_installable_release(&releases, "stable", &Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.1.0"
+        );
+        assert!(select_installable_release(&releases, "stable", &Version::new(1, 1, 0)).is_none());
+        releases.push(linux_update("v1.3.0-nightly.1.1", true));
+        assert_eq!(
+            select_installable_release(&releases, "nightly", &Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.3.0-nightly.1.1"
+        );
+        assert_eq!(
+            select_installable_release(&releases, "stable", &Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.1.0"
+        );
+        releases[2].draft = true;
+        assert_eq!(
+            select_installable_release(&releases, "nightly", &Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.1.0"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manifests_must_belong_to_the_selected_release_and_be_bounded() {
+        let mut release = linux_update("v1.1.0", false);
+        assert!(manifest_asset(&release, &release.assets[0]).is_some());
+        for size in [0, MAXIMUM_MANIFEST_BYTES + 1] {
+            release.assets[1].size = size;
+            assert!(manifest_asset(&release, &release.assets[0]).is_none());
+        }
+        release.assets[1].size = 128;
+        release.assets[1].browser_download_url = release.assets[1]
+            .browser_download_url
+            .replace("/v1.1.0/", "/v1.0.0/");
+        assert!(manifest_asset(&release, &release.assets[0]).is_none());
+    }
+
+    #[test]
+    fn release_discovery_reaches_stable_beyond_the_nightly_window() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for path in ["/releases?per_page=100", "/releases/latest"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let metadata = |version: &str, prerelease| {
+                    json!({
+                        "tag_name":version,"html_url":format!("{RELEASES_PAGE}/tag/{version}"),
+                        "body":null,"draft":false,"prerelease":prerelease,"assets":[]
+                    })
+                };
+                let body = if path.ends_with("/latest") {
+                    metadata("v1.1.0", false).to_string()
+                } else {
+                    serde_json::to_string(
+                        &(1..=100)
+                            .map(|run| metadata(&format!("v1.2.0-nightly.{run}.1"), true))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap()
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let updater = UpdaterService::new(directory.path()).unwrap();
+        let releases = updater.fetch_releases(&url).unwrap();
+        server.join().unwrap();
+        assert_eq!(releases.len(), 101);
+        assert_eq!(
+            select_release(&releases, "stable", Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.1.0"
+        );
+        assert_eq!(
+            select_release(&releases, "nightly", Version::new(1, 0, 0))
+                .unwrap()
+                .tag_name,
+            "v1.2.0-nightly.100.1"
+        );
     }
 
     #[test]
@@ -1192,6 +1754,7 @@ mod tests {
             last_checked_at: None,
             available: None,
             downloaded: None,
+            download_progress: None,
             transaction: None,
         }
     }
@@ -1338,6 +1901,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn builds_without_a_pinned_key_cannot_download_updates() {
         if option_env!("OPENNOW_UPDATE_ED25519_PUBLIC_KEY")
@@ -1364,7 +1928,7 @@ mod tests {
             "unconfigured-fail-closed"
         );
         assert_eq!(
-            updater.download().unwrap_err(),
+            updater.download(&|_| {}).unwrap_err(),
             "This build has no pinned update signing key"
         );
         assert!(updater.state()["downloadedVersion"].is_null());
@@ -1386,6 +1950,123 @@ mod tests {
             size: 123,
         }];
         assert!(compatible_asset(&assets).is_some());
+    }
+
+    #[test]
+    fn darwin_updates_select_only_the_matching_architecture_and_package_format() {
+        let assets: Vec<_> = ["arm64.zip", "x64.zip", "arm64.dmg", "x64.dmg"]
+            .into_iter()
+            .map(|suffix| {
+                let name = format!("OpenNOW-Qt-1.0.0-Darwin-{suffix}");
+                Asset {
+                    browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
+                    name,
+                    size: 123,
+                }
+            })
+            .collect();
+        for (architecture, expected, other) in
+            [("x86_64", "x64", "arm64"), ("aarch64", "arm64", "x64")]
+        {
+            assert_eq!(
+                compatible_asset_for_target(&assets, "macos", architecture, "dmg")
+                    .unwrap()
+                    .name,
+                format!("OpenNOW-Qt-1.0.0-Darwin-{expected}.dmg")
+            );
+            let wrong_architecture: Vec<_> = assets
+                .iter()
+                .filter(|asset| asset.name.contains(other))
+                .cloned()
+                .collect();
+            assert!(
+                compatible_asset_for_target(&wrong_architecture, "macos", architecture, "dmg")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn darwin_zip_assets_are_not_windows_updates() {
+        for (architecture, package_architecture) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+            let assets: Vec<_> = ["Darwin", "Windows"]
+                .into_iter()
+                .map(|platform| {
+                    let name = format!("OpenNOW-Qt-1.0.0-{platform}-{package_architecture}.zip");
+                    Asset {
+                        browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
+                        name,
+                        size: 123,
+                    }
+                })
+                .collect();
+            assert_eq!(
+                compatible_asset_for_target(&assets, "windows", architecture, "zip")
+                    .unwrap()
+                    .name,
+                format!("OpenNOW-Qt-1.0.0-Windows-{package_architecture}.zip")
+            );
+            assert!(
+                compatible_asset_for_target(&assets[..1], "windows", architecture, "zip").is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn freebsd_assets_are_never_selected_for_native_updates() {
+        // FreeBSD is updated through pkg(8); a .txz release asset must not be advertised.
+        let name = "OpenNOW-Qt-1.0.0-FreeBSD-x64.txz".to_owned();
+        let assets = [Asset {
+            browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
+            name,
+            size: 123,
+        }];
+        assert!(compatible_asset_for_target(&assets, "freebsd", "x86_64", "txz").is_none());
+    }
+
+    #[test]
+    fn darwin_manifests_bind_the_exact_architecture() {
+        let signing = SigningKey::from_bytes(&[7_u8; 32]);
+        for (architecture, other) in [("x64", "arm64"), ("arm64", "x64")] {
+            let name = format!("OpenNOW-Qt-1.0.0-Darwin-{architecture}.dmg");
+            let mut release = release("v1.0.0", false);
+            release.assets = [name.clone(), format!("{name}.manifest.json")]
+                .into_iter()
+                .map(|name| Asset {
+                    browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
+                    name,
+                    size: 123,
+                })
+                .collect();
+            let available = AvailableUpdate {
+                version: "1.0.0".to_owned(),
+                asset: release.assets[0].clone(),
+                manifest_url: release.assets[1].browser_download_url.clone(),
+            };
+            assert!(manifest_asset(&release, &available.asset).is_some());
+            let mut manifest = UpdateManifest {
+                schema_version: 1,
+                version: available.version.clone(),
+                asset: name,
+                size: available.asset.size,
+                sha256: "ab".repeat(32),
+                signature: String::new(),
+            };
+            manifest.signature = BASE64.encode(
+                signing
+                    .sign(signature_payload(&manifest).as_bytes())
+                    .to_bytes(),
+            );
+            verify_manifest(&manifest, &signing.verifying_key()).unwrap();
+            assert!(manifest_matches_release(&manifest, &available));
+            manifest.asset = format!("OpenNOW-Qt-1.0.0-Darwin-{other}.dmg");
+            assert!(verify_manifest(&manifest, &signing.verifying_key()).is_err());
+            assert!(!manifest_matches_release(&manifest, &available));
+            release.assets[1].name = format!("{}.manifest.json", manifest.asset);
+            release.assets[1].browser_download_url =
+                format!("{RELEASE_ASSET_PREFIX}v1.0.0/{}", release.assets[1].name);
+            assert!(manifest_asset(&release, &available.asset).is_none());
+        }
     }
 
     #[test]
@@ -1489,5 +2170,48 @@ mod tests {
         verify_manifest(&manifest, &key).unwrap();
         manifest.size += 1;
         assert!(verify_manifest(&manifest, &key).is_err());
+    }
+
+    #[test]
+    fn verified_downloads_report_monotonic_byte_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = vec![7_u8; 300 * 1024];
+        let manifest = UpdateManifest {
+            schema_version: 1,
+            version: "1.0.0".to_owned(),
+            asset: "OpenNOW-Qt-1.0.0-Linux-x64.AppImage".to_owned(),
+            size: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&payload)),
+            signature: String::new(),
+        };
+        let mut reported = Vec::new();
+        write_verified_asset(
+            std::io::Cursor::new(payload.clone()),
+            &directory.path().join("asset.part"),
+            &manifest,
+            &mut |received| reported.push(received),
+        )
+        .unwrap();
+        assert!(reported.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(reported.last().copied(), Some(manifest.size));
+        assert_eq!(download_percent(0, manifest.size), 0);
+        assert_eq!(download_percent(manifest.size / 2, manifest.size), 50);
+        assert_eq!(download_percent(manifest.size * 2, manifest.size), 100);
+        assert_eq!(download_percent(10, 0), 0);
+    }
+
+    #[test]
+    fn download_progress_is_reported_only_while_downloading() {
+        let directory = tempfile::tempdir().unwrap();
+        let updater = UpdaterService::new(directory.path()).unwrap();
+        assert!(updater.state()["downloadProgress"].is_null());
+        updater.state.lock().unwrap().download_progress = Some(DownloadProgress {
+            received_bytes: 40_500_000,
+            total_bytes: 96_487_928,
+        });
+        assert_eq!(
+            updater.state()["downloadProgress"],
+            json!({"receivedBytes":40_500_000_u64, "totalBytes":96_487_928_u64})
+        );
     }
 }

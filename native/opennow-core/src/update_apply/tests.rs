@@ -5,6 +5,174 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_update_preparation_rejects_cross_format_replacement() {
+    use std::ffi::OsStr;
+    let image = Some(OsStr::new("/home/user/OpenNOW.AppImage"));
+    assert!(validate_linux_install_kind(InstallKind::AppImage, image).is_ok());
+    assert!(validate_linux_install_kind(InstallKind::DebianPackage, None).is_ok());
+    assert!(validate_linux_install_kind(InstallKind::AppImage, None).is_err());
+    assert!(validate_linux_install_kind(InstallKind::AppImage, Some(OsStr::new(""))).is_err());
+    assert!(validate_linux_install_kind(InstallKind::DebianPackage, image).is_err());
+    assert!(validate_linux_install_kind(InstallKind::WindowsMsi, None).is_err());
+}
+
+#[cfg(target_os = "freebsd")]
+#[test]
+fn freebsd_packages_are_updated_through_pkg() {
+    assert!(external_update_message().is_some());
+    assert!(compatible_package_extension().is_err());
+    assert!(
+        detect_install_kind(
+            Path::new("/usr/local/bin/opennow-qt"),
+            Path::new("OpenNOW-Qt-1.0.0-FreeBSD-x64.txz"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn windows_zip_is_selected_until_the_install_is_msi_registered() {
+    assert_eq!(windows_update_package_extension(false).unwrap(), "zip");
+    assert_eq!(
+        windows_update_package_extension(true).unwrap_err(),
+        WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+    );
+    assert!(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE.contains("setup.exe"));
+}
+
+#[cfg(not(target_os = "freebsd"))]
+#[test]
+fn msi_registered_install_never_reaches_msiexec() {
+    let directory = TempDir::new().unwrap();
+    let plan = plan(directory.path(), InstallKind::WindowsMsi);
+    assert_eq!(
+        apply(&plan, directory.path()).unwrap_err(),
+        WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+    );
+    assert!(!directory.path().join("install-boot.json").exists());
+    assert_eq!(
+        prepare_update(PrepareRequest {
+            package: directory.path().join("package.msi"),
+            expected_version: "1.2.3".to_owned(),
+            application_executable: plan.application_executable,
+            application_pid: 1,
+            core_pid: 1,
+            kind: InstallKind::WindowsMsi,
+            data_dir: plan.data_dir,
+        })
+        .unwrap_err(),
+        WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_windows_swap_replaces_runtime_binaries_and_missing_ack_restores_them() {
+    let directory = TempDir::new().unwrap();
+    let plan = plan(directory.path(), InstallKind::WindowsPortable);
+    let names = [
+        "OpenNOW.exe",
+        "opennow-core.exe",
+        "opennow-update-helper.exe",
+    ];
+    let old_core = b"old-opennow-core";
+    let old_helper = b"old-opennow-update-helper";
+    let new_core = b"new-opennow-core";
+    let new_helper = b"new-opennow-update-helper";
+    let old_app = b"#!/bin/sh\nexit 0\n";
+    let new_app = b"#!/bin/sh\nbin=$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\nmkdir -p \"$OPENNOW_DATA_DIR\"\ncp \"$bin/OpenNOW.exe\" \"$OPENNOW_DATA_DIR/seen-OpenNOW.exe\"\ncp \"$bin/opennow-core.exe\" \"$OPENNOW_DATA_DIR/seen-opennow-core.exe\"\ncp \"$bin/opennow-update-helper.exe\" \"$OPENNOW_DATA_DIR/seen-opennow-update-helper.exe\"\nsleep 30\n";
+    let old = [
+        old_app.as_slice(),
+        old_core.as_slice(),
+        old_helper.as_slice(),
+    ];
+    let new = [
+        new_app.as_slice(),
+        new_core.as_slice(),
+        new_helper.as_slice(),
+    ];
+    for (name, bytes) in names.iter().zip(old) {
+        let path = plan.target.join("bin").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        make_executable(&path).unwrap();
+    }
+    let payload = directory.path().join("payload");
+    for (name, bytes) in names.iter().zip(new) {
+        let path = payload.join("bin").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        make_executable(&path).unwrap();
+    }
+    let error = replace_and_restart(
+        &plan,
+        directory.path(),
+        &payload,
+        Duration::from_millis(1500),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("did not acknowledge healthy startup"),
+        "{error}"
+    );
+    for (name, bytes) in names.iter().zip(old) {
+        assert_eq!(
+            fs::read(plan.target.join("bin").join(name)).unwrap(),
+            bytes,
+            "{name} was not restored"
+        );
+    }
+    for (name, bytes) in names.iter().zip(new) {
+        assert_eq!(
+            fs::read(directory.path().join("failed").join("bin").join(name)).unwrap(),
+            bytes,
+            "{name} was not swapped into place before rollback"
+        );
+        let seen = match *name {
+            "OpenNOW.exe" => "seen-OpenNOW.exe",
+            "opennow-core.exe" => "seen-opennow-core.exe",
+            "opennow-update-helper.exe" => "seen-opennow-update-helper.exe",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            fs::read(plan.data_dir.join(seen)).unwrap(),
+            bytes,
+            "the replacement process did not observe {name}"
+        );
+    }
+    assert!(!directory.path().join("previous").exists());
+    assert_eq!(
+        read_outcome(&directory.path().join("outcome.json"))
+            .unwrap()
+            .unwrap()
+            .status,
+        OutcomeStatus::RolledBack
+    );
+}
+
+#[test]
+fn flatpak_detection_accepts_environment_or_sandbox_marker() {
+    use std::ffi::OsStr;
+
+    let directory = tempfile::tempdir().unwrap();
+    let info = directory.path().join(".flatpak-info");
+    assert!(!is_flatpak_installation(None, &info));
+    assert!(!is_flatpak_installation(Some(OsStr::new("")), &info));
+    assert!(is_flatpak_installation(
+        Some(OsStr::new("io.github.opencloudgaming.OpenNOW")),
+        &info
+    ));
+    fs::write(
+        &info,
+        b"[Application]\nname=io.github.opencloudgaming.OpenNOW\n",
+    )
+    .unwrap();
+    assert!(is_flatpak_installation(None, &info));
+    assert!(is_flatpak_installation(Some(OsStr::new("")), &info));
+}
+
 fn signed_manifest(asset: &str, bytes: &[u8]) -> (verification::UpdateManifest, SigningKey) {
     let key = SigningKey::from_bytes(&[91; 32]);
     let mut manifest = verification::UpdateManifest {
@@ -72,6 +240,27 @@ fn zip_file(path: &Path, entries: &[(&str, &[u8])]) {
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
+}
+
+#[test]
+fn archive_extracts_deflated_package_entries() {
+    let dir = TempDir::new().unwrap();
+    let package = dir.path().join("update.zip");
+    let bytes = b"candidate executable".repeat(1024);
+    let mut writer = zip::ZipWriter::new(File::create(&package).unwrap());
+    writer
+        .start_file(
+            "bin/app",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.finish().unwrap();
+
+    let destination = dir.path().join("extracted");
+    archive::extract_zip(&package, &destination, false).unwrap();
+    assert_eq!(fs::read(destination.join("bin/app")).unwrap(), bytes);
 }
 
 #[test]
@@ -536,21 +725,19 @@ fn portable_directory_replacement_requires_ack_and_preserves_settings() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application,
-                        },
-                    )
-                    .unwrap();
-                    break;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application,
+                    },
+                )
+                .unwrap();
+                break;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
@@ -591,21 +778,19 @@ fn acknowledged_application_remains_running_after_owner_drop() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application: application.clone(),
-                        },
-                    )
-                    .unwrap();
-                    return application;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application: application.clone(),
+                    },
+                )
+                .unwrap();
+                return application;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
@@ -648,6 +833,7 @@ fn interrupted_replacement_recovers_without_the_target_existing() {
     );
 }
 
+#[cfg(not(target_os = "freebsd"))]
 #[test]
 fn repeated_helper_invocation_preserves_cleaned_up_terminal_outcomes() {
     for status in [OutcomeStatus::Completed, OutcomeStatus::RolledBack] {
@@ -692,6 +878,141 @@ fn advisory_lock_distinguishes_live_helper_from_stale_outcomes() {
     assert!(helper_is_running(&prepared).unwrap());
     FileExt::unlock(&lock).unwrap();
     assert!(!helper_is_running(&prepared).unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_metadata_publication_waits_for_a_windows_reader() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    for share_mode in [None, Some(FILE_SHARE_READ)] {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("outcome.json");
+        atomic_json(&path, &"prepared").unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if let Some(mode) = share_mode {
+            options.share_mode(mode);
+        }
+        let reader = options.open(&path).unwrap();
+        std::thread::scope(|scope| {
+            let (sender, receiver) = channel();
+            let path = &path;
+            scope.spawn(move || {
+                sender.send(atomic_json(path, &"waitingForExit")).unwrap();
+            });
+            let pending = receiver.recv_timeout(Duration::from_millis(100));
+            assert_eq!(fs::read(path).unwrap(), b"\"prepared\"");
+            drop(reader);
+            assert!(
+                matches!(pending, Err(RecvTimeoutError::Timeout)),
+                "{pending:?}"
+            );
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        });
+        assert_eq!(read_json::<String>(&path, 1024).unwrap(), "waitingForExit");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_metadata_publication_fails_safely_for_a_persistent_windows_reader() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("outcome.json");
+    atomic_json(&path, &"prepared").unwrap();
+    let reader = File::open(&path).unwrap();
+    let start = Instant::now();
+    assert!(atomic_json(&path, &"waitingForExit").is_err());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(read_json::<String>(&path, 1024).unwrap(), "prepared");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    drop(reader);
+    atomic_json(&path, &"waitingForExit").unwrap();
+    assert_eq!(read_json::<String>(&path, 1024).unwrap(), "waitingForExit");
+}
+
+#[cfg(unix)]
+#[test]
+fn transaction_lock_releases_ownership_with_an_inherited_descriptor_open() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("apply.lock");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let owner = TransactionLock::acquire(file).unwrap();
+    let inherited = owner.0.try_clone().unwrap();
+    let next = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(
+        next.try_lock_exclusive().unwrap_err().raw_os_error(),
+        fs2::lock_contended_error().raw_os_error()
+    );
+    drop(owner);
+    next.try_lock_exclusive().unwrap();
+    FileExt::unlock(&next).unwrap();
+    drop(inherited);
+}
+
+#[test]
+fn portable_qt_runtime_roots_are_replaced_without_preserving_stale_libraries() {
+    let directory = TempDir::new().unwrap();
+    let mut plan = plan(directory.path(), InstallKind::WindowsPortable);
+    plan.data_dir = plan.target.join("profile");
+    fs::create_dir_all(&plan.data_dir).unwrap();
+    fs::write(plan.data_dir.join("settings.json"), b"user settings").unwrap();
+    let payload = directory.path().join("payload");
+    for root in ["bin", "plugins", "qml", "share", "translations"] {
+        fs::create_dir_all(plan.target.join(root)).unwrap();
+        fs::write(plan.target.join(root).join("old-runtime"), b"old").unwrap();
+        fs::create_dir_all(payload.join(root)).unwrap();
+        fs::write(payload.join(root).join("new-runtime"), b"new").unwrap();
+    }
+    let paths = preserve_portable_data(&plan, &payload).unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        fs::read(payload.join("profile/settings.json")).unwrap(),
+        b"user settings"
+    );
+    for root in ["bin", "plugins", "qml", "share", "translations"] {
+        assert!(!payload.join(root).join("old-runtime").exists());
+        assert_eq!(
+            fs::read(payload.join(root).join("new-runtime")).unwrap(),
+            b"new"
+        );
+    }
+}
+
+#[test]
+fn portable_explicit_profile_inside_qt_runtime_is_preserved_and_overlap_rejected() {
+    let directory = TempDir::new().unwrap();
+    let mut plan = plan(directory.path(), InstallKind::WindowsPortable);
+    plan.data_dir = plan.target.join("plugins/profile");
+    fs::create_dir_all(&plan.data_dir).unwrap();
+    fs::write(plan.data_dir.join("settings.json"), b"user settings").unwrap();
+    let payload = directory.path().join("payload");
+    fs::create_dir_all(payload.join("plugins")).unwrap();
+    let paths = preserve_portable_data(&plan, &payload).unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        fs::read(payload.join("plugins/profile/settings.json")).unwrap(),
+        b"user settings"
+    );
+    assert!(
+        preserve_portable_data(&plan, &payload)
+            .unwrap_err()
+            .contains("overlaps preserved user data")
+    );
+    assert_eq!(
+        fs::read(plan.data_dir.join("settings.json")).unwrap(),
+        b"user settings"
+    );
 }
 
 #[test]

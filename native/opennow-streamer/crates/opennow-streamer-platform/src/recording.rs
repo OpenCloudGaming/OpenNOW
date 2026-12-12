@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use opennow_streamer_protocol::{RecordingCompletion, RecordingCutReason};
 use oxideav_core::{
     CodecId, CodecParameters, Muxer, Packet, Rational, StreamInfo, TimeBase, WriteSeek,
 };
@@ -90,6 +91,35 @@ pub struct RecordingSummary {
     pub audio_packets: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualRecordingSummary {
+    pub media: RecordingSummary,
+    pub completion: RecordingCompletion,
+}
+
+#[derive(Debug)]
+pub struct ManualRecordingError {
+    pub message: String,
+    pub completion: Option<RecordingCompletion>,
+}
+
+impl From<String> for ManualRecordingError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            completion: None,
+        }
+    }
+}
+
+impl std::fmt::Display for ManualRecordingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ManualRecordingError {}
+
 struct ActiveMuxer {
     muxer: MkvMuxer,
     video_codec: MediaVideoCodec,
@@ -101,16 +131,20 @@ struct ActiveMuxer {
 
 #[derive(Default)]
 struct TrackClock {
-    base: Option<u64>,
+    timestamp: Option<u64>,
     last_pts: i64,
 }
 
 impl TrackClock {
     fn pts(&mut self, timestamp: u64) -> i64 {
-        let base = *self.base.get_or_insert(timestamp);
-        let delta = rtp_timestamp_delta(base, timestamp);
-        let pts = i64::try_from(delta).unwrap_or(i64::MAX);
-        self.last_pts = self.last_pts.max(pts);
+        let previous = *self.timestamp.get_or_insert(timestamp);
+        let delta = rtp_timestamp_delta(previous, timestamp);
+        if delta > 0 {
+            self.last_pts = self
+                .last_pts
+                .saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
+            self.timestamp = Some(timestamp);
+        }
         self.last_pts
     }
 }
@@ -119,18 +153,157 @@ pub fn record_matroska(
     output_path: impl AsRef<Path>,
     stream: MediaStreamConfig,
     receiver: EncodedRecordingReceiver,
-) -> Result<RecordingSummary, String> {
-    let output_path = validate_output_path(output_path.as_ref())?;
+) -> Result<ManualRecordingSummary, ManualRecordingError> {
+    record_matroska_with(
+        output_path.as_ref(),
+        stream,
+        receiver,
+        |path| {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|error| format!("failed to create recording: {error}"))?;
+            #[cfg(target_os = "freebsd")]
+            if let Err(error) = check_recording_hard_links(path) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(format!(
+                    "FreeBSD recording requires a destination that supports hard links: {error}"
+                ));
+            }
+            Ok(Box::new(file))
+        },
+        |part, output| {
+            publish_manual_recording(part, output)
+                .map_err(|error| format!("failed to publish completed recording: {error}"))
+        },
+    )
+}
+
+#[cfg(any(test, target_os = "freebsd"))]
+fn check_recording_hard_links(part: &Path) -> std::io::Result<()> {
+    let probe = part.with_extension("part.link-check");
+    std::fs::hard_link(part, &probe)?;
+    std::fs::remove_file(probe)
+}
+
+/// Publishes without overwriting, for FreeBSD, which has no renameat2(RENAME_NOREPLACE).
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn publish_without_replacing(part: &Path, output: &Path) -> std::io::Result<()> {
+    publish_without_replacing_with(part, output, |path| std::fs::remove_file(path))
+}
+
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn publish_without_replacing_with(
+    part: &Path,
+    output: &Path,
+    remove_part: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    std::fs::hard_link(part, output)?;
+    let _ = remove_part(part);
+    Ok(())
+}
+
+pub(crate) fn publish_manual_recording(part: &Path, output: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let part = CString::new(part.as_os_str().as_bytes())?;
+        let output = CString::new(output.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                part.as_ptr(),
+                libc::AT_FDCWD,
+                output.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe { libc::renamex_np(part.as_ptr(), output.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        publish_without_replacing(part, output)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let part = std::fs::canonicalize(part)?;
+        let output = std::fs::canonicalize(output.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "recording output has no directory",
+            )
+        })?)?
+        .join(output.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "recording output has no filename",
+            )
+        })?);
+        let part: Vec<u16> = part.as_os_str().encode_wide().chain(Some(0)).collect();
+        let output: Vec<u16> = output.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(part.as_ptr(), output.as_ptr(), 0)
+        };
+        if result != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        let _ = (part, output);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic recording publication is unavailable on this platform",
+        ))
+    }
+}
+
+pub(crate) fn record_matroska_with(
+    output_path: &Path,
+    stream: MediaStreamConfig,
+    receiver: EncodedRecordingReceiver,
+    open: impl FnOnce(&Path) -> Result<Box<dyn WriteSeek>, String>,
+    publish: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<ManualRecordingSummary, ManualRecordingError> {
+    let output_path = validate_output_path(output_path)?;
     let part_path = part_path_for(&output_path)?;
     if output_path.exists() {
-        return Err(format!(
-            "recording output already exists: {}",
-            output_path.display()
-        ));
+        return Err(format!("recording output already exists: {}", output_path.display()).into());
     }
 
-    let result = record_matroska_inner(&part_path, &output_path, stream, &receiver);
-    if result.is_err() {
+    let mut owns_partial = false;
+    let result = record_matroska_inner(
+        &part_path,
+        &output_path,
+        stream,
+        &receiver,
+        |path| {
+            let output = open(path)?;
+            owns_partial = true;
+            Ok(output)
+        },
+        publish,
+    );
+    if owns_partial && result.is_err() {
         let _ = std::fs::remove_file(&part_path);
     }
     result
@@ -141,16 +314,33 @@ fn record_matroska_inner(
     output_path: &Path,
     stream: MediaStreamConfig,
     receiver: &EncodedRecordingReceiver,
-) -> Result<RecordingSummary, String> {
+    open: impl FnOnce(&Path) -> Result<Box<dyn WriteSeek>, String>,
+    publish: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<ManualRecordingSummary, ManualRecordingError> {
     let mut active: Option<ActiveMuxer> = None;
     let mut audio_channels = 2_u8;
+    let mut open = Some(open);
 
-    while let Ok(frame) = receiver.recv() {
+    let completion = loop {
+        let frame = match receiver.recv() {
+            Ok(frame) => frame,
+            Err(completion) => break completion,
+        };
         if !frame.contiguous {
-            return Err(format!(
-                "recording stopped because the {} stream was discontinuous",
-                frame.mid
-            ));
+            if active.is_none() {
+                return Err(ManualRecordingError {
+                    message: format!(
+                        "recording stopped because the {} stream was discontinuous",
+                        frame.mid
+                    ),
+                    completion: Some(RecordingCompletion::Cut {
+                        reason: RecordingCutReason::Discontinuity,
+                    }),
+                });
+            }
+            break RecordingCompletion::Cut {
+                reason: RecordingCutReason::Discontinuity,
+            };
         }
 
         if let MediaCodec::Opus { channels } = frame.codec {
@@ -161,30 +351,96 @@ fn record_matroska_inner(
             if !frame.keyframe || !is_video_codec(&frame.codec, stream.codec) {
                 continue;
             }
-            active = Some(start_muxer(part_path, stream, audio_channels, &frame)?);
+            if !has_video_picture(&frame, stream.codec) {
+                return Err("recording keyframe did not contain a video picture"
+                    .to_owned()
+                    .into());
+            }
+            active = Some(start_muxer_with(
+                part_path,
+                stream,
+                audio_channels,
+                &frame,
+                open.take().expect("recording output opens once"),
+            )?);
         }
 
         write_frame(active.as_mut().expect("muxer was initialized"), frame)?;
-    }
-
-    if receiver.overflowed() {
-        return Err("recording stopped because its bounded media queue overflowed".to_owned());
-    }
+    };
 
     let Some(mut active) = active else {
-        return Err("recording ended before a decodable video keyframe arrived".to_owned());
+        return Err(ManualRecordingError {
+            message: "recording ended before a decodable video keyframe arrived".to_owned(),
+            completion: Some(completion),
+        });
     };
+    if active.video_packets == 0 {
+        return Err("recording ended without a video picture".to_owned().into());
+    }
     active
         .muxer
         .write_trailer()
         .map_err(|error| format!("failed to finalize Matroska recording: {error}"))?;
-    std::fs::rename(part_path, output_path)
-        .map_err(|error| format!("failed to publish completed recording: {error}"))?;
-    Ok(RecordingSummary {
+    let media = RecordingSummary {
         path: output_path.to_owned(),
         video_packets: active.video_packets,
         audio_packets: active.audio_packets,
-    })
+    };
+    drop(active);
+    publish(part_path, output_path)?;
+    Ok(ManualRecordingSummary { media, completion })
+}
+
+fn has_video_picture(frame: &EncodedFrame, codec: MediaVideoCodec) -> bool {
+    match codec {
+        MediaVideoCodec::H264 => {
+            let nals = split_annex_b(&frame.data);
+            nals.iter().any(|nal| nal.len() > 1 && nal[0] & 0x1f == 5)
+                && nals.iter().any(|nal| nal.len() >= 4 && nal[0] & 0x1f == 7)
+                && nals.iter().any(|nal| nal.len() > 1 && nal[0] & 0x1f == 8)
+        }
+        MediaVideoCodec::H265 => {
+            let nals = split_annex_b(&frame.data);
+            nals.iter()
+                .any(|nal| nal.len() > 2 && matches!((nal[0] >> 1) & 0x3f, 16..=21))
+                && [32, 33, 34].into_iter().all(|kind| {
+                    nals.iter()
+                        .any(|nal| nal.len() > 2 && (nal[0] >> 1) & 0x3f == kind)
+                })
+        }
+        MediaVideoCodec::Av1 => {
+            let mut cursor = std::io::Cursor::new(frame.data.as_ref());
+            let mut frame_header = false;
+            let mut tiles = false;
+            while (cursor.position() as usize) < frame.data.len() {
+                let Ok(header) = ObuHeader::parse(&mut cursor) else {
+                    return false;
+                };
+                let Some(size) = header.size else {
+                    return false;
+                };
+                let Some(end) = cursor.position().checked_add(size) else {
+                    return false;
+                };
+                if end > frame.data.len() as u64 {
+                    return false;
+                }
+                if size > 0 {
+                    match header.obu_type {
+                        ObuType::Frame => {
+                            frame_header = true;
+                            tiles = true;
+                        }
+                        ObuType::FrameHeader => frame_header = true,
+                        ObuType::TileGroup => tiles = true,
+                        _ => {}
+                    }
+                }
+                cursor.set_position(end);
+            }
+            frame_header && tiles
+        }
+    }
 }
 
 fn start_muxer(
@@ -192,6 +448,23 @@ fn start_muxer(
     stream: MediaStreamConfig,
     audio_channels: u8,
     first_video: &EncodedFrame,
+) -> Result<ActiveMuxer, String> {
+    start_muxer_with(path, stream, audio_channels, first_video, |path| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|file| Box::new(file) as Box<dyn WriteSeek>)
+            .map_err(|error| format!("failed to create recording: {error}"))
+    })
+}
+
+fn start_muxer_with(
+    path: &Path,
+    stream: MediaStreamConfig,
+    audio_channels: u8,
+    first_video: &EncodedFrame,
+    open: impl FnOnce(&Path) -> Result<Box<dyn WriteSeek>, String>,
 ) -> Result<ActiveMuxer, String> {
     let (codec_id, codec_private) = match stream.codec {
         MediaVideoCodec::H264 => {
@@ -244,12 +517,7 @@ fn start_muxer(
         params: audio_params,
     };
 
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("failed to create recording: {error}"))?;
-    let output: Box<dyn WriteSeek> = Box::new(file);
+    let output = open(path)?;
     let mut muxer = MkvMuxer::new_matroska(output, &[video_stream, audio_stream])
         .map_err(|error| format!("failed to configure Matroska recording: {error}"))?;
     muxer
@@ -387,16 +655,10 @@ fn opus_head(channels: u8) -> Vec<u8> {
 }
 
 fn rtp_timestamp_delta(base: u64, timestamp: u64) -> u64 {
-    if timestamp >= base {
-        return timestamp - base;
+    if base <= u64::from(u32::MAX) && timestamp <= u64::from(u32::MAX) {
+        return u64::from(((timestamp as u32).wrapping_sub(base as u32) as i32).max(0) as u32);
     }
-    let base_low = base as u32;
-    let timestamp_low = timestamp as u32;
-    if base_low.wrapping_sub(timestamp_low) > (u32::MAX / 2) {
-        u64::from(timestamp_low.wrapping_sub(base_low))
-    } else {
-        0
-    }
+    timestamp.saturating_sub(base)
 }
 
 pub(crate) fn av1_codec_private(temporal_unit: &[u8]) -> Result<Vec<u8>, String> {
@@ -672,7 +934,11 @@ impl<'a> BitReader<'a> {
     }
 
     fn skip(&mut self, count: usize) -> Result<(), String> {
-        self.read(count).map(|_| ())
+        if count > self.bytes.len().saturating_mul(8).saturating_sub(self.bit) {
+            return Err("HEVC SPS bitstream is truncated".to_owned());
+        }
+        self.bit += count;
+        Ok(())
     }
 
     fn read_ue(&mut self) -> Result<u64, String> {
@@ -838,6 +1104,7 @@ mod tests {
             clock_rate_hz: if is_audio { 48_000 } else { 90_000 },
             keyframe,
             contiguous: true,
+            ssrc: None,
         }
     }
 
@@ -852,6 +1119,432 @@ mod tests {
             out.extend_from_slice(nal);
         }
         out
+    }
+
+    fn real_h264_keyframe() -> Vec<u8> {
+        use openh264::encoder::Encoder;
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+
+        let rgb = vec![64_u8; 64 * 64 * 3];
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (64, 64)));
+        Encoder::new().unwrap().encode(&yuv).unwrap().to_vec()
+    }
+
+    fn recording_test_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "opennow-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn discontinuity_saves_only_the_committed_video_and_audio_prefix() {
+        let directory = recording_test_directory("recording-prefix");
+        let output = directory.join("cut.mkv");
+        let (sender, receiver) = channel();
+        let video = frame(MediaCodec::H264, real_h264_keyframe(), 90_000, true);
+        let mut encoder = opus::Encoder::new(
+            OPUS_SAMPLE_RATE,
+            opus::Channels::Stereo,
+            opus::Application::Audio,
+        )
+        .unwrap();
+        let mut packet = [0_u8; 1275];
+        let samples: Vec<f32> = (0..960)
+            .flat_map(|index| {
+                let sample = (index as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 0.1;
+                [sample, sample]
+            })
+            .collect();
+        let length = encoder.encode_float(&samples, &mut packet).unwrap();
+        let audio = frame(
+            MediaCodec::Opus { channels: 2 },
+            packet[..length].to_vec(),
+            48_000,
+            false,
+        );
+        sender.send(video.clone()).unwrap();
+        sender.send(audio.clone()).unwrap();
+        let mut broken = frame(
+            MediaCodec::H264,
+            vec![0, 0, 0, 1, 0x41, 0xff],
+            93_000,
+            false,
+        );
+        broken.contiguous = false;
+        sender.send(broken).unwrap();
+        sender
+            .send(frame(MediaCodec::H264, real_h264_keyframe(), 96_000, true))
+            .unwrap();
+        drop(sender);
+        let result = record_matroska(
+            &output,
+            MediaStreamConfig {
+                width: 64,
+                height: 64,
+                ..MediaStreamConfig::default()
+            },
+            EncodedRecordingReceiver::from_receiver(receiver),
+        );
+        let summary = result.expect("a valid prefix must survive the first discontinuity");
+        assert_eq!(
+            (summary.media.video_packets, summary.media.audio_packets),
+            (1, 1)
+        );
+        assert_eq!(
+            summary.completion,
+            RecordingCompletion::Cut {
+                reason: RecordingCutReason::Discontinuity
+            }
+        );
+        assert!(!part_path_for(&output).unwrap().exists());
+        let file: Box<dyn ReadSeek> = Box::new(std::fs::File::open(&output).unwrap());
+        let mut demuxer = oxideav_mkv::demux::open(file, &NullCodecResolver).unwrap();
+        let saved_video = demuxer.next_packet().unwrap();
+        let saved_audio = demuxer.next_packet().unwrap();
+        assert_eq!(
+            saved_video.data.as_slice(),
+            annexb_to_avcc(&video.data).packetized
+        );
+        assert_eq!(saved_audio.data.as_slice(), audio.data.as_ref());
+        assert!(demuxer.next_packet().is_err());
+        let mut decoder = opus::Decoder::new(OPUS_SAMPLE_RATE, opus::Channels::Stereo).unwrap();
+        let mut decoded = [0_f32; 1920];
+        assert_eq!(
+            decoder
+                .decode_float(&saved_audio.data, &mut decoded, false)
+                .unwrap(),
+            960
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn create_failure_does_not_remove_an_existing_partial_file() {
+        let directory = recording_test_directory("recording-owned-partial");
+        let output = directory.join("existing.mkv");
+        let partial = part_path_for(&output).unwrap();
+        std::fs::write(&partial, b"another writer owns this file").unwrap();
+        let (sender, receiver) = channel();
+        sender
+            .send(frame(MediaCodec::H264, real_h264_keyframe(), 90_000, true))
+            .unwrap();
+        drop(sender);
+        assert!(
+            record_matroska(
+                &output,
+                MediaStreamConfig::default(),
+                EncodedRecordingReceiver::from_receiver(receiver),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&partial).unwrap(),
+            b"another writer owns this file"
+        );
+        assert!(!output.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn empty_missing_and_configuration_only_prefixes_are_not_saved() {
+        let directory = recording_test_directory("recording-empty-prefix");
+        let mut broken = frame(MediaCodec::H264, real_h264_keyframe(), 90_000, true);
+        broken.contiguous = false;
+        let config_only = split_annex_b(&real_h264_keyframe())
+            .into_iter()
+            .filter(|nal| matches!(nal[0] & 0x1f, 7 | 8))
+            .flat_map(|nal| [0, 0, 0, 1].into_iter().chain(nal.iter().copied()))
+            .collect();
+        for (index, frames) in [
+            vec![],
+            vec![broken],
+            vec![frame(
+                MediaCodec::H264,
+                vec![0, 0, 1, 0x41, 1],
+                90_000,
+                false,
+            )],
+            vec![frame(MediaCodec::H264, vec![], 90_000, true)],
+            vec![frame(MediaCodec::H264, config_only, 90_000, true)],
+            vec![frame(
+                MediaCodec::H264,
+                vec![0, 0, 1, 0x65, 1],
+                90_000,
+                true,
+            )],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = directory.join(format!("{index}.mkv"));
+            let (sender, receiver) = channel();
+            for frame in frames {
+                sender.send(frame).unwrap();
+            }
+            drop(sender);
+            assert!(
+                record_matroska(
+                    &output,
+                    MediaStreamConfig::default(),
+                    EncodedRecordingReceiver::from_receiver(receiver)
+                )
+                .is_err()
+            );
+            assert!(!output.exists());
+            assert!(!part_path_for(&output).unwrap().exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn hevc_and_av1_configuration_without_a_picture_cannot_be_saved() {
+        let directory = recording_test_directory("recording-codec-empty");
+        let sps = synthetic_hevc_sps();
+        let hevc: Vec<u8> = [&[0x40, 1, 0x0c][..], sps.as_slice(), &[0x44, 1, 0xc0][..]]
+            .into_iter()
+            .flat_map(|nal| [0, 0, 0, 1].into_iter().chain(nal.iter().copied()))
+            .collect();
+        for (codec, media, bytes, name) in [
+            (MediaVideoCodec::H265, MediaCodec::H265, hevc, "hevc"),
+            (
+                MediaVideoCodec::Av1,
+                MediaCodec::Av1,
+                b"\x0a\x0f\0\0\0j\xef\xbf\xe1\xbc\x02\x19\x90\x10\x10\x10@".to_vec(),
+                "av1",
+            ),
+        ] {
+            let output = directory.join(format!("{name}.mkv"));
+            let (sender, receiver) = channel();
+            sender.send(frame(media, bytes, 90_000, true)).unwrap();
+            drop(sender);
+            assert!(
+                record_matroska(
+                    &output,
+                    MediaStreamConfig {
+                        codec,
+                        ..MediaStreamConfig::default()
+                    },
+                    EncodedRecordingReceiver::from_receiver(receiver)
+                )
+                .is_err()
+            );
+            assert!(!output.exists());
+            assert!(!part_path_for(&output).unwrap().exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    struct FailingFile {
+        file: std::fs::File,
+        payload: Vec<u8>,
+        packets: usize,
+        fail_packet: bool,
+        fail_flush: bool,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for FailingFile {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.ends_with(&self.payload) {
+                self.packets += 1;
+                if self.fail_packet && self.packets == 2 {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(std::io::Error::other("injected packet write failure"));
+                }
+            }
+            std::io::Write::write(&mut self.file, bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                self.failed.store(true, Ordering::Release);
+                return Err(std::io::Error::other("injected trailer flush failure"));
+            }
+            std::io::Write::flush(&mut self.file)
+        }
+    }
+
+    impl std::io::Seek for FailingFile {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.file, position)
+        }
+    }
+
+    #[test]
+    fn packet_trailer_and_publication_failures_never_publish_a_cut() {
+        let directory = recording_test_directory("recording-io-failures");
+        let video = real_h264_keyframe();
+        let payload = annexb_to_avcc(&video).packetized;
+        for failure in ["packet", "trailer", "publication"] {
+            let output = directory.join(format!("{failure}.mkv"));
+            let (sender, receiver) = channel();
+            sender
+                .send(frame(MediaCodec::H264, video.clone(), 90_000, true))
+                .unwrap();
+            sender
+                .send(frame(MediaCodec::H264, video.clone(), 93_000, true))
+                .unwrap();
+            let mut broken = frame(MediaCodec::H264, vec![], 96_000, false);
+            broken.contiguous = false;
+            sender.send(broken).unwrap();
+            drop(sender);
+            let failed = Arc::new(AtomicBool::new(false));
+            let published = AtomicBool::new(false);
+            let result = record_matroska_with(
+                &output,
+                MediaStreamConfig::default(),
+                EncodedRecordingReceiver::from_receiver(receiver),
+                |path| {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .unwrap();
+                    Ok(Box::new(FailingFile {
+                        file,
+                        payload: payload.clone(),
+                        packets: 0,
+                        fail_packet: failure == "packet",
+                        fail_flush: failure == "trailer",
+                        failed: Arc::clone(&failed),
+                    }))
+                },
+                |_, _| {
+                    published.store(true, Ordering::Release);
+                    Err("injected publication failure".to_owned())
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(error.message.contains(failure), "{failure}: {error}");
+            assert_eq!(error.completion, None);
+            assert_eq!(failed.load(Ordering::Acquire), failure != "publication");
+            assert_eq!(published.load(Ordering::Acquire), failure == "publication");
+            assert!(!output.exists());
+            assert!(!part_path_for(&output).unwrap().exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manual_publication_does_not_overwrite_a_destination_created_during_recording() {
+        let directory = recording_test_directory("recording-publish-race");
+        let output = directory.join("existing.mkv");
+        let (sender, receiver) = channel();
+        sender
+            .send(frame(MediaCodec::H264, real_h264_keyframe(), 90_000, true))
+            .unwrap();
+        drop(sender);
+        let result = record_matroska_with(
+            &output,
+            MediaStreamConfig::default(),
+            EncodedRecordingReceiver::from_receiver(receiver),
+            |path| {
+                std::fs::write(&output, b"existing destination").unwrap();
+                Ok(Box::new(
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .unwrap(),
+                ))
+            },
+            |part, output| {
+                publish_manual_recording(part, output).map_err(|error| error.to_string())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing destination");
+        assert!(!part_path_for(&output).unwrap().exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn freebsd_publication_never_replaces_an_existing_recording() {
+        let directory = recording_test_directory("recording-no-replace");
+        let part = directory.join(".capture.mkv.part");
+        let output = directory.join("capture.mkv");
+        // The atomic hard-link path.
+        std::fs::write(&part, b"valid prefix").unwrap();
+        publish_without_replacing(&part, &output).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        // An existing recording is kept, and the finished one stays recoverable.
+        std::fs::write(&part, b"later prefix").unwrap();
+        let error = publish_without_replacing(&part, &output).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        assert_eq!(std::fs::read(&part).unwrap(), b"later prefix");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_published_recording_is_not_an_error_when_the_partial_name_cannot_be_removed() {
+        let directory = recording_test_directory("recording-link-commit");
+        let part = directory.join(".capture.mkv.part");
+        let output = directory.join("capture.mkv");
+        std::fs::write(&part, b"finished recording").unwrap();
+        publish_without_replacing_with(&part, &output, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"finished recording");
+        // Only the cleanup failed; the data is intact under both names.
+        assert_eq!(std::fs::read(&part).unwrap(), b"finished recording");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_hard_link_check_leaves_only_the_partial_file() {
+        let directory = recording_test_directory("recording-link-check");
+        let part = directory.join(".capture.mkv.part");
+        std::fs::write(&part, b"valid prefix").unwrap();
+        check_recording_hard_links(&part).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"valid prefix");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_hard_link_check_does_not_replace_an_existing_probe() {
+        let directory = recording_test_directory("recording-link-check-conflict");
+        let part = directory.join(".capture.mkv.part");
+        let probe = part.with_extension("part.link-check");
+        std::fs::write(&part, b"finished recording").unwrap();
+        std::fs::write(&probe, b"other writer").unwrap();
+        let error = check_recording_hard_links(&part).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&probe).unwrap(), b"other writer");
+        assert_eq!(std::fs::read(&part).unwrap(), b"finished recording");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_manual_publication_preserves_long_unicode_paths_and_existing_targets() {
+        let directory = recording_test_directory("recording-long-path");
+        let mut nested = directory.clone();
+        for _ in 0..8 {
+            nested.push("recording-長い名前-abcdefghijklmnopqrstuvwxyz");
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+        let part = nested.join(".capture.mkv.part");
+        let output = nested.join("capture.mkv");
+        std::fs::write(&part, b"valid prefix").unwrap();
+        publish_manual_recording(&part, &output).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        std::fs::write(&part, b"later prefix").unwrap();
+        assert!(publish_manual_recording(&part, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"valid prefix");
+        assert_eq!(std::fs::read(&part).unwrap(), b"later prefix");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -900,8 +1593,9 @@ mod tests {
             EncodedRecordingReceiver::from_receiver(raw_receiver),
         )
         .expect("recording");
-        assert_eq!(summary.video_packets, 2);
-        assert_eq!(summary.audio_packets, 1);
+        assert_eq!(summary.media.video_packets, 2);
+        assert_eq!(summary.media.audio_packets, 1);
+        assert_eq!(summary.completion, RecordingCompletion::Complete);
         assert!(output.exists());
         assert!(!part_path_for(&output).unwrap().exists());
 
@@ -921,9 +1615,193 @@ mod tests {
     }
 
     #[test]
+    fn track_clock_unwraps_successive_timestamps_without_rebasing_late_packets() {
+        for base in [0_u64, 0xf000_0000, u64::from(u32::MAX) + 100] {
+            let mut clock = TrackClock::default();
+            for minute in 0..=420_u64 {
+                let elapsed = minute * 60 * 90_000;
+                let timestamp = if base <= u64::from(u32::MAX) {
+                    u64::from((base as u32).wrapping_add(elapsed as u32))
+                } else {
+                    base + elapsed
+                };
+                assert_eq!(clock.pts(timestamp), elapsed as i64, "minute {minute}");
+                assert_eq!(clock.pts(timestamp.saturating_sub(1)), elapsed as i64);
+                assert_eq!(clock.pts(timestamp), elapsed as i64);
+            }
+        }
+        let mut clock = TrackClock::default();
+        assert_eq!(clock.pts(u64::from(u32::MAX) - 10), 0);
+        assert_eq!(clock.pts(20), 31);
+        assert_eq!(clock.pts(u64::from(u32::MAX) - 5), 31);
+        assert_eq!(clock.pts(51), 62);
+    }
+
+    #[test]
+    fn seven_hour_manual_recording_keeps_unwrapped_pts_until_discontinuity() {
+        let directory = recording_test_directory("recording-seven-hours");
+        let output = directory.join("long.mkv");
+        let (sender, receiver) = channel();
+        let picture = real_h264_keyframe();
+        for minute in 0..=420_u32 {
+            let timestamp = 0xf000_0000_u32.wrapping_add(minute * 60 * 90_000);
+            sender
+                .send(frame(
+                    MediaCodec::H264,
+                    picture.clone(),
+                    u64::from(timestamp),
+                    true,
+                ))
+                .unwrap();
+        }
+        let mut broken = frame(MediaCodec::H264, picture.clone(), 10, true);
+        broken.contiguous = false;
+        sender.send(broken).unwrap();
+        sender
+            .send(frame(MediaCodec::H264, picture, 90_010, true))
+            .unwrap();
+        drop(sender);
+        let result = record_matroska(
+            &output,
+            MediaStreamConfig {
+                width: 64,
+                height: 64,
+                ..MediaStreamConfig::default()
+            },
+            EncodedRecordingReceiver::from_receiver(receiver),
+        )
+        .unwrap();
+        assert_eq!(result.media.video_packets, 421);
+        assert_eq!(
+            result.completion,
+            RecordingCompletion::Cut {
+                reason: RecordingCutReason::Discontinuity
+            }
+        );
+        let file: Box<dyn ReadSeek> = Box::new(std::fs::File::open(&output).unwrap());
+        let mut demuxer = oxideav_mkv::demux::open(file, &NullCodecResolver).unwrap();
+        for minute in 0..=420_i64 {
+            let packet = demuxer.next_packet().unwrap();
+            assert_eq!(packet.stream_index, VIDEO_STREAM_INDEX);
+            assert_eq!(packet.pts, Some(minute * 60_000), "minute {minute}");
+        }
+        assert!(demuxer.next_packet().is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn hevc_sublayer_profile_parses_and_survives_manual_and_replay_muxing() {
+        let picture = x265_keyframe_with_sublayer_profile();
+        let sps = split_annex_b(&picture)
+            .into_iter()
+            .find(|nal| (nal[0] >> 1) & 0x3f == 33)
+            .unwrap();
+        let profile = parse_hevc_sps(sps).unwrap();
+        assert_eq!(profile.max_sub_layers_minus_one, 1);
+        assert_eq!(profile.profile_idc, 1);
+        assert_eq!(profile.chroma_format_idc, 1);
+        assert_eq!(profile.bit_depth_luma_minus_eight, 0);
+        assert!(parse_hevc_sps(&sps[..30]).is_err());
+        let repacked = annexb_to_hvcc(&picture).unwrap();
+        let directory = recording_test_directory("recording-hevc-sublayer");
+        let stream = MediaStreamConfig {
+            codec: MediaVideoCodec::H265,
+            width: 64,
+            height: 64,
+            ..MediaStreamConfig::default()
+        };
+        let video = frame(MediaCodec::H265, picture, 0xf000_0000, true);
+        let (sender, receiver) = channel();
+        sender.send(video.clone()).unwrap();
+        drop(sender);
+        let manual = directory.join("manual.mkv");
+        let summary = record_matroska(
+            &manual,
+            stream,
+            EncodedRecordingReceiver::from_receiver(receiver),
+        )
+        .unwrap();
+        assert_eq!(summary.completion, RecordingCompletion::Complete);
+        assert_eq!(summary.media.video_packets, 1);
+        let tap = crate::replay::ReplayTap::default();
+        tap.start(
+            opennow_streamer_protocol::ReplayBufferConfig::from_settings(
+                &serde_json::json!({"replayBufferEnabled":true}),
+            ),
+        );
+        tap.publish(&video);
+        let replay = directory.join("replay.mkv");
+        assert_eq!(
+            record_replay_matroska(
+                &replay,
+                stream,
+                tap.snapshot().unwrap(),
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+            .video_packets,
+            1
+        );
+        for path in [&manual, &replay] {
+            let file: Box<dyn ReadSeek> = Box::new(std::fs::File::open(path).unwrap());
+            let mut demuxer = oxideav_mkv::demux::open(file, &NullCodecResolver).unwrap();
+            assert_eq!(demuxer.streams()[0].params.codec_id.as_str(), "h265");
+            assert_eq!(
+                demuxer.streams()[0].params.extradata,
+                repacked.config_record
+            );
+            let saved = demuxer.next_packet().unwrap();
+            assert_eq!(saved.pts, Some(0));
+            assert_eq!(saved.data.as_slice(), repacked.packetized);
+            assert!(demuxer.next_packet().is_err());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn bit_skip_is_bounded_and_does_not_consume_truncated_fields() {
+        let mut reader = BitReader::new(&[0xaa; 16]);
+        reader.read(3).unwrap();
+        reader.skip(88).unwrap();
+        assert_eq!(reader.bit, 91);
+        assert_eq!(reader.read(5).unwrap(), 10);
+        assert!(reader.skip(33).is_err());
+        assert_eq!(reader.bit, 96);
+        assert!(reader.skip(usize::MAX).is_err());
+        assert_eq!(reader.bit, 96);
+        reader.skip(32).unwrap();
+        assert!(reader.skip(1).is_err());
+    }
+
+    fn x265_keyframe_with_sublayer_profile() -> Vec<u8> {
+        [
+            &[
+                0x40, 0x01, 0x0c, 0x02, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+                0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x00, 0x00, 0x95, 0x98, 0xac, 0xc0, 0x48,
+            ][..],
+            &[
+                0x42, 0x01, 0x02, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x03, 0x00, 0x1e, 0x80, 0x00, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+                0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x62, 0xb3,
+                0x49, 0x26, 0x57, 0x80, 0xb4, 0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+                0x00, 0x78, 0x20,
+            ][..],
+            &[0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40][..],
+            &[
+                0x28, 0x01, 0xaf, 0x08, 0x60, 0xf9, 0x2a, 0x5c, 0xff, 0xfb, 0xcf, 0xe5, 0x62, 0xe8,
+            ][..],
+        ]
+        .into_iter()
+        .flat_map(|nal| [0, 0, 0, 1].into_iter().chain(nal.iter().copied()))
+        .collect()
+    }
+
+    #[test]
     fn timestamp_delta_handles_rtp_wrap() {
         assert_eq!(rtp_timestamp_delta(u64::from(u32::MAX) - 10, 20), 31);
         assert_eq!(rtp_timestamp_delta(100, 90), 0);
+        assert_eq!(rtp_timestamp_delta(20, u64::from(u32::MAX) - 5), 0);
+        assert_eq!(rtp_timestamp_delta(u64::MAX - 20, u64::MAX), 20);
     }
 
     #[test]

@@ -8,12 +8,15 @@ macro_rules! video_log {
     }};
 }
 
+mod adapter_index;
 mod audio;
 mod color;
 mod decoder;
 mod embedded;
 mod graphics;
 mod y410;
+
+pub(crate) use adapter_index::probe_adapter_decode;
 
 pub(crate) unsafe fn d3d11_adapter_luid(
     device: *mut std::ffi::c_void,
@@ -793,7 +796,7 @@ impl Worker {
             let audio_result = self
                 .audio
                 .as_mut()
-                .map(|audio| audio.render(&self.shared.audio));
+                .map(|audio| audio.render(&self.shared.audio, &self.shared.audio_muted));
             match audio_result {
                 Some(Ok(true)) => {
                     did_work = true;

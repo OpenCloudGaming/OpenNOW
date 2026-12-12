@@ -7,8 +7,6 @@
 
 namespace {
 // Native conversion is recorded in prepare(), before Qt begins its scene pass.
-// The converted surface is sampled directly in that pass: no item-sized color
-// target, extra blit, CPU readback, or second presentation window.
 class StreamVideoNode final : public QSGRenderNode
 {
 public:
@@ -23,11 +21,16 @@ public:
             m_callback = callback;
         }
         m_bounds = item->boundingRect();
-        if (m_callback)
-            m_callback->setFrameGeneration(item->frameGeneration() && item->isVisible(),
-                m_window->screen() ? m_window->screen()->refreshRate() : 0.0);
+        if (m_callback) {
+            const double detected = m_window->screen() ? m_window->screen()->refreshRate() : 0.0;
+            m_callback->setFrameGeneration(item->isVisible() ? item->frameGenerationFactor() : 0,
+                item->displayRefreshOverrideHz() > 0 ? double(item->displayRefreshOverrideHz()) : detected);
+            m_callback->setGeneratedFramesOnly(item->isVisible() && item->generatedFramesOnly());
+        }
         m_viewport = StreamVideoItem::aspectFitRect(item->videoSize(), m_bounds.size().toSize());
         m_metalFxUpscaling = item->metalFxUpscaling() && item->isVisible();
+        m_fsrUpscaling = item->fsrUpscaling() && item->isVisible();
+        if (m_callback) m_callback->setFsrUpscaling(m_fsrUpscaling);
         if (m_callback)
             m_callback->setUpscalingEnhancement(item->upscalingSharpness(), item->upscalingDenoise());
         markDirty(QSGNode::DirtyGeometry | QSGNode::DirtyMaterial);
@@ -41,9 +44,13 @@ public:
         m_initialized = true;
         m_callback->setComposition(*projectionMatrix() * *matrix(), m_bounds, m_viewport,
                                    float(inheritedOpacity()));
-        m_callback->setUpscalingTarget(m_metalFxUpscaling
+        m_callback->setUpscalingTarget(m_metalFxUpscaling || m_fsrUpscaling
             ? (QSizeF(m_viewport.size()) * m_window->effectiveDevicePixelRatio()).toSize() : QSize());
         m_callback->prepareFrame(commandBuffer());
+        // The next generated frame has to be a frame of its own. Waiting for frameSwapped
+        // loses the race to the next stream frame, and the window then paints at 60.
+        if (m_callback->needsFrame())
+            QMetaObject::invokeMethod(m_window, &QQuickWindow::update, Qt::QueuedConnection);
     }
 
     void render(const RenderState *state) override
@@ -83,6 +90,7 @@ private:
     QRect m_viewport;
     bool m_initialized = false;
     bool m_metalFxUpscaling = false;
+    bool m_fsrUpscaling = false;
 };
 }
 

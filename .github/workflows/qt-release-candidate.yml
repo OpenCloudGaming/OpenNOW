@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Numeric signed-candidate version (for example 1.0.0; use qt-ci for unsigned nightlies)
+        description: Numeric update-signed candidate version (for example 1.0.0)
         required: true
         type: string
       source_commit:
@@ -15,6 +15,15 @@ on:
         description: Base64 Ed25519 public key pinned into every build
         required: true
         type: string
+        default: HoyKVmfuH+KDioPCJJNxOB2e/bXJoOALSjo1QeMsDlk=
+      windows_signing_mode:
+        description: Windows platform signing (Ed25519 update signing is always required)
+        required: true
+        type: choice
+        default: unsigned
+        options:
+          - unsigned
+          - authenticode
 
 concurrency:
   group: qt-release-candidate-${{ inputs.version }}
@@ -25,7 +34,7 @@ permissions:
 
 env:
   QT_VERSION: 6.8.3
-  SDL_VERSION: release-3.2.20
+  SDL_VERSION: release-3.2.30
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -41,6 +50,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
+          WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -50,12 +60,22 @@ jobs:
             exit 1
           fi
           [[ $(printf '%s' "$UPDATE_PUBLIC_KEY" | base64 --decode | wc -c) -eq 32 ]]
+          case "$WINDOWS_SIGNING_MODE" in
+            unsigned|authenticode) ;;
+            *) echo "Invalid Windows signing mode" >&2; exit 1 ;;
+          esac
 
       - name: Resolve immutable source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+
+      - name: Validate the production update key
+        env:
+          OPENNOW_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
+          PUBLISH_RELEASE: "true"
+        run: python3 opennow-qt/packaging/sign_nightly_release.py preflight
 
       - name: Record source commit
         id: source
@@ -78,6 +98,7 @@ jobs:
         include:
           - arch: x64
             runner: blacksmith-8vcpu-ubuntu-2404
+            build-parallel: 8
             qt_host: linux
             qt_arch: linux_gcc_64
             linuxdeploy_arch: x86_64
@@ -85,6 +106,7 @@ jobs:
             qt_plugin_sha256: 15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724
           - arch: arm64
             runner: blacksmith-8vcpu-ubuntu-2404-arm
+            build-parallel: 8
             qt_host: linux_arm64
             qt_arch: linux_gcc_arm64
             linuxdeploy_arch: aarch64
@@ -107,35 +129,41 @@ jobs:
           arch: ${{ matrix.qt_arch }}
           modules: qtmultimedia qtshadertools qtwaylandcompositor
           cache: true
-          cache-key-prefix: qt-release-linux-${{ matrix.arch }}
+          cache-key-prefix: qt-target-linux-${{ matrix.arch }}
 
       - name: Install native build dependencies
         shell: bash
         run: |
-          sudo apt-get update
+          sudo bash .github/scripts/update-ubuntu-apt.sh
           sudo apt-get install -y clang libclang-dev libasound2-dev libdbus-1-dev libdrm-dev libpulse-dev libsecret-1-dev \
             libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-good1.0-0 libva-dev libvulkan-dev libx11-dev \
             libwayland-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev \
-            libxrandr-dev libxrender-dev libxss-dev make nasm pkg-config wayland-protocols
+            libxrandr-dev libxrender-dev libxss-dev make mesa-vulkan-drivers nasm pkg-config wayland-protocols xvfb
 
       - name: Install ARM64 V4L2 request dependencies
         if: matrix.arch == 'arm64'
         run: sudo apt-get install -y libudev-dev
 
       - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        uses: ./.github/actions/rust-build-cache
         with:
-          key: qt-release-${{ matrix.runner }}-${{ matrix.arch }}
-          cache-bin: false
+          shared-key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
           workspaces: |
-            native/opennow-core -> ../../build/qt-release/rust-target
-            native/opennow-streamer -> ../../build/qt-release/streamer-rust-target
+            native/opennow-core -> target
+            native/opennow-streamer -> target
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
-          key: qt-release-${{ matrix.runner }}-${{ matrix.arch }}
-          max-size: 500M
+          key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
+          restore-keys: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
+          max-size: 1G
+          evict-old-files: job
+          verbose: 1
 
       - name: Build and cache SDL3
         uses: ./.github/actions/sdl3
@@ -150,34 +178,32 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
         run: |
-          cmake -S opennow-qt -B build/qt-release -DCMAKE_BUILD_TYPE=Release \
+          cmake -S opennow-qt -B build/opennow-qt-release -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
-          cmake --build build/qt-release --config Release --parallel 6
-          ctest --test-dir build/qt-release -C Release --output-on-failure --parallel 4
+          cmake --build build/opennow-qt-release --config Release --parallel 6
+          ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel ${{ matrix.build-parallel }}
 
       - name: Build DEB and AppImage
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          EXTRA_PLATFORM_PLUGINS: libqoffscreen.so;libqwayland-egl.so;libqwayland-generic.so
           EXTRA_QT_MODULES: waylandcompositor
           LINUXDEPLOY_ARCH: ${{ matrix.linuxdeploy_arch }}
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
           QT_PLUGIN_SHA256: ${{ matrix.qt_plugin_sha256 }}
+          APPIMAGE_RUNTIME_SHA256: ${{ matrix.arch == 'arm64' && '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444' || '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d' }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
           export LD_LIBRARY_PATH="$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           mkdir -p build/release-artifacts
-          cpack --config build/qt-release/CPackConfig.cmake -C Release -G DEB -B build/release-artifacts
-          cmake --install build/qt-release --config Release --prefix "$PWD/build/AppDir/usr"
-          test -f build/AppDir/usr/bin/libopennow_streamer_ffi.so
+          cmake --install build/opennow-qt-release --config Release --prefix "$PWD/build/AppDir/usr"
+          test -f build/AppDir/usr/lib/libopennow_streamer_ffi.so
           test -x build/AppDir/usr/bin/opennow-streamer
-          deb=$(find build/release-artifacts -maxdepth 1 -type f -name '*.deb' -print -quit)
-          dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -Fx './usr/bin/libopennow_streamer_ffi.so'
-          dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -Fx './usr/bin/opennow-streamer'
-          python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --deb "$deb"
+          python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib
           curl --fail --location --retry 3 \
             "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
             --output "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
@@ -186,25 +212,58 @@ jobs:
             --output "build/linuxdeploy-plugin-qt-${LINUXDEPLOY_ARCH}.AppImage"
           echo "$LINUXDEPLOY_SHA256  build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" | sha256sum --check --strict
           echo "$QT_PLUGIN_SHA256  build/linuxdeploy-plugin-qt-${LINUXDEPLOY_ARCH}.AppImage" | sha256sum --check --strict
+          curl --fail --location --retry 5 --retry-all-errors --retry-max-time 300 \
+            --connect-timeout 20 --max-time 120 \
+            "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${LINUXDEPLOY_ARCH}" \
+            --output "build/appimage-runtime-${LINUXDEPLOY_ARCH}"
+          echo "$APPIMAGE_RUNTIME_SHA256  build/appimage-runtime-${LINUXDEPLOY_ARCH}" | sha256sum --check --strict
           chmod +x build/linuxdeploy-*.AppImage build/linuxdeploy-plugin-qt-*.AppImage
+          install -Dm644 opennow-qt/packaging/opennow-vaapi-hook.sh \
+            build/AppDir/apprun-hooks/opennow-vaapi-hook.sh
+          for library in libva libva-drm; do
+            install -Dm644 "$(pkg-config --variable=libdir "$library")/$library.so.2" \
+              "build/AppDir/usr/lib/libva-fallback/$library.so.2"
+            install -Dm644 "/usr/share/doc/${library}2/copyright" \
+              "build/AppDir/usr/share/doc/${library}2/copyright"
+          done
+          export LDAI_UPDATE_INFORMATION
+          LDAI_UPDATE_INFORMATION=$(python3 opennow-qt/packaging/appimage_updates.py information \
+            --channel stable --arch "$PACKAGE_ARCH")
+          qt_plugins=$("$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS)
+          platform_plugins_file="$RUNNER_TEMP/opennow-platform-plugins.txt"
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLATFORM_PLUGINS_FILE=$platform_plugins_file" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
+          export EXTRA_PLATFORM_PLUGINS
+          EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
           QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
+          LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
           OUTPUT="OpenNOW-Qt-${{ inputs.version }}-Linux-${{ matrix.arch }}.AppImage" \
             "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
               --appdir build/AppDir \
               --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop \
               --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg \
-              --library "$(pkg-config --variable=libdir libva)/libva.so.2" \
-              --library "$(pkg-config --variable=libdir libva-drm)/libva-drm.so.2" \
+              --exclude-library 'libva.so.*' \
+              --exclude-library 'libva-drm.so.*' \
+              --exclude-library libglib-2.0.so.0 \
+              --exclude-library libgobject-2.0.so.0 \
+              --exclude-library libgio-2.0.so.0 \
+              --exclude-library libgmodule-2.0.so.0 \
               --plugin qt --output appimage
-          test -f build/AppDir/usr/lib/libva.so.2
-          test -f build/AppDir/usr/lib/libva-drm.so.2
-          test -f build/AppDir/usr/plugins/platforms/libqoffscreen.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-egl.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-generic.so
-          test -f build/AppDir/usr/plugins/wayland-shell-integration/libxdg-shell.so
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
           LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
-            python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin
-          mv OpenNOW-Qt-*.AppImage build/release-artifacts/
+            python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib --appdir build/AppDir
+          python3 opennow-qt/packaging/appimage_updates.py verify \
+            --channel stable --arch "$PACKAGE_ARCH" \
+            --appimage "OpenNOW-Qt-${{ inputs.version }}-Linux-${PACKAGE_ARCH}.AppImage"
+          mv OpenNOW-Qt-*.AppImage OpenNOW-Qt-*.AppImage.zsync build/release-artifacts/
+          cpack --config build/opennow-qt-release/CPackConfig.cmake \
+            -D "CPACK_PROJECT_CONFIG_FILE=$PWD/opennow-qt/packaging/LinuxBundledDeb.cmake" \
+            -D "OPENNOW_APPDIR=$PWD/build/AppDir" \
+            -C Release -G DEB -B build/release-artifacts
+          debs=(build/release-artifacts/*.deb)
+          [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
+          bash opennow-qt/packaging/verify_bundled_deb.sh "${debs[0]}"
 
       - name: Smoke release artifacts and record checksums
         shell: bash
@@ -217,13 +276,14 @@ jobs:
           env -u QT_PLUGIN_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH \
             -u QML2_IMPORT_PATH -u QML_IMPORT_PATH -u LD_LIBRARY_PATH \
             "$appimage" --smoke-test --allow-multiple-instances --route home --reduced-motion
-          (cd build/release-artifacts && sha256sum -- *.AppImage *.deb > SHA256SUMS)
+          (cd build/release-artifacts && sha256sum -- *.AppImage *.AppImage.zsync *.deb > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
           name: opennow-qt-${{ inputs.version }}-linux-${{ matrix.arch }}-signed
           path: |
             build/release-artifacts/*.AppImage
+            build/release-artifacts/*.AppImage.zsync
             build/release-artifacts/*.deb
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
@@ -256,9 +316,9 @@ jobs:
         shell: pwsh
         run: .github/scripts/map-windows-workspace.ps1
 
-      - name: Enable Windows Media Foundation
+      - name: Start Windows Media Foundation installation
         shell: pwsh
-        run: .github/scripts/ensure-windows-media-foundation.ps1
+        run: .github/scripts/windows-media-foundation-background.ps1 Start
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -307,15 +367,6 @@ jobs:
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Install WiX Toolset
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          choco install wixtoolset -y --no-progress
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            throw "WiX Toolset was not added to PATH"
-          }
-
       - name: Install host Qt tools for ARM64
         if: matrix.arch == 'arm64'
         uses: jurplel/install-qt-action@v4
@@ -327,7 +378,7 @@ jobs:
           modules: qtshadertools
           dir: ${{ runner.temp }}/qt-host
           cache: true
-          cache-key-prefix: qt-release-windows-host-x64
+          cache-key-prefix: qt-host-windows-x64
 
       - name: Remember host Qt path
         if: matrix.arch == 'arm64'
@@ -342,23 +393,28 @@ jobs:
           arch: ${{ matrix.qt_arch }}
           modules: qtmultimedia qtshadertools
           cache: true
-          cache-key-prefix: qt-release-windows-${{ matrix.arch }}
+          cache-key-prefix: qt-target-windows-${{ matrix.arch }}
 
       - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        uses: ./.github/actions/rust-build-cache
         with:
-          key: qt-release-windows-2025-${{ matrix.arch }}
-          cache-bin: false
+          shared-key: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
           workspaces: |
+            native/opennow-core -> target
+            native/opennow-streamer -> target
             native/opennow-core -> ../../build/opennow-qt-release/rust-target
             native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
-          key: qt-release-windows-2025-${{ matrix.arch }}
+          key: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
+          restore-keys: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
           max-size: 1G
+          evict-old-files: job
+          verbose: 1
 
       - name: Build and cache SDL3
         uses: ./.github/actions/sdl3
@@ -366,6 +422,12 @@ jobs:
           version: ${{ env.SDL_VERSION }}
           target-arch: ${{ matrix.arch }}
           parallel: 8
+
+      - name: Finish Windows Media Foundation installation
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
 
       - name: Configure and build release
         shell: bash
@@ -388,6 +450,7 @@ jobs:
           cmake --build build/opennow-qt-release --config Release --parallel 8
 
       - name: Authenticode-sign application binaries
+        if: inputs.windows_signing_mode == 'authenticode'
         shell: pwsh
         env:
           WINDOWS_PFX_BASE64: ${{ secrets.OPENNOW_WINDOWS_SIGNING_PFX_BASE64 }}
@@ -395,6 +458,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           . ./opennow-qt/packaging/windows-release.ps1
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or
+              [string]::IsNullOrEmpty($env:WINDOWS_PFX_PASSWORD)) {
+            throw "Authenticode mode requires the Windows PFX and password secrets"
+          }
           $pfx = Join-Path $env:RUNNER_TEMP "opennow-signing.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
           $files = @(Get-OpenNowReleaseBinaries -Root build/opennow-qt-release/Release)
@@ -403,62 +470,368 @@ jobs:
             Invoke-OpenNowSignTool verify /pa /all $file.FullName
           }
 
-      - name: Create and sign MSI and portable ZIP
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force build/release-artifacts | Out-Null
+          cpack --config build/opennow-qt-release/CPackConfig.cmake -C Release -G ZIP -B build/release-artifacts
+          if ($LASTEXITCODE -ne 0) { throw "ZIP packaging failed with exit code $LASTEXITCODE" }
+
+      - name: Build setup.exe
         shell: pwsh
         env:
-          WINDOWS_PFX_BASE64: ${{ secrets.OPENNOW_WINDOWS_SIGNING_PFX_BASE64 }}
+          SETUP_VERSION: ${{ inputs.version }}
+          SETUP_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = @(Get-ChildItem build/release-artifacts -Filter *.zip)
+          if ($zip.Count -ne 1) { throw "Expected one portable ZIP" }
+          $payload = Join-Path $env:RUNNER_TEMP "setup-payload"
+          if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
+          Expand-Archive $zip[0].FullName $payload
+          $setup = Join-Path (Resolve-Path build/release-artifacts) ([IO.Path]::GetFileNameWithoutExtension($zip[0].Name) + "-setup.exe")
+          ./opennow-qt/packaging/windows/build-setup.ps1 -Payload $payload -Version $env:SETUP_VERSION -Arch $env:SETUP_ARCH -OutputFile $setup
+
+      - name: Authenticode-sign setup.exe
+        if: inputs.windows_signing_mode == 'authenticode'
+        shell: pwsh
+        env:
           WINDOWS_PFX_PASSWORD: ${{ secrets.OPENNOW_WINDOWS_SIGNING_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           . ./opennow-qt/packaging/windows-release.ps1
-          New-Item -ItemType Directory -Force build/release-artifacts | Out-Null
-          cpack --config build/opennow-qt-release/CPackConfig.cmake -C Release -G WIX -B build/release-artifacts
-          if ($LASTEXITCODE -ne 0) { throw "MSI packaging failed with exit code $LASTEXITCODE" }
-          cpack --config build/opennow-qt-release/CPackConfig.cmake -C Release -G ZIP -B build/release-artifacts
-          if ($LASTEXITCODE -ne 0) { throw "ZIP packaging failed with exit code $LASTEXITCODE" }
           $pfx = Join-Path $env:RUNNER_TEMP "opennow-signing.pfx"
-          $msi = Get-ChildItem build/release-artifacts -Filter *.msi
-          if ($msi.Count -ne 1) { throw "Expected one MSI" }
-          Invoke-OpenNowSignTool sign /f $pfx /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $msi.FullName
-          Invoke-OpenNowSignTool verify /pa /all $msi.FullName
-          $msiExpanded = Join-Path $env:RUNNER_TEMP "msi-expanded"
-          $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$msiExpanded`""
-          if ($process.ExitCode -ne 0) { throw "MSI administrative extraction failed" }
-          Assert-OpenNowSignedPackage -Root $msiExpanded -SignedRoot build/opennow-qt-release/Release
+          $setup = @(Get-ChildItem build/release-artifacts -Filter *-setup.exe)
+          if ($setup.Count -ne 1) { throw "Expected one setup.exe" }
+          Invoke-OpenNowSignTool sign /f $pfx /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setup[0].FullName
+          Invoke-OpenNowSignTool verify /pa /all $setup[0].FullName
+
+      - name: Verify portable ZIP payload
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          . ./opennow-qt/packaging/windows-release.ps1
+          if ($env:WINDOWS_SIGNING_MODE -notin @("unsigned", "authenticode")) {
+            throw "Invalid Windows signing mode"
+          }
           $zip = Get-ChildItem build/release-artifacts -Filter *.zip
           if ($zip.Count -ne 1) { throw "Expected one portable ZIP" }
           $expanded = Join-Path $env:RUNNER_TEMP "portable"
           Expand-Archive $zip.FullName $expanded
-          Assert-OpenNowSignedPackage -Root $expanded -SignedRoot build/opennow-qt-release/Release
+          Assert-OpenNowPackagePayload -Root $expanded -DeploymentRoot build/opennow-qt-release/Release
+          if ($env:WINDOWS_SIGNING_MODE -eq "authenticode") {
+            Assert-OpenNowSignedPackage -Root $expanded -SignedRoot build/opennow-qt-release/Release
+          }
 
       - name: Record artifact checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Get-ChildItem build/release-artifacts -File | Where-Object { $_.Extension -in ".msi", ".zip" } | Get-FileHash -Algorithm SHA256 |
+          Get-ChildItem build/release-artifacts -File | Where-Object { $_.Extension -eq ".zip" -or $_.Name -like "*-setup.exe" } | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } |
             Set-Content build/release-artifacts/SHA256SUMS
 
       - name: Remove Windows signing certificate
-        if: always()
+        if: always() && inputs.windows_signing_mode == 'authenticode'
         shell: pwsh
         run: Remove-Item "$env:RUNNER_TEMP/opennow-signing.pfx" -Force -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opennow-qt-${{ inputs.version }}-windows-${{ matrix.arch }}-signed
+          name: opennow-qt-${{ inputs.version }}-windows-${{ matrix.arch }}-${{ inputs.windows_signing_mode }}
           path: |
-            build/release-artifacts/*.msi
+            build/release-artifacts/*.zip
+            build/release-artifacts/*-setup.exe
+            build/release-artifacts/SHA256SUMS
+          if-no-files-found: error
+
+  macos:
+    name: macos-${{ matrix.arch }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+            macos-arch: arm64
+            rust-target: aarch64-apple-darwin
+          - arch: x64
+            os: macos-15-intel
+            macos-arch: x86_64
+            rust-target: x86_64-apple-darwin
+    timeout-minutes: 120
+    environment: qt-production-release
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
+      OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
+      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
+      OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: ${{ matrix.rust-target }}
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          target: desktop
+          arch: clang_64
+          modules: qtmultimedia qtshadertools
+          cache: true
+          cache-key-prefix: qt-target-macos-${{ matrix.arch }}
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: ./.github/actions/rust-build-cache
+        with:
+          shared-key: qt-ci-macos-${{ matrix.arch }}
+          workspaces: |
+            native/opennow-core -> target
+            native/opennow-streamer -> target
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
+
+      - name: Cache Qt C++ compilation
+        if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
+        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        with:
+          key: qt-ci-macos-${{ matrix.arch }}
+          restore-keys: qt-ci-macos-${{ matrix.arch }}
+          max-size: 1G
+          evict-old-files: job
+          verbose: 1
+
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: ${{ matrix.macos-arch }}
+          parallel: 3
+
+      - name: Test macOS native and signing contracts
+        shell: bash
+        run: |
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked \
+            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
+
+      - name: Configure and build Qt native release
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
+        run: |
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
+            -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
+          cmake --build build/opennow-qt-release --parallel 3
+
+      - name: Test Qt shell and embedded runtime offscreen
+        shell: bash
+        run: |
+          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel ${{ matrix.arch == 'x64' && 2 || 3 }} --no-tests=error -LE interactive-desktop \
+            -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
+
+      # GitHub's Intel runner intermittently drops Apple's HTTP/3 ticket lookups.
+      # Force HTTPS over TCP only on this disposable runner; retain ticket validation.
+      # https://github.com/actions/runner-images/issues/14924
+      - name: Use reliable notarization transport on Intel runners
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          printf '%s\n' 'block return out quick proto udp from any to any port 443' | sudo pfctl -f -
+          sudo pfctl -E
+
+      - name: Sign and notarize deployed macOS app and final packages
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          OPENNOW_MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.OPENNOW_MACOS_DEVELOPER_ID_P12_BASE64 }}
+          OPENNOW_MACOS_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.OPENNOW_MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          OPENNOW_MACOS_SIGN_IDENTITY: ${{ secrets.OPENNOW_MACOS_SIGN_IDENTITY }}
+          OPENNOW_APPLE_API_KEY_BASE64: ${{ secrets.OPENNOW_APPLE_API_KEY_BASE64 }}
+          OPENNOW_APPLE_API_KEY_ID: ${{ secrets.OPENNOW_APPLE_API_KEY_ID }}
+          OPENNOW_APPLE_API_ISSUER_ID: ${{ secrets.OPENNOW_APPLE_API_ISSUER_ID }}
+        run: |
+          python3 opennow-qt/packaging/macos_release.py \
+            --build build/opennow-qt-release --output build/release-artifacts --version "$RELEASE_VERSION" \
+            --arch "$OPENNOW_PACKAGE_ARCH"
+
+      - name: Test relocated bundle without development libraries
+        shell: bash
+        run: |
+          packages=(build/release-artifacts/OpenNOW-Qt-*-Darwin-"$OPENNOW_PACKAGE_ARCH".zip)
+          [[ ${#packages[@]} -eq 1 && -f "${packages[0]}" ]]
+          ditto -x -k "${packages[0]}" "$RUNNER_TEMP/zip-relocated"
+          zip_app=$(find "$RUNNER_TEMP/zip-relocated" -name OpenNOW.app -type d -print -quit)
+          [[ -n "$zip_app" ]]
+          dmgs=(build/release-artifacts/OpenNOW-Qt-*-Darwin-"$OPENNOW_PACKAGE_ARCH".dmg)
+          [[ ${#dmgs[@]} -eq 1 && -f "${dmgs[0]}" ]]
+          hdiutil verify "${dmgs[0]}"
+          mount="$RUNNER_TEMP/opennow-dmg"
+          mkdir -p "$mount" "$RUNNER_TEMP/dmg-relocated"
+          hdiutil attach "${dmgs[0]}" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          test -d "$mount/OpenNOW.app"
+          ditto "$mount/OpenNOW.app" "$RUNNER_TEMP/dmg-relocated/OpenNOW.app"
+          hdiutil detach "$mount"
+          trap - EXIT
+          for app in "$zip_app" "$RUNNER_TEMP/dmg-relocated/OpenNOW.app"; do
+            /usr/bin/codesign --verify --deep --strict "$app"
+            [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist") == io.github.opencloudgaming.OpenNOW ]]
+            identity=$(/usr/bin/codesign --display --verbose=4 "$app" 2>&1)
+            printf '%s\n' "$identity" | grep -Fx 'Identifier=io.github.opencloudgaming.OpenNOW'
+            printf '%s\n' "$identity" | grep -F 'Authority=Developer ID Application:'
+            PYTHONPATH=opennow-qt/packaging python3 -c \
+              'import sys; from macos_release import run; run("xcrun", "stapler", "validate", sys.argv[1])' "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            bin="$app/Contents/MacOS"
+            for executable in OpenNOW opennow-core opennow-acceptance-verify opennow-update-helper opennow-streamer; do
+              test -x "$bin/$executable"
+              lipo "$bin/$executable" -verify_arch "$OPENNOW_MACOS_ARCH"
+            done
+            test -x "$app/Contents/Helpers/opennow-awdl-helper"
+            lipo "$app/Contents/Helpers/opennow-awdl-helper" -verify_arch "$OPENNOW_MACOS_ARCH"
+            /usr/bin/codesign --verify --strict "$app/Contents/Helpers/opennow-awdl-helper"
+            /usr/bin/codesign --display --verbose=4 "$app/Contents/Helpers/opennow-awdl-helper" 2>&1 \
+              | grep -Fx 'Identifier=io.github.opencloudgaming.OpenNOW.awdl-helper'
+            plutil -lint "$app/Contents/Resources/opennow-awdl.plist"
+            test -f "$bin/libopennow_streamer_ffi.dylib"
+            lipo "$bin/libopennow_streamer_ffi.dylib" -verify_arch "$OPENNOW_MACOS_ARCH"
+            otool -D "$bin/libopennow_streamer_ffi.dylib" \
+              | grep -Fx '@rpath/libopennow_streamer_ffi.dylib'
+            test -f "$app/Contents/Resources/licenses/THIRD_PARTY_NOTICES"
+            test -f "$app/Contents/PlugIns/imageformats/libqsvg.dylib"
+            restore() {
+              for path in "$PWD/build/opennow-qt-release" "$QT_ROOT_DIR" "$RUNNER_TEMP/SDL-install"; do
+                if [[ -d "$path.unavailable" ]]; then mv "$path.unavailable" "$path"; fi
+              done
+            }
+            trap restore EXIT
+            mv build/opennow-qt-release build/opennow-qt-release.unavailable
+            mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.unavailable"
+            mv "$RUNNER_TEMP/SDL-install" "$RUNNER_TEMP/SDL-install.unavailable"
+            unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
+            unset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+            "$bin/opennow-acceptance-verify" --help
+            python3 - "$bin" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import select
+          import subprocess
+          import sys
+          import tempfile
+
+          bin_dir = Path(sys.argv[1])
+          for name in ("OpenNOW", "opennow-core", "opennow-acceptance-verify",
+                       "opennow-update-helper", "opennow-streamer", "libopennow_streamer_ffi.dylib",
+                       "../Helpers/opennow-awdl-helper"):
+              dependencies = subprocess.check_output(["otool", "-L", bin_dir / name], text=True)
+              for line in dependencies.splitlines()[1:]:
+                  dependency = line.strip().split(" (", 1)[0]
+                  if name == "../Helpers/opennow-awdl-helper":
+                      assert dependency.startswith(("/System/Library/", "/usr/lib/")), (name, dependency)
+                  assert not dependency.startswith("/") or dependency.startswith(
+                      ("/System/Library/", "/usr/lib/")), (name, dependency)
+          probe = subprocess.run(
+              [bin_dir / "opennow-streamer"],
+              input='{"id":"package-probe","type":"hello","protocolVersion":8}\n'
+                    '{"id":"package-shutdown","type":"shutdown"}\n',
+              text=True, capture_output=True, check=True, timeout=30)
+          messages = [json.loads(line) for line in probe.stdout.splitlines()]
+          ready = next(m for m in messages if m.get("id") == "package-probe")
+          assert ready.get("type") == "ready", ready
+          assert any(b.get("backend") == "videotoolbox" for b in ready["capabilities"]["videoBackends"])
+          with tempfile.TemporaryDirectory() as data_dir:
+              core = subprocess.Popen(
+                  [bin_dir / "opennow-core", "--data-dir", data_dir],
+                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+              try:
+                  core.stdin.write('{"type":"request","id":"package-core","method":"core.hello",'
+                                   '"params":{"protocolVersion":6}}\n')
+                  core.stdin.flush()
+                  assert select.select([core.stdout], [], [], 30)[0], "Core handshake timed out"
+                  response = json.loads(core.stdout.readline())
+                  assert response.get("id") == "package-core" and response.get("ok") is True, response
+                  assert {"catalog.libraryPages.v1", "catalog.metadata.v1", "account.syncObservation.v1", "account.mutations.scoped.v1", "catalog.languages.v1", "queue.servers.v1", "auth.accountPicker.v1", "session.terminalCleanup.v1", "session.allocationSettlement.v1", "catalog.storeLocal.v2", "session.adReportIdentity.v1"}.issubset(response["result"]["capabilities"]), response
+              finally:
+                  core.kill()
+                  core.communicate(timeout=5)
+          subprocess.run(
+              [bin_dir / "OpenNOW", "--smoke-test", "--allow-multiple-instances",
+               "--desktop", "--route", "home", "--reduced-motion"],
+              env={**os.environ, "QT_QPA_PLATFORM": "cocoa"}, check=True, timeout=30)
+          PY
+            restore
+            trap - EXIT
+          done
+      - name: Record macOS artifact checksums
+        shell: bash
+        run: (cd build/release-artifacts && shasum -a 256 -- *.dmg *.zip > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-qt-${{ inputs.version }}-macos-${{ matrix.arch }}-signed
+          path: |
+            build/release-artifacts/*.dmg
             build/release-artifacts/*.zip
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
 
+  flatpak:
+    name: Flatpak ${{ matrix.arch }}
+    needs: preflight
+    if: inputs.version != '1.0.7'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    uses: ./.github/workflows/qt-flatpak.yml
+    with:
+      arch: ${{ matrix.arch }}
+      version: ${{ inputs.version }}
+      update_public_key: ${{ inputs.update_public_key }}
+
   inventory:
     name: isolated-update-signing-and-inventory
-    runs-on: [self-hosted, opennow-release-signer]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: qt-update-signing
-    needs: [preflight, linux, windows]
+    needs: [preflight, linux, windows, macos, flatpak]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success' &&
+      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
+       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
+    timeout-minutes: 30
     steps:
+      - name: Verify signing tools
+        run: |
+          python3 -c 'import sys; assert sys.version_info >= (3, 11)'
+          openssl version | grep -E '^OpenSSL 3\.'
+          command -v jq sha256sum >/dev/null
       - uses: actions/download-artifact@v4
         with:
           pattern: opennow-qt-${{ inputs.version }}-*
@@ -468,6 +841,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+          WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
           UPDATE_PRIVATE_KEY: ${{ secrets.OPENNOW_UPDATE_ED25519_PRIVATE_KEY }}
         run: |
@@ -476,14 +850,23 @@ jobs:
             echo "Candidate contains a symbolic link" >&2
             exit 1
           fi
-          [[ $(find candidate -type f -name '*.msi' | wc -l) -eq 2 ]]
-          [[ $(find candidate -type f -name '*.dmg' | wc -l) -eq 0 ]]
-          [[ $(find candidate -type f -name '*.AppImage' | wc -l) -eq 2 ]]
-          [[ $(find candidate -type f -name '*.deb' | wc -l) -eq 2 ]]
-          [[ $(find candidate -type f -name '*.zip' | wc -l) -eq 2 ]]
-          assets=$(find candidate -type f \( -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' \
-            -o -name '*.deb' -o -name '*.zip' \) | wc -l)
-          [[ "$assets" -eq 8 ]]
+          expected=$(for arch in x64 arm64; do
+            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
+              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            fi
+            printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
+              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+            printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
+              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+          done)
+          actual=$(find candidate -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)
+          [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]
+          assets=$(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
+            -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
+          [[ "$assets" -eq $(printf '%s\n' "$expected" | wc -l) ]]
 
           signing_dir=$(mktemp -d "$RUNNER_TEMP/opennow-update-signing.XXXXXX")
           trap 'rm -rf "$signing_dir"' EXIT
@@ -519,8 +902,8 @@ jobs:
               '{schemaVersion:1,version:$version,asset:$asset,size:$size,sha256:$sha256,signature:$signature}' \
               > "$temporary"
             mv "$temporary" "$manifest"
-          done < <(find candidate -type f \( -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' \
-            -o -name '*.deb' -o -name '*.zip' \) -print0)
+          done < <(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
+            -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) -print0)
 
           manifests=$(find candidate -type f -name '*.manifest.json' | wc -l)
           [[ "$manifests" -eq "$assets" ]]
@@ -529,6 +912,7 @@ jobs:
             echo "OpenNOW Qt release candidate"
             echo "version=$RELEASE_VERSION"
             echo "sourceCommit=$SOURCE_SHA"
+            echo "windowsSigningMode=$WINDOWS_SIGNING_MODE"
             find candidate -type f -print0 | sort -z | xargs -0 sha256sum
           } > "$inventory"
           mv "$inventory" candidate/RELEASE-CANDIDATE-INVENTORY.txt

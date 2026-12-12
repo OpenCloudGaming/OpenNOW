@@ -1,11 +1,11 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor as IoCursor;
-#[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "windows")]
 use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -19,16 +19,16 @@ use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{Texture, WindowCanvas};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::linux_frame_pacing::{FrameSelectionPolicy, LinuxFramePacer};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::linux_xinput::LinuxXInputController;
 use crate::media::{CapturedInput, CapturedInputQueue, MediaStreamConfig, StreamShortcutBindings};
 use crate::native_surface::NativeSurface;
 #[cfg(target_os = "windows")]
 use crate::windows_raw_input::WindowsRawInputController;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use opennow_streamer_platform_linux::DecodedVideoFrame as LinuxDecodedVideoFrame;
 #[cfg(target_os = "windows")]
 use opennow_streamer_platform_windows::{
@@ -122,7 +122,7 @@ fn open_audio_playback(
         })
         .map_err(|error| format!("native audio output creation failed: {error}"))
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const LINUX_VIDEO_QUEUE_CAPACITY: usize = 6;
 
 #[derive(Debug)]
@@ -132,7 +132,7 @@ pub(crate) struct DecodedVideoFrame {
     pub(crate) rgb: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug)]
 struct QueuedLinuxVideoFrame {
     frame: LinuxDecodedVideoFrame,
@@ -142,9 +142,12 @@ struct QueuedLinuxVideoFrame {
 #[derive(Debug)]
 pub(crate) struct OutputBuffers {
     video: Mutex<Option<DecodedVideoFrame>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_video: Mutex<VecDeque<QueuedLinuxVideoFrame>>,
     audio: Mutex<AudioPlayoutBuffer>,
+    #[cfg(test)]
+    pub(crate) audio_push_barrier: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
+    pub(crate) audio_muted: Arc<AtomicBool>,
     captured_input: Arc<CapturedInputQueue>,
     microphone: Mutex<Option<std::sync::Weak<crate::microphone::MicrophoneShared>>>,
     microphone_clock: Mutex<Instant>,
@@ -243,11 +246,14 @@ impl OutputBuffers {
     pub(crate) fn with_captured_input(captured_input: Arc<CapturedInputQueue>) -> Self {
         Self {
             video: Mutex::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_video: Mutex::new(VecDeque::with_capacity(LINUX_VIDEO_QUEUE_CAPACITY)),
             audio: Mutex::new(AudioPlayoutBuffer::new(
                 AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize * MAX_AUDIO_LATENCY_MS / 1_000,
             )),
+            #[cfg(test)]
+            audio_push_barrier: Mutex::new(None),
+            audio_muted: Arc::new(AtomicBool::new(false)),
             captured_input,
             microphone: Mutex::new(None),
             microphone_clock: Mutex::new(Instant::now()),
@@ -310,7 +316,7 @@ impl OutputBuffers {
             .take()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) fn queue_linux_video(&self, frame: LinuxDecodedVideoFrame) -> bool {
         let mut queue = self
             .linux_video
@@ -329,7 +335,7 @@ impl OutputBuffers {
         dropped
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn take_linux_video(&self) -> Option<QueuedLinuxVideoFrame> {
         self.linux_video
             .lock()
@@ -337,7 +343,7 @@ impl OutputBuffers {
             .pop_front()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn take_linux_video_for_presentation(
         &self,
         selection: FrameSelectionPolicy,
@@ -360,7 +366,7 @@ impl OutputBuffers {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn clear_linux_video(&self) {
         self.linux_video
             .lock()
@@ -369,6 +375,18 @@ impl OutputBuffers {
     }
 
     pub(crate) fn push_audio(&self, samples: &[f32]) -> usize {
+        #[cfg(test)]
+        {
+            let barrier = self
+                .audio_push_barrier
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some((arrived, release)) = barrier {
+                arrived.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        }
         self.audio
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -377,7 +395,7 @@ impl OutputBuffers {
 
     pub(crate) fn clear(&self) {
         self.take_video();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.clear_linux_video();
         self.audio
             .lock()
@@ -390,6 +408,9 @@ impl OutputBuffers {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .fill(destination);
+        if self.audio_muted.load(Ordering::Acquire) {
+            destination.fill(0.0);
+        }
     }
 }
 
@@ -437,7 +458,7 @@ impl Drop for HeadlessAudioOutput {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) struct LinuxHardwareOutput {
     // These fields own resources derived from the SDL Wayland/X11 display.
     // Rust drops fields in declaration order, so keep the presenter and
@@ -449,7 +470,9 @@ pub(crate) struct LinuxHardwareOutput {
     raw_input: Option<LinuxXInputController>,
     window: sdl2::video::Window,
     video: sdl2::VideoSubsystem,
-    event_pump: sdl2::EventPump,
+    // SDL allows one EventPump per process; release_event_pump hands it back so a fallback
+    // output can create its own while this one is still alive.
+    event_pump: Option<sdl2::EventPump>,
     audio: AudioDevice<StreamAudioCallback>,
     output: Arc<OutputBuffers>,
     external_renderer: bool,
@@ -462,7 +485,7 @@ pub(crate) struct LinuxHardwareOutput {
     _sdl: sdl2::Sdl,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl LinuxHardwareOutput {
     fn initialize(
         output: Arc<OutputBuffers>,
@@ -541,10 +564,14 @@ impl LinuxHardwareOutput {
             None
         };
         let external_relative_motion = raw_input.is_some();
+        // The XInput2 thread also delivers buttons and the wheel, but only while relative mouse
+        // mode is on (see SdlInputCapture::external_mouse_buttons_active). If it failed to
+        // start, SDL keeps every event.
+        let external_mouse_buttons = raw_input.is_some();
         let mut input_capture = SdlInputCapture::new(
             capture_input,
             external_relative_motion,
-            false,
+            external_mouse_buttons,
             stream.shortcuts,
         );
         input_capture.enable_gamepads(&sdl);
@@ -555,7 +582,7 @@ impl LinuxHardwareOutput {
             raw_input,
             window,
             video,
-            event_pump,
+            event_pump: Some(event_pump),
             audio,
             output,
             external_renderer,
@@ -596,6 +623,10 @@ impl LinuxHardwareOutput {
                 .set_input_paused(false, &self._sdl, &mut self.window);
             self.audio.resume();
         }
+    }
+
+    fn release_event_pump(&mut self) {
+        self.event_pump = None;
     }
 
     fn stop(&mut self) {
@@ -707,7 +738,12 @@ impl LinuxHardwareOutput {
         {
             surface.refresh_ordering()?;
         }
-        for event in self.event_pump.poll_iter().collect::<Vec<_>>() {
+        let events = self
+            .event_pump
+            .as_mut()
+            .map(|pump| pump.poll_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for event in events {
             if matches!(event, sdl2::event::Event::Quit { .. }) {
                 self.input_capture.release(&self._sdl, &mut self.window);
                 if let Ok(surface) = self.native_surface.as_mut() {
@@ -731,7 +767,8 @@ impl LinuxHardwareOutput {
             raw_input.set_enabled(
                 self.visible
                     && self.input_capture.focused
-                    && self.input_capture.relative_mouse_enabled(),
+                    && self.input_capture.relative_mouse_enabled()
+                    && self.input_capture.pressed_buttons.is_empty(),
             );
         }
         // NVST input must not sit behind Vulkan presentation. FIFO acquire can
@@ -820,14 +857,14 @@ impl LinuxHardwareOutput {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Drop for LinuxHardwareOutput {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn create_linux_presenter(
     window: &sdl2::video::Window,
     width: u32,
@@ -882,7 +919,7 @@ fn create_linux_presenter(
     .map_err(|error| error.to_string())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn configure_linux_sdl_video_driver() {
     let native_wayland = std::env::var("OPENNOW_LINUX_NATIVE_WAYLAND")
         .ok()
@@ -907,7 +944,7 @@ fn configure_linux_sdl_video_driver() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn linux_display_refresh_hz(
     video: &sdl2::VideoSubsystem,
     window: &sdl2::video::Window,
@@ -1001,6 +1038,32 @@ impl SdlInputCapture {
             last_gamepad_keepalive: Instant::now(),
             shortcuts,
         }
+    }
+
+    /// Whether the Linux XInput2 thread is capturing right now. It only runs in relative mouse
+    /// mode, and not while SDL still owns a press: the click that switched to relative mode is
+    /// forwarded by SDL, so the thread stays out until that button is released and each event
+    /// has exactly one owner. See the `set_enabled` calls that use `pressed_buttons`.
+    fn raw_thread_capturing(&self) -> bool {
+        self.relative_mouse && self.pressed_buttons.is_empty()
+    }
+
+    /// Whether an external raw-input thread currently owns mouse buttons and the wheel, so SDL
+    /// must not report them too. The Windows raw input controller always does. The Linux
+    /// XInput2 thread only captures in relative mouse mode (see `raw_thread_capturing`), so SDL
+    /// keeps ownership in absolute mode and whenever that thread did not start.
+    fn external_mouse_buttons_active(&self) -> bool {
+        self.external_mouse_buttons
+            && (!cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || self.raw_thread_capturing())
+    }
+
+    /// Same ownership rule for relative motion.
+    fn external_relative_motion_active(&self) -> bool {
+        self.relative_mouse
+            && self.external_relative_motion
+            && (!cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || self.raw_thread_capturing())
     }
 
     pub(crate) fn enable_gamepads(&mut self, sdl: &sdl2::Sdl) {
@@ -1246,7 +1309,7 @@ impl SdlInputCapture {
                     });
                 }
             }
-            Event::MouseMotion { .. } if self.relative_mouse && self.external_relative_motion => {}
+            Event::MouseMotion { .. } if self.external_relative_motion_active() => {}
             Event::MouseMotion { xrel, yrel, .. } if self.relative_mouse => {
                 push_mouse_motion(&mut self.captured, xrel, yrel);
             }
@@ -1264,10 +1327,14 @@ impl SdlInputCapture {
                 // A button event proves this window owns foreground input even
                 // if SDL delivered FocusGained later in the same pump batch.
                 self.focused = true;
+                // Decide ownership before this click can switch to relative mode: the activating
+                // press is forwarded here (the raw thread is not capturing yet and drops it),
+                // and the thread takes over only after the button is released.
+                let raw_owns_buttons = self.external_mouse_buttons_active();
                 if self.cursor_state == RemoteCursorState::Hidden {
                     self.enable_relative_mouse(sdl, window);
                 }
-                if !self.external_mouse_buttons
+                if !raw_owns_buttons
                     && let Some(button) = sdl_mouse_button(mouse_btn)
                     && self.pressed_buttons.insert(button)
                 {
@@ -1278,8 +1345,9 @@ impl SdlInputCapture {
                 }
             }
             Event::MouseButtonUp { mouse_btn, .. } => {
-                if !self.external_mouse_buttons
-                    && let Some(button) = sdl_mouse_button(mouse_btn)
+                // A press SDL reported is always released by SDL, even if the external thread
+                // took ownership while the button was held.
+                if let Some(button) = sdl_mouse_button(mouse_btn)
                     && self.pressed_buttons.remove(&button)
                 {
                     self.captured.push(CapturedInput::MouseButton {
@@ -1290,7 +1358,7 @@ impl SdlInputCapture {
             }
             Event::MouseWheel {
                 x, y, direction, ..
-            } if !self.external_mouse_buttons && (x != 0 || y != 0) => {
+            } if !self.external_mouse_buttons_active() && (x != 0 || y != 0) => {
                 let direction = if direction == sdl2::mouse::MouseWheelDirection::Flipped {
                     -1
                 } else {
@@ -1469,7 +1537,7 @@ impl SdlInputCapture {
         std::mem::take(&mut self.captured)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(any(target_os = "linux", target_os = "freebsd"), target_os = "windows"))]
     pub(crate) const fn relative_mouse_enabled(&self) -> bool {
         self.relative_mouse
     }
@@ -1528,7 +1596,7 @@ pub(crate) struct SoftwareOutput {
     texture: Option<Texture>,
     native_surface: Result<NativeSurface, String>,
     input_capture: SdlInputCapture,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     raw_input: Option<LinuxXInputController>,
     canvas: WindowCanvas,
     texture_size: Option<(u32, u32)>,
@@ -1537,7 +1605,7 @@ pub(crate) struct SoftwareOutput {
     audio: AudioDevice<StreamAudioCallback>,
     output: Arc<OutputBuffers>,
     external_renderer: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     presented_linux_frame: bool,
     visible: bool,
     paused: bool,
@@ -1550,7 +1618,10 @@ impl SoftwareOutput {
         stream: MediaStreamConfig,
         audio_device: &AudioOutputDevice,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
+        if crate::HARDWARE_ONLY {
+            return Err(crate::HARDWARE_ONLY_ERROR.to_owned());
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         configure_linux_sdl_video_driver();
         let sdl = sdl2::init().map_err(|error| format!("SDL initialization failed: {error}"))?;
         let video = sdl
@@ -1566,7 +1637,7 @@ impl SoftwareOutput {
             .resizable()
             .hidden()
             .metal_view();
-        if external_renderer && cfg!(target_os = "linux") {
+        if external_renderer && cfg!(any(target_os = "linux", target_os = "freebsd")) {
             window_builder.allow_highdpi();
         }
         if !external_renderer {
@@ -1599,10 +1670,12 @@ impl SoftwareOutput {
         } else {
             NativeSurface::new(canvas.window())
         };
-        let capture_input = cfg!(any(target_os = "windows", target_os = "linux"))
-            && external_renderer
+        let capture_input = cfg!(any(
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd")
+        )) && external_renderer
             && native_input_capture_enabled();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let raw_input = if capture_input && video.current_video_driver() == "x11" {
             match LinuxXInputController::start(output.captured_input()) {
                 Ok(controller) => Some(controller),
@@ -1616,14 +1689,15 @@ impl SoftwareOutput {
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let external_relative_motion = raw_input.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let external_relative_motion = false;
+        let external_mouse_buttons = external_relative_motion;
         let mut input_capture = SdlInputCapture::new(
             capture_input,
             external_relative_motion,
-            false,
+            external_mouse_buttons,
             stream.shortcuts,
         );
         input_capture.enable_gamepads(&sdl);
@@ -1632,7 +1706,7 @@ impl SoftwareOutput {
             texture: None,
             native_surface,
             input_capture,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             raw_input,
             canvas,
             texture_size: None,
@@ -1641,7 +1715,7 @@ impl SoftwareOutput {
             audio,
             output,
             external_renderer,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             presented_linux_frame: false,
             visible: false,
             paused: false,
@@ -1651,7 +1725,7 @@ impl SoftwareOutput {
 
     fn start(&mut self, surface: Option<&RenderSurface>) -> Result<(), String> {
         self.paused = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             self.presented_linux_frame = false;
         }
@@ -1668,7 +1742,7 @@ impl SoftwareOutput {
         if paused {
             self.input_capture
                 .set_input_paused(true, &self._sdl, self.canvas.window_mut());
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if let Some(raw_input) = self.raw_input.as_ref() {
                 raw_input.set_enabled(false);
             }
@@ -1684,7 +1758,7 @@ impl SoftwareOutput {
     fn stop(&mut self) {
         self.input_capture
             .release(&self._sdl, self.canvas.window_mut());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(raw_input) = self.raw_input.as_ref() {
             raw_input.set_enabled(false);
         }
@@ -1702,7 +1776,7 @@ impl SoftwareOutput {
         self.texture = None;
         self.texture_size = None;
         self.texture_format = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             self.presented_linux_frame = false;
         }
@@ -1710,7 +1784,7 @@ impl SoftwareOutput {
 
     fn update_surface(&mut self, surface: &RenderSurface) -> Result<(), String> {
         let Some(rect) = surface.rect.filter(|_| surface.visible) else {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if let Some(raw_input) = self.raw_input.as_ref() {
                 raw_input.set_enabled(false);
             }
@@ -1783,28 +1857,29 @@ impl SoftwareOutput {
                 event,
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(raw_input) = self.raw_input.as_ref() {
             raw_input.set_enabled(
                 self.visible
                     && self.input_capture.focused
-                    && self.input_capture.relative_mouse_enabled(),
+                    && self.input_capture.relative_mouse_enabled()
+                    && self.input_capture.pressed_buttons.is_empty(),
             );
         }
         if self.paused || !self.visible {
             self.output.take_video();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             self.output.clear_linux_video();
             return Ok(false);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(frame) = self.output.take_linux_video() {
             return self.present_linux_frame(frame.frame);
         }
         let Some(frame) = self.output.take_video() else {
             return Ok(false);
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             self.presented_linux_frame = false;
         }
@@ -1833,7 +1908,7 @@ impl SoftwareOutput {
         Ok(true)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn present_linux_frame(&mut self, frame: LinuxDecodedVideoFrame) -> Result<bool, String> {
         use opennow_streamer_platform_linux::PixelFormat;
 
@@ -1897,7 +1972,7 @@ impl SoftwareOutput {
     }
 
     fn backend_label(&self) -> &'static str {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if self.presented_linux_frame {
             return "Linux decoder/SDL NV12";
         }
@@ -2301,7 +2376,7 @@ pub(crate) enum ActiveOutput {
     Software(Box<SoftwareOutput>),
     #[cfg(target_os = "windows")]
     Windows(Box<WindowsOutput>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     LinuxHardware(Box<LinuxHardwareOutput>),
     #[cfg(target_os = "macos")]
     Mac(Box<crate::macos_backend::MacOutput>),
@@ -2318,9 +2393,18 @@ impl ActiveOutput {
         matches!(self, Self::Mac(_))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) fn is_linux_hardware(&self) -> bool {
         matches!(self, Self::LinuxHardware(_))
+    }
+
+    /// Gives back the SDL event pump of an output that is about to be replaced. SDL allows only
+    /// one per process, so a replacement created while this output is alive could not get its own.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn release_event_pump(&mut self) {
+        if let Self::LinuxHardware(output) = self {
+            output.release_event_pump();
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -2341,9 +2425,13 @@ impl ActiveOutput {
         } = config;
         #[cfg(target_os = "macos")]
         if use_hardware {
-            return crate::macos_backend::MacOutput::initialize(stream, audio_device)
-                .map(Box::new)
-                .map(Self::Mac);
+            return crate::macos_backend::MacOutput::initialize(
+                stream,
+                audio_device,
+                Arc::clone(&output.audio_muted),
+            )
+            .map(Box::new)
+            .map(Self::Mac);
         }
         #[cfg(target_os = "windows")]
         if use_hardware || stream.codec != crate::media::MediaVideoCodec::H264 {
@@ -2359,7 +2447,7 @@ impl ActiveOutput {
                 .map(Box::new)
                 .map(Self::Windows);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if use_linux_hardware {
             return LinuxHardwareOutput::initialize(output, stream, audio_device)
                 .map(Box::new)
@@ -2377,7 +2465,7 @@ impl ActiveOutput {
             Self::Software(output) => output.start(surface),
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.start(surface),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.start(surface),
             #[cfg(target_os = "macos")]
             Self::Mac(output) => output.start(surface),
@@ -2392,7 +2480,7 @@ impl ActiveOutput {
             }
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.set_paused(paused),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => {
                 output.set_paused(paused);
                 Ok(())
@@ -2407,7 +2495,7 @@ impl ActiveOutput {
             Self::Software(output) => output.stop(),
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.stop(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.stop(),
             #[cfg(target_os = "macos")]
             Self::Mac(output) => output.stop(),
@@ -2419,7 +2507,7 @@ impl ActiveOutput {
             Self::Software(output) => output.update_surface(surface),
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.update_surface(surface),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.update_surface(surface),
             #[cfg(target_os = "macos")]
             Self::Mac(output) => output.update_surface(surface),
@@ -2438,7 +2526,7 @@ impl ActiveOutput {
             }
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.pump(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.pump().map(|presented| {
                 if presented {
                     OutputEvent::Presented("Linux decoder/Vulkan")
@@ -2456,7 +2544,7 @@ impl ActiveOutput {
             Self::Software(output) => output.take_captured_input(),
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.take_captured_input(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.take_captured_input(),
             #[cfg(target_os = "macos")]
             Self::Mac(output) => output.take_captured_input(),
@@ -2468,7 +2556,7 @@ impl ActiveOutput {
             Self::Software(output) => output.update_cursor(bytes),
             #[cfg(target_os = "windows")]
             Self::Windows(output) => output.update_cursor(bytes),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => output.update_cursor(bytes),
             #[cfg(target_os = "macos")]
             Self::Mac(output) => output.update_cursor(bytes),
@@ -2500,7 +2588,7 @@ impl ActiveOutput {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::LinuxHardware(output) => match control {
                 OutputControl::PointerLock => {
                     output
@@ -2853,6 +2941,7 @@ impl WindowsOutput {
                     // maximum jitter-buffer target without becoming unbounded.
                     audio_queue_capacity: 10,
                 },
+                Arc::clone(&output.audio_muted),
             )
             .map_err(|error| error.to_string())?,
         );
@@ -3117,6 +3206,20 @@ fn aspect_fit(source_width: u32, source_height: u32, width: u32, height: u32) ->
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "hardware-only"
+    ))]
+    #[test]
+    fn hardware_only_rejects_sdl_fallback_before_initialization() {
+        let result = super::SoftwareOutput::initialize(
+            std::sync::Arc::new(super::OutputBuffers::new()),
+            crate::MediaStreamConfig::default(),
+            &opennow_streamer_protocol::AudioOutputDevice::default(),
+        );
+        assert!(result.err().unwrap().contains("hardware-only"));
+    }
+
     use super::*;
 
     #[test]
@@ -3194,12 +3297,37 @@ mod tests {
     }
 
     #[test]
+    fn playback_mute_drains_queued_audio_and_resumes_without_replay() {
+        let output = Arc::new(OutputBuffers::new());
+        let mut callback = StreamAudioCallback {
+            output: Arc::clone(&output),
+        };
+        let mut samples = [1.0; 4];
+        output.push_audio(&[0.25, -0.25, 0.5, -0.5]);
+        output.audio_muted.store(true, Ordering::Release);
+        callback.callback(&mut samples);
+        assert_eq!(samples, [0.0; 4]);
+        assert!(!output.audio_samples_pending());
+        output.clear();
+        assert!(output.audio_muted.load(Ordering::Acquire));
+        output.push_audio(&[0.75, -0.75]);
+        callback.callback(&mut samples);
+        assert_eq!(samples, [0.0; 4]);
+        output.audio_muted.store(false, Ordering::Release);
+        output.push_audio(&[0.125, -0.125]);
+        callback.callback(&mut samples);
+        assert_eq!(samples, [0.125, -0.125, 0.0, 0.0]);
+    }
+
+    #[test]
     fn audio_buffer_drops_oldest_samples() {
         let output = OutputBuffers {
             video: Mutex::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_video: Mutex::new(VecDeque::with_capacity(LINUX_VIDEO_QUEUE_CAPACITY)),
             audio: Mutex::new(AudioPlayoutBuffer::new(4)),
+            audio_push_barrier: Mutex::new(None),
+            audio_muted: Arc::new(AtomicBool::new(false)),
             captured_input: Arc::new(CapturedInputQueue::default()),
             microphone: Mutex::new(None),
             microphone_clock: Mutex::new(Instant::now()),
@@ -3227,7 +3355,7 @@ mod tests {
         assert_eq!(output.take_video().expect("frame").width, 2);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn linux_video_queue_smooths_bursts_and_bounds_recovery_latency() {
         use opennow_streamer_platform_linux::StreamFormat;
@@ -3385,6 +3513,36 @@ mod tests {
         assert!(!capture.focused);
         assert!(!capture.relative_mouse);
         assert_eq!(capture.cursor_state, RemoteCursorState::Unknown);
+    }
+
+    #[test]
+    fn external_mouse_buttons_follow_the_raw_input_owner() {
+        let mut capture = SdlInputCapture::new(true, true, true, StreamShortcutBindings::default());
+        // Windows raw input always owns buttons; the Linux XInput2 thread only in relative mode.
+        capture.relative_mouse = false;
+        assert_eq!(
+            capture.external_mouse_buttons_active(),
+            !cfg!(any(target_os = "linux", target_os = "freebsd"))
+        );
+        capture.relative_mouse = true;
+        assert!(capture.external_mouse_buttons_active());
+        assert!(capture.external_relative_motion_active());
+        // While SDL owns a press (the click that switched to relative mode) the Linux thread
+        // stays out, so SDL keeps the buttons, the wheel and the motion until it is released.
+        capture.pressed_buttons.insert(1);
+        assert_eq!(
+            capture.external_mouse_buttons_active(),
+            !cfg!(any(target_os = "linux", target_os = "freebsd"))
+        );
+        assert_eq!(
+            capture.external_relative_motion_active(),
+            !cfg!(any(target_os = "linux", target_os = "freebsd"))
+        );
+        // Without an external owner SDL keeps the buttons in every mode.
+        let mut capture =
+            SdlInputCapture::new(true, false, false, StreamShortcutBindings::default());
+        capture.relative_mouse = true;
+        assert!(!capture.external_mouse_buttons_active());
     }
 
     #[test]

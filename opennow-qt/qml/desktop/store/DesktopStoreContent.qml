@@ -55,6 +55,7 @@ FocusScope {
     readonly property int catalogCount: Number(ShellStore.storeTotalCount || (root.storeGames || []).length)
     readonly property string catalogState: ShellStore.storeState
     readonly property string catalogError: ShellStore.storeError
+    readonly property bool waitingForStore: ShellStore.storeInitialLoading && root.panelShelves.length === 0
     onSearchTextChanged: storeSearchDelay.restart()
     onActiveGenreChanged: storeSearchDelay.restart()
     onActiveStoreChanged: storeSearchDelay.restart()
@@ -615,24 +616,39 @@ FocusScope {
         }
         onMovementStarted: scrollAnimation.stop()
 
-        DesktopStoreHero {
+        DesktopGameCarousel {
             id: hero
+            objectName: "desktopStoreFeatured"
             x: 24
             y: 18
             width: root.railInnerWidth
-            height: 260
             visible: slides.length > 0
             slides: root.marqueeSlides()
-            selectedAction: root.focusZone === "hero" ? root.focusIndex : -1
+            autoAdvance: AppController.route === "store" && !content.moving
+                && content.contentY < y + height
+            selectedAction: root.focusZone === "hero" && AppController.inputMode !== "pointer" ? root.focusIndex : -1
             onActionPointed: index => root.pointZone("hero", index)
             onPlayRequested: game => root.playRequested(game)
             onDetailsRequested: game => root.gameSelected(game)
         }
 
+        Rectangle {
+            id: heroPlaceholder
+            x: hero.x
+            y: hero.y
+            width: hero.width
+            height: hero.height
+            radius: 16
+            visible: root.waitingForStore && root.isDefaultBrowse() && !hero.visible
+            color: DesktopTokens.raised
+            border.color: DesktopTokens.seam
+            Accessible.ignored: true
+        }
+
         Flow {
             id: chips
             x: 24
-            y: hero.visible ? 292 : 18
+            y: hero.visible || heroPlaceholder.visible ? hero.y + hero.height + 14 : 18
             width: root.railInnerWidth
             spacing: 8
 
@@ -655,7 +671,7 @@ FocusScope {
 
             DesktopStoreChip {
                 id: genreChip
-                text: root.activeGenre === qsTr("All") ? qsTr("Genres") : DesktopTokens.genreLabel(root.activeGenre)
+                text: root.activeGenre === qsTr("All") ? qsTr("Genres") : (ShellStore.catalogGenreLabel(root.activeGenre) || DesktopTokens.genreLabel(root.activeGenre))
                 hasMenu: true
                 selected: root.openMenu === "genre"
                           || (root.focusZone === "chips" && root.focusIndex === root.categories.length)
@@ -730,11 +746,23 @@ FocusScope {
             y: storeStatus.y + (storeStatus.visible ? storeStatus.height + 16 : 0)
             width: root.railInnerWidth
             spacing: 16
+            DesktopStoreShelf {
+                objectName: "storeLoadingSkeleton"
+                width: parent.width
+                title: qsTr("Loading the store…")
+                showSeeAll: false
+                placeholderCount: root.waitingForStore ? root.railCount : 0
+            }
             Repeater {
                 id: shelfRepeater
-                model: root.shelfModels
+                // Replacing a JS-array model recreates every row, including its
+                // cards and in-flight request. Keep rows alive while their data
+                // updates; category changes still invalidate the shelf owner.
+                model: root.shelfModels.length
                 delegate: DesktopStoreShelf {
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: root.shelfModels[index]
+                        || ({zone:"",title:"",games:[],panel:false,seeAll:false})
                     objectName: "storeShelf-" + modelData.zone
                     width: shelvesColumn.width
                     title: modelData.title
@@ -830,7 +858,7 @@ FocusScope {
                         x: DesktopTokens.px(storeLogo.visible ? 39 : 9)
                         width: parent.width - x - DesktopTokens.px(14)
                         anchors.verticalCenter: parent.verticalCenter
-                        text: root.presentedMenu === "category" ? root.categoryLabel(menuButton.modelData) : root.presentedMenu === "store" ? DesktopTokens.storeLabel(menuButton.modelData) : DesktopTokens.genreLabel(menuButton.modelData)
+                        text: root.presentedMenu === "category" ? root.categoryLabel(menuButton.modelData) : root.presentedMenu === "store" ? DesktopTokens.storeLabel(menuButton.modelData) : (ShellStore.catalogGenreLabel(menuButton.modelData) || DesktopTokens.genreLabel(menuButton.modelData))
                         color: DesktopTokens.text
                         font.family: Theme.bodyFont
                         font.pixelSize: DesktopTokens.monoSize
@@ -855,7 +883,7 @@ FocusScope {
         anchors.centerIn: parent
         width: Math.min(root.width - 48, 600)
         spacing: 9
-        visible: root.panelShelves.length === 0 && root.newGames.length === 0 && root.popularGames.length === 0
+        visible: !root.waitingForStore && root.panelShelves.length === 0 && root.newGames.length === 0 && root.popularGames.length === 0
         z: 200
 
         Text {

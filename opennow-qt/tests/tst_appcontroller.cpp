@@ -4,7 +4,10 @@
 #include <QClipboard>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QtTest>
 
 class AppControllerTest final : public QObject
@@ -12,6 +15,124 @@ class AppControllerTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void streamScreenshotSavesOnlyTheProvidedFrame()
+    {
+        QTemporaryDir pictures;
+        QVERIFY(pictures.isValid());
+        const auto previousPictures = qgetenv("OPENNOW_PICTURES_DIR");
+        const auto restore = qScopeGuard([&] {
+            if (previousPictures.isNull()) qunsetenv("OPENNOW_PICTURES_DIR");
+            else qputenv("OPENNOW_PICTURES_DIR", previousPictures);
+        });
+        qputenv("OPENNOW_PICTURES_DIR", pictures.path().toUtf8());
+        AppController controller;
+        QSignalSpy saved(&controller, &AppController::streamScreenshotSaved);
+        QVERIFY(!controller.captureStreamScreenshot(QStringLiteral("Fixture")));
+        int captures = 0;
+        controller.setScreenshotCapture([&] { ++captures; return true; });
+        QVERIFY(controller.captureStreamScreenshot(QStringLiteral("../Fixture")));
+        QVERIFY(!controller.captureStreamScreenshot(QStringLiteral("Other")));
+        QCOMPARE(captures, 1);
+        QImage image(64, 32, QImage::Format_RGBA8888);
+        image.fill(Qt::green);
+        controller.saveStreamScreenshot(image);
+        QVERIFY(!controller.captureStreamScreenshot(QStringLiteral("Other")));
+        QTRY_COMPARE(saved.count(), 1);
+        const auto path = saved.at(0).at(0).toString();
+        QVERIFY(!path.isEmpty());
+        QCOMPARE(QFileInfo(path).absolutePath(),
+            pictures.path() + QStringLiteral("/OpenNOW/Screenshots"));
+        QCOMPARE(QImage(path).convertToFormat(QImage::Format_RGBA8888), image);
+        QVERIFY(controller.captureStreamScreenshot(QStringLiteral("Fixture")));
+        controller.saveStreamScreenshot(image);
+        QTRY_COMPARE(saved.count(), 2);
+        QVERIFY(saved.at(1).at(0).toString() != path);
+        QVERIFY(controller.captureStreamScreenshot(QStringLiteral("Fixture")));
+        controller.saveStreamScreenshot({});
+        QCOMPARE(saved.count(), 3);
+        QVERIFY(saved.at(2).at(0).toString().isEmpty());
+        controller.saveStreamScreenshot(image);
+        QCOMPARE(saved.count(), 3);
+        QFile blocked(pictures.path() + QStringLiteral("/blocked"));
+        QVERIFY(blocked.open(QIODevice::WriteOnly));
+        blocked.close();
+        qputenv("OPENNOW_PICTURES_DIR", blocked.fileName().toUtf8());
+        QVERIFY(controller.captureStreamScreenshot(QStringLiteral("Fixture")));
+        controller.saveStreamScreenshot(image);
+        QTRY_COMPARE(saved.count(), 4);
+        QVERIFY(saved.at(3).at(0).toString().isEmpty());
+        QVERIFY(controller.captureStreamScreenshot(QStringLiteral("Fixture")));
+        controller.saveStreamScreenshot({});
+        QCOMPARE(saved.count(), 5);
+    }
+
+    void sessionReportOverlayPreservesTheRoute()
+    {
+        AppController controller;
+        QVERIFY(controller.showOverlay(QStringLiteral("session-report")));
+        QCOMPARE(controller.overlay(), QStringLiteral("session-report"));
+        QCOMPARE(controller.route(), QStringLiteral("home"));
+        QVERIFY(controller.goBack());
+        QVERIFY(controller.overlay().isEmpty());
+        QCOMPARE(controller.route(), QStringLiteral("home"));
+    }
+
+    void authorizedRestartAnnouncesExitBeforeDelegation()
+    {
+        AppController controller;
+        QStringList events;
+        connect(&controller, &AppController::applicationExitCommitted,
+                &controller, [&] { events.append(QStringLiteral("exit")); });
+        connect(&controller, &AppController::restartRequested,
+                &controller, [&] { events.append(QStringLiteral("restart")); });
+        controller.restartApplication();
+        QCOMPARE(events, QStringList({QStringLiteral("exit"), QStringLiteral("restart")}));
+    }
+
+    void backgroundAttentionDoesNotActivateOrShowWindow()
+    {
+        AppController controller;
+        QWindow window;
+        QSignalSpy activation(&controller, &AppController::activationRequested);
+        controller.requestWindowAttention(nullptr);
+        controller.requestWindowAttention(&window);
+        QVERIFY(!window.isVisible());
+        QVERIFY(!window.isActive());
+        QCOMPARE(activation.count(), 0);
+        QCOMPARE(controller.route(), QStringLiteral("home"));
+    }
+
+    void windowGeometryRestoresOnlyReachablePositions()
+    {
+        const QMargins frame(8, 31, 8, 8);
+        const QRect primary(0, 0, 1536, 824);
+        const QRect secondary(-1920, -200, 1920, 1040);
+        const QList<QRect> screens{primary, secondary};
+
+        const QRect onSecondary(-1700, 120, 1400, 900);
+        QCOMPARE(AppController::restorableWindowGeometry(onSecondary, true, frame, primary, screens),
+                 onSecondary);
+        const QRect spanning(-400, 100, 1400, 700);
+        QCOMPARE(AppController::restorableWindowGeometry(spanning, true, frame, primary, screens),
+                 spanning);
+
+        const auto disconnected = AppController::restorableWindowGeometry(
+            onSecondary, true, frame, primary, {primary});
+        QCOMPARE(disconnected.size(), QSize(1400, 785));
+        QCOMPARE(disconnected.topLeft(), QPoint(60 + frame.left(), frame.top()));
+        QVERIFY(primary.contains(disconnected.marginsAdded(frame)));
+
+        const QRect titleBarAboveScreen(200, -20, 1200, 700);
+        const auto lifted = AppController::restorableWindowGeometry(
+            titleBarAboveScreen, true, frame, primary, screens);
+        QVERIFY(primary.contains(lifted.marginsAdded(frame)));
+        QCOMPARE(lifted.size(), titleBarAboveScreen.size());
+
+        const auto unsaved = AppController::restorableWindowGeometry(
+            QRect(0, 0, 1400, 700), false, frame, primary, screens);
+        QCOMPARE(unsaved, QRect(QPoint(60 + frame.left(), 42 + frame.top()), QSize(1400, 700)));
+    }
+
     void restartIsDelegatedToApplicationLifetimeOwner()
     {
         AppController controller;
@@ -54,6 +175,8 @@ private slots:
     void clipboardReadIsBounded();
     void clipboardWriteIsBounded();
     void screenshotExportIsScoped();
+    void screenshotExportHonorsPicturesOverride();
+    void screenshotExportRefusesUnavailablePicturesRoot();
 };
 
 void AppControllerTest::rejectsUnknownRoutes()
@@ -242,6 +365,12 @@ void AppControllerTest::clipboardWriteIsBounded()
 void AppControllerTest::screenshotExportIsScoped()
 {
     AppController controller;
+    const auto previousPictures = qgetenv("OPENNOW_PICTURES_DIR");
+    const auto restoreEnvironment = qScopeGuard([&] {
+        if (previousPictures.isNull()) qunsetenv("OPENNOW_PICTURES_DIR");
+        else qputenv("OPENNOW_PICTURES_DIR", previousPictures);
+    });
+    qunsetenv("OPENNOW_PICTURES_DIR");
     const auto pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
     QDir directory(pictures);
     QVERIFY(directory.mkpath(QStringLiteral("OpenNOW/Screenshots")));
@@ -257,6 +386,55 @@ void AppControllerTest::screenshotExportIsScoped()
                                          QUrl::fromLocalFile(source).toString()));
     QFile::remove(source);
     QFile::remove(target);
+}
+
+void AppControllerTest::screenshotExportHonorsPicturesOverride()
+{
+    QTemporaryDir overrideRoot;
+    QVERIFY(overrideRoot.isValid());
+    const auto previousPictures = qgetenv("OPENNOW_PICTURES_DIR");
+    const auto restoreEnvironment = qScopeGuard([&] {
+        if (previousPictures.isNull()) qunsetenv("OPENNOW_PICTURES_DIR");
+        else qputenv("OPENNOW_PICTURES_DIR", previousPictures);
+    });
+    qputenv("OPENNOW_PICTURES_DIR", overrideRoot.path().toUtf8());
+
+    AppController controller;
+    QDir root(overrideRoot.path());
+    QVERIFY(root.mkpath(QStringLiteral("OpenNOW/Screenshots")));
+    const auto source = root.filePath(QStringLiteral("OpenNOW/Screenshots/override-test.png"));
+    const auto target = root.filePath(QStringLiteral("OpenNOW/override-export.png"));
+    QFile file(source);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("fixture"), 7);
+    file.close();
+    QVERIFY(controller.copyScreenshotTo(source, QUrl::fromLocalFile(target).toString()));
+    QVERIFY(QFileInfo::exists(target));
+}
+
+void AppControllerTest::screenshotExportRefusesUnavailablePicturesRoot()
+{
+    const auto previousPictures = qgetenv("OPENNOW_PICTURES_DIR");
+    const auto restoreEnvironment = qScopeGuard([&] {
+        if (previousPictures.isNull()) qunsetenv("OPENNOW_PICTURES_DIR");
+        else qputenv("OPENNOW_PICTURES_DIR", previousPictures);
+    });
+    qputenv("OPENNOW_PICTURES_DIR", "");
+    if (!qEnvironmentVariableIsSet("OPENNOW_PICTURES_DIR"))
+        QSKIP("This platform cannot set an empty environment variable in-process");
+
+    AppController controller;
+    QDir root(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation));
+    QVERIFY(root.mkpath(QStringLiteral("OpenNOW/Screenshots")));
+    const auto source = root.filePath(QStringLiteral("OpenNOW/Screenshots/unavailable-test.png"));
+    const auto target = root.filePath(QStringLiteral("OpenNOW/unavailable-export.png"));
+    QFile file(source);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("fixture"), 7);
+    file.close();
+    QVERIFY(!controller.copyScreenshotTo(source, QUrl::fromLocalFile(target).toString()));
+    QVERIFY(!QFileInfo::exists(target));
+    QFile::remove(source);
 }
 
 QTEST_MAIN(AppControllerTest)

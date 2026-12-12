@@ -3,8 +3,13 @@ use std::path::PathBuf;
 use crate::{DecodedVideoFrame, EncodedVideoFrame, Result, StreamFormat, VideoCodec};
 
 #[cfg(feature = "ffmpeg")]
+mod cuda_probe;
+#[cfg(feature = "ffmpeg")]
 mod ffmpeg;
+mod mediacodec;
 mod v4l2;
+pub(crate) use mediacodec::MediaCodecDecoder;
+pub use mediacodec::{MEDIACODEC_MAX_HEIGHT, MEDIACODEC_MAX_WIDTH, probe_mediacodec};
 #[cfg(any(feature = "ffmpeg", test))]
 #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
 mod v4l2_request;
@@ -13,15 +18,21 @@ mod vaapi;
 #[cfg(feature = "ffmpeg")]
 mod vaapi_probe;
 
-pub fn supports_vaapi_ten_bit(codec: VideoCodec) -> bool {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VaapiColorSupport {
+    pub eight_bit_420: bool,
+    pub ten_bit_420: bool,
+}
+
+pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport {
     #[cfg(feature = "ffmpeg")]
     {
-        FfmpegDecoder::supports_vaapi_ten_bit(codec)
+        FfmpegDecoder::supports_vaapi_color(codec)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         let _ = codec;
-        false
+        VaapiColorSupport::default()
     }
 }
 
@@ -29,15 +40,21 @@ pub fn supports_vaapi_ten_bit(codec: VideoCodec) -> bool {
 pub(crate) use ffmpeg::{FfmpegDecoder, FfmpegMode};
 pub(crate) use v4l2::probe_v4l2_devices;
 
-pub(crate) fn probe_v4l2_request() -> std::result::Result<String, String> {
+pub(crate) fn probe_v4l2_request(
+    codec: VideoCodec,
+) -> std::result::Result<(String, Option<[u32; 2]>), String> {
     #[cfg(feature = "ffmpeg")]
     {
-        let device = v4l2_request::probe()?;
-        let decoder = FfmpegDecoder::probe(VideoCodec::H265, FfmpegMode::V4l2Request)?;
-        Ok(format!("{device}; {decoder}"))
+        let device = v4l2_request::probe(codec, 1920, 1080)?;
+        let decoder = FfmpegDecoder::probe(codec, FfmpegMode::V4l2Request)?;
+        Ok((
+            format!("{}; {decoder}", device.detail),
+            device.max_dimensions,
+        ))
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
+        let _ = codec;
         Err("crate was built without the ffmpeg feature".to_owned())
     }
 }
@@ -54,6 +71,9 @@ pub(crate) fn probe_ffmpeg_cuda(codec: VideoCodec) -> std::result::Result<String
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn probe_ffmpeg_software(codec: VideoCodec) -> std::result::Result<String, String> {
+    if cfg!(feature = "hardware-only") {
+        return Err("hardware-only build forbids software video decoding".to_owned());
+    }
     FfmpegDecoder::probe(codec, FfmpegMode::Software)
 }
 
@@ -69,13 +89,26 @@ pub(crate) fn probe_ffmpeg_cuda(_: VideoCodec) -> std::result::Result<String, St
 
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) fn probe_ffmpeg_software(_: VideoCodec) -> std::result::Result<String, String> {
-    Err("crate was built without the ffmpeg feature".to_owned())
+    Err(if cfg!(feature = "hardware-only") {
+        "hardware-only build forbids software video decoding"
+    } else {
+        "crate was built without the ffmpeg feature"
+    }
+    .to_owned())
 }
 
 pub(crate) trait VideoDecoder {
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn decode(&mut self, frame: &EncodedVideoFrame) -> Result<Vec<DecodedVideoFrame>>;
     fn poll(&mut self) -> Result<Vec<DecodedVideoFrame>> {
         Ok(Vec::new())
+    }
+    /// Drop all decoder state so the next keyframe starts clean, without
+    /// reopening the device. Returns false when only a reopen will do.
+    fn reset_in_place(&mut self) -> bool {
+        false
     }
     fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>>;
     fn take_format_change(&mut self) -> Option<StreamFormat>;

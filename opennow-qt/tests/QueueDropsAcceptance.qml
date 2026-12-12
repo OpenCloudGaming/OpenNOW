@@ -5,9 +5,10 @@ QtObject {
     property QtObject runtime: QtObject {
         property bool running: true
         property string lastError: ""
-        signal presentationError(string message)
+        signal presentationError(string message, string errorCode)
         signal responseReceived(var response)
         signal eventReceived(var event)
+        signal sessionTimerReceived(int timerType, double secondsLeft, bool active)
         signal callbacksDropped(int count)
         function start() { return true }
         function send(command) { return true }
@@ -47,7 +48,7 @@ QtObject {
     function run(parent) {
         ShellStore.activeSession = null
         ShellStore.streamer = {status: "stopped"}
-        ShellStore.acceptNativeCapabilities({protocolVersion: 6, supportsVideoDecode: false,
+        ShellStore.acceptNativeCapabilities({protocolVersion: 8, supportsVideoDecode: false,
             videoBackends: [{backend: "v4l2", available: false, reason: "HEVC probe failed",
                 codecs: [{codec: "h265", available: false, reason: "MEDIA_IOC_G_TOPOLOGY failed"}]}]})
         client.state = "ready"

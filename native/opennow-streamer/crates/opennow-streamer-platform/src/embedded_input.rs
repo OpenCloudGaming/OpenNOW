@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{CapturedInput, CapturedInputQueue};
+use crate::{CapturedInput, CapturedInputQueue, MouseSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddedLocalAction {
@@ -15,7 +15,7 @@ pub struct EmbeddedInputCapture {
     queue: Arc<CapturedInputQueue>,
     active: AtomicBool,
     gamepads: Mutex<[Option<u16>; 4]>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     raw: Mutex<Option<crate::linux_xinput::LinuxXInputController>>,
     #[cfg(target_os = "windows")]
     raw: Mutex<Option<crate::windows_raw_input::WindowsRawInputController>>,
@@ -27,7 +27,7 @@ impl EmbeddedInputCapture {
             queue,
             active: AtomicBool::new(false),
             gamepads: Mutex::new([None; 4]),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(any(any(target_os = "linux", target_os = "freebsd"), target_os = "windows"))]
             raw: Mutex::new(None),
         }
     }
@@ -119,7 +119,21 @@ impl EmbeddedInputCapture {
             self.active.store(true, Ordering::Release);
         }
 
-        #[cfg(target_os = "linux")]
+        let raw_relative = self.set_raw_capture(active, relative_mouse, window_handle);
+        #[cfg(target_os = "windows")]
+        let settings = if raw_relative {
+            crate::windows_raw_input::local_mouse_settings()
+        } else {
+            MouseSettings::UNACCELERATED
+        };
+        #[cfg(not(target_os = "windows"))]
+        let settings = MouseSettings::UNACCELERATED;
+        self.queue.set_mouse_settings(settings);
+        raw_relative
+    }
+
+    fn set_raw_capture(&self, active: bool, relative_mouse: bool, window_handle: usize) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let raw_enabled = x11_raw_capture_enabled(active, relative_mouse, window_handle);
             let mut raw = self
@@ -171,9 +185,9 @@ impl EmbeddedInputCapture {
             }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(any(target_os = "linux", target_os = "freebsd"), target_os = "windows")))]
         {
-            let _ = (relative_mouse, window_handle);
+            let _ = (active, relative_mouse, window_handle);
             false
         }
     }
@@ -183,12 +197,16 @@ impl EmbeddedInputCapture {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(any(target_os = "linux", target_os = "freebsd"), test))]
 const fn x11_raw_capture_enabled(active: bool, relative_mouse: bool, x11_window: usize) -> bool {
     raw_capture_enabled(active, relative_mouse) && x11_window != 0
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(
+    any(target_os = "linux", target_os = "freebsd"),
+    target_os = "windows",
+    test
+))]
 const fn raw_capture_enabled(active: bool, relative_mouse: bool) -> bool {
     active && relative_mouse
 }

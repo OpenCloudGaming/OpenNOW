@@ -27,10 +27,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color=false \
             .github/workflows/qt-ci.yml .github/workflows/qt-checks.yml \
-            .github/workflows/qt-build.yml .github/workflows/qt-release-candidate.yml
+            .github/workflows/qt-build.yml .github/workflows/qt-release-candidate.yml \
+            .github/workflows/qt-flatpak.yml .github/workflows/qt-stable-release.yml \
+            .github/workflows/qt-linux-arm64-cross.yml \
+            .github/workflows/qt-sdk-linux-qualification.yml \
+            .github/workflows/qt-sdk-macos-qualification.yml \
+            .github/workflows/qt-sdk-windows-qualification.yml
       - name: Test build and packaging contracts
-        run: python3 -m unittest discover -s opennow-qt/tests -p 'test_*.py'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qt-contracts"
+          "$RUNNER_TEMP/qt-contracts/bin/python" -m pip install -r opennow-qt/packaging/icon-requirements.txt
+          "$RUNNER_TEMP/qt-contracts/bin/python" -m unittest discover -s opennow-qt/tests -p 'test_*.py'
       - name: Validate localization
         run: |
           npm run locales:check
-          node --test scripts/check-translations.test.mjs
+          node --test scripts/check-translations.test.mjs scripts/check-keyboard-layouts.test.mjs

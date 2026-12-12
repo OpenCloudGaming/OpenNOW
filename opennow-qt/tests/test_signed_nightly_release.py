@@ -53,16 +53,34 @@ class SignedNightlyReleaseTest(unittest.TestCase):
     def test_signs_and_verifies_every_exact_package_without_changing_bytes(self):
         self.sign()
         self.verify()
-        self.assertEqual(len(list(self.destination.iterdir())), 20)
-        self.assertEqual(len((self.destination / "SHA256SUMS").read_text().splitlines()), 19)
+        self.assertEqual(len(list(self.destination.iterdir())), 30)
+        self.assertEqual(len((self.destination / "SHA256SUMS").read_text().splitlines()), 29)
+        for arch in ("x64", "arm64"):
+            self.assertIn(f"OpenNOW-Qt-{self.version}-Linux-{arch}.flatpak", self.packages)
+            self.assertTrue((self.destination / f"OpenNOW-Qt-{self.version}-Darwin-{arch}.dmg.manifest.json").is_file())
+        self.assertTrue((self.destination / f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe.manifest.json").is_file())
+        self.assertTrue((self.destination / f"OpenNOW-Qt-{self.version}-Windows-arm64-setup.exe.manifest.json").is_file())
         info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
         self.assertEqual(info["updates"], "signed-manifest")
         self.assertEqual(info["platformSigning"], "unsigned")
+        self.assertFalse(any("Darwin" in asset["name"] and "x64" in asset["name"]
+                             and asset["name"].endswith(".zip") for asset in info["assets"]))
+        for suffix in (".zip", ".zip.manifest.json"):
+            self.assertFalse((self.destination / f"OpenNOW-Qt-{self.version}-Darwin-x64{suffix}").exists())
         for name in self.packages:
             self.assertEqual((self.source / name).read_bytes(), (self.destination / name).read_bytes())
             manifest = json.loads((self.destination / (name + ".manifest.json")).read_text())
             self.assertEqual(manifest["asset"], name)
             self.assertEqual(manifest["version"], self.version)
+
+    def test_documented_signed_nightly_counts_match_the_generated_inventory(self):
+        self.sign()
+        files = list(self.destination.iterdir())
+        manifests = list(self.destination.glob("*.manifest.json"))
+        other = len(files) - len(self.packages) - len(manifests)
+        documentation = (ROOT / "docs/update-signing.md").read_text()
+        self.assertIn(f"| Signed nightly | {len(self.packages)} | {len(manifests)} | {other} | {len(files)} |",
+                      documentation)
 
     def test_mismatched_seed_never_exposes_a_final_inventory(self):
         self.seed = base64.b64encode(os.urandom(32)).decode()
@@ -138,14 +156,16 @@ class SignedNightlyReleaseTest(unittest.TestCase):
 
     def test_preflight_requires_canonical_key_only_for_publication(self):
         script = ROOT / "opennow-qt/packaging/sign_nightly_release.py"
+        pinned = script.with_name("update-public-key.base64").read_text().strip()
         for key, publish, success in (("", "false", True), ("", "true", False),
-                                      (self.public, "true", True), ("invalid", "false", False),
+                                      (pinned, "true", True), (self.public, "true", False),
+                                      (self.public, "false", True), ("invalid", "false", False),
                                       (self.public + "\n", "true", False),
                                       (base64.b64encode(bytes(31)).decode(), "true", False)):
             with self.subTest(key_length=len(key), publish=publish):
                 result = subprocess.run([sys.executable, str(script), "preflight"],
                                         env={**os.environ, "OPENNOW_UPDATE_PUBLIC_KEY": key,
-                                             "PUBLISH_NIGHTLY": publish}, capture_output=True)
+                                             "PUBLISH_RELEASE": publish}, capture_output=True)
                 self.assertEqual(result.returncode == 0, success)
         with self.assertRaises(ValueError):
             decode_key(self.public[:-1])
@@ -176,7 +196,10 @@ class SignedNightlyReleaseTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/qt-ci.yml").read_text()
         signer = workflow.split("  sign-nightly:\n", 1)[1].split("  publish-nightly:\n", 1)[0]
         publisher = workflow.split("  publish-nightly:\n", 1)[1]
-        self.assertIn("runs-on: [self-hosted, opennow-release-signer]", signer)
+        self.assertIn("runs-on: blacksmith-2vcpu-ubuntu-2404", signer)
+        self.assertIn("timeout-minutes: 30", signer)
+        self.assertIn("name: Verify signing tools", signer)
+        self.assertNotIn("actions/cache", signer)
         self.assertIn("environment: qt-update-signing", signer)
         self.assertIn("needs: [preflight, contracts, checks, build]", signer)
         self.assertIn("ref: ${{ github.sha }}", signer)
@@ -189,7 +212,9 @@ class SignedNightlyReleaseTest(unittest.TestCase):
         for forbidden in ("cargo ", "cmake ", "unsigned-release/", "signed-release/"):
             self.assertNotIn("run: " + forbidden, signer)
         self.assertIn("update_public_key: ${{ inputs.public_key }}", workflow)
-        self.assertIn("**Known issue: Alliance Partners are not working correctly in this build.**", publisher)
+        self.assertIn('--title "OpenNOW v$RELEASE_VERSION" --generate-notes', publisher)
+        self.assertNotIn("--notes-file", publisher)
+        self.assertNotIn("nightly-notes.md", publisher)
         preflight = workflow.split("  preflight:\n", 1)[1].split("  contracts:\n", 1)[0]
         self.assertIn("if: github.event_name == 'workflow_dispatch'", preflight)
         outside_signer = workflow.replace(signer, "")

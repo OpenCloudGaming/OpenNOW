@@ -4,7 +4,22 @@ use serde_json::{Map, Value};
 pub mod log;
 pub mod text_input;
 
-pub const PROTOCOL_VERSION: u64 = 6;
+pub const PROTOCOL_VERSION: u64 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordingCutReason {
+    Discontinuity,
+    QueueOverflow,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RecordingCompletion {
+    Complete,
+    Cut { reason: RecordingCutReason },
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayBufferConfig {
@@ -79,6 +94,8 @@ pub struct Command {
     #[serde(default)]
     pub paused: Option<bool>,
     #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub microphone_enabled: Option<bool>,
@@ -88,6 +105,8 @@ pub struct Command {
     pub max_bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub recovery: bool,
     #[serde(default)]
     pub shortcuts: Option<Value>,
     #[serde(default)]
@@ -208,6 +227,23 @@ pub struct Capabilities {
     pub supports_microphone: bool,
     pub supports_owned_nvst_negotiation: bool,
     pub video_backends: Vec<VideoBackendCapability>,
+    /// Per-adapter hardware decode profiles for the current boot. Empty on
+    /// platforms that do not enumerate adapters. LUIDs are not included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub graphics_adapters: Vec<GraphicsAdapterCapability>,
+}
+
+/// One physical GPU and the hardware decode profiles its video device exposed.
+/// `active` is the adapter the embedded runtime is using for this process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicsAdapterCapability {
+    pub name: String,
+    pub active: bool,
+    pub codecs: Vec<String>,
+    pub h265_main10: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,6 +259,12 @@ pub struct VideoBackendCapability {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DecodeDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CodecCapability {
     pub codec: &'static str,
     pub available: bool,
@@ -232,17 +274,57 @@ pub struct CodecCapability {
     pub hdr_color_qualities: Option<Vec<&'static str>>,
     #[serde(rename = "hdrSupported", skip_serializing_if = "Option::is_none")]
     pub hdr_supported: Option<bool>,
+    #[serde(
+        rename = "maxDecodeDimensions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_decode_dimensions: Option<DecodeDimensions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
 
 #[cfg(test)]
+mod graphics_adapter_tests {
+    use super::GraphicsAdapterCapability;
+
+    #[test]
+    fn graphics_adapter_index_serializes_codec_profiles_without_an_empty_reason() {
+        let decoding = GraphicsAdapterCapability {
+            name: "Intel(R) HD Graphics 620".to_owned(),
+            active: false,
+            codecs: vec!["h264".to_owned(), "h265".to_owned()],
+            h265_main10: true,
+            reason: None,
+        };
+        let value = serde_json::to_value(&decoding).unwrap();
+        assert_eq!(value["name"], "Intel(R) HD Graphics 620");
+        assert_eq!(value["active"], false);
+        assert_eq!(value["codecs"], serde_json::json!(["h264", "h265"]));
+        assert_eq!(value["h265Main10"], true);
+        assert!(value.get("reason").is_none());
+
+        let discrete = GraphicsAdapterCapability {
+            name: "NVIDIA GeForce MX110".to_owned(),
+            active: true,
+            codecs: Vec::new(),
+            h265_main10: false,
+            reason: Some("no supported hardware decoder profile".to_owned()),
+        };
+        let value = serde_json::to_value(&discrete).unwrap();
+        assert_eq!(value["codecs"], serde_json::json!([]));
+        assert_eq!(value["h265Main10"], false);
+        assert_eq!(value["reason"], "no supported hardware decoder profile");
+    }
+}
+
+#[cfg(test)]
 mod hdr_profile_tests {
-    use super::CodecCapability;
+    use super::{CodecCapability, DecodeDimensions};
 
     #[test]
     fn exact_hdr_profiles_serialize_independently_of_sdr_formats() {
         let mut codec = CodecCapability {
+            max_decode_dimensions: None,
             codec: "h265",
             available: true,
             color_qualities: Some(vec!["10bit_420", "10bit_444"]),
@@ -267,6 +349,20 @@ mod hdr_profile_tests {
                 .unwrap()
                 .get("hdrColorQualities")
                 .is_none()
+        );
+        assert!(
+            serde_json::to_value(&codec)
+                .unwrap()
+                .get("maxDecodeDimensions")
+                .is_none()
+        );
+        codec.max_decode_dimensions = Some(DecodeDimensions {
+            width: 4096,
+            height: 2304,
+        });
+        assert_eq!(
+            serde_json::to_value(&codec).unwrap()["maxDecodeDimensions"],
+            serde_json::json!({"width":4096,"height":2304})
         );
     }
 }
@@ -295,6 +391,48 @@ pub fn event(kind: &str, fields: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_stop_is_an_explicit_boolean_and_defaults_to_user_stop() {
+        use super::Command;
+        use serde_json::json;
+
+        let stop: Command = serde_json::from_value(json!({"id":"stop", "type":"stop"})).unwrap();
+        assert!(!stop.recovery);
+        let recovery: Command = serde_json::from_value(json!({
+            "id":"stop", "type":"stop", "recovery":true
+        }))
+        .unwrap();
+        assert!(recovery.recovery);
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "id":"stop", "type":"stop", "recovery":"true"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn audio_mute_command_accepts_only_boolean_states() {
+        use super::Command;
+        use serde_json::json;
+
+        for muted in [false, true] {
+            let command: Command = serde_json::from_value(json!({
+                "id": "mute", "type": "setAudioMuted", "muted": muted
+            }))
+            .unwrap();
+            assert_eq!(command.muted, Some(muted));
+        }
+        for muted in [json!("true"), json!(1), json!({}), json!([])] {
+            assert!(
+                serde_json::from_value::<Command>(json!({
+                    "id": "mute", "type": "setAudioMuted", "muted": muted
+                }))
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn replay_settings_are_opt_in_and_bounded_and_commands_are_additive() {
         use super::{Command, ReplayBufferConfig};
@@ -375,6 +513,7 @@ mod tests {
     #[test]
     fn hdr_capabilities_distinguish_unknown_supported_and_unsupported() {
         let mut codec = CodecCapability {
+            max_decode_dimensions: None,
             codec: "h265",
             available: true,
             hdr_color_qualities: None,
@@ -399,6 +538,7 @@ mod tests {
     #[test]
     fn codec_color_profiles_are_additive_and_preserve_explicit_empty_support() {
         let mut codec = CodecCapability {
+            max_decode_dimensions: None,
             hdr_supported: None,
             codec: "h265",
             available: true,

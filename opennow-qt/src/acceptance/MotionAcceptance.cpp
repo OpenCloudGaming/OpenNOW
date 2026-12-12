@@ -79,12 +79,15 @@ void startSettingsMotionAcceptance(QQuickWindow *window, AppController *controll
         if (tick == 20) {
             state->settings = find("desktopSettingsScreen");
             auto *sharing = find("accountActivitySharing");
-            auto *reports = find("accountCrashReports");
-            state->disclosure = find("accountAdvancedDisclosure");
+            auto *reports = find("accountAutomaticBugReports");
             if (!require(state->settings && !state->settings->property("advancedOpen").toBool()
-                         && sharing && sharing->isVisible() && reports && reports->isVisible()
-                         && state->disclosure, "privacy controls hidden behind Advanced")) return;
-            // Only disclosure state is changed; never mutate privacy preferences.
+                         && sharing && sharing->isVisible() && reports && reports->isVisible(),
+                         "privacy controls hidden behind Advanced")) return;
+            state->settings->setProperty("selectedSection", 6);
+        }
+        if (tick == 21) {
+            state->disclosure = find("networkAdvancedDisclosure");
+            if (!require(state->disclosure, "network Advanced disclosure missing")) return;
             state->settings->setProperty("advancedOpen", true);
         }
         if (tick == 30 || tick == 36) state->settings->setProperty("advancedOpen", false);
@@ -365,7 +368,7 @@ void startMotionAcceptance(QQuickWindow *window, AppController *controller,
             controller->navigate(QStringLiteral("stream"));
             run->surface = find("streamSurfaceHost");
         }
-        if (tick >= 39) {
+        if (tick >= 39 && tick <= 72) {
             auto *fallback = find("fallbackOverlayHost");
             if (!require(fallback && fallback->opacity() == 0,
                          "native overlay left a second dimming layer behind")) return;
@@ -378,7 +381,7 @@ void startMotionAcceptance(QQuickWindow *window, AppController *controller,
             if (tick == 53) {
                 if (!require(motion->property("progress").toDouble() == 1, "stream menu failed to reopen")) return;
                 // Invoke the real resume action, including its close completion.
-                if (!require(QMetaObject::invokeMethod(motion->parent(), "runAction", Q_ARG(QVariant, QVariant(0))),
+                if (!require(QMetaObject::invokeMethod(motion->parent(), "runAction", Q_ARG(QVariant, QVariant(QStringLiteral("resume")))),
                              "resume action unavailable")) return;
             }
             if (tick == 62) {
@@ -393,6 +396,30 @@ void startMotionAcceptance(QQuickWindow *window, AppController *controller,
                          "normal mode snapped instead of animating")) return;
             if (!require(!controller->reducedMotion() || !run->sawIntermediate,
                          "reduced motion still animated")) return;
+        }
+        if (tick == 72 || tick == 74) {
+            auto *desktop = find("desktopApp");
+            if (!require(desktop, "desktop missing before resize/surface switch")) return;
+            window->resize(window->width() - 1, window->height());
+            // Queue the coalesced scale update immediately before a console
+            // route destroys DesktopApp, without giving the event loop a turn.
+            desktop->setWidth(desktop->width() - 1);
+            // Also queue focus from sign-in and palette transitions in
+            // this same event turn. Those requests must die with this surface,
+            // without calling methods on its destroyed QML wrapper.
+            controller->navigate(QStringLiteral("sign-in"));
+            controller->navigate(QStringLiteral("home"));
+            desktop->setProperty("commandOpen", true);
+            desktop->setProperty("commandOpen", false);
+            controller->navigate(QStringLiteral("media"));
+            if (!require(!find("desktopApp"), "console route retained the desktop instance")) return;
+        }
+        if (tick == 73 || tick == 75) controller->navigate(QStringLiteral("home"));
+        if (tick == 76) {
+            if (!require(find("desktopApp"), "desktop did not return after surface switches")) return;
+            auto *pageLoader = find("desktopPageLoader");
+            auto *page = pageLoader ? pageLoader->property("item").value<QQuickItem *>() : nullptr;
+            if (!require(page && page->hasActiveFocus(), "recreated desktop did not restore page focus")) return;
             timer->stop();
             QCoreApplication::exit(0);
         }

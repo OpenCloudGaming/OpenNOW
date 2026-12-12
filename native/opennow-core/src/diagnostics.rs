@@ -1,13 +1,63 @@
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod master;
 
 const ENTRY_LIMIT: usize = 1_200;
-const LOG_LIMIT_BYTES: u64 = 1_500_000;
+const ENTRY_SUMMARY_BYTES: usize = 480;
+const ENTRY_LOG_BYTES: usize = 16 * 1024;
+const LOG_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
+
+pub fn stream_endpoint_evidence(session: &Value) -> Value {
+    let number = |value: &Value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+            .filter(|number| *number <= u64::from(u16::MAX))
+    };
+    let connections = session["connectionInfo"].as_array();
+    let descriptors = connections
+        .into_iter()
+        .flatten()
+        .take(16)
+        .map(|connection| {
+            let resource = connection["resourcePath"].as_str().unwrap_or_default();
+            let kind = if resource.is_empty() {
+                "missing"
+            } else if resource.starts_with('/') {
+                "relative"
+            } else {
+                match url::Url::parse(resource)
+                    .ok()
+                    .as_ref()
+                    .map(|url| url.scheme())
+                {
+                    Some("wss") => "wss",
+                    Some("https") => "https",
+                    Some("rtsps") => "rtsps",
+                    Some("rtsp") => "rtsp",
+                    _ => "other",
+                }
+            };
+            json!({"usage":number(&connection["usage"]),
+            "appLevelProtocol":number(&connection["appLevelProtocol"]),
+            "protocol":number(&connection["protocol"]),
+            "port":number(&connection["port"]), "resourceKind":kind,
+            "hasAddress":connection["ip"].as_str().is_some_and(|value| !value.is_empty())})
+        })
+        .collect::<Vec<_>>();
+    json!({"transportMode":session["transportMode"].as_str().filter(|mode| matches!(*mode, "nvst" | "webrtc")),
+        "connectionCount":connections.map_or(0, Vec::len), "connections":descriptors,
+        "hasSignalingUrl":session["signalingUrl"].as_str().is_some_and(|value| !value.is_empty()),
+        "signalingPort":session["signalingUrl"].as_str().and_then(|raw| url::Url::parse(raw).ok()).and_then(|url| url.port_or_known_default()),
+        "reportedNativeTransport":session["reportedNativeTransport"].as_bool()})
+}
 
 pub fn stream_profile_evidence(session: &Value) -> Value {
     let profile = &session["negotiatedStreamProfile"];
@@ -108,26 +158,72 @@ pub fn native_runtime_evidence(capabilities: &Value) -> Value {
         backends.push(Value::Object(entry));
     }
     evidence.insert("videoBackends".to_owned(), json!(backends));
+    if let Some(adapters) = graphics_adapter_evidence(capabilities) {
+        evidence.insert("graphicsAdapters".to_owned(), Value::Array(adapters));
+    }
     Value::Object(evidence)
 }
 
+fn graphics_adapter_evidence(capabilities: &Value) -> Option<Vec<Value>> {
+    let source = capabilities.get("graphicsAdapters")?.as_array()?;
+    if source.is_empty() {
+        return None;
+    }
+    let mut adapters = Vec::new();
+    for adapter in source.iter().take(8) {
+        let mut entry = serde_json::Map::new();
+        if let Some(name) = adapter["name"].as_str() {
+            entry.insert("name".to_owned(), json!(runtime_failure_reason(name)));
+        }
+        if let Some(active) = adapter["active"].as_bool() {
+            entry.insert("active".to_owned(), json!(active));
+        }
+        if let Some(main10) = adapter["h265Main10"].as_bool() {
+            entry.insert("h265Main10".to_owned(), json!(main10));
+        }
+        let codecs = adapter["codecs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|codec| {
+                codec
+                    .as_str()
+                    .filter(|name| matches!(*name, "h264" | "h265" | "av1"))
+                    .map(|name| json!(name))
+            })
+            .take(4)
+            .collect::<Vec<_>>();
+        entry.insert("codecs".to_owned(), json!(codecs));
+        if let Some(reason) = adapter["reason"].as_str() {
+            entry.insert("reason".to_owned(), json!(runtime_failure_reason(reason)));
+        }
+        adapters.push(Value::Object(entry));
+    }
+    Some(adapters)
+}
+
 pub fn runtime_failure_reason(value: &str) -> String {
+    let bounded = value.chars().take(4096).collect::<String>();
+    redact_trace(&bounded, 480)
+}
+
+fn redact_trace(value: &str, limit: usize) -> String {
     static SENSITIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = SENSITIVE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)(?:https?://|wss://|/home/|/users/|[a-z]:\\+users\\+)\S+|\bbearer\s+[^\s,;]+|\b[a-z_]*(?:token|authorization|password|secret)[a-z_]*\s*[\"']?\s*[:=]?\s*[\"']?\s*(?:bearer\s+)?[^\s,;]+"#).unwrap()
+        regex::Regex::new(concat!(
+            r#"(?i)(?:https?://|wss://|/home/|/users/|[a-z]:\\+users\\+)\S+"#,
+            r#"|\b(?:bearer|gfnjwt)\s+[^\s,;]+"#,
+            r#"|\b[a-z_]*(?:token|authorization|password|secret)[a-z_]*["']?\s*[:=]\s*"#,
+            r#"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|(?:(?:bearer|gfnjwt|basic)\s+)?[^\s,;]+)"#,
+        ))
+        .unwrap()
     });
-    let bounded: String = value
-        .chars()
-        .take(4096)
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    redact(&pattern.replace_all(&bounded, "[redacted]"), 480)
+    let normalized = if value.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(value.replace(char::is_control, " "))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    redact(&pattern.replace_all(&normalized, "[redacted]"), limit)
 }
 
 pub fn embedded_drop_evidence(params: &Value) -> Value {
@@ -166,11 +262,35 @@ struct Entry {
     detail: String,
 }
 
+pub struct MasterLogWorker {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for MasterLogWorker {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn trace_timestamp(value: &str) -> Option<i64> {
+    value.parse().ok().or_else(|| {
+        let iso = value.strip_suffix('Z').unwrap_or(value);
+        chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .map(|time| time.and_utc().timestamp_millis())
+    })
+}
+
 pub struct DiagnosticsService {
     directory: PathBuf,
     current_path: PathBuf,
     previous_path: PathBuf,
     entries: Mutex<VecDeque<Entry>>,
+    master: Mutex<master::MasterLog>,
 }
 
 impl DiagnosticsService {
@@ -179,36 +299,95 @@ impl DiagnosticsService {
         fs::create_dir_all(&directory)?;
         let current_path = directory.join("current.log");
         let previous_path = directory.join("previous.log");
-        if current_path
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() > LOG_LIMIT_BYTES)
-        {
-            let _ = fs::remove_file(&previous_path);
-            fs::rename(&current_path, &previous_path)?;
-        }
-        Ok(Self {
+        let service = Self {
             directory,
             current_path,
             previous_path,
             entries: Mutex::new(VecDeque::with_capacity(ENTRY_LIMIT)),
+            master: Mutex::default(),
+        };
+        service.rotate_log(0)?;
+        Ok(service)
+    }
+
+    pub fn watch_master_log(self: &Arc<Self>) -> io::Result<MasterLogWorker> {
+        let (stop, signal) = mpsc::channel();
+        let service = Arc::clone(self);
+        let worker = thread::Builder::new()
+            .name("opennow-diagnostics".to_owned())
+            .spawn(move || {
+                loop {
+                    let _ = service.refresh_master_log();
+                    if signal.recv_timeout(Duration::from_secs(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        let _ = service.refresh_master_log();
+                        break;
+                    }
+                }
+            })?;
+        Ok(MasterLogWorker {
+            stop: Some(stop),
+            worker: Some(worker),
         })
     }
 
+    fn refresh_master_log(&self) -> io::Result<PathBuf> {
+        self.master
+            .lock()
+            .expect("master diagnostics poisoned")
+            .refresh(&self.directory)
+    }
+
+    fn rotate_log(&self, incoming_bytes: u64) -> io::Result<()> {
+        let size = match self.current_path.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if size.saturating_add(incoming_bytes) <= LOG_LIMIT_BYTES {
+            return Ok(());
+        }
+        match fs::remove_file(&self.previous_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if size <= LOG_LIMIT_BYTES {
+            return fs::rename(&self.current_path, &self.previous_path);
+        }
+        let mut current = fs::File::open(&self.current_path)?;
+        current.seek(SeekFrom::Start(size.saturating_sub(LOG_LIMIT_BYTES)))?;
+        let mut tail = BufReader::new(current.take(LOG_LIMIT_BYTES));
+        tail.skip_until(b'\n')?;
+        let mut previous = fs::File::create(&self.previous_path)?;
+        io::copy(&mut tail, &mut previous)?;
+        OpenOptions::new()
+            .write(true)
+            .open(&self.current_path)?
+            .set_len(0)
+    }
+
     pub fn record(&self, area: &str, event: &str, detail: impl AsRef<str>) {
+        let detail = redact_trace(detail.as_ref(), ENTRY_LOG_BYTES);
         let entry = Entry {
             at_ms: now_ms(),
             area: clean(area, 48),
             event: clean(event, 72),
-            detail: redact(detail.as_ref(), 480),
+            detail: redact(&detail, ENTRY_SUMMARY_BYTES),
         };
-        {
-            let mut entries = self.entries.lock().expect("diagnostics poisoned");
-            if entries.len() == ENTRY_LIMIT {
-                entries.pop_front();
-            }
-            entries.push_back(entry.clone());
+        let mut entries = self.entries.lock().expect("diagnostics poisoned");
+        if entries.len() == ENTRY_LIMIT {
+            entries.pop_front();
         }
-        let line = format_entry(&entry);
+        entries.push_back(entry.clone());
+        let line = format!(
+            "{} [{}] {}: {detail}\n",
+            entry.at_ms, entry.area, entry.event
+        );
+        if self.rotate_log(line.len() as u64).is_err() {
+            return;
+        }
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -236,13 +415,13 @@ impl DiagnosticsService {
         drop(entries);
         // The in-app diagnostics screen uses this same bounded entry contract.
         // Read adjacent embedded-runtime traces only on an explicit snapshot request.
-        for name in ["qt-native.log", "native-streamer.log"] {
+        for name in ["qt-native.log", "native-streamer.log", "core-process.log"] {
             if let Ok(tail) = native_log_tail(&self.directory.join(name)) {
                 for line in tail.lines().rev().take(60) {
                     let Some((timestamp, detail)) = line.split_once(' ') else {
                         continue;
                     };
-                    let Ok(at_ms) = timestamp.parse::<u128>() else {
+                    let Some(at_ms) = trace_timestamp(timestamp) else {
                         continue;
                     };
                     values.push(json!({
@@ -276,57 +455,52 @@ impl DiagnosticsService {
 
     pub fn export_with_runtime(&self, runtime: Option<&Value>) -> io::Result<Value> {
         fs::create_dir_all(&self.directory)?;
-        let path = self
-            .directory
-            .join(format!("opennow-diagnostics-{}.txt", now_ms()));
-        let temporary = path.with_extension("txt.tmp");
-        let mut output = String::from(
-            "OpenNOW Qt/Rust diagnostics\nSecrets, URLs, tokens, e-mail addresses and local user paths are redacted.\n\n",
-        );
-        if let Ok(previous) = fs::read_to_string(&self.previous_path) {
-            output.push_str("Previous run\n------------\n");
-            output.push_str(&redact_lines(&previous, 500_000));
-            output.push_str("\n\n");
-        }
-        output.push_str("Current run\n-----------\n");
-        if let Ok(current) = fs::read_to_string(&self.current_path) {
-            output.push_str(&redact_lines(&current, 900_000));
-        } else {
-            let entries = self.entries.lock().expect("diagnostics poisoned");
-            for entry in entries.iter() {
-                output.push_str(&format_entry(entry));
+        // Serialize export with the live master writer so the copy sees one
+        // complete snapshot, including any source appends since the last tick.
+        let mut master = self.master.lock().expect("master diagnostics poisoned");
+        let master_path = master.refresh(&self.directory)?;
+        let mut timestamp = now_ms();
+        let (path, temporary, file) = loop {
+            let path = self
+                .directory
+                .join(format!("opennow-diagnostics-{timestamp}.txt"));
+            let temporary = path.with_extension("txt.tmp");
+            if !path.try_exists()? {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)
+                {
+                    Ok(file) => break (path, temporary, file),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
+            timestamp += 1;
+        };
+        let mut output = BufWriter::new(file);
+        output.write_all(
+            b"OpenNOW Qt/Rust diagnostics\nSecrets, URLs, tokens, e-mail addresses and local user paths are redacted.\n\n",
+        )?;
+        io::copy(&mut fs::File::open(&master_path)?, &mut output)?;
+        drop(master);
         if let Some(runtime) = runtime {
-            output.push_str("\n\nStructured runtime snapshot\n---------------------------\n");
-            let rendered =
-                serde_json::to_string_pretty(runtime).unwrap_or_else(|_| "{}".to_owned());
-            output.push_str(&redact_lines(&rendered, 200_000));
-            output.push('\n');
+            output.write_all(b"\nStructured runtime snapshot\n---------------------------\n")?;
+            let mut runtime = runtime.clone();
+            redact_snapshot(&mut runtime);
+            serde_json::to_writer_pretty(&mut output, &runtime).map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
         }
-        // The embedded streamer does not run as a child of the core. Include its
-        // adjacent file sink explicitly, bounded and redacted like the RPC log.
-        for name in [
-            "native-streamer.log",
-            "native-streamer.log.previous",
-            "native-streamer.previous.log",
-            "qt-native.log",
-            "qt-native.log.previous",
-        ] {
-            if let Ok(tail) = native_log_tail(&self.directory.join(name)) {
-                output.push_str(&format!(
-                    "\n\nNative media: {name}\n---------------------------\n"
-                ));
-                output.push_str(&redact_lines(&tail, 262_144));
-            }
-        }
-        fs::write(&temporary, output.as_bytes())?;
+        output.flush()?;
+        let size_bytes = output.get_ref().metadata()?.len();
+        drop(output);
         fs::rename(&temporary, &path)?;
         Ok(json!({
             "path": path.to_string_lossy(),
-            "sizeBytes": output.len(),
+            "sizeBytes": size_bytes,
             "redacted": true,
-            "runtimeSnapshotIncluded": runtime.is_some()
+            "runtimeSnapshotIncluded": runtime.is_some(),
+            "masterLogPath": master_path
         }))
     }
 
@@ -403,11 +577,24 @@ fn redact(value: &str, limit: usize) -> String {
     result
 }
 
-fn format_entry(entry: &Entry) -> String {
-    format!(
-        "{} [{}] {}: {}\n",
-        entry.at_ms, entry.area, entry.event, entry.detail
-    )
+fn redact_snapshot(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if ["token", "authorization", "password", "secret"]
+                    .iter()
+                    .any(|sensitive| key.to_ascii_lowercase().contains(sensitive))
+                {
+                    *value = json!("[redacted]");
+                } else {
+                    redact_snapshot(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_snapshot),
+        Value::String(text) => *text = redact_trace(text, usize::MAX),
+        _ => {}
+    }
 }
 
 fn acceptance_value_is_safe(value: &Value) -> bool {
@@ -446,33 +633,25 @@ fn acceptance_value_is_safe(value: &Value) -> bool {
 }
 
 fn native_log_tail(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(262_144);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(262_144).read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(if start > 0 {
-        text.split_once('\n')
-            .map_or("", |(_, tail)| tail)
-            .to_owned()
-    } else {
-        text.into_owned()
-    })
+    log_tail(path, 262_144)
 }
 
-fn redact_lines(value: &str, limit: usize) -> String {
-    let mut output = String::new();
-    for line in value.lines() {
-        let remaining = limit.saturating_sub(output.len());
-        if remaining < 4 {
-            break;
-        }
-        let rendered = redact(line, remaining - 4);
-        output.push_str(&rendered);
-        output.push('\n');
-    }
-    output
+fn log_tail(path: &Path, limit: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut bytes = Vec::new();
+    file.take(limit + u64::from(start > 0))
+        .read_to_end(&mut bytes)?;
+    let tail = if start > 0 {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(&[][..], |newline| &bytes[newline + 1..])
+    } else {
+        &bytes
+    };
+    Ok(String::from_utf8_lossy(tail).into_owned())
 }
 
 #[cfg(test)]
@@ -481,7 +660,322 @@ mod tests {
     use std::env;
 
     #[test]
-    fn diagnostics_export_includes_bounded_redacted_native_log() {
+    fn combined_log_merges_live_and_rotated_sources_and_redacts_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Arc::new(DiagnosticsService::new(directory.path()).unwrap());
+        let worker = service.watch_master_log().unwrap();
+        fs::write(
+            &service.previous_path,
+            "1000 [rpc] core.hello: outcome=ok\n",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("native-streamer.log"),
+            "1970-01-01T00:00:02.000Z connected https://private.example/session\n",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("qt-native.log"),
+            "3000 qt-native first frame\n4000 incomplete",
+        )
+        .unwrap();
+        fs::write(
+            service.directory.join("core-process.log"),
+            "1970-01-01T00:00:04.500Z artwork: source=steam outcome=http-not-found\n",
+        )
+        .unwrap();
+        drop(worker);
+
+        let exported = service.export().unwrap();
+        let log = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
+        let entries = log.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                "1000 [core] [rpc] core.hello: outcome=ok",
+                "2000 [streamer] connected [redacted]",
+                "3000 [qt] qt-native first frame",
+                "4500 [process] artwork: source=steam outcome=http-not-found",
+            ]
+        );
+    }
+
+    #[test]
+    fn master_and_export_keep_complete_rotated_history_and_long_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        let sources = [
+            ("previous.log", "old core"),
+            ("current.log", "new core"),
+            ("qt-native.log.previous", "old qt"),
+            ("qt-native.log", "new qt"),
+            ("native-streamer.log.previous", "old streamer"),
+            ("native-streamer.previous.log", "legacy streamer"),
+            ("native-streamer.log", "new streamer"),
+            ("core-process.log.previous", "old process"),
+            ("core-process.log", "new process"),
+        ];
+        let history = "40 retained diagnostic event café 🎮\n".repeat(28_000);
+        let long_detail = "packet counters ".repeat(400);
+        for (filename, marker) in sources {
+            fs::write(
+                service.directory.join(filename),
+                format!("10 {marker}\n{history}60 café {long_detail}done token=private-value\ncontinued line\n"),
+            )
+            .unwrap();
+        }
+        let exported = service.export().unwrap();
+        let master = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
+        let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        assert_eq!(exported["sizeBytes"].as_u64().unwrap(), text.len() as u64);
+        assert!(master.len() > 8 * 1024 * 1024);
+        assert!(
+            text.ends_with(&master),
+            "export must contain the same timeline once"
+        );
+        for (_, marker) in sources {
+            assert_eq!(master.matches(marker).count(), 1);
+        }
+        assert_eq!(
+            master.matches("retained diagnostic event café 🎮").count(),
+            9 * 28_000
+        );
+        assert_eq!(
+            master
+                .matches(&format!("café {long_detail}done [redacted]"))
+                .count(),
+            9
+        );
+        assert_eq!(master.matches("continued line").count(), 9);
+        assert!(!text.contains("private-value"));
+    }
+
+    #[test]
+    fn live_master_picks_up_partial_writes_late_entries_and_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        let native = service.directory.join("native-streamer.log");
+        fs::write(&native, "header without a timestamp\n1 first\n2 café").unwrap();
+        let master = service.refresh_master_log().unwrap();
+        assert!(
+            fs::read_to_string(&master)
+                .unwrap()
+                .contains("undated [streamer] header without a timestamp")
+        );
+        assert!(!fs::read_to_string(&master).unwrap().contains("café"));
+
+        let mut native_log = OpenOptions::new().append(true).open(&native).unwrap();
+        native_log.write_all(" 🎮\n3 third\n".as_bytes()).unwrap();
+        drop(native_log);
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(contents.contains("2 [streamer] café 🎮\n3 [streamer] third\n"));
+        assert_eq!(contents.matches("1 [streamer] first").count(), 1);
+
+        fs::write(&service.current_path, "2 core arrived late\n").unwrap();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(contents.find("core arrived late").unwrap() < contents.find("third").unwrap());
+
+        let previous = service.directory.join("native-streamer.log.previous");
+        fs::rename(&native, &previous).unwrap();
+        fs::write(
+            &native,
+            "4 after rotation\nlonger replacement file for the active source\n",
+        )
+        .unwrap();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert_eq!(contents.matches("1 [streamer] first").count(), 1);
+        assert_eq!(contents.matches("4 [streamer] after rotation").count(), 1);
+    }
+
+    #[test]
+    fn master_rebuilds_when_the_active_source_is_replaced_or_master_is_edited() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        fs::write(&service.current_path, "1 original\n").unwrap();
+        let master = service.refresh_master_log().unwrap();
+
+        fs::write(&service.current_path, "2 longer replacement\n").unwrap();
+        service.refresh_master_log().unwrap();
+        let contents = fs::read_to_string(&master).unwrap();
+        assert!(!contents.contains("original"));
+        assert!(contents.contains("2 [core] longer replacement"));
+
+        let modified = fs::metadata(&master).unwrap().modified().unwrap();
+        let last_line_start = contents.trim_end_matches('\n').rfind('\n').unwrap() + 1;
+        let edited = format!(
+            "{}{}",
+            &contents[..last_line_start],
+            "x".repeat(contents.len() - last_line_start)
+        );
+        fs::write(&master, edited).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&master)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        service.refresh_master_log().unwrap();
+        assert_eq!(fs::read_to_string(master).unwrap(), contents);
+    }
+
+    #[test]
+    fn core_disk_entries_preserve_details_beyond_the_ui_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        service.record(
+            "streamer",
+            "detail",
+            format!("{} trailing-value", "stats ".repeat(300)),
+        );
+        let master = service.refresh_master_log().unwrap();
+        assert!(
+            fs::read_to_string(master)
+                .unwrap()
+                .contains("trailing-value")
+        );
+        assert!(
+            !service.snapshot()["entries"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("trailing-value")
+        );
+    }
+
+    #[test]
+    fn diagnostics_export_keeps_the_complete_structured_runtime_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        let runtime = json!({
+            "entries": vec!["runtime entry"; 20_000],
+            "lastEntry": "final runtime sample",
+            "accessToken": "opaque-capture-value",
+        });
+        let exported = service.export_with_runtime(Some(&runtime)).unwrap();
+        let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        let (_, section) = text
+            .split_once("Structured runtime snapshot\n---------------------------\n")
+            .unwrap();
+        assert!(section.len() > 200_000);
+        let snapshot: Value = serde_json::from_str(section).unwrap();
+        assert_eq!(snapshot["entries"], runtime["entries"]);
+        assert_eq!(snapshot["lastEntry"], runtime["lastEntry"]);
+        assert_eq!(snapshot["accessToken"], "[redacted]");
+        assert!(!text.contains("opaque-capture-value"));
+    }
+
+    #[test]
+    fn diagnostics_rotate_during_a_session_and_replace_the_previous_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        for marker in *b"abc" {
+            let mut current = fs::File::create(&service.current_path).unwrap();
+            current.set_len(LOG_LIMIT_BYTES).unwrap();
+            current.seek(SeekFrom::End(-1)).unwrap();
+            current.write_all(&[marker]).unwrap();
+            drop(current);
+
+            service.record("test", "rotation", "new entry");
+
+            let previous = fs::read(&service.previous_path).unwrap();
+            assert_eq!(previous.len() as u64, LOG_LIMIT_BYTES);
+            assert_eq!(previous.last(), Some(&marker));
+            let current = fs::read_to_string(&service.current_path).unwrap();
+            assert!(current.contains("new entry"));
+            assert!((current.len() as u64) < LOG_LIMIT_BYTES);
+            assert_eq!(fs::read_dir(&service.directory).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn diagnostics_startup_retains_a_bounded_tail_of_an_oversized_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = directory.path().join("diagnostics");
+        fs::create_dir_all(&diagnostics).unwrap();
+        let mut current = fs::File::create(diagnostics.join("current.log")).unwrap();
+        current.set_len(LOG_LIMIT_BYTES * 2).unwrap();
+        current.seek(SeekFrom::Start(LOG_LIMIT_BYTES - 1)).unwrap();
+        current.write_all("é\n".as_bytes()).unwrap();
+        current.seek(SeekFrom::End(-5)).unwrap();
+        current.write_all(b"tail\n").unwrap();
+        drop(current);
+
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+
+        let previous = fs::read_to_string(&service.previous_path).unwrap();
+        assert_eq!(previous.len() as u64, LOG_LIMIT_BYTES - 2);
+        assert!(previous.ends_with("tail\n"));
+        assert_eq!(service.current_path.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn diagnostics_rotation_failure_does_not_grow_the_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        fs::File::create(&service.current_path)
+            .unwrap()
+            .set_len(LOG_LIMIT_BYTES)
+            .unwrap();
+        fs::create_dir(&service.previous_path).unwrap();
+
+        service.record("test", "rotation", "still available in memory");
+
+        assert_eq!(
+            service.current_path.metadata().unwrap().len(),
+            LOG_LIMIT_BYTES
+        );
+        assert_eq!(service.entries.lock().unwrap().len(), 1);
+        fs::remove_dir(&service.previous_path).unwrap();
+        service.record("test", "recovered", "disk logging resumed");
+        assert!(
+            fs::read_to_string(&service.current_path)
+                .unwrap()
+                .contains("disk logging resumed")
+        );
+    }
+
+    #[test]
+    fn diagnostics_concurrent_writers_rotate_without_losing_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        fs::File::create(&service.current_path)
+            .unwrap()
+            .set_len(LOG_LIMIT_BYTES - 1)
+            .unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let service = &service;
+                scope.spawn(move || {
+                    for entry in 0..100 {
+                        service.record(
+                            "test",
+                            "concurrent",
+                            format!("worker-{worker}-entry-{entry}"),
+                        );
+                    }
+                });
+            }
+        });
+
+        let current = fs::read_to_string(&service.current_path).unwrap();
+        assert_eq!(current.lines().count(), 800);
+        for worker in 0..8 {
+            for entry in 0..100 {
+                assert!(current.contains(&format!("worker-{worker}-entry-{entry}\n")));
+            }
+        }
+        assert!((current.len() as u64) <= LOG_LIMIT_BYTES);
+        assert_eq!(
+            service.previous_path.metadata().unwrap().len(),
+            LOG_LIMIT_BYTES - 1
+        );
+    }
+
+    #[test]
+    fn diagnostics_export_includes_complete_redacted_native_log() {
         let directory = env::temp_dir().join(format!("opennow-native-diagnostics-{}", now_ms()));
         let service = DiagnosticsService::new(&directory).unwrap();
         let path = directory.join("diagnostics/native-streamer.log");
@@ -497,8 +991,8 @@ mod tests {
         assert!(tail.len() < 262_144);
         let exported = service.export().unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
-        assert!(text.contains("Native media: native-streamer.log"));
-        assert!(text.contains("decoder initialization failed"));
+        assert!(text.contains(&format!("undated [streamer] {}\n", "x".repeat(300_000))));
+        assert!(text.contains("undated [streamer] decoder initialization failed"));
         assert!(!text.contains("secret"));
         assert!(!text.contains("example.com"));
         let _ = fs::remove_dir_all(directory);
@@ -544,8 +1038,7 @@ mod tests {
         assert!(text.contains("Structured runtime snapshot"));
         assert!(text.contains("opennow.acceptance"));
         assert!(text.contains("queueDropCount"));
-        assert!(text.contains("qt-native.log"));
-        assert!(text.contains("first handshake\nsecond [redacted]\n"));
+        assert!(text.contains("undated [qt] first handshake\nundated [qt] second [redacted]\n"));
         assert!(!text.contains("user@example.com"));
         assert!(!text.contains("/home/alice"));
         assert!(!text.contains("Alice"));
@@ -556,7 +1049,7 @@ mod tests {
     #[test]
     fn native_runtime_evidence_allowlists_bounds_and_redacts_probe_results() {
         let capabilities = json!({
-            "protocolVersion": 6, "supportsVideoDecode": false, "supportsVideoPresent": "yes",
+            "protocolVersion": 8, "supportsVideoDecode": false, "supportsVideoPresent": "yes",
             "sessionId": "private-session", "accessToken": "private-access",
             "videoBackends": [{
                 "backend": "v4l2", "platform": "linux", "available": false,
@@ -608,6 +1101,48 @@ mod tests {
             native_runtime_evidence(&Value::Null),
             json!({"videoBackends":[]})
         );
+        let indexed = native_runtime_evidence(&json!({
+            "videoBackends":[],
+            "graphicsAdapters":[
+                {"name":"NVIDIA GeForce MX110","active":true,"codecs":[],"h265Main10":false,
+                    "reason":"no supported hardware decoder profile","luid":"private-luid"},
+                {"name":"Intel(R) HD Graphics 620 path=/home/alice/gpu","active":false,
+                    "codecs":["h264","h265","private-codec"],"h265Main10":true}
+            ]
+        }));
+        assert!(indexed.get("graphicsAdapters").is_some());
+        assert_eq!(indexed["graphicsAdapters"][0]["codecs"], json!([]));
+        assert_eq!(
+            indexed["graphicsAdapters"][1]["codecs"],
+            json!(["h264", "h265"])
+        );
+        assert_eq!(indexed["graphicsAdapters"][1]["h265Main10"], true);
+        let rendered = indexed.to_string();
+        assert!(rendered.contains("NVIDIA GeForce MX110"));
+        assert!(!rendered.contains("private-luid"));
+        assert!(!rendered.contains("alice"));
+        assert!(!rendered.contains("private-codec"));
+    }
+
+    #[test]
+    fn stream_endpoint_evidence_excludes_endpoint_and_credential_values() {
+        let descriptor = json!({"usage":"14","appLevelProtocol":6,"protocol":1,"port":48322,
+            "ip":"private-host", "resourcePath":"rtsps://user:private-password@private-host:48322/private-path?token=private-token"});
+        let evidence = stream_endpoint_evidence(
+            &json!({"sessionId":"private-session", "transportMode":"webrtc",
+            "signalingUrl":"wss://private-host/nvst/?token=private-token", "connectionInfo":vec![descriptor; 20]}),
+        );
+        assert_eq!(evidence["connectionCount"], 20);
+        assert_eq!(evidence["connections"].as_array().unwrap().len(), 16);
+        assert_eq!(evidence["connections"][0]["resourceKind"], "rtsps");
+        assert_eq!(evidence["connections"][0]["appLevelProtocol"], 6);
+        assert_eq!(evidence["connections"][0]["usage"], 14);
+        assert_eq!(evidence["signalingPort"], 443);
+        assert!(!evidence.to_string().contains("private"));
+        let invalid = stream_endpoint_evidence(&json!({"transportMode":"private-token",
+            "connectionInfo":[{"usage":"private-token","port":99999999,"resourcePath":"private-token"}]}));
+        assert_eq!(invalid["connections"][0]["port"], Value::Null);
+        assert!(!invalid.to_string().contains("private"));
     }
 
     #[test]
@@ -649,6 +1184,8 @@ mod tests {
             "probe failed Bearer private-value",
             r#"probe failed {"Authorization": "Bearer private-value"}"#,
             r#"probe failed access_token: "private-value""#,
+            r#"probe failed authorization=GFNJWT private-value"#,
+            r#"probe failed password="unrelated private-value""#,
             r"probe failed device=C:\Users\Alice\video path=/Users/Alice/video",
         ] {
             let redacted = runtime_failure_reason(reason);
@@ -675,7 +1212,7 @@ mod tests {
         let runtime = json!({
             "streamer": streamer.acceptance_snapshot(),
             "nativeRuntime": native_runtime_evidence(&json!({
-                "protocolVersion": 6, "supportsVideoDecode": false,
+                "protocolVersion": 8, "supportsVideoDecode": false,
                 "videoBackends": [{"backend":"v4l2", "available":false,
                     "reason":"HEVC probe failed", "codecs":[{"codec":"h265", "available":false,
                         "reason":"MEDIA_IOC_G_TOPOLOGY failed"}]}]

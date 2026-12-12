@@ -65,17 +65,21 @@ static LIVE_DECODER_WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct DecoderWorkerLease;
 impl DecoderWorkerLease {
     fn acquire() -> Result<Self, BackendError> {
-        LIVE_DECODER_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < 4).then_some(count + 1)
-            })
-            .map(|_| Self)
-            .map_err(|_| {
-                BackendError::Startup(
-                    "Previous decoder workers are still stopping; restart OpenNOW before retrying"
-                        .into(),
-                )
-            })
+        let mut count = LIVE_DECODER_WORKERS.load(Ordering::Acquire);
+        while let Some(next) = (count < 4).then_some(count + 1) {
+            match LIVE_DECODER_WORKERS.compare_exchange_weak(
+                count,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(current) => count = current,
+            }
+        }
+        Err(BackendError::Startup(
+            "Previous decoder workers are still stopping; restart OpenNOW before retrying".into(),
+        ))
     }
 }
 impl Drop for DecoderWorkerLease {
@@ -155,7 +159,7 @@ impl D3d11FrameSubmitter {
         let key_frame = frame.key_frame;
         let outcome = self
             .encoded
-            .push_or_clear_on_overflow(frame, key_frame)
+            .push_or_clear_on_overflow(frame, key_frame, |queued| queued.key_frame)
             .map_err(|_| BackendError::WorkerDisconnected)?;
         if outcome == PushOutcome::DroppedOldest {
             let _ = self
@@ -167,6 +171,10 @@ impl D3d11FrameSubmitter {
             // and incorrectly discard that new, healthy chain.
         }
         Ok(outcome)
+    }
+
+    pub fn holds_keyframe(&self) -> bool {
+        self.encoded.any(|queued| queued.key_frame)
     }
 }
 
@@ -602,10 +610,11 @@ impl AdoptedResources {
                 &processor,
                 output_color_space(self.format.transfer_function),
             );
-            if self.format.transfer_function != VideoTransferFunction::Sdr {
-                self.video_context_1
-                    .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            }
+            // Driver auto-processing modes apply vendor-specific picture
+            // enhancements (e.g. dynamic contrast and brightness boosts on Intel/AMD)
+            // that distort SDR gamma and blow out highlights. Disable them unconditionally.
+            self.video_context_1
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
         }
         // QRhi owns slot reuse. Allocate only the slots it actually visits;
         // reserving the ABI maximum would waste seven 4K textures on D3D11.
@@ -822,6 +831,10 @@ unsafe impl Send for D3d11Frame {}
 unsafe impl Sync for D3d11Frame {}
 
 impl D3d11Frame {
+    pub fn format(&self) -> VideoFormat {
+        self.frame.format
+    }
+
     pub fn width(&self) -> u32 {
         self.frame.aperture.width
     }
@@ -969,11 +982,17 @@ impl D3d11FrameProducer {
     }
 
     pub fn acquire_latest(&self) -> Result<Option<D3d11Frame>, BackendError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let frame = state.acquire_latest()?;
+        let mut discarded = VecDeque::new();
+        let frame = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.acquire_latest(&mut discarded)?
+        };
+        // Releasing an MF sample may enter the graphics driver. Neither the
+        // decoder nor the GUI should need to wait for it to access a queue.
+        drop(discarded);
         Ok(frame.map(|frame| D3d11Frame {
             frame,
             state: Arc::clone(&self.state),
@@ -991,7 +1010,10 @@ impl D3d11FrameProducer {
 }
 
 impl D3d11Pipeline {
-    fn acquire_latest(&mut self) -> Result<Option<DecodedVideoFrame>, BackendError> {
+    fn acquire_latest(
+        &mut self,
+        discarded: &mut VecDeque<ReadyDecodedFrame>,
+    ) -> Result<Option<DecodedVideoFrame>, BackendError> {
         self.ensure_render_thread()?;
         if !poll_decoder_startup(&mut self.startup)? {
             return Ok(None);
@@ -1004,12 +1026,14 @@ impl D3d11Pipeline {
             return Ok(None);
         };
         if !decoded.is_empty() {
-            decoded.clear();
+            std::mem::swap(&mut *decoded, discarded);
+        }
+        drop(decoded);
+        if !discarded.is_empty() {
             let _ = self
                 .events
                 .push(BackendEvent::QueueOverflow(Subsystem::VideoPresentation));
         }
-        drop(decoded);
         if ready.decoder_generation != self.presented_decoder_generation {
             self.resources.reset_decoder_views();
             self.presented_decoder_generation = ready.decoder_generation;
@@ -1035,10 +1059,7 @@ impl Drop for D3d11Pipeline {
         // The worker retains its device, queues, and MF runtime until it exits.
         // Dropping a JoinHandle detaches, without waiting for driver shutdown.
         drop(self.decoder_worker.take());
-        self.decoded
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        discard_decoded_frames(&self.decoded);
     }
 }
 
@@ -1124,30 +1145,34 @@ fn run_decoder_worker(
                 produced_frames = produced_frames.saturating_add(produced as u64);
                 if produced > 0 {
                     let generation = decoder_generation.load(Ordering::Acquire);
-                    let mut ready = decoded
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     while let Some(frame) = output.pop_front() {
-                        if ready.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
-                            ready.pop_front();
+                        let discarded = {
+                            let mut ready = decoded
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let discarded = if ready.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
+                                ready.pop_front()
+                            } else {
+                                None
+                            };
+                            ready.push_back(ReadyDecodedFrame {
+                                frame,
+                                decoder_generation: generation,
+                            });
+                            discarded
+                        };
+                        if discarded.is_some() {
+                            drop(discarded);
                             let _ = events
                                 .push(BackendEvent::QueueOverflow(Subsystem::VideoPresentation));
                         }
-                        ready.push_back(ReadyDecodedFrame {
-                            frame,
-                            decoder_generation: generation,
-                        });
                     }
-                    drop(ready);
                     frame_ready();
                 }
             }
             Err(message) => {
+                discard_decoded_frames(&decoded);
                 decoder.stop();
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
                 encoded.clear();
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 opennow_streamer_protocol::log::diagnostic(
@@ -1183,15 +1208,9 @@ fn run_decoder_worker(
                 break;
             };
             if frame.reset_decoder && submitted_any {
-                decoder.stop();
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
-                decoder_generation.fetch_add(1, Ordering::AcqRel);
-                match Decoder::new(&device, format, mode) {
-                    Ok(replacement) => {
-                        decoder = replacement;
+                discard_decoded_frames(&decoded);
+                match decoder.flush() {
+                    Ok(()) => {
                         submitted_any = false;
                         // The queued frames follow this keyframe. Clearing them
                         // silently breaks the next P-frame's reference chain.
@@ -1200,6 +1219,7 @@ fn run_decoder_worker(
                         break;
                     }
                     Err(message) => {
+                        decoder.stop();
                         opennow_streamer_protocol::log::diagnostic(
                             "WARN",
                             "decode",
@@ -1230,11 +1250,8 @@ fn run_decoder_worker(
                 }
             }
             if let Err(message) = decoder.submit(frame) {
+                discard_decoded_frames(&decoded);
                 decoder.stop();
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
                 encoded.clear();
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 opennow_streamer_protocol::log::diagnostic(
@@ -1304,6 +1321,16 @@ fn next_encoded_frame(
     pending.take().or_else(|| encoded.try_pop())
 }
 
+fn discard_decoded_frames(decoded: &Mutex<VecDeque<ReadyDecodedFrame>>) {
+    let discarded = {
+        let mut queued = decoded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queued)
+    };
+    drop(discarded);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_recovery_keyframe(
     device: &DecoderDeviceSnapshot,
@@ -1329,10 +1356,7 @@ fn wait_for_recovery_keyframe(
             Ok(replacement) => {
                 *decoder = replacement;
                 *submitted_any = false;
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
+                discard_decoded_frames(decoded);
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 let _ = events.push(BackendEvent::DeviceRecovered(Subsystem::VideoDecode));
                 frame_ready();
@@ -1932,6 +1956,100 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a hardware HEVC Main44410 MFT accepting P010 output and RGB10A2 conversion"]
+    fn hevc_444_request_accepts_p010_output_without_decoder_restart() {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .expect("D3D11 hardware device");
+        }
+        let device = device.unwrap();
+        let context = context.unwrap();
+        let adopted = AdoptedD3d11Context {
+            device: device.as_raw(),
+            immediate_context: context.as_raw(),
+        };
+        let requested = VideoFormat {
+            pixel_format: VideoPixelFormat::Y410,
+            chroma_format: VideoChromaFormat::Cs444,
+            ..color_test_format()
+        };
+        let (ready_sender, ready_receiver) = sync_channel(1);
+        let (producer, submitter) = unsafe {
+            D3d11FrameProducer::new(
+                adopted,
+                requested,
+                WindowsDecoderMode::Hardware,
+                Arc::new(move || {
+                    let _ = ready_sender.try_send(());
+                }),
+            )
+        }
+        .expect("adopt D3D11 device with a requested Y410 decoder");
+        submitter
+            .submit_video(EncodedVideoFrame {
+                codec: requested.codec,
+                data: include_bytes!("../../fixtures/probe/hevc-p010-sdr.hevc").to_vec(),
+                timestamp_100ns: 0,
+                duration_100ns: requested.frame_duration_100ns(),
+                key_frame: true,
+                reset_decoder: false,
+            })
+            .expect("submit HEVC P010 SDR access unit");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            let frame = producer
+                .acquire_latest()
+                .expect("acquire validated decoder output");
+            while let Some(event) = producer.try_event() {
+                assert!(
+                    matches!(event, BackendEvent::VideoFormatChanged(_)),
+                    "unexpected decoder recovery event: {event:?}"
+                );
+            }
+            if let Some(frame) = frame {
+                break frame;
+            }
+            ready_receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("P010 output must arrive without a replacement keyframe");
+        };
+        let actual = frame.format();
+        assert_eq!(actual.pixel_format, VideoPixelFormat::P010);
+        assert_eq!(actual.chroma_format, VideoChromaFormat::Cs420);
+        assert_eq!(actual.pixel_format.bit_depth(), 10);
+        assert_eq!(actual.transfer_function, VideoTransferFunction::Sdr);
+        assert_eq!(actual.color_primaries, requested.color_primaries);
+        assert_eq!(actual.color_matrix, requested.color_matrix);
+        assert_eq!(
+            producer.state.lock().unwrap().presented_decoder_generation,
+            1,
+            "chroma fallback must not restart the decoder"
+        );
+        let recorded = unsafe { frame.record(adopted, 0) }
+            .expect("convert validated P010 output into the adopted RGB10A2 frame slot");
+        assert_eq!(recorded.texture_format, D3d11TextureFormat::Rgb10A2);
+        assert_eq!(recorded.color_space, D3d11ColorSpace::Sdr709);
+        let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture) }.unwrap();
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            output.GetDesc(&mut description);
+        }
+        assert_eq!(description.Format, DXGI_FORMAT_R10G10B10A2_UNORM);
+    }
+
+    #[test]
     #[ignore = "requires a hardware HEVC Main44410 MFT and Y410 UINT shader conversion"]
     fn hevc_444_hardware_decode_and_conversion_preserve_precision_and_chroma() {
         verify_hevc_444_hardware_precision(false);
@@ -2250,15 +2368,24 @@ mod tests {
             VideoPixelFormat::Ayuv,
             VideoPixelFormat::Y410,
         ] {
-            let error = DecodedVideoFrame::from_sample(
+            let decoded = DecodedVideoFrame::from_sample(
                 sample.clone(),
                 format,
                 crate::aperture::VideoAperture::new(format.width, format.height, None).unwrap(),
                 preferred,
-            )
-            .err()
-            .expect("startup fallback must not publish a downgraded frame");
-            assert!(error.contains("produced Nv12 output below negotiated"));
+            );
+            if preferred == VideoPixelFormat::Ayuv {
+                let frame = decoded.expect("eight-bit chroma fallback retains its actual format");
+                assert_eq!(frame.format.pixel_format, VideoPixelFormat::Nv12);
+                assert_eq!(frame.format.chroma_format, VideoChromaFormat::Cs420);
+                assert_eq!(sample_ref_count(&sample), baseline_refs + 1);
+                drop(frame);
+            } else {
+                let error = decoded
+                    .err()
+                    .expect("startup fallback must not lose bit depth");
+                assert!(error.contains("produced Nv12 output below negotiated"));
+            }
             assert_eq!(sample_ref_count(&sample), baseline_refs);
         }
         let error = DecodedVideoFrame::from_sample(

@@ -43,15 +43,32 @@ add_custom_target(opennow-core ALL
 )
 add_dependencies(opennow-qt opennow-core)
 
+find_program(OPENNOW_LICENSE_RUSTC_EXECUTABLE rustc REQUIRED)
+execute_process(COMMAND "${OPENNOW_LICENSE_RUSTC_EXECUTABLE}" -vV
+    OUTPUT_VARIABLE OPENNOW_LICENSE_RUSTC_VERSION
+    RESULT_VARIABLE OPENNOW_LICENSE_RUSTC_RESULT)
+if(NOT OPENNOW_LICENSE_RUSTC_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not determine the license generator Rust host target")
+endif()
+string(REGEX MATCH "host: ([^\r\n]+)" OPENNOW_LICENSE_RUST_HOST_MATCH "${OPENNOW_LICENSE_RUSTC_VERSION}")
+set(OPENNOW_LICENSE_RUST_HOST "${CMAKE_MATCH_1}")
+if(NOT OPENNOW_LICENSE_RUST_HOST)
+    message(FATAL_ERROR "Could not parse the license generator Rust host target")
+endif()
+set(OPENNOW_LICENSE_HOST_SUFFIX "")
+if(CMAKE_HOST_WIN32)
+    set(OPENNOW_LICENSE_HOST_SUFFIX ".exe")
+endif()
 set(OPENNOW_GENERATED_NOTICES "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.generated")
 add_custom_target(opennow-license-notices ALL
     COMMAND "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
             --target-dir "${OPENNOW_CORE_TARGET_DIR}"
+            --target "${OPENNOW_LICENSE_RUST_HOST}"
             --bin opennow-license-report
             $<$<CONFIG:Release>:--release>
     COMMAND
-        "${OPENNOW_CORE_TARGET_DIR}/${OPENNOW_CORE_PROFILE}/opennow-license-report${OPENNOW_CORE_SUFFIX}"
+        "${OPENNOW_CORE_TARGET_DIR}/${OPENNOW_LICENSE_RUST_HOST}/${OPENNOW_CORE_PROFILE}/opennow-license-report${OPENNOW_LICENSE_HOST_SUFFIX}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES"
         "${OPENNOW_GENERATED_NOTICES}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
@@ -65,33 +82,85 @@ add_custom_target(opennow-license-notices ALL
 )
 add_dependencies(opennow-qt opennow-license-notices)
 
+option(NO_SOFT_RENDERING "Forbid software video decoding and graphics composition on Linux" OFF)
+if(NO_SOFT_RENDERING)
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
+        message(FATAL_ERROR "NO_SOFT_RENDERING is supported only on Linux")
+    endif()
+    add_compile_definitions(NO_SOFT_RENDERING)
+endif()
 set(OPENNOW_STREAMER_TARGET_DIR "${CMAKE_BINARY_DIR}/streamer-rust-target" CACHE PATH
     "Streamer Cargo artifacts; use a shorter path if Windows MSBuild exceeds MAX_PATH")
+if(NO_SOFT_RENDERING)
+    set(OPENNOW_STREAMER_TARGET_DIR "${OPENNOW_STREAMER_TARGET_DIR}/hardware-only")
+endif()
 set(OPENNOW_STREAMER_ARTIFACT_ROOT "${OPENNOW_STREAMER_TARGET_DIR}")
 if(OPENNOW_RUST_TARGET)
     set(OPENNOW_STREAMER_ARTIFACT_ROOT
         "${OPENNOW_STREAMER_TARGET_DIR}/${OPENNOW_RUST_TARGET}")
+endif()
+if(APPLE)
+    set(OPENNOW_AWDL_HELPER_ARTIFACT
+        "${OPENNOW_STREAMER_ARTIFACT_ROOT}/${OPENNOW_CORE_PROFILE}/opennow-awdl-helper")
+    add_custom_target(opennow-awdl-helper-build ALL
+        COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
+                "${CARGO_EXECUTABLE}" build
+                --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+                --target-dir "${OPENNOW_STREAMER_TARGET_DIR}"
+                --package opennow-awdl-helper
+                --bin opennow-awdl-helper
+                ${OPENNOW_RUST_TARGET_ARGS}
+                $<$<CONFIG:Release>:--release>
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+                "$<TARGET_FILE_DIR:opennow-qt>/../Helpers"
+                "$<TARGET_FILE_DIR:opennow-qt>/../Resources"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${OPENNOW_AWDL_HELPER_ARTIFACT}"
+                "$<TARGET_FILE_DIR:opennow-qt>/../Helpers/opennow-awdl-helper"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/packaging/opennow-awdl.plist"
+                "$<TARGET_FILE_DIR:opennow-qt>/../Resources/opennow-awdl.plist"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"
+        COMMENT "Building and bundling the macOS AWDL helper"
+        COMMAND_EXPAND_LISTS
+        VERBATIM
+    )
+    add_dependencies(opennow-qt opennow-awdl-helper-build)
 endif()
 # The embedded streamer decodes and publishes GPU frames in process. A debug
 # Rust build is too slow for real-time playback, so link its release library
 # into every Qt configuration.
 set(OPENNOW_STREAMER_PROFILE "release")
 set(OPENNOW_STREAMER_CARGO_FEATURE_ARGS)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
     # Distributable Linux builds carry FFmpeg's H.264/HEVC/AV1 software
     # fallback and native H.264 VAAPI with host-provided GPU drivers. Every Qt
     # configuration now shares one cargo profile directory, so this feature has
     # to stay unconditional: gating it on Release would make each Debug/Release
     # switch rebuild the vendored FFmpeg instead of paying for it once.
-    list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
-        --features linux-ffmpeg-bundled,linux-vaapi)
+    if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        # FreeBSD packages link the system FFmpeg instead of building the vendored copy.
+        list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
+            --features linux-ffmpeg,linux-vaapi)
+    else()
+        list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
+            --features linux-ffmpeg-bundled,linux-vaapi)
+    endif()
+    if(NO_SOFT_RENDERING)
+        list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS --features hardware-only)
+    endif()
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(OPENNOW_VAAPI REQUIRED libva libva-drm)
-    if(OPENNOW_RUST_TARGET MATCHES "^aarch64-.*-linux-"
-        OR (NOT OPENNOW_RUST_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    pkg_check_modules(OPENNOW_VAAPI REQUIRED libva libva-drm libdrm)
+    # The V4L2 request decoder is Linux-only.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+        AND (OPENNOW_RUST_TARGET MATCHES "^aarch64-.*-linux-"
+            OR (NOT OPENNOW_RUST_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")))
         pkg_check_modules(OPENNOW_V4L2_REQUEST REQUIRED libdrm libudev)
     endif()
 endif()
+set(OPENNOW_STREAMER_FEATURE_STAMP "${CMAKE_BINARY_DIR}/streamer-build-features.txt")
+file(GENERATE OUTPUT "${OPENNOW_STREAMER_FEATURE_STAMP}"
+    CONTENT "${OPENNOW_STREAMER_CARGO_FEATURE_ARGS}\n")
 set(OPENNOW_RUST_EFFECTIVE_TARGET "${OPENNOW_RUST_TARGET}")
 if(WIN32 AND NOT OPENNOW_RUST_EFFECTIVE_TARGET)
     find_program(OPENNOW_RUSTC_EXECUTABLE rustc REQUIRED)
@@ -203,12 +272,6 @@ set(OPENNOW_STREAMER_FFI_LINK_LIBRARY
 set(OPENNOW_STREAMER_FFI_ARTIFACTS
     "${OPENNOW_STREAMER_FFI_RUNTIME}" "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}")
 list(REMOVE_DUPLICATES OPENNOW_STREAMER_FFI_ARTIFACTS)
-set(OPENNOW_STREAMER_FFI_CARGO_COMMAND build)
-set(OPENNOW_STREAMER_FFI_RUSTC_ARGS)
-if(APPLE)
-    set(OPENNOW_STREAMER_FFI_CARGO_COMMAND rustc)
-    set(OPENNOW_STREAMER_FFI_RUSTC_ARGS -- -C rpath=yes)
-endif()
 file(GLOB_RECURSE OPENNOW_STREAMER_RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*/Cargo.toml")
@@ -216,7 +279,7 @@ add_custom_command(
     OUTPUT ${OPENNOW_STREAMER_FFI_ARTIFACTS}
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
             "CMAKE=${CMAKE_COMMAND}"
-            "${CARGO_EXECUTABLE}" ${OPENNOW_STREAMER_FFI_CARGO_COMMAND}
+            "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
             --target-dir "${OPENNOW_STREAMER_TARGET_DIR}"
             --package opennow-streamer-ffi
@@ -224,10 +287,12 @@ add_custom_command(
             ${OPENNOW_RUST_TARGET_ARGS}
             ${OPENNOW_STREAMER_CARGO_FEATURE_ARGS}
             --release
-            ${OPENNOW_STREAMER_FFI_RUSTC_ARGS}
     DEPENDS
+        "${OPENNOW_STREAMER_FEATURE_STAMP}"
+        "${CMAKE_CURRENT_LIST_FILE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/build.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/include/opennow_streamer_ffi.h"
         ${OPENNOW_STREAMER_RUST_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"
@@ -237,6 +302,39 @@ add_custom_command(
 )
 add_custom_target(opennow-streamer-ffi-build
     DEPENDS ${OPENNOW_STREAMER_FFI_ARTIFACTS})
+
+set(OPENNOW_STREAMER_PEER_PROBE_NAME "nvst-peer-probe")
+set(OPENNOW_STREAMER_PEER_PROBE_TARGET_DIR "${CMAKE_BINARY_DIR}/peer-probe-rust-target")
+set(OPENNOW_STREAMER_PEER_PROBE_ARTIFACT_ROOT "${OPENNOW_STREAMER_PEER_PROBE_TARGET_DIR}")
+if(OPENNOW_RUST_TARGET)
+    set(OPENNOW_STREAMER_PEER_PROBE_ARTIFACT_ROOT
+        "${OPENNOW_STREAMER_PEER_PROBE_TARGET_DIR}/${OPENNOW_RUST_TARGET}")
+endif()
+set(OPENNOW_STREAMER_PEER_PROBE
+    "${OPENNOW_STREAMER_PEER_PROBE_ARTIFACT_ROOT}/release/${OPENNOW_STREAMER_PEER_PROBE_NAME}")
+add_custom_command(
+    OUTPUT "${OPENNOW_STREAMER_PEER_PROBE}"
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
+            "CMAKE=${CMAKE_COMMAND}"
+            "${CARGO_EXECUTABLE}" build
+            --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+            --target-dir "${OPENNOW_STREAMER_PEER_PROBE_TARGET_DIR}"
+            --package opennow-streamer-transport
+            --features sony-peer-probe
+            --bin nvst-peer-probe
+            ${OPENNOW_RUST_TARGET_ARGS}
+            --release
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+        ${OPENNOW_STREAMER_RUST_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"
+    COMMENT "Building the Sony chain RTC peer probe"
+    COMMAND_EXPAND_LISTS
+    VERBATIM
+)
+add_custom_target(opennow-streamer-peer-probe
+    DEPENDS "${OPENNOW_STREAMER_PEER_PROBE}")
 
 # The Rust core still probes streamer capabilities through the standalone
 # streamer executable next to opennow-core, so build and ship it alongside
@@ -262,6 +360,7 @@ add_custom_command(
             ${OPENNOW_STREAMER_CARGO_FEATURE_ARGS}
             --release
     DEPENDS
+        "${OPENNOW_STREAMER_FEATURE_STAMP}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
         ${OPENNOW_STREAMER_RUST_SOURCES}
@@ -313,5 +412,4 @@ if(APPLE)
     set_property(TARGET opennow-qt APPEND PROPERTY INSTALL_RPATH "@loader_path")
 elseif(UNIX)
     set_property(TARGET opennow-qt APPEND PROPERTY BUILD_RPATH "$ORIGIN")
-    set_property(TARGET opennow-qt APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
 endif()

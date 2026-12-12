@@ -550,8 +550,6 @@ dependencies = [
 [[package]]
 name = "cros-codecs-extended"
 version = "0.0.5-extended.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5130a93260541c9418be3a57af40916c662e16d02f25727d8f7ad0738ebde1f"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -1645,6 +1643,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "opennow-awdl-helper"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "opennow-streamer"
 version = "0.2.0"
 dependencies = [
@@ -1661,12 +1666,15 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "getrandom 0.3.4",
+ "openh264",
+ "opennow-streamer-hid",
  "opennow-streamer-platform",
  "opennow-streamer-protocol",
  "opennow-streamer-transport",
  "rcgen",
  "rustls",
  "serde_json",
+ "str0m",
  "tungstenite",
 ]
 
@@ -1675,10 +1683,15 @@ name = "opennow-streamer-ffi"
 version = "0.2.0"
 dependencies = [
  "opennow-streamer-core",
+ "opennow-streamer-hid",
  "opennow-streamer-platform",
  "opennow-streamer-protocol",
  "serde_json",
 ]
+
+[[package]]
+name = "opennow-streamer-hid"
+version = "0.2.0"
 
 [[package]]
 name = "opennow-streamer-platform"
@@ -1711,6 +1724,7 @@ dependencies = [
 name = "opennow-streamer-platform-linux"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "ash",
  "ash-window",
  "cros-codecs-extended",
@@ -1718,6 +1732,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "libloading",
+ "opus",
  "raw-window-handle",
  "serde_json",
  "static_assertions",
@@ -1770,11 +1785,14 @@ dependencies = [
  "aes",
  "crc32fast",
  "ctr",
+ "fastrand",
  "getrandom 0.3.4",
  "ghash",
  "hmac",
  "mtu",
+ "opennow-streamer-hid",
  "opennow-streamer-protocol",
+ "serde",
  "serde_json",
  "sha1",
  "socket2",
@@ -2148,9 +2166,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.43"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "once_cell",
  "ring",
@@ -2183,9 +2201,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -2285,6 +2303,7 @@ dependencies = [
  "cfg-if",
  "cmake",
  "libc",
+ "pkg-config",
  "version-compare",
 ]
 
@@ -2363,9 +2382,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2474,8 +2493,6 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "str0m"
 version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "840d11fdd44459d71bc7b3dd6796f55e9ac86c8e3fa8678098a8642f5701c5ff"
 dependencies = [
  "arrayvec",
  "base64ct",

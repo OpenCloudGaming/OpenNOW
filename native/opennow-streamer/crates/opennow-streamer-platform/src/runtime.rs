@@ -13,7 +13,7 @@ use crate::media::{MediaFeedback, MediaSession, MediaSessionConfig, MediaStreamC
 use crate::output::WindowsBridge;
 use crate::output::{ActiveOutput, OutputBuffers, OutputControl, OutputEvent};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::linux_backend::{LinuxVideoPath, LinuxVideoSelection};
 
 // Keep native input sampling below one rendered frame even at 120 Hz. SDL can
@@ -71,7 +71,7 @@ pub(crate) enum HostCommand {
         control: MediaRuntimeControl,
         reply: Sender<Result<(), String>>,
     },
-    Cursor(Vec<u8>),
+    Cursor(CursorUpdate),
     #[cfg(target_os = "macos")]
     ConfigureMacH264 {
         parameter_sets: opennow_streamer_platform_macos::H264ParameterSets,
@@ -87,12 +87,18 @@ pub(crate) enum HostCommand {
         format: opennow_streamer_platform_macos::Av1Format,
         reply: Sender<Result<opennow_streamer_platform_macos::StreamSink, String>>,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     FallbackLinux {
         reason: String,
     },
     Stop,
     Shutdown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CursorUpdate {
+    pub start_id: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -104,9 +110,9 @@ pub struct MediaRuntime {
     use_hardware: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     windows_bridge: Arc<WindowsBridge>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_selection: LinuxVideoSelection,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_software_fallback: Arc<AtomicBool>,
     mode: MediaRuntimeMode,
 }
@@ -129,6 +135,17 @@ pub struct EmbeddedRuntimeConfig {
 }
 
 impl MediaRuntime {
+    pub fn published_video_frames(&self) -> Option<u64> {
+        match &self.mode {
+            MediaRuntimeMode::Embedded { frames, .. } => Some(frames.published_frames()),
+            _ => None,
+        }
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.output.audio_muted.store(muted, Ordering::Release);
+    }
+
     pub const fn is_embedded(&self) -> bool {
         matches!(self.mode, MediaRuntimeMode::Embedded { .. })
     }
@@ -143,6 +160,10 @@ impl MediaRuntime {
             }
             _ => crate::video_backends(),
         }
+    }
+
+    pub fn graphics_adapters(&self) -> Vec<opennow_streamer_protocol::GraphicsAdapterCapability> {
+        crate::graphics_adapter_capabilities(self.windows_adapter_luid().map(|luid| luid.get()))
     }
 
     fn windows_adapter_luid(&self) -> Option<crate::WindowsAdapterLuid> {
@@ -200,6 +221,14 @@ impl MediaRuntime {
     }
 
     pub fn validate_backend(&self, requested: &str) -> Result<(), String> {
+        if crate::HARDWARE_ONLY
+            && matches!(
+                requested.trim().to_ascii_lowercase().as_str(),
+                "software" | "ffmpeg"
+            )
+        {
+            return Err(crate::HARDWARE_ONLY_ERROR.to_owned());
+        }
         if !self.is_embedded() {
             return Ok(());
         }
@@ -207,15 +236,20 @@ impl MediaRuntime {
         let supported = matches!(requested, "auto" | "d3d11");
         #[cfg(target_os = "macos")]
         let supported = matches!(requested, "auto" | "videotoolbox");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let supported = requested == "auto"
-            || (matches!(requested, "vulkan" | "cuda" | "nvdec" | "vaapi" | "v4l2")
-                && self.video_backends().iter().any(|backend| {
-                    backend.available
-                        && (backend.backend == requested
-                            || (requested == "nvdec" && backend.backend == "cuda"))
-                }));
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+            || self.video_backends().iter().any(|backend| {
+                backend.available
+                    && (backend.backend == requested
+                        || (requested == "nvdec" && backend.backend == "cuda")
+                        || (matches!(requested, "software" | "ffmpeg")
+                            && backend.backend == "ffmpeg"))
+            });
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            any(target_os = "linux", target_os = "freebsd")
+        )))]
         let supported = requested == "auto";
         if supported {
             Ok(())
@@ -254,7 +288,7 @@ impl MediaRuntime {
             }
             if !cfg!(any(
                 target_os = "windows",
-                target_os = "linux",
+                any(target_os = "linux", target_os = "freebsd"),
                 target_os = "macos"
             )) {
                 return Err(
@@ -327,13 +361,13 @@ impl MediaRuntime {
                     audio_device: &audio_device,
                 },
                 frames.clone(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 crate::linux_backend::select_embedded_video_path(
                     requested,
                     _config.vulkan_device.as_deref(),
                     stream,
                 ),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 _config.vulkan_device.clone(),
             )
             .inspect_err(|_| {
@@ -353,7 +387,7 @@ impl MediaRuntime {
                 stream,
                 #[cfg(target_os = "windows")]
                 Arc::clone(&self.windows_bridge),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 Arc::clone(&self.linux_software_fallback),
             )?;
             if self.paused.load(Ordering::Acquire) {
@@ -373,7 +407,7 @@ impl MediaRuntime {
         response
             .recv_timeout(HOST_START_TIMEOUT)
             .map_err(|_| "native media host did not start on the UI thread".to_owned())??;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(reason) = self.linux_selection.fallback_reason.clone() {
             let _ = feedback.send(MediaFeedback::BackendFallback {
                 from: "Linux Vulkan presentation",
@@ -393,9 +427,9 @@ impl MediaRuntime {
             stream,
             #[cfg(target_os = "windows")]
             Arc::clone(&self.windows_bridge),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             self.linux_selection.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Arc::clone(&self.linux_software_fallback),
         ) {
             Ok(session) => {
@@ -424,7 +458,7 @@ impl MediaRuntime {
             )
             .supports_format(VideoCodec::H265, VideoPixelFormat::Y410, true)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             use opennow_streamer_platform_linux::{PixelFormat, VideoCodec};
             matches!(&self.mode, MediaRuntimeMode::Embedded { config, .. }
@@ -434,7 +468,11 @@ impl MediaRuntime {
         {
             opennow_streamer_platform_macos::probe_h265_hdr_444_hardware()
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd"),
+            target_os = "macos"
+        )))]
         false
     }
 
@@ -494,9 +532,9 @@ pub struct MainThreadHost {
     use_macos_hardware: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     windows_bridge: Arc<WindowsBridge>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_selection: LinuxVideoSelection,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     linux_software_fallback: Arc<AtomicBool>,
 }
 
@@ -542,11 +580,11 @@ impl MainThreadHost {
                         output.stop();
                     }
                     let requested_hardware = self.use_macos_hardware.load(Ordering::Acquire);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     let requested_linux_hardware = self.linux_selection.use_vulkan_output
                         && matches!(self.linux_selection.path, LinuxVideoPath::Hardware(_))
                         && !self.linux_software_fallback.load(Ordering::Acquire);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
                     let requested_linux_hardware = false;
                     let mut startup_fallback = None;
                     let initialized = match initialize_output(
@@ -564,22 +602,28 @@ impl MainThreadHost {
                     ) {
                         Ok(output) => Ok(output),
                         Err(hardware_error) if requested_hardware || requested_linux_hardware => {
-                            self.use_macos_hardware.store(false, Ordering::Release);
-                            #[cfg(target_os = "windows")]
-                            self.windows_bridge.fall_back_to_software();
-                            startup_fallback = Some(hardware_error);
-                            initialize_output(
-                                Arc::clone(&self.output),
-                                surface.as_ref(),
-                                paused,
-                                false,
-                                MediaSessionConfig {
-                                    stream,
-                                    audio_device: &active_audio_device,
+                            retry_software_output(
+                                crate::HARDWARE_ONLY,
+                                hardware_error.clone(),
+                                || {
+                                    self.use_macos_hardware.store(false, Ordering::Release);
+                                    #[cfg(target_os = "windows")]
+                                    self.windows_bridge.fall_back_to_software();
+                                    startup_fallback = Some(hardware_error);
+                                    initialize_output(
+                                        Arc::clone(&self.output),
+                                        surface.as_ref(),
+                                        paused,
+                                        false,
+                                        MediaSessionConfig {
+                                            stream,
+                                            audio_device: &active_audio_device,
+                                        },
+                                        false,
+                                        #[cfg(target_os = "windows")]
+                                        Arc::clone(&self.windows_bridge),
+                                    )
                                 },
-                                false,
-                                #[cfg(target_os = "windows")]
-                                Arc::clone(&self.windows_bridge),
                             )
                         }
                         Err(error) => Err(error),
@@ -663,18 +707,28 @@ impl MainThreadHost {
                     reply,
                 }) => {
                     static SURFACE_LOG_REMAINING: AtomicU64 = AtomicU64::new(12);
-                    if SURFACE_LOG_REMAINING
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                            remaining.checked_sub(1)
-                        })
-                        .is_ok()
-                    {
+                    let mut remaining = SURFACE_LOG_REMAINING.load(Ordering::Relaxed);
+                    let log_surface = loop {
+                        let Some(next) = remaining.checked_sub(1) else {
+                            break false;
+                        };
+                        match SURFACE_LOG_REMAINING.compare_exchange_weak(
+                            remaining,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break true,
+                            Err(current) => remaining = current,
+                        }
+                    };
+                    if log_surface {
                         eprintln!(
                             "NVST surface-update visible={} rect={:?}",
                             new_surface.visible, new_surface.screen_rect
                         );
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     let linux_hardware =
                         active.as_ref().is_some_and(ActiveOutput::is_linux_hardware);
                     let result = if let Some(output) = active.as_mut() {
@@ -682,21 +736,30 @@ impl MainThreadHost {
                     } else {
                         Ok(())
                     };
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     let mut result = result;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     if linux_hardware && let Err(reason) = &result {
-                        match initialize_output(
-                            Arc::clone(&self.output),
-                            Some(&new_surface),
-                            paused,
-                            false,
-                            MediaSessionConfig {
-                                stream: active_stream,
-                                audio_device: &active_audio_device,
-                            },
-                            false,
-                        ) {
+                        let replacement =
+                            retry_software_output(crate::HARDWARE_ONLY, reason.clone(), || {
+                                // SDL allows one event pump per process: release the failed
+                                // output's before the replacement asks for its own.
+                                if let Some(current) = active.as_mut() {
+                                    current.release_event_pump();
+                                }
+                                initialize_output(
+                                    Arc::clone(&self.output),
+                                    Some(&new_surface),
+                                    paused,
+                                    false,
+                                    MediaSessionConfig {
+                                        stream: active_stream,
+                                        audio_device: &active_audio_device,
+                                    },
+                                    false,
+                                )
+                            });
+                        match replacement {
                             Ok(output) => {
                                 if let Some(current) = active.as_mut() {
                                     current.stop();
@@ -818,25 +881,33 @@ impl MainThreadHost {
                     }
                     let _ = reply.send(result);
                 }
-                Ok(HostCommand::Cursor(bytes)) => {
+                Ok(HostCommand::Cursor(update)) => {
                     if let Some(output) = active.as_mut() {
-                        output.update_cursor(&bytes);
+                        output.update_cursor(&update.bytes);
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 Ok(HostCommand::FallbackLinux { reason }) => {
-                    self.linux_software_fallback.store(true, Ordering::Release);
-                    let replacement = initialize_output(
-                        Arc::clone(&self.output),
-                        surface.as_ref(),
-                        paused,
-                        false,
-                        MediaSessionConfig {
-                            stream: active_stream,
-                            audio_device: &active_audio_device,
-                        },
-                        false,
-                    );
+                    let replacement =
+                        retry_software_output(crate::HARDWARE_ONLY, reason.clone(), || {
+                            self.linux_software_fallback.store(true, Ordering::Release);
+                            // SDL allows one event pump per process: release the failed
+                            // output's before the replacement asks for its own.
+                            if let Some(current) = active.as_mut() {
+                                current.release_event_pump();
+                            }
+                            initialize_output(
+                                Arc::clone(&self.output),
+                                surface.as_ref(),
+                                paused,
+                                false,
+                                MediaSessionConfig {
+                                    stream: active_stream,
+                                    audio_device: &active_audio_device,
+                                },
+                                false,
+                            )
+                        });
                     match replacement {
                         Ok(output) => {
                             if let Some(current) = active.as_mut() {
@@ -855,10 +926,17 @@ impl MainThreadHost {
                         Err(fallback_error) => {
                             if let Some(feedback) = feedback.as_ref() {
                                 let _ = feedback.send(MediaFeedback::OutputError {
-                                    message: format!(
-                                        "Linux hardware fallback failed: {fallback_error}"
-                                    ),
+                                    message: if crate::HARDWARE_ONLY {
+                                        fallback_error
+                                    } else {
+                                        format!("Linux hardware fallback failed: {fallback_error}")
+                                    },
                                 });
+                            }
+                            if crate::HARDWARE_ONLY
+                                && let Some(current) = active.as_mut()
+                            {
+                                current.stop();
                             }
                             active = None;
                             feedback = None;
@@ -1054,19 +1132,28 @@ impl MainThreadHost {
                                 }
                             }
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                         if output.is_linux_hardware() {
-                            output.stop();
-                            let fallback = initialize_output(
-                                Arc::clone(&self.output),
-                                surface.as_ref(),
-                                paused,
-                                false,
-                                MediaSessionConfig {
-                                    stream: active_stream,
-                                    audio_device: &active_audio_device,
+                            let fallback = retry_software_output(
+                                crate::HARDWARE_ONLY,
+                                message.clone(),
+                                || {
+                                    output.stop();
+                                    // SDL allows one event pump per process: release the failed
+                                    // output's before the replacement asks for its own.
+                                    output.release_event_pump();
+                                    initialize_output(
+                                        Arc::clone(&self.output),
+                                        surface.as_ref(),
+                                        paused,
+                                        false,
+                                        MediaSessionConfig {
+                                            stream: active_stream,
+                                            audio_device: &active_audio_device,
+                                        },
+                                        false,
+                                    )
                                 },
-                                false,
                             );
                             if let Ok(replacement) = fallback {
                                 *output = replacement;
@@ -1104,9 +1191,23 @@ impl MainThreadHost {
 pub fn create_runtime() -> Result<(MainThreadHost, MediaRuntime), String> {
     ensure_macos_main_thread()?;
     let use_macos_hardware = Arc::new(AtomicBool::new(use_hardware_backend()));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let linux_selection = crate::linux_backend::select_video_path();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if crate::HARDWARE_ONLY
+        && (matches!(linux_selection.path, LinuxVideoPath::Software)
+            || !linux_selection.use_vulkan_output)
+    {
+        return Err(format!(
+            "{}: {}",
+            crate::HARDWARE_ONLY_ERROR,
+            linux_selection
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("hardware Vulkan presentation is unavailable")
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let linux_software_fallback = Arc::new(AtomicBool::new(matches!(
         linux_selection.path,
         LinuxVideoPath::Software
@@ -1124,9 +1225,9 @@ pub fn create_runtime() -> Result<(MainThreadHost, MediaRuntime), String> {
             use_macos_hardware: Arc::clone(&use_macos_hardware),
             #[cfg(target_os = "windows")]
             windows_bridge: Arc::clone(&windows_bridge),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_selection: linux_selection.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback: Arc::clone(&linux_software_fallback),
         },
         MediaRuntime {
@@ -1137,9 +1238,9 @@ pub fn create_runtime() -> Result<(MainThreadHost, MediaRuntime), String> {
             use_hardware: use_macos_hardware,
             #[cfg(target_os = "windows")]
             windows_bridge,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_selection,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback,
             mode: MediaRuntimeMode::Standalone,
         },
@@ -1153,7 +1254,7 @@ pub fn create_embedded_runtime(frames: GraphicsFramePublisher) -> MediaRuntime {
 pub fn create_embedded_runtime_with_input(
     frames: GraphicsFramePublisher,
     captured_input: Arc<crate::CapturedInputQueue>,
-    cursor_update: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    cursor_update: Option<Arc<dyn Fn(CursorUpdate) + Send + Sync>>,
 ) -> MediaRuntime {
     create_embedded_runtime_with_config(
         frames,
@@ -1166,7 +1267,7 @@ pub fn create_embedded_runtime_with_input(
 pub fn create_embedded_runtime_with_config(
     frames: GraphicsFramePublisher,
     captured_input: Arc<crate::CapturedInputQueue>,
-    cursor_update: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    cursor_update: Option<Arc<dyn Fn(CursorUpdate) + Send + Sync>>,
     config: EmbeddedRuntimeConfig,
 ) -> MediaRuntime {
     let (commands, receiver) = mpsc::channel();
@@ -1209,14 +1310,14 @@ pub fn create_embedded_runtime_with_config(
                                 microphone = None;
                             }
                         }
-                        HostCommand::Cursor(bytes) => {
+                        HostCommand::Cursor(cursor) => {
                             if let Some(update) = &cursor_update {
-                                update(bytes);
+                                update(cursor);
                             }
                         }
                         HostCommand::AudioDevices(request) => {
                             let reply = &request.reply;
-                            #[cfg(all(target_os = "linux", not(test)))]
+                            #[cfg(all(any(target_os = "linux", target_os = "freebsd"), not(test)))]
                             let devices = opennow_streamer_platform_linux::audio_output_devices()
                                 .map(|devices| {
                                     devices
@@ -1243,7 +1344,7 @@ pub fn create_embedded_runtime_with_config(
                                 })
                                 .map_err(|error| error.to_string());
                             #[cfg(not(any(
-                                target_os = "linux",
+                                any(target_os = "linux", target_os = "freebsd"),
                                 target_os = "windows",
                                 target_os = "macos",
                                 test
@@ -1303,7 +1404,7 @@ pub fn create_embedded_runtime_with_config(
             host_output.stop_microphone();
             drop(microphone);
         });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let linux_selection = crate::linux_backend::select_video_path();
     MediaRuntime {
         commands,
@@ -1313,9 +1414,9 @@ pub fn create_embedded_runtime_with_config(
         use_hardware: Arc::new(AtomicBool::new(true)),
         #[cfg(target_os = "windows")]
         windows_bridge: Arc::new(WindowsBridge::new()),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         linux_selection,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         linux_software_fallback: Arc::new(AtomicBool::new(false)),
         mode: MediaRuntimeMode::Embedded { frames, config },
     }
@@ -1336,9 +1437,9 @@ impl TestMediaRuntimeHost {
 #[cfg(feature = "test-runtime")]
 pub fn create_test_runtime() -> (TestMediaRuntimeHost, MediaRuntime) {
     let use_macos_hardware = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let linux_selection = crate::linux_backend::select_video_path();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let linux_software_fallback = Arc::new(AtomicBool::new(matches!(
         linux_selection.path,
         LinuxVideoPath::Software
@@ -1389,7 +1490,7 @@ pub fn create_test_runtime() -> (TestMediaRuntimeHost, MediaRuntime) {
                     HostCommand::ConfigureMacAv1 { reply, .. } => {
                         let _ = reply.send(Err("test media runtime has no decoder".to_owned()));
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     HostCommand::FallbackLinux { .. } => {}
                     HostCommand::Shutdown => break,
                 }
@@ -1408,13 +1509,27 @@ pub fn create_test_runtime() -> (TestMediaRuntimeHost, MediaRuntime) {
             use_hardware: use_macos_hardware,
             #[cfg(target_os = "windows")]
             windows_bridge,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_selection,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_software_fallback,
             mode: MediaRuntimeMode::Test,
         },
     )
+}
+
+// Apply policy before invoking a software factory or changing backend state.
+// Otherwise a constructor's policy rejection masks the original hardware error.
+fn retry_software_output<T>(
+    hardware_only: bool,
+    hardware_error: String,
+    initialize_software: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if hardware_only {
+        Err(hardware_error)
+    } else {
+        initialize_software()
+    }
 }
 
 fn initialize_output(
@@ -1520,6 +1635,91 @@ fn ensure_macos_main_thread() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hardware_only_output_recovery_preserves_failure_without_opening_software() {
+        let backend_changed = std::cell::Cell::new(false);
+        let hardware_error = "Vulkan surface reconfiguration failed: ERROR_SURFACE_LOST_KHR";
+        let result = super::retry_software_output(true, hardware_error.to_owned(), || {
+            backend_changed.set(true);
+            Ok("software output")
+        });
+        assert_eq!(result, Err(hardware_error.to_owned()));
+        assert!(
+            !backend_changed.get(),
+            "forbidden software factory must not run"
+        );
+    }
+
+    #[test]
+    fn normal_output_recovery_retains_software_factory_success_and_failure() {
+        let attempts = std::cell::Cell::new(0);
+        let success =
+            super::retry_software_output(false, "hardware startup failed".to_owned(), || {
+                attempts.set(attempts.get() + 1);
+                Ok("software output")
+            });
+        assert_eq!(success, Ok("software output"));
+        let failure =
+            super::retry_software_output::<()>(false, "hardware startup failed".to_owned(), || {
+                attempts.set(attempts.get() + 1);
+                Err("software output failed".to_owned())
+            });
+        assert_eq!(failure, Err("software output failed".to_owned()));
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn hardware_only_runtime_rejects_explicit_software_settings_before_startup() {
+        let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
+        let runtime = super::create_embedded_runtime(frames);
+        if crate::HARDWARE_ONLY {
+            for requested in ["software", "ffmpeg", " SOFTWARE "] {
+                assert!(
+                    runtime
+                        .validate_backend(requested)
+                        .unwrap_err()
+                        .contains("hardware-only")
+                );
+            }
+        }
+        assert!(runtime.validate_backend("auto").is_ok());
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn embedded_host_preserves_cursor_session_identity() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
+        let (sender, receiver) = mpsc::channel();
+        let runtime = super::create_embedded_runtime_with_input(
+            frames,
+            Arc::new(crate::CapturedInputQueue::default()),
+            Some(Arc::new(move |update| sender.send(update).unwrap())),
+        );
+        for start_id in ["old", "replacement", "old"] {
+            runtime
+                .commands
+                .send(super::HostCommand::Cursor(super::CursorUpdate {
+                    start_id: start_id.to_owned(),
+                    bytes: vec![0, 0],
+                }))
+                .unwrap();
+        }
+        for start_id in ["old", "replacement", "old"] {
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+                super::CursorUpdate {
+                    start_id: start_id.to_owned(),
+                    bytes: vec![0, 0]
+                }
+            );
+        }
+        runtime.shutdown();
+    }
+
     #[test]
     fn embedded_runtime_snapshots_windows_adapter_selection() {
         let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
@@ -1672,12 +1872,21 @@ mod tests {
         next_microphone(&terminal_receiver);
 
         runtime.commands.send(HostCommand::Stop).unwrap();
-        runtime.commands.send(HostCommand::Cursor(vec![1])).unwrap();
+        runtime
+            .commands
+            .send(HostCommand::Cursor(super::CursorUpdate {
+                start_id: "audio-session".to_owned(),
+                bytes: vec![1],
+            }))
+            .unwrap();
         assert_eq!(
             cursor_received
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap(),
-            vec![1]
+            super::CursorUpdate {
+                start_id: "audio-session".to_owned(),
+                bytes: vec![1]
+            }
         );
         assert!(!restarted_receiver.status().enabled);
         assert!(!restarted_receiver.capture_device_open());
@@ -1793,7 +2002,7 @@ mod tests {
         runtime.shutdown();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn hdr_444_without_shared_vulkan_device_never_falls_back_to_cpu() {
         let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
@@ -1872,6 +2081,38 @@ mod tests {
 
     #[cfg(feature = "test-runtime")]
     #[test]
+    fn audio_mute_survives_session_restart_without_pausing_media_or_microphone() {
+        use std::sync::atomic::Ordering;
+
+        let (host, runtime) = super::create_test_runtime();
+        runtime.set_audio_muted(true);
+        for _ in 0..2 {
+            let (feedback, _) = std::sync::mpsc::channel();
+            let media = runtime
+                .start(feedback, crate::MediaStreamConfig::default())
+                .unwrap();
+            assert!(runtime.output.audio_muted.load(Ordering::Acquire));
+            assert!(!runtime.paused.load(Ordering::Acquire));
+            let shared = crate::microphone::MicrophoneShared::new();
+            let microphone = crate::MicrophoneSession::from_shared(std::sync::Arc::clone(&shared));
+            runtime.output.set_microphone(&shared);
+            let clock = runtime.output.microphone_clock();
+            for muted in [false, true] {
+                runtime.set_audio_muted(muted);
+                assert_eq!(runtime.output.audio_muted.load(Ordering::Acquire), muted);
+                assert!(!runtime.paused.load(Ordering::Acquire));
+                assert!(microphone.receiver().status().enabled);
+                assert_eq!(runtime.output.microphone_clock(), clock);
+            }
+            media.stop();
+            assert!(runtime.output.audio_muted.load(Ordering::Acquire));
+        }
+        runtime.shutdown();
+        host.join().unwrap();
+    }
+
+    #[cfg(feature = "test-runtime")]
+    #[test]
     fn audio_device_start_resets_microphone_but_enumeration_does_not() {
         let (host, runtime) = super::create_test_runtime();
         let shared = crate::microphone::MicrophoneShared::new();
@@ -1933,7 +2174,7 @@ mod tests {
         host.join().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn embedded_runtime_without_an_owner_disables_vulkan() {
         let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
@@ -1947,6 +2188,31 @@ mod tests {
         assert!(vulkan.codecs.iter().all(|codec| !codec.available));
         assert!(runtime.validate_backend("vulkan").is_err());
         assert!(runtime.validate_backend("auto").is_ok());
+        runtime.shutdown();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn embedded_runtime_accepts_software_only_when_the_cpu_decoder_is_available() {
+        let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
+        let runtime = super::create_embedded_runtime(frames);
+        let software_available = runtime
+            .video_backends()
+            .iter()
+            .any(|backend| backend.backend == "ffmpeg" && backend.available);
+        for requested in ["software", "ffmpeg"] {
+            assert_eq!(
+                runtime.validate_backend(requested).is_ok(),
+                software_available,
+                "{requested}"
+            );
+        }
+        for unsupported in ["hardware", "d3d12", "videotoolbox", "invalid"] {
+            assert!(
+                runtime.validate_backend(unsupported).is_err(),
+                "{unsupported}"
+            );
+        }
         runtime.shutdown();
     }
 
@@ -2004,6 +2270,7 @@ mod tests {
                 clock_rate_hz: 90_000,
                 keyframe: true,
                 contiguous: true,
+                ssrc: None,
             }),
             PushOutcome::Queued
         );

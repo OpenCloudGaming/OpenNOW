@@ -132,12 +132,19 @@ int AcceptanceSession::startSessionLaunchWorkload()
             QKeyEvent release(QEvent::KeyRelease, value, Qt::NoModifier);
             QGuiApplication::sendEvent(window, &release);
         };
+        const auto saveStreamEvidence = [this, window](const QString &suffix) {
+            const auto index = m_arguments.indexOf(u"--screenshot-stream"_s);
+            if (index < 0) return true;
+            return index + 1 < m_arguments.size()
+                && window->grabWindow().save(m_arguments.at(index + 1) + suffix + u".png"_s);
+        };
         const int tick = ++state->tick;
         auto *cover = window->findChild<QQuickItem *>(u"desktopSessionStarting"_s);
+        auto *spinner = cover ? cover->findChild<QObject *>(u"sessionLaunchSpinner"_s) : nullptr;
         auto *motion = window->findChild<QObject *>(u"sessionLaunchMotion"_s);
         auto *surface = window->findChild<QQuickItem *>(u"streamSurfaceHost"_s);
         auto *pageLoader = window->findChild<QObject *>(u"desktopPageLoader"_s);
-        if (!require(!m_qmlWarningOccurred && cover && motion && surface && pageLoader,
+        if (!require(!m_qmlWarningOccurred && cover && spinner && motion && surface && pageLoader,
                      "missing launch fixture or QML warning")) return;
         if (!require((window->visibility() == QWindow::FullScreen) == fullscreen,
                      "launch changed the window mode")) return;
@@ -157,16 +164,23 @@ int AcceptanceSession::startSessionLaunchWorkload()
             if (!require(cover->isVisible() && progress == 1 && !surface->isEnabled()
                     && cover->property("statusText").toString() == u"Queue position 12"_s,
                     "queue did not show its actual position")) return;
+            if (!require(!spinner->property("running").toBool(),
+                    "waiting in the queue kept the spinner running")) return;
             const auto shot = m_arguments.indexOf(u"--screenshot"_s);
             if (shot >= 0 && !require(shot + 1 < m_arguments.size()
                     && window->grabWindow().save(m_arguments.at(shot + 1)),
                     "could not save launch screenshot")) return;
+            auto updatedQueue = session;
+            updatedQueue.insert(u"queuePosition"_s, 11);
+            store->setProperty("activeSession", updatedQueue);
             key(Qt::Key_Escape);
         }
         if (tick == 35) {
             if (!require(m_controller.overlay() == u"desktop-stream-exit-confirm"_s
                     && cover->isVisible() && m_controller.route() == u"inserting"_s,
                     "queue cancellation bypassed confirmation")) return;
+            if (!require(cover->property("statusText").toString() == u"Queue position 11"_s
+                    && !spinner->property("running").toBool(), "queue update restarted the spinner or hid its position")) return;
             key(Qt::Key_Escape);
             auto preparing = session;
             preparing.insert(u"queuePosition"_s, 0);
@@ -176,6 +190,8 @@ int AcceptanceSession::startSessionLaunchWorkload()
         if (tick == 45) {
             if (!require(cover->property("statusText").toString() == u"Preparing your game"_s
                     && m_controller.overlay().isEmpty(), "queue did not advance to preparation")) return;
+            if (!require(spinner->property("running").toBool() == !m_controller.reducedMotion(),
+                    "preparation did not respect the motion preference after leaving the queue")) return;
             store->setProperty("streamState", u"ready"_s);
             m_controller.navigate(u"stream"_s);
             if (!require(event({{u"type"_s, u"status"_s}, {u"status"_s, u"streaming"_s}}),
@@ -207,11 +223,19 @@ int AcceptanceSession::startSessionLaunchWorkload()
         if (tick == 120) {
             if (!require(!cover->isVisible() && surface->isEnabled(),
                          "statistics reopened the launch screen")) return;
+            if (!require(m_controller.overlay() == u"desktop-stream-stats"_s,
+                         "statistics overlay is not shown over the stream surface")) return;
+            if (m_arguments.contains(u"--smoke-session-launch-video"_s)
+                && !require(video->rendered.load(), "statistics covered a non-playing video item")) return;
+            if (!require(saveStreamEvidence(u"-stats"_s), "could not save stream statistics capture")) return;
             m_controller.showOverlay(u"desktop-stream-menu"_s);
         }
         if (tick == 130) {
             if (!require(!cover->isVisible() && !surface->property("inputEnabled").toBool(),
                          "session menu failed to retain video and block input")) return;
+            if (m_arguments.contains(u"--smoke-session-launch-video"_s)
+                && !require(video->rendered.load(), "menu covered a non-playing video item")) return;
+            if (!require(saveStreamEvidence(u"-menu"_s), "could not save stream menu capture")) return;
             m_controller.showOverlay({});
             store->setProperty("streamer", starting);
             store->setProperty("streamState", u"reconnecting"_s);
@@ -226,6 +250,10 @@ int AcceptanceSession::startSessionLaunchWorkload()
             if (!require(m_controller.overlay() == u"desktop-stream-exit-confirm"_s
                     && !surface->property("inputEnabled").toBool(),
                     "first frame dismissed confirmation or enabled gameplay behind it")) return;
+            if (m_arguments.contains(u"--smoke-session-launch-video"_s)
+                && !require(video->rendered.load(), "confirmation covered a non-playing video item")) return;
+            if (!require(saveStreamEvidence(u"-confirm"_s),
+                         "could not save stream confirmation capture")) return;
             key(Qt::Key_Escape);
             store->setProperty("streamer", QVariantMap{{u"status"_s, u"error"_s},
                 {u"message"_s, u"Connection interrupted"_s}});

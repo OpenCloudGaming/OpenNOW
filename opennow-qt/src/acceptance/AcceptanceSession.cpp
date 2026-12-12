@@ -42,8 +42,14 @@ AcceptanceSession::AcceptanceSession(QGuiApplication &application,
 {
     QObject::connect(&m_engine, &QQmlApplicationEngine::warnings, this,
                      [this](const QList<QQmlError> &warnings) {
-                         m_qmlWarningOccurred = true;
                          for (const auto &warning : warnings) {
+                             const auto evicted = m_engine.rootContext()->contextProperty(u"ArtworkEvictionUrls"_s)
+                                 .toMap().value(u"cached"_s).toString();
+                             const bool expectedEviction = m_smokeTest && m_arguments.contains(u"--smoke-store-paging"_s)
+                                 && !evicted.isEmpty()
+                                 && (warning.description().endsWith(u"Cannot open: "_s + evicted)
+                                     || warning.description().endsWith(u"Cannot open: "_s + QUrl(evicted).toString()));
+                             if (!expectedEviction) m_qmlWarningOccurred = true;
                              const auto message = warning.toString().toUtf8();
                              std::fprintf(stderr, "%s\n", message.constData());
                          }
@@ -79,9 +85,12 @@ void AcceptanceSession::configureContext()
         const auto count = qBound(0, m_arguments.at(gpuCountIndex + 1).toInt(), 4);
         QList<GraphicsDeviceSelection::Adapter> adapters;
         for (int index = 0; index < count; ++index) {
+            const bool integrated = index > 0;
             adapters.append({u"fixture-gpu-%1"_s.arg(index),
-                index == 0 ? u"Intel UHD Graphics (fixture)"_s : u"NVIDIA GeForce RTX (fixture %1)"_s.arg(index),
-                quint64(index + 1), index == 0 ? 0ULL : 8ULL << 30, false});
+                index == 0 ? u"NVIDIA GeForce MX110 (fixture)"_s
+                           : u"Intel(R) HD Graphics 620 (fixture %1)"_s.arg(index),
+                quint64(index + 1), index == 0 ? 2ULL << 30 : 0ULL, false,
+                integrated, integrated, false});
         }
         adapters.append({u"fixture-software"_s, u"Software adapter (fixture)"_s, 99, 0, true});
         auto *devices = new GraphicsDeviceSelection(adapters, {}, &m_engine);

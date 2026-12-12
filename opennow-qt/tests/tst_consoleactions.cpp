@@ -23,21 +23,31 @@ public slots:
         const auto source = QStringLiteral(OPENNOW_QML_SOURCE_DIR);
         for (const auto &entry : {std::pair{"Theme", "theme/Theme.qml"},
                  {"InputPromptIcons", "components/InputPromptIcons.qml"},
+                 {"ConsoleStores", "components/ConsoleStores.qml"},
                  {"DesktopTokens", "desktop/components/DesktopTokens.qml"}}) {
             qmlRegisterSingletonType(QUrl::fromLocalFile(source + "/" + entry.second),
                                      "OpenNOW", 1, 0, entry.first);
         }
         for (const auto *name : {"AppChrome", "GlassPanel", "GlassButton", "ControllerGlyph",
                  "KeyboardGlyph", "HintBar", "NavPill", "ScreenBackground", "ArtworkSource",
-                 "RoundedArtwork", "PlatformPicker", "StoreBadge", "FilterDropdown",
-                 "PosterTile", "VirtualKeyboard"}) {
+                 "RoundedArtwork",
+                 "PosterTile", "VirtualKeyboard", "CloudLibraryActions", "ConsoleActionButton",
+                 "ConsoleSheetFrame", "ConsoleChoiceSheet", "ConsoleWarningSheet", "ConsoleStoreMark",
+                 "ConsoleStoreChip", "ConsoleFilterSheet", "FocusFrame", "MotionProgress", "GameTile",
+                 "HomeTileMenu"}) {
             qmlRegisterType(QUrl::fromLocalFile(source + "/components/" + name + ".qml"),
                             "OpenNOW", 1, 0, name);
         }
-        for (const auto *name : {"GameDetailScreen", "LibraryScreen"}) {
+        for (const auto *name : {"DesktopButton", "DesktopGlyph", "DesktopKeyHint"}) {
+            qmlRegisterType(QUrl::fromLocalFile(source + "/desktop/components/" + name + ".qml"),
+                            "OpenNOW", 1, 0, name);
+        }
+        for (const auto *name : {"GameDetailScreen", "LibraryScreen", "HomeScreen", "StoreScreen"}) {
             qmlRegisterType(QUrl::fromLocalFile(source + "/screens/" + name + ".qml"),
                             "OpenNOW", 1, 0, name);
         }
+        qmlRegisterType(QUrl::fromLocalFile(source + "/desktop/settings/controls/DesktopSettingsIcon.qml"),
+                        "OpenNOW", 1, 0, "DesktopSettingsIcon");
         QFontDatabase::addApplicationFont(QStringLiteral(":/qt/qml/OpenNOW/res/fonts/Nunito-Variable.ttf"));
         m_app.setReducedMotion(true);
     }

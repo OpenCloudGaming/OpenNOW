@@ -2,13 +2,20 @@
 
 #[cfg(any(windows, test))]
 mod aperture;
+#[cfg(any(windows, test))]
+mod decoder_color;
+mod decoder_order;
 mod format;
 mod queue;
 #[cfg(any(windows, test))]
 mod y410_color;
 
+mod adapter_decode;
+
 #[cfg(windows)]
 mod windows;
+
+pub use adapter_decode::{AdapterDecodeIndex, graphics_adapter_capabilities};
 
 #[cfg(windows)]
 pub use windows::{
@@ -26,11 +33,12 @@ use opennow_streamer_protocol::log;
 use crate::queue::BoundedQueue;
 
 pub use format::{
-    AudioFormat, BackendConfig, Bounds, EncodedVideoFrame, ExistingWindow, OwnedWindow, PcmFrame,
-    SurfaceTarget, VideoChromaFormat, VideoChromaSiting, VideoCodec, VideoColorMatrix,
-    VideoColorPrimaries, VideoFormat, VideoPixelFormat, VideoTransferFunction, WindowHandle,
+    AudioFormat, BackendConfig, Bounds, EncodedVideoFrame, ExistingWindow, MAX_DECODE_HEIGHT,
+    MAX_DECODE_WIDTH, OwnedWindow, PcmFrame, SurfaceTarget, VideoChromaFormat, VideoChromaSiting,
+    VideoCodec, VideoColorMatrix, VideoColorPrimaries, VideoFormat, VideoPixelFormat,
+    VideoTransferFunction, WindowHandle,
 };
-pub use queue::PushOutcome;
+pub use queue::{CompressedAdmit, GapAdmit, PushOutcome, ReferenceGap, admit_compressed_frame};
 
 /// Burst allowance for adaptive video delivery. The decoded presenter uses
 /// the same bound and trims stale frames before presentation, keeping latency
@@ -280,6 +288,8 @@ enum Control {
 
 #[derive(Debug)]
 struct Shared {
+    #[cfg(windows)]
+    audio_muted: Arc<std::sync::atomic::AtomicBool>,
     video: BoundedQueue<EncodedVideoFrame>,
     audio: BoundedQueue<PcmFrame>,
     video_format: Mutex<VideoFormat>,
@@ -351,13 +361,19 @@ impl WindowsBackend {
     }
 
     pub fn start_for(api: WindowsGraphicsApi, config: BackendConfig) -> Result<Self, BackendError> {
-        Self::start_for_mode(api, WindowsDecoderMode::Hardware, config)
+        Self::start_for_mode(
+            api,
+            WindowsDecoderMode::Hardware,
+            config,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
     }
 
     pub fn start_for_mode(
         api: WindowsGraphicsApi,
         decoder_mode: WindowsDecoderMode,
         config: BackendConfig,
+        audio_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, BackendError> {
         config.validate()?;
         #[cfg(windows)]
@@ -382,7 +398,7 @@ impl WindowsBackend {
         #[cfg(not(windows))]
         {
             let _ = api;
-            let _ = (decoder_mode, config);
+            let _ = (decoder_mode, config, audio_muted);
             log::log_line(
                 "WARN",
                 "decode",
@@ -395,6 +411,7 @@ impl WindowsBackend {
         {
             log::log_line("INFO", "decode", &describe());
             let shared = Arc::new(Shared {
+                audio_muted,
                 video: BoundedQueue::new(config.video_queue_capacity),
                 audio: BoundedQueue::new(config.audio_queue_capacity),
                 video_format: Mutex::new(config.video),
@@ -457,7 +474,7 @@ impl WindowsBackend {
         let outcome = self
             .shared
             .video
-            .push_or_clear_on_overflow(frame, key_frame)
+            .push_or_clear_on_overflow(frame, key_frame, |queued| queued.key_frame)
             .map_err(|_| BackendError::NotRunning(self.state()))?;
         if outcome == PushOutcome::DroppedOldest {
             let _ = self
@@ -667,6 +684,8 @@ mod tests {
                 visible: false,
             })),
             state: AtomicU8::new(state as u8),
+            #[cfg(windows)]
+            audio_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             paused: std::sync::atomic::AtomicBool::new(false),
             events: BoundedQueue::new(8),
             presented_frames: AtomicU64::new(0),

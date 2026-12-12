@@ -8,6 +8,7 @@ description = "Linux media backend for the OpenNOW native streamer"
 
 [features]
 default = ["vulkan"]
+hardware-only = []
 vaapi = ["dep:cros-codecs"]
 vulkan = ["dep:ash", "dep:ash-window", "dep:raw-window-handle"]
 ffmpeg = ["dep:ffmpeg-next"]
@@ -19,6 +20,7 @@ ffmpeg-bundled = [
     "ffmpeg-sys-next/build-nvdec",
     "ffmpeg-sys-next/build-vulkan",
     "ffmpeg-sys-next/build-vaapi",
+    "ffmpeg-sys-next/build-drm",
 ]
 
 [dependencies]
@@ -36,6 +38,10 @@ raw-window-handle = { version = "0.6", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
+anyhow = "1"
+# The Linux backend loads libopus at runtime; tests use the workspace encoder to
+# produce packets the runtime-loaded decoder can conceal around.
+opus.workspace = true
 static_assertions = "1"
 
 [lints.rust]

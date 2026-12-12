@@ -1,8 +1,13 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use str0m::Rtc;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+
+#[cfg(test)]
+use crate::nvst_budget::TEXT_BATCH_GUARD;
+use crate::nvst_budget::{WriteClass, admit_write};
 
 pub(crate) const CONTROL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
 pub(crate) const INPUT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -16,6 +21,7 @@ const INPUT_PARTIAL_LABEL: &str = "input_channel_partially_reliable";
 const CURSOR_LABEL: &str = "cursor_channel";
 const RTCP_ON_SCTP_LABEL: &str = "rtcp_on_sctp_private";
 const PARTIAL_RELIABLE_LIFETIME_MS: u16 = 300;
+const CUSTOM_PARTIAL_MAX_RETRANSMITS: u16 = 2;
 
 const COMMAND_SYSTEM_CURSOR: u16 = 0x010f;
 const COMMAND_BITMAP_CURSOR: u16 = 0x0110;
@@ -48,6 +54,7 @@ const INPUT_GAMEPAD: u32 = 12;
 const INPUT_HAPTICS_ENABLED: u32 = 13;
 const INPUT_LOCK_KEYS_SYNC: u32 = 19;
 const INPUT_TEXT: u32 = 23;
+const INPUT_MOUSE_SETTINGS: u32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NvstChannelReliability {
@@ -80,8 +87,8 @@ pub(crate) const NVST_CHANNEL_PROFILE: [NvstChannelDefinition; 8] = [
     NvstChannelDefinition {
         sid: 4,
         label: CUSTOM_PARTIAL_LABEL,
-        ordered: false,
-        reliability: NvstChannelReliability::Lifetime(PARTIAL_RELIABLE_LIFETIME_MS),
+        ordered: true,
+        reliability: NvstChannelReliability::MaxRetransmits(CUSTOM_PARTIAL_MAX_RETRANSMITS),
     },
     NvstChannelDefinition {
         sid: 6,
@@ -126,47 +133,27 @@ pub(crate) struct NvstInputChannels {
     pub(crate) control_partial: ChannelId,
     pub(crate) control_unreliable: ChannelId,
     pub(crate) input_partial: ChannelId,
-    pub(crate) cursor: ChannelId,
-    pub(crate) rtcp: ChannelId,
+    pub(crate) cursor: Option<ChannelId>,
+    pub(crate) rtcp: Option<ChannelId>,
 }
 
 impl NvstInputChannels {
-    pub(crate) fn send_text(
-        self,
-        rtc: &mut Rtc,
-        text: &opennow_streamer_protocol::text_input::UnicodeText,
-        timestamp_us: u64,
-    ) -> bool {
-        let messages = unicode_text_messages(text, timestamp_us);
-        let buffered: usize = self
-            .all()
-            .into_iter()
-            .chain([self.rtcp])
-            .filter_map(|id| rtc.channel(id).map(|mut channel| channel.buffered_amount()))
-            .sum();
-        let Some(mut channel) = rtc.channel(self.control_reliable) else {
-            return false;
-        };
-        let total_bytes: usize = messages.iter().map(|message| message.bytes.len()).sum();
-        if !text_batch_fits(buffered, total_bytes) {
-            return false;
-        }
-        if text.is_cancelled() {
-            return true;
-        }
-        messages
-            .iter()
-            .all(|message| channel.write(true, &message.bytes).unwrap_or(false))
-    }
-
-    pub(crate) fn create(rtc: &mut Rtc) -> Self {
-        let mut ids = Vec::with_capacity(NVST_CHANNEL_PROFILE.len());
-        for definition in NVST_CHANNEL_PROFILE {
+    pub(crate) fn create(rtc: &mut Rtc, bundle_video: bool) -> Self {
+        let mut ids = Vec::with_capacity(6);
+        for definition in &NVST_CHANNEL_PROFILE[..6] {
             ids.push(
                 rtc.direct_api()
-                    .create_data_channel(channel_config(definition)),
+                    .create_data_channel(channel_config(*definition)),
             );
         }
+        let cursor = bundle_video.then(|| {
+            rtc.direct_api()
+                .create_data_channel(channel_config(NVST_CHANNEL_PROFILE[6]))
+        });
+        let rtcp = bundle_video.then(|| {
+            rtc.direct_api()
+                .create_data_channel(channel_config(NVST_CHANNEL_PROFILE[7]))
+        });
         Self {
             control_reliable: ids[0],
             custom_reliable: ids[1],
@@ -174,13 +161,13 @@ impl NvstInputChannels {
             control_partial: ids[3],
             control_unreliable: ids[4],
             input_partial: ids[5],
-            cursor: ids[6],
-            rtcp: ids[7],
+            cursor,
+            rtcp,
         }
     }
 
     pub(crate) fn contains(self, id: ChannelId) -> bool {
-        self.all().contains(&id)
+        self.rtcp != Some(id) && self.all().any(|channel| channel == id)
     }
 
     pub(crate) fn label(self, id: ChannelId) -> &'static str {
@@ -196,9 +183,9 @@ impl NvstInputChannels {
             CONTROL_UNRELIABLE_LABEL
         } else if id == self.input_partial {
             INPUT_PARTIAL_LABEL
-        } else if id == self.cursor {
+        } else if Some(id) == self.cursor {
             CURSOR_LABEL
-        } else if id == self.rtcp {
+        } else if Some(id) == self.rtcp {
             RTCP_ON_SCTP_LABEL
         } else {
             "unknown"
@@ -206,11 +193,20 @@ impl NvstInputChannels {
     }
 
     pub(crate) fn send_control(self, rtc: &mut Rtc, bytes: &[u8]) -> bool {
-        write_channel(rtc, self.control_reliable, bytes)
+        self.write(rtc, self.control_reliable, bytes, WriteClass::Normal)
+    }
+
+    pub(crate) fn send_control_teardown(self, rtc: &mut Rtc, bytes: &[u8]) -> bool {
+        self.write(rtc, self.control_reliable, bytes, WriteClass::Teardown)
+    }
+
+    pub(crate) fn send_rtcp(self, rtc: &mut Rtc, bytes: &[u8]) -> bool {
+        self.rtcp
+            .is_some_and(|id| self.write(rtc, id, bytes, WriteClass::Normal))
     }
 
     pub(crate) fn send_partial_control(self, rtc: &mut Rtc, bytes: &[u8]) -> bool {
-        write_channel(rtc, self.control_partial, bytes)
+        self.write(rtc, self.control_partial, bytes, WriteClass::Normal)
     }
 
     pub(crate) fn send_keepalive(self, rtc: &mut Rtc, stream_value: u32) -> bool {
@@ -231,30 +227,78 @@ impl NvstInputChannels {
         self.send_control(rtc, &remote_cursor_tracking(enabled))
     }
 
-    pub(crate) fn send_encoded(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> bool {
-        let id = match message.route {
+    pub(crate) fn send_encoded(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> NvstInputWrite {
+        self.write_classified(
+            rtc,
+            self.encoded_channel(message),
+            &message.bytes,
+            WriteClass::Normal,
+        )
+    }
+
+    pub(crate) fn encoded_channel_is_open(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> bool {
+        rtc.channel(self.encoded_channel(message)).is_some()
+    }
+
+    fn encoded_channel(self, message: &NvstEncodedInput) -> ChannelId {
+        match message.route {
             NvstInputRoute::ControlReliable => self.control_reliable,
             NvstInputRoute::ControlPartial => self.control_partial,
             NvstInputRoute::InputPartial => self.input_partial,
-        };
-        write_channel(rtc, id, &message.bytes)
+        }
     }
 
-    fn all(self) -> [ChannelId; 7] {
+    fn write(self, rtc: &mut Rtc, id: ChannelId, bytes: &[u8], class: WriteClass) -> bool {
+        self.write_classified(rtc, id, bytes, class).is_sent()
+    }
+
+    fn write_classified(
+        self,
+        rtc: &mut Rtc,
+        id: ChannelId,
+        bytes: &[u8],
+        class: WriteClass,
+    ) -> NvstInputWrite {
+        if rtc.channel(id).is_none() {
+            return NvstInputWrite::Closed;
+        }
+        if !admit_write(self.buffered_total(rtc), bytes.len(), class).is_admitted() {
+            return NvstInputWrite::Deferred;
+        }
+        match rtc
+            .channel(id)
+            .map(|mut channel| channel.write(true, bytes))
+        {
+            Some(Ok(true)) => NvstInputWrite::Sent,
+            Some(Ok(false)) => NvstInputWrite::Deferred,
+            Some(Err(_)) | None => NvstInputWrite::Closed,
+        }
+    }
+
+    pub(crate) fn buffered_total(self, rtc: &mut Rtc) -> usize {
+        self.all()
+            .filter_map(|id| rtc.channel(id).map(|mut channel| channel.buffered_amount()))
+            .sum()
+    }
+
+    fn all(self) -> impl Iterator<Item = ChannelId> {
         [
-            self.control_reliable,
-            self.custom_reliable,
-            self.custom_partial,
-            self.control_partial,
-            self.control_unreliable,
-            self.input_partial,
+            Some(self.control_reliable),
+            Some(self.custom_reliable),
+            Some(self.custom_partial),
+            Some(self.control_partial),
+            Some(self.control_unreliable),
+            Some(self.input_partial),
             self.cursor,
+            self.rtcp,
         ]
+        .into_iter()
+        .flatten()
     }
 }
 
-fn text_batch_fits(buffered: usize, batch_bytes: usize) -> bool {
-    buffered.saturating_add(batch_bytes) <= 128 * 1024
+pub(crate) fn text_batch_fits(buffered: usize, batch_bytes: usize, guard: usize) -> bool {
+    buffered.saturating_add(batch_bytes) <= guard
 }
 
 fn channel_config(definition: NvstChannelDefinition) -> ChannelConfig {
@@ -274,17 +318,14 @@ fn channel_config(definition: NvstChannelDefinition) -> ChannelConfig {
     }
 }
 
-fn write_channel(rtc: &mut Rtc, id: ChannelId, bytes: &[u8]) -> bool {
-    rtc.channel(id)
-        .is_some_and(|mut channel| channel.write(true, bytes).unwrap_or(false))
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct NvstInputChannelState {
     control_open: bool,
+    input_open: bool,
     negotiated_version: Option<u16>,
     ready_reported: bool,
     activation_sent: bool,
+    closed: bool,
 }
 
 impl NvstInputChannelState {
@@ -293,8 +334,14 @@ impl NvstInputChannelState {
         channels: NvstInputChannels,
         id: ChannelId,
     ) -> Option<u16> {
+        if self.closed {
+            return None;
+        }
         if id == channels.control_reliable {
             self.control_open = true;
+        }
+        if id == channels.input_partial {
+            self.input_open = true;
         }
         self.take_new_ready_version()
     }
@@ -305,6 +352,9 @@ impl NvstInputChannelState {
         id: ChannelId,
         bytes: &[u8],
     ) -> Option<u16> {
+        if self.closed {
+            return None;
+        }
         if id == channels.control_reliable
             && let Some(version) = input_protocol_version(bytes)
         {
@@ -314,7 +364,7 @@ impl NvstInputChannelState {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.control_open && self.negotiated_version.is_some()
+        !self.closed && self.control_open && self.negotiated_version.is_some()
     }
 
     pub(crate) fn control_is_open(&self) -> bool {
@@ -322,10 +372,25 @@ impl NvstInputChannelState {
     }
 
     pub(crate) fn handshake_timed_out(&self, started_at: Option<Instant>, now: Instant) -> bool {
-        !self.is_ready()
+        (!self.is_ready() || !self.input_open)
             && started_at.is_some_and(|started| {
                 now.saturating_duration_since(started) >= INPUT_HANDSHAKE_TIMEOUT
             })
+    }
+
+    pub(crate) fn send_encoded(
+        &self,
+        channels: NvstInputChannels,
+        rtc: &mut Rtc,
+        message: &NvstEncodedInput,
+    ) -> NvstInputWrite {
+        if self.closed {
+            return NvstInputWrite::Closed;
+        }
+        if message.route == NvstInputRoute::InputPartial && !self.input_open {
+            return NvstInputWrite::Deferred;
+        }
+        channels.send_encoded(rtc, message)
     }
 
     pub(crate) fn activation_sent(&self) -> bool {
@@ -337,18 +402,16 @@ impl NvstInputChannelState {
     }
 
     pub(crate) fn channel_closed(&mut self, channels: NvstInputChannels, id: ChannelId) -> bool {
-        if id == channels.input_partial {
-            return self.is_ready();
-        }
-        if id != channels.control_reliable {
+        if self.closed || (id != channels.control_reliable && id != channels.input_partial) {
             return false;
         }
-        let was_ready = self.is_ready();
+        self.closed = true;
         self.control_open = false;
+        self.input_open = false;
         self.negotiated_version = None;
         self.ready_reported = false;
         self.activation_sent = false;
-        was_ready
+        true
     }
 
     fn take_new_ready_version(&mut self) -> Option<u16> {
@@ -421,10 +484,6 @@ pub(crate) struct NvstServerCursorMessage {
     pub(crate) normalized: Option<Vec<u8>>,
 }
 
-/// Scans a data-channel message for cursor commands instead of assuming that
-/// the host always places them at byte zero on `control_channel_reliable`.
-/// This is deliberately cursor-specific: arbitrary custom-channel payloads
-/// must not be interpreted as general NVST control traffic.
 pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessage> {
     let mut updates = Vec::new();
     let mut offset = 0_usize;
@@ -436,12 +495,10 @@ pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessag
             break;
         };
         if payload_end > bytes.len() {
-            offset += 1;
-            continue;
+            break;
         }
         let payload = &bytes[payload_start..payload_end];
         match code {
-            super::nvst_haptics::HAPTIC_COMMAND_CODE => {}
             COMMAND_SYSTEM_CURSOR if payload.len() >= 4 => {
                 let cursor_id =
                     u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -490,10 +547,7 @@ pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessag
                     normalized: None,
                 });
             }
-            _ => {
-                offset += 1;
-                continue;
-            }
+            _ => {}
         }
         offset = payload_end;
     }
@@ -523,6 +577,7 @@ pub(crate) fn native_input_type_name(input_type: u32) -> &'static str {
         INPUT_HAPTICS_ENABLED => "haptics-enabled",
         INPUT_LOCK_KEYS_SYNC => "lock-keys-sync",
         INPUT_TEXT => "text",
+        INPUT_MOUSE_SETTINGS => "mouse-settings",
         _ => "unknown",
     }
 }
@@ -542,6 +597,26 @@ pub(crate) enum NvstInputRoute {
 pub(crate) struct NvstEncodedInput {
     pub(crate) route: NvstInputRoute,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) meaningful: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NvstInputWrite {
+    Sent,
+    Deferred,
+    Closed,
+}
+
+impl NvstInputWrite {
+    pub(crate) fn is_sent(self) -> bool {
+        self == Self::Sent
+    }
+}
+
+impl NvstEncodedInput {
+    pub(crate) fn is_meaningful(&self) -> bool {
+        self.meaningful
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,9 +644,150 @@ impl fmt::Display for NvstInputCodecError {
 pub(crate) struct NvstInputCodec {
     gamepad_sequences: [u16; 4],
     gamepad_bitmap: Option<u16>,
+    rich_slot_mask: u16,
+    last_gamepad_report: Option<[u8; 38]>,
+}
+
+#[derive(Default)]
+pub(crate) struct NvstInputHeldState {
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<u8>,
+    gamepad_bitmap: u16,
+    last_gamepad_report: Option<[u8; 38]>,
+}
+
+impl NvstInputHeldState {
+    pub(crate) fn record_sent(&mut self, message: &NvstEncodedInput) {
+        let bytes = &message.bytes;
+        if read_u16_le(bytes, 0) == Some(COMMAND_REMOTE_INPUT)
+            && read_u32_le(bytes, 8) == Some(0x0e)
+        {
+            match read_u32_le(bytes, 16) {
+                Some(INPUT_KEY_DOWN) => {
+                    if let Some(key) = read_u16_be(bytes, 20) {
+                        self.keys.insert(key);
+                    }
+                }
+                Some(INPUT_KEY_UP) => {
+                    if let Some(key) = read_u16_be(bytes, 20) {
+                        self.keys.remove(&key);
+                    }
+                }
+                Some(INPUT_MOUSE_BUTTON_DOWN) => {
+                    if let Some(button) = bytes.get(20) {
+                        self.buttons.insert(*button);
+                    }
+                }
+                Some(INPUT_MOUSE_BUTTON_UP) => {
+                    if let Some(button) = bytes.get(20) {
+                        self.buttons.remove(button);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if read_u16_le(bytes, 0) == Some(COMMAND_GAMEPAD)
+            && bytes.get(13) == Some(&0x26)
+            && let Some(report) = bytes.get(20..58)
+        {
+            self.gamepad_bitmap = read_u16_le(report, 8).unwrap_or_default();
+            self.last_gamepad_report = report.try_into().ok();
+        }
+        if read_u16_le(bytes, 0) == Some(COMMAND_GAMEPAD)
+            && bytes.get(13) == Some(&0x22)
+            && read_u32_le(bytes, 14) == Some(0x1a)
+        {
+            self.gamepad_bitmap = read_u16_le(bytes, 22).unwrap_or_default();
+        }
+    }
+
+    pub(crate) fn neutralize(self, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+        let mut messages = Vec::new();
+        for key in self.keys {
+            let mut body = [0; 14];
+            body[..2].copy_from_slice(&key.to_be_bytes());
+            messages.push(remote_input_message(
+                remote_input_packet(INPUT_KEY_UP, &body),
+                timestamp_us,
+            ));
+        }
+        for button in self.buttons {
+            messages.push(remote_input_message(
+                remote_input_packet(INPUT_MOUSE_BUTTON_UP, &[button, 0]),
+                timestamp_us,
+            ));
+        }
+        if self.gamepad_bitmap != 0 {
+            let mut codec = NvstInputCodec {
+                last_gamepad_report: self.last_gamepad_report,
+                ..NvstInputCodec::default()
+            };
+            codec.emit_topology_transition(self.gamepad_bitmap, 0, timestamp_us, &mut messages);
+        }
+        messages
+    }
 }
 
 impl NvstInputCodec {
+    pub(crate) fn set_rich_slot_mask(
+        &mut self,
+        mask: u16,
+        timestamp_us: u64,
+    ) -> Vec<NvstEncodedInput> {
+        if self.rich_slot_mask == mask {
+            return Vec::new();
+        }
+        self.rich_slot_mask = mask;
+        let mut encoded = Vec::new();
+        let Some(previous) = self.gamepad_bitmap else {
+            return encoded;
+        };
+        let filtered = previous & !mask;
+        if filtered != previous {
+            self.emit_topology_transition(previous, filtered, timestamp_us, &mut encoded);
+        }
+        encoded
+    }
+
+    fn emit_topology_transition(
+        &mut self,
+        previous: u16,
+        filtered: u16,
+        timestamp_us: u64,
+        encoded: &mut Vec<NvstEncodedInput>,
+    ) {
+        for id in 0..self.gamepad_sequences.len() {
+            if previous & (1 << id) != 0 && filtered & (1 << id) == 0 {
+                let mut neutral = self.last_gamepad_report.unwrap_or([0_u8; 38]);
+                neutral[6..8].copy_from_slice(&(id as u16).to_le_bytes());
+                neutral[8..10].copy_from_slice(&previous.to_le_bytes());
+                neutral[12..24].fill(0);
+                neutral[30..38].copy_from_slice(&timestamp_us.to_be_bytes());
+                let mut payload = Vec::with_capacity(48);
+                payload.push(0x23);
+                payload.extend_from_slice(&timestamp_us.to_be_bytes());
+                payload.push(0x22);
+                payload.extend_from_slice(&neutral);
+                encoded.push(NvstEncodedInput {
+                    route: NvstInputRoute::ControlReliable,
+                    bytes: control_command(COMMAND_GAMEPAD, &payload),
+                    meaningful: false,
+                });
+            }
+        }
+        for id in 0..self.gamepad_sequences.len() {
+            if filtered & (1 << id) == 0 {
+                self.gamepad_sequences[id] = 0;
+            }
+        }
+        self.gamepad_bitmap = Some(filtered);
+        encoded.push(NvstEncodedInput {
+            route: NvstInputRoute::ControlReliable,
+            bytes: device_descriptor(timestamp_us, filtered),
+            meaningful: false,
+        });
+    }
+
     pub(crate) fn encode(
         &mut self,
         packet: &[u8],
@@ -684,35 +900,22 @@ impl NvstInputCodec {
                         ));
                     }
                     let bitmap = read_u16_le(event.bytes, 8).expect("gamepad length checked");
-                    if self.gamepad_bitmap != Some(bitmap) {
+                    self.last_gamepad_report = Some(
+                        event.bytes[..38]
+                            .try_into()
+                            .expect("gamepad length checked"),
+                    );
+                    let filtered = bitmap & !self.rich_slot_mask;
+                    if self.gamepad_bitmap != Some(filtered) {
                         let previous_bitmap = self.gamepad_bitmap.unwrap_or_default();
-                        for id in 0..self.gamepad_sequences.len() {
-                            if previous_bitmap & (1 << id) != 0 && bitmap & (1 << id) == 0 {
-                                let mut neutral = event.bytes[..38].to_vec();
-                                neutral[6..8].copy_from_slice(&(id as u16).to_le_bytes());
-                                neutral[8..10].copy_from_slice(&previous_bitmap.to_le_bytes());
-                                neutral[12..24].fill(0);
-                                let mut payload = Vec::with_capacity(48);
-                                payload.push(0x23);
-                                payload.extend_from_slice(&timestamp.to_be_bytes());
-                                payload.push(0x22);
-                                payload.extend_from_slice(&neutral);
-                                encoded.push(NvstEncodedInput {
-                                    route: NvstInputRoute::ControlReliable,
-                                    bytes: control_command(COMMAND_GAMEPAD, &payload),
-                                });
-                            }
-                            if bitmap & (1 << id) == 0 {
-                                self.gamepad_sequences[id] = 0;
-                            }
-                        }
-                        self.gamepad_bitmap = Some(bitmap);
-                        encoded.push(NvstEncodedInput {
-                            route: NvstInputRoute::ControlReliable,
-                            bytes: device_descriptor(timestamp, bitmap),
-                        });
+                        self.emit_topology_transition(
+                            previous_bitmap,
+                            filtered,
+                            timestamp,
+                            &mut encoded,
+                        );
                     }
-                    if bitmap & (1 << controller_id) == 0 {
+                    if filtered & (1 << controller_id) == 0 {
                         continue;
                     }
                     self.gamepad_sequences[controller_id] =
@@ -724,6 +927,7 @@ impl NvstInputCodec {
                             timestamp,
                             self.gamepad_sequences[controller_id],
                         ),
+                        meaningful: true,
                     });
                 }
                 INPUT_HAPTICS_ENABLED => {
@@ -741,6 +945,13 @@ impl NvstInputCodec {
                     ));
                 }
                 INPUT_TEXT => encoded.extend(text_messages(&event)?),
+                INPUT_MOUSE_SETTINGS => {
+                    require_len(event.bytes, 20, "short mouse settings packet")?;
+                    encoded.push(remote_input_message(
+                        remote_input_packet(input_type, &event.bytes[4..12]),
+                        read_u64_be(event.bytes, 12).unwrap_or(event.timestamp_us),
+                    ));
+                }
                 other => return Err(NvstInputCodecError::UnsupportedType(other)),
             }
         }
@@ -852,6 +1063,7 @@ fn native_event_length(input_type: u32, remaining: usize) -> Result<usize, NvstI
         INPUT_HAPTICS_ENABLED => Ok(6),
         INPUT_LOCK_KEYS_SYNC => Ok(5),
         INPUT_TEXT => Ok(remaining),
+        INPUT_MOUSE_SETTINGS => Ok(20),
         other => Err(NvstInputCodecError::UnsupportedType(other)),
     }
 }
@@ -859,12 +1071,13 @@ fn native_event_length(input_type: u32, remaining: usize) -> Result<usize, NvstI
 fn remote_input_message(inner: Vec<u8>, timestamp_us: u64) -> NvstEncodedInput {
     let input_type = read_u32_le(&inner, 4).expect("remote input packet has type");
     let mut body = inner;
-    let padded = 24.max(body.len().div_ceil(8) * 8);
-    body.resize(padded, 0);
     let timestamp_count = usize::from(matches!(
         input_type,
         INPUT_KEY_DOWN | INPUT_KEY_UP | INPUT_MOUSE_ABSOLUTE
     )) + 1;
+    // Bifrost pads the inner packet to floor((N + 8) / 8) * 8 + 8 bytes before its
+    // timestamp. Keys and absolute moves carry a second timestamp in the last padding word.
+    body.resize((body.len() + 8) / 8 * 8 + 8 - 8 * (timestamp_count - 1), 0);
     for _ in 0..timestamp_count {
         body.extend_from_slice(&timestamp_us.to_le_bytes());
     }
@@ -875,6 +1088,17 @@ fn remote_input_message(inner: Vec<u8>, timestamp_us: u64) -> NvstEncodedInput {
             NvstInputRoute::ControlReliable
         },
         bytes: control_command(COMMAND_REMOTE_INPUT, &remote_input_packet(0x0e, &body)),
+        meaningful: matches!(
+            input_type,
+            INPUT_KEY_DOWN
+                | INPUT_KEY_UP
+                | INPUT_MOUSE_ABSOLUTE
+                | INPUT_MOUSE_RELATIVE
+                | INPUT_MOUSE_BUTTON_DOWN
+                | INPUT_MOUSE_BUTTON_UP
+                | INPUT_MOUSE_WHEEL
+                | INPUT_TEXT
+        ),
     }
 }
 
@@ -886,7 +1110,7 @@ fn remote_input_packet(input_type: u32, body: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn unicode_text_messages(
+pub(crate) fn unicode_text_messages(
     text: &opennow_streamer_protocol::text_input::UnicodeText,
     timestamp_us: u64,
 ) -> Vec<NvstEncodedInput> {
@@ -906,6 +1130,7 @@ fn unicode_text_messages(
         messages.push(NvstEncodedInput {
             route: NvstInputRoute::ControlReliable,
             bytes: control_command(COMMAND_REMOTE_INPUT, &packet),
+            meaningful: true,
         });
         remaining = &remaining[end..];
     }
@@ -922,6 +1147,221 @@ fn gamepad_command(packet: &[u8], timestamp_us: u64, sequence: u16) -> Vec<u8> {
     payload.extend_from_slice(&38_u16.to_be_bytes());
     payload.extend_from_slice(&packet[..38]);
     control_command(COMMAND_GAMEPAD, &payload)
+}
+
+pub(crate) const RI_TYPE_DEVICE_CHANGE: u32 = 0x12;
+pub(crate) const RI_TYPE_HID_REPORT: u32 = 0x11;
+pub(crate) const HID_REPORT_MARKER: u8 = 0x22;
+pub(crate) const SONY_DEVICE_CHANGE_FLAGS: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SonyDeviceControl {
+    Attach,
+    Removal,
+}
+
+impl SonyDeviceControl {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Attach => 1,
+            Self::Removal => 3,
+        }
+    }
+}
+
+pub(crate) fn sony_low_id_in_range(low_id: u8) -> Option<()> {
+    let offset = low_id.checked_sub(opennow_streamer_hid::ds4::DS4_LOW_ID_BASE)?;
+    (usize::from(offset) < opennow_streamer_hid::MAX_SOURCES).then_some(())
+}
+
+pub(crate) fn sony_device_change_command(
+    control: SonyDeviceControl,
+    low_id: u8,
+) -> Option<Vec<u8>> {
+    sony_low_id_in_range(low_id)?;
+    let mut body = Vec::with_capacity(14);
+    body.push(low_id);
+    body.push(control.code());
+    body.extend_from_slice(&SONY_DEVICE_CHANGE_FLAGS.to_be_bytes());
+    body.extend_from_slice(&0_u16.to_be_bytes());
+    body.extend_from_slice(&0_u16.to_be_bytes());
+    body.extend_from_slice(&0_u16.to_be_bytes());
+    body.extend_from_slice(&0_u16.to_be_bytes());
+    Some(control_command(
+        COMMAND_REMOTE_INPUT,
+        &remote_input_packet(RI_TYPE_DEVICE_CHANGE, &body),
+    ))
+}
+
+pub(crate) fn sony_report_command(
+    low_id: u8,
+    report: &[u8; opennow_streamer_hid::ds4::DS4_REPORT_BYTES],
+) -> Option<Vec<u8>> {
+    sony_low_id_in_range(low_id)?;
+    let mut payload = Vec::with_capacity(72);
+    payload.push(HID_REPORT_MARKER);
+    payload.extend_from_slice(&RI_TYPE_HID_REPORT.to_le_bytes());
+    payload.push(low_id);
+    payload.push(opennow_streamer_hid::ds4::DS4_INTERFACE);
+    payload.push(0);
+    payload.extend_from_slice(report);
+    Some(control_command(COMMAND_GAMEPAD, &payload))
+}
+
+pub(crate) fn parse_sony_output(payload: &[u8]) -> Option<(u8, &[u8])> {
+    if payload.len() < 13 {
+        return None;
+    }
+    if u32::from_le_bytes(payload[0..4].try_into().ok()?) != RI_TYPE_HID_REPORT {
+        return None;
+    }
+    let low_id = payload[4];
+    sony_low_id_in_range(low_id)?;
+    Some((low_id, &payload[7..]))
+}
+
+pub(crate) fn for_each_sony_output(mut bytes: &[u8], mut handle: impl FnMut(u8, &[u8])) {
+    while bytes.len() >= 4 {
+        let code = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let length = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        let Some(payload) = bytes.get(4..4 + length) else {
+            return;
+        };
+        bytes = &bytes[4 + length..];
+        if code != COMMAND_REMOTE_INPUT {
+            continue;
+        }
+        if let Some((low_id, operation)) = parse_sony_output(payload) {
+            handle(low_id, operation);
+        }
+    }
+}
+
+pub(crate) fn generic_hid_command(
+    outbound: &opennow_streamer_hid::generic::GenericOutbound,
+) -> Option<Vec<u8>> {
+    use opennow_streamer_hid::generic::{GenericOutbound, MAX_REPORT_BYTES};
+
+    let (id, control, identity) = match outbound {
+        GenericOutbound::Attach { request_id, device } => (
+            *request_id,
+            1,
+            [device.vendor, device.product, device.revision, 0],
+        ),
+        GenericOutbound::Detach { device_id } => (*device_id, 3, [0; 4]),
+        GenericOutbound::Report {
+            device_id,
+            interface,
+            operation,
+            error,
+            bytes,
+            ..
+        } => {
+            if !(10..=254).contains(device_id)
+                || *operation > 4
+                || bytes.len() > MAX_REPORT_BYTES
+                || (bytes.is_empty() && !(matches!(*operation, 1..=4) && *error))
+                || (*operation == 0 && *error)
+            {
+                return None;
+            }
+            let mut payload = Vec::with_capacity(8 + bytes.len());
+            payload.push(HID_REPORT_MARKER);
+            payload.extend_from_slice(&RI_TYPE_HID_REPORT.to_le_bytes());
+            payload.push(*device_id);
+            payload.push(if *operation == 0 {
+                *interface
+            } else {
+                u8::from(*error)
+            });
+            payload.push(*operation);
+            payload.extend_from_slice(bytes);
+            return Some(control_command(COMMAND_GAMEPAD, &payload));
+        }
+    };
+    if !(10..=254).contains(&id) {
+        return None;
+    }
+    let mut body = Vec::with_capacity(14);
+    body.extend_from_slice(&[id, control]);
+    body.extend_from_slice(&0xf_u32.to_be_bytes());
+    for word in identity {
+        body.extend_from_slice(&word.to_be_bytes());
+    }
+    Some(control_command(
+        COMMAND_REMOTE_INPUT,
+        &remote_input_packet(RI_TYPE_DEVICE_CHANGE, &body),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenericHidMessage<'a> {
+    Response {
+        request_id: u8,
+        control: u8,
+        opaque: u32,
+        device_id: u8,
+    },
+    Output {
+        device_id: u8,
+        interface: u8,
+        operation: u8,
+        bytes: &'a [u8],
+    },
+}
+
+fn parse_generic_hid_message(payload: &[u8]) -> Option<GenericHidMessage<'_>> {
+    use opennow_streamer_hid::generic::MAX_REPORT_BYTES;
+
+    match u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) {
+        0x1a if payload.len() == 11 => Some(GenericHidMessage::Response {
+            request_id: payload[4],
+            control: payload[5],
+            opaque: u32::from_be_bytes(payload[6..10].try_into().ok()?),
+            device_id: payload[10],
+        }),
+        RI_TYPE_HID_REPORT if (7..=7 + MAX_REPORT_BYTES).contains(&payload.len()) => {
+            let device_id = payload[4];
+            let operation = payload[6];
+            let bytes = &payload[7..];
+            if !(10..=254).contains(&device_id) || operation > 4 {
+                return None;
+            }
+            if matches!(operation, 2 | 3)
+                && (bytes.len() != 3
+                    || !(1..=MAX_REPORT_BYTES)
+                        .contains(&usize::from(u16::from_le_bytes([bytes[1], bytes[2]]))))
+            {
+                return None;
+            }
+            Some(GenericHidMessage::Output {
+                device_id,
+                interface: payload[5],
+                operation,
+                bytes,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn for_each_generic_hid_message<'a>(
+    mut bytes: &'a [u8],
+    mut handle: impl FnMut(GenericHidMessage<'a>),
+) {
+    while bytes.len() >= 4 {
+        let code = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let length = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        let Some(payload) = bytes.get(4..4 + length) else {
+            return;
+        };
+        bytes = &bytes[4 + length..];
+        if code == COMMAND_REMOTE_INPUT
+            && let Some(message) = parse_generic_hid_message(payload)
+        {
+            handle(message);
+        }
+    }
 }
 
 fn text_messages(event: &NativeEvent<'_>) -> Result<Vec<NvstEncodedInput>, NvstInputCodecError> {
@@ -1198,10 +1638,33 @@ mod tests {
 
     #[test]
     fn unicode_text_batch_admission_rejects_whole_batch_before_capacity_overflow() {
-        assert!(text_batch_fits(0, 70_000));
-        assert!(text_batch_fits(128 * 1024 - 70_000, 70_000));
-        assert!(!text_batch_fits(128 * 1024 - 70_000 + 1, 70_000));
-        assert!(!text_batch_fits(usize::MAX, 70_000));
+        assert!(text_batch_fits(0, 70_000, TEXT_BATCH_GUARD));
+        assert!(text_batch_fits(
+            128 * 1024 - 70_000,
+            70_000,
+            TEXT_BATCH_GUARD
+        ));
+        assert!(!text_batch_fits(
+            128 * 1024 - 70_000 + 1,
+            70_000,
+            TEXT_BATCH_GUARD
+        ));
+        assert!(!text_batch_fits(usize::MAX, 70_000, TEXT_BATCH_GUARD));
+    }
+
+    #[test]
+    fn text_admission_is_normal_traffic_bounded_by_the_shared_budget() {
+        let guard = crate::nvst_budget::TEXT_BATCH_GUARD;
+        assert!(guard <= crate::nvst_budget::TRANSPORT_AGGREGATE_CAPACITY);
+        assert!(guard > crate::nvst_budget::NORMAL_BUDGET);
+        assert_eq!(
+            crate::nvst_budget::admit_write(guard, 0, WriteClass::Normal),
+            crate::nvst_budget::WriteAdmission::EmptyWrite
+        );
+        assert_eq!(
+            crate::nvst_budget::admit_write(0, guard, WriteClass::Normal),
+            crate::nvst_budget::WriteAdmission::OverBudget
+        );
     }
 
     fn hex(value: &str) -> Vec<u8> {
@@ -1237,14 +1700,14 @@ mod tests {
         );
         assert_eq!(
             NVST_CHANNEL_PROFILE.map(|definition| definition.ordered),
-            [true, true, false, false, false, false, true, true]
+            [true, true, true, false, false, false, true, true]
         );
         assert_eq!(
             NVST_CHANNEL_PROFILE.map(|definition| definition.reliability),
             [
                 NvstChannelReliability::Reliable,
                 NvstChannelReliability::Reliable,
-                NvstChannelReliability::Lifetime(300),
+                NvstChannelReliability::MaxRetransmits(2),
                 NvstChannelReliability::Lifetime(300),
                 NvstChannelReliability::MaxRetransmits(0),
                 NvstChannelReliability::Lifetime(300),
@@ -1255,14 +1718,14 @@ mod tests {
         let configs = NVST_CHANNEL_PROFILE.map(channel_config);
         assert_eq!(
             configs.clone().map(|config| config.ordered),
-            [true, true, false, false, false, false, true, true]
+            [true, true, true, false, false, false, true, true]
         );
         assert_eq!(
             configs.map(|config| config.reliability),
             [
                 Reliability::Reliable,
                 Reliability::Reliable,
-                Reliability::MaxPacketLifetime { lifetime: 300 },
+                Reliability::MaxRetransmits { retransmits: 2 },
                 Reliability::MaxPacketLifetime { lifetime: 300 },
                 Reliability::MaxRetransmits { retransmits: 0 },
                 Reliability::MaxPacketLifetime { lifetime: 300 },
@@ -1272,9 +1735,79 @@ mod tests {
         );
 
         let mut rtc = Rtc::new(Instant::now());
-        let channels = NvstInputChannels::create(&mut rtc);
-        assert_eq!(channels.label(channels.rtcp), RTCP_ON_SCTP_LABEL);
-        assert!(!channels.contains(channels.rtcp));
+        let channels = NvstInputChannels::create(&mut rtc, true);
+        let rtcp = channels.rtcp.expect("negotiated RTCP channel");
+        assert_eq!(channels.label(rtcp), RTCP_ON_SCTP_LABEL);
+        assert!(!channels.contains(rtcp));
+    }
+
+    #[test]
+    fn custom_channel_retransmits_while_mouse_motion_stays_unordered() {
+        let custom = channel_config(NVST_CHANNEL_PROFILE[2]);
+        assert!(custom.ordered);
+        assert_eq!(
+            custom.reliability,
+            Reliability::MaxRetransmits { retransmits: 2 }
+        );
+
+        let motion_channel = channel_config(NVST_CHANNEL_PROFILE[3]);
+        assert!(!motion_channel.ordered);
+        assert_eq!(
+            motion_channel.reliability,
+            Reliability::MaxPacketLifetime { lifetime: 300 }
+        );
+        let mut motion = [0; 22];
+        motion[..4].copy_from_slice(&INPUT_MOUSE_RELATIVE.to_le_bytes());
+        let encoded = NvstInputCodec::default().encode(&motion, 0).unwrap();
+        assert_eq!(encoded[0].route, NvstInputRoute::ControlPartial);
+    }
+
+    #[test]
+    fn optional_channels_follow_video_route_without_dropping_bundle_feedback() {
+        for (bundle_video, expected_count) in [(false, 6), (true, 8)] {
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = NvstInputChannels::create(&mut rtc, bundle_video);
+            assert_eq!(channels.all().count(), expected_count);
+            assert_eq!(channels.cursor.is_some(), bundle_video);
+            assert_eq!(channels.rtcp.is_some(), bundle_video);
+            for id in channels.all() {
+                assert_eq!(channels.contains(id), Some(id) != channels.rtcp);
+                assert_ne!(channels.label(id), "unknown");
+            }
+            if let Some(cursor) = channels.cursor {
+                assert_eq!(channels.label(cursor), CURSOR_LABEL);
+            }
+            if let Some(rtcp) = channels.rtcp {
+                assert_eq!(channels.label(rtcp), RTCP_ON_SCTP_LABEL);
+                assert!(channels.all().any(|id| id == rtcp));
+                assert!(!channels.contains(rtcp));
+            } else {
+                assert!(!channels.send_rtcp(&mut rtc, &[0x80, 0xc9]));
+            }
+        }
+    }
+
+    #[test]
+    fn optional_channel_closure_preserves_input_until_control_shutdown() {
+        for bundle_video in [false, true] {
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = NvstInputChannels::create(&mut rtc, bundle_video);
+            let mut state = NvstInputChannelState::default();
+            state.channel_opened(channels, channels.control_reliable);
+            state.channel_data(
+                channels,
+                channels.control_reliable,
+                &[0x0e, 0x02, 0x02, 0x00, 0x03, 0x00],
+            );
+            assert!(state.is_ready());
+            for id in [channels.cursor, channels.rtcp].into_iter().flatten() {
+                assert!(!state.channel_closed(channels, id));
+                assert!(state.is_ready());
+            }
+            assert!(state.channel_closed(channels, channels.control_reliable));
+            assert!(!state.is_ready());
+            assert!(!state.channel_closed(channels, channels.control_reliable));
+        }
     }
 
     #[test]
@@ -1293,7 +1826,7 @@ mod tests {
         );
 
         let mut rtc = Rtc::new(Instant::now());
-        let channels = NvstInputChannels::create(&mut rtc);
+        let channels = NvstInputChannels::create(&mut rtc, false);
         let mut state = NvstInputChannelState::default();
         assert_eq!(
             state.channel_opened(channels, channels.control_reliable),
@@ -1388,6 +1921,63 @@ mod tests {
         assert_eq!(cursors.len(), 1);
         assert_eq!(cursors[0].offset, 16);
         assert_eq!(cursors[0].cursor_id, Some(1));
+    }
+
+    #[test]
+    fn unrelated_control_payloads_cannot_toggle_cursor_lock() {
+        for code in [0x010a, 0x0111, 0x0200, 0xffff] {
+            let mut bytes = control_command(COMMAND_SYSTEM_CURSOR, &0_u32.to_le_bytes());
+            let unrelated = control_command(
+                code,
+                &hex("0f010400010000000f01040000000000100108000000000000000000"),
+            );
+            bytes.extend_from_slice(&unrelated);
+            let visible_offset = bytes.len();
+            bytes.extend_from_slice(&control_command(
+                COMMAND_SYSTEM_CURSOR,
+                &12_u32.to_le_bytes(),
+            ));
+
+            let cursors = server_cursor_messages(&bytes);
+            assert_eq!(cursors.len(), 2, "outer command {code:#06x}");
+            assert_eq!(cursors[0].offset, 0);
+            assert_eq!(cursors[0].normalized, Some(hex("00000000000000")));
+            assert_eq!(cursors[1].offset, visible_offset);
+            assert_eq!(cursors[1].normalized, Some(hex("000c0000000000")));
+        }
+    }
+
+    #[test]
+    fn truncated_control_payloads_cannot_invent_cursor_notifications() {
+        for code in [0x010a, COMMAND_SYSTEM_CURSOR, COMMAND_BITMAP_CURSOR] {
+            let mut bytes = control_command(COMMAND_SYSTEM_CURSOR, &0_u32.to_le_bytes());
+            bytes.extend_from_slice(&code.to_le_bytes());
+            bytes.extend_from_slice(&100_u16.to_le_bytes());
+            bytes.extend_from_slice(&hex("0f01040001000000100108000000000000000000"));
+
+            let cursors = server_cursor_messages(&bytes);
+            assert_eq!(cursors.len(), 1, "truncated command {code:#06x}");
+            assert_eq!(cursors[0].offset, 0);
+            assert_eq!(cursors[0].normalized, Some(hex("00000000000000")));
+        }
+    }
+
+    #[test]
+    fn short_cursor_payloads_do_not_consume_following_commands() {
+        for (code, minimum_length) in [(COMMAND_SYSTEM_CURSOR, 4), (COMMAND_BITMAP_CURSOR, 8)] {
+            for length in 0..minimum_length {
+                let mut bytes = control_command(code, &vec![0x0f; length]);
+                let visible_offset = bytes.len();
+                bytes.extend_from_slice(&control_command(
+                    COMMAND_SYSTEM_CURSOR,
+                    &1_u32.to_le_bytes(),
+                ));
+                let cursors = server_cursor_messages(&bytes);
+                assert_eq!(cursors.len(), 1);
+                assert_eq!(cursors[0].offset, visible_offset);
+                assert_eq!(cursors[0].normalized, Some(hex("00010000000000")));
+            }
+        }
     }
 
     #[test]
@@ -1673,6 +2263,39 @@ mod tests {
     }
 
     #[test]
+    fn mouse_settings_use_the_bifrost_ri25_frame_on_reliable_control() {
+        let mut codec = NvstInputCodec::default();
+        let mut settings = INPUT_MOUSE_SETTINGS.to_le_bytes().to_vec();
+        settings.extend_from_slice(&0_u32.to_be_bytes());
+        settings.extend_from_slice(&10_u32.to_be_bytes());
+        settings.extend_from_slice(&1_u64.to_be_bytes());
+        let encoded = codec.encode(&settings, 99).unwrap();
+        assert_eq!(encoded.len(), 1);
+        assert_eq!(encoded[0].route, NvstInputRoute::ControlReliable);
+        assert!(!encoded[0].meaningful);
+        assert_eq!(
+            encoded[0].bytes,
+            hex(concat!(
+                "06023000",
+                "0000002c0e000000",
+                "0000000c19000000000000000000000a",
+                "00000000000000000000000000000000",
+                "0100000000000000",
+            ))
+        );
+
+        let mut accelerated = INPUT_MOUSE_SETTINGS.to_le_bytes().to_vec();
+        accelerated.extend_from_slice(&1_u32.to_be_bytes());
+        accelerated.extend_from_slice(&14_u32.to_be_bytes());
+        accelerated.extend_from_slice(&0x0102_u64.to_be_bytes());
+        let accelerated = codec.encode(&accelerated, 0).unwrap();
+        assert_eq!(accelerated[0].bytes.len(), 52);
+        assert_eq!(&accelerated[0].bytes[20..28], &hex("000000010000000e"));
+        assert_eq!(&accelerated[0].bytes[44..52], &0x0102_u64.to_le_bytes());
+        assert!(codec.encode(&settings[..19], 0).is_err());
+    }
+
+    #[test]
     fn unsupported_packets_fail_closed() {
         let mut codec = NvstInputCodec::default();
         assert_eq!(
@@ -1689,10 +2312,80 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_waits_for_its_channel_and_missing_open_is_bounded() {
+        let now = Instant::now();
+        let mut rtc = Rtc::new(now);
+        let channels = NvstInputChannels::create(&mut rtc, false);
+        let mut state = NvstInputChannelState::default();
+        state.channel_opened(channels, channels.control_reliable);
+        state.channel_data(
+            channels,
+            channels.control_reliable,
+            &[0x0e, 0x02, 0x02, 0x00],
+        );
+        assert!(state.is_ready());
+        let message = NvstEncodedInput {
+            route: NvstInputRoute::InputPartial,
+            bytes: vec![1],
+            meaningful: true,
+        };
+        assert_eq!(
+            state.send_encoded(channels, &mut rtc, &message),
+            NvstInputWrite::Deferred
+        );
+        assert!(!state.handshake_timed_out(
+            Some(now),
+            now + INPUT_HANDSHAKE_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(state.handshake_timed_out(Some(now), now + INPUT_HANDSHAKE_TIMEOUT));
+        state.channel_opened(channels, channels.input_partial);
+        assert!(!state.handshake_timed_out(Some(now), now + INPUT_HANDSHAKE_TIMEOUT));
+        assert!(state.channel_closed(channels, channels.input_partial));
+        assert_eq!(
+            state.send_encoded(channels, &mut rtc, &message),
+            NvstInputWrite::Closed
+        );
+    }
+
+    #[test]
+    fn required_channel_closure_cannot_leave_or_restore_ready_state() {
+        for partial in [false, true] {
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = NvstInputChannels::create(&mut rtc, false);
+            let mut state = NvstInputChannelState::default();
+            state.channel_opened(channels, channels.control_reliable);
+            state.channel_data(
+                channels,
+                channels.control_reliable,
+                &[0x0e, 0x02, 0x02, 0x00],
+            );
+            assert!(state.is_ready());
+            let id = if partial {
+                channels.input_partial
+            } else {
+                channels.control_reliable
+            };
+            assert!(state.channel_closed(channels, id));
+            assert!(!state.is_ready());
+            assert!(!state.activation_sent());
+            assert_eq!(state.channel_opened(channels, id), None);
+            assert_eq!(
+                state.channel_data(
+                    channels,
+                    channels.control_reliable,
+                    &[0x0e, 0x02, 0x02, 0x00]
+                ),
+                None
+            );
+            assert!(!state.is_ready());
+        }
+    }
+
+    #[test]
     fn closure_and_timeout_state_are_predictable() {
         let now = Instant::now();
         let mut rtc = Rtc::new(now);
-        let channels = NvstInputChannels::create(&mut rtc);
+        let channels = NvstInputChannels::create(&mut rtc, false);
         let mut state = NvstInputChannelState::default();
         state.channel_opened(channels, channels.control_reliable);
         assert!(!state.handshake_timed_out(Some(now), now + Duration::from_millis(4_999)));
@@ -1702,6 +2395,7 @@ mod tests {
             channels.control_reliable,
             &[0x0e, 0x02, 0x02, 0x00, 0x03, 0x00],
         );
+        state.channel_opened(channels, channels.input_partial);
         assert!(!state.handshake_timed_out(Some(now), now + INPUT_HANDSHAKE_TIMEOUT));
         state.mark_activation_sent();
         assert_eq!(
@@ -1714,10 +2408,255 @@ mod tests {
         );
         assert!(state.activation_sent());
         assert!(state.channel_closed(channels, channels.input_partial));
-        assert!(state.is_ready());
-        assert!(state.channel_closed(channels, channels.control_reliable));
+        assert!(!state.is_ready());
+        assert!(!state.channel_closed(channels, channels.control_reliable));
         assert!(!state.is_ready());
         assert!(!state.channel_closed(channels, channels.input_partial));
         assert!(!state.is_ready());
+    }
+
+    #[test]
+    fn sony_device_change_attaches_and_removes_with_the_proved_envelope() {
+        let attach = sony_device_change_command(SonyDeviceControl::Attach, 6).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&COMMAND_REMOTE_INPUT.to_le_bytes());
+        expected.extend_from_slice(&22_u16.to_le_bytes());
+        expected.extend_from_slice(&18_u32.to_be_bytes());
+        expected.extend_from_slice(&RI_TYPE_DEVICE_CHANGE.to_le_bytes());
+        expected.push(6);
+        expected.push(1);
+        expected.extend_from_slice(&SONY_DEVICE_CHANGE_FLAGS.to_be_bytes());
+        expected.extend_from_slice(&[0; 8]);
+        assert_eq!(attach, expected);
+        assert_eq!(attach.len(), 26);
+
+        let removal = sony_device_change_command(SonyDeviceControl::Removal, 9).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&COMMAND_REMOTE_INPUT.to_le_bytes());
+        expected.extend_from_slice(&22_u16.to_le_bytes());
+        expected.extend_from_slice(&18_u32.to_be_bytes());
+        expected.extend_from_slice(&RI_TYPE_DEVICE_CHANGE.to_le_bytes());
+        expected.push(9);
+        expected.push(3);
+        expected.extend_from_slice(&SONY_DEVICE_CHANGE_FLAGS.to_be_bytes());
+        expected.extend_from_slice(&[0; 8]);
+        assert_eq!(removal, expected);
+        assert_eq!(removal.len(), 26);
+    }
+
+    #[test]
+    fn sony_device_change_rejects_ids_outside_the_reserved_domain() {
+        for low_id in [0, 1, 5, 10, 255] {
+            assert!(sony_device_change_command(SonyDeviceControl::Attach, low_id).is_none());
+        }
+        for low_id in [6, 7, 8, 9] {
+            assert!(sony_device_change_command(SonyDeviceControl::Attach, low_id).is_some());
+        }
+    }
+
+    #[test]
+    fn sony_report_command_matches_the_single_report_wire_shape() {
+        let mut report = [0_u8; 64];
+        report[0] = 0x01;
+        report[35] = 0x01;
+        let command = sony_report_command(7, &report).unwrap();
+        assert_eq!(&command[0..2], &0x020d_u16.to_le_bytes());
+        assert_eq!(&command[2..4], &72_u16.to_le_bytes());
+        assert_eq!(command[4], 0x22);
+        assert_eq!(&command[5..9], &0x11_u32.to_le_bytes());
+        assert_eq!(command[9], 7);
+        assert_eq!(command[10], 4);
+        assert_eq!(command[11], 0);
+        assert_eq!(&command[12..76], &report);
+        assert_eq!(command.len(), 76);
+    }
+
+    #[test]
+    fn sony_report_command_rejects_ids_outside_the_reserved_domain() {
+        let report = [0_u8; 64];
+        assert!(sony_report_command(5, &report).is_none());
+        assert!(sony_report_command(10, &report).is_none());
+        assert!(sony_report_command(9, &report).is_some());
+    }
+
+    #[test]
+    fn sony_output_parser_extracts_the_low_id_and_operation_payload() {
+        let mut payload = vec![0x11, 0x00, 0x00, 0x00, 0x08, 0x04, 0x00];
+        payload.extend_from_slice(&[5, 0x01, 0, 0, 0x40, 0x80]);
+        let (low_id, operation) = parse_sony_output(&payload).unwrap();
+        assert_eq!(low_id, 8);
+        assert_eq!(operation, &[5, 0x01, 0, 0, 0x40, 0x80]);
+    }
+
+    #[test]
+    fn sony_output_parser_rejects_short_unknown_and_high_id_payloads() {
+        let mut payload = vec![0x11, 0x00, 0x00, 0x00, 0x06, 0x04, 0x00];
+        payload.extend_from_slice(&[5, 0x01, 0, 0, 0x40, 0x80]);
+        assert!(parse_sony_output(&payload).is_some());
+        assert!(parse_sony_output(&payload[..12]).is_none());
+        let mut wrong_type = payload.clone();
+        wrong_type[0] = 0x12;
+        assert!(parse_sony_output(&wrong_type).is_none());
+        let mut high_id = payload.clone();
+        high_id[4] = 10;
+        assert!(parse_sony_output(&high_id).is_none());
+        let mut low_id = payload;
+        low_id[4] = 5;
+        assert!(parse_sony_output(&low_id).is_none());
+    }
+
+    #[test]
+    fn sony_report_route_uses_the_reliable_control_channel_not_the_partial_one() {
+        let report = [0_u8; 64];
+        let command = sony_report_command(6, &report).unwrap();
+        let encoded = NvstEncodedInput {
+            route: NvstInputRoute::ControlReliable,
+            bytes: command,
+            meaningful: true,
+        };
+        assert_eq!(encoded.route, NvstInputRoute::ControlReliable);
+        assert_ne!(encoded.route, NvstInputRoute::InputPartial);
+    }
+
+    fn generic_report(
+        operation: u8,
+        error: bool,
+        bytes: Vec<u8>,
+    ) -> opennow_streamer_hid::generic::GenericOutbound {
+        opennow_streamer_hid::generic::GenericOutbound::Report {
+            device_id: 10,
+            interface: 2,
+            operation,
+            error,
+            bytes,
+            slot: 0,
+            incarnation: 1,
+            release: false,
+        }
+    }
+
+    #[test]
+    fn generic_attach_detach_and_report_match_exact_wire_golden_bytes() {
+        use opennow_streamer_hid::generic::{GenericDevice, GenericOutbound};
+        let attach = GenericOutbound::Attach {
+            request_id: 10,
+            device: GenericDevice {
+                slot: 0,
+                incarnation: 1,
+                vendor: 0x044f,
+                product: 0x0402,
+                revision: 0x0100,
+                interfaces: vec![],
+            },
+        };
+        assert_eq!(
+            generic_hid_command(&attach).unwrap(),
+            hex("0602160000000012120000000a010000000f044f040201000000")
+        );
+        assert_eq!(
+            generic_hid_command(&GenericOutbound::Detach { device_id: 42 }).unwrap(),
+            hex("0602160000000012120000002a030000000f0000000000000000")
+        );
+        assert_eq!(
+            generic_hid_command(&generic_report(0, false, hex("01aabb"))).unwrap(),
+            hex("0d020b0022110000000a020001aabb")
+        );
+        assert_eq!(
+            generic_hid_command(&generic_report(3, true, vec![])).unwrap(),
+            hex("0d02080022110000000a0103")
+        );
+        assert_eq!(
+            generic_hid_command(&generic_report(2, false, hex("010203"))).unwrap(),
+            hex("0d020b0022110000000a0002010203")
+        );
+    }
+
+    #[test]
+    fn generic_outbound_bounds_do_not_rewrite_reports() {
+        for op in 0..=4 {
+            let bytes = vec![0xa5; 256];
+            let command = generic_hid_command(&generic_report(op, false, bytes.clone())).unwrap();
+            assert_eq!(&command[12..], &bytes);
+            assert!(generic_hid_command(&generic_report(op, false, vec![0; 257])).is_none());
+        }
+        assert!(generic_hid_command(&generic_report(5, false, vec![1])).is_none());
+        assert!(generic_hid_command(&generic_report(0, false, vec![])).is_none());
+        assert!(generic_hid_command(&generic_report(0, true, vec![1])).is_none());
+        assert!(generic_hid_command(&generic_report(3, false, vec![])).is_none());
+        assert!(generic_hid_command(&generic_report(1, false, vec![])).is_none());
+        assert!(generic_hid_command(&generic_report(1, true, vec![])).is_some());
+    }
+
+    #[test]
+    fn generic_response_parser_uses_eleven_byte_payload_and_big_endian_opaque_word() {
+        let packet = hex("06020b001a0000000a01123456782a");
+        let mut parsed = vec![];
+        for_each_generic_hid_message(&packet, |message| parsed.push(message));
+        assert_eq!(
+            parsed,
+            vec![GenericHidMessage::Response {
+                request_id: 10,
+                control: 1,
+                opaque: 0x12345678,
+                device_id: 42,
+            }]
+        );
+        for length in 0..11 {
+            let short = control_command(COMMAND_REMOTE_INPUT, &packet[4..4 + length]);
+            for_each_generic_hid_message(&short, |_| panic!("short response accepted"));
+        }
+        let mut oversized = packet[4..].to_vec();
+        oversized.push(0);
+        for_each_generic_hid_message(&control_command(COMMAND_REMOTE_INPUT, &oversized), |_| {
+            panic!("oversized response accepted")
+        });
+    }
+
+    #[test]
+    fn generic_output_parser_validates_operation_get_and_command_boundaries() {
+        let output = hex("110000000a020001aabb");
+        assert_eq!(
+            parse_generic_hid_message(&output),
+            Some(GenericHidMessage::Output {
+                device_id: 10,
+                interface: 2,
+                operation: 0,
+                bytes: &output[7..],
+            })
+        );
+        for op in 2..=3 {
+            let mut get = hex("110000000a0202010001");
+            get[6] = op;
+            assert!(parse_generic_hid_message(&get).is_some());
+            get.push(0);
+            assert!(parse_generic_hid_message(&get).is_none());
+            get.truncate(10);
+            get[8..].copy_from_slice(&0_u16.to_le_bytes());
+            assert!(parse_generic_hid_message(&get).is_none());
+            get[8..].copy_from_slice(&257_u16.to_le_bytes());
+            assert!(parse_generic_hid_message(&get).is_none());
+        }
+        for length in 0..7 {
+            assert!(parse_generic_hid_message(&output[..length]).is_none());
+        }
+        assert!(parse_generic_hid_message(&output[..7]).is_some());
+        let mut invalid = output.clone();
+        invalid[6] = 5;
+        assert!(parse_generic_hid_message(&invalid).is_none());
+        invalid = output.clone();
+        invalid.resize(264, 0);
+        assert!(parse_generic_hid_message(&invalid).is_none());
+        invalid = output.clone();
+        invalid[4] = 6;
+        assert!(parse_generic_hid_message(&invalid).is_none());
+        let mut packets = control_command(0xffff, &output);
+        packets.extend(control_command(COMMAND_REMOTE_INPUT, &output));
+        packets.extend(hex("0602ffff110000000a020001"));
+        let mut count = 0;
+        for_each_generic_hid_message(&packets, |_| count += 1);
+        assert_eq!(count, 1);
+        let mut sony_count = 0;
+        for_each_sony_output(&packets, |_, _| sony_count += 1);
+        assert_eq!(sony_count, 0);
     }
 }

@@ -9,6 +9,7 @@ Item {
     property bool expanded: false
     property bool pointerLocked: false
     property var frameGenerationStats: ({})
+    property var swapStats: ({})
     enabled: !pointerLocked
     signal cycleRequested()
     signal copyRequested()
@@ -16,6 +17,10 @@ Item {
     readonly property var live: ShellStore.streamer || ({})
     readonly property var session: ShellStore.activeSession || ({})
     readonly property var profile: session.negotiatedStreamProfile || session.streamProfile || ShellStore.runtimeStreamProfile || ({})
+    readonly property var flightDevices: ControllerInput.flightDevices || []
+    readonly property var activeFlightDevices: flightDevices.filter(device => device.status === "active")
+    readonly property bool flightVisible: ControllerInput.forwardFlightControls && flightDevices.length > 0
+    readonly property color flightColor: activeFlightDevices.length === flightDevices.length ? DesktopTokens.flightMint : DesktopTokens.ledAmber
     readonly property real overlayScale: Math.max(0.85, Math.min(1.5, Number(ShellStore.settings.statsOverlayScale || 1)))
     readonly property real inset: 24
     readonly property string position: String(ShellStore.settings.statsOverlayPosition || "top-right")
@@ -27,30 +32,38 @@ Item {
             clockPill.visible && clockPill.x + clockPill.width > width - 408 ? clockPill.y + clockPill.height + 12 : inset)
     readonly property color surface: Qt.rgba(14 / 255, 16 / 255, 24 / 255,
         Math.max(0.4, Math.min(1, Number(ShellStore.settings.statsOverlayOpacity || 85) / 100)))
-    readonly property bool degraded: telemetryActive && read("packetLossPercent") > 0
-    readonly property bool healthKnown: telemetryActive && read("packetLossPercent") !== null
+    readonly property bool connectionUnstable: telemetryActive && ShellStore.connectionHealth.status === "unstable"
+    readonly property bool decoderLimited: telemetryActive && ShellStore.connectionHealth.decoderLimited
+    readonly property bool degraded: connectionUnstable || decoderLimited
+    readonly property bool healthKnown: telemetryActive && (decoderLimited || ShellStore.connectionHealth.status !== "unknown")
     readonly property color accent: degraded ? "#F5A623" : "#6EE7B7"
     readonly property color statusColor: !healthKnown || degraded ? "#F5A623" : "#1DB954"
     readonly property color metricColor: degraded ? accent : "white"
     readonly property string healthText: !telemetryActive ? qsTr("Waiting for stream")
-        : degraded ? qsTr("Connection unstable") : healthKnown ? qsTr("Stream healthy") : qsTr("Stream statistics")
+        : connectionUnstable ? qsTr("Connection unstable") : decoderLimited ? qsTr("Decoder can't keep up")
+        : healthKnown ? qsTr("Stream healthy") : qsTr("Stream statistics")
     readonly property real allocatedBitrateMbps: Math.max(0, numeric(ShellStore.runtimeStreamProfile.maxBitrateMbps)
         || numeric(profile.maxBitrateMbps) || numeric(ShellStore.settings.maxBitrateMbps) || 0)
     readonly property real bitrateUsage: allocatedBitrateMbps > 0 && read("bitrateMbps") !== null
         ? Math.max(0, Math.min(1, read("bitrateMbps") / allocatedBitrateMbps)) : 0
-    readonly property string toggleShortcut: String(ShellStore.settings.shortcutToggleStats || "Ctrl+N")
+    readonly property string toggleShortcut: String(ShellStore.settings.shortcutToggleStats ?? "Ctrl+N")
     readonly property var heroCards: ["Fps", "Ping", "Latency"].map(key => cards.find(card => card.key === key)).filter(card => card !== undefined)
-    readonly property var ledgerCards: cards.filter(card => ["Jitter", "Drops", "PacketLoss", "Decode", "LocalOutputFps"].includes(card.key)
+    readonly property var unmeasuredKeys: ["Decode", "Residence", "Latency", "Swap"]
+    readonly property var ledgerCards: cards.filter(card => ["Receive", "Jitter", "Drops", "PacketLoss", "Decode", "Residence", "Swap", "LocalOutputFps", "Flight", "FlightDevice"].includes(card.key)
         && (card.key !== "Drops" || card.field === "videoDropCount" || card.value > 0))
     readonly property var featureBadges: {
         const badges = []
         if (shown("Video") && (profile.enableHdr === true || profile.hdr === true)) badges.push({text:"HDR", ink:"#C6A46A"})
-        if (frameGenerationEnabled) badges.push({text:qsTr("FRAME GEN 2×"), ink:"#F5A623"})
+        if (frameGenerationEnabled) badges.push({text:qsTr("FRAME GEN %1×").arg(ShellStore.frameGenerationFactor()), ink:"#F5A623"})
+        if (generatedFramesOnly) badges.push({text:qsTr("GENERATED ONLY"), ink:"#FF6B6B"})
         if (shown("Video") && Qt.platform.os === "osx" && ShellStore.settings.upscaling === "metalfx") badges.push({text:"METALFX", ink:"#7FD4FF"})
+        if (flightVisible) badges.push({text:qsTr("FLIGHT") + " " + activeFlightDevices.length
+            + (activeFlightDevices.length === flightDevices.length ? "" : "/" + flightDevices.length), ink:flightColor, glyph:"stick"})
         return badges
     }
     readonly property bool telemetryActive: live.status === "streaming"
-    readonly property bool frameGenerationEnabled: String(ShellStore.settings.frameGeneration || "off") === "2x"
+    readonly property bool frameGenerationEnabled: ShellStore.frameGenerationFactor() >= 2
+    readonly property bool generatedFramesOnly: frameGenerationEnabled && ShellStore.generatedFramesOnly
     readonly property var cards: metricCards()
     readonly property var compactMetrics: compactItems()
     property var history: ({})
@@ -61,26 +74,55 @@ Item {
     }
     function read(key) {
         if (!telemetryActive) return null
+        if (key === "packetLossPercent") return ShellStore.connectionHealth.lastLoss
         const drops = ShellStore.streamDropCounts
         return numeric(drops[key] !== undefined ? drops[key] : live[key])
     }
     function frameGenerationOutputFps() { return numeric(frameGenerationStats.outputFps) }
+    function qtSubmitToSwapP50Ms() { return numeric(swapStats.p50Ms) }
+    readonly property bool swapGated: swapStats.gated === true
+    readonly property string swapGateSource: String(swapStats.gateSource || "")
+    function swapGateText() {
+        switch (swapGateSource) {
+        case "minimized": return qsTr("Window minimized")
+        case "hidden": return qsTr("Window hidden")
+        default: return qsTr("Unavailable")
+        }
+    }
     function frameGenerationState() {
         switch (String(frameGenerationStats.status || "unavailable")) {
         case "off": return qsTr("Off")
         case "warming-up": return qsTr("Warming up")
         case "active": return qsTr("Active")
         case "display-refresh": return qsTr("Display refresh")
-        case "source-rate-limit": return qsTr("120 FPS generation limit")
+        case "source-rate-limit": return qsTr("Source rate too high")
         case "hdr-unavailable": return qsTr("Unavailable with HDR")
-        case "overloaded": return qsTr("Overloaded")
-        case "discontinuity": return qsTr("Discontinuity")
+        case "overloaded": return qsTr("Paused") + " · " + qsTr("the display stopped taking frames")
+        case "discontinuity": return qsTr("Discontinuity") + frameGenerationReasonSuffix()
         default: return qsTr("Unavailable")
         }
     }
+    function frameGenerationLine() {
+        const ms = Number(frameGenerationStats.engineMs || 0)
+        const cost = ms > 0 ? " · " + ms.toFixed(1) + " ms" : ""
+        return frameGenerationState() + cost + (generatedFramesOnly ? " · " + qsTr("generated frames only") : "")
+    }
+    // Why the pacer re-warmed, from the render callback's last decision.
+    function frameGenerationReasonSuffix() {
+        const skipped = Math.max(0, Number(frameGenerationStats.sequenceDelta || 0) - 1)
+        switch (String(frameGenerationStats.rejectionReason || "none")) {
+        case "sequence-gap": return " · " + qsTr("%1 source frames skipped").arg(skipped)
+        case "arrival-gap": return " · " + qsTr("%1 ms between frames").arg(Math.round(Number(frameGenerationStats.arrivalDeltaMs || 0)))
+        case "timestamp-regression": return " · " + qsTr("timestamp went backwards")
+        case "timestamp-jump": return " · " + qsTr("timestamp jumped %1 ms").arg(Math.round(Number(frameGenerationStats.timestampDeltaMs || 0)))
+        case "cadence-unavailable": return " · " + qsTr("no usable frame cadence")
+        default: return ""
+        }
+    }
     function sample(card) {
-        return card.field === "frameGenerationOutputFps"
-            ? frameGenerationOutputFps() : read(card.field)
+        if (card.field === "frameGenerationOutputFps") return frameGenerationOutputFps()
+        if (card.field === "qtSubmitToSwapMs") return qtSubmitToSwapP50Ms()
+        return read(card.field)
     }
     function format(value, decimals) { return numeric(value) === null ? qsTr("N/A") : Number(value).toFixed(decimals || 0) }
     function elapsedText() {
@@ -101,7 +143,10 @@ Item {
         const w = Number(profile.width || dimensions[0] || live.outputWidth || 0), h = Number(profile.height || dimensions[1] || live.outputHeight || 0)
         if (w && h) parts.push(w + "×" + h)
         const colors = {"8bit_420":"8-bit 4:2:0", "8bit_444":"8-bit 4:4:4", "10bit_420":"10-bit 4:2:0", "10bit_444":"10-bit 4:4:4"}
-        if (colors[profile.colorQuality]) parts.push(colors[profile.colorQuality])
+        const observed = ShellStore.streamColorFormat
+        const colorQuality = observed && observed.sessionId === String(session.sessionId || "")
+            ? observed.actualColorQuality : profile.colorQuality
+        if (colors[colorQuality]) parts.push(colors[colorQuality])
         else {
             if (profile.bitDepth) parts.push(profile.bitDepth + "-bit")
             if (profile.chroma) parts.push(String(profile.chroma))
@@ -113,7 +158,8 @@ Item {
         const cards = [
             {key:"Ping", label:qsTr("PING"), value:read("pingMs"), unit:"ms", field:"pingMs"},
             {key:"Fps", label:qsTr("STREAM FPS"), value:read("framesPerSecond"), unit:"fps", field:"framesPerSecond"},
-            {key:"Bitrate", label:qsTr("BITRATE"), value:read("bitrateMbps"), unit:"Mbps", field:"bitrateMbps", decimals:1},
+            {key:"Bitrate", label:qsTr("VIDEO BITRATE"), value:read("bitrateMbps"), unit:"Mbps", field:"bitrateMbps", decimals:1},
+            {key:"Receive", label:qsTr("STREAM UDP RECEIVE"), value:read("receiveBitrateMbps"), unit:"Mbps", field:"receiveBitrateMbps", decimals:1},
             {key:"Jitter", label:qsTr("JITTER"), value:read("jitterMs"), unit:"ms", field:"jitterMs", decimals:1},
             {key:"Drops", label:qsTr("VIDEO DROPS"), value:read("videoDropCount"), unit:qsTr("frames"), field:"videoDropCount"},
             {key:"Drops", label:qsTr("AUDIO DISCARDED"), value:read("audioDiscardedMs"), unit:"ms", field:"audioDiscardedMs", decimals:1},
@@ -121,48 +167,77 @@ Item {
             {key:"Drops", label:qsTr("CALLBACK DROPS"), value:read("callbackDropCount"), unit:qsTr("callbacks"), field:"callbackDropCount"},
             {key:"PacketLoss", label:qsTr("PACKET LOSS"), value:read("packetLossPercent"), unit:"%", field:"packetLossPercent", decimals:1},
             {key:"Decode", label:qsTr("DECODE"), value:read("decodeTimeMs"), unit:"ms", field:"decodeTimeMs", decimals:1},
+            {key:"Residence", label:qsTr("DECODER RESIDENCE"), value:read("decoderResidenceMs"), unit:"ms", field:"decoderResidenceMs", decimals:1},
+            {key:"Swap", label:qsTr("QT SUBMIT TO SWAP"), value:qtSubmitToSwapP50Ms(), unit:"ms", field:"qtSubmitToSwapMs", decimals:1},
             {key:"Latency", label:qsTr("LATENCY"), value:read("latencyMs"), unit:"ms", field:"latencyMs"}
         ]
         if (read("otherQueueDropCount") > 0)
             cards.push({key:"Drops", label:qsTr("UNCLASSIFIED DROPS"), value:read("otherQueueDropCount"), unit:qsTr("items"), field:"otherQueueDropCount"})
         if (frameGenerationEnabled)
             cards.push({key:"LocalOutputFps", label:qsTr("LOCAL OUTPUT FPS"), value:frameGenerationOutputFps(), unit:"fps", field:"frameGenerationOutputFps"})
-        return cards.filter(item => shown(item.key)
-            && ((item.key !== "Decode" && item.key !== "Latency") || item.value !== null))
+        if (flightVisible) {
+            cards.push({key:"Flight", label:qsTr("FLIGHT"), value:activeFlightDevices.length, unit:"", glyph:"stick", ink:flightColor,
+                textValue:activeFlightDevices.length === flightDevices.length ? String(activeFlightDevices.length)
+                    : activeFlightDevices.length + " / " + flightDevices.length,
+                detail:activeFlightDevices.map(device => device.name.replace(/^(Thrustmaster |Logitech |Saitek )/, "")
+                    .replace(/^HOTAS Warthog /, "Warthog ")).join(" · ")})
+            for (const device of flightDevices.filter(device => device.status !== "active")) {
+                const types = {stick:qsTr("STICK"), throttle:qsTr("THROTTLE"), pedals:qsTr("PEDALS"), wheel:qsTr("WHEEL")}
+                const states = {ready:qsTr("ready"), declined:qsTr("declined"),
+                    "no-hid-path":qsTr("NO HID PATH"), "no-access":qsTr("NO PERMISSION"),
+                    controller:qsTr("controller P%1").arg(device.player), ignored:qsTr("ignored")}
+                cards.push({key:"FlightDevice", label:types[device.type] || qsTr("STICK"), unit:"", value:null,
+                    textValue:device.status === "declined" ? qsTr("IDLE") : String(states[device.status] || qsTr("ready")).toUpperCase(),
+                    detail:device.name + " · " + String(states[device.status] || qsTr("ready")),
+                    ink:["declined", "no-hid-path", "no-access"].includes(device.status) ? "#FF8A80"
+                        : device.status === "controller" ? "#F5A623" : "#A3FFFFFF"})
+            }
+        }
+        return cards.filter(item => shown(item.key === "Receive" ? "Bitrate" : item.key)
+            && (!unmeasuredKeys.includes(item.key) || item.value !== null
+                || (item.key === "Swap" && swapGated)))
     }
     function compactItems() {
-        const items = cards.map(item => ({text:item.label + " " + format(item.value, item.decimals) + " " + item.unit}))
+        const items = cards.map(item => ({text:item.label + " " + metricValue(item) + (item.unit ? " " + item.unit : "")}))
         if (frameGenerationEnabled)
-            items.push({text:qsTr("FRAME GENERATION") + " " + frameGenerationState()})
+            items.push({text:qsTr("FRAME GENERATION") + " " + frameGenerationLine()})
         if (shown("Video")) items.push({text:videoText})
         if (shown("Region")) items.push({text:region})
         return items
     }
     function report() {
-        const lines = cards.map(item => item.label + ": " + format(item.value, item.decimals) + " " + item.unit)
+        const lines = cards.map(item => item.label + ": " + metricValue(item) + (item.unit ? " " + item.unit : "")
+            + (item.detail ? " · " + item.detail : ""))
         if (frameGenerationEnabled)
-            lines.push(qsTr("FRAME GENERATION") + ": " + frameGenerationState())
+            lines.push(qsTr("FRAME GENERATION") + ": " + frameGenerationLine())
+        if (swapGated)
+            lines.push(qsTr("SWAP GATE") + ": " + swapGateText())
         if (shown("Region")) lines.unshift(region + (rig ? " · " + rig : ""))
         if (shown("Video")) lines.push(videoText)
         if (shown("Clock")) lines.push(qsTr("Session: ") + elapsedText())
         return qsTr("Stream stats:") + "\n" + lines.join("\n")
     }
     function resetHistory() { history = ({}) }
+    function metricValue(card) { return card.textValue !== undefined ? card.textValue : format(card.value, card.decimals) }
     function sampleHistory() {
         const next = ({})
         for (const card of cards) {
+            if (!card.field) continue
             const values = (history[card.field] || []).slice(-59)
             values.push(sample(card)); next[card.field] = values
         }
         history = next
     }
     function ledgerDetail(card) {
+        if (card.detail !== undefined) return card.detail
+        if (card.field === "receiveBitrateMbps") return qsTr("known session peer · UDP datagram bytes")
         if (card.field === "jitterMs") {
             const samples = (history.jitterMs || []).filter(value => value !== null)
             return samples.length ? qsTr("max %1 · 60 s").arg(format(Math.max(...samples), 1)) : ""
         }
         if (card.field === "videoDropCount") return qsTr("session total")
         if (card.field === "decodeTimeMs") return telemetryActive ? String(live.mediaBackend || "") : ""
+        if (card.field === "qtSubmitToSwapMs") return swapGated ? swapGateText() : ""
         return ""
     }
     onTelemetryActiveChanged: resetHistory()
@@ -240,6 +315,7 @@ Item {
                     const metrics = []
                     if (root.shown("Fps")) metrics.push({value:root.format(root.read("framesPerSecond")), unit:"fps"})
                     if (root.shown("Ping")) metrics.push({value:root.format(root.read("pingMs")), unit:"ms"})
+                    if (root.shown("Bitrate")) metrics.push({value:qsTr("UDP RX") + " " + root.format(root.read("receiveBitrateMbps"), 1), unit:"Mbps", socketReceive:true})
                     if (root.shown("Region")) metrics.push({value:root.region, unit:"", region:true})
                     if (root.shown("Video")) {
                         const h = Number(root.profile.height || String(root.profile.resolution || "").split("x")[1] || root.live.outputHeight || 0)
@@ -259,6 +335,7 @@ Item {
                         Image { visible: compactMetric.modelData.region === true; anchors.verticalCenter: parent.verticalCenter; width: 11; height: 11; sourceSize: Qt.size(22, 22); source: "qrc:/qt/qml/OpenNOW/res/icons/stats-globe.svg" }
                         Mono {
                             id: compactValue
+                            objectName: compactMetric.modelData.socketReceive === true ? "compactSocketReceive" : ""
                             text: compactMetric.modelData.value
                             width: Math.min(implicitWidth, compactMetric.modelData.region ? 180 : 100)
                             font.pixelSize: compactMetric.modelData.region ? 10.5 : 12.5
@@ -273,15 +350,28 @@ Item {
                 delegate: Rectangle {
                     id: featureBadge
                     required property var modelData
-                    width: badge.implicitWidth + 16; height: 22; radius: 6
+                    width: badgeContents.implicitWidth + 16; height: 22; radius: 6
                     color: Qt.rgba(badge.color.r, badge.color.g, badge.color.b, 0.14)
-                    Mono { id: badge; anchors.centerIn: parent; text: featureBadge.modelData.text; color: featureBadge.modelData.ink; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 0.8 }
+                    Row {
+                        id: badgeContents
+                        anchors.centerIn: parent
+                        spacing: 6
+                        DesktopSettingsIcon {
+                            visible: featureBadge.modelData.glyph !== undefined
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 12; height: 12
+                            sourceSize: Qt.size(24, 24)
+                            glyph: featureBadge.modelData.glyph || "stick"
+                            ink: featureBadge.modelData.ink
+                        }
+                        Mono { id: badge; text: featureBadge.modelData.text; color: featureBadge.modelData.ink; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 0.8 }
+                    }
                 }
             }
             Row {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 6
-                KeyboardGlyph { shortcut: root.toggleShortcut; keySize: 20; ink: "white" }
+                KeyboardGlyph { visible: root.toggleShortcut !== ""; shortcut: root.toggleShortcut; keySize: 20; ink: "white" }
                 Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("more"); color: "#8CFFFFFF"; font.family: Theme.bodyFont; font.pixelSize: 11; font.weight: Font.DemiBold }
             }
         }
@@ -351,7 +441,7 @@ Item {
                 Item {
                     visible: root.shown("Bitrate")
                     width: parent.width; height: 41
-                    Mono { x: 16; y: 2; text: qsTr("BITRATE"); font.pixelSize: 10; font.letterSpacing: 0.95; color: "#80FFFFFF" }
+                    Mono { x: 16; y: 2; text: qsTr("VIDEO BITRATE"); font.pixelSize: 10; font.letterSpacing: 0.95; color: "#80FFFFFF" }
                     Row {
                         anchors.right: parent.right; anchors.rightMargin: 16; spacing: 4
                         Mono { id: bitrateValue; text: root.format(root.read("bitrateMbps"), 1); font.pixelSize: 12; color: root.metricColor }
@@ -374,14 +464,22 @@ Item {
                         width: panelContents.width; height: 33
                         Rule { width: parent.width }
                         RowLayout {
-                            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 10
+                            anchors.fill: parent; anchors.leftMargin: ledger.modelData.key === "FlightDevice" ? 38 : 16; anchors.rightMargin: 16; spacing: 10
+                            DesktopSettingsIcon {
+                                visible: ledger.modelData.glyph !== undefined
+                                Layout.preferredWidth: 12; Layout.preferredHeight: 12
+                                sourceSize: Qt.size(24, 24)
+                                glyph: ledger.modelData.glyph || "stick"
+                                ink: ledger.modelData.ink || "white"
+                            }
                             Mono { text: ledger.modelData.field === "videoDropCount" ? qsTr("FRAME DROPS") : ledger.modelData.label; font.pixelSize: 10; font.letterSpacing: 0.8; color: "#8CFFFFFF" }
                             Mono { Layout.fillWidth: true; text: root.ledgerDetail(ledger.modelData); font.pixelSize: 10; color: "#73FFFFFF"; font.weight: Font.Medium }
                             Mono {
-                                text: root.format(ledger.modelData.value, ledger.modelData.decimals)
+                                text: root.metricValue(ledger.modelData)
                                     + (ledger.modelData.field === "videoDropCount" ? "" : ledger.modelData.unit === "%" ? "%" : " " + ledger.modelData.unit)
-                                color: root.degraded && ledger.modelData.key === "PacketLoss" ? "#D15A2C"
-                                    : ledger.modelData.key === "Decode" ? "white" : root.metricColor
+                                color: ledger.modelData.ink || (root.connectionUnstable && ledger.modelData.key === "PacketLoss" ? "#D15A2C"
+                                    : ledger.modelData.key === "Decode" || ledger.modelData.key === "Residence"
+                                        || ledger.modelData.key === "Swap" ? "white" : root.metricColor)
                             }
                         }
                     }
@@ -390,7 +488,7 @@ Item {
                     visible: root.frameGenerationEnabled
                     width: parent.width; height: 33
                     Rule { width: parent.width }
-                    Mono { objectName: "expandedFrameGenerationState"; x: 16; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 32; text: qsTr("FRAME GENERATION") + " · " + root.frameGenerationState(); font.pixelSize: 10; color: "#8CFFFFFF" }
+                    Mono { objectName: "expandedFrameGenerationState"; x: 16; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 32; text: qsTr("FRAME GENERATION") + " · " + root.frameGenerationLine(); font.pixelSize: 10; color: "#8CFFFFFF" }
                 }
                 Item {
                     width: parent.width; height: Math.max(41, footer.implicitHeight + 22)

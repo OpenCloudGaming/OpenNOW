@@ -51,6 +51,7 @@ use ::windows::Win32::System::Com::CoTaskMemFree;
 use ::windows::core::Interface;
 
 use crate::aperture::VideoAperture;
+use crate::decoder_color::{ColorDescriptors, Descriptor};
 use crate::queue::BoundedQueue;
 use crate::{
     ADAPTIVE_VIDEO_QUEUE_CAPACITY, BackendEvent, EncodedVideoFrame, Subsystem, VideoChromaFormat,
@@ -367,11 +368,15 @@ impl Decoder {
                     break;
                 }
             }
-        } else {
-            if self.process_output(decoded_frames, event_queue)? == OutputPoll::Produced {
-                produced += 1;
+        } else if self.input_credits == 0 {
+            // Synchronous transforms grant input only after their pending output
+            // has been drained. Feeding input sooner can return MF_E_NOTACCEPTING
+            // and send a healthy decoder through the device-loss path.
+            match self.process_output(decoded_frames, event_queue)? {
+                OutputPoll::Produced => produced += 1,
+                OutputPoll::NeedsInput => self.input_credits = 1,
+                OutputPoll::FormatChanged => {}
             }
-            self.input_credits = 1;
         }
         Ok(produced)
     }
@@ -403,7 +408,7 @@ impl Decoder {
                 self.select_video_output_type()?;
                 let updated = self.validate_output()?;
                 let _ = event_queue.push(BackendEvent::VideoFormatChanged(updated));
-                return Ok(OutputPoll::Produced);
+                return Ok(OutputPoll::FormatChanged);
             }
             return Err(error.to_string());
         }
@@ -430,6 +435,35 @@ impl Decoder {
         }
         decoded_frames.push_back(frame);
         Ok(OutputPoll::Produced)
+    }
+
+    /// Discards every queued input, pending output, and reference picture while
+    /// keeping the transform, its D3D11 decoder, and its surface pool alive.
+    pub(super) fn flush(&mut self) -> Result<(), String> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .map_err(|error| format!("flush decoder: {error}"))?;
+        }
+        let Some(events) = self.events.as_ref() else {
+            self.input_credits = 1;
+            return Ok(());
+        };
+        // An async MFT sends no NeedInput after a flush until START_OF_STREAM,
+        // so every event still queued describes discarded work.
+        self.input_credits = 0;
+        loop {
+            match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(_) => {}
+                Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                Err(error) => return Err(format!("drain flushed decoder events: {error}")),
+            }
+        }
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(|error| format!("restart flushed decoder: {error}"))
+        }
     }
 
     pub(super) fn stop(&mut self) {
@@ -472,6 +506,7 @@ fn activation_string(activation: &IMFActivate, key: &::windows::core::GUID) -> O
 enum OutputPoll {
     Produced,
     NeedsInput,
+    FormatChanged,
 }
 
 impl Drop for Decoder {
@@ -653,6 +688,36 @@ fn video_input_type(format: VideoFormat) -> Result<IMFMediaType, String> {
     }
 }
 
+/// Applies the shared candidate-source policy to already enumerated lists.
+/// Adapter-tagged hardware wins when any exist. Otherwise untagged hardware
+/// (Intel Quick Sync, which often omits `MFT_ENUM_ADAPTER_LUID`) comes before
+/// the registered Microsoft MFT that NVIDIA and AMD use for DXVA.
+#[cfg(test)]
+fn hardware_decoder_order<T>(
+    adapter_tagged: Vec<T>,
+    untagged_hardware: Vec<T>,
+    registered: Vec<T>,
+) -> Vec<T> {
+    let mut adapter_tagged = adapter_tagged;
+    let mut untagged_hardware = untagged_hardware;
+    let mut registered = registered;
+    let mut activations = Vec::new();
+    for source in crate::decoder_order::decoder_candidate_sources(adapter_tagged.len()) {
+        match source {
+            crate::decoder_order::DecoderCandidateSource::AdapterHardware => {
+                activations.append(&mut adapter_tagged);
+            }
+            crate::decoder_order::DecoderCandidateSource::UnscopedHardware => {
+                activations.append(&mut untagged_hardware);
+            }
+            crate::decoder_order::DecoderCandidateSource::Registered => {
+                activations.append(&mut registered);
+            }
+        }
+    }
+    activations
+}
+
 fn enumerate_decoders(
     adapter_luid: LUID,
     codec: VideoCodec,
@@ -675,18 +740,46 @@ fn enumerate_decoders(
                 attributes
                     .SetBlob(&MFT_ENUM_ADAPTER_LUID, luid_bytes)
                     .map_err(|error| error.to_string())?;
-                let mut activations = enumerate_matching_decoders(
-                    MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-                    Some(&attributes),
-                    codec,
-                )?;
-                // NVIDIA and AMD drive decode through DXVA2 instead of registering
-                // a hardware-flagged MFT, so on those adapters the enumeration above
-                // is empty and the D3D11-aware Microsoft MFT is the GPU path. Keep it
-                // as a fallback rather than reporting no hardware decode at all;
-                // configure_transform still rejects any MFT that cannot accept our
-                // D3D manager, so a genuinely software-only MFT never gets through.
-                activations.extend(enumerate_matching_decoders(registered, None, codec)?);
+                let hardware_flags =
+                    MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+                let mut adapter_hardware =
+                    enumerate_matching_decoders(hardware_flags, Some(&attributes), codec)?;
+                let mut activations = Vec::new();
+                // `decoder_candidate_sources` is the shared order: adapter-tagged
+                // hardware when any exist, otherwise untagged hardware, and the
+                // registered Microsoft MFT last. configure_transform still rejects
+                // any MFT that cannot accept this device's D3D manager.
+                for source in
+                    crate::decoder_order::decoder_candidate_sources(adapter_hardware.len())
+                {
+                    match source {
+                        crate::decoder_order::DecoderCandidateSource::AdapterHardware => {
+                            activations.append(&mut adapter_hardware);
+                        }
+                        crate::decoder_order::DecoderCandidateSource::UnscopedHardware => {
+                            // Intel Quick Sync / Iris / Arc hardware MFTs usually omit
+                            // MFT_ENUM_ADAPTER_LUID, so the adapter filter above is empty
+                            // even when the D3D11 device is already that GPU. Without
+                            // this step the registered fallback's first success is
+                            // "Microsoft H264 Video Decoder MFT" (software).
+                            video_log!(
+                                "Windows hardware decoder enumeration matched no MFT for this adapter; trying hardware transforms that do not publish an adapter LUID"
+                            );
+                            activations.extend(enumerate_matching_decoders(
+                                hardware_flags,
+                                None,
+                                codec,
+                            )?);
+                        }
+                        crate::decoder_order::DecoderCandidateSource::Registered => {
+                            // NVIDIA and AMD drive decode through DXVA2 instead of
+                            // registering a hardware-flagged MFT. The D3D11-aware
+                            // Microsoft MFT is their GPU path, so it stays last.
+                            activations
+                                .extend(enumerate_matching_decoders(registered, None, codec)?);
+                        }
+                    }
+                }
                 Ok(activations)
             }
             WindowsDecoderMode::Software => enumerate_matching_decoders(registered, None, codec),
@@ -926,10 +1019,7 @@ fn validate_decoded_output_format(
             surface_format.0
         ));
     }
-    if output.bit_depth() < preferred.bit_depth()
-        || (chroma_format(preferred) == VideoChromaFormat::Cs444
-            && chroma_format(output) != VideoChromaFormat::Cs444)
-    {
+    if !preferred.supports_decoded_output(output) {
         return Err(format!(
             "Media Foundation decoder produced {output:?} output below negotiated {preferred:?} precision or chroma"
         ));
@@ -1009,7 +1099,7 @@ fn output_color_format(
     media_type: &IMFMediaType,
     fallback: VideoFormat,
 ) -> Result<VideoFormat, String> {
-    let mut format = fallback;
+    let mut descriptors = ColorDescriptors::default();
     for key in [
         MF_MT_TRANSFER_FUNCTION,
         MF_MT_VIDEO_PRIMARIES,
@@ -1019,14 +1109,18 @@ fn output_color_format(
     ] {
         let value = match unsafe { media_type.GetUINT32(&key) } {
             Ok(0) => continue,
-            Ok(value) => value as i32,
+            Ok(value) => value,
             Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => continue,
             Err(error) => return Err(format!("decoder output color metadata: {error}")),
         };
         if key == MF_MT_TRANSFER_FUNCTION {
-            format.transfer_function = match value {
-                value if value == MFVideoTransFunc_2084.0 => VideoTransferFunction::Pq,
-                value if value == MFVideoTransFunc_HLG.0 => VideoTransferFunction::Hlg,
+            descriptors.transfer = match value as i32 {
+                value if value == MFVideoTransFunc_2084.0 => {
+                    Descriptor::Recognized(VideoTransferFunction::Pq)
+                }
+                value if value == MFVideoTransFunc_HLG.0 => {
+                    Descriptor::Recognized(VideoTransferFunction::Hlg)
+                }
                 value
                     if [
                         MFVideoTransFunc_22.0,
@@ -1036,43 +1130,72 @@ fn output_color_format(
                     ]
                     .contains(&value) =>
                 {
-                    VideoTransferFunction::Sdr
+                    Descriptor::Recognized(VideoTransferFunction::Sdr)
                 }
-                _ => return Err(format!("unsupported decoder transfer function {value}")),
+                _ => Descriptor::Unsupported(value),
             };
         } else if key == MF_MT_VIDEO_PRIMARIES {
-            format.color_primaries = match value {
-                value if value == MFVideoPrimaries_BT709.0 => VideoColorPrimaries::Bt709,
-                value if value == MFVideoPrimaries_BT2020.0 => VideoColorPrimaries::Bt2020,
-                _ => return Err(format!("unsupported decoder color primaries {value}")),
+            descriptors.primaries = match value as i32 {
+                value if value == MFVideoPrimaries_BT709.0 => {
+                    Descriptor::Recognized(VideoColorPrimaries::Bt709)
+                }
+                value if value == MFVideoPrimaries_BT2020.0 => {
+                    Descriptor::Recognized(VideoColorPrimaries::Bt2020)
+                }
+                _ => Descriptor::Unsupported(value),
             };
         } else if key == MF_MT_YUV_MATRIX {
-            format.color_matrix = match value {
-                value if value == MFVideoTransferMatrix_BT601.0 => VideoColorMatrix::Bt601,
-                value if value == MFVideoTransferMatrix_BT709.0 => VideoColorMatrix::Bt709,
-                value if value == MFVideoTransferMatrix_BT2020_10.0 => VideoColorMatrix::Bt2020,
-                _ => return Err(format!("unsupported decoder YCbCr matrix {value}")),
+            descriptors.matrix = match value as i32 {
+                value if value == MFVideoTransferMatrix_BT601.0 => {
+                    Descriptor::Recognized(VideoColorMatrix::Bt601)
+                }
+                value if value == MFVideoTransferMatrix_BT709.0 => {
+                    Descriptor::Recognized(VideoColorMatrix::Bt709)
+                }
+                value if value == MFVideoTransferMatrix_BT2020_10.0 => {
+                    Descriptor::Recognized(VideoColorMatrix::Bt2020)
+                }
+                _ => Descriptor::Unsupported(value),
             };
         } else if key == MF_MT_VIDEO_CHROMA_SITING {
-            format.chroma_siting = match value & !MFVideoChromaSubsampling_ProgressiveChroma.0 {
-                value if value == MFVideoChromaSubsampling_MPEG2.0 => VideoChromaSiting::Left,
-                value if value == MFVideoChromaSubsampling_Cosited.0 => VideoChromaSiting::TopLeft,
-                _ => return Err(format!("unsupported decoder chroma siting {value}")),
-            };
+            descriptors.chroma_siting =
+                match value as i32 & !MFVideoChromaSubsampling_ProgressiveChroma.0 {
+                    value if value == MFVideoChromaSubsampling_MPEG2.0 => {
+                        Descriptor::Recognized(VideoChromaSiting::Left)
+                    }
+                    value if value == MFVideoChromaSubsampling_Cosited.0 => {
+                        Descriptor::Recognized(VideoChromaSiting::TopLeft)
+                    }
+                    _ => Descriptor::Unsupported(value),
+                };
         } else {
-            format.full_range = match value {
-                value if value == MFNominalRange_0_255.0 => true,
-                value if value == MFNominalRange_16_235.0 => false,
-                _ => return Err(format!("unsupported decoder nominal range {value}")),
+            descriptors.range = match value as i32 {
+                value if value == MFNominalRange_0_255.0 => Descriptor::Recognized(true),
+                value if value == MFNominalRange_16_235.0 => Descriptor::Recognized(false),
+                _ => Descriptor::Unsupported(value),
             };
         }
     }
-    if fallback.transfer_function != VideoTransferFunction::Sdr
-        && format.transfer_function == VideoTransferFunction::Sdr
-    {
-        return Err("decoder reported SDR output for a negotiated HDR stream".to_owned());
-    }
-    format.validate_color().map_err(|error| error.to_string())?;
+    let format = descriptors.resolve(fallback);
+    format.validate_color().map_err(|error| {
+        let present = |key| {
+            unsafe { media_type.GetUINT32(key) }
+                .ok()
+                .is_some_and(|value| value != 0)
+        };
+        format!(
+            "{error}: negotiated={:?}/{:?}/{:?} decoded={:?}/{:?}/{:?} explicit={}/{}/{}",
+            fallback.transfer_function,
+            fallback.color_primaries,
+            fallback.color_matrix,
+            format.transfer_function,
+            format.color_primaries,
+            format.color_matrix,
+            present(&MF_MT_TRANSFER_FUNCTION),
+            present(&MF_MT_VIDEO_PRIMARIES),
+            present(&MF_MT_YUV_MATRIX),
+        )
+    })?;
     Ok(format)
 }
 
@@ -1182,6 +1305,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_adapter_luid_filter_tries_untagged_hardware_before_the_microsoft_decoder() {
+        let order = hardware_decoder_order(
+            Vec::<&str>::new(),
+            vec!["Intel Quick Sync Video H.264 Decoder"],
+            vec!["Microsoft H264 Video Decoder MFT"],
+        );
+        assert_eq!(
+            order,
+            [
+                "Intel Quick Sync Video H.264 Decoder",
+                "Microsoft H264 Video Decoder MFT",
+            ]
+        );
+    }
+
+    #[test]
+    fn adapter_tagged_hardware_mft_stays_ahead_of_the_microsoft_decoder() {
+        let order = hardware_decoder_order(
+            vec!["Adapter H.264 hardware decoder"],
+            vec!["Intel Quick Sync Video H.264 Decoder"],
+            vec!["Microsoft H264 Video Decoder MFT"],
+        );
+        assert_eq!(
+            order,
+            [
+                "Adapter H.264 hardware decoder",
+                "Microsoft H264 Video Decoder MFT",
+            ]
+        );
+    }
+
+    #[test]
+    fn vendor_dxva_path_keeps_the_microsoft_decoder_when_no_hardware_mft_is_registered() {
+        let order = hardware_decoder_order(
+            Vec::<&str>::new(),
+            Vec::<&str>::new(),
+            vec!["Microsoft H264 Video Decoder MFT"],
+        );
+        assert_eq!(order, ["Microsoft H264 Video Decoder MFT"]);
+    }
+
+    #[test]
     fn provisional_nv12_allows_hdr_startup_but_never_validated_output() {
         let _runtime = super::super::MediaRuntime::initialize().unwrap();
         let negotiated = hdr_test_format();
@@ -1241,16 +1406,85 @@ mod tests {
             )
             .is_ok()
         );
+        let sdr_output = output_media_format(
+            &media_type,
+            negotiated,
+            aperture,
+            VideoPixelFormat::P010,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sdr_output.transfer_function, VideoTransferFunction::Sdr);
+        assert_eq!(sdr_output.pixel_format, VideoPixelFormat::P010);
+    }
+
+    #[test]
+    fn chroma_fallback_validates_actual_output_color_metadata() {
+        let _runtime = super::super::MediaRuntime::initialize().unwrap();
+        let negotiated = VideoFormat {
+            pixel_format: VideoPixelFormat::Y410,
+            chroma_format: VideoChromaFormat::Cs444,
+            ..hdr_test_format()
+        };
+        let aperture = VideoAperture::new(negotiated.width, negotiated.height, None).unwrap();
+        let media_type = video_input_type(negotiated).unwrap();
+        unsafe {
+            media_type
+                .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_HLG.0 as u32)
+                .unwrap();
+            media_type
+                .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)
+                .unwrap();
+        }
+        let output = output_media_format(
+            &media_type,
+            negotiated,
+            aperture,
+            VideoPixelFormat::P010,
+            false,
+        )
+        .unwrap();
+        assert_eq!(output.pixel_format, VideoPixelFormat::P010);
+        assert_eq!(output.chroma_format, VideoChromaFormat::Cs420);
+        assert_eq!(output.transfer_function, VideoTransferFunction::Hlg);
+        assert!(output.full_range);
         assert!(
-            output_media_format(
-                &media_type,
-                negotiated,
-                aperture,
-                VideoPixelFormat::P010,
-                false,
+            validate_decoded_output_format(
+                DXGI_FORMAT_P010,
+                output.pixel_format,
+                negotiated.pixel_format,
             )
-            .is_err()
+            .is_ok()
         );
+        unsafe {
+            media_type
+                .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                .unwrap();
+        }
+        let sdr_output = output_media_format(
+            &media_type,
+            negotiated,
+            aperture,
+            VideoPixelFormat::P010,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sdr_output.transfer_function, VideoTransferFunction::Sdr);
+        assert_eq!(sdr_output.pixel_format, VideoPixelFormat::P010);
+        unsafe {
+            media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 999).unwrap();
+        }
+        let output = output_media_format(
+            &media_type,
+            negotiated,
+            aperture,
+            VideoPixelFormat::P010,
+            false,
+        )
+        .unwrap();
+        assert_eq!(output.transfer_function, negotiated.transfer_function);
+        assert_eq!(output.pixel_format, VideoPixelFormat::P010);
+        assert!(output.full_range);
     }
 
     #[test]
@@ -1349,8 +1583,58 @@ mod tests {
                     .SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, value)
                     .unwrap();
             }
-            assert!(output_color_format(&media_type, format).is_err());
+            assert_eq!(output_color_format(&media_type, format).unwrap(), format);
         }
+    }
+
+    #[test]
+    fn decoder_follows_explicit_sdr_hdr_output_transitions() {
+        let _runtime = super::super::MediaRuntime::initialize().unwrap();
+        let hdr = hdr_test_format();
+        let sdr = VideoFormat {
+            transfer_function: VideoTransferFunction::Sdr,
+            color_primaries: VideoColorPrimaries::Bt709,
+            color_matrix: VideoColorMatrix::Bt709,
+            ..hdr
+        };
+        let sdr_type = video_input_type(sdr).unwrap();
+        let hdr_type = video_input_type(hdr).unwrap();
+        assert_eq!(output_color_format(&sdr_type, hdr).unwrap(), sdr);
+        assert_eq!(output_color_format(&hdr_type, sdr).unwrap(), hdr);
+        let unspecified_type = unsafe { MFCreateMediaType().unwrap() };
+        assert_eq!(output_color_format(&unspecified_type, hdr).unwrap(), hdr);
+    }
+
+    #[test]
+    fn decoder_uses_sdr_matrix_when_hdr_output_switches_to_sdr_without_one() {
+        let _runtime = super::super::MediaRuntime::initialize().unwrap();
+        let hdr = hdr_test_format();
+        let media_type = unsafe { MFCreateMediaType().unwrap() };
+        unsafe {
+            media_type
+                .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                .unwrap();
+            media_type
+                .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
+                .unwrap();
+        }
+        let sdr = VideoFormat {
+            transfer_function: VideoTransferFunction::Sdr,
+            color_primaries: VideoColorPrimaries::Bt709,
+            color_matrix: VideoColorMatrix::Bt709,
+            ..hdr
+        };
+        assert_eq!(output_color_format(&media_type, hdr).unwrap(), sdr);
+        unsafe {
+            media_type.SetUINT32(&MF_MT_YUV_MATRIX, 0).unwrap();
+        }
+        assert_eq!(output_color_format(&media_type, hdr).unwrap(), sdr);
+        unsafe {
+            media_type
+                .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)
+                .unwrap();
+        }
+        assert!(output_color_format(&media_type, hdr).is_err());
     }
 
     #[test]
@@ -1358,13 +1642,8 @@ mod tests {
         let _runtime = super::super::MediaRuntime::initialize().unwrap();
         let format = hdr_test_format();
         for (key, value) in [
-            (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
-            (MF_MT_TRANSFER_FUNCTION, 999),
             (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
-            (MF_MT_VIDEO_PRIMARIES, 999),
             (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0),
-            (MF_MT_YUV_MATRIX, 999),
-            (MF_MT_VIDEO_NOMINAL_RANGE, 3),
         ] {
             let media_type = unsafe { MFCreateMediaType().unwrap() };
             unsafe {
@@ -1386,6 +1665,68 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn decoder_falls_back_field_by_field_for_unsupported_mf_descriptors() {
+        let _runtime = super::super::MediaRuntime::initialize().unwrap();
+        let format = hdr_test_format();
+        let unsupported = [
+            (MF_MT_TRANSFER_FUNCTION, 999),
+            (MF_MT_VIDEO_PRIMARIES, 999),
+            (MF_MT_YUV_MATRIX, 999),
+            (MF_MT_VIDEO_NOMINAL_RANGE, 3),
+            (MF_MT_VIDEO_CHROMA_SITING, 999),
+        ];
+        for (key, value) in unsupported {
+            let media_type = unsafe { MFCreateMediaType().unwrap() };
+            unsafe {
+                media_type.SetUINT32(&key, value).unwrap();
+            }
+            assert_eq!(output_color_format(&media_type, format).unwrap(), format);
+        }
+        let media_type = unsafe { MFCreateMediaType().unwrap() };
+        for (key, _) in unsupported {
+            unsafe {
+                media_type.SetUINT32(&key, u32::MAX).unwrap();
+            }
+        }
+        assert_eq!(output_color_format(&media_type, format).unwrap(), format);
+        unsafe {
+            media_type
+                .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_HLG.0 as u32)
+                .unwrap();
+            media_type
+                .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)
+                .unwrap();
+            media_type
+                .SetUINT32(
+                    &MF_MT_VIDEO_CHROMA_SITING,
+                    MFVideoChromaSubsampling_Cosited.0 as u32,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            output_color_format(&media_type, format).unwrap(),
+            VideoFormat {
+                transfer_function: VideoTransferFunction::Hlg,
+                full_range: true,
+                chroma_siting: VideoChromaSiting::TopLeft,
+                ..format
+            }
+        );
+    }
+
+    #[test]
+    fn decoder_does_not_ignore_malformed_mf_color_attributes() {
+        let _runtime = super::super::MediaRuntime::initialize().unwrap();
+        let media_type = unsafe { MFCreateMediaType().unwrap() };
+        unsafe {
+            media_type
+                .SetGUID(&MF_MT_TRANSFER_FUNCTION, &MFMediaType_Video)
+                .unwrap();
+        }
+        assert!(output_color_format(&media_type, hdr_test_format()).is_err());
     }
 
     #[test]
@@ -1700,8 +2041,8 @@ mod tests {
         for (preferred, accepted) in [
             (VideoPixelFormat::Nv12, [true, true, true, true]),
             (VideoPixelFormat::P010, [false, true, false, true]),
-            (VideoPixelFormat::Ayuv, [false, false, true, true]),
-            (VideoPixelFormat::Y410, [false, false, false, true]),
+            (VideoPixelFormat::Ayuv, [true, false, true, true]),
+            (VideoPixelFormat::Y410, [false, true, false, true]),
         ] {
             for (output, accepted) in [
                 VideoPixelFormat::Nv12,
@@ -1726,6 +2067,27 @@ mod tests {
                     let error = result.unwrap_err();
                     assert!(error.contains(&format!("produced {output:?}")));
                     assert!(error.contains(&format!("negotiated {preferred:?}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_fallback_rejects_mismatched_decoder_surfaces() {
+        for (preferred, output) in [
+            (VideoPixelFormat::Ayuv, VideoPixelFormat::Nv12),
+            (VideoPixelFormat::Y410, VideoPixelFormat::P010),
+        ] {
+            for surface in [
+                DXGI_FORMAT_NV12,
+                DXGI_FORMAT_P010,
+                DXGI_FORMAT_AYUV,
+                DXGI_FORMAT_Y410,
+            ] {
+                let result = validate_decoded_output_format(surface, output, preferred);
+                assert_eq!(result.is_ok(), surface == decoder_surface_format(output));
+                if let Err(error) = result {
+                    assert!(error.contains("does not match output media format"));
                 }
             }
         }

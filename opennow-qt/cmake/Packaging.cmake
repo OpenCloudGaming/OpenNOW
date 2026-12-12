@@ -1,3 +1,20 @@
+if(UNIX AND NOT APPLE)
+    file(RELATIVE_PATH OPENNOW_INSTALL_LIBRARY_RELATIVE_PATH
+        "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+    set_property(TARGET opennow-qt APPEND PROPERTY INSTALL_RPATH
+        "$ORIGIN/${OPENNOW_INSTALL_LIBRARY_RELATIVE_PATH}")
+    if((IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        OR (IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}"))
+        get_filename_component(OPENNOW_CONFIGURED_INSTALL_PREFIX "${CMAKE_INSTALL_PREFIX}" ABSOLUTE)
+        install(CODE "
+            get_filename_component(OPENNOW_ACTUAL_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}\" ABSOLUTE)
+            if(NOT OPENNOW_ACTUAL_INSTALL_PREFIX STREQUAL \"${OPENNOW_CONFIGURED_INSTALL_PREFIX}\")
+                message(FATAL_ERROR \"Changing the install prefix with mixed absolute and relative CMAKE_INSTALL_BINDIR/CMAKE_INSTALL_LIBDIR would break the streamer RPATH. Configure with the intended prefix or use relative install directories.\")
+            endif()
+        ")
+    endif()
+endif()
+
 install(TARGETS opennow-qt
     BUNDLE DESTINATION .
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
@@ -23,8 +40,8 @@ elseif(NOT APPLE)
         "$<TARGET_FILE_DIR:opennow-qt>/opennow-update-helper${OPENNOW_CORE_SUFFIX}"
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
-    install(PROGRAMS "${OPENNOW_STREAMER_FFI_RUNTIME}"
-        DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${OPENNOW_STREAMER_FFI_RUNTIME}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     install(PROGRAMS "${OPENNOW_STREAMER_BIN_ARTIFACT}"
         DESTINATION "${CMAKE_INSTALL_BINDIR}")
 else()
@@ -37,6 +54,10 @@ else()
         DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS")
     install(PROGRAMS "${OPENNOW_STREAMER_BIN_ARTIFACT}"
         DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS")
+    install(PROGRAMS "${OPENNOW_AWDL_HELPER_ARTIFACT}"
+        DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/Helpers")
+    install(FILES packaging/opennow-awdl.plist
+        DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/Resources")
 endif()
 
 if(APPLE)
@@ -54,6 +75,9 @@ install(FILES "${OPENNOW_GENERATED_NOTICES}"
 install(DIRECTORY packaging/licenses/
     DESTINATION "${OPENNOW_LICENSE_DESTINATION}"
 )
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/res/fonts/NotoSansKR-OFL.txt"
+    DESTINATION "${OPENNOW_LICENSE_DESTINATION}"
+)
 
 if(UNIX AND NOT APPLE)
     install(FILES packaging/io.github.opencloudgaming.OpenNOW.desktop
@@ -62,6 +86,11 @@ if(UNIX AND NOT APPLE)
         DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
     install(FILES packaging/io.github.opencloudgaming.OpenNOW.svg
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+    foreach(size IN LISTS OPENNOW_APPLICATION_ICON_SIZES)
+        install(FILES "packaging/icons/opennow-${size}.png"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps"
+            RENAME io.github.opencloudgaming.OpenNOW.png)
+    endforeach()
 endif()
 
 if(APPLE)
@@ -70,7 +99,8 @@ if(APPLE)
         "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS/opennow-core"
         "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS/opennow-acceptance-verify"
         "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS/opennow-update-helper"
-        "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS/opennow-streamer")
+        "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS/opennow-streamer"
+        "-executable=${OPENNOW_EXECUTABLE_NAME}.app/Contents/Helpers/opennow-awdl-helper")
     if(OPENNOW_MACOS_ADHOC_SIGN)
         list(APPEND OPENNOW_QT_DEPLOY_TOOL_ARGS "-codesign=-")
     endif()
@@ -108,10 +138,11 @@ list(GET OPENNOW_BUILD_VERSION_PARTS 2 CPACK_PACKAGE_VERSION_PATCH)
 set(CPACK_PACKAGE_FILE_NAME "${OPENNOW_PACKAGE_FILE_NAME}")
 set(CPACK_STRIP_FILES TRUE)
 if(WIN32)
-    include("${CMAKE_CURRENT_LIST_DIR}/WindowsInstaller.cmake")
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_STRIP_FILES FALSE)
 elseif(APPLE)
     set(CPACK_GENERATOR "DragNDrop;ZIP")
-    set(CPACK_DMG_VOLUME_NAME "OpenNOW")
+    include("${CMAKE_CURRENT_LIST_DIR}/../packaging/macos-dmg.cmake")
 else()
     # Linux packages intentionally use the distribution Qt runtime. AppImage
     # assembly uses linuxdeploy in release CI so plugin selection is explicit.
@@ -133,7 +164,7 @@ else()
             "${OPENNOW_SDL3_RUNTIME_DIRECTORY}")
     endif()
     set(CPACK_DEBIAN_PACKAGE_DEPENDS
-        "libqt6core6 (>= 6.8) | libqt6core6t64 (>= 6.8), libqt6gui6 (>= 6.8), libqt6network6 (>= 6.8), libqt6qml6 (>= 6.8), libqt6quick6 (>= 6.8), libqt6quickcontrols2-6 (>= 6.8), libqt6multimedia6 (>= 6.8), qt6-svg-plugins (>= 6.8), qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtmultimedia, libsdl3-0 | libsdl3-0.0, libva2, libva-drm2")
+        "libqt6core6 (>= 6.8) | libqt6core6t64 (>= 6.8), libqt6gui6 (>= 6.8), libqt6network6 (>= 6.8), libqt6qml6 (>= 6.8), libqt6quick6 (>= 6.8), libqt6quickcontrols2-6 (>= 6.8), libqt6multimedia6 (>= 6.8), qt6-svg-plugins (>= 6.8), qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-effects, qml6-module-qtmultimedia, libsdl3-0 | libsdl3-0.0, libva2, libva-drm2, pkexec")
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${OPENNOW_DEBIAN_ARCH}")
 endif()
 include(CPack)

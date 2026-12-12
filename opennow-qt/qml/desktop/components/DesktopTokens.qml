@@ -28,6 +28,7 @@ QtObject {
     readonly property color rail: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.90)
     readonly property color topBar: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.66)
     readonly property color statusBar: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 0.78)
+    readonly property color panel: Theme.lightMode ? "#F7F9FC" : "#151B27"
     readonly property color surface: Theme.glass
     readonly property color raised: Theme.lightMode ? Qt.rgba(0.04, 0.06, 0.10, 0.08) : "#14FFFFFF"
     readonly property color raisedStrong: Theme.lightMode ? Qt.rgba(0.04, 0.06, 0.10, 0.12) : "#1FFFFFFF"
@@ -44,6 +45,10 @@ QtObject {
     readonly property color amber: "#FFD166"
     readonly property color ledAmber: "#F5A623"
     readonly property color danger: "#FF8A80"
+    readonly property color flightReady: Theme.lightMode ? "#126B4E" : green
+    readonly property color flightMint: "#6EE7B7"
+    readonly property color flightWarning: Theme.lightMode ? "#806017" : amber
+    readonly property color flightDeclined: Theme.lightMode ? "#A9362C" : danger
     readonly property string displayFont: Theme.displayFont
     readonly property string bodyFont: Theme.bodyFont
     readonly property string monoFont: Theme.monoFont
@@ -62,8 +67,12 @@ QtObject {
     readonly property int railCollapsedWidth: px(72)
     readonly property int topBarHeight: px(64)
     readonly property int statusBarHeight: px(52)
-    readonly property int rowHeight: px(76)
+    readonly property int rowHeight: px(60)
     readonly property int controlHeight: px(38)
+    readonly property int settingsInset: px(20)
+    readonly property int settingsLabelInset: px(76)
+    readonly property int settingsControlWidth: px(300)
+    readonly property int settingsCompactWidth: px(760)
     readonly property int posterWidth: px(112)
     readonly property int posterHeight: px(168)
     readonly property int libraryCellWidth: px(146)
@@ -115,6 +124,28 @@ QtObject {
             xbox:"Xbox", gog:"GOG", gaijin:"Gaijin", ea:"EA app", nvidia:"NVIDIA"}
         return labels[storeKey(value)] || (String(value).toUpperCase() === "NONE" ? qsTr("Direct launch") : String(value))
     }
+    readonly property var gameFeatureKeys: ["rtx", "hdr", "reflex", "dlss"]
+    function gameFeatures(game) {
+        const found = {}
+        const variants = game && game.variants || []
+        for (let i = 0; i < variants.length; ++i) {
+            const features = variants[i] && variants[i].features || []
+            for (let j = 0; j < features.length; ++j)
+                found[features[j]] = true
+        }
+        found.dlss = Boolean(game && game.dlss)
+        return gameFeatureKeys.filter(key => found[key] === true)
+    }
+    function featureIconUrl(key) {
+        return gameFeatureKeys.indexOf(key) >= 0 ? "qrc:/qt/qml/OpenNOW/res/icons/desktop-" + key + ".svg" : ""
+    }
+    function featureLabel(key) {
+        if (key === "rtx") return qsTr("RTX ray tracing")
+        if (key === "hdr") return qsTr("HDR")
+        if (key === "reflex") return qsTr("Reflex low latency")
+        if (key === "dlss") return qsTr("DLSS")
+        return ""
+    }
     function genreLabel(value) {
         return String(value).toLowerCase().replace(/_/g, " ").replace(/\b\w/g, letter => letter.toUpperCase())
     }
@@ -122,14 +153,43 @@ QtObject {
     function artworkUrl(game, preferHero) {
         if (!game)
             return ""
-        const raw = preferHero
-            ? String(game.heroImageUrl || game.imageUrl || game.screenshotUrl || game.boxArtUrl || "")
-            : String(game.imageUrl || game.heroImageUrl || game.screenshotUrl || game.boxArtUrl || "")
+        if (preferHero)
+            return decodeArtworkUrl(game.heroImageUrl || game.imageUrl || game.screenshotUrl || game.boxArtUrl)
+        const raw = String(game.boxArtUrl || game.imageUrl || "").trim()
+        // Existing catalog entries can carry wide NVIDIA art as imageUrl.
+        // Cropping those assets into a 2:3 card cuts off logos and titles.
+        if (/^https?:\/\/img\.nvidiagrid\.net\//i.test(raw)
+                && /\/(?:KEY_ART|KEY_IMAGE|(?:MARQUEE_)?HERO_IMAGE|TV_BANNER|FEATURE_IMAGE|SCREENSHOTS?)(?:[_./;?]|$)/i.test(raw))
+            return ""
         return decodeArtworkUrl(raw)
     }
 
+    function posterFallbackUrl(game) {
+        if (!game)
+            return ""
+        const primary = artworkUrl(game, false)
+        if (/\/library_600x900_2x\.jpg(?:[?#]|$)/i.test(primary))
+            return primary.replace(/\/library_600x900_2x\.jpg/i, "/library_600x900.jpg")
+        const wide = decodeArtworkUrl(game.keyArtUrl || game.heroImageUrl || game.screenshotUrl || game.imageUrl)
+        return wide === primary ? "" : wide
+    }
+
+    function heroFallbackUrl(game, primary) {
+        const candidates = game ? [game.keyArtUrl, game.screenshotUrl, game.boxArtUrl, game.imageUrl] : []
+        return candidates.map(decodeArtworkUrl).find(url => url !== "" && url !== primary) || ""
+    }
+
     function decodeArtworkUrl(url) {
-        return String(url || "").split(";f=webp").join(";f=jpg")
+        return String(url || "").trim().split(";f=webp").join(";f=jpg")
+    }
+
+    function artworkSourceSize(width, height, pixelRatio) {
+        // Raster sourceSize is measured in pixels. Keep nearby window sizes in
+        // the same decode bucket to avoid reloading on every resize step.
+        const bucket = 64
+        const scale = Math.max(1, pixelRatio)
+        return Qt.size(Math.max(bucket, Math.ceil(width * scale / bucket) * bucket),
+                       Math.max(bucket, Math.ceil(height * scale / bucket) * bucket))
     }
 
     function consoleModeOn(win) {

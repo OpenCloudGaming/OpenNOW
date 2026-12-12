@@ -5,32 +5,37 @@ import OpenNOW
 
 FocusScope {
     id: root
+    objectName: "desktopApp"
     anchors.fill: parent
     focus: true
     property bool commandOpen: false
     property bool modeErrorVisible: false
     property string searchText: ""
     property string settingsSubtitle: qsTr("Profile")
+    property bool bugReportNoticeAllowed: !SmokeTestMode
     readonly property string route: AppController.route
     // Game details are modal on desktop. Keep the route beneath the modal so
     // opening a Home or Store tile does not silently swap in the Library page.
     property string contentRoute: "home"
+    // The console Updates route opens Settings › Updates on desktop.
     readonly property string requestedContentRoute: route === "game-detail"
-        ? (AppController.backRoute || "library") : route
+        ? (AppController.backRoute || "library") : route === "updates" ? "settings-updates" : route
     onRequestedContentRouteChanged: {
         if (requestedContentRoute !== "inserting" && requestedContentRoute !== "stream")
             contentRoute = requestedContentRoute
     }
-    readonly property bool signInVisible: !ShellStore.authRestorePending && (!ShellStore.signedIn || route === "sign-in")
+    readonly property bool profileRouteVisible: route === "accounts" || route === "profile-pin"
+    readonly property bool signInVisible: !profileRouteVisible && !ShellStore.authRestorePending
+        && (!ShellStore.signedIn || route === "sign-in")
     readonly property bool sessionStartingVisible: !signInVisible
         && (route === "inserting" || (streamVisible && !desktopStream.videoReady))
     readonly property bool streamVisible: !signInVisible && route === "stream"
     readonly property bool streamPointerLocked: streamVisible && desktopStream.streamPointerLocked
     readonly property var frameGenerationStats: streamVisible ? desktopStream.frameGenerationStats : ({})
-    readonly property bool shellVisible: !signInVisible && !sessionStartingVisible && !streamVisible
+    readonly property var swapStats: streamVisible ? desktopStream.swapStats : ({})
+    readonly property bool shellVisible: !profileRouteVisible && !signInVisible && !sessionStartingVisible && !streamVisible
 
     function titleForRoute(value) {
-        if (value === "updates") return qsTr("Updates")
         if (value === "library" || value === "game-detail") return qsTr("Library")
         if (value === "store") return qsTr("Store")
         if (value === "friends") return qsTr("Friends")
@@ -38,7 +43,8 @@ FocusScope {
         return qsTr("Home")
     }
     function subtitleForRoute(value) {
-        if (value === "updates") return ""
+        if ((value === "library" && ShellStore.catalogInitialLoading)
+            || (value === "store" && ShellStore.storeInitialLoading)) return ""
         if (value === "library" || value === "game-detail") return qsTr("%1 games").arg(ShellStore.catalogTotalCount || ShellStore.catalogGames.length)
         if (value === "store") return qsTr("%1 in catalog").arg(ShellStore.storeTotalCount || ShellStore.storeGames.length)
         if (value === "friends") return qsTr("Coming soon")
@@ -59,10 +65,23 @@ FocusScope {
         if (value === "settings-shortcuts") return 10
         if (value === "settings-advanced" || value === "settings-advanced-dropdown") return 11
         if (value === "settings-account") return 0
+        if (value === "settings-updates") return 13
         return 3
     }
+    // Selecting a category inside Settings does not change the route, so a
+    // shortcut to the current settings route must still select its page.
+    function openRoute(value) {
+        const unchanged = value === AppController.route
+        AppController.navigate(value)
+        if (unchanged && value !== "settings")
+            root.selectSettingsPage(value)
+    }
+    function selectSettingsPage(value) {
+        if ((value.indexOf("settings") === 0 || value === "updates") && pageLoader.item
+                && pageLoader.item.objectName === "desktopSettingsScreen")
+            pageLoader.item.selectedSection = root.settingsSection(value === "updates" ? "settings-updates" : value)
+    }
     function contentForRoute(value) {
-        if (value === "updates") return updatesComponent
         if (value === "store") return storeComponent
         if (value === "friends") return friendsComponent
         if (value.indexOf("settings") === 0 || value === "controllers") return settingsComponent
@@ -75,14 +94,21 @@ FocusScope {
     // Fit the design within bounded readable sizes, then apply the user's
     // interface scale. Qt handles device-pixel-ratio changes independently.
     function updateUiScale() {
-        if (root.width <= 0 || root.height <= 0)
+        if (!root || root.width <= 0 || root.height <= 0)
             return
         const fitted = DesktopTokens.scaleForWindow(root.width, root.height)
         const preference = Number(ShellStore.settings.desktopUiScale || 1)
         DesktopTokens.uiScale = Math.min(1.4, Math.max(0.9, fitted * preference))
     }
-    onWidthChanged: root.updateUiScale()
-    onHeightChanged: root.updateUiScale()
+    // A native resize changes both dimensions together. Publish one scale for
+    // the settled geometry instead of relaying out every token twice per event.
+    onWidthChanged: uiScaleTimer.restart()
+    onHeightChanged: uiScaleTimer.restart()
+    Timer {
+        id: uiScaleTimer
+        interval: 0
+        onTriggered: root.updateUiScale()
+    }
     Connections {
         target: ShellStore
         function onSettingsChanged() { root.updateUiScale() }
@@ -94,9 +120,35 @@ FocusScope {
             desktopStream.resynchronizeStreamInput()
     }
     function restoreShellFocus() {
+        if (streamEndNotice.opened) {
+            streamEndNotice.restoreFocus()
+            return
+        }
+        if (bugReportNotice.opened) {
+            bugReportNotice.restoreFocus()
+            return
+        }
         if (root.shellVisible && root.route !== "game-detail" && !root.commandOpen
                 && AppController.overlay === "" && pageLoader.item)
             pageLoader.item.forceActiveFocus()
+    }
+    // Keep deferred focus owned by this surface. A console/onboarding switch
+    // destroys DesktopApp synchronously; its timer is cancelled with it rather
+    // than leaving a callback that can access an already destroyed QML wrapper.
+    // Resolve the current target when the event loop settles so rapid route and
+    // overlay changes cannot restore focus to a superseded page.
+    Timer {
+        id: focusRestoreTimer
+        interval: 0
+        onTriggered: {
+            if (root.signInVisible)
+                desktopSignIn.forceActiveFocus()
+            else if (root.shellVisible && gameModal.opened && !root.commandOpen
+                    && AppController.overlay === "" && !streamEndNotice.opened && !bugReportNotice.opened)
+                gameModal.forceActiveFocus()
+            else
+                root.restoreShellFocus()
+        }
     }
 
     DesktopSignInScreen {
@@ -104,10 +156,34 @@ FocusScope {
         anchors.fill: parent
         visible: root.signInVisible
         z: 50
-        // Restoring an existing session must not discard a requested deep link
-        // (including screenshot/smoke-test routes). A completed interactive
-        // sign-in still returns to Home as expected.
-        onSignedIn: if (root.route === "sign-in") AppController.navigate("home")
+        onSignedIn: if (root.route === "sign-in")
+            AppController.navigate(ShellStore.activeSession && ShellStore.sessionOwnerSignedIn() ? "stream" : "home")
+    }
+
+    Loader {
+        objectName: "desktopAccountPickerLoader"
+        anchors.fill: parent
+        active: root.route === "accounts"
+        visible: active
+        z: 150
+        sourceComponent: DesktopAccountPicker {}
+        onLoaded: item.forceActiveFocus()
+    }
+    Item {
+        anchors.fill: parent
+        visible: root.route === "profile-pin"
+        z: 150
+        ShellViewport {
+            objectName: "desktopProfileViewport"
+            desktopSurfaceActive: false
+            Loader {
+                objectName: "desktopProfileLoader"
+                anchors.fill: parent
+                active: root.route === "profile-pin"
+                sourceComponent: ProfilePinScreen {}
+                onLoaded: item.forceActiveFocus()
+            }
+        }
     }
 
     DesktopShell {
@@ -120,9 +196,12 @@ FocusScope {
         subtitle: root.subtitleForRoute(root.contentRoute)
         searchText: root.searchText
         onSearchTextChanged: root.searchText = searchText
-        onRouteRequested: route => AppController.navigate(route)
+        onRouteRequested: route => root.openRoute(route)
         onConsoleModeRequested: root.toggleConsoleMode()
         onCommandPaletteRequested: root.commandOpen = true
+        accountSwitcherAllowed: root.shellVisible && !root.commandOpen && AppController.overlay === ""
+            && !bugReportNotice.opened && !streamEndNotice.opened && root.route !== "game-detail"
+        onAccountSwitcherClosed: focusRestoreTimer.restart()
 
         Loader {
             id: pageLoader
@@ -134,7 +213,7 @@ FocusScope {
             PageEntrance { id: pageEntrance; objectName: "desktopPageEntrance" }
             onLoaded: {
                 pageEntrance.restart()
-                Qt.callLater(root.restoreShellFocus)
+                focusRestoreTimer.restart()
             }
         }
     }
@@ -175,19 +254,60 @@ FocusScope {
     }
 
     DesktopGameModal {
+        id: gameModal
         anchors.fill: parent
         game: SmokeTestMode ? SmokeTestGame : ShellStore.selectedGame
         opened: root.shellVisible && root.route === "game-detail"
         z: 100
         onCloseRequested: AppController.goBack()
-        onPlayRequested: ShellStore.launchSelectedGame(false)
+        onPlayRequested: ShellStore.activateSelectedGame()
+        onVariantSelected: index => ShellStore.selectGameVariant(index)
     }
     DesktopCommandPalette {
+        objectName: "desktopCommandPalette"
         opened: root.commandOpen && root.shellVisible
         z: 120
         onCloseRequested: root.commandOpen = false
-        onRouteRequested: route => AppController.navigate(route)
+        onRouteRequested: route => root.openRoute(route)
         onGameRequested: game => { ShellStore.selectedGame = game; ShellStore.launchSelectedGame(false) }
+    }
+
+    DesktopQueueSelector {
+        selector: ShellStore.queueSelector
+        settingsStore: ShellStore
+    }
+
+    DesktopBugReportNotice {
+        id: bugReportNotice
+        anchors.fill: parent
+        opened: root.shellVisible && root.bugReportNoticeAllowed && ShellStore.bugReports.noticePending
+            && AppController.overlay === "" && root.route !== "game-detail"
+            && !ShellStore.queueSelector.opened && !streamEndNotice.opened
+        z: 130
+        onOpenedChanged: {
+            if (opened) root.commandOpen = false
+            else focusRestoreTimer.restart()
+        }
+    }
+    DesktopStreamEndNotice {
+        id: streamEndNotice
+        anchors.fill: parent
+        notice: ShellStore.streamEndNotice
+        opened: root.shellVisible && ShellStore.streamEndNotice !== null
+        inputSuspended: AppController.overlay !== ""
+        z: 140
+        onOpenedChanged: {
+            if (opened) root.commandOpen = false
+            else focusRestoreTimer.restart()
+        }
+    }
+    DesktopBugReportToast {
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: DesktopTokens.px(24)
+        active: root.shellVisible
+        z: 125
+        onSettingsRequested: AppController.navigate("settings-account")
     }
 
     Rectangle {
@@ -229,6 +349,7 @@ FocusScope {
             active: root.route === "home"
             onRouteRequested: route => AppController.navigate(route)
             onGameRequested: game => ShellStore.openGame(game)
+            onPlayRequested: game => { ShellStore.selectedGame = game; ShellStore.launchSelectedGame(false) }
         }
     }
     Component {
@@ -252,11 +373,10 @@ FocusScope {
         }
     }
     Component { id: friendsComponent; DesktopFriendsScreen {} }
-    Component { id: updatesComponent; DesktopUpdateScreen {} }
     Component {
         id: settingsComponent
         DesktopSettingsScreen {
-            selectedSection: root.settingsSection(root.route)
+            selectedSection: root.settingsSection(root.contentRoute)
             onSelectedSectionChanged: root.settingsSubtitle = pageTitles[selectedSection]
             onRequestConsoleMode: enabled => ShellStore.requestConsoleSurface(enabled)
             Component.onCompleted: root.settingsSubtitle = pageTitles[selectedSection]
@@ -268,7 +388,10 @@ FocusScope {
         function onRouteChanged() {
             root.commandOpen = false
             root.searchText = ""
-            Qt.callLater(root.restoreShellFocus)
+            // A settings route chosen while Settings is open (the update panel's
+            // "Open in Settings", the palette) selects its page in place.
+            root.selectSettingsPage(AppController.route)
+            focusRestoreTimer.restart()
         }
     }
     Connections {
@@ -280,26 +403,21 @@ FocusScope {
             modeErrorTimer.restart()
         }
     }
-    onSignInVisibleChanged: Qt.callLater(() => {
-        if (root.signInVisible)
-            desktopSignIn.forceActiveFocus()
-        else
-            root.restoreShellFocus()
-    })
-    onCommandOpenChanged: if (!commandOpen) Qt.callLater(root.restoreShellFocus)
+    onSignInVisibleChanged: focusRestoreTimer.restart()
+    onCommandOpenChanged: if (!commandOpen) focusRestoreTimer.restart()
     Component.onCompleted: {
-        // Synchronous: onCompleted always runs on a live instance, while a
-        // deferred call may fire after a surface switch destroyed it (method
-        // calls on dead wrappers throw; property reads just yield undefined).
+        // Initialize synchronously; subsequent resizes are coalesced by the
+        // surface-owned timer above.
         root.updateUiScale()
         if (root.requestedContentRoute !== "inserting" && root.requestedContentRoute !== "stream")
             root.contentRoute = root.requestedContentRoute
-        Qt.callLater(() => {
-            if (root.signInVisible)
-                desktopSignIn.forceActiveFocus()
-        })
+        focusRestoreTimer.restart()
     }
     Keys.onPressed: event => {
+        if (bugReportNotice.opened) {
+            event.accepted = true
+            return
+        }
         if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
             root.commandOpen = !root.commandOpen
             event.accepted = true

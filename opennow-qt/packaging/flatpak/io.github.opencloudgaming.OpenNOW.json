@@ -1,0 +1,107 @@
+{
+    "app-id": "io.github.opencloudgaming.OpenNOW",
+    "runtime": "org.kde.Platform",
+    "runtime-version": "6.10",
+    "sdk": "org.kde.Sdk",
+    "sdk-extensions": [
+        "org.freedesktop.Sdk.Extension.rust-stable",
+        "org.freedesktop.Sdk.Extension.llvm20"
+    ],
+    "command": "opennow-qt",
+    "cleanup": ["/share/icons/hicolor/1024x1024"],
+    "finish-args": [
+        "--share=network",
+        "--share=ipc",
+        "--socket=wayland",
+        "--socket=fallback-x11",
+        "--env=QT_QPA_PLATFORM=wayland;xcb",
+        "--socket=pulseaudio",
+        "--device=all",
+        "--filesystem=xdg-run/pipewire-0",
+        "--filesystem=xdg-pictures/OpenNOW:create",
+        "--talk-name=org.freedesktop.secrets"
+    ],
+    "modules": [
+        {
+            "name": "sdl3",
+            "buildsystem": "cmake-ninja",
+            "config-opts": [
+                "-DSDL_SHARED=ON",
+                "-DSDL_STATIC=OFF",
+                "-DSDL_TESTS=OFF",
+                "-DSDL_EXAMPLES=OFF"
+            ],
+            "cleanup": ["/include", "/lib/cmake", "/lib/pkgconfig"],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.2.30/SDL3-3.2.30.tar.gz",
+                    "sha256": "4c3b09330d866dc52eb65b66259a6684ad387252ca8c57901b3a2b534eb42e3d"
+                }
+            ]
+        },
+        {
+            "name": "opennow",
+            "buildsystem": "cmake-ninja",
+            "subdir": "opennow-qt",
+            "builddir": true,
+            "config-opts": [
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_TESTING=OFF"
+            ],
+            "build-options": {
+                "append-path": "/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin",
+                "env": {
+                    "CARGO_HOME": "/run/build/opennow/cargo",
+                    "CARGO_NET_OFFLINE": "true",
+                    "LIBCLANG_PATH": "/usr/lib/sdk/llvm20/lib",
+                    "OPENNOW_FFMPEG_ARCHIVE": "/run/build/opennow/ffmpeg-source.tar"
+                }
+            },
+            "sources": [
+                {
+                    "type": "dir",
+                    "path": "../..",
+                    "dest": "opennow-qt",
+                    "skip": ["_flatpak_build"]
+                },
+                {
+                    "type": "dir",
+                    "path": "../../../native/opennow-core",
+                    "dest": "native/opennow-core",
+                    "skip": ["target"]
+                },
+                {
+                    "type": "dir",
+                    "path": "../../../native/opennow-streamer",
+                    "dest": "native/opennow-streamer",
+                    "skip": ["target", "target2", "target3", "bin"]
+                },
+                {
+                    "type": "dir",
+                    "path": "../../../locales",
+                    "dest": "locales"
+                },
+                {
+                    "type": "file",
+                    "path": "../../../LICENSE"
+                },
+                {
+                    "type": "file",
+                    "path": "../../../THIRD_PARTY_NOTICES"
+                },
+                {
+                    "type": "dir",
+                    "path": "../../../build/flatpak/cargo",
+                    "dest": "cargo"
+                },
+                {
+                    "type": "file",
+                    "url": "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz",
+                    "sha256": "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da",
+                    "dest-filename": "ffmpeg-source.tar"
+                }
+            ]
+        }
+    ]
+}

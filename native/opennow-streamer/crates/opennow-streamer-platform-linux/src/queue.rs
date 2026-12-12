@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,10 +29,18 @@ pub struct BoundedQueue<T> {
     capacity: usize,
     state: Mutex<State<T>>,
     ready: Condvar,
+    output_notification: Option<SyncSender<()>>,
 }
 
 impl<T> BoundedQueue<T> {
     pub fn new(capacity: usize) -> Self {
+        Self::with_output_notification(capacity, None)
+    }
+
+    pub fn with_output_notification(
+        capacity: usize,
+        output_notification: Option<SyncSender<()>>,
+    ) -> Self {
         assert!(capacity > 0, "queue capacity must be non-zero");
         Self {
             capacity,
@@ -40,6 +49,20 @@ impl<T> BoundedQueue<T> {
                 closed: false,
             }),
             ready: Condvar::new(),
+            output_notification,
+        }
+    }
+
+    pub fn notify_output(&self) {
+        if let Some(notification) = &self.output_notification {
+            let _ = notification.try_send(());
+        }
+    }
+
+    fn notify_new_item(&self, len: usize) {
+        self.ready.notify_one();
+        if len == 1 {
+            self.notify_output();
         }
     }
 
@@ -58,7 +81,7 @@ impl<T> BoundedQueue<T> {
             QueuePush::Added
         };
         state.items.push_back(item);
-        self.ready.notify_one();
+        self.notify_new_item(state.items.len());
         outcome
     }
 
@@ -74,7 +97,7 @@ impl<T> BoundedQueue<T> {
             return QueuePush::Full;
         }
         state.items.push_back(item);
-        self.ready.notify_one();
+        self.notify_new_item(state.items.len());
         QueuePush::Added
     }
 
@@ -93,7 +116,7 @@ impl<T> BoundedQueue<T> {
         };
         state.items.clear();
         state.items.push_back(item);
-        self.ready.notify_one();
+        self.notify_new_item(state.items.len());
         outcome
     }
 
@@ -116,8 +139,19 @@ impl<T> BoundedQueue<T> {
             QueuePush::DroppedOldest
         };
         state.items.push_back(item);
-        self.ready.notify_one();
+        self.notify_new_item(state.items.len());
         outcome
+    }
+
+    /// Remove every queued item matching `should_remove`; returns how many.
+    pub fn remove_where(&self, mut should_remove: impl FnMut(&T) -> bool) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let original_len = state.items.len();
+        state.items.retain(|queued| !should_remove(queued));
+        original_len - state.items.len()
     }
 
     pub fn try_pop(&self) -> Option<T> {
@@ -126,6 +160,17 @@ impl<T> BoundedQueue<T> {
             .unwrap_or_else(|poison| poison.into_inner())
             .items
             .pop_front()
+    }
+
+    pub fn try_pop_latest(&self) -> Option<(T, usize)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let latest = state.items.pop_back()?;
+        let skipped = state.items.len();
+        state.items.clear();
+        Some((latest, skipped))
     }
 
     pub fn wait_pop(&self, timeout: Duration) -> QueuePop<T> {
@@ -180,6 +225,18 @@ impl<T> BoundedQueue<T> {
             .closed
     }
 
+    pub fn wait_for_close(&self, timeout: Duration) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| !state.closed)
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.closed
+    }
+
     pub fn close(&self) {
         let mut state = self
             .state
@@ -188,9 +245,9 @@ impl<T> BoundedQueue<T> {
         state.closed = true;
         state.items.clear();
         self.ready.notify_all();
+        self.notify_output();
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.state
             .lock()
@@ -203,6 +260,56 @@ impl<T> BoundedQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_notifications_coalesce_across_queues_and_rearm_after_drain() {
+        use std::sync::mpsc::{TryRecvError, sync_channel};
+
+        let (ready, output) = sync_channel(1);
+        let frames = BoundedQueue::with_output_notification(3, Some(ready.clone()));
+        let events = BoundedQueue::with_output_notification(3, Some(ready));
+        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+
+        frames.push_latest(1);
+        frames.push_latest(2);
+        events.push_latest(3);
+        assert_eq!(output.try_recv(), Ok(()));
+        assert_eq!(frames.try_pop_latest(), Some((2, 1)));
+        assert_eq!(events.try_pop(), Some(3));
+        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+
+        events.push_latest(4);
+        assert_eq!(output.try_recv(), Ok(()));
+        assert_eq!(events.try_pop(), Some(4));
+        frames.notify_output();
+        assert_eq!(output.try_recv(), Ok(()));
+        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn remove_where_keeps_the_other_items_in_order() {
+        let queue = BoundedQueue::new(4);
+        for value in [1, 2, 3, 4] {
+            assert_eq!(queue.push(value), QueuePush::Added);
+        }
+        assert_eq!(queue.remove_where(|value| value % 2 == 0), 2);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.try_pop(), Some(1));
+        assert_eq!(queue.try_pop(), Some(3));
+    }
+
+    #[test]
+    fn latest_pop_discards_stale_frames_and_counts_them() {
+        let queue = BoundedQueue::new(3);
+        assert_eq!(queue.try_pop_latest(), None);
+        for frame in 1..=3 {
+            assert_eq!(queue.push(frame), QueuePush::Added);
+        }
+        assert_eq!(queue.try_pop_latest(), Some((3, 2)));
+        assert_eq!(queue.try_pop_latest(), None);
+        assert_eq!(queue.push(4), QueuePush::Added);
+        assert_eq!(queue.try_pop_latest(), Some((4, 0)));
+    }
 
     #[test]
     fn keeps_newest_items_at_capacity() {

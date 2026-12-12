@@ -10,7 +10,9 @@ FocusScope {
     property bool inputBlocking: false
     property bool pointerLocked: false
     property var frameGenerationStats: ({})
+    property var swapStats: ({})
     property bool notificationsEnabled: false
+    property bool connectionNotificationsEnabled: true
     focus: visible && inputBlocking
     readonly property bool present: menuView.present || exitView.present || statsVisible || notificationsEnabled
 
@@ -74,6 +76,7 @@ FocusScope {
         anchors.fill: parent
         visible: root.statsVisible
         frameGenerationStats: root.frameGenerationStats
+        swapStats: root.swapStats
         pointerLocked: root.pointerLocked
         focus: false
         expanded: root.overlay === "desktop-stream-stats-expanded"
@@ -84,11 +87,15 @@ FocusScope {
     }
 
     DesktopStreamToasts {
+        connectionNotificationsEnabled: root.connectionNotificationsEnabled
         controllers: ControllerInput.controllers
         anchors.right: parent.right
         anchors.rightMargin: 24
         y: statsView.topRightInset
-        visible: root.notificationsEnabled && !root.inputBlocking && y + 148 <= root.height - 24
+        active: root.notificationsEnabled && !root.inputBlocking
+            && telemetry.status === "streaming"
+        maximumHeight: Math.max(0, root.height - y - 24)
+        visible: active && maximumHeight > 0
     }
 
     Keys.onPressed: event => {

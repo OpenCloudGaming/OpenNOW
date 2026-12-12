@@ -4,6 +4,7 @@ import OpenNOW
 
 FocusScope {
     id: root
+    objectName: "desktopSessionReport"
     anchors.fill: parent
     focus: true
     readonly property var report: ShellStore.lastSessionReport || ({})
@@ -31,18 +32,37 @@ FocusScope {
     Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.62) }
 
     GlassPanel {
+        id: panel
+        objectName: "sessionReportPanel"
+        readonly property real inset: 32
         anchors.centerIn: parent
         width: Math.min(parent.width - 80, 790)
-        height: Math.min(parent.height - 40, 690)
+        height: Math.min(parent.height - 40, reportContents.height + footer.height + 18 + inset * 2)
         panelRadius: 42
-        strong: true
+        color: Qt.rgba(Theme.shell.r, Theme.shell.g, Theme.shell.b, 1)
         Flickable {
-            anchors.fill: parent; anchors.margins: 32
-            contentHeight: reportContents.height; clip: true
+            id: body
+            objectName: "sessionReportScroll"
+            anchors.top: parent.top; anchors.topMargin: panel.inset
+            anchors.left: parent.left; anchors.leftMargin: panel.inset
+            anchors.right: parent.right; anchors.rightMargin: panel.inset
+            anchors.bottom: footer.top; anchors.bottomMargin: 18
+            contentWidth: width
+            contentHeight: reportContents.height
+            interactive: contentHeight > height
+            clip: true
             boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                parent: panel
+                x: panel.width - width - 12
+                y: body.y
+                height: body.height
+                width: 9
+                policy: body.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
             Column {
                 id: reportContents
-                width: parent.width; spacing: 18
+                width: body.width; spacing: 18
                 Text { text: qsTr("SESSION COMPLETE"); color: Theme.mint; font.family: Theme.monoFont; font.pixelSize: 13; font.weight: Font.Black; font.letterSpacing: 1.5 }
                 Text { width: parent.width; text: root.report.gameTitle || qsTr("GeForce NOW"); color: Theme.label; font.family: Theme.displayFont; font.pixelSize: 36; font.weight: Font.Black; elide: Text.ElideRight }
                 Text { text: qsTr("Played for %1").arg(root.duration(root.report.durationMs)); color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: 18 }
@@ -64,37 +84,64 @@ FocusScope {
                         GlassPanel {
                             id: reportCard
                             required property var modelData
-                            width: (reportGrid.width - 24) / 3; height: 92; panelRadius: 22
+                            width: (reportGrid.width - (reportGrid.columns - 1) * reportGrid.columnSpacing) / reportGrid.columns
+                            height: Math.max(92, metricText.implicitHeight + 24)
+                            panelRadius: 22
                             Column {
+                                id: metricText
+                                width: parent.width - 24
                                 anchors.centerIn: parent; spacing: 5
-                                Text { anchors.horizontalCenter: parent.horizontalCenter; text: reportCard.modelData.label; color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: 12 }
-                                Text { anchors.horizontalCenter: parent.horizontalCenter; text: reportCard.modelData.value; color: Theme.label; font.family: Theme.monoFont; font.pixelSize: 18; font.weight: Font.Bold }
+                                Text {
+                                    width: parent.width
+                                    horizontalAlignment: Text.AlignHCenter
+                                    wrapMode: Text.Wrap
+                                    text: reportCard.modelData.label
+                                    color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: 12
+                                }
+                                Text {
+                                    objectName: "sessionReportMetricValue"
+                                    width: parent.width
+                                    horizontalAlignment: Text.AlignHCenter
+                                    wrapMode: Text.Wrap
+                                    text: reportCard.modelData.value
+                                    textFormat: Text.PlainText
+                                    color: Theme.label; font.family: Theme.monoFont; font.pixelSize: 18; font.weight: Font.Bold
+                                }
                             }
                         }
                     }
                 }
                 Text {
                     visible: Number(root.report.drops && root.report.drops.otherQueueDropCount || 0) > 0
+                    width: parent.width
+                    wrapMode: Text.Wrap
                     text: qsTr("Unclassified drops: %1").arg(root.dropValue("otherQueueDropCount", qsTr("items")))
                     color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: 15
                 }
-                Text {
-                    width: parent.width
-                    text: !root.errorCountsKnown
-                        ? qsTr("Error telemetry was unavailable for this session.")
-                        : Number(root.report.decoderErrors) + Number(root.report.outputErrors) === 0
-                            ? qsTr("The native media path completed without decoder or presentation errors.")
-                            : qsTr("Open Diagnostics for the redacted recovery timeline.")
-                    color: root.errorCountsKnown
-                        && Number(root.report.decoderErrors) + Number(root.report.outputErrors) === 0
-                        ? Theme.mint : Theme.yellow
-                    font.family: Theme.bodyFont; font.pixelSize: 15; wrapMode: Text.WordWrap
-                }
-                Row {
-                    anchors.horizontalCenter: parent.horizontalCenter; spacing: 14
-                    GlassButton { id: doneButton; width: 210; text: qsTr("Done"); glyph: "A"; primary: true; onClicked: AppController.showOverlay("") }
-                    GlassButton { width: 250; text: qsTr("Open diagnostics"); glyph: "X"; onClicked: { AppController.showOverlay(""); AppController.navigate("diagnostics") } }
-                }
+            }
+        }
+        Column {
+            id: footer
+            anchors.left: body.left; anchors.right: body.right
+            anchors.bottom: panel.bottom; anchors.bottomMargin: panel.inset
+            spacing: 18
+            Text {
+                objectName: "sessionReportErrorStatus"
+                width: parent.width
+                text: !root.errorCountsKnown
+                    ? qsTr("Error telemetry was unavailable for this session.")
+                    : Number(root.report.decoderErrors) + Number(root.report.outputErrors) === 0
+                        ? qsTr("The native media path completed without decoder or presentation errors.")
+                        : qsTr("Open Diagnostics for the redacted recovery timeline.")
+                color: root.errorCountsKnown
+                    && Number(root.report.decoderErrors) + Number(root.report.outputErrors) === 0
+                    ? Theme.mint : Theme.yellow
+                font.family: Theme.bodyFont; font.pixelSize: 15; wrapMode: Text.Wrap
+            }
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter; spacing: 14
+                GlassButton { id: doneButton; objectName: "sessionReportDoneButton"; width: 210; text: qsTr("Done"); glyph: "A"; primary: true; onClicked: AppController.showOverlay("") }
+                GlassButton { objectName: "sessionReportDiagnosticsButton"; width: 250; text: qsTr("Open diagnostics"); glyph: "X"; onClicked: { AppController.showOverlay(""); AppController.navigate("diagnostics") } }
             }
         }
         // OverlayHost owns the single reveal transform.

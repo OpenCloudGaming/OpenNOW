@@ -2,11 +2,11 @@ mod audio_playout;
 mod embedded_input;
 mod graphics;
 mod h264;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux_backend;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux_frame_pacing;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux_xinput;
 #[cfg(target_os = "macos")]
 mod macos_backend;
@@ -32,20 +32,20 @@ pub use graphics::{
     GraphicsRuntimeError, GraphicsTextureFormat, RenderThreadGraphics,
 };
 pub use media::{
-    CapturedInput, CapturedInputQueue, CapturedInputSample, EncodedFrame, EncodedRecordingReceiver,
-    MediaCodec, MediaColorQuality, MediaControl, MediaFeedback, MediaSession, MediaSink,
-    MediaStreamConfig, MediaVideoCodec, PushOutcome, ShortcutChord, StreamShortcutAction,
-    StreamShortcutBindings,
+    CapturedInput, CapturedInputQueue, CapturedInputSample, DecodeStageTimings,
+    DecodeTimingsReport, EncodedFrame, EncodedRecordingReceiver, MediaCodec, MediaColorQuality,
+    MediaControl, MediaFeedback, MediaSession, MediaSink, MediaStreamConfig, MediaVideoCodec,
+    MouseSettings, PushOutcome, ShortcutChord, StreamShortcutAction, StreamShortcutBindings,
 };
 pub use microphone::{
-    EncodedMicrophoneFrame, MICROPHONE_FRAME_SAMPLES, MICROPHONE_SAMPLE_RATE, MicrophoneReceiver,
-    MicrophoneSession, MicrophoneStatus,
+    EncodedMicrophoneFrame, MICROPHONE_FRAME_SAMPLES, MICROPHONE_SAMPLE_RATE,
+    MicrophoneDiagnostics, MicrophoneReceiver, MicrophoneSession, MicrophoneStatus,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use opennow_streamer_platform_linux::{
     LinuxGpuFrame, LinuxGpuFrameProducer, SharedVulkanDevice,
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub enum SharedVulkanDevice {}
 #[cfg(target_os = "macos")]
 pub use opennow_streamer_platform_macos::{
@@ -57,20 +57,46 @@ pub use opennow_streamer_platform_windows::{
     AdoptedD3d11Context, D3d11Frame, D3d11FrameProducer, D3d11FrameSubmitter, D3d11RecordedFrame,
     D3d11TextureFormat, d3d11_adapter_luid,
 };
-pub use recording::{RecordingSummary, record_matroska, record_replay_matroska};
+pub use recording::{
+    ManualRecordingError, ManualRecordingSummary, RecordingSummary, record_matroska,
+    record_replay_matroska,
+};
 pub use replay::ReplaySnapshot;
 pub use runtime::{
-    EmbeddedRuntimeConfig, MainThreadHost, MediaRuntime, MediaRuntimeControl,
+    CursorUpdate, EmbeddedRuntimeConfig, MainThreadHost, MediaRuntime, MediaRuntimeControl,
     create_embedded_runtime, create_embedded_runtime_with_config,
     create_embedded_runtime_with_input, create_runtime,
 };
 #[cfg(feature = "test-runtime")]
 pub use runtime::{TestMediaRuntimeHost, create_test_runtime};
 
-use opennow_streamer_protocol::{CodecCapability, VideoBackendCapability};
+use opennow_streamer_protocol::{
+    CodecCapability, GraphicsAdapterCapability, VideoBackendCapability,
+};
+
+const HARDWARE_ONLY: bool = cfg!(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    feature = "hardware-only"
+));
+const HARDWARE_ONLY_ERROR: &str =
+    "hardware-only build forbids software video decoding and composition";
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_decode_dimensions() -> Option<opennow_streamer_protocol::DecodeDimensions> {
+    Some(opennow_streamer_protocol::DecodeDimensions {
+        width: opennow_streamer_platform_windows::MAX_DECODE_WIDTH,
+        height: opennow_streamer_platform_windows::MAX_DECODE_HEIGHT,
+    })
+}
+
+pub(crate) fn graphics_adapter_capabilities(
+    active_luid: Option<u64>,
+) -> Vec<GraphicsAdapterCapability> {
+    opennow_streamer_platform_windows::graphics_adapter_capabilities(active_luid)
+}
 
 pub fn video_backends() -> Vec<VideoBackendCapability> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let mut backends = {
         let mut backends = linux_backend::video_backends();
         backends.push(software_backend());
@@ -97,7 +123,7 @@ pub fn video_backends() -> Vec<VideoBackendCapability> {
             software_backend(),
         ]
     };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(any(target_os = "linux", target_os = "freebsd"), target_os = "windows")))]
     let mut backends = vec![hardware_backend(), software_backend()];
     apply_backend_policy(
         &mut backends,
@@ -116,9 +142,11 @@ pub(crate) fn embedded_video_backends_with_config(
     _device: Option<&SharedVulkanDevice>,
     _windows_adapter_luid: Option<WindowsAdapterLuid>,
 ) -> Vec<VideoBackendCapability> {
-    #[cfg(target_os = "linux")]
-    let mut backends = linux_backend::video_backends();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let mut backends = linux_backend::mediacodec_capability()
+        .map(|backend| vec![backend])
+        .unwrap_or_else(linux_backend::video_backends);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     for backend in &mut backends {
         if backend.backend == "vulkan" {
             use opennow_streamer_platform_linux::{PixelFormat, VideoCodec};
@@ -147,6 +175,14 @@ pub(crate) fn embedded_video_backends_with_config(
                 })
                 .collect::<Vec<_>>();
                 codec.available = !colors.is_empty();
+                codec.max_decode_dimensions = _device
+                    .and_then(|device| device.max_decode_dimensions(profile))
+                    .map(
+                        |[width, height]| opennow_streamer_protocol::DecodeDimensions {
+                            width,
+                            height,
+                        },
+                    );
                 codec.color_qualities = Some(colors);
                 codec.reason = (!codec.available)
                     .then_some("the attached Vulkan device does not support this decode profile");
@@ -168,8 +204,8 @@ pub(crate) fn embedded_video_backends_with_config(
                         "av1" => opennow_streamer_platform_linux::VideoCodec::Av1,
                         _ => opennow_streamer_platform_linux::VideoCodec::H264,
                     };
-                    if opennow_streamer_platform_linux::supports_vaapi_ten_bit(profile) {
-                        colors.push("10bit_420");
+                    let support = opennow_streamer_platform_linux::vaapi_color_support(profile);
+                    if apply_vaapi_color_support(&mut colors, support) {
                         codec.available = true;
                         codec.reason = None;
                     }
@@ -184,7 +220,7 @@ pub(crate) fn embedded_video_backends_with_config(
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     for backend in &mut backends {
         for codec in &mut backend.codecs {
             codec.hdr_color_qualities = Some(
@@ -263,7 +299,11 @@ pub(crate) fn embedded_video_backends_with_config(
             codec.color_qualities = Some(colors);
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        any(target_os = "linux", target_os = "freebsd"),
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     let mut backends = Vec::new();
     apply_backend_policy(
         &mut backends,
@@ -274,33 +314,52 @@ pub(crate) fn embedded_video_backends_with_config(
     backends
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn apply_vaapi_color_support(
+    colors: &mut Vec<&'static str>,
+    support: opennow_streamer_platform_linux::VaapiColorSupport,
+) -> bool {
+    if support.eight_bit_420 {
+        colors.push("8bit_420");
+    }
+    if support.ten_bit_420 {
+        colors.push("10bit_420");
+    }
+    support.eight_bit_420 || support.ten_bit_420
+}
+
 fn apply_backend_policy(backends: &mut [VideoBackendCapability], requested: Option<&str>) {
     let requested = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("auto")
         .to_ascii_lowercase();
-    if requested == "auto" {
-        return;
-    }
     for backend in backends {
         if backend_allowed_by_policy(&requested, backend.backend) {
             continue;
         }
+        let reason = if HARDWARE_ONLY && matches!(backend.backend, "software" | "ffmpeg") {
+            HARDWARE_ONLY_ERROR
+        } else {
+            "video backend was disabled by decoder policy"
+        };
         backend.available = false;
-        backend.reason = Some("video backend was disabled by decoder policy");
+        backend.reason = Some(reason);
         backend.zero_copy_modes.clear();
         for codec in &mut backend.codecs {
             codec.available = false;
             codec.hdr_supported = Some(false);
             codec.hdr_color_qualities = Some(Vec::new());
             codec.color_qualities = Some(Vec::new());
-            codec.reason = Some("video backend was disabled by decoder policy");
+            codec.reason = Some(reason);
         }
     }
 }
 
 fn backend_allowed_by_policy(requested: &str, backend: &str) -> bool {
+    if HARDWARE_ONLY && matches!(backend, "software" | "ffmpeg") {
+        return false;
+    }
     match requested {
         "auto" | "" => true,
         "software" => matches!(backend, "software" | "ffmpeg"),
@@ -398,6 +457,7 @@ fn windows_hardware_capability(
         platform: "windows",
         codecs: vec![
             CodecCapability {
+                max_decode_dimensions: windows_decode_dimensions(),
                 hdr_supported: Some(false),
                 hdr_color_qualities: Some(hdr_color_qualities(VideoCodec::H264)),
                 color_qualities: Some(color_qualities(VideoCodec::H264)),
@@ -408,6 +468,7 @@ fn windows_hardware_capability(
                 ),
             },
             CodecCapability {
+                max_decode_dimensions: windows_decode_dimensions(),
                 hdr_supported: Some(media_output_available && probe.h265_hdr),
                 hdr_color_qualities: Some(hdr_color_qualities(VideoCodec::H265)),
                 color_qualities: Some(color_qualities(VideoCodec::H265)),
@@ -418,6 +479,7 @@ fn windows_hardware_capability(
                 ),
             },
             CodecCapability {
+                max_decode_dimensions: windows_decode_dimensions(),
                 hdr_supported: Some(media_output_available && probe.av1_hdr),
                 hdr_color_qualities: Some(hdr_color_qualities(VideoCodec::Av1)),
                 color_qualities: Some(color_qualities(VideoCodec::Av1)),
@@ -455,6 +517,7 @@ fn hardware_backend() -> VideoBackendCapability {
         platform: "macos",
         codecs: vec![
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: Some(false),
                 hdr_color_qualities: None,
                 color_qualities: Some(vec!["8bit_420"]),
@@ -464,6 +527,7 @@ fn hardware_backend() -> VideoBackendCapability {
                     .then_some("H.264 VideoToolbox hardware decode or Metal is unavailable"),
             },
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: Some(false),
                 hdr_color_qualities: None,
                 color_qualities: Some(vec!["8bit_420", "10bit_420"]),
@@ -473,6 +537,7 @@ fn hardware_backend() -> VideoBackendCapability {
                     .then_some("H.265 VideoToolbox hardware decode or Metal is unavailable"),
             },
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: Some(false),
                 hdr_color_qualities: None,
                 color_qualities: Some(vec!["8bit_420", "10bit_420"]),
@@ -490,7 +555,11 @@ fn hardware_backend() -> VideoBackendCapability {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    any(target_os = "linux", target_os = "freebsd")
+)))]
 fn hardware_backend() -> VideoBackendCapability {
     unavailable_backend("unsupported", "other", "Unsupported operating system")
 }
@@ -511,6 +580,7 @@ fn software_backend() -> VideoBackendCapability {
             platform: "windows",
             codecs: vec![
                 CodecCapability {
+                    max_decode_dimensions: windows_decode_dimensions(),
                     hdr_supported: None,
                     hdr_color_qualities: None,
                     color_qualities: None,
@@ -519,6 +589,7 @@ fn software_backend() -> VideoBackendCapability {
                     reason: None,
                 },
                 CodecCapability {
+                    max_decode_dimensions: windows_decode_dimensions(),
                     hdr_supported: None,
                     hdr_color_qualities: None,
                     color_qualities: None,
@@ -529,6 +600,7 @@ fn software_backend() -> VideoBackendCapability {
                     ),
                 },
                 CodecCapability {
+                    max_decode_dimensions: windows_decode_dimensions(),
                     hdr_supported: None,
                     hdr_color_qualities: None,
                     color_qualities: None,
@@ -550,6 +622,7 @@ fn software_backend() -> VideoBackendCapability {
         platform: "cross-platform",
         codecs: vec![
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: None,
                 hdr_color_qualities: None,
                 color_qualities: None,
@@ -558,6 +631,7 @@ fn software_backend() -> VideoBackendCapability {
                 reason: None,
             },
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: None,
                 hdr_color_qualities: None,
                 color_qualities: None,
@@ -566,6 +640,7 @@ fn software_backend() -> VideoBackendCapability {
                 reason: Some("H.265 decoder is not built into this binary"),
             },
             CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: None,
                 hdr_color_qualities: None,
                 color_qualities: None,
@@ -580,7 +655,7 @@ fn software_backend() -> VideoBackendCapability {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn unavailable_backend(
     backend: &'static str,
     platform: &'static str,
@@ -592,6 +667,7 @@ fn unavailable_backend(
         codecs: ["h264", "h265", "av1"]
             .into_iter()
             .map(|codec| CodecCapability {
+                max_decode_dimensions: None,
                 hdr_supported: None,
                 hdr_color_qualities: None,
                 color_qualities: None,
@@ -611,10 +687,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hardware_only_capabilities_cannot_be_overridden_by_decoder_policy() {
+        for policy in [
+            None,
+            Some("auto"),
+            Some("software"),
+            Some("ffmpeg"),
+            Some("hardware"),
+            Some("vulkan"),
+        ] {
+            let mut backends = vec![software_backend()];
+            apply_backend_policy(&mut backends, policy);
+            if HARDWARE_ONLY {
+                assert_eq!(backends.len(), 1);
+                assert!(!backends[0].available, "{policy:?}");
+                assert_eq!(backends[0].reason, Some(HARDWARE_ONLY_ERROR));
+                assert!(backends[0].zero_copy_modes.is_empty());
+                assert!(
+                    backends[0]
+                        .codecs
+                        .iter()
+                        .all(|codec| !codec.available && codec.reason == Some(HARDWARE_ONLY_ERROR))
+                );
+                assert!(
+                    embedded_video_backends()
+                        .iter()
+                        .filter(|backend| matches!(backend.backend, "software" | "ffmpeg"))
+                        .all(|backend| !backend.available
+                            && backend.reason == Some(HARDWARE_ONLY_ERROR))
+                );
+            } else {
+                assert_eq!(backends.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn decoder_policy_separates_hardware_software_and_explicit_backends() {
-        assert!(backend_allowed_by_policy("auto", "software"));
-        assert!(backend_allowed_by_policy("software", "ffmpeg"));
-        assert!(backend_allowed_by_policy("software", "software"));
+        assert_eq!(
+            backend_allowed_by_policy("auto", "software"),
+            !HARDWARE_ONLY
+        );
+        assert_eq!(
+            backend_allowed_by_policy("software", "ffmpeg"),
+            !HARDWARE_ONLY
+        );
+        assert_eq!(
+            backend_allowed_by_policy("software", "software"),
+            !HARDWARE_ONLY
+        );
         assert!(!backend_allowed_by_policy("software", "vulkan"));
         assert!(backend_allowed_by_policy("hardware", "d3d11"));
         assert!(!backend_allowed_by_policy("hardware", "software"));
@@ -630,6 +751,7 @@ mod tests {
             backend: "vulkan",
             platform: "linux",
             codecs: vec![CodecCapability {
+                max_decode_dimensions: None,
                 codec: "h265",
                 available: true,
                 hdr_supported: Some(true),
@@ -683,6 +805,10 @@ mod tests {
         assert!(embedded.codecs[0].available);
         assert_eq!(embedded.codecs[0].reason, None);
         assert_eq!(embedded.codecs[0].color_qualities, Some(vec!["8bit_420"]));
+        for codec in &embedded.codecs {
+            let limit = codec.max_decode_dimensions.as_ref().unwrap();
+            assert_eq!((limit.width, limit.height), (4096, 2304));
+        }
         assert!(embedded.codecs[1..].iter().all(|codec| !codec.available));
 
         let standalone = capability(&probe, WindowsOutputMode::Standalone);
@@ -741,6 +867,17 @@ mod tests {
     #[test]
     fn advertises_only_the_linked_software_codec() {
         let backends = video_backends();
+        if HARDWARE_ONLY {
+            assert!(
+                backends
+                    .iter()
+                    .filter(|backend| matches!(backend.backend, "software" | "ffmpeg"))
+                    .all(
+                        |backend| !backend.available && backend.reason == Some(HARDWARE_ONLY_ERROR)
+                    )
+            );
+            return;
+        }
         let software = backends
             .iter()
             .find(|backend| backend.backend == "software")
@@ -762,7 +899,11 @@ mod tests {
                 .filter(|codec| codec.codec != "h264")
                 .all(|codec| !codec.available)
         );
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            any(target_os = "linux", target_os = "freebsd")
+        )))]
         assert!(
             backends
                 .iter()
@@ -864,7 +1005,7 @@ mod tests {
     fn embedded_capabilities_exclude_standalone_only_backends() {
         let backends = embedded_video_backends();
         assert!(backends.iter().all(|backend| backend.backend != "software"));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let vulkan = backends
                 .iter()
@@ -892,7 +1033,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn embedded_linux_hdr_requires_an_available_ten_bit_output_path() {
         for backend in embedded_video_backends_with_config(None, None) {
@@ -946,7 +1087,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn embedded_linux_reports_explicit_color_profiles_without_claiming_zero_copy() {
         for backend in embedded_video_backends_with_config(None, None) {
@@ -954,14 +1095,63 @@ mod tests {
                 let colors = codec
                     .color_qualities
                     .expect("embedded Linux color profiles");
-                if backend.backend == "vulkan" {
-                    assert!(colors.is_empty());
-                    assert!(backend.zero_copy_modes.is_empty());
-                } else {
-                    assert!(colors.iter().all(|color| *color == "8bit_420"));
+                match backend.backend {
+                    "vulkan" => {
+                        assert!(colors.is_empty());
+                        assert!(backend.zero_copy_modes.is_empty());
+                    }
+                    "vaapi" => {
+                        for color in &colors {
+                            assert!(
+                                matches!(*color, "8bit_420" | "10bit_420"),
+                                "{} {color}",
+                                codec.codec
+                            );
+                            if *color == "10bit_420" {
+                                assert!(
+                                    matches!(codec.codec, "h265" | "av1"),
+                                    "{} {color}",
+                                    codec.codec
+                                );
+                            }
+                        }
+                    }
+                    _ => assert!(
+                        colors.iter().all(|color| *color == "8bit_420"),
+                        "{} {colors:?}",
+                        backend.backend
+                    ),
                 }
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn vaapi_color_support_extends_the_advertised_profiles_in_wire_order() {
+        use opennow_streamer_platform_linux::VaapiColorSupport;
+        let support = |eight_bit_420, ten_bit_420| VaapiColorSupport {
+            eight_bit_420,
+            ten_bit_420,
+        };
+
+        let mut colors = Vec::new();
+        assert!(!apply_vaapi_color_support(
+            &mut colors,
+            support(false, false)
+        ));
+        assert!(colors.is_empty());
+
+        assert!(apply_vaapi_color_support(&mut colors, support(true, false)));
+        assert_eq!(colors, ["8bit_420"]);
+
+        let mut colors = Vec::new();
+        assert!(apply_vaapi_color_support(&mut colors, support(false, true)));
+        assert_eq!(colors, ["10bit_420"]);
+
+        let mut colors = Vec::new();
+        assert!(apply_vaapi_color_support(&mut colors, support(true, true)));
+        assert_eq!(colors, ["8bit_420", "10bit_420"]);
     }
 
     #[cfg(target_os = "macos")]

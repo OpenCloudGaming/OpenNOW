@@ -5,24 +5,39 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use str0m::crypto::from_feature_flags;
 use thiserror::Error;
 
+mod frame_stage_timing;
 pub mod nvst;
+mod nvst_audio_jitter;
+mod nvst_bandwidth;
+mod nvst_budget;
 mod nvst_control;
 mod nvst_cursor;
 mod nvst_haptics;
 mod nvst_input;
+mod nvst_input_delivery;
+mod nvst_invalidation;
 mod nvst_microphone;
 mod nvst_network;
+mod nvst_recovery_policy;
+mod nvst_server_control;
+mod nvst_shutdown_reason;
+pub mod presentation_timing;
+pub mod webrtc;
 
+pub use frame_stage_timing::{FrameStageTimings, StageSummary};
 pub use nvst_haptics::{NvstControllerRumble, NvstHaptics};
+pub use nvst_recovery_policy::NvstRecoveryPolicy;
+pub use nvst_server_control::{NvstServerTermination, NvstSessionTimer};
 
 pub use nvst::{
     BoundedFrameQueue, EncodedVideoAccessUnit, NvstBundleIdentity, NvstConfigError, NvstDropReason,
-    NvstReceiveEvent, NvstReceiverState, NvstRecovery, NvstSrtpProfile, NvstUdpReceiverControl,
-    NvstUdpReceiverError, NvstUdpReceiverSession, NvstUnsupportedFeature, NvstVideoCodec,
-    NvstVideoConfig, NvstVideoReceiver, ReservedNvstBundle, SharedNvstFeedback,
-    advertised_nvst_ipv4, nvst_video_packet_size, parse_nvst_video_handoff,
-    reserve_nvst_mjolnir_udp_socket, reserve_nvst_udp_socket, spawn_nvst_mjolnir_receiver,
-    spawn_nvst_udp_receiver, spawn_nvst_udp_receiver_with_socket,
+    NvstFrameProgress, NvstFrameProgressEvent, NvstFrameProgressPolicy, NvstFrameProgressStage,
+    NvstFrameType, NvstReceiveEvent, NvstReceiverState, NvstRecovery, NvstSrtpProfile,
+    NvstStopCause, NvstUdpReceiverControl, NvstUdpReceiverError, NvstUdpReceiverSession,
+    NvstUnsupportedFeature, NvstVideoCodec, NvstVideoConfig, NvstVideoReceiver, ReservedNvstBundle,
+    SharedNvstFeedback, advertised_nvst_ipv4, measured_video_packet_size, nvst_video_packet_size,
+    parse_nvst_video_handoff, reserve_nvst_mjolnir_udp_socket, reserve_nvst_udp_socket,
+    spawn_nvst_mjolnir_receiver, spawn_nvst_udp_receiver, spawn_nvst_udp_receiver_with_socket,
 };
 
 static INSTALL_CRYPTO: Once = Once::new();
@@ -50,6 +65,13 @@ impl TransportError {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderFrameTiming {
+    pub capture_time_us: u32,
+    pub sender_paced: Option<u8>,
+    pub presentation_time_us: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedMediaFrame {
     pub mid: String,
@@ -58,12 +80,14 @@ pub struct EncodedMediaFrame {
     /// Sender-authored video frame index from the NVST GS packet header.
     /// Audio and transports without an equivalent identifier leave this unset.
     pub frame_index: Option<u32>,
+    pub sender_timing: Option<SenderFrameTiming>,
     pub rtp_timestamp: u64,
     pub clock_rate_hz: u32,
     pub channels: Option<u8>,
     pub received_at_us: u64,
     pub keyframe: bool,
     pub contiguous: bool,
+    pub ssrc: Option<u32>,
 }
 
 pub type MediaConsumer = SyncSender<EncodedMediaFrame>;
@@ -88,6 +112,7 @@ mod tests {
 
     fn frame() -> EncodedMediaFrame {
         EncodedMediaFrame {
+            sender_timing: None,
             mid: "video-0".to_owned(),
             codec: "H264".to_owned(),
             payload: Arc::from([1_u8, 2, 3, 4]),
@@ -98,6 +123,7 @@ mod tests {
             received_at_us: 2_500,
             keyframe: true,
             contiguous: true,
+            ssrc: None,
         }
     }
 

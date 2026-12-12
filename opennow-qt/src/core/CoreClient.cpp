@@ -1,5 +1,6 @@
 #include "core/CoreClient.h"
 #include "diagnostics/DiagnosticsPaths.h"
+#include "media/MediaPaths.h"
 
 #ifndef OPENNOW_VERSION
 #define OPENNOW_VERSION "1.0.0"
@@ -12,9 +13,10 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonParseError>
-#include <QStandardPaths>
 #include <QProcessEnvironment>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 
@@ -78,8 +80,8 @@ void appendCoreDiagnostics(const QList<QByteArray> &lines)
     }
 
     constexpr qint64 maximumLogBytes = 2 * 1024 * 1024;
-    const auto path = directory.filePath(u"native-streamer.log"_s);
-    const auto previousPath = directory.filePath(u"native-streamer.previous.log"_s);
+    const auto path = directory.filePath(u"core-process.log"_s);
+    const auto previousPath = directory.filePath(u"core-process.log.previous"_s);
     qsizetype incomingBytes = 0;
     for (const auto &line : lines) {
         incomingBytes += line.size() + 40;
@@ -100,14 +102,24 @@ void appendCoreDiagnostics(const QList<QByteArray> &lines)
         file.write("\n");
     }
 }
-}
 
-void CoreClient::logShellDiagnostic(const QString &message)
+void appendSingleLineDiagnostic(const QByteArray &prefix, const QString &message)
 {
     auto safe = message.left(1024);
     safe.replace(u'\n', u' ');
     safe.replace(u'\r', u' ');
-    appendCoreDiagnostics({QByteArray("shell-mode ") + safe.toUtf8()});
+    appendCoreDiagnostics({prefix + safe.toUtf8()});
+}
+}
+
+void CoreClient::logShellDiagnostic(const QString &message)
+{
+    appendSingleLineDiagnostic("shell-mode ", message);
+}
+
+void CoreClient::logInputDiagnostic(const QString &message)
+{
+    appendSingleLineDiagnostic("input ", message);
 }
 
 CoreClient::CoreClient(QObject *parent)
@@ -185,12 +197,17 @@ CoreClient::~CoreClient()
 QString CoreClient::state() const { return m_state; }
 QString CoreClient::lastError() const { return m_lastError; }
 int CoreClient::protocolVersion() const { return CurrentProtocolVersion; }
+bool CoreClient::allocationsSettled() const
+{
+    return m_allocationSettlementSupported && !m_allocationStateLost && m_allocations.isEmpty();
+}
 
 bool CoreClient::start(const QString &program, const QStringList &arguments)
 {
     if (program.trimmed().isEmpty() || m_process.state() != QProcess::NotRunning) {
         return false;
     }
+    invalidateAllocationSettlement();
     m_program = program;
     m_arguments = arguments;
     m_manualStop = false;
@@ -207,6 +224,7 @@ bool CoreClient::start(const QString &program, const QStringList &arguments)
     environment.insert(u"OPENNOW_APP_EXECUTABLE"_s,
                        QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath());
     environment.insert(u"OPENNOW_APP_PID"_s, QString::number(QCoreApplication::applicationPid()));
+    environment.insert(u"OPENNOW_PICTURES_DIR"_s, mediaPicturesRoot());
     m_process.setProcessEnvironment(environment);
     m_process.start(program, arguments, QIODevice::ReadWrite | QIODevice::Unbuffered);
     return true;
@@ -252,15 +270,42 @@ void CoreClient::stop()
 
 QString CoreClient::request(const QString &method, const QJsonObject &params, int timeoutMs)
 {
-    if (method.trimmed().isEmpty() || m_process.state() != QProcess::Running) {
+    if (method.trimmed().isEmpty() || m_process.state() != QProcess::Running
+        || (m_state != u"ready"_s && !(m_state == u"handshaking"_s && method == u"core.hello"_s))) {
+        return {};
+    }
+    if (method == u"session.create"_s
+            && (m_allocationStateLost || m_allocations.size() >= MaximumTrackedAllocations)) {
+        setLastError(u"Cloud allocation cleanup is unresolved; another allocation cannot be started"_s);
         return {};
     }
     const auto id = QString::number(m_nextRequestId++);
     const auto deadline = QDateTime::currentMSecsSinceEpoch() + qBound(100, timeoutMs, 300'000);
     auto runtimeParams = params;
-    if (method == u"session.create"_s || method == u"streamer.prepare"_s) {
+    if (method == u"session.create"_s || method == u"streamer.prepare"_s
+            || method == u"settings.choices.get"_s) {
         auto capabilities = runtimeParams.value(u"runtimeCapabilities"_s).toObject();
         capabilities.insert(u"nativeHdrSupported"_s, m_nativeHdrSupported);
+        if (m_nativeHdrDisplay.available) {
+            QJsonObject display{{u"minimumNits"_s, m_nativeHdrDisplay.minimumNits},
+                                {u"maximumNits"_s, m_nativeHdrDisplay.maximumNits}};
+            if (m_nativeHdrDisplay.maximumFullFrameNits)
+                display.insert(u"maximumFullFrameNits"_s, *m_nativeHdrDisplay.maximumFullFrameNits);
+            if (m_nativeHdrDisplay.chromaticity) {
+                const auto &c = *m_nativeHdrDisplay.chromaticity;
+                display.insert(u"redX"_s, c.redX);
+                display.insert(u"redY"_s, c.redY);
+                display.insert(u"greenX"_s, c.greenX);
+                display.insert(u"greenY"_s, c.greenY);
+                display.insert(u"blueX"_s, c.blueX);
+                display.insert(u"blueY"_s, c.blueY);
+                display.insert(u"whiteX"_s, c.whiteX);
+                display.insert(u"whiteY"_s, c.whiteY);
+            }
+            capabilities.insert(u"nativeHdrDisplay"_s, display);
+        } else {
+            capabilities.remove(u"nativeHdrDisplay"_s);
+        }
         runtimeParams.insert(u"runtimeCapabilities"_s, capabilities);
     }
     const QJsonObject message{{u"type"_s, u"request"_s},
@@ -268,8 +313,16 @@ QString CoreClient::request(const QString &method, const QJsonObject &params, in
                               {u"method"_s, method},
                               {u"params"_s, runtimeParams}};
     m_pending.insert(id, PendingRequest{message, deadline});
+    if (method == u"session.create"_s) {
+        m_allocations.insert(id, AllocationState::InFlight);
+        emit allocationsSettledChanged();
+    }
     if (!writeMessage(message)) {
         m_pending.remove(id);
+        if (m_allocations.remove(id)) {
+            m_allocationStateLost = true;
+            emit allocationsSettledChanged();
+        }
         emit requestFailed(id, u"core_not_writable"_s, u"Core transport is not writable"_s);
         return {};
     }
@@ -280,6 +333,10 @@ bool CoreClient::cancel(const QString &requestId)
 {
     if (!m_pending.remove(requestId)) {
         return false;
+    }
+    if (m_allocations.value(requestId) == AllocationState::Unadmitted) {
+        m_allocations.remove(requestId);
+        emit allocationsSettledChanged();
     }
     writeMessage(QJsonObject{{u"type"_s, u"cancel"_s}, {u"id"_s, requestId}});
     emit requestFailed(requestId, u"cancelled"_s, u"Request cancelled"_s);
@@ -359,6 +416,10 @@ void CoreClient::processTimeouts()
             protocolFailure(u"Core handshake timed out"_s);
             return;
         }
+        if (m_allocations.value(id) == AllocationState::Unadmitted) {
+            m_allocations.remove(id);
+            emit allocationsSettledChanged();
+        }
         writeMessage(QJsonObject{{u"type"_s, u"cancel"_s}, {u"id"_s, id}});
         emit requestFailed(id, u"deadline_exceeded"_s, u"Core request timed out"_s);
     }
@@ -366,8 +427,13 @@ void CoreClient::processTimeouts()
         const auto pending = m_pending.find(id);
         if (pending == m_pending.end()) continue;
         pending->retryAtMs = 0;
+        if (m_allocations.contains(id)) m_allocations[id] = AllocationState::InFlight;
         if (!writeMessage(pending->message)) {
             m_pending.erase(pending);
+            if (m_allocations.remove(id)) {
+                m_allocationStateLost = true;
+                emit allocationsSettledChanged();
+            }
             emit requestFailed(id, u"core_not_writable"_s, u"Core transport is not writable"_s);
         }
     }
@@ -396,10 +462,21 @@ void CoreClient::setState(const QString &state)
     if (m_state == state) return;
     m_state = state;
     if (state == u"failed"_s || state == u"stopping"_s || state == u"stopped"_s) {
+        invalidateAllocationSettlement();
         m_events.clear();
         m_droppedEvents = 0;
     }
     emit stateChanged();
+}
+
+void CoreClient::invalidateAllocationSettlement()
+{
+    for (const auto allocation : std::as_const(m_allocations)) {
+        if (allocation == AllocationState::InFlight) m_allocationStateLost = true;
+    }
+    m_allocations.clear();
+    m_allocationSettlementSupported = false;
+    emit allocationsSettledChanged();
 }
 
 void CoreClient::setLastError(const QString &error)
@@ -433,15 +510,29 @@ void CoreClient::processLine(const QByteArray &line)
     if (type == u"response"_s) {
         const auto id = message.value(u"id"_s).toString();
         const auto pending = m_pending.find(id);
-        if (pending == m_pending.end()) return;
+        if (pending == m_pending.end()) {
+            if (m_allocations.contains(id) && !message.value(u"ok"_s).toBool(false)
+                    && message.value(u"error"_s).toObject().value(u"code"_s).toString() == u"busy"_s) {
+                m_allocations.remove(id);
+                emit allocationsSettledChanged();
+            }
+            return;
+        }
         if (!message.value(u"ok"_s).toBool(false)
             && message.value(u"error"_s).toObject().value(u"code"_s).toString() == u"busy"_s) {
             pending->retryAtMs = QDateTime::currentMSecsSinceEpoch() + pending->retryDelayMs;
             pending->retryDelayMs = qMin(pending->retryDelayMs * 2, 1'000);
+            if (m_allocations.contains(id)) m_allocations[id] = AllocationState::Unadmitted;
             return;
         }
+        const auto method = pending->message.value(u"method"_s).toString();
         m_pending.erase(pending);
         if (message.value(u"ok"_s).toBool(false)) {
+            if (method == u"session.create"_s
+                    && !writeMessage(QJsonObject{{u"type"_s, u"ack"_s}, {u"id"_s, id}})) {
+                emit requestFailed(id, u"core_write_failed"_s, u"Could not accept the allocated session"_s);
+                return;
+            }
             const auto result = message.value(u"result"_s).toObject();
             if (id == m_handshakeRequestId) {
                 const auto version = result.value(u"protocolVersion"_s).toInt(-1);
@@ -449,7 +540,21 @@ void CoreClient::processLine(const QByteArray &line)
                     protocolFailure(u"Core protocol version is incompatible"_s);
                     return;
                 }
+                const auto capabilities = result.value(u"capabilities"_s).toArray();
+                for (const auto &capability : {u"catalog.libraryPages.v1"_s, u"catalog.metadata.v1"_s,
+                                             u"account.syncObservation.v1"_s, u"catalog.languages.v1"_s,
+                                             u"queue.servers.v1"_s, u"auth.accountPicker.v1"_s,
+                                             u"session.terminalCleanup.v1"_s, u"session.allocationSettlement.v1"_s,
+                                             u"session.adReportIdentity.v1"_s,
+                                             u"account.mutations.scoped.v1"_s, u"catalog.storeLocal.v2"_s}) {
+                    if (!capabilities.contains(capability)) {
+                        protocolFailure(u"The packaged core lacks a required capability: "_s + capability);
+                        return;
+                    }
+                }
                 m_restartAttempts = 0;
+                m_allocationSettlementSupported = true;
+                emit allocationsSettledChanged();
                 setState(u"ready"_s);
                 acknowledgeUpdateStartup();
             }
@@ -469,6 +574,28 @@ void CoreClient::processLine(const QByteArray &line)
 
     if (type == u"event"_s && message.value(u"name"_s).isString()
             && message.value(u"payload"_s).isObject()) {
+        if (message.value(u"name"_s).toString() == u"session.allocation.settled"_s) {
+            const auto payload = message.value(u"payload"_s).toObject();
+            const auto id = payload.value(u"requestId"_s).toString();
+            const auto outcome = payload.value(u"outcome"_s).toString();
+            if (id.isEmpty() || id.size() > 64
+                    || (outcome != u"handed-off"_s && outcome != u"cleaned"_s && outcome != u"failed"_s)) {
+                protocolFailure(u"Core sent an invalid allocation settlement"_s);
+                return;
+            }
+            if (m_allocations.remove(id)) {
+                if (outcome == u"failed"_s) m_allocationStateLost = true;
+                const auto pending = m_pending.constFind(id);
+                if (outcome == u"cleaned"_s && pending != m_pending.cend() && pending->retryAtMs != 0)
+                    m_allocations.insert(id, AllocationState::Unadmitted);
+                emit allocationsSettledChanged();
+            }
+            return;
+        }
+        if (message.value(u"name"_s).toString() == u"settings.changed"_s) {
+            emit eventReceived(u"settings.changed"_s, message.value(u"payload"_s).toObject());
+            return;
+        }
         if (m_events.size() >= MaximumQueuedEvents) {
             m_events.dequeue();
             ++m_droppedEvents;

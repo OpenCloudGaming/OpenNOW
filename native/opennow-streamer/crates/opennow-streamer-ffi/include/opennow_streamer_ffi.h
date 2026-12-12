@@ -9,7 +9,26 @@
 extern "C" {
 #endif
 
-#define OPENNOW_STREAMER_FFI_ABI_VERSION 10u
+#define OPENNOW_STREAMER_FFI_ABI_VERSION 18u
+#define OPENNOW_STREAMER_FRAME_TIMING_CAPTURE 1u
+#define OPENNOW_STREAMER_FRAME_TIMING_PACED 2u
+#define OPENNOW_STREAMER_FRAME_TIMING_PRESENTATION 4u
+
+#define OPENNOW_STREAMER_PRESENTATION_VERSION 1u
+#define OPENNOW_STREAMER_PRESENTATION_QT_QUEUED 1u
+#define OPENNOW_STREAMER_PRESENTATION_PRESENT_RETURN 2u
+#define OPENNOW_STREAMER_PRESENTATION_PLATFORM_PRESENTED 3u
+#define OPENNOW_STREAMER_PRESENTATION_RENDER_DURATION 1u
+#define OPENNOW_STREAMER_PRESENTATION_COMPLETION_DURATION 2u
+#define OPENNOW_STREAMER_PRESENTATION_VSYNC_INTERVAL 4u
+#define OPENNOW_STREAMER_PRESENTATION_COMPLETION_AGE 8u
+#define OPENNOW_STREAMER_PRESENTATION_REQUIRED_FIELDS 15u
+#define OPENNOW_STREAMER_GENERIC_HID_VERSION 1u
+#define OPENNOW_STREAMER_EVENT_SESSION_TIMER "session-timer"
+#define OPENNOW_STREAMER_EVENT_TEXT_INPUT_ERROR "text-input-error"
+#define OPENNOW_STREAMER_TERMINATION_SOURCE_SERVER "nvst-server"
+#define OPENNOW_STREAMER_TIMER_IDLE_WARNING 4u
+#define OPENNOW_STREAMER_TIMER_IDLE_EXPIRY 5u
 #define OPENNOW_STREAMER_MAX_TEXT_BYTES 65536u
 #define OPENNOW_STREAMER_VULKAN_DEVICE_INFO_VERSION 1u
 #define OPENNOW_STREAMER_GRAPHICS_CONTEXT_VERSION 3u
@@ -37,6 +56,65 @@ typedef struct OpenNowStreamer OpenNowStreamer;
 typedef struct OpenNowStreamerFrame OpenNowStreamerFrame;
 typedef struct OpenNowStreamerVulkanDevice OpenNowStreamerVulkanDevice;
 
+typedef struct OpenNowGenericHidInterface {
+    uint32_t version;
+    size_t struct_size;
+    uint8_t slot;
+    uint8_t interface_number;
+    uint16_t reserved;
+    uint64_t incarnation;
+    uint16_t vendor;
+    uint16_t product;
+    uint16_t revision;
+    uint16_t reserved2;
+    const uint8_t *descriptor;
+    size_t descriptor_len;
+} OpenNowGenericHidInterface;
+
+typedef struct OpenNowGenericHidReport {
+    uint32_t version;
+    size_t struct_size;
+    uint8_t slot;
+    uint8_t interface_number;
+    uint8_t operation;
+    uint8_t error;
+    uint64_t incarnation;
+    const uint8_t *bytes;
+    size_t byte_count;
+} OpenNowGenericHidReport;
+
+typedef struct OpenNowGenericHidOutput {
+    uint32_t version;
+    size_t struct_size;
+    uint8_t slot;
+    uint8_t interface_number;
+    uint8_t operation;
+    uint8_t reserved;
+    uint64_t incarnation;
+    size_t byte_count;
+    uint8_t bytes[256];
+} OpenNowGenericHidOutput;
+
+typedef enum OpenNowGenericHidAdmissionState {
+    OPENNOW_GENERIC_HID_PENDING = 0,
+    OPENNOW_GENERIC_HID_ADMITTED = 1,
+    OPENNOW_GENERIC_HID_DECLINED = 2
+} OpenNowGenericHidAdmissionState;
+
+typedef struct OpenNowGenericHidAdmission {
+    uint8_t slot;
+    uint8_t admission;
+    uint8_t reserved[6];
+    uint64_t incarnation;
+} OpenNowGenericHidAdmission;
+
+typedef struct OpenNowGenericHidAdmissions {
+    uint32_t version;
+    size_t struct_size;
+    size_t count;
+    OpenNowGenericHidAdmission devices[8];
+} OpenNowGenericHidAdmissions;
+
 typedef struct OpenNowStreamerVulkanDeviceInfo {
     uint32_t version;
     size_t struct_size;
@@ -56,6 +134,13 @@ typedef void (*OpenNowStreamerCallback)(
 
 typedef void (*OpenNowStreamerFrameAvailableCallback)(void *user_data);
 
+typedef void (*OpenNowStreamerCursorCallback)(
+    const uint8_t *start_id,
+    size_t start_id_length,
+    const uint8_t *bytes,
+    size_t length,
+    void *user_data);
+
 typedef struct OpenNowStreamerConfig {
     uint32_t abi_version;
     size_t struct_size;
@@ -66,7 +151,7 @@ typedef struct OpenNowStreamerConfig {
     OpenNowStreamerCallback response_callback;
     OpenNowStreamerCallback event_callback;
     OpenNowStreamerFrameAvailableCallback frame_available_callback;
-    OpenNowStreamerCallback cursor_callback;
+    OpenNowStreamerCursorCallback cursor_callback;
     void *user_data;
     const OpenNowStreamerVulkanDevice *vulkan_device;
     /* Packed Windows LUID bits. Zero selects the system default adapter. */
@@ -119,6 +204,13 @@ typedef struct OpenNowStreamerFrameInfo {
     uint32_t height;
     uint64_t sequence;
     uint64_t presentation_time_ns;
+    uint64_t sender_generation;
+    uint64_t sender_scene_epoch;
+    uint32_t sender_frame_index;
+    uint32_t sender_timing_flags;
+    uint32_t sender_capture_time_us;
+    uint32_t sender_paced;
+    uint64_t sender_presentation_time_us;
 } OpenNowStreamerFrameInfo;
 
 /*
@@ -142,6 +234,66 @@ typedef struct OpenNowStreamerRecordedFrame {
     uint64_t presentation_time_ns;
 } OpenNowStreamerRecordedFrame;
 
+typedef struct OpenNowStreamerPresentationConfig {
+    uint32_t version;
+    size_t struct_size;
+    uint64_t generation;
+    uint64_t scene_epoch;
+    uint32_t active;
+    uint32_t fps;
+    uint32_t cloud_gsync;
+    uint32_t feedback_mode;
+    uint32_t sender_pacing;
+} OpenNowStreamerPresentationConfig;
+
+typedef struct OpenNowStreamerPresentationSample {
+    uint32_t version;
+    size_t struct_size;
+    uint64_t generation;
+    uint64_t scene_epoch;
+    uint64_t presentation_time_ns;
+    uint64_t render_duration_ns;
+    uint64_t render_present_to_complete_ns;
+    uint64_t completion_age_ns;
+    uint64_t vsync_interval_ns;
+    uint32_t completion_kind;
+    uint32_t valid_fields;
+} OpenNowStreamerPresentationSample;
+
+#define OPENNOW_STREAMER_SDL_MAX_SOURCES 4u
+#define OPENNOW_STREAMER_SONY_CONTACTS 2u
+#define OPENNOW_STREAMER_SONY_SNAPSHOT_VERSION 1u
+
+typedef struct OpenNowSdlDeviceClaim {
+    uint8_t slot;
+    uint8_t reserved[7];
+    uint64_t incarnation;
+    uint16_t vendor;
+    uint16_t product;
+} OpenNowSdlDeviceClaim;
+
+typedef struct OpenNowSonySnapshot {
+    uint32_t version;
+    size_t struct_size;
+    uint8_t slot;
+    uint8_t touchpad_click;
+    uint8_t reserved[2];
+    uint64_t incarnation;
+    uint16_t buttons;
+    uint8_t left_trigger;
+    uint8_t right_trigger;
+    int16_t left_stick_x;
+    int16_t left_stick_y;
+    int16_t right_stick_x;
+    int16_t right_stick_y;
+    uint8_t contact_active[OPENNOW_STREAMER_SONY_CONTACTS];
+    uint8_t reserved2[2];
+    float contact_x[OPENNOW_STREAMER_SONY_CONTACTS];
+    float contact_y[OPENNOW_STREAMER_SONY_CONTACTS];
+    uint32_t reserved3;
+    uint64_t observed_at_us;
+} OpenNowSonySnapshot;
+
 typedef enum OpenNowStreamerStatus {
     OPENNOW_STREAMER_OK = 0,
     OPENNOW_STREAMER_NULL_POINTER = 1,
@@ -156,8 +308,19 @@ typedef enum OpenNowStreamerStatus {
     OPENNOW_STREAMER_RENDER_FAILED = 10,
     OPENNOW_STREAMER_SCENE_GRAPH_ACTIVE = 11,
     OPENNOW_STREAMER_FRAME_ALREADY_RECORDED = 12,
+    OPENNOW_STREAMER_SONY_INACTIVE = 13,
+    OPENNOW_STREAMER_SDL_CLAIM_REJECTED = 14,
+    OPENNOW_STREAMER_GRAPHICS_UNSUPPORTED = 15,
     OPENNOW_STREAMER_PANIC = 255
 } OpenNowStreamerStatus;
+
+OpenNowStreamerStatus opennow_streamer_get_presentation_config(
+    const OpenNowStreamer *handle,
+    OpenNowStreamerPresentationConfig *output);
+
+OpenNowStreamerStatus opennow_streamer_submit_presentation_sample(
+    const OpenNowStreamer *handle,
+    const OpenNowStreamerPresentationSample *sample);
 
 OpenNowStreamerStatus opennow_streamer_create(
     const OpenNowStreamerConfig *config,
@@ -234,6 +397,32 @@ OpenNowStreamerStatus opennow_streamer_submit_gamepad(
     int16_t left_stick_y,
     int16_t right_stick_x,
     int16_t right_stick_y);
+
+OpenNowStreamerStatus opennow_streamer_replace_sdl_device_claims(
+    const OpenNowStreamer *handle,
+    const OpenNowSdlDeviceClaim *claims,
+    size_t claim_count);
+
+OpenNowStreamerStatus opennow_streamer_submit_sony_snapshot(
+    const OpenNowStreamer *handle,
+    const OpenNowSonySnapshot *snapshot);
+
+OpenNowStreamerStatus opennow_streamer_replace_generic_hid_inventory(
+    const OpenNowStreamer *handle,
+    const OpenNowGenericHidInterface *interfaces,
+    size_t count);
+
+OpenNowStreamerStatus opennow_streamer_submit_generic_hid_report(
+    const OpenNowStreamer *handle,
+    const OpenNowGenericHidReport *report);
+
+OpenNowStreamerStatus opennow_streamer_take_generic_hid_output(
+    const OpenNowStreamer *handle,
+    OpenNowGenericHidOutput *output);
+
+OpenNowStreamerStatus opennow_streamer_get_generic_hid_admissions(
+    const OpenNowStreamer *handle,
+    OpenNowGenericHidAdmissions *admissions);
 
 OpenNowStreamerStatus opennow_streamer_submit_local_action(
     const OpenNowStreamer *handle,

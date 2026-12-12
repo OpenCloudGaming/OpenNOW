@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import OpenNOW
 
 FocusScope {
@@ -8,6 +9,7 @@ FocusScope {
     property var game: ShellStore.selectedGame
     signal closeRequested()
     signal playRequested()
+    signal variantSelected(int index)
     objectName: "desktopGameModal"
     property bool opened: false
     visible: reveal.present
@@ -18,7 +20,8 @@ FocusScope {
 
     readonly property int gutter: DesktopTokens.px(32)
     readonly property int dialogWidth: Math.min(DesktopTokens.px(760), Math.max(0, width - gutter * 2))
-    readonly property int dialogHeight: Math.min(DesktopTokens.px(550), Math.max(0, height - gutter * 2))
+    readonly property int maximumDialogHeight: Math.max(0, height - gutter * 2)
+    readonly property int dialogHeight: Math.min(maximumDialogHeight, Math.ceil(detailsColumn.implicitHeight))
     readonly property var streamSettings: ShellStore.settings || ({})
     readonly property var selectedVariant: {
         const game = root.game
@@ -27,40 +30,17 @@ FocusScope {
         const variants = game.variants || []
         if (!variants.length)
             return null
-        const index = Math.max(0, Math.min(variants.length - 1, Number(game.selectedVariantIndex || 0)))
-        return variants[index]
+        const index = Number(game.selectedVariantIndex || 0)
+        return index >= 0 && index < variants.length ? variants[index] : null
     }
     readonly property bool gameAvailable: {
         const game = root.game
         if (!game)
             return false
-        if (game.isAvailable !== undefined && game.isAvailable !== null)
-            return Boolean(game.isAvailable)
-        const state = String(game.playabilityState || "").toUpperCase()
-        if (state === "PLAYABLE" || state === "AVAILABLE")
-            return true
-        if (state.indexOf("UNPLAYABLE") >= 0 || state === "NOT_PLAYABLE" || state === "NOT_AVAILABLE")
-            return false
-        return Boolean(game.isInLibrary)
+        return ShellStore.selectedLaunchDecision.status === "ready"
     }
-    readonly property bool hasRtx: {
-        const game = root.game
-        if (!game)
-            return false
-        const parts = [String(game.title || "")]
-        const lists = [game.genres, game.nvidiaTech, game.featureLabels]
-        for (let i = 0; i < lists.length; ++i) {
-            const list = lists[i] || []
-            for (let j = 0; j < list.length; ++j)
-                parts.push(String(list[j]))
-        }
-        const skuTags = game.catalogSkuStrings && game.catalogSkuStrings.SKU_BASED_TAG
-        if (skuTags) {
-            for (let k = 0; k < skuTags.length; ++k)
-                parts.push(String(skuTags[k]))
-        }
-        return parts.join(" ").toLowerCase().indexOf("rtx") >= 0
-    }
+    readonly property var features: DesktopTokens.gameFeatures(root.game)
+    readonly property bool lockedByMembership: ShellStore.gameLockedByMembership(root.game)
     readonly property string lastPlayedText: {
         const game = root.game
         if (!game)
@@ -82,21 +62,6 @@ FocusScope {
             : (game.variants || []).map(variant => variant && variant.store).filter(Boolean)
         return stores.length ? stores.join(" · ") : qsTr("—")
     }
-    readonly property bool isOwned: root.selectedVariant
-        ? Boolean(root.selectedVariant.inLibrary)
-        : Boolean(root.game && root.game.isInLibrary)
-    readonly property string ownershipText: {
-        const game = root.game
-        const variant = root.selectedVariant
-        const store = variant && variant.store
-            ? String(variant.store)
-            : ((game && game.availableStores && game.availableStores[0]) || "")
-        if (store && root.isOwned)
-            return qsTr("OWNED ON %1").arg(store.toUpperCase())
-        if (store)
-            return store.toUpperCase()
-        return root.isOwned ? qsTr("IN LIBRARY") : qsTr("NOT OWNED")
-    }
     readonly property string membershipText: {
         const sub = ShellStore.subscription
         if (sub && sub.membershipTier)
@@ -104,8 +69,6 @@ FocusScope {
         const user = ShellStore.authSession && ShellStore.authSession.user
         if (user && user.membershipTier)
             return String(user.membershipTier).toUpperCase()
-        if (root.game && root.game.membershipTierLabel)
-            return String(root.game.membershipTierLabel).toUpperCase()
         return ""
     }
     readonly property string resolutionText: {
@@ -170,8 +133,14 @@ FocusScope {
             else if (control)
                 add(control.replace(/_/g, " "))
         }
-        if (root.hasRtx)
+        if (root.features.indexOf("rtx") >= 0)
             add("RTX")
+        if (root.features.indexOf("hdr") >= 0)
+            add(qsTr("HDR"))
+        if (root.features.indexOf("reflex") >= 0)
+            add(qsTr("REFLEX"))
+        if (root.features.indexOf("dlss") >= 0)
+            add("DLSS")
         if (game.membershipTierLabel)
             add(String(game.membershipTierLabel))
         return labels
@@ -193,12 +162,77 @@ FocusScope {
         {l: qsTr("Codec"), v: root.codecText}
     ]
 
+    function revealFocusedControl() {
+        if (!root.opened || !root.Window.window)
+            return
+        const item = root.Window.window.activeFocusItem
+        let ancestor = item
+        while (ancestor && ancestor !== detailsColumn)
+            ancestor = ancestor.parent
+        if (!ancestor)
+            return
+        const top = item.mapToItem(detailsFlick.contentItem, 0, 0).y
+        const margin = DesktopTokens.px(8)
+        const maximumY = Math.max(0, detailsFlick.contentHeight - detailsFlick.height)
+        if (top < detailsFlick.contentY + margin)
+            detailsFlick.contentY = Math.max(0, top - margin)
+        else if (top + item.height > detailsFlick.contentY + detailsFlick.height - margin)
+            detailsFlick.contentY = Math.min(maximumY, top + item.height + margin - detailsFlick.height)
+    }
+    Connections {
+        target: root.Window.window
+        function onActiveFocusItemChanged() { Qt.callLater(root.revealFocusedControl) }
+    }
+
+    component GameActionItem: MenuItem {
+        id: menuItem
+        implicitHeight: DesktopTokens.px(36)
+        leftPadding: DesktopTokens.px(checkable ? 30 : 12)
+        rightPadding: DesktopTokens.px(12)
+        hoverEnabled: true
+        indicator: DesktopSettingsIcon {
+            x: DesktopTokens.px(10)
+            anchors.verticalCenter: parent.verticalCenter
+            width: DesktopTokens.px(13)
+            height: width
+            visible: menuItem.checkable && menuItem.checked
+            glyph: "check"
+            ink: DesktopTokens.focus
+        }
+        background: Rectangle {
+            radius: DesktopTokens.px(7)
+            color: menuItem.highlighted || menuItem.hovered ? DesktopTokens.raisedStrong : "transparent"
+        }
+        contentItem: Text {
+            text: menuItem.text
+            font.family: DesktopTokens.bodyFont
+            font.pixelSize: DesktopTokens.captionSize
+            color: DesktopTokens.text
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
+
+    component GameActionMenu: Menu {
+        width: DesktopTokens.px(216)
+        x: parent ? parent.width - width : 0
+        y: parent ? parent.height + DesktopTokens.px(6) : 0
+        padding: DesktopTokens.px(5)
+        margins: DesktopTokens.px(8)
+        popupType: Popup.Item
+        background: Rectangle {
+            radius: DesktopTokens.px(12)
+            color: DesktopTokens.panel
+            border.color: DesktopTokens.seam
+        }
+    }
+
     function tune() { AppController.navigate("settings-streaming") }
     readonly property var summaryCards: [
         {glyph:"monitor", title:resolutionText + " · " + fpsText, detail:codecText + " · " + String(streamSettings.colorQuality || "8bit_420").replace("_", " ")},
         {glyph:"globe", title:regionLabel(), detail:qsTr("Region selected at launch")},
-        {glyph:"clock", title:membershipText || qsTr("Membership"), detail:ShellStore.subscription && ShellStore.subscription.remainingHours !== undefined
-            ? qsTr("%1 h remaining").arg(Math.max(0, Number(ShellStore.subscription.remainingHours)).toFixed(1)) : qsTr("Entitlements checked at launch")}
+        {glyph:"clock", title:membershipText || qsTr("Membership"), detail:ShellStore.remainingPlaytimeHours !== null
+            ? qsTr("%1 h remaining").arg(ShellStore.remainingPlaytimeHours.toFixed(1)) : qsTr("Entitlements checked at launch")}
     ]
     function regionLabel() {
         const value = String(streamSettings.region || "")
@@ -208,7 +242,7 @@ FocusScope {
         return value ? qsTr("Selected region") : qsTr("Automatic region")
     }
     Rectangle {
-        anchors.fill: parent; color: "#A6040D10"; opacity: reveal.progress
+        anchors.fill: parent; color: "#C7040D10"; opacity: reveal.progress
         MouseArea {
             anchors.fill: parent; acceptedButtons: Qt.AllButtons
             hoverEnabled: true; preventStealing: true
@@ -224,23 +258,33 @@ FocusScope {
         transformOrigin: Item.Center
         anchors.centerIn: parent
         width: root.dialogWidth; height: root.dialogHeight
-        radius: 24; color: Theme.shell; border.width: 1; border.color: Theme.seam
-        clip: true
+        radius: DesktopTokens.px(24); color: Theme.shell; border.width: 1; border.color: Theme.seam
         // Swallow blank-space clicks inside the modal, never activate its scrim.
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: wheel => wheel.accepted = true }
         Flickable {
+            id: detailsFlick
+            objectName: "gameDetailsScroll"
             anchors.fill: parent
             contentWidth: width; contentHeight: detailsColumn.implicitHeight
             clip: true; boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            flickableDirection: Flickable.VerticalFlick
+            onHeightChanged: Qt.callLater(root.revealFocusedControl)
+            onContentHeightChanged: Qt.callLater(root.revealFocusedControl)
+            ScrollBar.vertical: ScrollBar {
+                policy: detailsFlick.contentHeight > detailsFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
             Column {
                 id: detailsColumn
                 width: parent.width
                 Item {
-                    width: parent.width; height: Math.min(360 * DesktopTokens.uiScale, root.dialogHeight * 0.65)
+                    objectName: "gameDetailsHero"
+                    width: parent.width
+                    height: Math.max(headerInfo.implicitHeight + DesktopTokens.px(48),
+                        Math.min(DesktopTokens.px(280), root.maximumDialogHeight * 0.38))
                     RoundedArtwork {
                         anchors.fill: parent; artwork: DesktopTokens.artworkUrl(root.game, true)
-                        cornerRadius: 24; scrimStart: 0.1; fallbackColor: Theme.shell
+                        fallbackArtwork: DesktopTokens.heroFallbackUrl(root.game, artwork)
+                        cornerRadius: DesktopTokens.px(24); scrimStart: 0.1; fallbackColor: Theme.shell
                     }
                     Rectangle {
                         anchors.fill: parent
@@ -250,117 +294,292 @@ FocusScope {
                         }
                     }
                     Column {
-                        x: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 20
-                        width: parent.width - 48; spacing: 8
+                        id: headerInfo
+                        x: DesktopTokens.px(24); anchors.bottom: parent.bottom; anchors.bottomMargin: DesktopTokens.px(24)
+                        width: parent.width - DesktopTokens.px(48); spacing: DesktopTokens.px(8)
                         Text {
+                            objectName: "gameDetailsTitle"
                             width: parent.width; text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game")
+                            textFormat: Text.PlainText
                             color: Theme.label; font.family: Theme.displayFont
                             font.pixelSize: DesktopTokens.px(34); font.weight: Font.Black
                             wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
                         }
-                        Flow {
-                            width: parent.width; spacing: 10
-                            Rectangle {
-                                width: ownedText.implicitWidth + 20; height: 26; radius: 13; color: DesktopTokens.raisedStrong
-                                Text { id: ownedText; anchors.centerIn: parent; text: root.ownershipText; color: Theme.label; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Bold }
+                        Text {
+                            objectName: "gameDetailsPublisher"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            text: [root.game && (root.game.publisherName || root.game.publisher) || "",
+                                root.lastPlayedText, root.game && root.game.hoursPlayed
+                                    ? qsTr("%1 h").arg(root.game.hoursPlayed) : ""].filter(Boolean).join(" · ")
+                            color: Theme.textMuted
+                            font.family: Theme.bodyFont
+                            font.pixelSize: DesktopTokens.captionSize
+                        }
+                    }
+                }
+                Item {
+                    width: parent.width
+                    height: bodyContent.implicitHeight + DesktopTokens.px(24)
+                    Column {
+                        id: bodyContent
+                        objectName: "gameDetailsBody"
+                        x: DesktopTokens.px(24)
+                        width: parent.width - DesktopTokens.px(48)
+                        spacing: DesktopTokens.px(20)
+                        Column {
+                            objectName: "gameDetailsReadiness"
+                            width: parent.width
+                            spacing: DesktopTokens.px(8)
+                            Row {
+                                id: membershipNotice
+                                objectName: "gameDetailsMembershipNotice"
+                                width: parent.width
+                                visible: root.lockedByMembership
+                                spacing: DesktopTokens.px(8)
+                                Image {
+                                    y: DesktopTokens.px(2)
+                                    width: DesktopTokens.px(14)
+                                    height: width
+                                    source: "qrc:/qt/qml/OpenNOW/res/icons/desktop-lock.svg"
+                                    sourceSize: Qt.size(width * Screen.devicePixelRatio, height * Screen.devicePixelRatio)
+                                }
+                                Text {
+                                    width: parent.width - DesktopTokens.px(22)
+                                    text: qsTr("%1 needs a paid GeForce NOW membership. Your Free plan can't start it.")
+                                        .arg(String(root.game && root.game.title || qsTr("This game")))
+                                    wrapMode: Text.WordWrap
+                                    color: Theme.lightMode ? Theme.label : DesktopTokens.amber
+                                    font.family: Theme.bodyFont
+                                    font.pixelSize: DesktopTokens.captionSize
+                                    font.weight: Font.Bold
+                                }
                             }
                             Text {
-                                text: [root.game && (root.game.publisherName || root.game.publisher) || "", root.lastPlayedText, root.game && root.game.hoursPlayed ? qsTr("%1 h").arg(root.game.hoursPlayed) : ""].filter(Boolean).join(" · ")
-                                color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize
+                                id: readinessNoticeLabel
+                                objectName: "catalogReadinessNotice"
+                                width: parent.width
+                                text: I18n.source(ShellStore.cloudMutationMessage || ShellStore.selectedLaunchDecision.message || ShellStore.readinessNotice(root.game), I18n.revision)
+                                readonly property bool shown: text !== "" && !(root.lockedByMembership && !ShellStore.cloudMutationMessage
+                                    && ShellStore.selectedLaunchDecision.status === "subscription_required")
+                                visible: shown
+                                wrapMode: Text.WordWrap
+                                color: ShellStore.cloudMutationState === "unconfirmed" ? (Theme.lightMode ? Qt.darker(DesktopTokens.danger, 2) : DesktopTokens.danger) : Theme.textMuted
+                                font.family: Theme.bodyFont
+                                font.pixelSize: DesktopTokens.captionSize
                             }
-                        }
-                    }
-                }
-                Item {
-                    width: parent.width; height: actionRow.height + 24
-                    RowLayout {
-                        id: actionRow
-                        x: 24; y: 4; width: parent.width - 48; spacing: 10
-                        DesktopButton {
-                            id: primaryAction
-                            Layout.fillWidth: true; Layout.preferredHeight: 52
-                            primary: true; glyph: "desktop-play.svg"; text: qsTr("Play"); shortcutText: qsTr("ENTER"); shortcutSequence: "Enter"
-                            enabled: root.game !== null && root.gameAvailable
-                            onClicked: root.playRequested()
-                        }
-                        DesktopButton {
-                            Layout.preferredWidth: 52; Layout.preferredHeight: 52
-                            themedGlyph: "star"; leftPadding: 0; rightPadding: 0
-                            Accessible.name: root.game && ShellStore.isFavorite(root.game) ? qsTr("Remove favourite") : qsTr("Add favourite")
-                            ToolTip.visible: hovered; ToolTip.text: Accessible.name
-                            onClicked: if (root.game) ShellStore.toggleFavorite(root.game)
-                        }
-                        DesktopButton {
-                            Layout.preferredWidth: 52; Layout.preferredHeight: 52
-                            themedGlyph: "folder"; leftPadding: 0; rightPadding: 0
-                            Accessible.name: qsTr("Collections")
-                            ToolTip.visible: hovered; ToolTip.text: Accessible.name
-                            onClicked: collectionMenu.popup()
-                            Menu {
-                                id: collectionMenu
-                                MenuItem { text: qsTr("Favourites"); checkable: true; checked: root.game && ShellStore.isFavorite(root.game); onTriggered: if (root.game) ShellStore.toggleFavorite(root.game) }
+                            visible: storeVariants.count > 1 || readinessNoticeLabel.shown || root.lockedByMembership
+                            Text {
+                                text: qsTr("PLATFORM")
+                                visible: storeVariants.count > 1
+                                color: Theme.textMuted
+                                font.family: Theme.bodyFont
+                                font.pixelSize: DesktopTokens.smallSize
+                                font.weight: Font.Bold
                             }
-                        }
-                        DesktopButton {
-                            Layout.preferredWidth: 52; Layout.preferredHeight: 52
-                            themedGlyph: "more"; leftPadding: 0; rightPadding: 0
-                            Accessible.name: qsTr("More game actions")
-                            onClicked: moreMenu.popup()
-                            Menu {
-                                id: moreMenu
-                                MenuItem { text: qsTr("Stream settings"); onTriggered: root.tune() }
-                                MenuItem { text: qsTr("Close details"); onTriggered: root.closeRequested() }
-                            }
-                        }
-                    }
-                }
-                Item {
-                    width: parent.width; height: summaryGrid.implicitHeight + 24
-                    GridLayout {
-                        id: summaryGrid
-                        x: 24; width: parent.width - 48
-                        columns: width < 620 ? 2 : 4
-                        columnSpacing: 10; rowSpacing: 10
-                        Repeater {
-                            model: root.summaryCards
-                            delegate: Rectangle {
-                                required property var modelData
-                                Layout.fillWidth: true; Layout.preferredHeight: 68
-                                radius: 16; color: DesktopTokens.raised
-                                RowLayout {
-                                    anchors.fill: parent; anchors.margins: 12; spacing: 12
-                                    Rectangle {
-                                        Layout.preferredWidth: 36; Layout.preferredHeight: 36
-                                        radius: 11; color: DesktopTokens.raised
-                                        // Paper's accent icons sit on their own tile. Never use
-                                        // the fixed dark-ink settings SVGs on a dark surface.
-                                        DesktopSettingsIcon {
-                                            anchors.centerIn: parent; width: 18; height: 18
-                                            glyph: modelData.glyph
-                                            ink: Theme.lightMode ? Theme.label : Theme.focus
+                            Flow {
+                                visible: storeVariants.count > 1
+                                width: parent.width
+                                spacing: DesktopTokens.px(8)
+                                Repeater {
+                                    id: storeVariants
+                                    model: root.game ? root.game.variants || [] : []
+                                    DesktopButton {
+                                        id: platformButton
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "desktopStoreVariant" + index
+                                        text: String(modelData.store || qsTr("Unknown"))
+                                        height: DesktopTokens.px(36)
+                                        leftPadding: DesktopTokens.px(14)
+                                        rightPadding: DesktopTokens.px(14)
+                                        font.pixelSize: DesktopTokens.captionSize
+                                        implicitWidth: platformContents.implicitWidth + leftPadding + rightPadding
+                                        checkable: true
+                                        autoExclusive: true
+                                        checked: root.game ? index === Number(root.game.selectedVariantIndex || 0) : false
+                                        primary: checked
+                                        readonly property string ownership: ConsoleStores.ownership(modelData)
+                                        Accessible.description: ConsoleStores.ownershipLabel(modelData)
+                                        onClicked: root.variantSelected(index)
+                                        Keys.onReturnPressed: root.variantSelected(index)
+                                        Keys.onEnterPressed: root.variantSelected(index)
+                                        contentItem: Row {
+                                            id: platformContents
+                                            spacing: DesktopTokens.px(8)
+                                            Rectangle {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: DesktopTokens.px(26)
+                                                height: width
+                                                radius: DesktopTokens.px(5)
+                                                visible: platformLogo.source.toString() !== ""
+                                                color: platformButton.checked || Theme.lightMode ? "#202634" : "transparent"
+                                                Image {
+                                                    id: platformLogo
+                                                    objectName: "desktopStoreLogo" + platformButton.index
+                                                    anchors.centerIn: parent
+                                                    width: DesktopTokens.px(20)
+                                                    height: width
+                                                    source: DesktopTokens.storeIconUrl(platformButton.modelData.store)
+                                                    sourceSize: Qt.size(width * Screen.devicePixelRatio, height * Screen.devicePixelRatio)
+                                                    fillMode: Image.PreserveAspectFit
+                                                }
+                                            }
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: platformButton.text
+                                                font: platformButton.font
+                                                color: platformButton.checked ? "#0A0D14" : Theme.label
+                                            }
+                                            Rectangle {
+                                                objectName: "desktopStoreOwnership" + platformButton.index
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                visible: platformButton.ownership !== "unknown"
+                                                width: ownershipTag.implicitWidth + DesktopTokens.px(platformButton.ownership === "owned" ? 22 : 14)
+                                                height: DesktopTokens.px(18)
+                                                radius: height / 2
+                                                color: platformButton.ownership === "owned" ? Qt.rgba(0.114, 0.725, 0.329, 0.16) : "transparent"
+                                                border.width: 1
+                                                border.color: platformButton.ownership === "owned" ? Qt.rgba(0.114, 0.725, 0.329, 0.45)
+                                                    : platformButton.checked ? "#330A0D14" : Theme.seam
+                                                Rectangle {
+                                                    visible: platformButton.ownership === "owned"
+                                                    x: DesktopTokens.px(7)
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    width: DesktopTokens.px(5)
+                                                    height: width
+                                                    radius: width / 2
+                                                    color: DesktopTokens.green
+                                                }
+                                                Text {
+                                                    id: ownershipTag
+                                                    x: platformButton.ownership === "owned" ? DesktopTokens.px(15) : DesktopTokens.px(7)
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: platformButton.ownership === "owned" ? qsTr("OWNED") : qsTr("NOT OWNED")
+                                                    color: platformButton.ownership === "owned"
+                                                        ? (platformButton.checked || Theme.lightMode ? "#126B4E" : DesktopTokens.green)
+                                                        : platformButton.checked ? "#990A0D14" : Theme.textMuted
+                                                    font.family: Theme.monoFont
+                                                    font.pixelSize: DesktopTokens.tinySize
+                                                    font.weight: Font.Bold
+                                                    font.letterSpacing: 0.6
+                                                }
+                                            }
                                         }
-                                    }
-                                    ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 2
-                                        Text { Layout.fillWidth: true; text: modelData.title; elide: Text.ElideRight; color: Theme.label; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Bold }
-                                        Text { Layout.fillWidth: true; text: modelData.detail; elide: Text.ElideRight; color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.smallSize }
                                     }
                                 }
                             }
                         }
-                        DesktopButton {
-                            Layout.preferredWidth: 68; Layout.preferredHeight: 68
-                            text: qsTr("Tune"); themedGlyph: "sliders"; leftPadding: 6; rightPadding: 6
-                            onClicked: root.tune()
+                        RowLayout {
+                            id: actionRow
+                            objectName: "gameDetailsPrimaryActions"
+                            width: parent.width
+                            spacing: DesktopTokens.px(10)
+                            DesktopButton {
+                                id: primaryAction
+                                objectName: "desktopGamePlay"
+                                Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: DesktopTokens.px(52)
+                                font.pixelSize: DesktopTokens.captionSize
+                                leftPadding: DesktopTokens.px(14); rightPadding: DesktopTokens.px(14)
+                                primary: true; glyph: "desktop-play.svg"; text: ShellStore.selectedGameActionLabel()
+                                enabled: root.game !== null && !ShellStore.cloudMutationBusy && ShellStore.launchInspectRequestId === ""
+                                onClicked: root.playRequested()
+                            }
+                            DesktopButton {
+                                Layout.preferredWidth: DesktopTokens.px(52); Layout.preferredHeight: DesktopTokens.px(52)
+                                themedGlyph: "star"; leftPadding: 0; rightPadding: 0
+                                Accessible.name: root.game && ShellStore.isCloudFavorite(root.game) ? qsTr("Remove from GeForce NOW favorites") : qsTr("Add to GeForce NOW favorites")
+                                ToolTip.visible: hovered; ToolTip.text: Accessible.name
+                                enabled: ShellStore.signedIn && !ShellStore.cloudMutationBusy
+                                onClicked: if (root.game) ShellStore.toggleCloudFavorite(root.game)
+                            }
+                            DesktopButton {
+                                Layout.preferredWidth: DesktopTokens.px(52); Layout.preferredHeight: DesktopTokens.px(52)
+                                themedGlyph: "folder"; leftPadding: 0; rightPadding: 0
+                                Accessible.name: qsTr("Collections")
+                                ToolTip.visible: hovered; ToolTip.text: Accessible.name
+                                onClicked: collectionMenu.open()
+                                GameActionMenu {
+                                    id: collectionMenu
+                                    GameActionItem { text: qsTr("Pin to Home"); checkable: true; checked: root.game && ShellStore.isFavorite(root.game); onTriggered: if (root.game) ShellStore.toggleFavorite(root.game) }
+                                }
+                            }
+                            DesktopButton {
+                                Layout.preferredWidth: DesktopTokens.px(52); Layout.preferredHeight: DesktopTokens.px(52)
+                                themedGlyph: "more"; leftPadding: 0; rightPadding: 0
+                                Accessible.name: qsTr("More game actions")
+                                onClicked: moreMenu.open()
+                                GameActionMenu {
+                                    id: moreMenu
+                                    GameActionItem { text: qsTr("Stream settings"); onTriggered: root.tune() }
+                                    GameActionItem { text: qsTr("Close details"); onTriggered: root.closeRequested() }
+                                }
+                            }
+                        }
+                        CloudLibraryActions {
+                            width: parent.width
+                            game: root.game
+                            showFavorites: false
+                            showStatus: false
+                        }
+                        GridLayout {
+                            id: summaryGrid
+                            objectName: "gameDetailsSummary"
+                            width: parent.width
+                            columns: width < DesktopTokens.px(620) ? 2 : 4
+                            uniformCellWidths: columns === 2
+                            columnSpacing: DesktopTokens.px(10); rowSpacing: DesktopTokens.px(10)
+                            Repeater {
+                                model: root.summaryCards
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    objectName: "gameDetailsSummaryCard"
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredHeight: DesktopTokens.px(68)
+                                    Layout.preferredWidth: DesktopTokens.px(180)
+                                    radius: DesktopTokens.px(16); color: DesktopTokens.raised
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.margins: DesktopTokens.px(12); spacing: DesktopTokens.px(12)
+                                        Rectangle {
+                                            Layout.preferredWidth: DesktopTokens.px(36); Layout.preferredHeight: DesktopTokens.px(36)
+                                            radius: DesktopTokens.px(11); color: DesktopTokens.raised
+                                            // Paper's accent icons sit on their own tile. Never use
+                                            // the fixed dark-ink settings SVGs on a dark surface.
+                                            DesktopSettingsIcon {
+                                                anchors.centerIn: parent; width: DesktopTokens.px(18); height: DesktopTokens.px(18)
+                                                glyph: modelData.glyph
+                                                ink: Theme.lightMode ? Theme.label : Theme.focus
+                                            }
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: DesktopTokens.px(2)
+                                            Text { Layout.fillWidth: true; Layout.minimumWidth: 0; text: modelData.title; elide: Text.ElideRight; color: Theme.label; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.captionSize; font.weight: Font.Bold }
+                                            Text { Layout.fillWidth: true; Layout.minimumWidth: 0; text: modelData.detail; elide: Text.ElideRight; color: Theme.textMuted; font.family: Theme.bodyFont; font.pixelSize: DesktopTokens.smallSize }
+                                        }
+                                    }
+                                }
+                            }
+                            DesktopButton {
+                                objectName: "gameDetailsTune"
+                                Layout.fillWidth: summaryGrid.columns === 2
+                                Layout.preferredWidth: Math.max(implicitWidth, DesktopTokens.px(68)); Layout.preferredHeight: DesktopTokens.px(68)
+                                font.pixelSize: DesktopTokens.captionSize
+                                text: qsTr("Tune"); themedGlyph: "sliders"; leftPadding: DesktopTokens.px(6); rightPadding: DesktopTokens.px(6)
+                                onClicked: root.tune()
+                            }
                         }
                     }
                 }
             }
         }
         DesktopButton {
-            anchors.right: parent.right; anchors.rightMargin: 20
-            anchors.top: parent.top; anchors.topMargin: 20
-            width: 36; height: 36; themedGlyph: "close"; leftPadding: 0; rightPadding: 0
+            objectName: "gameDetailsClose"
+            anchors.right: parent.right; anchors.rightMargin: -width / 2
+            anchors.top: parent.top; anchors.topMargin: -height / 2
+            width: DesktopTokens.px(36); height: DesktopTokens.px(36); themedGlyph: "close"; leftPadding: 0; rightPadding: 0
+            cornerRadius: width / 2
             Accessible.name: qsTr("Close details")
             onClicked: root.closeRequested()
         }

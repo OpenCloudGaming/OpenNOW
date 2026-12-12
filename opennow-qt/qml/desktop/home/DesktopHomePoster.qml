@@ -16,13 +16,23 @@ Item {
     readonly property string artwork: DesktopTokens.artworkUrl(game, false)
 
     signal activated()
-    signal pointed()
+    signal playRequested()
 
+    function activateAt(position) {
+        const play = overlay.playButton
+        if (overlay.visible && play.contains(play.mapFromItem(root, position.x, position.y)))
+            root.playRequested()
+        else
+            root.activated()
+    }
+
+    objectName: "desktopHomePoster-" + String(game && game.id || "")
     width: tileWidth
     height: tileHeight
     z: highlighted || visual.scale !== 1 ? 20 : 0
     Accessible.role: Accessible.Button
     Accessible.name: game ? String(game.title || qsTr("Game")) : qsTr("Game")
+    Accessible.description: labels.summary
 
     Item {
         id: visual
@@ -33,9 +43,11 @@ Item {
     RoundedArtwork {
         anchors.fill: parent
         artwork: root.artwork
+        fallbackArtwork: DesktopTokens.posterFallbackUrl(root.game)
+        fallbackTitle: String(root.game && root.game.title || "")
         fallbackColor: "#171B27"
         cornerRadius: 12
-        scrimStart: root.highlighted ? 0.48 : 1
+        scrimStart: root.highlighted ? 0.3 : 1
     }
 
     Rectangle {
@@ -54,6 +66,7 @@ Item {
     }
 
     DesktopPosterOverlay {
+        id: overlay
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -64,17 +77,26 @@ Item {
         visible: root.highlighted
     }
 
+    DesktopGameLabels {
+        id: labels
+        x: 8
+        y: 8
+        width: root.tileWidth - 16
+        height: root.tileHeight - 16
+        game: root.game
+        liftedBottom: overlay.visible ? overlay.height + 10 : 0
+    }
+
     } // visual; hit-test handlers remain outside the transformed item
 
     HoverHandler {
         id: hoverHandler
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
         cursorShape: Qt.PointingHandCursor
-        onHoveredChanged: if (hovered) root.pointed()
     }
 
     TapHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus | PointerDevice.TouchScreen
-        onTapped: root.activated()
+        onTapped: eventPoint => root.activateAt(eventPoint.position)
     }
 }
