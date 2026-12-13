@@ -354,16 +354,6 @@ FocusScope {
         clip: true
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
 
-        Rectangle {
-            objectName: "streamMenuEdgeSeam"
-            anchors.right: parent.right
-            anchors.rightMargin: 0
-            y: 20
-            width: 1
-            height: parent.height - 40
-            color: "#47FFFFFF"
-        }
-
         FocusScope {
             id: mainPage
             objectName: "streamMenuMainPage"
@@ -386,12 +376,20 @@ FocusScope {
                 interactive: contentHeight > height
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true
-                ScrollIndicator.vertical: ScrollIndicator {}
+                ScrollBar.vertical: ScrollBar {
+                    objectName: "streamMenuScrollbar"
+                    parent: mainPage
+                    x: mainPage.width - width - 7
+                    y: mainScroll.y
+                    height: mainScroll.height
+                    width: 9
+                    policy: root.page === "main" && mainScroll.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                }
                 function reveal(item) {
                     const top = item.mapToItem(mainColumn, 0, 0).y - 8
                     const bottom = top + item.height + 16
                     if (top < contentY) contentY = Math.max(0, top)
-                    else if (bottom > contentY + height) contentY = Math.min(contentHeight - height, bottom - height)
+                    else if (bottom > contentY + height) contentY = Math.min(Math.max(0, contentHeight - height), bottom - height)
                 }
 
                 Column {
@@ -449,7 +447,7 @@ FocusScope {
                     Rectangle {
                         objectName: "streamMenuConnection"
                         width: parent.width
-                        height: 86
+                        height: 68
                         radius: 14
                         color: "#0AFFFFFF"
                         border.width: 1
@@ -543,16 +541,6 @@ FocusScope {
                             font.letterSpacing: 0.6
                             elide: Text.ElideRight
                         }
-                        Text {
-                            x: 16; y: 62
-                            width: parent.width - 32
-                            text: qsTr("Quality, bitrate and codec change from the next session.")
-                            color: DesktopTokens.textFaint
-                            font.family: DesktopTokens.bodyFont
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                        }
                     }
 
                     DesktopStreamDrawerButton {
@@ -582,15 +570,6 @@ FocusScope {
                             anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter
                             glyph: "B"; label: ""; glyphSize: 18; spacing: 0; glyphColor: "#0B0F1A"
                         }
-                    }
-
-                    Text {
-                        text: qsTr("QUICK TOGGLES · MENU STAYS OPEN")
-                        color: DesktopTokens.textFaint
-                        font.family: DesktopTokens.monoFont
-                        font.pixelSize: 9
-                        font.weight: Font.Bold
-                        font.letterSpacing: 1.2
                     }
 
                     Grid {
@@ -714,7 +693,6 @@ FocusScope {
                         danger: true
                         glyph: "desktop-logout.svg"
                         title: qsTr("End session")
-                        subtitle: qsTr("Asks first, the stream keeps running")
                         shortcutText: root.shortcut("shortcutStopStream", "Ctrl+Shift+Q")
                         onClicked: root.runAction("end")
                     }

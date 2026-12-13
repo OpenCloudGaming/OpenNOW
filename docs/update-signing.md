@@ -107,8 +107,10 @@ main SHA and project version. It verifies the run's repository/workflow provenan
 candidate inventory and production-key signatures before flattening and publishing
 the unchanged packages and manifests. Promotion verifies the Intel macOS ZIP and its
 manifest, then excludes both from publication. The Apple Silicon ZIP remains public.
-The resulting 32-file release includes fifteen assets, fifteen manifests, metadata
-and checksums. The macOS Developer ID identity and
+Most promoted stable releases include fifteen assets, fifteen manifests, metadata,
+and checksums. **v1.0.7** excludes both Flatpak bundles and their manifests because the upstream
+runtime has not been verified with the required Qt fixes. Its native artifacts and signatures are
+still required. The macOS Developer ID identity and
 notarization from the candidate are preserved; stable releases must not replace
 these with ad-hoc packages because the update helper rejects a changed signing identity.
 Nightly release notes use GitHub-generated changelogs. Installation guidance and known
@@ -121,12 +123,15 @@ The inventory counts include AppImage sidecars as assets:
 | Signed nightly | 14 | 14 | 2 | 30 |
 | Signed candidate | 16 | 16 | 7 | 39 |
 | Promoted stable | 15 | 15 | 2 | 32 |
+| Signed candidate (v1.0.7) | 14 | 14 | 7 | 35 |
+| Promoted stable (v1.0.7) | 13 | 13 | 2 | 28 |
 
 Nightly and stable each include `RELEASE-INFO.json` and `SHA256SUMS` as their other
 files. The nested candidate retains six platform `SHA256SUMS` files, one per Linux,
 Windows, and macOS architecture, plus `RELEASE-CANDIDATE-INVENTORY.txt`. Flatpak
-artifacts do not add checksum files. The candidate inventory covers all 38 other
-files; the final nightly and stable checksum files cover 29 and 31 files respectively.
+artifacts do not add checksum files. The candidate inventory covers all other files
+(38 normally, 34 for v1.0.7). The nightly checksum file covers 29 files; the promoted stable
+checksum covers 31 normally and 27 for v1.0.7.
 
 These counts follow `nightly_release.py`, the candidate workflow's inventory step,
 and `promote_candidate.py`. Recheck the package list and generated inventories with

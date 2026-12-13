@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
-      SDL_VERSION: release-3.2.20
+      SDL_VERSION: release-3.2.30
       OPENNOW_BUILD_VERSION: ${{ inputs.version }}
       OPENNOW_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
     steps:

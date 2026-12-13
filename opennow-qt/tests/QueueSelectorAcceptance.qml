@@ -54,7 +54,10 @@ QtObject {
     function respond() {
         const state = ShellStore.queueSelector
         check(state.opened && state.requestId !== "", "free launch did not request queues")
-        client.responseReceived(state.requestId, {locations:locations, recommendedZoneId:"NP-LAX-03"})
+        const rows = locations.concat(Array.from({length: 6}, (_, index) => Object.assign({}, locations[2], {
+            zoneId: "NP-TEST-" + index, title: "Additional server " + (index + 1)
+        })))
+        client.responseReceived(state.requestId, {locations:rows, recommendedZoneId:"NP-LAX-03"})
     }
     function run(host) {
         const scaled = Qt.application.arguments.indexOf("--queue-selector-large") >= 0
@@ -109,6 +112,10 @@ QtObject {
     }
     function verifyRendered(host) {
         check(ShellStore.queueSelector.opened, "selector closed before rendering")
+        if (Qt.application.arguments.indexOf("--smoke-ui-hold") >= 0) {
+            const list = find(host, "queueSelectorLocations")
+            list.contentYChanged.connect(() => console.log("Queue scroll offset", list.contentY))
+        }
         for (const name of ["queueSelectorDontShow", "queueSelectorCredit", "queueSelectorDefault", "queueSelectorPlay"]) {
             const control = find(host, name)
             check(control && control.visible, name + " was not visible")

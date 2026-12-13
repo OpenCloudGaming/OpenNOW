@@ -164,20 +164,19 @@ pub(super) fn account_decision(
             "The selected store's linking requirement could not be confirmed.",
         ));
     }
-    if let Some(id) = variant["subscription"].as_str().filter(|id| !id.is_empty()) {
-        if !access["subscriptions"]
+    if let Some(id) = variant["subscription"].as_str().filter(|id| !id.is_empty())
+        && !access["subscriptions"]
             .as_array()
             .is_some_and(|subscriptions| {
                 subscriptions
                     .iter()
                     .any(|subscription| subscription["id"] == id)
             })
-        {
-            return Some(decide(
-                SubscriptionRequired,
-                "The store subscription recorded for this version is not active. Check your store account and sync your library.",
-            ));
-        }
+    {
+        return Some(decide(
+            SubscriptionRequired,
+            "The store subscription recorded for this version is not active. Check your store account and sync your library.",
+        ));
     }
     None
 }

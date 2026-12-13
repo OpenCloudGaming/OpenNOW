@@ -22,7 +22,12 @@ HdrOutput::HdrOutput(QObject *parent) : QObject(parent)
 {
     m_waylandOutput = std::make_unique<WaylandHdrOutput>();
     connect(m_waylandOutput.get(), &WaylandHdrOutput::changed, this, [this] {
-        if (!m_waylandOutput->state().supported && m_supported) {
+        const bool outputSupported = m_waylandOutput->state().supported;
+#if defined(Q_OS_LINUX)
+        if (outputSupported && !m_probeTimer.isActive()) m_probeTimer.start();
+        else if (!outputSupported) m_probeTimer.stop();
+#endif
+        if (!outputSupported && m_supported) {
             m_supported = false;
             emit changed();
         }
@@ -84,7 +89,9 @@ void HdrOutput::attach(QQuickWindow *window)
     connect(window, &QWindow::widthChanged, this, &HdrOutput::invalidateDisplay);
     connect(window, &QWindow::heightChanged, this, &HdrOutput::invalidateDisplay);
 #endif
+#if !defined(Q_OS_LINUX)
     m_probeTimer.start();
+#endif
 }
 
 void HdrOutput::invalidateDisplay()
@@ -114,11 +121,11 @@ void HdrOutput::publish(State state)
     s_supported.store(state.supported);
     QMetaObject::invokeMethod(this, [this, state]() mutable {
         const auto wayland = m_waylandOutput->state();
-#if defined(Q_OS_LINUX)
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
         state.supported = state.supported && wayland.supported;
 #endif
         DisplayData next;
-        if (wayland.supported) {
+        if (wayland.supported && wayland.targetLuminanceProvided) {
             next.available = true;
             next.minimumNits = double(wayland.targetMinimumNits);
             next.maximumNits = double(wayland.targetMaximumNits);
@@ -184,7 +191,7 @@ void HdrOutput::updateOutput()
             && (sc->format() != QRhiSwapChain::HDR10
                 || (m_outputPass && m_outputPass->matches(d->rhi, sc)))) return;
     const auto waylandOutput = m_waylandOutput->state();
-#if defined(Q_OS_LINUX)
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
     const bool platformReady = waylandOutput.supported;
 #else
     const bool platformReady = true;

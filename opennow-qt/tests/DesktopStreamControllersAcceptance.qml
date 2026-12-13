@@ -37,6 +37,7 @@ QtObject {
         property bool forwardFlightControls: true
         property var basePads: []
         property var controllerProfiles: ({})
+        property bool swapControllerAB: false
         property int leftStickDeadzone: 5
         property int rightStickDeadzone: 5
         property int vibrationIntensity: 100
@@ -169,7 +170,6 @@ QtObject {
             check(drawer.visible && drawer.x >= 0 && drawer.x < 40, "the drawer docks on the left edge")
             check(drawer.x + drawer.width <= parent.width * 0.45, "the game stays visible on the right")
             check(need("streamMenuScrim").width < parent.width, "the scrim only darkens the drawer side")
-            check(need("streamMenuEdgeSeam").x > drawer.width - 4, "the edge seam sits on the inner edge")
             check(need("streamMenuEdgeShadow").x >= drawer.x + drawer.width - 8, "the shadow falls onto the game")
             for (const name of ["streamMenuConnection", "streamMicrophoneControl", "streamAntiAfkControl",
                                 "streamStatsControl", "streamFullscreenControl", "streamControllersRow",
@@ -215,6 +215,11 @@ QtObject {
             }
             const end = need("streamEndSessionRow")
             const scroll = need("streamMenuMainScroll")
+            const bar = need("streamMenuScrollbar")
+            const drawer = need("streamMenuDrawer")
+            check(scroll.interactive && bar.size < 1, "the short drawer offers a scroll bar")
+            check(bar.x > scroll.x + scroll.width && bar.x + bar.width < drawer.width,
+                "the scroll bar stays in the drawer gutter")
             if (endBeforeY < 0) {
                 check(scroll.contentY === 0, "the short drawer was already scrolled")
                 const before = end.mapToItem(scroll, 0, 0)

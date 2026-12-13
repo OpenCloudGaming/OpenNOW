@@ -299,6 +299,7 @@ QtObject {
     readonly property bool storeLoading: catalogOwner.storeLoading
     readonly property bool storeInitialLoading: catalogOwner.storeInitialLoading
     property alias storePageTimer: catalogOwner.storePageTimer
+    property alias newlyAddedGames: catalogOwner.newlyAddedGames
     property alias storeMarquee: catalogOwner.storeMarquee
     property alias storePanels: catalogOwner.storePanels
     property alias storeFilterGroups: catalogOwner.storeFilterGroups
@@ -635,10 +636,17 @@ QtObject {
             })
             root.selectedLaunchDecision = result.decision || ({status:"metadata_unconfirmed", message:""})
             if (root.selectedLaunchDecision.status !== "ready") {
-                root.streamState = "error"
                 root.streamMessage = root.selectedLaunchDecision.message || qsTr("Availability could not be confirmed. Refresh and try again.")
                 root.lastError = root.streamMessage
                 root.pendingLaunchParams = null
+                if (stage === "stop" && root.conflictSession && String(root.conflictSession.sessionId) === seatId) {
+                    if (storeOriginated)
+                        root.invalidateStoreLaunch()
+                    root.streamState = "conflict"
+                    AppController.showOverlay("session-conflict")
+                    return
+                }
+                root.streamState = "error"
                 if (storeOriginated)
                     root.failStoreLaunch(root.selectedLaunchDecision)
                 else
@@ -654,13 +662,7 @@ QtObject {
                     root.lastError = root.streamMessage
                     return
                 }
-                root.forceNewAfterStop = true
-                root.streamState = "stopping"
-                root.streamMessage = qsTr("Closing the previous cloud session…")
-                root.streamStopRequestId = CoreClient.request("session.stop", {
-                    sessionId:root.conflictSession.sessionId, streamingBaseUrl:root.conflictSession.streamingBaseUrl,
-                    serverIp:root.conflictSession.serverIp || ""
-                }, 35000)
+                root.stopConflictingSession()
             } else if (stage === "create") {
                 root.requestNewSession()
             }
@@ -822,6 +824,8 @@ QtObject {
     property string updaterInstallRequestId: ""
     property string socialCapabilitiesRequestId: ""
     property string discordRequestId: ""
+    property bool discordActivityRequested: false
+    readonly property bool discordActivityWanted: Boolean(settings.discordRichPresence && activeSession)
     property double streamStartedAtMs: 0
     property double launchRequestedAtMs: 0
     property string feedbackRequestId: ""
@@ -868,7 +872,7 @@ QtObject {
     property bool currentStreamInputPaused: false
     property bool streamInputStateKnown: false
     readonly property bool ready: CoreClient.state === "ready"
-    readonly property bool signedIn: authSession !== null
+    readonly property bool signedIn: Boolean(authSession)
     readonly property string sessionStatus: activeSession
         ? String(activeSession.phase || activeSession.status || "requesting") : "idle"
     readonly property string streamerStatus: streamer ? String(streamer.status || "unknown") : "stopped"
@@ -1115,16 +1119,8 @@ QtObject {
         }
         conflictSession = session
         conflictSessionNeedsRefresh = false
-        streamState = "resuming"
-        streamMessage = qsTr("Resuming your active GeForce NOW session…")
-        sessionClaimIsRecovery = false
-        sessionClaimRequestId = CoreClient.request("session.claim", {
-            sessionId: session.sessionId,
-            streamingBaseUrl: session.streamingBaseUrl,
-            appId: String(session.appId || "0"),
-            recoveryMode: true
-        }, 35000)
         AppController.navigate("inserting")
+        claimConflictingSession(qsTr("Resuming your active GeForce NOW session…"))
     }
 
     function codecNamesFromCapabilities(capabilities) {
@@ -1319,6 +1315,8 @@ QtObject {
     function reloadCatalogForSession() {
         return catalogOwner.reloadCatalogForSession()
     }
+
+    function ensureNewlyAdded() { catalogOwner.ensureNewlyAdded() }
 
     function ensureStore(searchQuery, filters) {
         return catalogOwner.ensureStore(searchQuery, filters)
@@ -2137,6 +2135,49 @@ QtObject {
         }
     }
 
+    function claimConflictingSession(progressMessage) {
+        streamState = "resuming"
+        streamMessage = progressMessage
+        sessionClaimIsRecovery = false
+        sessionClaimRequestId = CoreClient.request("session.claim", {
+            sessionId: conflictSession.sessionId,
+            streamingBaseUrl: conflictSession.streamingBaseUrl,
+            appId: String(conflictSession.appId || "0"),
+            recoveryMode: true
+        }, 35000)
+        if (sessionClaimRequestId === "") showConflictClaimFailure("")
+    }
+
+    function showConflictClaimFailure(code) {
+        conflictSessionNeedsRefresh = code !== "session_transport_not_enabled"
+        streamState = "conflict"
+        streamMessage = code === "session_transport_not_enabled"
+            ? qsTr("Set WebRTC compatibility mode to On to return to this game, or end it here.")
+            : qsTr("We couldn't reconnect to your game. Try returning to it again, or end it and start over. Ending it may lose unsaved progress.")
+        lastError = streamMessage
+        AppController.showOverlay("session-conflict")
+    }
+
+    function stopConflictingSession() {
+        if (!ready || !signedIn || !conflictSession || streamStopRequestId !== "") return
+        forceNewAfterStop = true
+        streamState = "stopping"
+        streamMessage = qsTr("Closing the previous cloud session…")
+        streamStopRequestId = CoreClient.request("session.stop", {
+            sessionId: conflictSession.sessionId, streamingBaseUrl: conflictSession.streamingBaseUrl,
+            serverIp: conflictSession.serverIp || ""
+        }, 35000)
+        if (streamStopRequestId === "") showSessionStopFailure()
+    }
+
+    function showSessionStopFailure() {
+        forceNewAfterStop = false
+        streamState = conflictSession ? "conflict" : "error"
+        streamMessage = qsTr("The previous game hasn't closed. Try again in a moment. We won't start another game until it has ended.")
+        lastError = streamMessage
+        if (conflictSession) AppController.showOverlay("session-conflict")
+    }
+
     function resolveSessionConflict(choice) {
         if (streamBusy)
             return
@@ -2162,17 +2203,10 @@ QtObject {
                     sessionId: conflictSession.sessionId,
                     streamingBaseUrl: conflictSession.streamingBaseUrl
                 }, 30000)
+                if (remoteSessionsRequestId === "") showConflictClaimFailure("")
                 return
             }
-            streamState = "resuming"
-            streamMessage = qsTr("Reconnecting to your running game. You don't need to start again.")
-            sessionClaimIsRecovery = false
-            sessionClaimRequestId = CoreClient.request("session.claim", {
-                sessionId: conflictSession.sessionId,
-                streamingBaseUrl: conflictSession.streamingBaseUrl,
-                appId: String(conflictSession.appId || "0"),
-                recoveryMode: true
-            }, 35000)
+            claimConflictingSession(qsTr("Reconnecting to your running game. You don't need to start again."))
             return
         }
         if (choice === "new") {
@@ -2180,7 +2214,10 @@ QtObject {
                 createPendingSession()
                 return
             }
-            inspectLaunch("stop")
+            if (pendingLaunchParams)
+                inspectLaunch("stop")
+            else
+                stopConflictingSession()
         }
     }
 
@@ -2326,8 +2363,12 @@ QtObject {
     function syncDiscordPresence() {
         if (!ready || discordRequestId !== "")
             return
-        if (!Boolean(settings.discordRichPresence) || !activeSession) {
+        if (!discordActivityWanted) {
+            if (!discordActivityRequested)
+                return
             discordRequestId = CoreClient.request("discord.activity.clear", {}, 5000)
+            if (discordRequestId !== "")
+                discordActivityRequested = false
             return
         }
         const status = Number(activeSession.status || 0)
@@ -2341,6 +2382,19 @@ QtObject {
             queuePosition: Number(activeSession.queuePosition || 0),
             startTimestampMs: streamStartedAtMs
         }, 5000)
+        if (discordRequestId !== "")
+            discordActivityRequested = true
+    }
+
+    function finishDiscordRequest(failed) {
+        const requested = discordActivityRequested
+        discordRequestId = ""
+        // A failed clear may have left the previous activity set. Retry on the
+        // next state sync, or immediately send a changed intent.
+        if (failed && !requested)
+            discordActivityRequested = true
+        if (requested !== discordActivityWanted)
+            syncDiscordPresence()
     }
 
     function abandonSessionAdReports(sessionId) {
@@ -2715,6 +2769,7 @@ QtObject {
             sessionId: recoverySessionId,
             streamingBaseUrl: existing.streamingBaseUrl || activeSession.streamingBaseUrl,
             appId: String(activeSession.appId || "0"),
+            signalingReconnect: true,
             recoveryMode: true
         }, 35000)
         if (sessionClaimRequestId === "") scheduleSessionRecovery(qsTr("Waiting to resume the session…"))
@@ -2816,8 +2871,8 @@ QtObject {
         return artworkOwner.requestArtwork(sourceUrl, retryDue)
     }
 
-    function finishArtworkRequest(requestId, result, failed) {
-        return artworkOwner.finishArtworkRequest(requestId, result, failed)
+    function finishArtworkRequest(requestId, result, failed, failureCode) {
+        return artworkOwner.finishArtworkRequest(requestId, result, failed, failureCode)
     }
 
     function acceptArtworkResult(payload) {
@@ -4166,6 +4221,8 @@ QtObject {
                 root.flushSessionAdReports()
             }
             else {
+                root.discordRequestId = ""
+                root.discordActivityRequested = false
                 root.invalidateStoreLaunch()
                 if (CoreClient.state === "failed") {
                     root.lastError = CoreClient.lastError
@@ -4462,7 +4519,7 @@ QtObject {
                 root.socialCapabilitiesRequestId = ""
                 root.socialCapabilities = result
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(false)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "sent"
@@ -4622,7 +4679,7 @@ QtObject {
                 catalogOwner.failStorePresentation(message)
                 return
             }
-            if (root.finishArtworkRequest(requestId, null, true))
+            if (root.finishArtworkRequest(requestId, null, true, code))
                 return
             if (requestId === root.remoteSessionDiscoveryRequestId) {
                 root.remoteSessionDiscoveryRequestId = ""
@@ -4751,7 +4808,7 @@ QtObject {
                     reason: qsTr("Provider social capabilities could not be checked.")
                 })
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(true)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "error"
@@ -4787,13 +4844,8 @@ QtObject {
                         root.finishRemoteSession({source: "cloudmatch-http", httpStatus: 404, resumable: false})
                     else
                         root.scheduleSessionRecovery(message)
-                } else {
-                    root.conflictSessionNeedsRefresh = true
-                    root.streamState = "conflict"
-                    root.streamMessage = qsTr("We couldn't reconnect to your game. Try returning to it again, or end it and start over. Ending it may lose unsaved progress.")
-                    root.lastError = root.streamMessage
-                    AppController.showOverlay("session-conflict")
-                }
+                } else
+                    root.showConflictClaimFailure(code)
             } else if (requestId === root.streamCreateRequestId) {
                 root.streamCreateRequestId = ""
                 root.handleSessionCreateFailure(code, message)
@@ -4806,12 +4858,7 @@ QtObject {
                     root.pendingAccountSwitch = null
                     root.accountMessage = message
                 }
-                root.forceNewAfterStop = false
-                root.streamState = root.conflictSession ? "conflict" : "error"
-                root.streamMessage = qsTr("The previous game hasn't closed. Try again in a moment. We won't start another game until it has ended.")
-                root.lastError = root.streamMessage
-                if (root.conflictSession)
-                    AppController.showOverlay("session-conflict")
+                root.showSessionStopFailure()
             } else if (requestId === root.streamerPrepareRequestId) {
                 root.streamerPrepareRequestId = ""
                 root.acceptStreamerSnapshot({ status: "error", message: message, errorCode: code })

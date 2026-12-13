@@ -106,10 +106,22 @@ impl AudioJitterBuffer {
             self.stats.stale += 1;
             return;
         }
-        let late = self.last_played.is_some() && now > self.deadline(timestamp);
+        let mut late = self.last_played.is_some() && now > self.deadline(timestamp);
+        let has_newer_queued = self
+            .packets
+            .back()
+            .is_some_and(|newest| (timestamp.wrapping_sub(newest.header.timestamp) as i32) < 0);
         if late && !self.late_burst {
             self.stats.underflows += 1;
             self.target_ms = (self.target_ms + UNDERFLOW_INCREASE_MS).min(MAX_TARGET_MS);
+        } else if late && !has_newer_queued {
+            // Sustained lateness means the anchor no longer tracks arrivals:
+            // a slow sender clock or a delivery pause leaves every packet
+            // playable on arrival once the target ceiling is exhausted.
+            // Re-anchor on this packet so playout rebuilds the bounded reserve.
+            self.anchor = Some((ssrc, timestamp, now));
+            self.stats.playout_resyncs += 1;
+            late = false;
         }
         self.late_burst = late;
         if self.deadline(timestamp).saturating_duration_since(now)
@@ -294,6 +306,37 @@ mod tests {
     }
 
     #[test]
+    fn isolated_late_packet_raises_the_target_without_reanchoring_playout() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        let mut delivered = Vec::new();
+        for index in 0..40_u64 {
+            // Steady 5 ms arrivals until one packet is delayed 60 ms and the
+            // stream keeps that shift, so only the delayed packet is late.
+            let now = origin + Duration::from_millis(index * 5 + u64::from(index >= 13) * 60);
+            buffer.push(packet(index as u16, (index * 240) as u32), now);
+            if index < 13 {
+                assert_eq!(buffer.target_ms(), 45);
+            }
+            while let Some(frame) = buffer.pop(now) {
+                delivered.push(frame.header.sequence_number);
+            }
+        }
+        let end = origin + Duration::from_millis(39 * 5 + 60 + buffer.target_ms());
+        while let Some(frame) = buffer.pop(end) {
+            delivered.push(frame.header.sequence_number);
+        }
+        assert_eq!(
+            delivered,
+            (0..40_u64).map(|index| index as u16).collect::<Vec<_>>()
+        );
+        assert_eq!(buffer.target_ms(), 65);
+        assert_eq!(buffer.anchor, Some((42, 0, origin)));
+        assert_eq!(buffer.stats.underflows, 1);
+        assert_eq!(buffer.stats.playout_resyncs, 0);
+    }
+
+    #[test]
     fn full_timestamp_span_bursts_preserve_the_anchor_at_floor_and_ceiling() {
         let origin = Instant::now();
         for target_ms in [45, 200] {
@@ -421,6 +464,161 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slow_sender_clock_reanchors_playout_to_rebuild_a_bounded_reserve() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        let mut delivered = Vec::new();
+        // 5 ms media increments arrive 5.05 ms apart, so lateness grows by
+        // 50 µs per packet until the accumulated drift passes MAX_TARGET_MS.
+        for index in 0..4_002_u64 {
+            let now = origin + Duration::from_micros(index * 5_050);
+            buffer.push(packet(index as u16, (index * 240) as u32), now);
+            while let Some(frame) = buffer.pop(now) {
+                delivered.push(frame.header.sequence_number);
+            }
+        }
+        assert_eq!(
+            delivered,
+            (0..4_002_u64).map(|index| index as u16).collect::<Vec<_>>()
+        );
+        assert_eq!(buffer.target_ms(), MAX_TARGET_MS);
+        assert_eq!(buffer.stats.underflows, 9);
+        // A fixed anchor would release this packet on arrival; the re-anchor
+        // holds it behind the rebuilt reserve instead.
+        let now = origin + Duration::from_micros(4_002 * 5_050);
+        buffer.push(packet(4_002, (4_002 * 240) as u32), now);
+        assert!(buffer.pop(now).is_none());
+        // The rebuilt reserve absorbs a 10 ms arrival delay.
+        let delayed = now + Duration::from_micros(5_050 + 10_000);
+        buffer.push(packet(4_003, (4_003 * 240) as u32), delayed);
+        assert!(buffer.pop(delayed).is_none());
+        let resumed = now + Duration::from_millis(buffer.target_ms() + 10);
+        assert_eq!(buffer.pop(resumed).unwrap().header.sequence_number, 4_002);
+        assert_eq!(buffer.pop(resumed).unwrap().header.sequence_number, 4_003);
+        assert!(buffer.pop(resumed).is_none());
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+    }
+
+    #[test]
+    fn delivery_pause_after_timestamp_wrap_recovers_bounded_ordered_playout() {
+        let origin = Instant::now();
+        let start_timestamp = u32::MAX - 47_999;
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        let mut delivered = Vec::new();
+        for index in 0..400_u64 {
+            // Steady 5 ms media increments wrap the timestamp at packet 200;
+            // packet 250 resumes after a 300 ms delivery pause.
+            let now = origin + Duration::from_millis(index * 5 + u64::from(index >= 250) * 300);
+            buffer.push(
+                packet(
+                    index as u16,
+                    start_timestamp.wrapping_add((index * 240) as u32),
+                ),
+                now,
+            );
+            if index == 251 {
+                // The pause leaves the packet late; the re-anchored schedule
+                // must hold it behind a rebuilt reserve again.
+                assert!(buffer.pop(now).is_none());
+            }
+            while let Some(frame) = buffer.pop(now) {
+                delivered.push((frame.header.sequence_number, frame.header.timestamp));
+            }
+            assert!(buffer.len() <= MAX_PACKETS);
+        }
+        assert_eq!(buffer.stats.underflows, 1);
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        let end = origin + Duration::from_millis(399 * 5 + 300 + buffer.target_ms());
+        while let Some(frame) = buffer.pop(end) {
+            delivered.push((frame.header.sequence_number, frame.header.timestamp));
+        }
+        assert_eq!(
+            delivered,
+            (0..400_u64)
+                .map(|index| {
+                    (
+                        index as u16,
+                        start_timestamp.wrapping_add((index * 240) as u32),
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn reanchoring_resets_late_burst_so_subsequent_jitter_raises_target() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        buffer.push(packet(0, 0), origin);
+        buffer.pop(origin + Duration::from_millis(45)).unwrap();
+
+        let pause_end = origin + Duration::from_millis(305);
+        buffer.push(packet(1, 240), pause_end);
+        assert_eq!(buffer.stats.underflows, 1);
+        assert_eq!(buffer.target_ms(), 65);
+        assert_eq!(buffer.stats.playout_resyncs, 0);
+        assert_eq!(buffer.pop(pause_end).unwrap().header.sequence_number, 1);
+
+        let resync_at = origin + Duration::from_millis(310);
+        buffer.push(packet(2, 480), resync_at);
+        assert_eq!(buffer.anchor, Some((42, 480, resync_at)));
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        assert!(!buffer.late_burst);
+
+        let jitter_spike = origin + Duration::from_millis(390);
+        buffer.push(packet(3, 720), jitter_spike);
+        assert_eq!(buffer.stats.underflows, 2);
+        assert_eq!(buffer.target_ms(), 85);
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        assert_eq!(buffer.anchor, Some((42, 480, resync_at)));
+
+        buffer.push(packet(4, 960), origin + Duration::from_millis(395));
+        assert_eq!(buffer.stats.underflows, 2);
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        assert!(!buffer.late_burst);
+    }
+
+    #[test]
+    fn delayed_out_of_order_packets_do_not_reanchor_behind_newer_queued_audio() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        buffer.push(packet(0, 0), origin);
+        buffer.pop(origin + Duration::from_millis(45)).unwrap();
+
+        for sequence in 30..=40_u16 {
+            let now = origin + Duration::from_millis(150 + u64::from(sequence - 30) * 4);
+            buffer.push(packet(sequence, u32::from(sequence) * 240), now);
+        }
+        assert_eq!(buffer.len(), 11);
+
+        let late_arrival = origin + Duration::from_millis(190);
+        buffer.push(packet(1, 240), late_arrival);
+        buffer.push(packet(2, 480), late_arrival);
+        assert_eq!(buffer.anchor, Some((42, 0, origin)));
+        assert_eq!(buffer.stats.underflows, 1);
+        assert_eq!(buffer.stats.playout_resyncs, 0);
+        assert_eq!(buffer.stats.overflow, 0);
+        assert_eq!(buffer.pop(late_arrival).unwrap().header.sequence_number, 1);
+        assert_eq!(buffer.pop(late_arrival).unwrap().header.sequence_number, 2);
+        assert!(buffer.pop(late_arrival).is_none());
+
+        buffer.push(packet(45, 45 * 240), origin + Duration::from_millis(200));
+        assert_eq!(buffer.stats.overflow, 0);
+        assert_eq!(buffer.stats.playout_resyncs, 0);
+        assert_eq!(buffer.anchor, Some((42, 0, origin)));
+
+        assert!(buffer.pop(origin + Duration::from_millis(214)).is_none());
+        assert_eq!(
+            buffer
+                .pop(origin + Duration::from_millis(215))
+                .unwrap()
+                .header
+                .sequence_number,
+            30
+        );
     }
 
     #[test]

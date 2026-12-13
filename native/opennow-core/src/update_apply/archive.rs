@@ -30,7 +30,8 @@ fn extract(package: &Path, destination: &Path, allow_links: bool) -> Result<(), 
     let mut links = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-        let relative = archive_path(entry.name())?;
+        let name = entry.name().map_err(|error| error.to_string())?;
+        let relative = archive_path(&name)?;
         if !paths.insert(relative.to_string_lossy().to_lowercase()) {
             return Err("Update archive contains duplicate paths".to_owned());
         }

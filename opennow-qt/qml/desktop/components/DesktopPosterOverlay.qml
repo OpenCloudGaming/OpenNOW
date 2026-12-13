@@ -10,6 +10,7 @@ Column {
     Text {
         width: parent.width
         text: root.game ? String(root.game.title || qsTr("Game")) : qsTr("Game")
+        textFormat: Text.PlainText
         color: Theme.mediaForeground
         elide: Text.ElideRight
         font.family: DesktopTokens.bodyFont

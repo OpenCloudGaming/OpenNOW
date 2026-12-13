@@ -426,7 +426,7 @@ class MacOSSigningCommandTest(unittest.TestCase):
 
 
 class MacOSCandidateWorkflowTest(unittest.TestCase):
-    def inventory(self, names):
+    def inventory(self, names, version="1.2.3"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for index, name in enumerate(names):
@@ -436,7 +436,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
             step = WORKFLOW.read_text().split("      - name: Verify complete platform artifact set and produce inventory\n", 1)[1]
             script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          signing_dir=", 1)[0])
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                  env={**os.environ, "RELEASE_VERSION": "1.2.3"}, capture_output=True, text=True)
+                                  env={**os.environ, "RELEASE_VERSION": version}, capture_output=True, text=True)
 
     def names(self):
         names = [f"OpenNOW-Qt-1.2.3-{platform}-{arch}.{extension}"
@@ -468,11 +468,24 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
             with self.subTest(names=changed):
                 self.assertNotEqual(self.inventory(changed).returncode, 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
+    def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
+        assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
+        native = [name for name in assets if not name.endswith(".flatpak")]
+        self.assertEqual(len(native), 14)
+        result = self.inventory(native, version="1.0.7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
+        for name in native:
+            with self.subTest(missing=name):
+                self.assertNotEqual(self.inventory([asset for asset in native if asset != name],
+                                                   version="1.0.7").returncode, 0)
+
     def test_production_candidate_is_native_protected_and_never_published(self):
         workflow = WORKFLOW.read_text()
         macos = workflow.split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
         self.assertIn("needs: [preflight, linux, windows, macos, flatpak]", workflow)
-        for required in ("blacksmith-6vcpu-macos-15", "environment: qt-production-release",
+        for required in ("os: macos-15\n", "environment: qt-production-release",
                          'CMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH"',
                          "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=", "--locked", "ctest --test-dir",
                          'mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.unavailable"',
@@ -486,6 +499,14 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         self.assertNotIn("softprops/action-gh-release", workflow)
         for name in RELEASE.SECRET_NAMES:
             self.assertIn("secrets." + name, macos)
+
+    def test_production_candidate_does_not_require_ccache_on_intel(self):
+        macos = WORKFLOW.read_text().split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
+        self.assertIn("OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}", macos)
+        cache = macos.split("- name: Cache Qt C++ compilation\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'", cache)
+        for language in ("C", "CXX"):
+            self.assertIn(f'-DCMAKE_{language}_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER"', macos)
 
 
 if __name__ == "__main__":

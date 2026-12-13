@@ -63,6 +63,8 @@ QtObject {
         check(!ShellStore.codecAvailable("av1"), "backend changes must immediately update codec support")
         ShellStore.settings = {codec:"av1", nativeVideoBackend:"auto"}
         check(!ShellStore.hdrDecoderAvailable(), "missing ten-bit capabilities must not enable HDR")
+        const hdrStatus = () => ShellStore.settingsOwnerState.hdrCapabilityDescription(true, "Display ready")
+        check(hdrStatus().indexOf("hardware decoder") >= 0, "missing ten-bit support must explain the decoder requirement")
         ShellStore.acceptNativeCapabilities({protocolVersion:8,videoBackends:[{
             backend:"vaapi",available:true,codecs:[{codec:"av1",available:true,colorQualities:["8bit_420","10bit_420"]}]
         }]})
@@ -71,10 +73,14 @@ QtObject {
             backend:"d3d11",available:true,codecs:[{codec:"h265",available:true,hdrSupported:false,colorQualities:["10bit_420"]}]
         }]})
         check(!ShellStore.hdrDecoderAvailable(), "explicit HDR rejection must override ten-bit decode")
+        check(hdrStatus().indexOf("HDR output is unavailable") >= 0, "ten-bit decode with HDR rejection must explain the output limitation")
+        check(ShellStore.settingsOwnerState.hdrCapabilityDescription(false, "Display unavailable") === "Display unavailable",
+            "display availability must still take precedence over backend issues")
         ShellStore.acceptNativeCapabilities({protocolVersion:8,videoBackends:[{
             backend:"d3d11",available:true,codecs:[{codec:"h265",available:true,hdrSupported:true}]
         }]})
         check(ShellStore.hdrDecoderAvailable(), "advertised Windows HDR conversion must enable HDR")
+        check(hdrStatus() === "Display ready", "working HDR conversion must preserve display status")
         ShellStore.settings = {codec:"h265", nativeVideoBackend:"auto", decoderPreference:"software"}
         check(!ShellStore.hdrDecoderAvailable(), "software decode must not enable HDR")
         ShellStore.settings = {codec:"h264", nativeVideoBackend:"auto"}

@@ -35,8 +35,8 @@
             "sources": [
                 {
                     "type": "archive",
-                    "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.2.20/SDL3-3.2.20.tar.gz",
-                    "sha256": "467600ae090dd28616fa37369faf4e3143198ff1da37729b552137e47f751a67"
+                    "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.2.30/SDL3-3.2.30.tar.gz",
+                    "sha256": "4c3b09330d866dc52eb65b66259a6684ad387252ca8c57901b3a2b534eb42e3d"
                 }
             ]
         },
@@ -97,8 +97,8 @@
                 },
                 {
                     "type": "file",
-                    "url": "https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz",
-                    "sha256": "7f607a00dd0d28a729d5a4811205812eef01cf6ef6155025febb6f36a9062d52",
+                    "url": "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz",
+                    "sha256": "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da",
                     "dest-filename": "ffmpeg-source.tar"
                 }
             ]

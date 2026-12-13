@@ -1947,7 +1947,7 @@ pub(crate) fn validated_native_hdr_display(display: &Value) -> Option<NativeHdrD
         for (coordinate, key) in coordinates.iter_mut().zip(HDR_CHROMATICITY_KEYS) {
             *coordinate = display.get(key)?.as_f64()?;
         }
-        if coordinates.chunks_exact(2).any(|xy| {
+        if coordinates.as_chunks::<2>().0.iter().any(|xy| {
             !xy[0].is_finite()
                 || !xy[1].is_finite()
                 || !(0.0..=1.0).contains(&xy[0])

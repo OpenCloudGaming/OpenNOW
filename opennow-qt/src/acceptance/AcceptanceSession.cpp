@@ -46,7 +46,9 @@ AcceptanceSession::AcceptanceSession(QGuiApplication &application,
                              const auto evicted = m_engine.rootContext()->contextProperty(u"ArtworkEvictionUrls"_s)
                                  .toMap().value(u"cached"_s).toString();
                              const bool expectedEviction = m_smokeTest && m_arguments.contains(u"--smoke-store-paging"_s)
-                                 && !evicted.isEmpty() && warning.description().endsWith(u"Cannot open: "_s + evicted);
+                                 && !evicted.isEmpty()
+                                 && (warning.description().endsWith(u"Cannot open: "_s + evicted)
+                                     || warning.description().endsWith(u"Cannot open: "_s + QUrl(evicted).toString()));
                              if (!expectedEviction) m_qmlWarningOccurred = true;
                              const auto message = warning.toString().toUtf8();
                              std::fprintf(stderr, "%s\n", message.constData());

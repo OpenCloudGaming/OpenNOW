@@ -77,7 +77,6 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
         s_nativeRuntime->logRenderDiagnostic(QStringLiteral("gui-stall ms=%1 frame-generation=%2x")
             .arg(double(gap - 10'000'000) / 1e6, 0, 'f', 1).arg(m_frameGenerationFactor));
     });
-    m_guiStallProbe.start();
     m_senderFrameTimer.setSingleShot(true);
     m_senderFrameTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_senderFrameTimer, &QChronoTimer::timeout, this, [this] {
@@ -86,7 +85,8 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
     connect(this, &QQuickItem::visibleChanged, this, &StreamVideoItem::updateSwapGate,
             Qt::UniqueConnection);
     if (s_nativeRuntime) {
-        m_relativeMouse = m_usesMacPointerCapture ? m_macPointerLockEnabled
+        m_serverCursorComposited = s_nativeRuntime->serverCursorComposited();
+        m_relativeMouse = m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
                                                 : s_nativeRuntime->defaultRelativeMouse();
         m_decodedVideoSize = s_nativeRuntime->decodedDisplaySize();
         refreshVideoSize();
@@ -96,10 +96,10 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
             m_decodedVideoSize = size;
             refreshVideoSize();
         });
-        m_serverCursorComposited = s_nativeRuntime->serverCursorComposited();
         connect(s_nativeRuntime, &NativeStreamRuntime::cursorCaptureChanged, this,
                 [this](bool composited) {
             m_serverCursorComposited = composited;
+            if (m_usesMacPointerCapture) setRelativeMouse(macRelativeMouseForRemoteCursor());
             updateLocalCursor();
         });
         connect(s_nativeRuntime, &NativeStreamRuntime::cursorStateReset,
@@ -380,16 +380,28 @@ void StreamVideoItem::pushSwapGate()
 void StreamVideoItem::updateSwapGate()
 {
     const auto source = currentSwapGateSource();
-    if (source == m_swapGateSource) return;
-    m_swapGateSource = source;
-    if (!source.isEmpty()) m_senderFrameTimer.stop();
-    pushSwapGate();
+    if (source != m_swapGateSource) {
+        m_swapGateSource = source;
+        if (!source.isEmpty()) m_senderFrameTimer.stop();
+        pushSwapGate();
+    }
+    syncGuiStallProbe();
 }
 
 void StreamVideoItem::syncSwapGate()
 {
     m_swapGateSource = currentSwapGateSource();
+    syncGuiStallProbe();
     pushSwapGate();
+}
+
+void StreamVideoItem::syncGuiStallProbe()
+{
+    const bool active = window() && m_swapGateSource.isEmpty() && m_renderCallback && s_nativeRuntime;
+    if (active == m_guiStallProbe.isActive()) return;
+    m_guiStallLastNs = 0;
+    if (active) m_guiStallProbe.start();
+    else m_guiStallProbe.stop();
 }
 
 int StreamVideoItem::upscalingSharpness() const

@@ -34,7 +34,7 @@ permissions:
 
 env:
   QT_VERSION: 6.8.3
-  SDL_VERSION: release-3.2.20
+  SDL_VERSION: release-3.2.30
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -134,7 +134,7 @@ jobs:
       - name: Install native build dependencies
         shell: bash
         run: |
-          sudo apt-get update
+          sudo bash .github/scripts/update-ubuntu-apt.sh
           sudo apt-get install -y clang libclang-dev libasound2-dev libdbus-1-dev libdrm-dev libpulse-dev libsecret-1-dev \
             libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-good1.0-0 libva-dev libvulkan-dev libx11-dev \
             libwayland-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev \
@@ -191,7 +191,6 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          EXTRA_PLATFORM_PLUGINS: libqoffscreen.so;libqwayland-egl.so;libqwayland-generic.so
           EXTRA_QT_MODULES: waylandcompositor
           LINUXDEPLOY_ARCH: ${{ matrix.linuxdeploy_arch }}
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
@@ -230,6 +229,12 @@ jobs:
           export LDAI_UPDATE_INFORMATION
           LDAI_UPDATE_INFORMATION=$(python3 opennow-qt/packaging/appimage_updates.py information \
             --channel stable --arch "$PACKAGE_ARCH")
+          qt_plugins=$("$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS)
+          platform_plugins_file="$RUNNER_TEMP/opennow-platform-plugins.txt"
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLATFORM_PLUGINS_FILE=$platform_plugins_file" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
+          export EXTRA_PLATFORM_PLUGINS
+          EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
           QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
           LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
           OUTPUT="OpenNOW-Qt-${{ inputs.version }}-Linux-${{ matrix.arch }}.AppImage" \
@@ -244,10 +249,8 @@ jobs:
               --exclude-library libgio-2.0.so.0 \
               --exclude-library libgmodule-2.0.so.0 \
               --plugin qt --output appimage
-          test -f build/AppDir/usr/plugins/platforms/libqoffscreen.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-egl.so
-          test -f build/AppDir/usr/plugins/platforms/libqwayland-generic.so
-          test -f build/AppDir/usr/plugins/wayland-shell-integration/libxdg-shell.so
+          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
+            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
           LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
             python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib --appdir build/AppDir
           python3 opennow-qt/packaging/appimage_updates.py verify \
@@ -554,7 +557,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
           - arch: x64
@@ -567,6 +570,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
       OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
+      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
+      OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -600,6 +605,7 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
+        if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
           key: qt-ci-macos-${{ matrix.arch }}
@@ -633,7 +639,8 @@ jobs:
         run: |
           cmake -S opennow-qt -B build/opennow-qt-release \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
@@ -796,6 +803,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: preflight
+    if: inputs.version != '1.0.7'
     strategy:
       fail-fast: false
       matrix:
@@ -811,6 +819,12 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: qt-update-signing
     needs: [preflight, linux, windows, macos, flatpak]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success' &&
+      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
+       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -840,7 +854,9 @@ jobs:
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            fi
             printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
             printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
@@ -850,7 +866,7 @@ jobs:
           [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]
           assets=$(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
             -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
-          [[ "$assets" -eq 16 ]]
+          [[ "$assets" -eq $(printf '%s\n' "$expected" | wc -l) ]]
 
           signing_dir=$(mktemp -d "$RUNNER_TEMP/opennow-update-signing.XXXXXX")
           trap 'rm -rf "$signing_dir"' EXIT

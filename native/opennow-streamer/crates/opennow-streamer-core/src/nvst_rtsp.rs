@@ -1519,6 +1519,7 @@ fn prepare_on_endpoint(
 
 fn ensure_tls_crypto_provider() -> Result<(), NvstRtspError> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated, reason = "Keep the existing ring provider")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -1562,6 +1563,8 @@ fn advertised_bitrate_kbps(settings: &Value) -> u64 {
 }
 
 fn omit_server_announce_attributes(announce: &str, describe: &str) -> String {
+    // Keys returned by `negotiation::forward_server_features` stay out of this
+    // list: their value always equals the signed offer and would be dropped.
     const SERVER_NEGOTIATED: &[&str] = &[
         "video[0].updateSplitEncodeStateDynamically",
         "video[0].enableRtpNack",
@@ -3501,7 +3504,7 @@ mod tests {
         for server_value in ["0", "23"] {
             let server_bitrate = if server_value == "0" { 100_000 } else { 50_000 };
             let describe = format!(
-                "v=0\r\na=x-nv-video[0].framePacing.mode:2\r\na=x-nv-vqos[0].fec.repairMinPercent:5\r\na=x-nv-vqos[0].grc.enable:{server_value}\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:{server_bitrate}\r\na=x-nv-video[0].maxCodecLevel:61\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-video[0].packetSize:1408\r\n;;v=0\r\na=x-nv-video[0].framePacing.feedbackMode:0\r\na=x-nv-packetPacing.maxDelayUs:1000\r\na=x-nv-packetPacing.minNumPacketsPerGroup:0\r\n||v=0\r\na=x-nv-vqos[0].fec.enable:0\r\n"
+                "v=0\r\na=x-nv-video[0].framePacing.mode:2\r\na=x-nv-vqos[0].fec.repairMinPercent:5\r\na=x-nv-vqos[0].grc.enable:{server_value}\r\na=x-nv-vqos[0].dfc.minQpHeadroom:20\r\na=x-nv-vqos[0].bw.maximumBitrateKbps:{server_bitrate}\r\na=x-nv-video[0].maxCodecLevel:61\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-video[0].packetSize:1408\r\n;;v=0\r\na=x-nv-video[0].framePacing.feedbackMode:0\r\na=x-nv-packetPacing.maxDelayUs:1000\r\na=x-nv-packetPacing.minNumPacketsPerGroup:0\r\n||v=0\r\na=x-nv-vqos[0].fec.enable:0\r\n"
             );
             assert_eq!(
                 sdp_attribute(&describe, "video[0].framePacing.feedbackMode"),
@@ -3552,6 +3555,9 @@ mod tests {
                 ("general.iceUserNameFragmentV2", "abcd"),
                 ("general.rtcMicOnNativeBundle", "1"),
                 ("mic.micSsrcConfig.senderSsrc", "1"),
+                // AV1 QP settings are sent even when DESCRIBE offers the same value.
+                ("vqos[0].drc.upperQpThreshold", "200"),
+                ("vqos[0].dfc.minQpHeadroom", "20"),
             ] {
                 assert_eq!(sdp_attribute(&announce, field).as_deref(), Some(value));
             }
@@ -3568,6 +3574,53 @@ mod tests {
                     "{server_owned}"
                 );
             }
+        }
+        // The server's own signed `;;` split-encode value is returned
+        // (`negotiation::forward_server_features`), and nothing else changes: a
+        // main-section-only offer stays absent, the `||` value is never used, and
+        // the other server-owned keys stay absent even when signed beside it.
+        // Adding the key to `SERVER_NEGOTIATED` would drop the returned value,
+        // because it always equals the offer, and fail this check.
+        let split = "video[0].videoSplitEncodeStripsPerFrame";
+        let upstream = format!("||v=0\r\na=x-nv-{split}:2\r\n");
+        let main_only = format!("v=0\r\na=x-nv-{split}:64\r\n{upstream}");
+        let signed = format!(
+            "v=0\r\na=x-nv-{split}:1\r\n;;v=0\r\no=NvStreamer 1 14 IN IPv4 host\r\nk=HMAC:00\r\na=x-nv-{split}:64\r\na=x-nv-video[0].adaptiveQuantization.spatialAQStrength:1\r\na=x-nv-vqos[0].grc.enable:1\r\na=x-nv-aqos.redundancyLevel:3\r\na=x-nv-general.enetControlChannel.mtuSize:1200\r\n{upstream}"
+        );
+        for (describe, returned) in [(main_only, None), (signed, Some("64"))] {
+            let effective = negotiated_announce(&sdp, &describe, &mut json!({})).unwrap();
+            let announce = omit_server_announce_attributes(&effective, &describe);
+            assert_eq!(
+                sdp_attribute(&announce, split).as_deref(),
+                returned,
+                "{describe}"
+            );
+            assert_eq!(
+                announce.matches(split).count(),
+                usize::from(returned.is_some())
+            );
+            if let Some(value) = returned {
+                assert!(
+                    announce
+                        .find(&format!("a=x-nv-{split}:{value}\r\n"))
+                        .unwrap()
+                        < announce.find("\r\nt=0 0\r\n").unwrap(),
+                    "returned as a session-level attribute"
+                );
+            }
+            for server_owned in [
+                "video[0].adaptiveQuantization.spatialAQStrength",
+                "vqos[0].grc.enable",
+                "aqos.redundancyLevel",
+                "general.enetControlChannel.mtuSize",
+            ] {
+                assert_eq!(
+                    sdp_attribute(&announce, server_owned),
+                    None,
+                    "{server_owned}"
+                );
+            }
+            assert!(!announce.contains("HMAC") && !announce.contains("NvStreamer"));
         }
         for invalid_cap in ["0", "not-a-number"] {
             let describe = format!("a=x-nv-vqos[0].bw.maximumBitrateKbps:{invalid_cap}\r\n");

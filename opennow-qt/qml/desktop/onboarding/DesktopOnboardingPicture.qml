@@ -187,9 +187,8 @@ Column {
                 sourceComponent: Column {
                     SettingRow {
                         id: hdrRow
-                        readonly property string status: !root.store.tenBitAllowedByMembership() ? qsTr("HDR10 requires a Performance or Ultimate membership.")
-                            : HdrOutput.supported && !root.store.hdrDecoderAvailable()
-                            ? qsTr("HDR requires a supported 10-bit H.265 or AV1 hardware decoder.") : HdrOutput.status
+                        readonly property string status: root.store.settingsOwnerState.hdrCapabilityDescription(
+                            HdrOutput.supported, HdrOutput.status)
                         width: parent.width; title: qsTr("HDR"); glyph: "sun"
                         description: !HdrOutput.supported ? qsTr("HDR is unavailable on this display.") : status
                         HoverHandler { id: hdrHover; parent: hdrRow }

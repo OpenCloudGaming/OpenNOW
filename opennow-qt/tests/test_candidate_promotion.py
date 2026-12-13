@@ -34,6 +34,8 @@ class CandidateProvenanceTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
 class CandidatePromotionTest(unittest.TestCase):
+    version = "1.2.3"
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -42,11 +44,13 @@ class CandidatePromotionTest(unittest.TestCase):
         self.destination = self.root / "release"
         packages = self.source / "packages"
         packages.mkdir(parents=True)
-        self.version, self.commit = "1.2.3", "a" * 40
+        self.commit = "a" * 40
         names = expected_packages(self.version, self.commit, "stable") | {
             f"OpenNOW-Qt-{self.version}-Darwin-{arch}.{extension}"
             for arch in ("x64", "arm64") for extension in ("dmg", "zip")
         }
+        if self.version == "1.0.7":
+            names = {name for name in names if not name.endswith(".flatpak")}
         for name in names:
             (packages / name).write_bytes(name.encode())
         (packages / "SHA256SUMS").write_text("".join(
@@ -233,6 +237,38 @@ class CandidatePromotionTest(unittest.TestCase):
         duplicate.unlink()
         duplicate.symlink_to(asset)
         with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.promote()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
+class NativeOnlyCandidatePromotionTest(unittest.TestCase):
+    version = "1.0.7"
+    setUp = CandidatePromotionTest.setUp
+    promote = CandidatePromotionTest.promote
+    rehash = CandidatePromotionTest.rehash
+
+    def test_promotes_v107_without_flatpak_and_preserves_every_native_signature(self):
+        self.promote()
+        info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
+        self.assertEqual(len(info["assets"]), 13)
+        self.assertEqual(len(list(self.destination.iterdir())), 28)
+        self.assertFalse(any(".flatpak" in path.name for path in self.destination.iterdir()))
+        self.assertEqual(len(list(self.source.rglob("*.manifest.json"))), 14)
+        verify_manifests(self.destination, self.version, info["assets"], self.public)
+
+    def test_v107_rejects_unexpected_flatpak_asset_or_manifest(self):
+        for suffix in (".flatpak", ".flatpak.manifest.json"):
+            with self.subTest(suffix=suffix):
+                path = self.source / "packages" / f"OpenNOW-Qt-{self.version}-Linux-x64{suffix}"
+                path.write_bytes(b"not part of v1.0.7")
+                self.rehash()
+                with self.assertRaisesRegex(ValueError, "Unexpected"):
+                    self.promote()
+                path.unlink()
+
+    def test_v107_rejects_missing_native_manifest(self):
+        next(self.source.rglob("*-setup.exe.manifest.json")).unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
             self.promote()
 
 

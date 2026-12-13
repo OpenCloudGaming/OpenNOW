@@ -24,7 +24,7 @@ class FFmpegBuildContractTest(unittest.TestCase):
         harness = cls.scratch / "source_policy.rs"
         harness.write_text(
             "use std::{env, fs, io, path::{Path, PathBuf}, process::Command};\n"
-            + source[source.index("fn version()"):source.index("fn switch(")]
+            + source[source.index("const FFMPEG_RELEASE"):source.index("fn switch(")]
             + '\nfn validate(source_dir: PathBuf) -> io::Result<()> {\n'
             + source[validation_start:source.index("    // run make", validation_start)]
             + 'Ok(())\n}\n'
@@ -44,12 +44,11 @@ class FFmpegBuildContractTest(unittest.TestCase):
         return subprocess.run(
             [str(self.policy)], capture_output=True, text=True,
             env={**os.environ, "CARGO_CFG_TARGET_OS": target_os,
-                 "CARGO_CFG_TARGET_ARCH": arch, "CARGO_PKG_VERSION_MAJOR": "9",
-                 "CARGO_PKG_VERSION_MINOR": "0", "OUT_DIR": str(self.scratch),
+                 "CARGO_CFG_TARGET_ARCH": arch, "OUT_DIR": str(self.scratch),
                  "CARGO_MANIFEST_DIR": str(CRATE), **extra},
         )
 
-    def test_source_and_install_are_pinned_only_for_linux_arm64(self):
+    def test_source_and_install_pin_every_target_and_key_arm64_by_patchset(self):
         for target_os, arch in (("linux", "aarch64"), ("linux", "x86_64"),
                                 ("linux", "arm"), ("macos", "aarch64"),
                                 ("windows", "aarch64"), ("android", "aarch64")):
@@ -60,12 +59,13 @@ class FFmpegBuildContractTest(unittest.TestCase):
                 request = target_os == "linux" and arch == "aarch64"
                 self.assertEqual(selected, str(request).lower())
                 if request:
-                    patchset = Path(install).name.removeprefix("dist-")
+                    self.assertTrue(Path(install).name.startswith("dist-9.0.3-"))
+                    patchset = Path(install).name.removeprefix("dist-9.0.3-")
                     self.assertRegex(patchset, r"^v4l2-request-[0-9a-f]{16}$")
-                    self.assertEqual(Path(source).name, f"ffmpeg-9.0-{patchset}")
+                    self.assertEqual(Path(source).name, f"ffmpeg-9.0.3-{patchset}")
                 else:
-                    self.assertEqual(Path(source).name, "ffmpeg-9.0")
-                    self.assertEqual(Path(install).name, "dist")
+                    self.assertEqual(Path(source).name, "ffmpeg-9.0.3")
+                    self.assertEqual(Path(install).name, "dist-9.0.3")
 
     def test_patchset_name_changes_with_patch_contents(self):
         def install_name(crate):
@@ -85,12 +85,12 @@ class FFmpegBuildContractTest(unittest.TestCase):
     def test_offline_archive_extracts_into_private_output_and_replaces_stale_sources(self):
         archive = self.scratch / "ffmpeg.tar.xz"
         with tarfile.open(archive, "w:xz") as output:
-            entry = tarfile.TarInfo("ffmpeg-9.0/configure")
+            entry = tarfile.TarInfo("ffmpeg-9.0.3/configure")
             data = b"#!/bin/sh\nexit 0\n"
             entry.size = len(data)
             entry.mode = 0o755
             output.addfile(entry, io.BytesIO(data))
-        source = self.scratch / "ffmpeg-9.0"
+        source = self.scratch / "ffmpeg-9.0.3"
         source.mkdir(exist_ok=True)
         (source / "stale").write_text("old source")
         result = self.policy_run("linux", "x86_64", TEST_FETCH="1", OPENNOW_FFMPEG_ARCHIVE=str(archive))
@@ -112,7 +112,7 @@ class FFmpegBuildContractTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("offline FFmpeg source extraction failed", result.stderr)
 
-    def test_arm64_fetch_clones_the_release_tag_then_applies_every_patch_in_order(self):
+    def test_fetch_clones_the_exact_release_and_applies_patches_only_on_linux_arm64(self):
         fake_bin = self.scratch / "bin"
         fake_bin.mkdir(exist_ok=True)
         git = fake_bin / "git"
@@ -127,17 +127,18 @@ class FFmpegBuildContractTest(unittest.TestCase):
             tool.chmod(0o755)
         names = sorted(path.name for path in (CRATE / "patches/v4l2-request").glob("*.patch"))
         self.assertGreaterEqual(len(names), 3)
-        for clone_status, patch_status in ((0, 0), (1, 0), (0, 1)):
-            with self.subTest(clone_status=clone_status, patch_status=patch_status):
-                log = self.scratch / f"tools-{clone_status}-{patch_status}.log"
+        for arch, clone_status, patch_status in (("aarch64", 0, 0), ("aarch64", 1, 0),
+                                                 ("aarch64", 0, 1), ("x86_64", 0, 0)):
+            with self.subTest(arch=arch, clone_status=clone_status, patch_status=patch_status):
+                log = self.scratch / f"tools-{arch}-{clone_status}-{patch_status}.log"
                 result = self.policy_run(
-                    "linux", "aarch64", PATH=f"{fake_bin}:{os.environ['PATH']}",
+                    "linux", arch, PATH=f"{fake_bin}:{os.environ['PATH']}",
                     TOOL_LOG=str(log), CLONE_STATUS=str(clone_status),
                     PATCH_STATUS=str(patch_status), TEST_FETCH="1",
                 )
                 commands = log.read_text().splitlines()
                 self.assertTrue(commands[0].startswith(
-                    "git clone --depth=1 -b n9.0 https://github.com/FFmpeg/FFmpeg "))
+                    "git clone --depth=1 -b n9.0.3 https://github.com/FFmpeg/FFmpeg "))
                 if clone_status:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(len(commands), 1)
@@ -146,13 +147,14 @@ class FFmpegBuildContractTest(unittest.TestCase):
                     self.assertEqual(commands[1:], [f"patch {names[0]}"])
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(commands[1:], [f"patch {name}" for name in names])
+                    self.assertEqual(commands[1:], [f"patch {name}" for name in names]
+                                     if arch == "aarch64" else [])
 
     def test_arm64_offline_archive_is_patched_without_fuzz(self):
         archive = self.scratch / "ffmpeg-arm.tar.xz"
         with tarfile.open(archive, "w:xz") as output:
-            for name, data in (("ffmpeg-9.0/configure", b"#!/bin/sh\nexit 0\n"),
-                               ("ffmpeg-9.0/marker", b"before\n")):
+            for name, data in (("ffmpeg-9.0.3/configure", b"#!/bin/sh\nexit 0\n"),
+                               ("ffmpeg-9.0.3/marker", b"before\n")):
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
                 entry.mode = 0o755

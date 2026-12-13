@@ -796,7 +796,15 @@ reuse that discovery to stop a seat.
 CloudMatch instead of treating the first empty regional response as authoritative.
 Discovery deduplicates session IDs and uses at most four concurrent requests, a
 three-second per-request timeout, a 12-second total budget (including region
-discovery), and at most 32 regional endpoints. If no sessions were found but a
+discovery), and at most 32 regional endpoints. When reconciling a seat, listing
+with a `sessionId` hint, or following a known CloudMatch conflict, discovery
+retries transiently failed requests once while the sought seat has not been found
+and no region has rejected the credentials. This includes region discovery and
+HTTP 408, 425, 429, 500, 502, 503, or 504 (as in session polling), as well as
+transport failures. Retries use a 1.5-second timeout and start 750 ms later, or
+immediately if all requests being retried timed out. They run only when more than
+the delay plus 1.5 seconds remain in the original budget. An ordinary new-launch
+or background sweep does not use this retry. If no sessions were found but a
 region failed, returned invalid data, or could not be checked within these bounds,
 the request fails with `session_discovery_failed` rather than returning an empty
 list. HTTP 401 remains `http_unauthorized` after at most one safe-read renewal;
@@ -1045,11 +1053,11 @@ failures and other transport/API failures remain typed RPC errors.
 
 Qt polls every 1.5 seconds with only one request outstanding, bounded by 60 polls
 and a 90-second deadline checked between requests. Native connection recovery first
-stops the old media transport, discovers the same session ID through
-`session.remote.list`, then claims/polls it and calls `streamer.prepare` for fresh
-connection context. It never creates a replacement cloud game or claims a different
-session. During recovery, `session.remote.list` accepts the active `sessionId` so the
-core can use its remembered regional service rather than the native server IP.
+stops the old media transport, refreshes its active session through `session.poll`,
+then claims and polls the same seat before calling `streamer.prepare` for fresh
+connection context. The recovery claim passes `signalingReconnect: true`. The core
+keeps this flag through polling for the owned WebRTC seat, and the next signaling
+connection sends `reconnect=1`. Fresh launches use the ordinary signaling handshake.
 Failed recovery attempts back off up to eight seconds and stop after eight
 attempts; only a presented first frame resets this budget. Ending the session cancels
 recovery. A native stop stalled for 30 seconds reports an error without launching

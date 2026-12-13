@@ -111,10 +111,10 @@ impl StoreIndex {
         }
         let mut stores = strings(&game["availableStores"]);
         for variant in game["variants"].as_array().into_iter().flatten() {
-            if let Some(store) = variant["store"].as_str() {
-                if !stores.iter().any(|s| s == store) {
-                    stores.push(store.into());
-                }
+            if let Some(store) = variant["store"].as_str()
+                && !stores.iter().any(|s| s == store)
+            {
+                stores.push(store.into());
             }
         }
         self.identities.insert(id.into(), self.entries.len());

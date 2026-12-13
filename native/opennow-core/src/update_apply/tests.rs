@@ -18,6 +18,20 @@ fn linux_update_preparation_rejects_cross_format_replacement() {
     assert!(validate_linux_install_kind(InstallKind::WindowsMsi, None).is_err());
 }
 
+#[cfg(target_os = "freebsd")]
+#[test]
+fn freebsd_packages_are_updated_through_pkg() {
+    assert!(external_update_message().is_some());
+    assert!(compatible_package_extension().is_err());
+    assert!(
+        detect_install_kind(
+            Path::new("/usr/local/bin/opennow-qt"),
+            Path::new("OpenNOW-Qt-1.0.0-FreeBSD-x64.txz"),
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn windows_zip_is_selected_until_the_install_is_msi_registered() {
     assert_eq!(windows_update_package_extension(false).unwrap(), "zip");
@@ -28,6 +42,7 @@ fn windows_zip_is_selected_until_the_install_is_msi_registered() {
     assert!(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE.contains("setup.exe"));
 }
 
+#[cfg(not(target_os = "freebsd"))]
 #[test]
 fn msi_registered_install_never_reaches_msiexec() {
     let directory = TempDir::new().unwrap();
@@ -225,6 +240,27 @@ fn zip_file(path: &Path, entries: &[(&str, &[u8])]) {
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
+}
+
+#[test]
+fn archive_extracts_deflated_package_entries() {
+    let dir = TempDir::new().unwrap();
+    let package = dir.path().join("update.zip");
+    let bytes = b"candidate executable".repeat(1024);
+    let mut writer = zip::ZipWriter::new(File::create(&package).unwrap());
+    writer
+        .start_file(
+            "bin/app",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.finish().unwrap();
+
+    let destination = dir.path().join("extracted");
+    archive::extract_zip(&package, &destination, false).unwrap();
+    assert_eq!(fs::read(destination.join("bin/app")).unwrap(), bytes);
 }
 
 #[test]
@@ -689,21 +725,19 @@ fn portable_directory_replacement_requires_ack_and_preserves_settings() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application,
-                        },
-                    )
-                    .unwrap();
-                    break;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application,
+                    },
+                )
+                .unwrap();
+                break;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
@@ -744,21 +778,19 @@ fn acknowledged_application_remains_running_after_owner_drop() {
         loop {
             if let Some(outcome) =
                 read_outcome(&acknowledgement_directory.join("outcome.json")).unwrap()
-            {
-                if let (OutcomeStatus::AwaitingStartup, Some(application)) =
+                && let (OutcomeStatus::AwaitingStartup, Some(application)) =
                     (outcome.status, outcome.restarted_process)
-                {
-                    atomic_json(
-                        &acknowledgement_directory.join("ack.json"),
-                        &Acknowledgement {
-                            nonce,
-                            version,
-                            application: application.clone(),
-                        },
-                    )
-                    .unwrap();
-                    return application;
-                }
+            {
+                atomic_json(
+                    &acknowledgement_directory.join("ack.json"),
+                    &Acknowledgement {
+                        nonce,
+                        version,
+                        application: application.clone(),
+                    },
+                )
+                .unwrap();
+                return application;
             }
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
@@ -801,6 +833,7 @@ fn interrupted_replacement_recovers_without_the_target_existing() {
     );
 }
 
+#[cfg(not(target_os = "freebsd"))]
 #[test]
 fn repeated_helper_invocation_preserves_cleaned_up_terminal_outcomes() {
     for status in [OutcomeStatus::Completed, OutcomeStatus::RolledBack] {

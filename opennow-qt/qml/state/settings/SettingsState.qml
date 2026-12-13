@@ -472,7 +472,7 @@ QtObject {
         settingsReadProtected = protectedKeys
     }
 
-    function codecNamesFromCapabilities(capabilities, hdrOnly) {
+    function codecNamesFromCapabilities(capabilities, requirement) {
         const result = []
         const backends = capabilities && capabilities.videoBackends
             ? capabilities.videoBackends : []
@@ -489,11 +489,16 @@ QtObject {
             for (let codecIndex = 0; codecIndex < codecs.length; ++codecIndex) {
                 const codec = codecs[codecIndex]
                 const name = String(codec.codec || "").toLowerCase()
-                if (hdrOnly && (["h265", "av1"].indexOf(name) < 0
-                        || (codec.hdrSupported !== undefined && codec.hdrSupported !== true)
-                        || (Array.isArray(codec.colorQualities)
-                            ? codec.colorQualities.indexOf("10bit_420") < 0 : codec.hdrSupported !== true)))
-                    continue
+                if (requirement) {
+                    if (["h265", "av1"].indexOf(name) < 0) continue
+                    const hasFormats = Array.isArray(codec.colorQualities)
+                    const hasTenBit = hasFormats && codec.colorQualities.indexOf("10bit_420") >= 0
+                    if (requirement === "hdr" && ((hasFormats ? !hasTenBit : codec.hdrSupported !== true)
+                            || (codec.hdrSupported !== undefined && codec.hdrSupported !== true)))
+                        continue
+                    if (requirement === "hdr-output-rejected" && (!hasTenBit || codec.hdrSupported !== false))
+                        continue
+                }
                 if (codec.available && ["h264", "h265", "av1"].indexOf(name) >= 0
                         && result.indexOf(name) < 0)
                     result.push(name)
@@ -543,7 +548,17 @@ QtObject {
 
     function hdrDecoderAvailable() {
         return nativeRuntimeReady && settings.decoderPreference !== "software"
-            && codecNamesFromCapabilities(nativeRuntimeCapabilities, true).length > 0
+            && codecNamesFromCapabilities(nativeRuntimeCapabilities, "hdr").length > 0
+    }
+
+    function hdrCapabilityDescription(outputSupported, outputStatus) {
+        if (!tenBitAllowedByMembership())
+            return qsTr("HDR10 requires a Performance or Ultimate membership.")
+        if (!outputSupported || hdrDecoderAvailable()) return outputStatus
+        if (nativeRuntimeReady && !softwareDecodeRequested
+                && codecNamesFromCapabilities(nativeRuntimeCapabilities, "hdr-output-rejected").length > 0)
+            return qsTr("HDR output is unavailable on this video backend. 10-bit SDR is supported.")
+        return qsTr("HDR requires a supported 10-bit H.265 or AV1 hardware decoder.")
     }
 
     // ---- Frame generation: levels, target FPS, display refresh and capability profiles ----

@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import OpenNOW
 
-// Quick path from the status-bar chip: what changed and the one next action.
+// Quick path from the header chip: what changed and the one next action.
 // Settings › Updates is the single home for channel, preferences and full notes.
 Popup {
     id: root

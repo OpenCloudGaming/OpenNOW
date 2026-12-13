@@ -8,6 +8,7 @@
 #include <QQuickWindow>
 #include <QQuickGraphicsConfiguration>
 #include <QGuiApplication>
+#include <QSignalSpy>
 #include <QTest>
 #include <QVector3D>
 #include <qfloat16.h>
@@ -227,7 +228,10 @@ private slots:
         window.showNormal();
         window.resize(128, 96);
         verifySdr();
-        QTest::qWait(1600);
+        QTest::qWait(250);
+        QSignalSpy idleSwaps(&window, &QQuickWindow::frameSwapped);
+        QTest::qWait(1800);
+        QCOMPARE(idleSwaps.count(), 0);
         verifySdr();
 #else
         QSKIP("Linux-only HDR output policy");

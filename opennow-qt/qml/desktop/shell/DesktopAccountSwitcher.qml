@@ -31,10 +31,22 @@ FocusScope {
     readonly property string activeTier: ShellStore.subscription && ShellStore.subscription.membershipTier
         ? String(ShellStore.subscription.membershipTier).toUpperCase()
         : String(activeUser && activeUser.membershipTier || "").toUpperCase()
-    readonly property int columns: 5
     signal closeRequested()
-    onCurrentIndexChanged: if (opened && currentIndex >= 0 && currentIndex < tileCount)
-        switcherTiles.reveal(currentIndex)
+    onCurrentIndexChanged: {
+        if (!opened)
+            return
+        if (currentIndex < tileCount)
+            switcherTiles.reveal(currentIndex)
+        const target = currentIndex < tileCount ? switcherTiles : accountActions.itemAt(currentIndex - tileCount)
+        if (target) {
+            const top = target.mapToItem(content, 0, 0).y
+            if (top < panelScroll.contentY)
+                panelScroll.contentY = top
+            else if (top + target.height > panelScroll.contentY + panelScroll.height)
+                panelScroll.contentY = Math.min(Math.max(0, panelScroll.contentHeight - panelScroll.height),
+                    top + target.height - panelScroll.height)
+        }
+    }
 
     visible: reveal.present
     enabled: opened
@@ -83,11 +95,10 @@ FocusScope {
             if (inTiles && currentIndex < tileCount - 1) currentIndex++
             break
         case Qt.Key_Up:
-            if (!inTiles) currentIndex = currentIndex === tileCount ? Math.min(tileCount - 1, Math.floor((tileCount - 1) / columns) * columns) : currentIndex - 1
-            else if (currentIndex >= columns) currentIndex -= columns
+            if (!inTiles) currentIndex = currentIndex === tileCount ? 0 : currentIndex - 1
             break
         case Qt.Key_Down:
-            if (inTiles) currentIndex = currentIndex + columns < tileCount ? currentIndex + columns : tileCount
+            if (inTiles) currentIndex = tileCount
             else if (currentIndex < itemCount - 1) currentIndex++
             break
         case Qt.Key_Tab:
@@ -123,11 +134,11 @@ FocusScope {
         objectName: "accountSwitcherCard"
         x: DesktopTokens.railCollapsedWidth + root.u(12)
         y: Math.max(root.u(8), root.height - height - root.u(20))
-        width: root.u(420)
+        width: Math.max(0, Math.min(root.u(374), root.width - x - root.u(12)))
         height: Math.min(content.implicitHeight, Math.max(root.u(160), root.height - root.u(16)))
         clip: true
         radius: root.u(16)
-        color: Theme.lightMode ? "#FAFFFFFF" : "#F512161F"
+        color: DesktopTokens.panel
         border.width: 1
         border.color: DesktopTokens.seam
         opacity: reveal.progress
@@ -135,15 +146,26 @@ FocusScope {
 
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: wheel => wheel.accepted = true }
 
+        Flickable {
+            id: panelScroll
+            anchors.fill: parent
+            contentWidth: width
+            contentHeight: content.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            ScrollBar.vertical: ScrollBar {}
+        }
+
         Column {
             id: content
-            width: parent.width
+            parent: panelScroll.contentItem
+            width: panelScroll.width
 
             Row {
                 x: root.u(16)
                 width: parent.width - root.u(32)
-                topPadding: root.u(16)
-                bottomPadding: root.u(16)
+                topPadding: root.u(14)
+                bottomPadding: root.u(14)
                 spacing: root.u(14)
                 DesktopAccountTile {
                     anchors.verticalCenter: parent.verticalCenter
@@ -215,9 +237,9 @@ FocusScope {
             Column {
                 x: root.u(16)
                 width: parent.width - root.u(32)
-                topPadding: root.u(16)
-                bottomPadding: root.u(14)
-                spacing: root.u(14)
+                topPadding: root.u(12)
+                bottomPadding: root.u(12)
+                spacing: root.u(10)
                 Text {
                     text: qsTr("SWITCH TO")
                     color: DesktopTokens.textMuted
@@ -232,48 +254,54 @@ FocusScope {
                     width: parent.width
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
-                    contentWidth: width
-                    contentHeight: switcherTileFlow.implicitHeight
-                    interactive: contentHeight > height + 1
-                    height: Math.min(switcherTileFlow.implicitHeight,
-                        Math.max(root.u(86), root.height - root.u(348)))
+                    flickableDirection: Flickable.HorizontalFlick
+                    contentWidth: switcherTileRow.implicitWidth + root.u(16)
+                    contentHeight: height
+                    interactive: contentWidth > width
+                    height: switcherTileRow.implicitHeight + root.u(20)
+                    ScrollBar.horizontal: ScrollBar {
+                        policy: switcherTiles.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                    }
+
                     function reveal(index) {
                         const item = switcherTileRepeater.itemAt(index)
-                        if (!item || contentHeight <= height)
+                        if (!item || !interactive)
                             return
-                        const top = item.y
-                        const bottom = item.y + item.height
-                        if (top < contentY)
-                            contentY = top
-                        else if (bottom > contentY + height)
-                            contentY = Math.max(0, bottom - height)
+                        const left = item.x + switcherTileRow.x - root.u(8)
+                        const right = item.x + switcherTileRow.x + item.width + root.u(8)
+                        if (left < contentX)
+                            contentX = left
+                        else if (right > contentX + width)
+                            contentX = Math.min(contentWidth - width, right - width)
                     }
-                    Flow {
-                    id: switcherTileFlow
-                    width: parent.width
-                    spacing: root.u(2)
-                    Repeater {
-                        id: switcherTileRepeater
-                        model: root.tileCount
-                        DesktopAccountTile {
-                            required property int index
-                            objectName: index < root.others.length ? "accountSwitcherTile" + index : "accountSwitcherAddTile"
-                            readonly property var tileAccount: index < root.others.length ? root.others[index] : null
-                            width: root.u(76)
-                            account: tileAccount
-                            addTile: tileAccount === null
-                            unit: DesktopTokens.uiScale
-                            tileSize: 64
-                            compact: true
-                            current: index === root.currentIndex
-                            switching: ShellStore.accountSwitchRequestId !== "" && tileAccount !== null
-                                && String(tileAccount.userId) === ShellStore.accountSwitchTargetUserId
-                            onClicked: {
-                                root.currentIndex = index
-                                root.activate(index)
+
+                    Row {
+                        id: switcherTileRow
+                        x: root.u(8)
+                        y: root.u(8)
+                        spacing: root.u(4)
+                        Repeater {
+                            id: switcherTileRepeater
+                            model: root.tileCount
+                            DesktopAccountTile {
+                                required property int index
+                                objectName: index < root.others.length ? "accountSwitcherTile" + index : "accountSwitcherAddTile"
+                                readonly property var tileAccount: index < root.others.length ? root.others[index] : null
+                                width: root.u(76)
+                                account: tileAccount
+                                addTile: tileAccount === null
+                                unit: DesktopTokens.uiScale
+                                tileSize: 64
+                                compact: true
+                                current: index === root.currentIndex && AppController.inputMode !== "pointer"
+                                switching: ShellStore.accountSwitchRequestId !== "" && tileAccount !== null
+                                    && String(tileAccount.userId) === ShellStore.accountSwitchTargetUserId
+                                onClicked: {
+                                    root.currentIndex = index
+                                    root.activate(index)
+                                }
                             }
                         }
-                    }
                     }
                 }
                 Rectangle {
@@ -310,6 +338,7 @@ FocusScope {
                     }
                     Rectangle {
                         id: enterCap
+                        visible: enterText.text !== ""
                         anchors.right: parent.right
                         anchors.rightMargin: root.u(10)
                         anchors.verticalCenter: parent.verticalCenter
@@ -321,7 +350,7 @@ FocusScope {
                             id: enterText
                             anchors.centerIn: parent
                             text: root.currentOther && root.currentOther.needsSignIn ? qsTr("Sign in")
-                                : root.currentOther && root.currentOther.hasPin ? qsTr("PIN") : qsTr("Enter")
+                                : root.currentOther && root.currentOther.hasPin ? qsTr("PIN") : ""
                             color: DesktopTokens.text
                             font.family: DesktopTokens.monoFont
                             font.pixelSize: root.u(11)
@@ -350,15 +379,16 @@ FocusScope {
                 topPadding: root.u(6)
                 bottomPadding: root.u(6)
                 Repeater {
+                    id: accountActions
                     model: root.actions
                     AbstractButton {
                         id: actionButton
                         required property int index
                         required property var modelData
-                        readonly property bool current: root.currentIndex === root.tileCount + index
+                        readonly property bool current: root.currentIndex === root.tileCount + index && AppController.inputMode !== "pointer"
                         objectName: "accountSwitcherAction-" + modelData.key
                         width: parent.width
-                        height: root.u(40)
+                        height: root.u(36)
                         focusPolicy: Qt.NoFocus
                         hoverEnabled: true
                         text: modelData.label
@@ -390,18 +420,6 @@ FocusScope {
                         }
                     }
                 }
-            }
-
-            Rectangle { x: root.u(16); width: parent.width - root.u(32); height: 1; color: DesktopTokens.seamSoft }
-
-            Row {
-                x: root.u(16)
-                topPadding: root.u(12)
-                bottomPadding: root.u(14)
-                spacing: root.u(16)
-                DesktopKeyHint { keyText: "← →"; shortcut: "Left"; label: qsTr("Pick"); compact: true }
-                DesktopKeyHint { keyText: "Enter"; label: qsTr("Switch"); compact: true }
-                DesktopKeyHint { keyText: "Ctrl+Shift+A"; label: qsTr("Open anywhere"); compact: true }
             }
         }
     }

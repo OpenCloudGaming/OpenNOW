@@ -128,7 +128,10 @@ enum State {
     Connected,
 }
 
-const ENCODED_MEDIA_QUEUE_CAPACITY: usize = 8;
+/// A repaired gap releases every frame held behind it at once: up to 52 ms of video plus the
+/// repaired frame, 9 frames at 120 fps or 15 at 240, and more while gap waits run in series.
+/// A frame that does not fit is dropped and costs a keyframe.
+const ENCODED_MEDIA_QUEUE_CAPACITY: usize = 32;
 const NVST_RECOVERY_ATTEMPT_LIMIT: usize = 1;
 const NATIVE_INPUT_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const MAX_STREAM_FPS: u32 = 360;

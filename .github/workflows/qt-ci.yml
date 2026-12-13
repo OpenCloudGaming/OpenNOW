@@ -128,7 +128,7 @@ jobs:
             target-arch: x64
             parallel: "8"
           - label: macos-arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             qt-host: mac
             qt-arch: clang_64
             target-arch: arm64

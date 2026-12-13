@@ -84,7 +84,7 @@ add_dependencies(opennow-qt opennow-license-notices)
 
 option(NO_SOFT_RENDERING "Forbid software video decoding and graphics composition on Linux" OFF)
 if(NO_SOFT_RENDERING)
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
         message(FATAL_ERROR "NO_SOFT_RENDERING is supported only on Linux")
     endif()
     add_compile_definitions(NO_SOFT_RENDERING)
@@ -132,21 +132,29 @@ endif()
 # into every Qt configuration.
 set(OPENNOW_STREAMER_PROFILE "release")
 set(OPENNOW_STREAMER_CARGO_FEATURE_ARGS)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
     # Distributable Linux builds carry FFmpeg's H.264/HEVC/AV1 software
     # fallback and native H.264 VAAPI with host-provided GPU drivers. Every Qt
     # configuration now shares one cargo profile directory, so this feature has
     # to stay unconditional: gating it on Release would make each Debug/Release
     # switch rebuild the vendored FFmpeg instead of paying for it once.
-    list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
-        --features linux-ffmpeg-bundled,linux-vaapi)
+    if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        # FreeBSD packages link the system FFmpeg instead of building the vendored copy.
+        list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
+            --features linux-ffmpeg,linux-vaapi)
+    else()
+        list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS
+            --features linux-ffmpeg-bundled,linux-vaapi)
+    endif()
     if(NO_SOFT_RENDERING)
         list(APPEND OPENNOW_STREAMER_CARGO_FEATURE_ARGS --features hardware-only)
     endif()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(OPENNOW_VAAPI REQUIRED libva libva-drm libdrm)
-    if(OPENNOW_RUST_TARGET MATCHES "^aarch64-.*-linux-"
-        OR (NOT OPENNOW_RUST_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    # The V4L2 request decoder is Linux-only.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+        AND (OPENNOW_RUST_TARGET MATCHES "^aarch64-.*-linux-"
+            OR (NOT OPENNOW_RUST_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")))
         pkg_check_modules(OPENNOW_V4L2_REQUEST REQUIRED libdrm libudev)
     endif()
 endif()
@@ -264,12 +272,6 @@ set(OPENNOW_STREAMER_FFI_LINK_LIBRARY
 set(OPENNOW_STREAMER_FFI_ARTIFACTS
     "${OPENNOW_STREAMER_FFI_RUNTIME}" "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}")
 list(REMOVE_DUPLICATES OPENNOW_STREAMER_FFI_ARTIFACTS)
-set(OPENNOW_STREAMER_FFI_CARGO_COMMAND build)
-set(OPENNOW_STREAMER_FFI_RUSTC_ARGS)
-if(APPLE)
-    set(OPENNOW_STREAMER_FFI_CARGO_COMMAND rustc)
-    set(OPENNOW_STREAMER_FFI_RUSTC_ARGS -- -C rpath=yes)
-endif()
 file(GLOB_RECURSE OPENNOW_STREAMER_RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*/Cargo.toml")
@@ -277,7 +279,7 @@ add_custom_command(
     OUTPUT ${OPENNOW_STREAMER_FFI_ARTIFACTS}
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
             "CMAKE=${CMAKE_COMMAND}"
-            "${CARGO_EXECUTABLE}" ${OPENNOW_STREAMER_FFI_CARGO_COMMAND}
+            "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
             --target-dir "${OPENNOW_STREAMER_TARGET_DIR}"
             --package opennow-streamer-ffi
@@ -285,11 +287,12 @@ add_custom_command(
             ${OPENNOW_RUST_TARGET_ARGS}
             ${OPENNOW_STREAMER_CARGO_FEATURE_ARGS}
             --release
-            ${OPENNOW_STREAMER_FFI_RUSTC_ARGS}
     DEPENDS
         "${OPENNOW_STREAMER_FEATURE_STAMP}"
+        "${CMAKE_CURRENT_LIST_FILE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/build.rs"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/include/opennow_streamer_ffi.h"
         ${OPENNOW_STREAMER_RUST_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"

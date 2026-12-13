@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -6,6 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/configure-ubuntu-apt.sh"
+UPDATE = ROOT / ".github/scripts/update-ubuntu-apt.sh"
 
 
 class UbuntuAptTest(unittest.TestCase):
@@ -61,5 +63,19 @@ class UbuntuAptTest(unittest.TestCase):
     def test_ci_configures_sources_before_the_first_apt_update(self):
         action = (ROOT / ".github/actions/qt-unit-tests/action.yml").read_text()
         self.assertLess(action.index("sudo bash .github/scripts/configure-ubuntu-apt.sh"),
-                        action.index("sudo apt-get update"))
-        self.assertIn("sudo apt-get update --error-on=any", action)
+                        action.index("sudo bash .github/scripts/update-ubuntu-apt.sh"))
+        self.assertIn("sudo bash .github/scripts/update-ubuntu-apt.sh --error-on=any", action)
+
+    def test_ci_update_only_skips_optional_desktop_and_command_indexes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            apt_get = Path(directory) / "apt-get"
+            apt_get.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\n")
+            apt_get.chmod(0o755)
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]}
+            result = subprocess.run(["bash", str(UPDATE), "--error-on=any"],
+                                    env=env, check=True, text=True, capture_output=True)
+            self.assertEqual(result.stdout.splitlines(), [
+                "-o", "Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false",
+                "-o", "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+                "update", "--error-on=any",
+            ])
