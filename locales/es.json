@@ -3374,6 +3374,7 @@
     "downloadAmount": "%1 de %2 MB",
     "paletteDetail": "Comprueba actualizaciones, canales y notas de versión",
     "checking": "Comprobando actualizaciones",
-    "checkFailed": "No se pudo comprobar actualizaciones"
+    "checkFailed": "No se pudo comprobar actualizaciones",
+    "chipDownloading": "DESCARGANDO"
   }
 }
