@@ -62,9 +62,13 @@ internal fun BugReportsSettings(
     onLoadMore: () -> Unit,
     onVote: (String) -> Unit,
     onUploadLogs: (String) -> Unit,
+    requestedReportId: String? = null,
     yourReports: @Composable () -> Unit,
 ) {
-    var tab by rememberSaveable { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableStateOf(if (requestedReportId == null) 0 else 1) }
+    LaunchedEffect(requestedReportId) {
+        if (requestedReportId != null) tab = 1
+    }
     Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg)) {
         PrimaryTabRow(selectedTabIndex = tab, containerColor = SettingsPanel) {
             Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(stringResource(R.string.published_bugs_title)) })

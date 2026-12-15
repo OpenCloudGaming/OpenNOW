@@ -19,6 +19,7 @@ internal fun shouldWaitForQueueAdPlayback(adState: SessionAdState?): Boolean =
     isSessionAdsRequired(adState) && sessionAdItems(adState).isNotEmpty()
 
 internal fun canShowQueueBanner(state: OpenNowUiState): Boolean {
+    if (state.adPolicy?.queue != true) return false
     val session = state.streamSession ?: return false
     if (state.streamStatus != "queue" || state.streamLaunchMinimized || state.androidPictureInPictureActive ||
         state.androidTvProfile || (!BuildConfig.DEBUG && state.settings.demoMode) || isTerminalSessionStatus(session.status)

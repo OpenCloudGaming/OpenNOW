@@ -29,6 +29,7 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     @Volatile private var artworkImageLoader: ImageLoader? = null
     internal val httpClient by lazy(::defaultHttpClient)
     internal val serverInfoRepository by lazy { GfnServerInfoRepository(httpClient) }
+    internal val bugReportReplies by lazy { BugReportReplyNotifications(this) }
     internal val authStore by lazy { AuthStore(this) }
     internal val authRepository by lazy { GfnAuthRepository(this, authStore, httpClient) }
     internal val localTvConnector by lazy { LocalTvConnector() }
@@ -78,6 +79,7 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
             withContext(Dispatchers.Main) {
                 initializeBackgroundServices()
             }
+            bugReportReplies.checkForReplies(discoverExisting = true)
         }
     }
 

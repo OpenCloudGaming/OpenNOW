@@ -37,6 +37,9 @@ internal enum class StreamStatusItem(
     Server(R.string.stream_statusbar_metric_server, R.string.setup_play_metric_server_preview),
     Latency(R.string.stream_statusbar_metric_latency, R.string.setup_play_metric_latency_preview),
     PacketLoss(R.string.stream_statusbar_metric_loss, R.string.setup_play_metric_loss_preview),
+    DlssFrameGeneration(R.string.stream_statusbar_metric_dlss_fg, null),
+    DlssSuperResolution(R.string.stream_statusbar_metric_dlss_sr, null),
+    DlssRayReconstruction(R.string.stream_statusbar_metric_dlss_rr, null),
     ;
 
     fun enabledIn(settings: AppSettings): Boolean = when (this) {
@@ -56,6 +59,9 @@ internal enum class StreamStatusItem(
         Server -> settings.streamStatsMetrics.location
         Latency -> settings.streamStatsMetrics.latency
         PacketLoss -> settings.streamStatsMetrics.packetLoss
+        DlssFrameGeneration -> settings.streamStatsMetrics.dlssFrameGeneration
+        DlssSuperResolution -> settings.streamStatsMetrics.dlssSuperResolution
+        DlssRayReconstruction -> settings.streamStatsMetrics.dlssRayReconstruction
     }
 
     fun setEnabled(settings: AppSettings, enabled: Boolean): AppSettings {
@@ -78,6 +84,9 @@ internal enum class StreamStatusItem(
             Server -> metrics.copy(location = enabled)
             Latency -> metrics.copy(latency = enabled)
             PacketLoss -> metrics.copy(packetLoss = enabled)
+            DlssFrameGeneration -> metrics.copy(dlssFrameGeneration = enabled)
+            DlssSuperResolution -> metrics.copy(dlssSuperResolution = enabled)
+            DlssRayReconstruction -> metrics.copy(dlssRayReconstruction = enabled)
         }
         return settings.copy(streamStatsMetrics = updatedMetrics)
     }

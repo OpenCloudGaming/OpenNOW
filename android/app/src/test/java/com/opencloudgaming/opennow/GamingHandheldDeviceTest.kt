@@ -8,6 +8,7 @@ class GamingHandheldDeviceTest {
     @Test fun requiresKnownVendorAndHandheldModelTogether() {
         val handhelds = listOf(
             "AYN" to "Odin 2 Portal", "AYN" to "Odin2 Mini", "AYN" to "Odin Pro",
+            "AYN" to "Odin 3 Portal", "AYN Tech" to "Odin3", "AYN Technologies" to "Odin-3_Portal",
             "AYN" to "Thor", "AYN" to "AYN Thor Max",
             "Moorechip" to "Retroid Pocket 5", "Retroid Pocket" to "RP4Pro",
             "Retroid" to "Retroid Pocket Mini", "Retroid" to "Retroid Pocket Flip 2",

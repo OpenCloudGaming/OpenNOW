@@ -3,17 +3,15 @@ package com.opencloudgaming.opennow
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +29,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,15 +37,29 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
@@ -63,14 +76,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.expand
-import androidx.compose.ui.semantics.collapse
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.text.style.TextAlign
-import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -80,6 +85,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -87,7 +94,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.collapse
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -95,11 +115,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.opencloudgaming.opennow.ui.controls.ControlRow
-import com.opencloudgaming.opennow.ui.controls.ControlRowStyle
 import com.opencloudgaming.opennow.ui.controls.ControlRowLabels
 import com.opencloudgaming.opennow.ui.controls.ControlSection
 import com.opencloudgaming.opennow.ui.controls.LocalControlRowStyle
 import com.opencloudgaming.opennow.ui.controls.controlRowStyle
+import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
 import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
 import kotlin.math.abs
@@ -110,38 +130,47 @@ import kotlinx.coroutines.delay
  * First-run setup.
  *
  * Runs after sign-in, over the whole app, and writes every choice straight through to
- * [AppSettings] as it is made. Applying live is what makes the appearance step a real preview
- * rather than a mock-up of one: the screen behind the content *is* [CatalogWallpaperBackdrop] with
- * the user's current pick, the box art on it comes from their own catalog, and the accent
- * recolours this flow's chrome as they choose it. Waiting until after sign-in is what buys that
- * artwork — before it there is no catalog to preview against.
+ * [AppSettings] as it is made. The shell owns the theme. Wallpaper and catalog artwork
+ * can preview live without switching a Space UI user to the regular setup controls.
  *
  * Step order, gating, and the settings written on exit live in `AndroidSetupFlow.kt`.
  */
 @Composable
 internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
+    SetupFlowContent(
+        state = state,
+        onSettingsChange = viewModel::updateSettings,
+        onUnlockAppearance = viewModel::unlockAppearanceCustomization,
+        onApplyPreset = viewModel::applyStreamPreset,
+        onStreamChange = viewModel::updateStreamSettings,
+        onCheckAgain = viewModel::refreshGfnMembership,
+    )
+}
+
+@Composable
+internal fun SetupFlowContent(
+    state: OpenNowUiState,
+    onSettingsChange: (AppSettings) -> Unit,
+    onUnlockAppearance: () -> Unit,
+    onApplyPreset: (StreamPreset) -> Unit,
+    onStreamChange: ((StreamSettings) -> StreamSettings) -> Unit,
+    onCheckAgain: () -> Unit,
+) {
     val settings = state.settings
     val tvProfile = state.androidTvProfile
-    val controllerNavigationEnabled = tvProfile || rememberPhysicalControllerConnected(enabled = true)
+    val controllerNavigationEnabled = tvProfile || LocalSpaceControllerConnected.current
     val focusManager = LocalFocusManager.current
     val primaryFocusRequester = remember { FocusRequester() }
     val reduceMotion = LocalReduceMotion.current
     val upgradeNotice = isSetupUpgradeNotice(settings)
-    val visibleSteps = setupStepsFor(settings)
     var step by rememberSaveable { mutableStateOf(initialSetupStep(settings)) }
+    val previous = setupStepBefore(step, settings)
     val membershipStatus = setupGfnMembershipStatus(state.subscriptionInfo)
-    fun finish() {
-        viewModel.updateSettings(settings.completingSetupFlow())
-    }
-
-    BackHandler(enabled = step != visibleSteps.first()) {
-        setupStepBefore(step)?.let { step = it }
-    }
-    // Land on the primary action rather than the header's Skip button. The requester attaches once
-    // the step is laid out, so retry rather than betting on a single delay.
-    LaunchedEffect(step) {
+    BackHandler(enabled = previous != null) { previous?.let { step = it } }
+    // Wait for the primary action to attach before moving controller focus.
+    LaunchedEffect(step, step == SetupStep.GeForceNow && membershipStatus == SetupGfnMembershipStatus.Checking) {
         repeat(6) { attempt ->
-            if (runCatching { primaryFocusRequester.requestFocus() }.isSuccess) return@LaunchedEffect
+            if (runCatching { primaryFocusRequester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
             if (attempt < 5) delay(80)
         }
     }
@@ -149,37 +178,27 @@ internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel)
     val edgePadding = if (tvProfile) {
         OpenNowSpacing.xl + settings.tvSafeAreaPaddingDp.coerceIn(0f, 120f).dp
     } else {
-        OpenNowSpacing.lg
+        OpenNowSpacing.xl
     }
 
-    CompositionLocalProvider(
-        LocalSettingsControllerNavigationEnabled provides controllerNavigationEnabled,
-        // Settings rows are translucent because in Settings they sit on a flat background. Here
-        // they sit on the user's wallpaper, where 76% opacity puts box art behind the labels.
-        // Opaque rows keep the picture vivid everywhere it is not covering text.
-        LocalControlRowStyle provides ControlRowStyle.settings().let { style ->
-            style.copy(
-                containerRest = MaterialTheme.colorScheme.surfaceVariant,
-                containerFocused = MaterialTheme.colorScheme.surfaceVariant,
-            )
-        },
-    ) {
+    SetupTheme(controllerNavigationEnabled) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val wideLayout = maxWidth >= 720.dp
+            val compact = maxHeight < 500.dp
             val systemWallpaperVisible = shouldShowSystemWallpaperBackground(settings, inStream = false)
-            if (!systemWallpaperVisible) {
-                Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background))
-            }
-            if (settings.nerdCatalogBackground) {
-                CatalogWallpaperBackdrop(
-                    settings = settings,
-                    tvProfile = tvProfile,
-                    width = maxWidth,
-                    height = maxHeight,
-                )
-                // The wallpaper's own scrim is cut for artwork sitting on it, not for paragraphs.
-                // Weight this one towards the bottom so the controls stay readable while the top of
-                // the picture — the part being chosen — comes through close to untouched.
+            val previewWallpaper = step == SetupStep.Appearance && state.canCustomizeAppearance &&
+                (settings.nerdCatalogBackground || systemWallpaperVisible)
+            if (LocalSpaceUiPresentation.current && !previewWallpaper) {
+                SpaceSceneBackdrop(null)
+            } else if (settings.nerdCatalogBackground || systemWallpaperVisible) {
+                if (!systemWallpaperVisible) {
+                    CatalogWallpaperBackdrop(
+                        settings = settings,
+                        tvProfile = tvProfile,
+                        width = maxWidth,
+                        height = maxHeight,
+                    )
+                }
+                // Keep artwork visible while choosing it, then darken it behind the service notice.
                 val background = MaterialTheme.colorScheme.background
                 Box(
                     Modifier
@@ -187,36 +206,38 @@ internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel)
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    background.copy(alpha = 0.25f),
-                                    background.copy(alpha = 0.6f),
+                                    background.copy(alpha = if (step == SetupStep.Appearance) 0.42f else 0.82f),
+                                    background.copy(alpha = if (step == SetupStep.Appearance) 0.65f else 0.86f),
                                     background.copy(alpha = 0.88f),
                                 ),
                             ),
                         ),
                 )
-            } else if (settings.ambientBackgroundEnabled) {
-                AmbientBackground()
+            } else {
+                Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background))
+                if (settings.ambientBackgroundEnabled) AmbientBackground()
             }
             Column(
                 Modifier
                     .fillMaxSize()
-                    .systemBarsPadding()
-                    .padding(horizontal = edgePadding, vertical = OpenNowSpacing.lg),
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = edgePadding, vertical = if (compact) 6.dp else OpenNowSpacing.lg),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Column(
                     Modifier
-                        .widthIn(max = SetupContentMaxWidth)
+                        .widthIn(max = if (LocalSpaceUiPresentation.current) 920.dp else SetupContentMaxWidth)
                         .fillMaxSize()
                         // On the whole flow, not just the scrolling part: a D-pad has to be able to
                         // cross between the step's controls and the footer, and Compose's default
                         // vertical search does not reliably step into and out of the animated
                         // content container on its own.
                         .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
-                    verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else OpenNowSpacing.md),
                 ) {
-                    // Skip bypasses preference tuning, never the service/membership explanation.
-                    SetupProgressBar(step, visibleSteps, onSkip = { step = SetupStep.GeForceNow })
+                    if (step in setupPreferenceSteps) {
+                        SetupProgressBar(step, compact)
+                    }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         AnimatedContent(
                             targetState = step,
@@ -236,38 +257,41 @@ internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel)
                             label = "setup-step",
                         ) { currentStep ->
                             if (currentStep == SetupStep.Welcome) {
-                                SetupWelcomeStep(wideLayout = wideLayout)
+                                SetupWelcomeStep(compact = compact, tvProfile = tvProfile)
                             } else {
                                 Column(
-                                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+                                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                                        .padding(top = if (compact) 0.dp else OpenNowSpacing.md),
+                                    verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg),
                                 ) {
-                                    SetupStepHeading(currentStep)
+                                    SetupStepHeading(currentStep, compact, state.canCustomizeAppearance)
                                     when (currentStep) {
                                         SetupStep.Appearance -> SetupAppearanceStep(
                                             state = state,
-                                            viewModel = viewModel,
+                                            onSettingsChange = onSettingsChange,
+                                            onUnlockAppearance = onUnlockAppearance,
                                             isCurrentStep = { step == SetupStep.Appearance },
                                         )
                                         SetupStep.Streaming -> SetupStreamingStep(
                                             state = state,
-                                            viewModel = viewModel,
+                                            onApplyPreset = onApplyPreset,
+                                            onStreamChange = onStreamChange,
                                         )
                                         SetupStep.Play -> SetupPlayStep(
                                             settings = settings,
                                             tvProfile = tvProfile,
-                                            onSettingsChange = viewModel::updateSettings,
+                                            onSettingsChange = onSettingsChange,
                                         )
                                         SetupStep.Ready -> {
                                             SetupReadyStep(settings = settings, tvProfile = tvProfile)
                                             SetupExpandableSection(stringResource(R.string.setup_feedback_reporter_title)) {
-                                                SetupFeedbackStep(settings, viewModel::updateSettings)
+                                                SetupFeedbackStep(settings, onSettingsChange)
                                             }
                                         }
                                         SetupStep.GeForceNow -> SetupGeForceNowStep(
                                             state = state,
                                             membershipStatus = membershipStatus,
-                                            onCheckAgain = viewModel::refreshGfnMembership,
+                                            onCheckAgain = onCheckAgain,
                                             showMembershipCheck = !upgradeNotice,
                                         )
                                         SetupStep.Welcome -> Unit
@@ -281,16 +305,12 @@ internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel)
                         step = step,
                         membershipStatus = membershipStatus,
                         primaryFocusRequester = primaryFocusRequester,
-                        canGoBack = step != visibleSteps.first(),
+                        canGoBack = previous != null,
                         requireMembership = !upgradeNotice,
-                        onBack = { setupStepBefore(step)?.let { step = it } },
+                        onBack = { previous?.let { step = it } },
                         onNext = {
                             val next = setupStepAfter(step)
-                            if (next == null) {
-                                finish()
-                            } else {
-                                step = next
-                            }
+                            if (next == null) onSettingsChange(settings.completingSetupFlow()) else step = next
                         },
                     )
                 }
@@ -299,48 +319,54 @@ internal fun SetupFlowScreen(state: OpenNowUiState, viewModel: OpenNowViewModel)
     }
 }
 
+/** Inherit the shell theme on every page. Only standard rows need a solid wallpaper backing. */
 @Composable
-private fun SetupProgressBar(step: SetupStep, visibleSteps: List<SetupStep>, onSkip: () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            OpenNowMark(size = 24.dp)
-            Spacer(Modifier.width(OpenNowSpacing.sm))
+private fun SetupTheme(controllerNavigationEnabled: Boolean, content: @Composable () -> Unit) {
+    val rows = controlRowStyle()
+    CompositionLocalProvider(
+        LocalSettingsControllerNavigationEnabled provides controllerNavigationEnabled,
+        LocalControlRowStyle provides if (LocalSpaceUiPresentation.current) rows else rows.copy(
+            containerRest = MaterialTheme.colorScheme.surfaceVariant,
+            containerFocused = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+        content = content,
+    )
+}
+
+@Composable
+private fun SetupProgressBar(step: SetupStep, compact: Boolean) {
+    val position = setupPreferenceSteps.indexOf(step) + 1
+    val count = setupPreferenceSteps.size
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+    ) {
+        if (compact) {
             Text(
-                stringResource(R.string.app_name),
-                modifier = Modifier.weight(1f),
-                color = Color.White,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
+                stringResource(step.titleRes),
+                modifier = Modifier.widthIn(max = 190.dp).semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
             )
-            Text(
-                "${visibleSteps.indexOf(step) + 1} / ${visibleSteps.size}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (visibleSteps.size > 1 && !isFinalSetupStep(step)) {
-                Spacer(Modifier.width(OpenNowSpacing.sm))
-                TextButton(onClick = onSkip) {
-                    Text(stringResource(R.string.setup_action_skip))
-                }
-            }
         }
-        Row(Modifier.fillMaxWidth().semantics {
-            progressBarRangeInfo = ProgressBarRangeInfo(
-                current = (visibleSteps.indexOf(step) + 1).toFloat(),
-                range = 0f..visibleSteps.size.toFloat(),
-                steps = visibleSteps.size - 1,
-            )
-        }, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            visibleSteps.forEach { candidate ->
+        Text(
+            "$position / $count",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+        )
+        Row(
+            Modifier.weight(1f).semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(position.toFloat(), 0f..count.toFloat(), count - 1)
+            },
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            repeat(count) { index ->
                 Box(
-                    Modifier
-                        .weight(1f)
-                        .height(3.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (candidate.ordinal <= step.ordinal) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.18f),
-                        ),
+                    Modifier.weight(1f).height(4.dp).clip(CircleShape).background(
+                        if (index < position) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.16f),
+                    ),
                 )
             }
         }
@@ -348,25 +374,30 @@ private fun SetupProgressBar(step: SetupStep, visibleSteps: List<SetupStep>, onS
 }
 
 @Composable
-private fun SetupStepHeading(step: SetupStep) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            stringResource(step.titleRes),
-            modifier = Modifier.semantics { heading() },
-            color = MaterialTheme.colorScheme.onBackground,
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            stringResource(step.subtitleRes),
-            // Brighter than the usual muted body: this line sits directly on the user's wallpaper
-            // rather than on a panel, and onSurfaceVariant loses against busy artwork.
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.82f),
-            style = MaterialTheme.typography.bodyMedium,
-        )
+private fun SetupStepHeading(step: SetupStep, compact: Boolean, canCustomizeAppearance: Boolean) {
+    val subtitle = step.subtitleRes.takeUnless { step == SetupStep.Appearance && !canCustomizeAppearance }
+    val showTitle = !compact || step == SetupStep.GeForceNow
+    if (!showTitle && subtitle == null) return
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (showTitle) {
+            Text(
+                stringResource(step.titleRes),
+                modifier = Modifier.semantics { heading() },
+                color = MaterialTheme.colorScheme.onBackground,
+                style = MaterialTheme.typography.headlineLarge,
+            )
+        }
+        subtitle?.let {
+            Text(
+                stringResource(it),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SetupStepFooter(
     step: SetupStep,
@@ -377,115 +408,63 @@ private fun SetupStepFooter(
     onBack: () -> Unit,
     onNext: () -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(OpenNowRadius.lg),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(OpenNowSpacing.sm),
-            horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
+    val welcome = step == SetupStep.Welcome
+    val notice = step == SetupStep.GeForceNow
+    val label = when {
+        welcome -> R.string.setup_action_start
+        !notice -> R.string.setup_action_next
+        !requireMembership -> R.string.setup_gfn_action_acknowledge
+        membershipStatus == SetupGfnMembershipStatus.Unverified -> R.string.setup_action_finish_anyway
+        else -> R.string.setup_action_finish
+    }
+    val enabled = !requireMembership || !notice || membershipStatus == SetupGfnMembershipStatus.Playable ||
+        membershipStatus == SetupGfnMembershipStatus.Unverified
+    if (LocalSpaceUiPresentation.current) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg),
         ) {
-            if (canGoBack) {
-                TextButton(onClick = onBack) {
-                    Text(stringResource(R.string.setup_action_back))
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            Button(
+            SpaceControl(
+                label = stringResource(label),
+                modifier = Modifier.focusRequester(primaryFocusRequester),
+                enabled = enabled,
+                filled = true,
+                rectangular = true,
                 onClick = onNext,
-                enabled = !requireMembership || step != SetupStep.GeForceNow ||
-                    membershipStatus == SetupGfnMembershipStatus.Playable ||
-                    membershipStatus == SetupGfnMembershipStatus.Unverified,
-                modifier = Modifier.widthIn(min = 112.dp).focusRequester(primaryFocusRequester),
-            ) {
-                Text(
-                    stringResource(
-                        when {
-                            step == SetupStep.Welcome -> R.string.setup_action_start
-                            !requireMembership && step == SetupStep.GeForceNow ->
-                                R.string.setup_gfn_action_acknowledge
-                            requireMembership && step == SetupStep.GeForceNow &&
-                                membershipStatus == SetupGfnMembershipStatus.Unverified ->
-                                R.string.setup_action_finish_anyway
-                            isFinalSetupStep(step) -> R.string.setup_action_finish
-                            else -> R.string.setup_action_next
-                        },
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            )
+            if (canGoBack) {
+                SpaceControl(stringResource(R.string.setup_action_back), rectangular = true, onClick = onBack)
             }
         }
+        return
     }
-}
-
-@Composable
-private fun SetupWelcomeStep(wideLayout: Boolean) {
-    // Scroll on short landscape displays and with large text instead of clipping the hero.
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                .heightIn(min = maxHeight).padding(vertical = OpenNowSpacing.lg),
-            verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
+    Row(
+        Modifier.widthIn(max = if (welcome) 420.dp else SetupContentMaxWidth).fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (canGoBack) {
+            FilledTonalIconButton(
+                onClick = onBack,
+                modifier = Modifier.size(52.dp),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.setup_action_back))
+            }
+        }
+        Button(
+            onClick = onNext,
+            enabled = enabled,
+            modifier = Modifier.weight(1f).heightIn(min = 52.dp).focusRequester(primaryFocusRequester),
         ) {
-            Surface(
-                shape = RoundedCornerShape(32.dp),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)),
-            ) {
-                Box(Modifier.padding(24.dp)) {
-                    OpenNowMark(size = if (wideLayout) 80.dp else 64.dp)
-                }
+            Text(stringResource(label), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+            if (!notice) {
+                Spacer(Modifier.width(OpenNowSpacing.sm))
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(20.dp))
             }
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm),
-            ) {
-                Text(
-                    stringResource(R.string.app_name),
-                    modifier = Modifier.semantics { heading() },
-                    color = MaterialTheme.colorScheme.onBackground,
-                    style = MaterialTheme.typography.displaySmall,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    stringResource(R.string.setup_welcome_tagline),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.titleMedium,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            Surface(
-                modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
-                shape = RoundedCornerShape(OpenNowRadius.lg),
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                Column(
-                    Modifier.padding(OpenNowSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
-                ) {
-                    listOf(SetupStep.Appearance, SetupStep.Streaming, SetupStep.Play).forEachIndexed { index, next ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "0${index + 1}",
-                                color = MaterialTheme.colorScheme.primary,
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.width(40.dp),
-                            )
-                            Text(stringResource(next.titleRes), style = MaterialTheme.typography.titleMedium)
-                        }
-                    }
-                }
-            }
-            Text(
-                stringResource(R.string.setup_ready_subtitle),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-                textAlign = TextAlign.Center,
-            )
         }
     }
 }
@@ -511,24 +490,42 @@ private fun SetupExpandableSection(title: String, content: @Composable () -> Uni
 @Composable
 private fun SetupAppearanceStep(
     state: OpenNowUiState,
-    viewModel: OpenNowViewModel,
+    onSettingsChange: (AppSettings) -> Unit,
+    onUnlockAppearance: () -> Unit,
     isCurrentStep: () -> Boolean,
 ) {
     val settings = state.settings
-    val onSettingsChange = viewModel::updateSettings
     Column(
         Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
     ) {
-        SetupAppearancePreview(state)
-
-        if (!state.canCustomizeAppearance) {
-            AppearanceUnlockOffer(
-                onEarned = viewModel::unlockAppearanceCustomization,
-                isCurrentDestination = isCurrentStep,
-            )
+        val preview: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md)) {
+                SetupAppearancePreview(state)
+                SetupColourAndBackgroundControls(settings, onSettingsChange, enabled = state.canCustomizeAppearance)
+            }
         }
-        SetupColourAndBackgroundControls(settings, onSettingsChange, enabled = state.canCustomizeAppearance)
+        if (!state.canCustomizeAppearance && state.adPolicy?.personalization == true) {
+            SetupColumns(
+                first = {
+                    Surface(
+                        shape = RoundedCornerShape(OpenNowRadius.lg),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ) {
+                        Box(Modifier.fillMaxWidth().padding(OpenNowSpacing.lg)) {
+                            AppearanceUnlockOffer(
+                                onEarned = onUnlockAppearance,
+                                isCurrentDestination = isCurrentStep,
+                            )
+                        }
+                    }
+                },
+                second = preview,
+            )
+        } else {
+            preview()
+        }
 
         SetupExpandableSection(stringResource(R.string.setup_appearance_layout)) {
             Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
@@ -602,14 +599,7 @@ private fun SetupAppearanceStep(
             }
         }
 
-        // Feedback belongs on this step rather than buried in Settings > Interface: both fire on
-        // the very next tap, so setup is the one moment where turning them off costs nothing to
-        // find out about.
-        Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
-            SetupSectionLabel(
-                stringResource(R.string.setup_appearance_feedback),
-                stringResource(R.string.setup_appearance_feedback_hint),
-            )
+        SetupExpandableSection(stringResource(R.string.setup_appearance_feedback)) {
             SettingSwitch(
                 label = stringResource(R.string.setup_appearance_haptics),
                 checked = settings.vibrationEnabled,
@@ -1056,7 +1046,11 @@ private fun SetupPeekRow(content: @Composable RowScope.(tileWidth: Dp) -> Unit) 
 }
 
 @Composable
-private fun SetupStreamingStep(state: OpenNowUiState, viewModel: OpenNowViewModel) {
+private fun SetupStreamingStep(
+    state: OpenNowUiState,
+    onApplyPreset: (StreamPreset) -> Unit,
+    onStreamChange: ((StreamSettings) -> StreamSettings) -> Unit,
+) {
     val settings = state.settings
     val recommended = state.recommendedStreamSettings
     val selected = setupStreamingChoiceFor(settings)
@@ -1064,56 +1058,101 @@ private fun SetupStreamingStep(state: OpenNowUiState, viewModel: OpenNowViewMode
     val entitlements = remember(state.subscriptionInfo, fallbackMembershipTier) {
         streamPlanEntitlements(state.subscriptionInfo, fallbackMembershipTier)
     }
-    Column(
-        Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm),
+    SetupColumns(
+        first = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SetupChoiceRow(
+                    label = stringResource(R.string.setup_streaming_recommended),
+                    value = recommended?.recommendationSummary()
+                        ?: stringResource(R.string.setup_streaming_measuring),
+                    selected = selected == SetupStreamingChoice.Recommended,
+                ) {
+                    onApplyPreset(setupStreamingPresetFor(SetupStreamingChoice.Recommended))
+                }
+                SetupChoiceRow(
+                    label = stringResource(R.string.setup_streaming_best),
+                    value = stringResource(R.string.setup_stream_best_hint),
+                    selected = selected == SetupStreamingChoice.Best,
+                ) {
+                    onApplyPreset(setupStreamingPresetFor(SetupStreamingChoice.Best))
+                }
+                SetupChoiceRow(
+                    label = stringResource(R.string.setup_streaming_data_saver),
+                    value = stringResource(R.string.setup_stream_saver_hint),
+                    selected = selected == SetupStreamingChoice.DataSaver,
+                ) {
+                    onApplyPreset(setupStreamingPresetFor(SetupStreamingChoice.DataSaver))
+                }
+                SetupChoiceRow(
+                    label = stringResource(R.string.setup_streaming_custom),
+                    value = if (selected == SetupStreamingChoice.Custom) {
+                        settings.stream.recommendationSummary()
+                    } else {
+                        stringResource(R.string.setup_stream_custom_hint)
+                    },
+                    selected = selected == SetupStreamingChoice.Custom,
+                ) {
+                    onApplyPreset(setupStreamingPresetFor(SetupStreamingChoice.Custom))
+                }
+            }
+        },
+        second = {
+            Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
+                Text(
+                    stringResource(
+                        R.string.setup_stream_plan_limit,
+                        entitlements.planLabel,
+                        entitlements.maxResolutionLabel,
+                        entitlements.maxFps,
+                    ),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    stringResource(R.string.setup_stream_connection),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.84f),
+                )
+                if (setupStreamingCustomControlsVisible(selected)) {
+                    SetupCustomStreamControls(
+                        state = state,
+                        onStreamChange = onStreamChange,
+                        entitlements = entitlements,
+                        fallbackMembershipTier = fallbackMembershipTier,
+                    )
+                } else {
+                    SetupCodecGuide()
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun SetupCodecGuide() {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(OpenNowRadius.lg),
+        color = MaterialTheme.colorScheme.surfaceVariant,
     ) {
-        SetupMembershipCard(entitlements)
-        SetupChoiceRow(
-            label = stringResource(R.string.setup_streaming_recommended),
-            value = recommended?.recommendationSummary()
-                ?: stringResource(R.string.setup_streaming_measuring),
-            selected = selected == SetupStreamingChoice.Recommended,
+        Column(
+            Modifier.padding(OpenNowSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
         ) {
-            viewModel.applyStreamPreset(setupStreamingPresetFor(SetupStreamingChoice.Recommended))
-        }
-        SetupChoiceRow(
-            label = stringResource(R.string.setup_streaming_best),
-            value = stringResource(
-                R.string.setup_streaming_best_desc,
-                entitlements.maxResolutionLabel,
-                entitlements.maxFps,
-            ),
-            selected = selected == SetupStreamingChoice.Best,
-        ) {
-            viewModel.applyStreamPreset(setupStreamingPresetFor(SetupStreamingChoice.Best))
-        }
-        SetupChoiceRow(
-            label = stringResource(R.string.setup_streaming_data_saver),
-            value = stringResource(R.string.setup_streaming_data_saver_desc),
-            selected = selected == SetupStreamingChoice.DataSaver,
-        ) {
-            viewModel.applyStreamPreset(setupStreamingPresetFor(SetupStreamingChoice.DataSaver))
-        }
-        SetupChoiceRow(
-            label = stringResource(R.string.setup_streaming_custom),
-            value = if (selected == SetupStreamingChoice.Custom) {
-                settings.stream.recommendationSummary()
-            } else {
-                stringResource(R.string.setup_streaming_custom_desc)
-            },
-            selected = selected == SetupStreamingChoice.Custom,
-        ) {
-            viewModel.applyStreamPreset(setupStreamingPresetFor(SetupStreamingChoice.Custom))
-        }
-        // Only under Custom. Beside a preset these would edit values the next preset write
-        // discards, which reads as the controls not working.
-        AnimatedVisibility(visible = setupStreamingCustomControlsVisible(selected)) {
-            SetupCustomStreamControls(
-                state = state,
-                viewModel = viewModel,
-                entitlements = entitlements,
-                fallbackMembershipTier = fallbackMembershipTier,
+            Text(
+                stringResource(R.string.setup_stream_codec_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                stringResource(R.string.setup_stream_codec_intro),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                stringResource(R.string.setup_stream_codec_options),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
             )
         }
     }
@@ -1278,7 +1317,7 @@ private fun SetupFullScreenStreamPreview(
             Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .systemBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(8.dp),
         ) {
             SetupStreamExperiencePreview(
@@ -1565,8 +1604,14 @@ private fun SetupPracticeCursor(modifier: Modifier = Modifier) {
     }
 }
 
+private val previewDlssStats = DlssRuntimeStats(
+    frameGenerationActive = true, superResolutionActive = true, rayReconstructionActive = false,
+    currentMultiplier = 2, fgModel = 2, fgMode = 1, srModel = 12, srMode = 2, srScale = 58, rrModel = null,
+)
+
 @Composable
 private fun SetupFakeStatusLine(settings: AppSettings, expanded: Boolean) {
+    val metrics = settings.streamStatsMetrics
     val enabledItems = StreamStatusItem.entries.filter { it.enabledIn(settings) }
     val values = enabledItems.mapNotNull { item -> item.previewValueRes?.let { stringResource(it) } }
     val keyboardEnabled = StreamStatusItem.Keyboard.enabledIn(settings)
@@ -1575,39 +1620,44 @@ private fun SetupFakeStatusLine(settings: AppSettings, expanded: Boolean) {
         modifier = Modifier
             .padding(if (expanded) 14.dp else 8.dp)
             .widthIn(max = if (detailed) 300.dp else if (expanded) 720.dp else 360.dp),
-        shape = RoundedCornerShape(if (detailed) OpenNowRadius.lg else OpenNowRadius.full),
+        shape = RoundedCornerShape(if (detailed || metrics.hasDlss) OpenNowRadius.lg else OpenNowRadius.full),
         color = Color.Black.copy(alpha = settings.streamStatsBackgroundAlpha()),
     ) {
-        Row(
+        Column(
             Modifier.padding(horizontal = 12.dp, vertical = if (detailed) 8.dp else 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = values.takeIf { it.isNotEmpty() }?.joinToString(if (detailed) "\n" else "  •  ")
-                    ?: stringResource(R.string.setup_play_status_empty),
-                modifier = Modifier.weight(1f, fill = false),
-                color = Color.White,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = if (detailed) 5 else 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (keyboardEnabled) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_keyboard),
-                    contentDescription = stringResource(R.string.stream_panel_cd_keyboard),
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (values.isNotEmpty() || !metrics.hasDlss) Text(
+                    text = values.takeIf { it.isNotEmpty() }?.joinToString(if (detailed) "\n" else "  •  ")
+                        ?: stringResource(R.string.setup_play_status_empty),
+                    modifier = Modifier.weight(1f, fill = false),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = if (detailed) 5 else 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (keyboardEnabled) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_keyboard),
+                        contentDescription = stringResource(R.string.stream_panel_cd_keyboard),
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                if (StreamStatusItem.TouchControls.enabledIn(settings)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = stringResource(R.string.stream_statusbar_hide_touch_controls),
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
-            if (StreamStatusItem.TouchControls.enabledIn(settings)) {
-                Icon(
-                    imageVector = Icons.Rounded.Visibility,
-                    contentDescription = stringResource(R.string.stream_statusbar_hide_touch_controls),
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
+            DlssStatsRow(metrics, previewDlssStats, compact = !detailed)
         }
     }
 }
@@ -1794,49 +1844,6 @@ private fun setupTouchMouseChoiceLabel(choice: SetupTouchMouseChoice): String =
     )
 
 /**
- * The membership tier, stated plainly, above the quality choices.
- *
- * Without it a Free account sees 1080p as the top option and reads it as OpenNOW deciding the
- * device cannot do better. Naming the plan and its ceiling makes the cap attributable.
- */
-@Composable
-private fun SetupMembershipCard(entitlements: StreamPlanEntitlements) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(OpenNowRadius.lg),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(OpenNowSpacing.md),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                stringResource(R.string.setup_streaming_membership, entitlements.planLabel),
-                color = MaterialTheme.colorScheme.onSurface,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                stringResource(
-                    R.string.setup_streaming_membership_ceiling,
-                    entitlements.maxResolutionLabel,
-                    entitlements.maxFps,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (entitlements.cappedBelowTopTier) {
-                Text(
-                    stringResource(R.string.setup_streaming_membership_upgrade),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-    }
-}
-
-/**
  * Resolution, frame rate, and bitrate, edited here rather than in Settings > Stream.
  *
  * Options above the plan stay listed and disabled with the tier that unlocks them, matching how
@@ -1845,7 +1852,7 @@ private fun SetupMembershipCard(entitlements: StreamPlanEntitlements) {
 @Composable
 private fun SetupCustomStreamControls(
     state: OpenNowUiState,
-    viewModel: OpenNowViewModel,
+    onStreamChange: ((StreamSettings) -> StreamSettings) -> Unit,
     entitlements: StreamPlanEntitlements,
     fallbackMembershipTier: String?,
 ) {
@@ -1868,6 +1875,7 @@ private fun SetupCustomStreamControls(
     Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
         ChoiceMenuRow(
             label = stringResource(R.string.settings_resolution),
+            description = stringResource(R.string.settings_resolution_desc),
             options = resolutionChoices.map { choice ->
                 val available = choice.isAvailableFor(state.subscriptionInfo, fallbackMembershipTier)
                 ChoiceMenuOption(
@@ -1880,7 +1888,7 @@ private fun SetupCustomStreamControls(
             selectedLabel = resolutionChoices.firstOrNull { it.value == selectedResolution }?.label
                 ?: selectedResolution,
         ) { value ->
-            viewModel.updateStreamSettings { it.copy(resolution = value) }
+            onStreamChange { it.copy(resolution = value) }
         }
         ChoiceMenuRow(
             label = stringResource(R.string.settings_codec),
@@ -1888,12 +1896,24 @@ private fun SetupCustomStreamControls(
             selectedLabel = codecChoices.selectedLabel,
             description = stringResource(R.string.settings_codec_desc),
         ) { value ->
-            viewModel.updateStreamSettings {
+            onStreamChange {
                 it.copy(codec = VideoCodec.valueOf(value)).withCodecColorCompatibility()
             }
         }
+        Text(
+            stringResource(
+                when (codecChoices.effectiveCodec) {
+                    VideoCodec.H264 -> R.string.setup_stream_codec_h264
+                    VideoCodec.H265 -> R.string.setup_stream_codec_h265
+                    VideoCodec.AV1 -> R.string.setup_stream_codec_av1
+                },
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.8f),
+        )
         NumberSlider(
             label = stringResource(R.string.settings_fps),
+            description = stringResource(R.string.settings_fps_desc),
             value = stream.fps.coerceAtMost(entitlements.maxFps).toFloat(),
             min = 30f,
             max = entitlements.maxFps.toFloat(),
@@ -1901,17 +1921,18 @@ private fun SetupCustomStreamControls(
             unit = "FPS",
         ) { value ->
             val fps = value.roundToInt().coerceIn(30, entitlements.maxFps)
-            viewModel.updateStreamSettings { it.copy(fps = fps) }
+            onStreamChange { it.copy(fps = fps) }
         }
         NumberSlider(
             label = stringResource(R.string.settings_bitrate),
+            description = stringResource(R.string.setup_stream_bitrate_hint),
             value = stream.maxBitrateMbps.toFloat(),
             min = 1f,
             max = 150f,
             step = 1f,
             descriptionProvider = { mbps -> streamBitrateUsageEstimate(mbps) },
         ) { value ->
-            viewModel.updateStreamSettings { it.copy(maxBitrateMbps = value.roundToInt()) }
+            onStreamChange { it.copy(maxBitrateMbps = value.roundToInt()) }
         }
     }
 }
@@ -1957,7 +1978,7 @@ private fun SetupReadyStep(settings: AppSettings, tvProfile: Boolean) {
             stringResource(R.string.settings_catalog_background_image_custom)
         else -> catalogBackgroundPresetLabel(settings.catalogBackgroundPreset)
     }
-    ControlSection(stringResource(R.string.setup_summary_title)) {
+    ControlSection(title = "") {
         SetupSummaryRow(stringResource(R.string.setup_background), backgroundValue)
         SetupSummaryRow(stringResource(R.string.setup_appearance_accent), uiAccentLabel(settings.uiAccent))
         SetupSummaryRow(
@@ -1987,115 +2008,138 @@ private fun SetupGeForceNowStep(
     showMembershipCheck: Boolean,
 ) {
     val context = LocalContext.current
-    val providerName = state.authSession?.provider?.displayName?.takeIf { it.isNotBlank() }
-        ?: stringResource(R.string.setup_gfn_provider_default)
-    val planLabel = streamPlanEntitlements(
-        state.subscriptionInfo,
-        state.authSession?.user?.membershipTier,
-    ).planLabel
-
-    Column(
-        Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
-    ) {
-        SetupPointsCard(
-            title = stringResource(R.string.setup_gfn_boundaries_title),
-            points = listOf(
-                stringResource(R.string.setup_gfn_client_point),
-                stringResource(R.string.setup_gfn_servers_point),
+    val points: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg)) {
+            SetupServicePoint(Icons.Rounded.PersonOutline, stringResource(R.string.setup_gfn_client_point))
+            SetupServicePoint(Icons.Rounded.CloudQueue, stringResource(R.string.setup_gfn_servers_point))
+            SetupServicePoint(
+                Icons.Rounded.Schedule,
                 stringResource(R.string.setup_gfn_queues_point),
-            ),
-            highlightLastPoint = true,
-        )
-
-        if (showMembershipCheck) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(OpenNowRadius.lg),
-                color = when (membershipStatus) {
-                    SetupGfnMembershipStatus.Playable -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                    SetupGfnMembershipStatus.Missing -> MaterialTheme.colorScheme.errorContainer
-                    else -> MaterialTheme.colorScheme.surfaceVariant
-                },
-                border = BorderStroke(
-                    1.dp,
-                    when (membershipStatus) {
-                        SetupGfnMembershipStatus.Playable -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                        SetupGfnMembershipStatus.Missing -> MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                        else -> MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(OpenNowSpacing.md),
-                    verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm),
+                highlighted = true,
+            )
+        }
+    }
+    val actions: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
+            if (showMembershipCheck) {
+                SetupMembershipStatus(state, membershipStatus)
+                if (membershipStatus == SetupGfnMembershipStatus.Missing ||
+                    membershipStatus == SetupGfnMembershipStatus.Unverified
                 ) {
-                    Text(
-                        stringResource(R.string.setup_gfn_membership_check_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        stringResource(
-                            when (membershipStatus) {
-                                SetupGfnMembershipStatus.Checking -> R.string.setup_gfn_checking_title
-                                SetupGfnMembershipStatus.Playable -> R.string.setup_gfn_playable_title
-                                SetupGfnMembershipStatus.Missing -> R.string.setup_gfn_missing_title
-                                SetupGfnMembershipStatus.Unverified -> R.string.setup_gfn_unverified_title
-                            },
-                        ),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = if (membershipStatus == SetupGfnMembershipStatus.Missing) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                    )
-                    Text(
-                        when (membershipStatus) {
-                            SetupGfnMembershipStatus.Checking -> stringResource(R.string.setup_gfn_checking_body)
-                            SetupGfnMembershipStatus.Playable ->
-                                stringResource(R.string.setup_gfn_playable_body, planLabel, providerName)
-                            SetupGfnMembershipStatus.Missing ->
-                                stringResource(R.string.setup_gfn_missing_body, providerName)
-                            SetupGfnMembershipStatus.Unverified -> stringResource(R.string.setup_gfn_unverified_body)
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (membershipStatus == SetupGfnMembershipStatus.Missing) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-
-                    FlowRow(
+                    Button(
+                        onClick = { openExternalUrl(context, GFN_MEMBERSHIP_URL) },
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
-                        verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
                     ) {
-                        TextButton(onClick = { openExternalUrl(context, GFN_FAQ_URL) }) {
-                            Text(stringResource(R.string.setup_gfn_action_faq))
-                        }
-                        if (
-                            membershipStatus == SetupGfnMembershipStatus.Missing ||
-                            membershipStatus == SetupGfnMembershipStatus.Unverified
-                        ) {
-                            Button(onClick = { openExternalUrl(context, GFN_MEMBERSHIP_URL) }) {
-                                Text(stringResource(R.string.setup_gfn_action_membership))
-                            }
-                        }
-                        if (membershipStatus != SetupGfnMembershipStatus.Checking) {
-                            TextButton(onClick = onCheckAgain) {
-                                Text(stringResource(R.string.setup_gfn_action_recheck))
-                            }
-                        }
+                        Text(stringResource(R.string.setup_gfn_action_membership))
                     }
                 }
             }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TextButton(onClick = { openExternalUrl(context, GFN_FAQ_URL) }) {
+                    Text(stringResource(R.string.setup_gfn_action_faq))
+                }
+                if (showMembershipCheck && membershipStatus != SetupGfnMembershipStatus.Checking) {
+                    TextButton(onClick = onCheckAgain) {
+                        Text(stringResource(R.string.setup_gfn_action_recheck))
+                    }
+                }
+            }
+        }
+    }
+    SetupColumns(first = points, second = actions, sideBySide = showMembershipCheck, firstWeight = 1.4f)
+}
+
+/** A single scroll surface keeps both columns reachable with a remote on short screens. */
+@Composable
+private fun SetupColumns(
+    first: @Composable () -> Unit,
+    second: @Composable () -> Unit,
+    sideBySide: Boolean = true,
+    firstWeight: Float = 1f,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (sideBySide && maxWidth >= 660.dp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.xl)) {
+                Box(Modifier.weight(firstWeight)) { first() }
+                Box(Modifier.weight(1f)) { second() }
+            }
         } else {
-            TextButton(onClick = { openExternalUrl(context, GFN_FAQ_URL) }) {
-                Text(stringResource(R.string.setup_gfn_action_faq))
+            Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg)) {
+                first()
+                second()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupServicePoint(icon: ImageVector, text: String, highlighted: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Row(horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg)) {
+        Icon(icon, null, Modifier.size(24.dp), tint = if (highlighted) colors.error else colors.primary)
+        Text(
+            text,
+            style = if (highlighted) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (highlighted) colors.error else colors.onBackground,
+        )
+    }
+}
+
+@Composable
+private fun SetupMembershipStatus(state: OpenNowUiState, status: SetupGfnMembershipStatus) {
+    val provider = state.authSession?.provider?.displayName?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.setup_gfn_provider_default)
+    val missing = status == SetupGfnMembershipStatus.Missing
+    val colors = MaterialTheme.colorScheme
+    val title = when (status) {
+        SetupGfnMembershipStatus.Checking -> R.string.setup_gfn_checking_title
+        SetupGfnMembershipStatus.Playable -> R.string.setup_gfn_playable_title
+        SetupGfnMembershipStatus.Missing -> R.string.setup_gfn_missing_title
+        SetupGfnMembershipStatus.Unverified -> R.string.setup_gfn_unverified_title
+    }
+    val body = when (status) {
+        SetupGfnMembershipStatus.Checking -> stringResource(R.string.setup_gfn_checking_body)
+        SetupGfnMembershipStatus.Playable -> {
+            val plan = streamPlanEntitlements(state.subscriptionInfo, state.authSession?.user?.membershipTier)
+            stringResource(R.string.setup_gfn_playable_body, plan.planLabel, provider)
+        }
+        SetupGfnMembershipStatus.Missing -> stringResource(R.string.setup_gfn_missing_body, provider)
+        SetupGfnMembershipStatus.Unverified -> stringResource(R.string.setup_gfn_unverified_body)
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(OpenNowRadius.lg),
+        color = when (status) {
+            SetupGfnMembershipStatus.Playable -> colors.primary.copy(alpha = 0.10f).compositeOver(colors.surface)
+            SetupGfnMembershipStatus.Missing -> colors.errorContainer
+            else -> colors.surfaceVariant
+        },
+    ) {
+        Row(
+            Modifier.padding(OpenNowSpacing.lg),
+            horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+        ) {
+            when (status) {
+                SetupGfnMembershipStatus.Checking -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                SetupGfnMembershipStatus.Playable -> Icon(Icons.Rounded.CheckCircle, null, tint = colors.primary)
+                SetupGfnMembershipStatus.Missing -> Icon(Icons.Rounded.ErrorOutline, null, tint = colors.onErrorContainer)
+                SetupGfnMembershipStatus.Unverified -> Icon(Icons.Rounded.Info, null, tint = colors.onSurfaceVariant)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs)) {
+                Text(
+                    stringResource(title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (missing) colors.onErrorContainer else colors.onSurface,
+                )
+                Text(
+                    body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (missing) colors.onErrorContainer else colors.onSurface.copy(alpha = 0.8f),
+                )
             }
         }
     }
@@ -2165,6 +2209,7 @@ private fun SetupTile(
 
 @Composable
 private fun SetupAccentSwatch(accent: UiAccent, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val label = uiAccentLabel(accent)
     val controllerFocusEnabled = LocalControllerFocusEnabled.current
     var focused by remember { mutableStateOf(false) }
     val showFocusRing = focused && controllerFocusEnabled
@@ -2176,6 +2221,10 @@ private fun SetupAccentSwatch(accent: UiAccent, selected: Boolean, enabled: Bool
     Box(
         Modifier
             .size(SetupSwatchTarget)
+            .semantics {
+                contentDescription = label
+                this.selected = selected
+            }
             .border(if (ringColor == Color.Transparent) 0.dp else 2.dp, ringColor, CircleShape)
             .clip(CircleShape)
             .alpha(if (enabled) 1f else 0.48f)
@@ -2190,8 +2239,22 @@ private fun SetupAccentSwatch(accent: UiAccent, selected: Boolean, enabled: Bool
 /** A settings-style row whose trailing slot is a radio button — one of several exclusive options. */
 @Composable
 private fun SetupChoiceRow(label: String, value: String, selected: Boolean, onSelect: () -> Unit) {
-    val style = controlRowStyle()
-    ControlRow(onClick = onSelect) {
+    val style = controlRowStyle().copy(
+        verticalPadding = 5.dp,
+        contentGap = 1.dp,
+        labelStyle = MaterialTheme.typography.titleSmall,
+    )
+    ControlRow(
+        modifier = Modifier.semantics(mergeDescendants = true) {
+            role = Role.RadioButton
+            this.selected = selected
+        },
+        style = if (selected) style.copy(
+            containerRest = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                .compositeOver(MaterialTheme.colorScheme.surface),
+        ) else style,
+        onClick = onSelect,
+    ) {
         ControlRowLabels(
             label = label,
             value = value,
@@ -2199,7 +2262,7 @@ private fun SetupChoiceRow(label: String, value: String, selected: Boolean, onSe
             enabled = true,
             style = style,
         )
-        RadioButton(selected = selected, onClick = onSelect)
+        RadioButton(selected = selected, onClick = null)
     }
 }
 
@@ -2227,7 +2290,7 @@ private fun SetupSummaryRow(label: String, value: String) {
 }
 
 @Composable
-private fun SetupPointsCard(title: String, points: List<String>, highlightLastPoint: Boolean = false) {
+private fun SetupPointsCard(title: String, points: List<String>) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(OpenNowRadius.lg),
@@ -2243,10 +2306,7 @@ private fun SetupPointsCard(title: String, points: List<String>, highlightLastPo
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
-            points.forEachIndexed { index, point ->
-                val highlighted = highlightLastPoint && index == points.lastIndex
-                val pointColor = if (highlighted) MaterialTheme.colorScheme.error
-                else MaterialTheme.colorScheme.onSurfaceVariant
+            points.forEach { point ->
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm),
@@ -2257,13 +2317,12 @@ private fun SetupPointsCard(title: String, points: List<String>, highlightLastPo
                             .padding(top = 7.dp)
                             .size(5.dp)
                             .clip(CircleShape)
-                            .background(if (highlighted) pointColor else MaterialTheme.colorScheme.primary),
+                            .background(MaterialTheme.colorScheme.primary),
                     )
                     Text(
                         point,
-                        color = pointColor,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }
             }
@@ -2292,16 +2351,14 @@ private val SetupStep.titleRes: Int
         SetupStep.Appearance -> R.string.setup_appearance_title
         SetupStep.Streaming -> R.string.setup_streaming_title
         SetupStep.Play -> R.string.setup_play_title
-        SetupStep.Ready -> R.string.setup_ready_title
+        SetupStep.Ready -> R.string.setup_summary_title
         SetupStep.GeForceNow -> R.string.setup_gfn_title
     }
 
-private val SetupStep.subtitleRes: Int
+private val SetupStep.subtitleRes: Int?
     get() = when (this) {
-        SetupStep.Welcome -> R.string.setup_welcome_tagline
+        SetupStep.Welcome, SetupStep.GeForceNow, SetupStep.Streaming -> null
         SetupStep.Appearance -> R.string.setup_appearance_subtitle
-        SetupStep.Streaming -> R.string.setup_streaming_subtitle
         SetupStep.Play -> R.string.setup_play_subtitle
         SetupStep.Ready -> R.string.setup_ready_subtitle
-        SetupStep.GeForceNow -> R.string.setup_gfn_subtitle
     }

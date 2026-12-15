@@ -63,6 +63,40 @@ class StreamSessionRecoveryTrackerTest {
     }
 
     @Test
+    fun removedPeerCanRestartFromOneFreshMatchingWebRtcProbeOnly() {
+        val settings = StreamSettings(resolution = "1376x640", aspectRatio = "19.5:9", fps = 60)
+        val monitor = SessionMonitorSnapshot(returnedResolution = "1376x640", returnedFps = 60)
+        val ready = SessionInfo(
+            sessionId = "running",
+            status = 2,
+            serverIp = "stream.example.test",
+            signalingServer = "stream.example.test:443",
+            signalingUrl = "wss://stream.example.test/nvst/",
+            monitorSnapshot = monitor,
+        )
+        fun reuse(
+            probe: SessionInfo = ready,
+            mode: StreamSessionRecoveryMode = StreamSessionRecoveryMode.RefreshWebRtcPeer,
+            attempt: Int = 1,
+            profile: StreamSettings = settings,
+        ) = canReuseWebRtcPeerProbe(mode, attempt, ready.sessionId, probe, profile)
+
+        assertTrue(reuse())
+        assertTrue(reuse(ready.copy(status = 3)))
+        assertFalse(reuse(attempt = 2))
+        assertFalse(reuse(mode = StreamSessionRecoveryMode.RefreshSession))
+        assertFalse(reuse(mode = StreamSessionRecoveryMode.ResumeNvstAttachment))
+        assertFalse(reuse(profile = settings.copy(experimentalNvst = true)))
+        assertFalse(reuse(ready.copy(nativeTransportRequired = true)))
+        assertFalse(reuse(ready.copy(sessionId = "other")))
+        assertFalse(reuse(ready.copy(signalingUrl = "")))
+        for (status in listOf(0, 1, 4, 6, 7)) assertFalse(reuse(ready.copy(status = status)))
+        assertFalse(reuse(ready.copy(monitorSnapshot = null)))
+        assertFalse(reuse(ready.copy(monitorSnapshot = monitor.copy(returnedFps = 30))))
+        assertFalse(reuse(ready.copy(monitorSnapshot = monitor.copy(returnedResolution = "1280x720"))))
+    }
+
+    @Test
     fun directSessionHostsAreNotReusedForSessionCreation() {
         assertTrue(isLikelyDirectSessionServerUrl("https://66.22.139.37"))
         assertTrue(isLikelyDirectSessionServerUrl("https://66-22-139-37.cloudmatchbeta.nvidiagrid.net"))

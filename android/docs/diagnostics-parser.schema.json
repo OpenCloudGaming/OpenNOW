@@ -1855,6 +1855,16 @@
                         }
                     ]
                 },
+                "dlss": {
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/DlssRuntimeStats"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "receivedFps": {
                     "anyOf": [
                         {
@@ -1977,6 +1987,90 @@
                 }
             },
             "required": [],
+            "additionalProperties": true
+        },
+        "DlssRuntimeStats": {
+            "type": "object",
+            "properties": {
+                "frameGenerationActive": {
+                    "type": "boolean"
+                },
+                "superResolutionActive": {
+                    "type": "boolean"
+                },
+                "rayReconstructionActive": {
+                    "type": "boolean"
+                },
+                "currentMultiplier": {
+                    "type": "integer"
+                },
+                "fgModel": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "fgMode": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "srModel": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "srMode": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "srScale": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "rrModel": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "frameGenerationActive",
+                "superResolutionActive",
+                "rayReconstructionActive",
+                "currentMultiplier"
+            ],
             "additionalProperties": true
         },
         "SessionInfo": {

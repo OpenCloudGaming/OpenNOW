@@ -26,15 +26,22 @@ class PhysicalMouseDevicesTest {
     }
 
     @Test
+    fun compositeGamepadDoesNotTriggerKeyboardModeButTypingDevicesStillDo() {
+        val sources = InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_GAMEPAD
+        assertFalse(isKeyboardInputSource(sources, InputDevice.KEYBOARD_TYPE_ALPHABETIC, "Generic Gamepad"))
+        assertTrue(isKeyboardInputSource(sources, InputDevice.KEYBOARD_TYPE_ALPHABETIC, "USB Keyboard"))
+    }
+
+    @Test
     fun recognizesOnlyAlphabeticKeyboardSourcesAsPhysicalTypingDevices() {
         assertTrue(
-            isKeyboardInputSource(InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_ALPHABETIC),
+            isKeyboardInputSource(InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_ALPHABETIC, null),
         )
         assertFalse(
-            isKeyboardInputSource(InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC),
+            isKeyboardInputSource(InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC, null),
         )
         assertFalse(
-            isKeyboardInputSource(InputDevice.SOURCE_GAMEPAD, InputDevice.KEYBOARD_TYPE_ALPHABETIC),
+            isKeyboardInputSource(InputDevice.SOURCE_GAMEPAD, InputDevice.KEYBOARD_TYPE_ALPHABETIC, null),
         )
     }
 }

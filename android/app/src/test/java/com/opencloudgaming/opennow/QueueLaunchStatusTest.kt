@@ -237,6 +237,28 @@ class QueueLaunchStatusTest {
         )
     }
 
+    @Test
+    fun cancellingRecoveryTargetsTheOriginalAllocationEvenDuringAPendingClaim() {
+        val original = session("original", null, 4, status = 3)
+        val recovery = OpenNowUiState(streamStatus = "connecting", recoveringSession = original)
+        assertFalse(recovery.isNativeStreamReady())
+        assertEquals(original, recovery.sessionForStop())
+        val pending = session("other", 3, 1)
+        assertEquals(original, recovery.copy(streamSession = pending).sessionForStop())
+        assertEquals(pending, OpenNowUiState(streamSession = pending).sessionForStop())
+    }
+
+    @Test
+    fun failedLookupKeepsResumeAndSuccessfulEmptyLookupClearsItOnlyWhenIdle() {
+        val queued = ActiveSessionInfo(sessionId = "queued", appId = 1, status = 1, queuePosition = 101)
+        val idle = OpenNowUiState(activeSession = queued)
+        assertEquals(queued, idle.withActiveSessionLookup(Result.failure(java.io.IOException())).activeSession)
+        assertNull(idle.withActiveSessionLookup(Result.success(null)).activeSession)
+        val launching = idle.copy(streamStatus = "queue")
+        assertEquals(queued, launching.withActiveSessionLookup(Result.success(null)).activeSession)
+        assertEquals(queued, OpenNowUiState().withActiveSessionLookup(Result.success(queued)).activeSession)
+    }
+
     private fun session(
         sessionId: String = "session",
         queuePosition: Int?,

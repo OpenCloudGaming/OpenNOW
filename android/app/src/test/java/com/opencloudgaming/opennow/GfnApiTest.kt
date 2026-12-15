@@ -20,6 +20,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GfnApiTest {
+    @Test fun paidNvidiaSessionsKeepGraphicsSettingsAcrossInputModesAndTransports() {
+        val profile = StreamSettings(
+            resolution = "1680x720", aspectRatio = "21:9", fps = 60,
+            codec = VideoCodec.H265, colorQuality = ColorQuality.TenBit420, maxBitrateMbps = 35,
+        )
+        for (settings in listOf(
+            profile.eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "PERFORMANCE"), null, false),
+            profile.eligibleForAndroidLaunch(null, "ULTIMATE", false),
+        )) {
+            for (mode in listOf(GfnAppLaunchMode.TOUCH_FRIENDLY, GfnAppLaunchMode.GAMEPAD_FRIENDLY)) {
+                for (nvst in listOf(false, true)) {
+                    val request = buildMinimalClaimRequestBody(
+                        "123", "device", settings.copy(experimentalNvst = nvst),
+                        streamingBaseUrl = "https://prod.cloudmatchbeta.nvidiagrid.net", appLaunchMode = mode,
+                    ).getValue("sessionRequestData").jsonObject
+                    assertTrue("mode=$mode nvst=$nvst", request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+                    assertEquals(mode, request.getValue("appLaunchMode").jsonPrimitive.int)
+                    val monitor = request.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
+                    assertEquals(1680, monitor.getValue("widthInPixels").jsonPrimitive.int)
+                    assertEquals(720, monitor.getValue("heightInPixels").jsonPrimitive.int)
+                }
+            }
+        }
+    }
+
+    @Test fun graphicsPersistenceKeepsFreeAndAllianceTouchDefaults() {
+        val paid = StreamSettings().eligibleForAndroidLaunch(null, "PERFORMANCE", false)
+        val free = paid.eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "FREE"), null, false)
+        for ((settings, base) in listOf(
+            free to "https://prod.cloudmatchbeta.nvidiagrid.net",
+            paid to "https://my-yes.yes.geforcenow.nvidiagrid.net",
+        )) {
+            val request = buildMinimalClaimRequestBody(
+                "123", "device", settings, streamingBaseUrl = base, appLaunchMode = GfnAppLaunchMode.TOUCH_FRIENDLY,
+            ).getValue("sessionRequestData").jsonObject
+            assertFalse(request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        }
+    }
+
     @Test fun websiteModeKeepsStandardResolutionMobileBrowserAllocation() {
         // 2.3.4 advertised Windows/DESKTOP for the free 1680x720 website profile;
         // the reported session then returned and decoded 1366x768 instead of ultrawide.
@@ -150,6 +189,17 @@ class GfnApiTest {
         assertEquals("apps.gxn.nvidia.com", fallback?.host)
         assertEquals(primary.encodedPath, fallback?.encodedPath)
         assertEquals(primary.encodedQuery, fallback?.encodedQuery)
+    }
+
+    @Test
+    fun blockedCatalogResponseDoesNotExposeTheErrorPageOrRejectSavedCredentials() {
+        val page = "<!DOCTYPE HTML><title>ERROR: The request could not be satisfied</title>"
+        val error = runCatching { parseGfnGraphQlResponse(403, page, "GFN GraphQL") }.exceptionOrNull()
+        assertTrue(error is GfnGraphQlBlockedException)
+        assertFalse(error?.message.orEmpty().contains("<"))
+        val forbidden = runCatching { parseGfnGraphQlResponse(403, """{"error":"Forbidden"}""", "GFN GraphQL") }
+        assertTrue(forbidden.exceptionOrNull() is IllegalStateException)
+        assertEquals(buildJsonObject {}, parseGfnGraphQlResponse(200, "{}", "GFN GraphQL"))
     }
 
     @Test

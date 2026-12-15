@@ -109,11 +109,7 @@ internal fun DlssOverrideSettings(
 @Composable
 private fun DlssModelPicker(models: List<Int>, selected: Int, onSelect: (Int) -> Unit) {
     val options = models.map { model ->
-        val label = when (model) {
-            0 -> stringResource(R.string.settings_dlss_in_game)
-            1 -> stringResource(R.string.stream_preset_recommended)
-            else -> stringResource(R.string.settings_dlss_model_preset_option, ('A' + (model - 2)).toString())
-        }
+        val label = if (model == 0) stringResource(R.string.settings_dlss_in_game) else dlssModelLabel(model)
         ChoiceMenuOption(model.toString(), label)
     }
     ChoiceMenuRow(
@@ -122,6 +118,16 @@ private fun DlssModelPicker(models: List<Int>, selected: Int, onSelect: (Int) ->
         selectedLabel = options.first { it.value == selected.toString() }.label,
         selectedValue = selected.toString(),
     ) { onSelect(it.toInt()) }
+}
+
+@Composable
+internal fun dlssModelLabel(model: Int, compact: Boolean = false): String = when (model) {
+    1 -> stringResource(R.string.stream_preset_recommended)
+    in 2..14 -> {
+        val letter = ('A' + (model - 2)).toString()
+        if (compact) letter else stringResource(R.string.settings_dlss_model_preset_option, letter)
+    }
+    else -> ""
 }
 
 @Composable
@@ -134,7 +140,7 @@ private fun DlssSettingsHint(text: String) {
     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private val DlssSuperResolutionMode.labelRes: Int
+internal val DlssSuperResolutionMode.labelRes: Int
     get() = when (this) {
         DlssSuperResolutionMode.InGame -> R.string.settings_dlss_in_game
         DlssSuperResolutionMode.Dlaa -> R.string.settings_dlss_dlaa

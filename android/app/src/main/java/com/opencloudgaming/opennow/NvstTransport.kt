@@ -209,6 +209,7 @@ internal class NvstTransport(
     @Volatile private var decodeTimeMs: Double? = null
     private var decoderInput: NvstDecoderInput? = null
     private val decodeInfo = VideoDecoder.DecodeInfo(false, 0)
+    private val dlssStats = GfnDlssStats()
     private val decodedSize = DecodedResolutionTracker()
     private val initialDecoderSize = nvstDecoderInitialSize(session, settings)
     private val inputWorker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
@@ -264,7 +265,13 @@ internal class NvstTransport(
     }
 
     @Keep fun onNativeInput(bytes: ByteArray) {
-        if (!stopped && inputReady) NvstHaptics.parse(bytes).forEach(rumble)
+        if (stopped) return
+        // Custom SCTP messages share this callback with binary input feedback.
+        if (bytes.firstOrNull() == '{'.code.toByte()) {
+            dlssStats.receive(bytes.decodeToString())
+        } else if (inputReady) {
+            NvstHaptics.parse(bytes).forEach(rumble)
+        }
     }
 
     @Keep fun onNativeEvent(kind: String, detail: String) {
@@ -295,6 +302,7 @@ internal class NvstTransport(
             val decodedFps = (decodedFrames.getAndSet(0) / seconds).toInt()
             stats(StreamRuntimeStats(
                 codec = codecName,
+                dlss = dlssStats.latest,
                 fps = decodedFps,
                 decodeMs = decodeTimeMs,
                 receivedFps = (receivedFrames.getAndSet(0) / seconds).toInt(),

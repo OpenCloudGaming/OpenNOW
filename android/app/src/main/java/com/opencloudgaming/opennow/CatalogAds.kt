@@ -75,10 +75,15 @@ private val CATALOG_AD_LIFETIME = 55.minutes
 private val CATALOG_AD_RETRY_DELAY = 30.seconds
 
 @Stable
-internal class CatalogAdAccess(val activity: ComponentActivity, val consent: AdConsent) {
+internal class CatalogAdAccess(
+    val activity: ComponentActivity,
+    val consent: AdConsent,
+    val policy: OpenNowAdPolicy,
+) {
     val storeTopAd = mutableStateOf<NativeAd?>(null)
     val libraryTopAd = mutableStateOf<NativeAd?>(null)
     val canShowAds: Boolean get() = consent.canRequestAds && !consent.showingForm
+    fun canShowTopAd(page: AppPage): Boolean = policy.topAdEnabled(page) && canShowAds
 }
 
 @Stable
@@ -93,7 +98,15 @@ internal class CatalogAdSlots(gameCount: Int, val interval: Int) {
     }
 }
 
+internal fun OpenNowAdPolicy.topAdEnabled(page: AppPage): Boolean = when (page) {
+    AppPage.Home -> store
+    AppPage.Library -> library
+    else -> false
+}
+
 internal fun canShowCatalogAds(state: OpenNowUiState): Boolean {
+    val policy = state.adPolicy ?: return false
+    if (!policy.catalog && !policy.topAdEnabled(state.page)) return false
     if ((state.page != AppPage.Home && state.page != AppPage.Library) || state.androidPictureInPictureActive) return false
     if (state.streamStatus == "idle") return true
     if (state.streamStatus != "queue" || !state.streamLaunchMinimized ||
@@ -106,16 +119,20 @@ internal fun canShowCatalogAds(state: OpenNowUiState): Boolean {
 }
 
 @Composable
-internal fun rememberCatalogAdAccess(enabled: Boolean, topPage: AppPage?): CatalogAdAccess? {
-    if (!enabled) return null
+internal fun rememberCatalogAdAccess(policy: OpenNowAdPolicy?, topPage: AppPage?): CatalogAdAccess? {
+    if (policy == null) return null
     val activity = LocalActivity.current as? ComponentActivity ?: return null
     val consent = rememberAdConsent(activity)
-    val access = remember(activity, consent) { CatalogAdAccess(activity, consent) }
+    val access = remember(activity, consent, policy) { CatalogAdAccess(activity, consent, policy) }
     val visibleTopPage by rememberUpdatedState(topPage)
     if (access.canShowAds) {
         LaunchedEffect(access) {
-            launch { keepTopCatalogAdLoaded(access, access.storeTopAd) { visibleTopPage == AppPage.Home } }
-            launch { keepTopCatalogAdLoaded(access, access.libraryTopAd) { visibleTopPage == AppPage.Library } }
+            if (policy.store) launch {
+                keepTopCatalogAdLoaded(access, access.storeTopAd) { visibleTopPage == AppPage.Home }
+            }
+            if (policy.library) launch {
+                keepTopCatalogAdLoaded(access, access.libraryTopAd) { visibleTopPage == AppPage.Library }
+            }
         }
     }
     return access
@@ -165,7 +182,7 @@ internal fun rememberCatalogNativeAds(
     gameCount: Int,
     grid: LazyGridState,
 ): CatalogAdSlots? {
-    if (access?.canShowAds != true || gameCount < TARGET_GAMES_BETWEEN_ADS) return null
+    if (access?.canShowAds != true || !access.policy.catalog || gameCount < TARGET_GAMES_BETWEEN_ADS) return null
     val interval by remember(grid) {
         derivedStateOf { grid.layoutInfo.maxSpan.takeIf { it > 0 }?.let(::catalogAdInterval) }
     }
@@ -250,7 +267,7 @@ internal fun visibleCatalogGameCounts(layout: LazyGridLayoutInfo, gameCount: Int
 }
 
 internal fun LazyGridScope.catalogTopAdItem(access: CatalogAdAccess?, page: AppPage) {
-    if (access?.canShowAds != true) return
+    if (access?.canShowTopAd(page) != true) return
     // The leading key stays in place so a filled ad can appear at the top without a scroll reset.
     item(key = CATALOG_TOP_AD_KEY, span = { GridItemSpan(maxLineSpan) }, contentType = CATALOG_AD_CONTENT_TYPE) {
         CatalogTopAdRow(access, page)
@@ -259,7 +276,7 @@ internal fun LazyGridScope.catalogTopAdItem(access: CatalogAdAccess?, page: AppP
 
 @Composable
 internal fun CatalogTopAdRow(access: CatalogAdAccess?, page: AppPage, modifier: Modifier = Modifier) {
-    if (access?.canShowAds != true) return
+    if (access?.canShowTopAd(page) != true) return
     val slot = if (page == AppPage.Library) access.libraryTopAd else access.storeTopAd
     CatalogAdRow(slot.value, compact = true, modifier = modifier)
 }

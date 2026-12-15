@@ -74,6 +74,15 @@ internal val SpaceIce = Color(0xFFB8E6EF)
 internal fun shouldUseSpaceUi(enabled: Boolean, page: AppPage): Boolean =
     enabled && page != AppPage.Stream
 
+/** Setup and the signed-in shell share one presentation, including after an appearance reward. */
+internal val OpenNowUiState.usesSpaceUiTheme: Boolean
+    get() = when {
+        showsSetupFlow -> settings.experimentalSpaceUi
+        !hasCloudAccount -> false
+        pendingStoreChoiceGame != null || pendingPrintedWasteGame != null -> settings.experimentalSpaceUi
+        else -> shouldUseSpaceUi(settings.experimentalSpaceUi, page)
+    }
+
 /** Browsing uses immersive bars only in landscape; stream bars retain their existing owner. */
 internal fun shouldHideSpaceUiSystemBars(enabled: Boolean, landscape: Boolean, page: AppPage): Boolean =
     shouldUseSpaceUi(enabled, page) && landscape
@@ -170,7 +179,7 @@ internal fun SpaceUiScreen(
         adsAccess.takeIf { state.page == AppPage.Library || discoverCatalog }, games.size, gridState,
     )
     val adInterval by rememberUpdatedState(ads?.interval)
-    val hasLibraryTopAdSlot by rememberUpdatedState(adsAccess?.canShowAds == true && state.page == AppPage.Library)
+    val hasLibraryTopAdSlot by rememberUpdatedState(state.page == AppPage.Library && adsAccess?.canShowTopAd(AppPage.Library) == true)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(state.page, games.isNotEmpty(), inputEnabled, windowFocused, portraitLayout, keyboardNavigation, discoverCatalog) {
         if (inputEnabled && windowFocused && (!portraitLayout || keyboardNavigation)) {

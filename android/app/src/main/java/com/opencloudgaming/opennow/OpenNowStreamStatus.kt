@@ -316,31 +316,24 @@ internal fun StreamStatsPill(
         modifier = modifier
             .padding(OpenNowSpacing.sm)
             .widthIn(max = if (compact) 720.dp else 300.dp),
-        shape = RoundedCornerShape(if (compact) OpenNowRadius.full else OpenNowRadius.lg),
+        shape = RoundedCornerShape(if (compact && !metrics.hasDlss) OpenNowRadius.full else OpenNowRadius.lg),
         // This sits over gameplay, so keep the capsule clean and borderless. Top-level Cinema
         // chrome must not leak into the in-stream status overlay.
         color = Panel.copy(alpha = backgroundAlpha),
         tonalElevation = 0.dp,
     ) {
-        if (compact) {
-            Row(
-                Modifier.padding(horizontal = OpenNowSpacing.md, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                touchControlsButton()
-                StreamStatsMetricItems(streamStats, streamSettings, metrics, deviceStatus, sessionStartBatteryPercent, sessionStartedAtMs, sessionNowMs, serverLocation)
-                keyboardButton()
-            }
-        } else {
+        Column(
+            Modifier.padding(horizontal = OpenNowSpacing.md, vertical = if (compact) 6.dp else OpenNowSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
+        ) {
             FlowRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OpenNowSpacing.md, vertical = OpenNowSpacing.sm),
-                maxItemsInEachRow = 2,
+                modifier = if (compact) Modifier else Modifier.fillMaxWidth(),
+                maxItemsInEachRow = if (compact) Int.MAX_VALUE else 2,
                 horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
+                if (compact) touchControlsButton()
                 StreamStatsMetricItems(
                     streamStats,
                     streamSettings,
@@ -350,12 +343,12 @@ internal fun StreamStatsPill(
                     sessionStartedAtMs,
                     sessionNowMs,
                     serverLocation,
-                    // Two aligned columns instead of a ragged pair of runs.
-                    itemModifier = Modifier.weight(1f),
+                    itemModifier = if (compact) Modifier else Modifier.weight(1f),
                 )
-                touchControlsButton()
+                if (!compact) touchControlsButton()
                 keyboardButton()
             }
+            DlssStatsRow(metrics, streamStats.dlss, compact)
         }
     }
 }
@@ -524,6 +517,59 @@ private fun StreamStatsMetricItems(
     if (metrics.location && !serverLocation.isNullOrBlank()) {
         val displayName = serverLocation.removePrefix("NPA-").removePrefix("NP-").uppercase()
         StreamStatsText(displayName, modifier = itemModifier)
+    }
+}
+
+/** Start below the ordinary metrics and keep each DLSS reading together when wrapping. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DlssStatsRow(metrics: StreamStatsMetrics, report: DlssRuntimeStats?, compact: Boolean) {
+    if (!metrics.hasDlss) return
+    FlowRow(
+        maxItemsInEachRow = if (compact) Int.MAX_VALUE else 1,
+        horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
+    ) {
+        DlssMetricItems(metrics, report, compact)
+    }
+}
+
+@Composable
+private fun DlssMetricItems(metrics: StreamStatsMetrics, report: DlssRuntimeStats?, compact: Boolean) {
+    @Composable
+    fun metric(item: StreamStatusItem, active: Boolean?, model: Int?, detail: String = "") {
+        val label = stringResource(item.labelRes)
+        val value = when (active) {
+            null -> NO_STAT_VALUE
+            false -> stringResource(R.string.stream_stats_dlss_inactive)
+            true -> {
+                val preset = dlssModelLabel(model ?: 0, compact)
+                listOf(preset, detail).filter { it.isNotEmpty() }.joinToString(" · ")
+                    .ifEmpty { stringResource(R.string.common_active) }
+            }
+        }
+        StreamStatsText(value = "$label $value")
+    }
+
+    if (metrics.dlssFrameGeneration) {
+        val mode = when (report?.fgMode) {
+            1 -> stringResource(R.string.stream_stats_dlss_dynamic)
+            2 -> stringResource(R.string.stream_stats_dlss_fixed)
+            else -> ""
+        }
+        val multiplier = report?.currentMultiplier?.takeIf { it > 0 }
+            ?.let { stringResource(R.string.settings_dlss_multiplier, it) }.orEmpty()
+        metric(StreamStatusItem.DlssFrameGeneration, report?.frameGenerationActive, report?.fgModel, "$mode $multiplier".trim())
+    }
+    if (metrics.dlssSuperResolution) {
+        val mode = DlssSuperResolutionMode.entries.firstOrNull { it.wireValue == report?.srMode }
+            ?.takeUnless { it == DlssSuperResolutionMode.InGame }
+            ?.let { stringResource(it.labelRes) }.orEmpty()
+        val scale = report?.srScale?.let { "$it%" }.orEmpty()
+        metric(StreamStatusItem.DlssSuperResolution, report?.superResolutionActive, report?.srModel, "$mode $scale".trim())
+    }
+    if (metrics.dlssRayReconstruction) {
+        metric(StreamStatusItem.DlssRayReconstruction, report?.rayReconstructionActive, report?.rrModel)
     }
 }
 
@@ -804,15 +850,12 @@ internal fun initialStreamConnectionStatus(nativeState: String): InitialStreamCo
             title = "Preparing your stream",
             detail = "Getting the secure video connection ready.",
         )
-        normalized.startsWith("Connecting signaling", ignoreCase = true) -> InitialStreamConnectionStatus(
+        // The signaling socket can be open before the server offers a media connection.
+        normalized.startsWith("Connecting signaling", ignoreCase = true) ||
+            normalized.startsWith("Waiting for offer", ignoreCase = true) -> InitialStreamConnectionStatus(
             phase = "Connecting",
             title = "Connecting to your game",
             detail = "Opening a secure connection to the streaming server.",
-        )
-        normalized.startsWith("Waiting for offer", ignoreCase = true) -> InitialStreamConnectionStatus(
-            phase = "Waiting for video",
-            title = "Starting the video stream",
-            detail = "The server is preparing the first video frame.",
         )
         normalized.equals("ICE CHECKING", ignoreCase = true) ||
             normalized.equals("ICE NEW", ignoreCase = true) -> InitialStreamConnectionStatus(
@@ -836,7 +879,8 @@ internal fun initialStreamConnectionStatus(nativeState: String): InitialStreamCo
             title = "Trying a compatible video mode",
             detail = "Restarting the initial video connection with safer settings.",
         )
-        normalized.startsWith("Reconnecting", ignoreCase = true) -> InitialStreamConnectionStatus(
+        normalized.startsWith("Reconnecting", ignoreCase = true) ||
+            normalized.startsWith("Timed out waiting for video offer", ignoreCase = true) -> InitialStreamConnectionStatus(
             phase = "Retrying connection",
             title = "Connecting again",
             detail = "The initial connection did not finish, so OpenNOW is retrying it.",

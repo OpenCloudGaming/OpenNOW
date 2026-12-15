@@ -236,6 +236,15 @@ class InputEncoderGamepadTest {
     }
 
     @Test
+    fun sileadInputDoesNotOccupyAControllerSlotOrRouteKeysAsGamepad() {
+        // Reported sources 0x501, with no axes and only C, Center, Back and Menu.
+        val sources = InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_GAMEPAD
+        assertFalse(AndroidControllerInput.isControllerDevice(sources, "uinput-silead"))
+        assertFalse(AndroidControllerInput.isControllerEvent(InputDevice.SOURCE_GAMEPAD, sources, "uinput-silead"))
+        assertTrue(AndroidControllerInput.isControllerDevice(sources, "Generic Bluetooth Controller"))
+    }
+
+    @Test
     fun androidTvReceiversWithGamepadSourceBitsStayOffTheGamepadRoute() {
         val keySource = InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_DPAD or InputDevice.SOURCE_GAMEPAD
         val bleSources = keySource or InputDevice.SOURCE_JOYSTICK

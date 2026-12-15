@@ -2795,6 +2795,15 @@ private fun LazyListScope.statusBarPageItems(
             }
         }
     }
+    if (settings.streamStatsMetrics.hasDlss) {
+        item {
+            Text(
+                stringResource(R.string.stream_stats_dlss_hint),
+                color = TextMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
     if (settings.streamStatsMetrics.wifiSsid) {
         item { StreamWifiNamePermissionHint() }
     }

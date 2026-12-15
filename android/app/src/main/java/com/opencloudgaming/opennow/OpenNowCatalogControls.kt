@@ -1405,6 +1405,7 @@ internal fun OpenNowAppIcon(
     size: androidx.compose.ui.unit.Dp,
     animate: Boolean = false,
     boosteroid: Boolean = false,
+    description: String = stringResource(R.string.app_name),
 ) {
     val spin = if (animate) {
         val transition = rememberInfiniteTransition(label = "active-app-icon")
@@ -1445,7 +1446,7 @@ internal fun OpenNowAppIcon(
         } else Modifier
     Image(
         painter = painterResource(if (boosteroid) R.drawable.opennow_logo_mark else R.drawable.opennow_icon),
-        contentDescription = "OpenNOW",
+        contentDescription = description,
         modifier = Modifier
             .size(size)
             .then(motionModifier)

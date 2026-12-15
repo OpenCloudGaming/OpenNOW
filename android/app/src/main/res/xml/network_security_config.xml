@@ -6,6 +6,13 @@
             <certificates src="user" />
         </trust-anchors>
     </base-config>
+    <!-- User-installed proxy certificates must not be able to rewrite OpenNOW policy responses. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">api.printedwaste.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>

@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import android.Manifest
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -806,7 +807,11 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                         )
                     }
                     if (selected) {
-                        Text(stringResource(R.string.common_active), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        ActiveAccountBadge(
+                            boosteroidActive = state.boosteroid.active,
+                            enabled = accountActionsEnabled,
+                            onSwitch = viewModel::signInToBoosteroid,
+                        )
                     } else {
                         OutlinedButton(onClick = { viewModel.switchCloudAccount(account) }, enabled = accountActionsEnabled, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
                             Text(stringResource(R.string.account_switch))
@@ -876,6 +881,35 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                         Toast.makeText(context, context.getString(R.string.error_no_browser), Toast.LENGTH_SHORT).show()
                     }
                 },
+            )
+        }
+    }
+}
+
+/** The shortcut only lasts while the active account is on screen. */
+@Composable
+internal fun ActiveAccountBadge(boosteroidActive: Boolean, enabled: Boolean, onSwitch: () -> Unit) {
+    val allowShortcut = BOOSTEROID_AVAILABLE && !boosteroidActive
+    val taps = remember(allowShortcut) { RapidTapTracker(requiredTapCount = 3, windowMs = 1_500L) }
+    var revealed by remember(allowShortcut) { mutableStateOf(false) }
+    if (revealed && allowShortcut) {
+        IconButton(onClick = onSwitch, enabled = enabled) {
+            OpenNowAppIcon(size = 40.dp, boosteroid = true, description = stringResource(R.string.boosteroid_name))
+        }
+    } else {
+        Box(
+            if (!allowShortcut) Modifier else Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = enabled) { revealed = taps.recordTap(SystemClock.elapsedRealtime()) }
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                stringResource(R.string.common_active),
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
             )
         }
     }

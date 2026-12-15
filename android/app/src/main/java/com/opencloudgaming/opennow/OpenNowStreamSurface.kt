@@ -815,6 +815,7 @@ internal fun StreamScreen(
     }
     LaunchedEffect(
         streamTransportIdentity,
+        state.streamRecoveryGeneration,
         streamReady,
         microphonePermissionGranted,
         microphonePermissionResolved,

@@ -75,6 +75,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -145,6 +146,7 @@ internal data class ChoiceMenuOption(
 )
 
 internal data class AndroidCodecChoicePresentation(
+    val effectiveCodec: VideoCodec,
     val options: List<ChoiceMenuOption>,
     val selectedLabel: String,
 )
@@ -159,6 +161,7 @@ internal fun androidCodecChoicePresentation(
     val settingsAvailableStream = stream.withAndroidSettingsAvailability()
     val effectiveCodec = settingsAvailableStream.adjustedForDevice(codecReport).codec
     return AndroidCodecChoicePresentation(
+        effectiveCodec = effectiveCodec,
         options = VideoCodec.entries.map { codec ->
             val launchUsable = codecReport
                 ?.capabilities
@@ -376,6 +379,7 @@ internal fun SettingsScreen(
     LaunchedEffect(state.settingsRouteTarget) {
         val routeTarget = state.settingsRouteTarget ?: return@LaunchedEffect
         val routeCategory = when (routeTarget) {
+            SettingsRouteTarget.BugReports -> SettingsCategory.BugReports
             SettingsRouteTarget.Account -> SettingsCategory.Account
             SettingsRouteTarget.General -> SettingsCategory.General
             SettingsRouteTarget.Stream -> SettingsCategory.Stream
@@ -1548,7 +1552,7 @@ private fun SettingsContent(
                     checked = settings.experimentalSpaceUi,
                     onCheckedChange = viewModel::setSpaceUiEnabled,
                 )
-                if (!state.canCustomizeAppearance) {
+                if (!state.canCustomizeAppearance && state.adPolicy?.personalization == true) {
                     AppearanceUnlockOffer(
                         onEarned = viewModel::unlockAppearanceCustomization,
                         isCurrentDestination = { viewModel.screenState.value.page == AppPage.Settings },
@@ -1813,6 +1817,7 @@ private fun SettingsContent(
     CategorySettingsSection(selectedCategory, SettingsCategory.BugReports, searchQuery, if (selectedCategory == SettingsCategory.BugReports && searchQuery.isBlank()) "" else stringResource(R.string.settings_category_bug_reports), "bug", "report", "issue", "status", "reply", "comment", "support", "published", "vote", "logs") {
                 BugReportsSettings(
                     publishedState = state.publishedBugs,
+                    requestedReportId = state.bugReportThreads.requestedReportId,
                     onRefreshPublished = { viewModel.refreshPublishedBugs() },
                     onLoadMore = { viewModel.refreshPublishedBugs(loadMore = true) },
                     onVote = viewModel::votePublishedBug,
@@ -1820,6 +1825,7 @@ private fun SettingsContent(
                 ) {
                     BugReportThreadsSettings(
                         state = state.bugReportThreads,
+                        onReplyOpened = viewModel::consumeBugReportReply,
                         onRefresh = viewModel::refreshBugReportThreads,
                         onNewReport = {
                             viewModel.resetBugReportSubmission()
@@ -1916,13 +1922,28 @@ private fun SettingsContent(
             }
     CategorySettingsSection(
         selectedCategory, SettingsCategory.About, searchQuery, stringResource(R.string.settings_section_notices),
-        stringResource(R.string.settings_notice_ads), "advertising",
+        stringResource(R.string.settings_notice_ads), stringResource(R.string.ad_support_id), "advertising",
     ) {
         var showAdsNotice by remember { mutableStateOf(false) }
         ControlNavigationRow(
             label = stringResource(R.string.settings_notice_ads),
             onClick = { showAdsNotice = true },
         )
+        state.adSupportId?.let { id ->
+            val clipboard = LocalClipboard.current
+            val scope = rememberCoroutineScope()
+            ControlActionRow(
+                label = stringResource(R.string.ad_support_id),
+                value = id,
+                actionLabel = stringResource(R.string.ad_support_copy),
+                onClick = {
+                    scope.launch {
+                        clipboard.copyPlainText(id)
+                        Toast.makeText(context, R.string.ad_support_copied, Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+        }
         if (showAdsNotice) {
             SupportNoticeDialog(onDismiss = { showAdsNotice = false })
         }

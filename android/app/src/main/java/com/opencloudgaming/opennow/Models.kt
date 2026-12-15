@@ -124,8 +124,17 @@ data class StreamStatsMetrics(
     val packetLoss: Boolean = false,
     val clock: Boolean = false,
     val wifiSsid: Boolean = false,
+    val dlssFrameGeneration: Boolean = false,
+    val dlssSuperResolution: Boolean = false,
+    val dlssRayReconstruction: Boolean = false,
 ) {
-    fun enabledCount(): Int = listOf(fps, ping, bitrate, battery, sessionBattery, playtime, connection, resolution, codec, location, latency, packetLoss, clock, wifiSsid).count { it }
+    val hasDlss: Boolean get() = dlssFrameGeneration || dlssSuperResolution || dlssRayReconstruction
+
+    fun enabledCount(): Int = listOf(
+        fps, ping, bitrate, battery, sessionBattery, playtime, connection, resolution, codec,
+        location, latency, packetLoss, clock, wifiSsid,
+        dlssFrameGeneration, dlssSuperResolution, dlssRayReconstruction,
+    ).count { it }
 }
 
 @Serializable
@@ -243,6 +252,8 @@ data class StreamSettings(
     val recordingSharpeningAmount: Float = 0.25f,
     val recordingMicrophoneEnabled: Boolean = false,
     val recordingCameraEnabled: Boolean = false,
+    /** Recompute for the signed-in account at launch. Never store this in settings or backups. */
+    @kotlinx.serialization.Transient val canPersistInGameSettings: Boolean = false,
 )
 
 internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): StreamSettings =
@@ -1287,6 +1298,7 @@ internal fun StreamSettings.eligibleForAndroidLaunch(
         .withAndroidSettingsAvailability()
         .withAndroidHdrCompatibility(androidTvProfile)
         .withCodecColorCompatibility()
+        .copy(canPersistInGameSettings = effectiveStreamingPlan(subscriptionInfo, fallbackMembershipTier) != StreamResolutionPlan.Free)
 
 private fun isKnownStreamResolution(resolution: String): Boolean =
     STREAM_RESOLUTION_OPTIONS.any { it.value == resolution }
@@ -2231,6 +2243,7 @@ data class StreamRuntimeStats(
     val pingMs: Int? = null,
     val fps: Int? = null,
     val gameFps: Int? = null,
+    val dlss: DlssRuntimeStats? = null,
     val receivedFps: Int? = null,
     val decodedFps: Int? = null,
     val resolution: String? = null,

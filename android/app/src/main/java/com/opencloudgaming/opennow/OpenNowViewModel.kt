@@ -29,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,6 +66,7 @@ enum class AppPage {
 }
 
 enum class SettingsRouteTarget {
+    BugReports,
     Account,
     General,
     Stream,
@@ -195,6 +197,25 @@ internal fun streamSessionRecoveryDisposition(
     }
 }
 
+/** A removed WebRTC peer needs a new registration, not a new allocation. Reuse only the
+ * first fresh, complete confirmation of this exact session. Repeated failures take the
+ * full lookup and validation path within the existing session recovery budget.
+ */
+internal fun canReuseWebRtcPeerProbe(
+    mode: StreamSessionRecoveryMode,
+    attempt: Int,
+    previousSessionId: String,
+    probe: SessionInfo,
+    settings: StreamSettings,
+): Boolean {
+    if (mode != StreamSessionRecoveryMode.RefreshWebRtcPeer || attempt != 1) return false
+    if (previousSessionId.isBlank() || probe.sessionId != previousSessionId || !probe.isReadyForStream()) return false
+    if (probe.nativeTransportRequired || probe.usesNvstTransport(settings)) return false
+    val monitor = probe.monitorSnapshot ?: return false
+    return parseResolutionPixelsOrNull(monitor.returnedResolution) == streamResolutionPixels(settings) &&
+        monitor.returnedFps == settings.fps
+}
+
 internal fun isLikelyDirectSessionServerUrl(value: String): Boolean {
     val host = value.toHttpUrlOrNull()?.host ?: return false
     fun isIpv4Parts(parts: List<String>): Boolean =
@@ -303,6 +324,8 @@ data class OpenNowUiState(
     val settingsRouteTarget: SettingsRouteTarget? = null,
     val settings: AppSettings = AppSettings(),
     val androidTvProfile: Boolean = false,
+    val adPolicy: OpenNowAdPolicy? = OpenNowAdPolicy(),
+    val adSupportId: String? = null,
     val appearanceCustomizationUnlocked: Boolean = false,
     val supportNoticeDismissed: Boolean = false,
     val codecReport: RuntimeCodecReport? = null,
@@ -313,6 +336,10 @@ data class OpenNowUiState(
     val activeSession: ActiveSessionInfo? = null,
     val activeSessionDecision: ActiveSessionDecision? = null,
     val streamSession: SessionInfo? = null,
+    // Detach the renderer during recovery without losing the allocation targeted by Cancel.
+    val recoveringSession: SessionInfo? = null,
+    // A same-endpoint recovery can finish before Compose observes the intermediate null session.
+    val streamRecoveryGeneration: Long = 0,
     val manuallySelectedServerForReport: Boolean = false,
     val activeStreamSettings: StreamSettings? = null,
     val resumedStreamSession: Boolean = false,
@@ -376,6 +403,11 @@ internal fun OpenNowUiState.hasLoadedCatalogGames(): Boolean =
 internal const val CATALOG_RETRY_MAX_ATTEMPTS = 4
 internal const val CATALOG_RETRY_BASE_DELAY_MS = 2_000L
 internal const val CATALOG_RETRY_MAX_DELAY_MS = 30_000L
+
+// A CDN block has already survived the alternate endpoint. Wait for a manual refresh
+// or foreground transition instead of repeating the same catalog and sign-in requests.
+internal fun shouldScheduleCatalogRetry(error: Throwable, attempt: Int): Boolean =
+    error !is GfnGraphQlBlockedException && attempt < CATALOG_RETRY_MAX_ATTEMPTS
 
 internal fun catalogRetryDelayMs(attempt: Int): Long =
     (CATALOG_RETRY_BASE_DELAY_MS shl attempt.coerceIn(0, 16)).coerceAtMost(CATALOG_RETRY_MAX_DELAY_MS)
@@ -464,6 +496,14 @@ internal fun shouldRetryCatalogLoad(
     loadFailed: Boolean = false,
 ): Boolean = signedIn && loadAttempted && (loadFailed || !hasGames) && !loadInFlight && !streamActive
 
+internal fun OpenNowUiState.sessionForStop(): SessionInfo? = recoveringSession ?: streamSession
+
+internal fun OpenNowUiState.withActiveSessionLookup(result: Result<ActiveSessionInfo?>): OpenNowUiState {
+    // Only a successful, empty response establishes that Resume should disappear.
+    if (streamStatus != "idle" || result.isFailure) return this
+    return copy(activeSession = result.getOrNull())
+}
+
 internal fun OpenNowUiState.isNativeStreamReady(): Boolean =
     streamStatus in setOf("connecting", "streaming") &&
         streamSession?.isReadyForStream() == true
@@ -531,6 +571,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         diagnosticsSink = { response -> recordSessionDiagnosticResponse(response) },
         isAndroidTv = isAndroidTvProfile(application),
     )
+    private val adPolicies = OpenNowAdPolicyRepository(http)
     private val appMessages = AppMessageRepository(application, http)
     private var appMessageCheckAt = 0L
     private val appMessageMutex = Mutex()
@@ -607,6 +648,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             librarySortId = initialSettings.librarySortId,
             libraryFilterIds = initialSettings.libraryFilterIds,
             androidTvProfile = androidTvProfile,
+            adPolicy = null, // Wait for the first bounded check before loading an ad.
             appearanceCustomizationUnlocked = monetizationPreferences.customizationUnlocked,
             supportNoticeDismissed = monetizationPreferences.supportNoticeDismissed,
             androidUpdate = appUpdater.state.value,
@@ -726,6 +768,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         primeCatalogFromCache()
         startDeviceCapabilityProbe()
         initialize()
+    }
+
+    internal suspend fun monitorAdPolicy() {
+        adPolicies.monitor { policy, id ->
+            _state.update { it.copy(adPolicy = policy, adSupportId = id) }
+        }
     }
 
     suspend fun checkAppMessage() {
@@ -1133,10 +1181,6 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun scheduleCatalogRetry() {
-        if (catalogRetryAttempt >= CATALOG_RETRY_MAX_ATTEMPTS) {
-            recordDebugEvent("catalog", "Catalog retries exhausted after $catalogRetryAttempt attempts")
-            return
-        }
         val delayMs = catalogRetryDelayMs(catalogRetryAttempt)
         catalogRetryAttempt += 1
         recordDebugEvent("catalog", "Scheduling catalog retry attempt=$catalogRetryAttempt inMs=$delayMs")
@@ -1267,6 +1311,32 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private var openReportJob: Job? = null
+
+    fun openBugReportReply(reportId: String) {
+        openReportJob?.cancel()
+        openReportJob = viewModelScope.launch {
+            // Never navigate away from a game in progress for a notification tap.
+            screenState.first { it.hasCloudAccount && it.page != AppPage.Stream }
+            _state.update {
+                it.copy(
+                    page = AppPage.Settings,
+                    selectedGame = null,
+                    settingsRouteTarget = SettingsRouteTarget.BugReports,
+                    bugReportThreads = it.bugReportThreads.copy(requestedReportId = reportId),
+                )
+            }
+            refreshBugReportThreads()
+        }
+    }
+
+    fun consumeBugReportReply(reportId: String) {
+        _state.update {
+            if (it.bugReportThreads.requestedReportId != reportId) it
+            else it.copy(bugReportThreads = it.bugReportThreads.copy(requestedReportId = null))
+        }
+    }
+
     fun refreshBugReportThreads() {
         val threadState = state.value.bugReportThreads
         // A refresh used to replace the state while a reply was in flight, re-enabling the Send
@@ -1287,6 +1357,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     http = http,
                     reporterId = androidBugReportReporterId(authStore.stableDeviceId()),
                 )
+                openNowApplication.bugReportReplies.sync(reports)
                 _state.update {
                     it.copy(
                         bugReportThreads = it.bugReportThreads.copy(
@@ -1353,6 +1424,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     comment = comment,
                     files = replyFiles,
                 )
+                openNowApplication.bugReportReplies.sync(listOf(updated))
                 _state.update { current ->
                     val reports = current.bugReportThreads.reports
                         .map { if (it.id == updated.id) updated else it }
@@ -1404,9 +1476,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 val reporterId = androidBugReportReporterId(authStore.stableDeviceId())
                 val updated = if (delete) {
                     deleteAndroidBugReport(http, reporterId, reportId)
+                    openNowApplication.bugReportReplies.removed(reportId)
                     null
                 } else {
-                    closeAndroidBugReport(http, reporterId, reportId)
+                    closeAndroidBugReport(http, reporterId, reportId).also {
+                        openNowApplication.bugReportReplies.sync(listOf(it))
+                    }
                 }
                 _state.update { current ->
                     val reports = if (delete) current.bugReportThreads.reports.filterNot { it.id == reportId }
@@ -1491,6 +1566,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         details = details,
                     ),
                 )
+                openNowApplication.bugReportReplies.submitted(receipt.reference)
                 recordDebugEvent(
                     "bug-report",
                     "PrintedWaste bug report submitted knownIssueOverride=${knownIssueOverrideKey ?: "none"}",
@@ -2497,7 +2573,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun keepLockedAppearance(next: AppSettings, current: AppSettings): AppSettings =
-        if (androidTvProfile || monetizationPreferences.customizationUnlocked) next else next.withAppearanceFrom(current)
+        if (state.value.canCustomizeAppearance) next else next.withAppearanceFrom(current)
 
     suspend fun restoreSettingsBackup(next: AppSettings): Boolean =
         settingsStore.restore(keepLockedAppearance(next, settingsStore.settings.value))
@@ -3566,7 +3642,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             val auth = state.value.authSession
             val snapshot = state.value
             val returnPage = snapshot.streamReturnPage ?: AppPage.Home
-            val session = snapshot.streamSession
+            val session = beforeStop.sessionForStop()
             val streamSettings = snapshot.activeStreamSettings ?: effectiveStreamSettings()
             if (auth != null && session != null) {
                 recordDebugEvent("stream", "Cloud stop request started origin=$origin session=${session.shortDebugId()}")
@@ -3598,6 +3674,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update {
                 it.copy(
                     streamSession = null,
+                    recoveringSession = null,
+                    activeSession = null,
                     activeStreamSettings = null,
                     streamInputModeAtLaunch = null,
                     streamGame = null,
@@ -4364,6 +4442,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update {
                 it.copy(
                     streamSession = null,
+                    recoveringSession = previousSession,
                     activeStreamSettings = currentSettings,
                     streamStatus = "connecting",
                     launchPhase = "Recovering stream",
@@ -4388,7 +4467,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         deviceId = previousSession.deviceId,
                         settings = currentSettings,
                         diagnosticOperation = "session.recovery.probe",
-                    )
+                    ).also { checked ->
+                        check(checked.sessionId == previousSession.sessionId) { "Recovery returned a different session" }
+                    }
                 }.onSuccess { probed ->
                     recordDebugEvent(
                         "recovery",
@@ -4435,21 +4516,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         active = active,
                         baseUrl = baseUrl,
                     )
-                }.getOrNull()
-                val activeSessions = sessionRepository.getActiveSessions(token, baseUrl, currentSettings)
-                recordDebugEvent("recovery", "Recovery active sessions count=${activeSessions.size} base=${hostForDebug(baseUrl)}")
-                val readyCandidate = activeSessionRecoveryCandidate(
-                    sessions = activeSessions,
-                    previousSessionId = previousSession.sessionId,
-                    launchAppId = resolvedAppId?.toIntOrNull(),
-                    settings = currentSettings,
-                )?.takeIf { !resumeNvstAttachment || it.sessionId == previousSession.sessionId }
-                if (readyCandidate?.sessionId == previousSession.sessionId && !readyCandidate.matchesStreamSettings(currentSettings)) {
-                    recordDebugEvent(
-                        "recovery",
-                        "Reclaiming current session after local profile fallback active=${readyCandidate.debugSummary()} settings=${currentSettings.debugSummary()}",
-                    )
-                }
+                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 val cachedCurrentSession = active?.takeIf {
                     it.sessionId == previousSession.sessionId && it.matchesStreamGeometry(currentSettings)
                 }
@@ -4459,6 +4526,26 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         appId = resolvedAppId?.toIntOrNull() ?: active?.appId ?: 0,
                         fallbackActive = cachedCurrentSession,
                         settings = currentSettings,
+                    )
+                }
+                if (probedPreviousSession != null && probedCandidate != null &&
+                    canReuseWebRtcPeerProbe(request.mode, recoveryAttempt, previousSession.sessionId, probedPreviousSession, currentSettings)
+                ) {
+                    recordDebugEvent("recovery", "Refreshing removed peer from confirmed session ${probedPreviousSession.shortDebugId()}")
+                    return@runCatching probedPreviousSession to probedCandidate
+                }
+                val activeSessions = sessionRepository.getActiveSessions(token, baseUrl, currentSettings)
+                recordDebugEvent("recovery", "Recovery active sessions count=${activeSessions.size} base=${hostForDebug(baseUrl)}")
+                val readyCandidate = activeSessionRecoveryCandidate(
+                    sessions = activeSessions,
+                    previousSessionId = previousSession.sessionId,
+                    launchAppId = resolvedAppId?.toIntOrNull(),
+                    settings = currentSettings,
+                )?.takeIf { request.mode == StreamSessionRecoveryMode.RefreshSession || it.sessionId == previousSession.sessionId }
+                if (readyCandidate?.sessionId == previousSession.sessionId && !readyCandidate.matchesStreamSettings(currentSettings)) {
+                    recordDebugEvent(
+                        "recovery",
+                        "Reclaiming current session after local profile fallback active=${readyCandidate.debugSummary()} settings=${currentSettings.debugSummary()}",
                     )
                 }
                 val fallbackCandidate = readyCandidate
@@ -4483,10 +4570,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 readySession to fallbackCandidate
             }.onSuccess { (readySession, claimedSession) ->
                 val anchoredSession = readySession.withSessionTimerAnchor()
-                recordDebugEvent("recovery", "Recovery claim ready ${anchoredSession.debugSummary()}")
+                recordDebugEvent("recovery", "Recovery ready ${anchoredSession.debugSummary()}")
                 _state.update {
                     it.copy(
                         streamSession = anchoredSession,
+                        recoveringSession = null,
+                        streamRecoveryGeneration = it.streamRecoveryGeneration + 1,
                         activeSession = anchoredSession.toActiveRecoverySession(claimedSession, currentSettings),
                         activeStreamSettings = currentSettings,
                         streamStatus = "connecting",
@@ -4507,6 +4596,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         error = normalizedError,
                         pendingGfnMembershipActivation = isMissingGfnPlanError(error),
                         streamStatus = "idle",
+                        recoveringSession = null,
                         activeSession = it.activeSession?.takeUnless {
                             forgetActiveSession && it.sessionId == previousSession.sessionId
                         },
@@ -5215,8 +5305,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 recordDebugEvent("catalog", "Catalog load failed error=${error.debugMessage()}")
-                // Keep cached games visible, but still recover the failed network refresh.
-                scheduleCatalogRetry()
+                if (shouldScheduleCatalogRetry(error, catalogRetryAttempt)) {
+                    scheduleCatalogRetry()
+                } else {
+                    catalogRetryJob?.cancel()
+                    // CloudMatch can still return a queue or running game when the catalog is blocked.
+                    if (libraryScopeIsCurrent()) refreshActiveSession()
+                }
             }
         }
         subscriptionJob.join()
@@ -5421,10 +5516,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun catalogLoadErrorMessage(error: Throwable, fallback: String): String =
-        if (error is GfnGraphQlUnauthorizedException) {
-            getApplication<Application>().getString(R.string.catalog_sign_in_rejected)
-        } else {
-            error.message ?: fallback
+        when (error) {
+            is GfnGraphQlUnauthorizedException -> getApplication<Application>().getString(R.string.catalog_sign_in_rejected)
+            is GfnGraphQlBlockedException -> getApplication<Application>().getString(R.string.catalog_request_blocked)
+            else -> error.message ?: fallback
         }
 
     private fun showPrintedWasteSelector(game: GameInfo) {
@@ -5509,12 +5604,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val auth = state.value.authSession ?: return
         val settings = effectiveStreamSettings()
         val token = auth.tokens.idToken ?: auth.tokens.accessToken
-        val active = runCatching { sessionRepository.getActiveSessions(token, effectiveStreamingBaseUrl(auth), settings) }
-            .getOrDefault(emptyList())
-            // Resume is an explicit choice and can use the cloud session's existing profile.
-            .let { activeSessionLaunchConflict(it, launchAppId = null, settings = settings) }
+        if (state.value.streamStatus != "idle") return
+        val baseUrl = effectiveStreamingBaseUrl(auth)
+        val lookup = runCatching {
+            val sessions = sessionRepository.getActiveSessions(token, baseUrl, settings)
+            activeSessionLaunchConflict(sessions, launchAppId = null, settings = settings)
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            recordDebugEvent("queue", "Active session refresh failed error=${error.debugMessage()}")
+        }
         _state.update { current ->
-            if (current.authSession.isSameAuthAccount(auth)) current.copy(activeSession = active) else current
+            if (current.authSession.isSameAuthAccount(auth) && effectiveStreamingBaseUrl(auth) == baseUrl) {
+                current.withActiveSessionLookup(lookup)
+            } else current
         }
     }
 

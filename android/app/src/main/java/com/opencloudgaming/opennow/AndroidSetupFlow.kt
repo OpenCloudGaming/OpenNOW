@@ -15,7 +15,7 @@ package com.opencloudgaming.opennow
 internal const val SETUP_FLOW_VERSION = 4
 
 internal enum class SetupStep {
-    /** What OpenNOW is, and what the next few screens will ask. */
+    /** Introduce OpenNOW before walking through the device settings. */
     Welcome,
 
     /** Catalog backdrop and accent, previewed live. */
@@ -83,7 +83,13 @@ internal enum class SetupTouchMouseChoice {
     Off,
 }
 
-internal fun setupSteps(): List<SetupStep> = SetupStep.entries.toList()
+internal val setupPreferenceSteps = SetupStep.entries.filterNot {
+    it == SetupStep.Welcome || it == SetupStep.GeForceNow
+}
+
+// Setup previews the signed-in user's catalog artwork.
+internal val OpenNowUiState.showsSetupFlow: Boolean
+    get() = authSession != null && shouldShowSetupFlow(settings)
 
 internal fun shouldShowSetupFlow(settings: AppSettings): Boolean =
     settings.setupFlowCompletedVersion < SETUP_FLOW_VERSION
@@ -92,20 +98,14 @@ internal fun shouldShowSetupFlow(settings: AppSettings): Boolean =
 internal fun isSetupUpgradeNotice(settings: AppSettings): Boolean =
     settings.setupFlowCompletedVersion in 1 until SETUP_FLOW_VERSION
 
-internal fun setupStepsFor(settings: AppSettings): List<SetupStep> =
-    if (isSetupUpgradeNotice(settings)) listOf(SetupStep.GeForceNow) else setupSteps()
+internal fun initialSetupStep(settings: AppSettings): SetupStep =
+    if (isSetupUpgradeNotice(settings)) SetupStep.GeForceNow else SetupStep.Welcome
 
-internal fun initialSetupStep(settings: AppSettings): SetupStep = setupStepsFor(settings).first()
+/** First runs and explicit replays visit every page in declaration order. */
+internal fun setupStepAfter(step: SetupStep): SetupStep? = SetupStep.entries.getOrNull(step.ordinal + 1)
 
-internal fun setupStepIndex(step: SetupStep): Int = setupSteps().indexOf(step)
-
-internal fun setupStepAfter(step: SetupStep): SetupStep? =
-    setupSteps().getOrNull(setupStepIndex(step) + 1)
-
-internal fun setupStepBefore(step: SetupStep): SetupStep? =
-    setupSteps().getOrNull(setupStepIndex(step) - 1)
-
-internal fun isFinalSetupStep(step: SetupStep): Boolean = setupStepAfter(step) == null
+internal fun setupStepBefore(step: SetupStep, settings: AppSettings): SetupStep? =
+    if (isSetupUpgradeNotice(settings)) null else SetupStep.entries.getOrNull(step.ordinal - 1)
 
 /** Marks setup as done without changing any choices. */
 internal fun AppSettings.completingSetupFlow(): AppSettings =

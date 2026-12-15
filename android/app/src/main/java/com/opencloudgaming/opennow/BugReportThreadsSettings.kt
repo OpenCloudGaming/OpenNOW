@@ -85,6 +85,7 @@ import kotlinx.coroutines.isActive
 @Composable
 internal fun BugReportThreadsSettings(
     state: AndroidBugReportThreadsState,
+    onReplyOpened: (String) -> Unit,
     onRefresh: () -> Unit,
     onNewReport: () -> Unit,
     onComment: (reportId: String, comment: String, files: List<AndroidBugReportAttachment>, includeLogs: Boolean) -> Unit,
@@ -93,6 +94,11 @@ internal fun BugReportThreadsSettings(
 ) {
     var selectedReportId by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedReport = state.reports.firstOrNull { it.id == selectedReportId }
+    LaunchedEffect(state.requestedReportId) {
+        val id = state.requestedReportId ?: return@LaunchedEffect
+        selectedReportId = id
+        onReplyOpened(id)
+    }
 
     BackHandler(enabled = selectedReport != null) { selectedReportId = null }
 

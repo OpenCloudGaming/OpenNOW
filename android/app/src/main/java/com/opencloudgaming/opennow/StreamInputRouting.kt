@@ -1366,6 +1366,7 @@ internal object AndroidControllerInput {
             normalized.contains("uinput-goodix") ||
             normalized.contains("fingerprint") ||
             normalized.contains("uinput-fpc") ||
+            normalized == "uinput-silead" ||
             normalized == "virtual-search" ||
             normalized == "virtual-remote" ||
             isKnownTvRemoteName(name)

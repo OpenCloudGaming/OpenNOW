@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpaceUiTest {
+    @Test fun setupAndBrowsingUseTheSameSavedModeRegardlessOfReward() {
+        val session = AuthSession(defaultProvider(), AuthTokens("test", expiresAt = 0L), AuthUser("1", "Test"))
+        for (space in listOf(true, false)) for (unlocked in listOf(true, false)) {
+            val settings = AppSettings(experimentalSpaceUi = space)
+            val firstRun = OpenNowUiState(
+                authSession = session,
+                page = AppPage.Home,
+                settings = settings,
+                appearanceCustomizationUnlocked = unlocked,
+            )
+            val home = firstRun.copy(settings = settings.completingSetupFlow())
+            assertTrue(firstRun.showsSetupFlow)
+            assertFalse(home.showsSetupFlow)
+            assertEquals(space, firstRun.usesSpaceUiTheme)
+            assertEquals(home.usesSpaceUiTheme, firstRun.usesSpaceUiTheme)
+            assertEquals(space, home.copy(settings = home.settings.restartingSetupFlow()).usesSpaceUiTheme)
+            assertFalse(home.copy(page = AppPage.Stream).usesSpaceUiTheme)
+            assertFalse(firstRun.copy(authSession = null).usesSpaceUiTheme)
+        }
+    }
+
     @Test fun tallArtworkIsLimitedToTvAndTabletProfiles() {
         assertFalse(shouldUseSpacePortraitArtwork(tvProfile = false, smallestScreenWidthDp = 392))
         assertFalse(shouldUseSpacePortraitArtwork(tvProfile = false, smallestScreenWidthDp = 599))

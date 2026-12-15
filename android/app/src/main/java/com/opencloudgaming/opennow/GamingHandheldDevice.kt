@@ -31,7 +31,8 @@ private val handheldSeparators = Regex("[^a-z0-9]")
 private data class HandheldFamily(val vendors: Set<String>, val model: Regex)
 
 private val handheldFamilies = listOf(
-    HandheldFamily(setOf("ayn"), Regex("(?:ayn)?(?:odin[0-9]*(?:lite|base|pro|max|mini|portal|ultra)*|thor(?:lite|base|pro|max)?)")),
+    HandheldFamily(setOf("ayn", "ayntech", "ayntechnology", "ayntechnologies"),
+        Regex("(?:ayn)?(?:odin[0-9]*(?:lite|base|pro|max|mini|portal|ultra)*|thor(?:lite|base|pro|max)?)")),
     HandheldFamily(setOf("retroid", "retroidpocket", "moorechip", "goretroid"),
         Regex("(?:(?:retroid)?pocket|rp)(?:[0-9]+[sp]?|mini[0-9]*|flip[0-9]*|classic|g[0-9]+)(?:pro|plus|max)?")),
     HandheldFamily(setOf("anbernic"), Regex("(?:anbernic)?rg[0-9]+[a-z]*")),

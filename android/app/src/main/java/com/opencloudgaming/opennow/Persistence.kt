@@ -610,9 +610,10 @@ class AuthStore(context: Context) {
         save(PersistedAuthState())
     }
 
+    internal fun existingDeviceId(): String? = sharedPrefs.getString(KEY_DEVICE_ID, null)?.takeIf(String::isNotBlank)
+
     fun stableDeviceId(): String {
-        val existing = sharedPrefs.getString(KEY_DEVICE_ID, null)
-        if (!existing.isNullOrBlank()) return existing
+        existingDeviceId()?.let { return it }
         val next = UUID.randomUUID().toString()
         sharedPrefs.edit().putString(KEY_DEVICE_ID, next).commit()
         return next

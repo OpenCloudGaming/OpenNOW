@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,6 +26,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.launch
 
+internal fun needsDesktopShortcutHint(sdk: Int, manufacturer: String, brand: String): Boolean =
+    sdk in Build.VERSION_CODES.O..Build.VERSION_CODES.O_MR1 &&
+        (manufacturer.equals("vivo", ignoreCase = true) || brand.equals("vivo", ignoreCase = true))
+
 @Composable
 internal fun GameHomeShortcutButton(game: GameInfo, defaultVariantId: String?) {
     val context = LocalContext.current
@@ -43,8 +48,11 @@ internal fun GameHomeShortcutButton(game: GameInfo, defaultVariantId: String?) {
         requesting = true
         scope.launch {
             try {
-                if (!requestGameHomeShortcut(context, game, variant)) {
+                val submitted = requestGameHomeShortcut(context, game, variant)
+                if (!submitted) {
                     Toast.makeText(context, R.string.game_shortcut_pin_failed, Toast.LENGTH_LONG).show()
+                } else if (needsDesktopShortcutHint(Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.BRAND)) {
+                    Toast.makeText(context, R.string.game_shortcut_desktop_hint, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 requesting = false

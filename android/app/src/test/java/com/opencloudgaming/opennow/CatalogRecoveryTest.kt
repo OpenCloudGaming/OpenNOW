@@ -67,6 +67,15 @@ class CatalogRecoveryTest {
     }
 
     @Test
+    fun blockedCatalogWaitsForForegroundOrManualRefreshWhileTimeoutsStillRetry() {
+        assertFalse(shouldScheduleCatalogRetry(GfnGraphQlBlockedException(), 0))
+        val timeout = java.net.SocketTimeoutException()
+        assertTrue(shouldScheduleCatalogRetry(timeout, 0))
+        assertFalse(shouldScheduleCatalogRetry(timeout, CATALOG_RETRY_MAX_ATTEMPTS))
+        assertTrue(retry(loadFailed = true))
+    }
+
+    @Test
     fun backoffGrowsAndIsCapped() {
         assertEquals(CATALOG_RETRY_BASE_DELAY_MS, catalogRetryDelayMs(0))
         assertEquals(CATALOG_RETRY_BASE_DELAY_MS * 2, catalogRetryDelayMs(1))

@@ -86,6 +86,54 @@ class StreamVideoSurfaceInstrumentedTest {
         }
     }
 
+    @Test fun savedStretchFillsDirectSurfaceOnFirstLaunchWithoutToggling() {
+        val saved = OpenNowJson.encodeToString(AppSettings(stretchStreamToFit = true))
+        val settings = loadAndroidSettings(saved, playStoreRelease = false)
+        var renderer: StreamVideoSurface? = null
+        compose.setContent {
+            Box(Modifier.size(160.dp, 72.dp).background(androidx.compose.ui.graphics.Color.Black)) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = {
+                        StreamVideoSurface(it, hdr = false, preferDirectSdr = true).also { view ->
+                            renderer = view
+                            view.updateStretchToFit(settings.stretchStreamToFit)
+                        }
+                    },
+                )
+            }
+        }
+        val surface = compose.runOnIdle { checkNotNull(renderer) }
+        compose.waitUntil(5_000) { surface.holder.surface.isValid && surface.width > 0 }
+        // Simulate a wide direct-decoder frame arriving after the initial viewport layout.
+        val frame = VideoFrame(MediaCodecSurfaceBuffer(1680, 720) { it }, 0, System.nanoTime())
+        try {
+            surface.onFrame(frame)
+        } finally {
+            frame.release()
+        }
+        compose.waitUntil(5_000) { surface.getChildAt(0).height in 1 until surface.height }
+        val origin = IntArray(2)
+        compose.runOnIdle { surface.getLocationOnScreen(origin) }
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        compose.waitUntil(5_000) {
+            val canvas = surface.holder.lockCanvas() ?: return@waitUntil false
+            try {
+                canvas.drawColor(Color.WHITE)
+            } finally {
+                surface.holder.unlockCanvasAndPost(canvas)
+            }
+            val screenshot = automation.takeScreenshot() ?: return@waitUntil false
+            try {
+                val x = origin[0] + surface.width / 2
+                Color.red(screenshot.getPixel(x, origin[1] + 2)) > 200 &&
+                    Color.red(screenshot.getPixel(x, origin[1] + surface.height - 3)) > 200
+            } finally {
+                screenshot.recycle()
+            }
+        }
+    }
+
     @Test fun stretchFillsTheViewportAcrossDecodedAspectChangesAndCanBeTurnedOff() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())

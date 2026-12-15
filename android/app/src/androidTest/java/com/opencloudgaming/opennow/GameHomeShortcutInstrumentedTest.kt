@@ -1,14 +1,19 @@
 package com.opencloudgaming.opennow
 
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -25,6 +30,41 @@ class GameHomeShortcutInstrumentedTest {
         title = "Example Game",
         variants = listOf(steam, xbox),
     )
+
+    @Test
+    fun legacyShortcutPermissionStopsAtAndroid81() {
+        @Suppress("DEPRECATION")
+        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+        assertEquals(
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.O_MR1,
+            "com.android.launcher.permission.INSTALL_SHORTCUT" in info.requestedPermissions.orEmpty(),
+        )
+    }
+
+    @Test
+    fun desktopPermissionHintIsLimitedToVivoOreo() {
+        assertTrue(needsDesktopShortcutHint(27, "vivo", "vivo"))
+        assertTrue(needsDesktopShortcutHint(26, "other", "VIVO"))
+        assertFalse(needsDesktopShortcutHint(27, "Google", "google"))
+        assertFalse(needsDesktopShortcutHint(28, "vivo", "vivo"))
+    }
+
+    @Test
+    fun privatePinCallbackConfirmsOnlyItsOwnRequest() {
+        @Suppress("DEPRECATION")
+        val receiver = context.packageManager.getReceiverInfo(ComponentName(context, GameShortcutPinnedReceiver::class.java), 0)
+        assertFalse(receiver.exported)
+        val requestId = SystemClock.elapsedRealtime()
+        val callback = GameShortcutPinnedReceiver.callback(context, requestId)
+        GameShortcutPinnedReceiver.callback(context, requestId + 1)
+        val expected = "game shortcut confirmed request=$requestId"
+        fun confirmed() = NativeInputDiagnostics.capture().retained.any { it.second.message == expected }
+        assertFalse(confirmed())
+        callback.sendIntent(context, 0, null, null, null)
+        val deadline = SystemClock.elapsedRealtime() + 3_000L
+        while (!confirmed() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(20)
+        assertTrue(confirmed())
+    }
 
     @Test
     fun shortcutTargetsPrivateMainActivityAlias() {

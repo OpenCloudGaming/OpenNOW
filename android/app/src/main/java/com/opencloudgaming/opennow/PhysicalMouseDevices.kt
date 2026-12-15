@@ -30,14 +30,16 @@ private fun InputDevice.isConnectedPhysicalInputDevice(): Boolean =
 internal fun isPhysicalMouseDevice(device: InputDevice?): Boolean =
     device != null && device.isConnectedPhysicalInputDevice() && isMouseInputSource(device.sources)
 
-internal fun isKeyboardInputSource(sources: Int, keyboardType: Int): Boolean =
+internal fun isKeyboardInputSource(sources: Int, keyboardType: Int, deviceName: String?): Boolean =
     (sources and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
-        keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC &&
+        // Use the same precedence as streamed key events for composite controllers.
+        !AndroidControllerInput.isControllerDevice(sources, deviceName)
 
 internal fun isPhysicalKeyboardDevice(device: InputDevice?): Boolean =
     device != null &&
         device.isConnectedPhysicalInputDevice() &&
-        isKeyboardInputSource(device.sources, device.keyboardType)
+        isKeyboardInputSource(device.sources, device.keyboardType, device.name)
 
 internal data class PhysicalKeyboardMouseConnection(
     val mouseConnected: Boolean,

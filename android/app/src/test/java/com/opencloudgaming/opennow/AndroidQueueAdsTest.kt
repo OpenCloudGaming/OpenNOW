@@ -11,6 +11,8 @@ class AndroidQueueAdsTest {
     fun bannerRequiresAVisibleActiveQueue() {
         val queued = OpenNowUiState(streamStatus = "queue", launchPhase = "Queue", streamSession = session())
         assertTrue(canShowQueueBanner(queued))
+        assertFalse(canShowQueueBanner(queued.copy(adPolicy = null)))
+        assertFalse(canShowQueueBanner(queued.copy(adPolicy = OpenNowAdPolicy(queue = false))))
         assertTrue(canShowQueueBanner(queued.copy(streamSession = session(queuePosition = null).copy(seatSetupStep = 1))))
         assertFalse(canShowQueueBanner(queued.copy(streamSession = null)))
         assertFalse(canShowQueueBanner(queued.copy(streamLaunchMinimized = true)))

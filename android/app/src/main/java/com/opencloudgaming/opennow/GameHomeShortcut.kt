@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -8,6 +10,7 @@ import android.content.pm.ShortcutManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.SystemClock
 import android.util.Base64
 import androidx.annotation.RequiresApi
 import coil3.imageLoader
@@ -17,6 +20,7 @@ import coil3.request.allowHardware
 import coil3.size.Scale
 import coil3.toBitmap
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -26,6 +30,7 @@ import kotlinx.serialization.encodeToString
 private const val SHORTCUT_ACTION = "com.opencloudgaming.opennow.action.LAUNCH_GAME_SHORTCUT"
 private const val SHORTCUT_ENTRY = "com.opencloudgaming.opennow.GameHomeShortcutEntry"
 private const val SHORTCUT_GAME = "game"
+private const val PIN_REQUEST_ID = "pinRequestId"
 
 /** Enough public catalog data to start a launch before the catalog has loaded. */
 @Serializable
@@ -86,28 +91,61 @@ internal data class GameHomeShortcut(
     }
 }
 
-internal fun supportsGameHomeShortcutPinning(context: Context): Boolean =
-    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-        context.getSystemService(ShortcutManager::class.java)?.isRequestPinShortcutSupported == true
+// The launcher only sends this callback on success. Silence can also mean the user cancelled.
+class GameShortcutPinnedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val requestId = intent.getLongExtra(PIN_REQUEST_ID, -1L)
+        if (requestId < 0) return
+        NativeInputDiagnostics.addRetained("game.shortcut.confirmed", "game shortcut confirmed request=$requestId")
+    }
 
+    companion object {
+        internal fun callback(context: Context, requestId: Long) = PendingIntent.getBroadcast(
+            context,
+            requestId.toInt(),
+            Intent(context, GameShortcutPinnedReceiver::class.java).putExtra(PIN_REQUEST_ID, requestId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
+        ).intentSender
+    }
+}
+
+internal fun supportsGameHomeShortcutPinning(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && runCatching {
+        context.getSystemService(ShortcutManager::class.java)?.isRequestPinShortcutSupported == true
+    }.getOrDefault(false)
+
+/** True means the request was submitted. Only the launcher's callback confirms a pin. */
 internal suspend fun requestGameHomeShortcut(context: Context, game: GameInfo, variant: GameVariant): Boolean =
     withContext(Dispatchers.IO) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return@withContext false
-        val manager = context.getSystemService(ShortcutManager::class.java) ?: return@withContext false
-        if (!manager.isRequestPinShortcutSupported) return@withContext false
-
-        val shortcut = GameHomeShortcut(game, variant)
-        val icon = withTimeoutOrNull(1_000L) {
-            loadGameHomeShortcutIcon(context, game, minOf(manager.iconMaxWidth, manager.iconMaxHeight))
-        } ?: Icon.createWithResource(context, R.drawable.opennow_icon)
-        runCatching {
+        val requestId = SystemClock.elapsedRealtime()
+        fun record(result: String) {
+            NativeInputDiagnostics.addRetained("game.shortcut.request", "game shortcut request=$requestId result=$result")
+        }
+        try {
+            val manager = context.getSystemService(ShortcutManager::class.java)
+            if (manager?.isRequestPinShortcutSupported != true) {
+                record("unsupported")
+                return@withContext false
+            }
+            val shortcut = GameHomeShortcut(game, variant)
+            val icon = withTimeoutOrNull(1_000L) {
+                loadGameHomeShortcutIcon(context, game, minOf(manager.iconMaxWidth, manager.iconMaxHeight))
+            } ?: Icon.createWithResource(context, R.drawable.opennow_icon)
             val info = ShortcutInfo.Builder(context, shortcut.id)
                 .setShortLabel(game.title)
                 .setIcon(icon)
                 .setIntent(shortcut.toIntent(context.packageName))
                 .build()
-            manager.requestPinShortcut(info, null)
-        }.getOrDefault(false)
+            val submitted = manager.requestPinShortcut(info, GameShortcutPinnedReceiver.callback(context, requestId))
+            record(if (submitted) "submitted" else "rejected")
+            submitted
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            record(error.javaClass.simpleName)
+            false
+        }
     }
 
 @RequiresApi(Build.VERSION_CODES.O)

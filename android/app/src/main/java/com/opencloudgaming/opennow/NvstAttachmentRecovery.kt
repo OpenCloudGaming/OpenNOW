@@ -2,6 +2,7 @@ package com.opencloudgaming.opennow
 
 enum class StreamSessionRecoveryMode {
     RefreshSession,
+    RefreshWebRtcPeer,
     ResumeNvstAttachment,
 }
 

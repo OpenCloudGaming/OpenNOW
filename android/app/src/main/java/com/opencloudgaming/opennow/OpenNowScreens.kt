@@ -604,9 +604,7 @@ private fun OpenNowAppContent(
     }
     var completedSessionBugReportOpen by rememberSaveable { mutableStateOf(false) }
     val updatePromptKey = state.androidUpdate.visibleNoticeKey(state.dismissedAndroidUpdateNoticeKey)
-    // After sign-in, not before: the appearance step previews the user's own box art, and there is
-    // no catalog to draw from until an account is attached.
-    val showSetupFlow = state.authSession != null && shouldShowSetupFlow(state.settings)
+    val showSetupFlow = state.showsSetupFlow
     val diagnosticDialogVisible = state.diagnosticShare.awaitingConsent ||
         state.diagnosticShare.uploading ||
         state.diagnosticShare.pasteUrl != null
@@ -639,6 +637,13 @@ private fun OpenNowAppContent(
         state.pendingBatteryOptimizationLaunch == null &&
         state.pendingLaunchRecovery == null &&
         state.error == null && !state.loginToolsVisible
+
+    val checkAds = !state.androidTvProfile && (state.streamStatus == "idle" || state.streamStatus == "queue")
+    LaunchedEffect(lifecycleOwner, checkAds) {
+        if (checkAds) lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.monitorAdPolicy()
+        }
+    }
 
     val messageCheckBlocked = streamActive || state.isAndroidUpdateCheckBlockedByStream()
     LaunchedEffect(lifecycleOwner, messageCheckBlocked) {
@@ -768,8 +773,10 @@ private fun OpenNowAppContent(
         physicalControllerConnected = physicalControllerConnected,
         runtimeCodecReport = state.codecReport,
     ) {
-        SpaceUiTheme(enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount && !showSetupFlow && (state.page != AppPage.Stream || state.pendingStoreChoiceGame != null || state.pendingPrintedWasteGame != null),
-            physicalControllerConnected = physicalControllerConnected) {
+        SpaceUiTheme(
+            enabled = state.usesSpaceUiTheme,
+            physicalControllerConnected = physicalControllerConnected,
+        ) {
             val primaryColor = MaterialTheme.colorScheme.primary
             CompositionLocalProvider(
                 LocalTvLoadingProfile provides state.androidTvProfile,
@@ -1035,7 +1042,9 @@ private fun MainShell(
         else -> null
     }
     val catalogAdAccess = rememberCatalogAdAccess(
-        enabled = canShowCatalogAds(state) && !tvProfile && (BuildConfig.DEBUG || !state.settings.demoMode),
+        policy = state.adPolicy.takeIf {
+            canShowCatalogAds(state) && !tvProfile && (BuildConfig.DEBUG || !state.settings.demoMode)
+        },
         topPage = topAdPage,
     )
     val navAudioController = remember(context) { AndroidNerdAudioController(context.applicationContext) }

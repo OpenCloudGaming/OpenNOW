@@ -359,6 +359,7 @@ class NativeStreamClient(
     private var partiallyReliableInputState: DataChannel.State? = null
     private val pendingInputSends = AtomicInteger(0)
     private val workerInputSendConfirmed = AtomicBoolean(false)
+    @Volatile private var dlssStats: GfnDlssStats? = null
     private var statsChannel: DataChannel? = null
     private var lastParsedGameFps: Int? = null
     // The host advertises which controller slots use its low-latency gamepad path. Protocol v3
@@ -2745,6 +2746,7 @@ class NativeStreamClient(
         reliableInputState = null
         partiallyReliableInputState = null
         statsChannel = null
+        dlssStats = null
         lastParsedGameFps = null
         partiallyReliableGamepadMask = 0
         hidDeviceMask = 0
@@ -2775,6 +2777,7 @@ class NativeStreamClient(
             reliableInputState = null
             partiallyReliableInputState = null
             statsChannel = null
+            dlssStats = null
             lastParsedGameFps = null
             partiallyReliableGamepadMask = 0
             hidDeviceMask = 0
@@ -2797,6 +2800,28 @@ class NativeStreamClient(
         }
     }
 
+    private fun handleSignalingFailure(reason: String, generation: Int) {
+        val disposition = signalingFailureDisposition(reason)
+        recordStreamDiagnostic("signaling failure disposition=$disposition reason=$reason")
+        if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
+            recordStreamDiagnostic("preserving active media transport ICE=${lastIceState?.name}")
+            return
+        }
+        // Even an explicit 410 is verified against the allocation before leaving the stream.
+        when (disposition) {
+            SignalingFailureDisposition.SessionEnded ->
+                requestSessionRecovery("The provider reported that the signaling session ended.")
+            SignalingFailureDisposition.RecoverPeer ->
+                requestSessionRecovery("The server removed the signaling peer.", StreamSessionRecoveryMode.RefreshWebRtcPeer)
+            SignalingFailureDisposition.RecoverSession ->
+                requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
+            SignalingFailureDisposition.RetrySignaling ->
+                scheduleTransientSignalingRetry(reason, generation)
+            SignalingFailureDisposition.RetryTransport ->
+                scheduleTransportReconnect("Signaling failed: $reason", SIGNALING_RECONNECT_DELAY_MS, generation)
+        }
+    }
+
     private fun handleSignaling(event: SignalingEvent, generation: Int) {
         if (generation != transportGeneration) return
         when (event) {
@@ -2806,60 +2831,8 @@ class NativeStreamClient(
                 emitState("Waiting for offer")
                 startOfferTimeout(generation)
             }
-            is SignalingEvent.Disconnected -> {
-                recordStreamDiagnostic("signaling disconnected ${event.reason}")
-                // A clean WebSocket close is never proof that the allocated cloud session ended.
-                // With packet loss or high RTT the signaling socket can close while media remains
-                // healthy or independently reconnectable. Even an explicit 410 is probed through
-                // session recovery before the local client leaves the stream.
-                val disposition = signalingFailureDisposition(event.reason)
-                if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
-                    recordStreamDiagnostic(
-                        "signaling disconnected while ICE=${lastIceState?.name}; preserving active media transport",
-                    )
-                    return
-                }
-                when (disposition) {
-                    SignalingFailureDisposition.SessionEnded -> {
-                        recordStreamDiagnostic("Signaling reported a terminal session response; verifying allocated session before local exit.")
-                        requestSessionRecovery("The provider reported that the signaling session ended.")
-                    }
-                    SignalingFailureDisposition.RecoverPeer,
-                    SignalingFailureDisposition.RecoverSession -> {
-                        recordStreamDiagnostic("Signaling endpoint is stale. Recovering cloud session.")
-                        requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
-                    }
-                    SignalingFailureDisposition.RetrySignaling ->
-                        scheduleTransientSignalingRetry(event.reason, generation)
-                    SignalingFailureDisposition.RetryTransport ->
-                        scheduleTransportReconnect("Signaling disconnected: ${event.reason}", SIGNALING_RECONNECT_DELAY_MS, generation)
-                }
-            }
-            is SignalingEvent.Error -> {
-                recordStreamDiagnostic("signaling error ${event.message}")
-                val disposition = signalingFailureDisposition(event.message)
-                if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
-                    recordStreamDiagnostic(
-                        "signaling error while ICE=${lastIceState?.name}; preserving active media transport",
-                    )
-                    return
-                }
-                when (disposition) {
-                    SignalingFailureDisposition.SessionEnded -> {
-                        recordStreamDiagnostic("Signaling error reported a terminal session response; verifying allocated session before local exit.")
-                        requestSessionRecovery("The provider reported that the signaling session ended.")
-                    }
-                    SignalingFailureDisposition.RecoverPeer,
-                    SignalingFailureDisposition.RecoverSession -> {
-                        recordStreamDiagnostic("Signaling endpoint is stale. Recovering cloud session.")
-                        requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
-                    }
-                    SignalingFailureDisposition.RetrySignaling ->
-                        scheduleTransientSignalingRetry(event.message, generation)
-                    SignalingFailureDisposition.RetryTransport ->
-                        scheduleTransportReconnect("Signaling failed: ${event.message}", SIGNALING_RECONNECT_DELAY_MS, generation)
-                }
-            }
+            is SignalingEvent.Disconnected -> handleSignalingFailure(event.reason, generation)
+            is SignalingEvent.Error -> handleSignalingFailure(event.message, generation)
             is SignalingEvent.Log -> recordStreamDiagnostic(event.message)
             is SignalingEvent.RemoteIce -> {
                 enqueueNativeLifecycleOperation("remote-ice") remoteIce@ {
@@ -3583,6 +3556,21 @@ class NativeStreamClient(
             key = "channel.$normalizedLabel",
             message = "data channel attached label=$normalizedLabel role=$role state=$initialState",
         )
+        if (normalizedLabel == "control_channel") {
+            // Capture the channel's own state so late callbacks cannot update a replacement peer.
+            val reports = GfnDlssStats()
+            dlssStats = reports
+            channel.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) = Unit
+                override fun onStateChange() {
+                    if (channel.state() == DataChannel.State.CLOSED) reports.clear()
+                }
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    reports.receive(buffer.data)
+                }
+            })
+            return
+        }
         if (normalizedLabel == "stats_channel") {
             statsChannel = channel
             channel.registerObserver(object : DataChannel.Observer {
@@ -3942,6 +3930,7 @@ class NativeStreamClient(
                 pingMs = pingMs,
                 fps = explicitFps?.roundToInt()?.takeIf { it > 0 } ?: derivedFps?.takeIf { it > 0 },
                 gameFps = lastParsedGameFps,
+                dlss = dlssStats?.latest,
                 receivedFps = receivedFps?.takeIf { it > 0 },
                 decodedFps = derivedFps?.takeIf { it > 0 },
                 resolution = resolution,

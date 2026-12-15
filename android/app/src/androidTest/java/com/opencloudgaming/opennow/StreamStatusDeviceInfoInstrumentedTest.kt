@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +20,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -103,6 +105,77 @@ class StreamStatusDeviceInfoInstrumentedTest {
             compose.onNodeWithContentDescription(show).performTouchInput { click() }
             compose.runOnIdle { assertFalse(hidden) }
         }
+    }
+
+    @Test
+    fun dlssReportsWrapOnPhonesAndUpdateIndependentlyInBothStyles() {
+        var metrics by mutableStateOf(StreamStatsMetrics(
+            dlssFrameGeneration = true, dlssSuperResolution = true, dlssRayReconstruction = true,
+        ))
+        var style by mutableStateOf(StreamStatsStyle.Compact)
+        var stats by mutableStateOf(StreamRuntimeStats())
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                Box(Modifier.width(300.dp)) {
+                    StreamStatsPill(
+                        streamStats = stats,
+                        streamSettings = StreamSettings(),
+                        style = style,
+                        metrics = metrics,
+                        sessionStartBatteryPercent = null,
+                        sessionStartedAtMs = 0L,
+                        sessionNowMs = 0L,
+                        backgroundAlpha = 0.6f,
+                        serverLocation = null,
+                        keyboardButtonEnabled = true,
+                        onKeyboardOpen = {},
+                    )
+                }
+            }
+        }
+        fun visible(text: String) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            compose.onNodeWithText(text).assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertFalse("Ellipsized metric: $text", layout.isLineEllipsized(0))
+            assertFalse("Clipped metric: $text", layout.didOverflowHeight)
+            assertEquals(text.length, layout.getLineEnd(0, visibleEnd = true))
+        }
+
+        visible("DLSS FG --")
+        val keyboard = compose.onNodeWithContentDescription(compose.activity.getString(R.string.stream_panel_cd_keyboard))
+        val topRowBottom = keyboard.fetchSemanticsNode().boundsInRoot.bottom
+        assertTrue(compose.onNodeWithText("DLSS FG --").fetchSemanticsNode().boundsInRoot.top >= topRowBottom)
+        val report = DlssRuntimeStats(
+            frameGenerationActive = true, superResolutionActive = true, rayReconstructionActive = false,
+            currentMultiplier = 2, fgModel = 2, fgMode = 1, srModel = 12, srMode = 2, srScale = 58, rrModel = 7,
+        )
+        compose.runOnIdle { stats = StreamRuntimeStats(dlss = report) }
+        visible("DLSS FG A · Dynamic 2×")
+        visible("DLSS SR K · Balanced 58%")
+        visible("DLSS RR Inactive")
+        keyboard.assertIsDisplayed()
+        val fg = compose.onNodeWithText("DLSS FG A · Dynamic 2×").fetchSemanticsNode()
+        val rr = compose.onNodeWithText("DLSS RR Inactive").fetchSemanticsNode()
+        assertTrue(rr.boundsInRoot.top >= fg.boundsInRoot.bottom)
+
+        compose.runOnIdle {
+            style = StreamStatsStyle.Detailed
+            stats = stats.copy(dlss = report.copy(currentMultiplier = 3))
+        }
+        visible("DLSS FG Preset A · Dynamic 3×")
+        visible("DLSS SR Preset K · Balanced 58%")
+        visible("DLSS RR Inactive")
+        compose.runOnIdle {
+            metrics = metrics.copy(dlssSuperResolution = false)
+            stats = stats.copy(dlss = report.copy(frameGenerationActive = false, rayReconstructionActive = true))
+        }
+        compose.onNodeWithText("DLSS SR", substring = true).assertDoesNotExist()
+        visible("DLSS FG Inactive")
+        visible("DLSS RR Preset F")
+        compose.runOnIdle { stats = StreamRuntimeStats() }
+        visible("DLSS RR --")
     }
 
     @Test

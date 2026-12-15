@@ -87,6 +87,10 @@ events whose detail strings were throttled.
   samples; `retention.stream` exposes sample totals and eviction counts. These survive stopping
   the stream and reset for a new launch. `cpuSamples` keeps the original CPU measurements while
   the readable section uses ten-second averages/peaks.
+- `stream.dlssOverrides` records the user's preferences. `stream.latestStats.dlss` and
+  `stream.samples[].stats.dlss` contain the latest override state reported by the rig for
+  that connection. Missing or null means no report. Use the three active flags to interpret
+  presets and `currentMultiplier` to see the actual frame multiplier during gameplay.
 
 ## Logging cost
 

@@ -44,8 +44,8 @@ class AndroidSetupFlowTest {
             val completedOnAnOlderRelease = AppSettings(setupFlowCompletedVersion = oldVersion)
             assertTrue(shouldShowSetupFlow(completedOnAnOlderRelease))
             assertTrue(isSetupUpgradeNotice(completedOnAnOlderRelease))
-            assertEquals(listOf(SetupStep.GeForceNow), setupStepsFor(completedOnAnOlderRelease))
             assertEquals(SetupStep.GeForceNow, initialSetupStep(completedOnAnOlderRelease))
+            assertNull(setupStepBefore(SetupStep.GeForceNow, completedOnAnOlderRelease))
             assertFalse(isSetupUpgradeNotice(completedOnAnOlderRelease.completingSetupFlow()))
             assertFalse(shouldShowSetupFlow(completedOnAnOlderRelease.completingSetupFlow()))
         }
@@ -68,32 +68,17 @@ class AndroidSetupFlowTest {
     }
 
     @Test
-    fun `steps run welcome to ready with no gaps at either end`() {
-        assertEquals(
-            listOf(
-                SetupStep.Welcome,
-                SetupStep.Appearance,
-                SetupStep.Streaming,
-                SetupStep.Play,
-                SetupStep.Ready,
-                SetupStep.GeForceNow,
-            ),
-            setupSteps(),
-        )
-        assertNull(setupStepBefore(SetupStep.Welcome))
-        assertNull(setupStepAfter(SetupStep.GeForceNow))
-        assertTrue(isFinalSetupStep(SetupStep.GeForceNow))
-        assertFalse(isFinalSetupStep(SetupStep.Ready))
-        assertFalse(isFinalSetupStep(SetupStep.Play))
-
-        var step = SetupStep.Welcome
-        val walked = mutableListOf(step)
-        while (!isFinalSetupStep(step)) {
-            step = setupStepAfter(step)!!
-            walked += step
+    fun `first run and replay require every step before the service notice`() {
+        val preferences = listOf(SetupStep.Appearance, SetupStep.Streaming, SetupStep.Play, SetupStep.Ready)
+        val order = listOf(SetupStep.Welcome) + preferences + SetupStep.GeForceNow
+        assertEquals(preferences, setupPreferenceSteps)
+        for (settings in listOf(AppSettings(), AppSettings().completingSetupFlow().restartingSetupFlow())) {
+            assertEquals(order.first(), initialSetupStep(settings))
+            order.forEachIndexed { index, step ->
+                assertEquals(order.getOrNull(index - 1), setupStepBefore(step, settings))
+                assertEquals(order.getOrNull(index + 1), setupStepAfter(step))
+            }
         }
-        assertEquals(setupSteps(), walked)
-        assertEquals(SetupStep.Ready, setupStepBefore(SetupStep.GeForceNow))
     }
 
     @Test
@@ -225,6 +210,9 @@ class AndroidSetupFlowTest {
                 StreamStatusItem.Server,
                 StreamStatusItem.Latency,
                 StreamStatusItem.PacketLoss,
+                StreamStatusItem.DlssFrameGeneration,
+                StreamStatusItem.DlssSuperResolution,
+                StreamStatusItem.DlssRayReconstruction,
             ),
             StreamStatusItem.entries,
         )

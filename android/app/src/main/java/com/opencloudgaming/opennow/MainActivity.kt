@@ -106,8 +106,9 @@ class MainActivity : ComponentActivity() {
         val openNowApplication = application as OpenNowApplication
         handledGameShortcutIntent = savedInstanceState?.getBoolean(STATE_GAME_SHORTCUT_HANDLED) == true
         pendingExternalLaunchIntent = intent.takeUnless {
-            GameHomeShortcut.isLaunchIntent(it) &&
-                (handledGameShortcutIntent || it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)
+            (savedInstanceState != null && it.bugReportReplyId() != null) ||
+                (GameHomeShortcut.isLaunchIntent(it) &&
+                    (handledGameShortcutIntent || it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0))
         }
         setContent {
             var ready by remember { mutableStateOf(false) }
@@ -138,7 +139,7 @@ class MainActivity : ComponentActivity() {
             pendingExternalLaunchIntent?.let(::handleExternalLaunchIntent)
             pendingExternalLaunchIntent = null
             viewModel.screenState.collect { state ->
-                requestQueueNotificationPermissionIfNeeded(state)
+                requestNotificationPermissionIfNeeded(state)
                 queueStatusNotifier.update(state)
                 streamKeepAliveNotifier.update(state)
                 val streamActive = state.page == AppPage.Stream && state.streamStatus != "idle"
@@ -199,6 +200,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleExternalLaunchIntent(intent: Intent) {
+        intent.bugReportReplyId()?.let {
+            viewModel.openBugReportReply(it)
+            return
+        }
         if (GameHomeShortcut.isLaunchIntent(intent)) {
             handledGameShortcutIntent = true
             GameHomeShortcut.fromIntent(intent, packageName)?.let(viewModel::launchFromGameHomeShortcut)
@@ -218,7 +223,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateSpaceUiSystemBars(state: OpenNowUiState, config: Configuration = resources.configuration) {
-        val enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount && !shouldShowSetupFlow(state.settings)
+        val enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount
         if (spaceUiAppearanceActive != enabled) {
             spaceUiAppearanceActive = enabled
             WindowCompat.getInsetsController(window, window.decorView).let {
@@ -803,9 +808,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestQueueNotificationPermissionIfNeeded(state: OpenNowUiState) {
+    private fun requestNotificationPermissionIfNeeded(state: OpenNowUiState) {
         if (notificationPermissionRequested) return
-        if (!shouldShowQueueLaunchStatus(state)) return
+        if (!shouldShowQueueLaunchStatus(state) && !state.bugReportSubmission.submitted &&
+            state.bugReportThreads.reports.isEmpty()
+        ) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         notificationPermissionRequested = true
