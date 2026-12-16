@@ -9,6 +9,16 @@ Thanks for contributing.
 - In-process streaming runtime: `native/opennow-streamer/` (Rust)
 - Localization: `locales/` (edit only `en.json`; Crowdin owns translations)
 
+## Translations
+
+Join the [OpenNOW Discord](https://discord.gg/8EJYaJcNfD) and open a ticket asking for
+Crowdin access. Include the language you want to translate. If you already have a
+reviewed batch of changes, mention it in the ticket.
+
+Submit translations in Crowdin. Its sync regenerates the non-English files in
+`locales/`, so direct pull requests for those files can be overwritten. For changes
+to English source strings, edit `locales/en.json` and run `npm run locales:check`.
+
 ## Local Setup
 
 Install Qt 6.8+ with Quick, Multimedia and ShaderTools, CMake 3.24+, a C++20

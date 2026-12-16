@@ -68,6 +68,7 @@ If there's no published Qt nightly, sign in to GitHub and download the artifacts
 | --- | --- | --- |
 | Windows x64 / ARM64 | `-setup.exe`, portable `.zip` | Run setup.exe, or extract the entire ZIP and run `bin/OpenNOW.exe`. MSI installers are no longer published; if you installed OpenNOW from an `.msi`, run setup.exe once to replace it. |
 | Linux x64 / ARM64 | `.AppImage`, recommended | Make the file executable, then launch it. |
+| Linux x64 / ARM64 | `.flatpak` | Run `flatpak install --user ./OpenNOW-Qt-1.0.8-Linux-x64.flatpak` with the downloaded filename, then `flatpak run io.github.opencloudgaming.OpenNOW`. Install new bundles manually to update. |
 | Linux x64 / ARM64 | `.deb` | Your distribution must provide Qt 6.8+ and SDL3. Use the AppImage on stock Ubuntu 24.04. |
 | macOS Apple Silicon / Intel x64, macOS 13+ | `.dmg`, nightlies | Choose the `arm64` package for Apple Silicon or `x64` for Intel, when available in the release. Open the DMG and drag OpenNOW into Applications. |
 
@@ -195,7 +196,7 @@ scripts/                 Repository-only localization tooling
 
 For code changes, read the [contributing guide](.github/CONTRIBUTING.md) and
 [repository guidance](AGENTS.md). Keep pull requests focused on one change.
-For translations, edit only `locales/en.json`. Crowdin manages the other locale files.
+To translate OpenNOW, [request Crowdin access](.github/CONTRIBUTING.md#translations). Only the English source, `locales/en.json`, is edited directly.
 
 Found a bug? Open a [GitHub issue](https://github.com/OpenCloudGaming/OpenNOW/issues)
 with your build, OS, GPU, and steps to reproduce it. For streaming bugs, include a
