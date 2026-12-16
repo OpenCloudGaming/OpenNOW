@@ -466,7 +466,12 @@ impl CloudMatchService {
             .map_err(|_| invalid("Invalid CloudMatch session URL"))?;
         crate::language::append_session_preferences(&mut url, settings);
         let mut headers = cloudmatch_headers(token, device_id)?;
-        apply_session_client_identity(auth, &mut body, &mut headers);
+        apply_session_client_identity(
+            auth,
+            &mut body,
+            &mut headers,
+            windows_hdr_profile(settings),
+        )?;
         let unresolved = UnresolvedAllocation {
             owner: (auth.provider.idp_id.clone(), auth.user.user_id.clone()),
             provider_code: auth.provider.code.clone(),
@@ -1568,7 +1573,12 @@ impl CloudMatchService {
             }
             let mut body = build_resume_body(&app_id, &resume_session, settings, device_id);
             let mut resume_headers = headers.clone();
-            apply_session_client_identity(auth, &mut body, &mut resume_headers);
+            apply_session_client_identity(
+                auth,
+                &mut body,
+                &mut resume_headers,
+                windows_hdr_profile(settings),
+            )?;
             #[cfg(test)]
             let url = self.fixture_url(url);
             crate::requests::check()?;
@@ -2687,7 +2697,7 @@ fn negotiated_profile(monitor: &Value, features: &Value) -> Value {
 
 fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, ServiceError> {
     let mut headers = HeaderMap::new();
-    let user_agent = bifrost_user_agent();
+    let user_agent = bifrost_user_agent(device_os());
     insert_header(&mut headers, USER_AGENT, &user_agent)?;
     insert_header(&mut headers, AUTHORIZATION, &format!("GFNJWT {token}"))?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
@@ -2710,9 +2720,39 @@ fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, Service
     Ok(headers)
 }
 
-fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: &mut HeaderMap) {
-    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) {
-        return;
+fn windows_hdr_profile(settings: &Value) -> bool {
+    cfg!(target_os = "linux")
+        && !setting_bool(settings, "identifyAsSteamDeck", false)
+        && std::env::var_os("OPENNOW_IDENTIFY_AS_WINDOWS").is_some_and(|value| value == "1")
+}
+
+fn apply_session_client_identity(
+    auth: &AuthSession,
+    body: &mut Value,
+    headers: &mut HeaderMap,
+    windows_hdr: bool,
+) -> Result<(), ServiceError> {
+    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") {
+        return Ok(());
+    }
+    if !reported_webrtc_session(body) {
+        // Linux HDR requests can come back as SDR. Keep the native profile
+        // consistent across CREATE and RESUME, including an accepted downgrade.
+        let request = &body["sessionRequestData"];
+        if windows_hdr
+            && reported_native_session(body)
+            && request["sdrHdrMode"] == 1
+            && request["clientPlatformName"].as_str().is_some_and(|name| {
+                name.eq_ignore_ascii_case("linux") || name.eq_ignore_ascii_case("windows")
+            })
+        {
+            let agent = bifrost_user_agent("WINDOWS");
+            insert_header(headers, USER_AGENT, &agent)?;
+            insert_header(headers, "x-nv-client-identity", &agent)?;
+            headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+            body["sessionRequestData"]["clientPlatformName"] = json!("Windows");
+        }
+        return Ok(());
     }
 
     // A native client identity can provision an RTSPS-only seat even when the
@@ -2730,6 +2770,7 @@ fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: 
     headers.insert("nv-client-type", HeaderValue::from_static("BROWSER"));
     headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
     headers.insert("nv-device-make", HeaderValue::from_static("UNKNOWN"));
+    Ok(())
 }
 
 fn insert_header(
@@ -3725,13 +3766,11 @@ fn device_model() -> &'static str {
     "UNKNOWN"
 }
 
-fn bifrost_user_agent() -> String {
-    let platform = if cfg!(target_os = "windows") {
-        "Windows NT 10.0"
-    } else if cfg!(target_os = "macos") {
-        "MacOSX"
-    } else {
-        "Linux"
+fn bifrost_user_agent(os: &str) -> String {
+    let platform = match os {
+        "WINDOWS" => "Windows NT 10.0",
+        "MACOS" => "MacOSX",
+        _ => "Linux",
     };
     format!("GFN-PC/30.0 ({platform}) BifrostClientSDK/4.9 (38495286)")
 }
@@ -5282,6 +5321,52 @@ mod tests {
             "tokens":{"accessToken":"test-token", "expiresAt":0, "authClientId":"test"},
             "user":{"userId":"test-user", "displayName":"Test", "membershipTier":""}
         })).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_profile_only_changes_native_hdr_requests_when_enabled() {
+        let auth = conflict_auth();
+        let settings = json!({"codec":"h265","enableHdr":true,"nativeHdrSupported":true});
+        let create = build_create_body("123", &json!({}), &settings, "device");
+        let resume = |mode, platform| {
+            build_resume_body(
+                "123",
+                &json!({
+                    "sdrHdrMode":mode, "sessionRequestData":{"sdrHdrMode":1, "clientPlatformName":platform}
+                }),
+                &settings,
+                "device",
+            )
+        };
+        let headers = cloudmatch_headers("token", "device").unwrap();
+        for (mut body, enabled, changed) in [
+            (create.clone(), true, true),
+            (create, false, false),
+            (resume(1, "Windows"), true, true),
+            (resume(0, "Windows"), true, false),
+            (resume(1, "SteamOS"), true, false),
+            (resume(1, "MacOSX"), true, false),
+            (
+                build_create_body("123", &json!({}), &json!({}), "device"),
+                true,
+                false,
+            ),
+        ] {
+            let mut expected = body.clone();
+            let mut expected_headers = headers.clone();
+            if changed {
+                expected["sessionRequestData"]["clientPlatformName"] = json!("Windows");
+                let agent = bifrost_user_agent("WINDOWS");
+                insert_header(&mut expected_headers, USER_AGENT, &agent).unwrap();
+                insert_header(&mut expected_headers, "x-nv-client-identity", &agent).unwrap();
+                expected_headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+            }
+            let mut actual = headers.clone();
+            apply_session_client_identity(&auth, &mut body, &mut actual, enabled).unwrap();
+            assert_eq!(body, expected);
+            assert_eq!(actual, expected_headers);
+        }
     }
 
     #[test]
