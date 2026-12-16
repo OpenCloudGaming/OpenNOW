@@ -129,13 +129,7 @@ jobs:
           OpenNOW $RELEASE_VERSION uses Qt Quick and a native Rust streaming engine.
 
           This release includes:
-          - Less desktop rendering work while idle or waiting in the queue.
-          - More reliable Linux video publishing and recovery from decoder backlogs, with fixes for Linux audio playout recovery.
-          - Improved Windows decoder scheduling and handling of discarded D3D11 samples.
-          - More stable HDR during same-monitor window moves on Wayland.
-          - Improved Linux mouse input, corrected scroll wheel units, and clearer local cursor ownership on macOS.
-          - An option to end a running session even when its replacement cannot be launched.
-          - A combined master.log in desktop diagnostics exports.
+          - Updated translations for Spanish, French, Japanese, Korean, Polish, Russian, Turkish and Simplified Chinese.
 
           Updates are authenticated with signed Ed25519 manifests.
           The macOS DMGs require macOS 13+ and are Developer ID-signed and notarized.
@@ -151,7 +145,9 @@ jobs:
           EOF
           else
             cat >> release-notes.md <<EOF
-          Flatpak bundles are included for x64 and arm64; install with \`flatpak install --user ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.flatpak\` (use arm64 on ARM systems). Flatpak updates are managed externally, not by the in-app updater.
+          Flatpak bundles are back for Linux x64 and ARM64, using the KDE 6.11 runtime from Flathub.
+          Install the download with \`flatpak install --user ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.flatpak\` (replace \`x64\` with \`arm64\` on ARM systems).
+          Launch with \`flatpak run io.github.opencloudgaming.OpenNOW\`. To update a standalone bundle, download and install the new bundle; the in-app updater is disabled for Flatpak.
           EOF
           fi
           cat >> release-notes.md <<EOF

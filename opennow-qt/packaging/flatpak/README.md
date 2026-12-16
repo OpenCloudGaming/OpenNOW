@@ -18,7 +18,7 @@ Add Flathub and install the runtime, SDK, and compiler extensions:
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub \
-	org.kde.Platform//6.10 org.kde.Sdk//6.10 \
+	org.kde.Platform//6.11 org.kde.Sdk//6.11 \
 	org.freedesktop.Sdk.Extension.rust-stable//25.08 \
 	org.freedesktop.Sdk.Extension.llvm20//25.08
 ```
@@ -52,7 +52,7 @@ the same as the native package.
 
 To build in CI, select **Actions → Qt Flatpak build → Run workflow** and choose `x86_64`
 or `aarch64`. The workflow builds, installs, and checks the bundle on a native runner,
-then uploads `opennow-qt-flatpak-x86_64` or `opennow-qt-flatpak-aarch64`. It does not
+then uploads `opennow-qt-<version>-linux-<arch>-flatpak-unsigned` (`x64` or `arm64`). It does not
 create a GitHub release or require release-signing credentials.
 
 ## Share the bundle

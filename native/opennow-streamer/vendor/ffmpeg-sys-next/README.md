@@ -10,7 +10,15 @@ A word on versioning: major and minor versions track major and minor versions of
 ## OpenNOW bundled source selection
 
 With the `build` feature, all targets build the FFmpeg `n9.0.3` release
-(or the `OPENNOW_FFMPEG_ARCHIVE` tarball). Linux `aarch64` targets apply every
+(or the `OPENNOW_FFMPEG_ARCHIVE` tarball). Every target first applies
+`patches/common/*.patch` in name order with `patch -p1 --fuzz=0`:
+
+- `0001-vulkan-hevc-long-term-reference-flag.patch`: the Vulkan HEVC hwaccel
+  stored `pic->flags & HEVC_FRAME_FLAG_LONG_REF` (0 or 4) in a one-bit field,
+  so every reference reached the driver as short-term and pictures predicted
+  from a long-term reference decoded wrongly.
+
+Linux `aarch64` targets then apply every
 `patches/v4l2-request/*.patch` in name order with `patch -p1 --fuzz=0`:
 
 - `0001-v4l2-request.patch`: the V4L2 Request API hwaccels for MPEG-2, H.264,
@@ -26,9 +34,9 @@ With the `build` feature, all targets build the FFmpeg `n9.0.3` release
   Negotiated sizes, pitches, and DRM descriptor extents remain unchanged, as do
   OUTPUT allocations, other capture formats, and 10-bit SAND. Overflow is rejected.
 
-The source and install directories include the FFmpeg release and, for Linux
-`aarch64`, a hash of the patch contents so either change invalidates the bundled
-cache. System FFmpeg builds are unchanged.
+The source and install directories include the FFmpeg release, a hash of the
+common patches and, for Linux `aarch64`, a hash of the V4L2 request patches, so
+any change invalidates the bundled cache. System FFmpeg builds are unchanged.
 
 This target configures `--enable-libdrm --enable-libudev --enable-v4l2-request`;
 their development headers, libraries, and pkg-config metadata must be available
