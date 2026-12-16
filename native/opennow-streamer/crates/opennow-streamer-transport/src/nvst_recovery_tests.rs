@@ -1162,3 +1162,108 @@ fn a_stalled_block_requests_every_run_it_needs_at_once() {
     }
     assert_eq!(push(16).later_nacks, [(9, 10)]);
 }
+
+fn requested_repair() -> (TypedStream, Vec<u8>) {
+    let ms = Duration::from_millis;
+    let mut stream = TypedStream::new();
+    stream.receiver.config.expected_payload_type = None;
+    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
+    stream.damaged_fec_frame(2, ms(1));
+    assert!(stream.fec_frame(3, 1, ms(2)).is_empty());
+    let (mut local, _remote, channels, _) = super::budget_tests::connect_bundle_pair();
+    assert!(send_pending_nack(
+        &stream.feedback,
+        stream.origin + ms(3),
+        &mut local,
+        channels,
+        true,
+        1,
+        2
+    ));
+    let [_, mut reply] = typed_fec_frame(2, 1, 0x41);
+    reply[1] = 106;
+    reply[4..8].copy_from_slice(&42_u32.to_be_bytes());
+    reply.resize(stream.receiver.fec_reorder.shard_len, 0);
+    (stream, reply)
+}
+
+#[test]
+fn mjolnir_repairs_a_120_hz_gap_without_changing_authenticated_timing() {
+    let (mut stream, reply) = requested_repair();
+    for frame in 4..=27 {
+        let at = Duration::from_micros(u64::from(frame - 3) * 1_000_000 / 120);
+        assert!(stream.fec_frame(frame, 1, at).is_empty());
+    }
+    let before = stream.receiver.last_authenticated_packet;
+    let now = stream.origin + Duration::from_millis(205);
+    let events = stream.receiver.process_datagram(peer(), &reply, now);
+    for event in &events {
+        if let NvstReceiveEvent::Frame(frame) = event {
+            assert_eq!(frame.timestamp, 0x0102_0304);
+        }
+    }
+    assert!(
+        delivered(events)
+            .into_iter()
+            .eq((2..=27).map(|i| (i, false, true)))
+    );
+    assert_eq!(stream.receiver.last_authenticated_packet, before);
+    assert_eq!(stream.receiver.authenticated_packets, 53);
+    assert_eq!(stream.receiver.unprotected_retransmissions, 1);
+    assert_eq!(stream.feedback.frame_invalidation.take(), None);
+    let timing = stream.feedback.reception_timing.lock().unwrap();
+    assert_eq!(timing.latest_rtp_timestamp, Some(0x0102_0304));
+    assert_eq!(timing.jitter, 0.0);
+}
+
+#[test]
+fn only_the_requested_data_slot_can_be_repaired_once() {
+    let (mut stream, reply) = requested_repair();
+    let now = stream.origin + Duration::from_millis(10);
+    let mut rejected = |packet: &[u8]| {
+        assert!(matches!(
+            stream
+                .receiver
+                .process_datagram(peer(), packet, now)
+                .as_slice(),
+            [NvstReceiveEvent::Dropped(_)]
+        ));
+    };
+    // Payload type, SSRC, video sequence, frame, flags and shard coordinates.
+    for (offset, bit) in [(1, 1), (8, 1), (17, 1), (20, 1), (24, 8), (29, 16)] {
+        let mut bad = reply.clone();
+        bad[offset] ^= bit;
+        rejected(&bad);
+    }
+    rejected(&reply[..reply.len() - 1]);
+    let mut tagged = reply.clone();
+    tagged.extend([0; 8]);
+    rejected(&tagged);
+    assert_eq!(
+        delivered(stream.receiver.process_datagram(peer(), &reply, now)),
+        [(2, false, true), (3, false, true)]
+    );
+    assert!(delivered(stream.receiver.process_datagram(peer(), &reply, now)).is_empty());
+    assert_eq!(stream.receiver.unprotected_retransmissions, 1);
+}
+
+#[test]
+fn repair_wait_is_bounded_and_yields_to_a_complete_recovery_frame() {
+    let ms = Duration::from_millis;
+    let (mut stream, _) = requested_repair();
+    assert!(stream.poll(ms(54)).is_empty());
+    assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
+    assert!(stream.poll(ms(221)).is_empty());
+    assert_eq!(stream.feedback.frame_invalidation.take(), None);
+    assert_eq!(gaps(&stream.poll(ms(222))), [(7, 7)]);
+
+    let (mut stream, _) = requested_repair();
+    stream.damaged_fec_frame(4, ms(39));
+    assert!(stream.fec_frame(5, 1, ms(40)).is_empty());
+    assert!(stream.poll(ms(54)).is_empty());
+    let [first, last] = typed_fec_frame(6, 2, 0x65);
+    assert!(stream.push(first, ms(70)).is_empty());
+    let events = stream.push(last, ms(71));
+    assert_eq!(gaps(&events), [(7, 7), (13, 13)]);
+    assert_eq!(delivered(events), [(6, true, true)]);
+}

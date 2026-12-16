@@ -37,7 +37,7 @@ impl NvstFrameType {
         }
     }
 
-    fn clears_invalidation(self) -> bool {
+    pub(crate) fn clears_invalidation(self) -> bool {
         matches!(self, Self::I | Self::IntraRefresh | Self::RefPicI)
     }
 }
@@ -126,9 +126,21 @@ pub(crate) struct FrameInvalidation {
     active_since: Option<Instant>,
     last_retry_at: Option<Instant>,
     backstop_requested: bool,
+    /// Last frame covered by an early invalidation request.
+    anticipated: Option<u64>,
 }
 
 impl FrameInvalidation {
+    /// Whether a loss episode is open, i.e. frames are withheld until a recovery frame.
+    pub(crate) fn active(&self) -> bool {
+        self.active_since.is_some()
+    }
+
+    /// Whether recovery is reported by frame range.
+    pub(crate) fn frame_types_known(&self) -> bool {
+        self.frame_types_known
+    }
+
     pub(crate) fn reset(&mut self, feedback: &NvstFeedbackState) {
         feedback.frame_invalidation.discard();
         *self = Self::default();
@@ -142,6 +154,23 @@ impl FrameInvalidation {
         }
         self.active_since.get_or_insert(now);
         true
+    }
+
+    /// Ask for a clean reference at the normal deadline without declaring
+    /// the frame lost until the outstanding repair has had a chance to arrive.
+    pub(crate) fn anticipate(&mut self, frame: u32, feedback: &NvstFeedbackState) {
+        let Some(last) = self.last_frame else {
+            return;
+        };
+        let first = u64::from(last) + 1;
+        if self.active()
+            || first > u64::from(frame)
+            || self.anticipated.is_some_and(|through| first <= through)
+        {
+            return;
+        }
+        self.anticipated = Some(u64::from(frame));
+        feedback.frame_invalidation.queue((first, u64::from(frame)));
     }
 
     pub(crate) fn poll_backstop(
@@ -192,6 +221,14 @@ impl FrameInvalidation {
             frame.contiguous = !loss_before && !invalidating;
             return true;
         };
+        if !invalidating
+            && self
+                .anticipated
+                .is_some_and(|through| u64::from(frame.frame_index) >= through)
+        {
+            self.anticipated = None;
+            feedback.frame_invalidation.discard();
+        }
         if frame.keyframe || frame_type.clears_invalidation() {
             if invalidating {
                 let counters = &feedback.frame_invalidation;
@@ -271,5 +308,6 @@ impl FrameInvalidation {
         self.active_since = None;
         self.last_retry_at = None;
         self.backstop_requested = false;
+        self.anticipated = None;
     }
 }

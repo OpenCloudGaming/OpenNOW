@@ -5,6 +5,7 @@
 //! Annex-B access units. Standard Opus RTP and the existing input data-channel contract
 //! use the negotiated DTLS bundle. NVIDIA's systematic Reed-Solomon video FEC is repaired before
 //! access-unit assembly so isolated UDP loss does not flush the hardware decoder reference chain.
+//! Only a requested data shard of an existing FEC block can use an untagged Mjolnir reply.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -227,6 +228,11 @@ const MAX_REORDER_WINDOW: usize = 2_048;
 // Keep the wait exceptional and bounded, but long enough for a retransmission to beat an IDR
 // reset. This adds latency only while a sequence gap is open; the normal path still drains at once.
 const MJOLNIR_REORDER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(52);
+// Plain Mjolnir replies have been observed 100–218 ms after the gap. The
+// 32-slot media queues can release a repaired frame and 27 followers at 120 Hz.
+const RETRANSMISSION_WAIT: Duration = Duration::from_millis(220);
+const MAX_HELD_FRAMES: usize = 29;
+const MJOLNIR_REPAIR_PT: u8 = 106;
 // The replay filter must be at least as deep as the reorder/NACK window. The old 64-packet bitmap
 // rejected valid retransmissions after roughly 10 ms on a high-bitrate stream, guaranteeing that
 // every NACK eventually degraded into a keyframe reset.
@@ -650,6 +656,8 @@ pub struct NvstFeedbackState {
     pub(crate) frame_invalidation: FrameInvalidationFeedback,
     pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
     nack_overflows: AtomicU64,
+    // Successfully queued NACK-v2 reports. Retry scheduling expires before replies arrive.
+    repair_requests: Mutex<BTreeMap<u64, Instant>>,
     last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
     pending_frame_acks: Mutex<VecDeque<CompletedFrameFeedback>>,
@@ -684,6 +692,7 @@ impl Default for NvstFeedbackState {
             frame_invalidation: FrameInvalidationFeedback::default(),
             pending_nacks: Mutex::new(BTreeMap::new()),
             nack_overflows: AtomicU64::new(0),
+            repair_requests: Mutex::default(),
             last_sender_frame: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             pending_frame_acks: Mutex::new(VecDeque::new()),
@@ -1388,7 +1397,14 @@ impl NvstFeedbackState {
         }
     }
 
+    fn repair_requests(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Instant>> {
+        self.repair_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn clear_nacks(&self) {
+        self.repair_requests().clear();
         self.pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1401,7 +1417,11 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *pending = pending.split_off(&last_abandoned_index.saturating_add(1));
+        let next = last_abandoned_index.saturating_add(1);
+        *pending = pending.split_off(&next);
+        drop(pending);
+        let mut sent = self.repair_requests();
+        *sent = sent.split_off(&next);
     }
 }
 
@@ -3129,6 +3149,13 @@ fn send_pending_nack(
     };
     if admitted {
         let format = if mjolnir {
+            let mut sent = feedback.repair_requests();
+            for index in first..=last {
+                sent.entry(index).or_insert(now);
+            }
+            while sent.len() > MAX_PENDING_NACK_PACKETS {
+                sent.pop_first();
+            }
             "private-v2"
         } else {
             "rtcp-generic"
@@ -3820,7 +3847,11 @@ struct FecPacketLayout {
 
 impl FecPacketLayout {
     fn from_packet(packet: &RtpPacket) -> Option<Self> {
-        let extension = packet.header.gs_video_header?;
+        Self::from_header(&packet.header)
+    }
+
+    fn from_header(header: &RtpHeader) -> Option<Self> {
+        let extension = header.gs_video_header?;
         let frame_index = u32::from_le_bytes(extension[4..8].try_into().ok()?);
         let fec_word = u32::from_le_bytes(extension[12..16].try_into().ok()?);
         let repair_percent = usize::try_from((fec_word >> 4) & 0xff).ok()?;
@@ -4158,6 +4189,22 @@ impl FecBlock {
         self.shards.iter().filter(|shard| shard.is_some()).count() >= self.layout.data_shards
     }
 
+    fn opens_recovery_frame(&self) -> bool {
+        if self.layout.block_index != 0 {
+            return false;
+        }
+        self.shards[0]
+            .as_ref()
+            .and_then(|p| p.header.payload(&p.plaintext).ok())
+            .and_then(|payload| match payload {
+                [0x01 | 0x81, size, _, kind, ..] if *size >= 8 => {
+                    Some(NvstFrameType::from_wire(kind & 0x0f))
+                }
+                _ => GsFrameHeader::parse(payload, 4).map(|header| header.frame_type),
+            })
+            .is_some_and(NvstFrameType::clears_invalidation)
+    }
+
     fn finish(mut self, shard_len: usize) -> Result<(Vec<RtpPacket>, usize), NvstDropReason> {
         let missing_data = self.shards[..self.layout.data_shards]
             .iter()
@@ -4287,6 +4334,8 @@ impl FecBlock {
 struct FecReorderBuffer {
     blocks: BTreeMap<u64, FecBlock>,
     completed_through: Option<u64>,
+    wait_for: Option<u64>,
+    recovering: bool,
     shard_len: usize,
 }
 
@@ -4295,6 +4344,8 @@ impl FecReorderBuffer {
         Self {
             blocks: BTreeMap::new(),
             completed_through: None,
+            wait_for: None,
+            recovering: false,
             shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE,
         }
     }
@@ -4302,6 +4353,8 @@ impl FecReorderBuffer {
     fn reset(&mut self) {
         self.blocks.clear();
         self.completed_through = None;
+        self.wait_for = None;
+        self.recovering = false;
     }
 
     fn push(&mut self, packet: RtpPacket, layout: FecPacketLayout, now: Instant) -> ReorderResult {
@@ -4358,6 +4411,32 @@ impl FecReorderBuffer {
         result
     }
 
+    // A complete recovery frame makes the blocked pictures dispensable. A
+    // partial one must not cut the wait short, including multi-block frames.
+    fn recovery_frame_ready(&self) -> bool {
+        let mut awaited = None;
+        for (&base, block) in &self.blocks {
+            let layout = block.layout;
+            let continues = awaited == Some((layout.frame_index, layout.block_index, base));
+            awaited = None;
+            if !(continues || block.opens_recovery_frame())
+                || !block.has_enough_shards()
+                || block.repair_failed
+            {
+                continue;
+            }
+            if layout.block_index == layout.last_block_index {
+                return true;
+            }
+            awaited = Some((
+                layout.frame_index,
+                layout.block_index + 1,
+                block.base_index + block.shards.len() as u64,
+            ));
+        }
+        false
+    }
+
     /// A packet from a new block proves that what earlier blocks lack was lost, not delayed.
     /// Their NACK waits start now and run side by side. Returns the gaps to request.
     fn start_gap_waits(&mut self, new_base: u64, now: Instant) -> Vec<(u64, u64)> {
@@ -4405,6 +4484,7 @@ impl FecReorderBuffer {
                 && base > expected
             {
                 if now.saturating_duration_since(head.arrived_at) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+                    && !(self.recovering && self.recovery_frame_ready())
                     && base.saturating_sub(expected) < MAX_REORDER_WINDOW as u64
                     && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                 {
@@ -4473,11 +4553,23 @@ impl FecReorderBuffer {
                 .blocks
                 .last_key_value()
                 .map_or(0, |(&last_base, _)| last_base.saturating_sub(base));
-            if now.saturating_duration_since(stalled_since) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+            let retry =
+                now.saturating_duration_since(stalled_since) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT;
+            let hold = self.wait_for == Some(base)
+                && self
+                    .blocks
+                    .values()
+                    .filter(|b| b.layout.block_index == b.layout.last_block_index)
+                    .count()
+                    < MAX_HELD_FRAMES;
+            if (retry || hold)
                 && block_span < MAX_REORDER_WINDOW as u64
                 && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
+                && !((self.recovering || !retry) && self.recovery_frame_ready())
             {
-                result.nack = head.first_missing_data_run();
+                if retry {
+                    result.nack = head.first_missing_data_run();
+                }
                 break;
             }
             if result.recovery.is_some() || !result.ready.is_empty() {
@@ -4614,6 +4706,7 @@ pub struct NvstVideoReceiver {
     fec_repaired_packets: u64,
     frames_emitted: u64,
     replay_rejections: u64,
+    unprotected_retransmissions: u64,
     stale_packets: u64,
     recovered_retransmissions: u64,
     packet_gap_recoveries: u64,
@@ -4650,6 +4743,7 @@ impl NvstVideoReceiver {
             fec_repaired_packets: 0,
             frames_emitted: 0,
             replay_rejections: 0,
+            unprotected_retransmissions: 0,
             stale_packets: 0,
             recovered_retransmissions: 0,
             packet_gap_recoveries: 0,
@@ -4795,6 +4889,82 @@ impl NvstVideoReceiver {
         }
     }
 
+    // Mjolnir can send a requested shard in plaintext with a new timestamp.
+    // The copy is unauthenticated. Never create a block, bind a stream or
+    // update SRTP liveness from it.
+    fn repair_data(&mut self, datagram: &[u8], now: Instant) -> Option<Vec<NvstReceiveEvent>> {
+        if datagram.len() != self.fec_reorder.shard_len {
+            return None;
+        }
+        let mut header = RtpHeader::parse(datagram).ok()?;
+        if header.payload_type != MJOLNIR_REPAIR_PT
+            || header.ssrc != self.bound_ssrc?
+            || header.has_padding
+            || header.payload_offset != NVST_FEC_RTP_HEADER_ALLOWANCE + NV_VIDEO_PACKET_LEN
+            || self
+                .config
+                .expected_payload_type
+                .is_some_and(|pt| pt != header.payload_type)
+        {
+            return None;
+        }
+        let replay = &mut self.srtp.replay;
+        let index = replay.guess_packet_index(header.sequence_number).ok()?;
+        if index >= replay.highest_index? {
+            return None;
+        }
+        replay.check(index).ok()?;
+        let layout = FecPacketLayout::from_header(&header)?;
+        let (video, _) = NvVideoPacket::parse(&header, &[]).ok()?;
+        let base = index.checked_sub(layout.shard_index as u64)?;
+        let block = self.fec_reorder.blocks.get(&base)?;
+        if !block.matches(layout, index)
+            || video.is_fec
+            || video.flags & !(FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA) != 0
+            || block.shards[layout.shard_index].is_some()
+            || now.checked_duration_since(block.stalled_since?)? >= RETRANSMISSION_WAIT
+        {
+            return None;
+        }
+        let original = block
+            .shards
+            .iter()
+            .flatten()
+            .find(|p| p.origin == RtpPacketOrigin::Authenticated)?;
+        // Data shards are consecutive in the 24-bit video sequence as well as RTP.
+        let (anchor, _) = NvVideoPacket::parse(&original.header, &[]).ok()?;
+        let delta = index.wrapping_sub(original.index) as u32;
+        if !anchor.is_fec
+            && video.stream_packet_index
+                != anchor.stream_packet_index.wrapping_add(delta) & STREAM_PACKET_INDEX_MASK
+        {
+            return None;
+        }
+        header.timestamp = original.header.timestamp;
+        {
+            let mut requests = self.config.feedback.repair_requests();
+            if now.checked_duration_since(*requests.get(&index)?)? >= RETRANSMISSION_WAIT {
+                return None;
+            }
+            requests.remove(&index);
+        }
+        let mut plaintext = datagram.to_vec();
+        plaintext[4..8].copy_from_slice(&header.timestamp.to_be_bytes());
+        let packet = RtpPacket {
+            index,
+            header,
+            plaintext,
+            origin: RtpPacketOrigin::RecoveredData,
+        };
+        replay.commit(index);
+        self.config.feedback.resolve_nack(index);
+        self.unprotected_retransmissions += 1;
+        self.recovered_retransmissions += 1;
+        self.update_repair_wait(now);
+        let result = self.fec_reorder.push(packet, layout, now);
+        Some(self.consume_fec_result(result, now))
+    }
+
     pub fn process_datagram(
         &mut self,
         source: SocketAddr,
@@ -4824,6 +4994,11 @@ impl NvstVideoReceiver {
         let packet = match self.srtp.unprotect(datagram) {
             Ok(packet) => packet,
             Err(reason) => {
+                if reason == NvstDropReason::AuthenticationFailed
+                    && let Some(events) = self.repair_data(datagram, now)
+                {
+                    return events;
+                }
                 if reason == NvstDropReason::ReplayRejected {
                     self.replay_rejections += 1;
                 }
@@ -4898,6 +5073,7 @@ impl NvstVideoReceiver {
             if layout.shard_index >= layout.data_shards {
                 self.fec_packets += 1;
             }
+            self.update_repair_wait(now);
             let result = self.fec_reorder.push(packet, layout, now);
             if layout.shard_index < layout.data_shards
                 && matches!(result.dropped, Some(NvstDropReason::Unsupported(_)))
@@ -4919,9 +5095,43 @@ impl NvstVideoReceiver {
             .poll_backstop(now, RFI_BACKSTOP_TIMEOUT, &self.config.feedback);
         let reordered = self.reorder.poll_deadline(now);
         let mut events = self.consume_reorder_result(reordered, now);
+        self.update_repair_wait(now);
         let fec = self.fec_reorder.poll_deadline(now);
         events.extend(self.consume_fec_result(fec, now));
         events
+    }
+
+    // Keep the ordinary deadline unless a specific missing data shard
+    // has a reply in flight. A wholly missing block has no trusted layout.
+    fn update_repair_wait(&mut self, now: Instant) {
+        let fec = &mut self.fec_reorder;
+        fec.recovering = self.frame_invalidation.active();
+        fec.wait_for = None;
+        let Some((&base, head)) = fec.blocks.first_key_value() else {
+            return;
+        };
+        let Some(since) = head.stalled_since else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        if !(MJOLNIR_REORDER_DEQUEUE_TIMEOUT..RETRANSMISSION_WAIT).contains(&waited)
+            || !self.frame_invalidation.frame_types_known()
+            || fec.completed_through.is_some_and(|next| next < base)
+        {
+            return;
+        }
+        if self
+            .config
+            .feedback
+            .repair_requests()
+            .range(base..base + head.layout.data_shards as u64)
+            .any(|(&i, &at)| {
+                head.shards[(i - base) as usize].is_none()
+                    && now.saturating_duration_since(at) < RETRANSMISSION_WAIT
+            })
+        {
+            fec.wait_for = Some(base);
+        }
     }
 
     fn consume_fec_result(
@@ -4934,8 +5144,26 @@ impl NvstVideoReceiver {
             let progressed = result.recovery.is_some() || !result.ready.is_empty();
             events.extend(self.consume_reorder_result(result, now));
             if !progressed {
+                if let Some(base) = self.fec_reorder.wait_for
+                    && let Some(head) = self.fec_reorder.blocks.get(&base)
+                {
+                    // Cover adjacent stalled frames once, even when the answers
+                    // fill the burst one frame at a time.
+                    let through = self
+                        .fec_reorder
+                        .blocks
+                        .values()
+                        .take_while(|b| b.stalled_since.is_some() && !b.has_enough_shards())
+                        .last()
+                        .unwrap_or(head)
+                        .layout
+                        .frame_index;
+                    self.frame_invalidation
+                        .anticipate(through, &self.config.feedback);
+                }
                 return events;
             }
+            self.update_repair_wait(now);
             result = self.fec_reorder.poll_deadline(now);
         }
     }
@@ -5101,7 +5329,7 @@ impl NvstVideoReceiver {
     /// depend on when buffered log lines happen to flush.
     pub fn stats_line(&self, origin: Instant) -> String {
         format!(
-            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
+            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} nackPending={} nackOverflow={} unprotectedRtx={} gaps={} {} ssrc={:?}",
             origin.elapsed().as_secs_f64(),
             self.authenticated_packets,
             self.fec_packets,
@@ -5117,6 +5345,7 @@ impl NvstVideoReceiver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
             self.config.feedback.nack_overflows.load(Ordering::Relaxed),
+            self.unprotected_retransmissions,
             self.packet_gap_recoveries,
             self.config.feedback.frame_invalidation.stats(),
             self.bound_ssrc,
@@ -5159,6 +5388,7 @@ impl NvstVideoReceiver {
     fn reset_media_state(&mut self) {
         self.reorder.reset();
         self.fec_reorder.reset();
+        self.config.feedback.clear_nacks();
         self.assembler.reset();
         self.last_stream_packet_index = None;
         self.next_frame_contiguous = false;
