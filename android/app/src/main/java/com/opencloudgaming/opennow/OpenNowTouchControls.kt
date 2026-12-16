@@ -469,11 +469,13 @@ private fun KeyboardCatalogButton(
 ) {
     val appearanceKey = button.appearanceKey()
     val sourceId = "keyboard-custom-${button.id}"
+    val wheelOutput = LocalTouchButtonDragOutput.current
     val currentOnPressTone by rememberUpdatedState(onPressTone)
     var pressed by remember(sourceId, button.actionId) { mutableStateOf(false) }
     fun dispatch(down: Boolean) {
         option.keyCode?.let { client.setVirtualKeyboardKeyFromSource(it, sourceId, down) }
         option.mouseButton?.let { client.setVirtualMouseButtonFromSource(it, sourceId, down) }
+        if (down) option.wheelDelta?.let { wheelOutput?.sendTouchMouseWheel(it) }
     }
     val currentOnPressedChange = rememberUpdatedState<(Boolean) -> Unit> { down ->
         if (down != pressed) {
