@@ -74,14 +74,15 @@ jobs:
           sudo bash .github/scripts/update-ubuntu-apt.sh
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user --noninteractive -y flathub \
-            org.kde.Platform//6.10 org.kde.Sdk//6.10 \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
+          kde=$(jq -er '."runtime-version"' opennow-qt/packaging/flatpak/io.github.opencloudgaming.OpenNOW.json)
+          runtimes=(
+            "org.kde.Platform//$kde" "org.kde.Sdk//$kde"
+            org.freedesktop.Sdk.Extension.rust-stable//25.08
             org.freedesktop.Sdk.Extension.llvm20//25.08
-          flatpak update --user --noninteractive -y \
-            org.kde.Platform//6.10 org.kde.Sdk//6.10 \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
-            org.freedesktop.Sdk.Extension.llvm20//25.08
+          )
+          flatpak install --user --noninteractive -y flathub "${runtimes[@]}"
+          flatpak update --user --noninteractive -y "${runtimes[@]}"
+          flatpak info --user "org.kde.Platform//$kde"
           find build/flatpak -maxdepth 1 -type f -name '*.flatpak' -delete
       - name: Test packaging contracts and vendor locked Rust dependencies
         env:
