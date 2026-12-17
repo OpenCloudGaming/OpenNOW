@@ -27,10 +27,12 @@ internal fun Modifier.draggableTouchOverlay(
     offsetX: Dp,
     offsetY: Dp,
     onOffsetChange: (Float, Float) -> Unit,
+    onMoveFinished: (() -> Unit)? = null,
 ): Modifier {
     val density = LocalDensity.current
     val currentOffsetX by rememberUpdatedState(offsetX)
     val currentOffsetY by rememberUpdatedState(offsetY)
+    val finishMove by rememberUpdatedState(onMoveFinished)
     val currentOnOffsetChange by rememberUpdatedState(onOffsetChange)
     var controlBounds by remember { mutableStateOf(Rect.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -41,12 +43,16 @@ internal fun Modifier.draggableTouchOverlay(
             var bounds = Rect.Zero
             var viewport = IntSize.Zero
             var travel = Offset.Zero
-            detectDragGestures(onDragStart = {
-                start = TouchOffset(currentOffsetX.value, currentOffsetY.value)
-                bounds = controlBounds
-                viewport = viewportSize
-                travel = Offset.Zero
-            }) { change, dragAmount ->
+            detectDragGestures(
+                onDragEnd = { finishMove?.invoke() },
+                onDragCancel = { finishMove?.invoke() },
+                onDragStart = {
+                    start = TouchOffset(currentOffsetX.value, currentOffsetY.value)
+                    bounds = controlBounds
+                    viewport = viewportSize
+                    travel = Offset.Zero
+                },
+            ) { change, dragAmount ->
                 change.consume()
                 travel += dragAmount
                 with(density) {

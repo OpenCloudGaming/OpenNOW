@@ -36,6 +36,12 @@ Catalog ads prefetch and can appear while users scroll. The Store and Library ca
 queue is minimized, unless NVIDIA requires a sponsor ad. Catalog ads pause during rig setup,
 connection, and gameplay.
 
+The diagnostic export includes `parser.adDelivery` counters since process start. Check `setup` for
+consent or initialization failures and each placement for load and impression callbacks. `NoFill`
+means the SDK reported no inventory. `Deferred` means the app skipped dispatch after building the
+loader. `Request` counts app-initiated attempts only, so automatic banner refreshes can produce
+additional callbacks. A loaded ad may go unseen if the user leaves or never reaches its row.
+
 On phones and tablets, one completed opt-in **Colours** rewarded ad unlocks colours and
 backgrounds for that installation in Settings and first-run setup. The unlock and the startup
 notice dismissal survive restarts, updates, and settings resets. Android TV keeps its appearance

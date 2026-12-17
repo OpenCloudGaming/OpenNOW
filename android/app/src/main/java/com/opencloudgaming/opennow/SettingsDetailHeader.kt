@@ -36,6 +36,7 @@ internal fun SettingsDetailHeader(
     var backFocused by remember { mutableStateOf(false) }
     val rowStyle = controlRowStyle()
     val space = LocalSpaceUiPresentation.current
+    val inlineTitle = !space && !showHardwareBackHint
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -126,10 +127,9 @@ internal fun SettingsDetailHeader(
                     Surface(
                         modifier = Modifier
                             .size(48.dp)
-                            .border(1.dp, rowStyle.supportingColor.copy(alpha = 0.5f), CircleShape)
                             .clickable(onClick = onBack),
                         shape = CircleShape,
-                        color = Color.Transparent,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
                     ) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Icon(
@@ -142,10 +142,17 @@ internal fun SettingsDetailHeader(
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
+            if (inlineTitle && title.isNotBlank()) {
+                Text(
+                    title,
+                    modifier = Modifier.weight(1f).padding(start = 14.dp),
+                    color = rowStyle.labelColor,
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+            } else Spacer(Modifier.weight(1f))
             actions()
         }
-        if (title.isNotBlank() || !summary.isNullOrBlank()) Column(Modifier.fillMaxWidth()) {
+        if (!inlineTitle && title.isNotBlank()) {
             Text(
                 title,
                 color = rowStyle.labelColor,
@@ -154,14 +161,14 @@ internal fun SettingsDetailHeader(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!summary.isNullOrBlank()) Text(
-                summary,
-                color = rowStyle.supportingColor,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
+        if (!summary.isNullOrBlank()) Text(
+            summary,
+            color = rowStyle.supportingColor,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

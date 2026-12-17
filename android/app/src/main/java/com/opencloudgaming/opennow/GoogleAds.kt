@@ -63,9 +63,10 @@ internal fun rememberAdConsent(activity: ComponentActivity): AdConsent {
                 }
             }
             while (true) {
-                snapshotFlow { consent.shouldRetryRefresh }.first { it }
+                snapshotFlow { consent.shouldRetryRefresh || consent.shouldRetryForm }.first { it }
                 delay(ADS_RETRY_DELAY)
                 if (consent.shouldRetryRefresh) consent.refresh(activity)
+                if (consent.shouldRetryForm) consent.retryFormLoad()
             }
         }
     }
@@ -83,11 +84,19 @@ internal fun AdPrivacyChoices(activity: Activity, consent: AdConsent) {
     }
 }
 
+// Retry only a failed initial download. A form that reached the user is never re-prompted here.
+internal enum class RequiredFormAttempt {
+    Initial, Waiting, Retry, Finished;
+
+    fun afterLoadFailure(automatic: Boolean): RequiredFormAttempt =
+        if (automatic && this == Initial) Waiting else Finished
+}
+
 internal class AdConsent : ViewModel() {
     private var refreshSucceeded by mutableStateOf(false)
     private var refreshFailed by mutableStateOf(false)
     private var needsConsent by mutableStateOf(false)
-    private var requiredFormAttempted by mutableStateOf(false)
+    private var formAttempt by mutableStateOf(RequiredFormAttempt.Initial)
     var refreshing by mutableStateOf(false)
         private set
     var canRequestAds by mutableStateOf(false)
@@ -98,8 +107,15 @@ internal class AdConsent : ViewModel() {
         private set
 
     val shouldRetryRefresh: Boolean get() = refreshFailed && !refreshing && !canRequestAds
+    val shouldRetryForm: Boolean get() =
+        formAttempt == RequiredFormAttempt.Waiting && needsConsent && !canRequestAds && !showingForm
     val shouldShowRequiredForm: Boolean get() =
-        refreshSucceeded && needsConsent && !requiredFormAttempted && !showingForm
+        refreshSucceeded && needsConsent && !showingForm &&
+            (formAttempt == RequiredFormAttempt.Initial || formAttempt == RequiredFormAttempt.Retry)
+
+    fun retryFormLoad() {
+        if (shouldRetryForm) formAttempt = RequiredFormAttempt.Retry
+    }
 
     fun refresh(activity: Activity) {
         if (refreshing || refreshSucceeded || activity.isFinishing || activity.isDestroyed) return
@@ -116,6 +132,7 @@ internal class AdConsent : ViewModel() {
                     update(consent)
                 },
                 { error ->
+                    AdDeliveryDiagnostics.setup.record(AdEvent.ConsentUpdateFailed)
                     Log.d(ADS_TAG, "Consent update failed (${error.errorCode})")
                     refreshFailed = true
                     refreshing = false
@@ -124,6 +141,7 @@ internal class AdConsent : ViewModel() {
             )
             update(consent)
         } catch (error: RuntimeException) {
+            AdDeliveryDiagnostics.setup.record(AdEvent.ConsentUpdateFailed)
             Log.w(ADS_TAG, "Consent update could not start", error)
             refreshFailed = true
             refreshing = false
@@ -147,10 +165,12 @@ internal class AdConsent : ViewModel() {
     ) {
         if (refreshing || showingForm || activity.isFinishing || activity.isDestroyed) return
         val consent = UserMessagingPlatform.getConsentInformation(activity)
-        if (needsConsent) requiredFormAttempted = true
+        val attempt = formAttempt
+        if (needsConsent) formAttempt = RequiredFormAttempt.Finished
         showingForm = true
         val onDismissed: (FormError?) -> Unit = { error ->
             if (error != null) {
+                AdDeliveryDiagnostics.setup.record(AdEvent.ConsentFormFailed)
                 Log.d(ADS_TAG, "Consent form failed (${error.errorCode})")
                 if (!automatic && !activity.isDestroyed) {
                     Toast.makeText(activity, R.string.store_ad_privacy_unavailable, Toast.LENGTH_SHORT).show()
@@ -166,18 +186,24 @@ internal class AdConsent : ViewModel() {
                         try {
                             form.show(activity, onDismissed)
                         } catch (error: RuntimeException) {
+                            AdDeliveryDiagnostics.setup.record(AdEvent.ConsentFormFailed)
                             Log.w(ADS_TAG, "Consent form could not be shown", error)
                             onDismissed(null)
                         }
                     } else {
-                        requiredFormAttempted = false
+                        formAttempt = attempt
                         onDismissed(null)
                     }
-                }, onDismissed)
+                }, { error ->
+                    formAttempt = attempt.afterLoadFailure(automatic)
+                    onDismissed(error)
+                })
             } else {
                 UserMessagingPlatform.showPrivacyOptionsForm(activity, onDismissed)
             }
         } catch (error: RuntimeException) {
+            AdDeliveryDiagnostics.setup.record(AdEvent.ConsentFormFailed)
+            if (needsConsent) formAttempt = attempt.afterLoadFailure(automatic)
             Log.w(ADS_TAG, "Consent form could not be loaded", error)
             onDismissed(null)
         }
@@ -215,6 +241,7 @@ internal suspend fun initializeGoogleAds(app: Context): Boolean {
                     false
                 }
                 if (!ready) synchronized(adsInitializationLock) {
+                    AdDeliveryDiagnostics.setup.record(AdEvent.InitializationFailed)
                     adsInitializationRetryAtMs = SystemClock.elapsedRealtime() + ADS_RETRY_DELAY.inWholeMilliseconds
                 }
                 attempt.complete(ready)

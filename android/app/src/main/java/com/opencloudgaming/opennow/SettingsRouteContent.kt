@@ -7,11 +7,43 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import kotlin.math.roundToInt
+
+/** Leave a few frames for Android's press ripple before disposing the tapped row. */
+@Composable
+internal fun <T> rememberSettingsSelection(route: Any?, navigate: (T) -> Unit): (T) -> Unit {
+    val input = LocalInputModeManager.current
+    val immediate = LocalReduceMotion.current
+    val currentNavigate by rememberUpdatedState(navigate)
+    return key(route) {
+        val scope = rememberCoroutineScope()
+        remember(immediate, input) {
+            var pending: kotlinx.coroutines.Job? = null
+            { destination: T ->
+                pending?.cancel()
+                if (immediate || input.inputMode != InputMode.Touch) {
+                    currentNavigate(destination)
+                } else {
+                    pending = scope.launch {
+                        val start = withFrameMillis { it }
+                        do {
+                            val elapsed = withFrameMillis { it } - start
+                        } while (elapsed < OpenNowMotion.DurationFast / 2)
+                        currentNavigate(destination)
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Slides only the incoming Settings route using layout placement.

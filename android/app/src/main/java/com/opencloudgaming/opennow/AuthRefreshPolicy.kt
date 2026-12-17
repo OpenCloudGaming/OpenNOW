@@ -55,3 +55,44 @@ internal suspend fun <T> retryGfnCatalogUnauthorized(
         return request(newToken)
     }
 }
+
+internal class GfnQueueUnauthorizedException : IOException("GeForce NOW session poll returned HTTP 401")
+
+/** One per queue. WorkManager can rotate credentials while the launch coroutine is suspended. */
+internal class GfnQueuePollAuth(
+    private val account: AuthSession,
+    private val active: () -> AuthSession?,
+    private val refresh: suspend (rejected: AuthSession?) -> Unit,
+    private val elapsedMs: () -> Long,
+) {
+    private var nextRefreshMs = 0L
+
+    private fun current(): AuthSession =
+        active()?.takeIf { it.isSameAuthAccount(account) }
+            ?: throw CancellationException("The signed-in account changed")
+
+    private suspend fun refreshIfDue(rejected: AuthSession?) {
+        val now = elapsedMs()
+        if (now < nextRefreshMs) return
+        // A failing sign-in service must not receive a refresh request every two seconds.
+        nextRefreshMs = now + 60_000L
+        refresh(rejected)
+    }
+
+    suspend fun <T> poll(request: suspend (String) -> T): T {
+        var session = current()
+        if (session.tokens.expiresAt - System.currentTimeMillis() < TOKEN_REFRESH_WINDOW_MS) {
+            refreshIfDue(null)
+            session = current()
+        }
+        val token = session.gfnRequestToken()
+        return try {
+            request(token)
+        } catch (rejected: GfnQueueUnauthorizedException) {
+            refreshIfDue(session)
+            val replacement = current().gfnRequestToken()
+            if (replacement == token) throw rejected
+            request(replacement)
+        }
+    }
+}

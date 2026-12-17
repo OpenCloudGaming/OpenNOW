@@ -65,7 +65,7 @@ class QueueLaunchStatusTest {
     }
 
     @Test
-    fun queueDisplayOnlyMovesLowerForTheSameSession() {
+    fun queueIgnoresIsolatedUpwardSpikesForTheSameSession() {
         var state = OpenNowUiState(
             streamStatus = "queue",
             streamSession = session(queuePosition = 25, seatSetupStep = 1),
@@ -88,6 +88,19 @@ class QueueLaunchStatusTest {
             37,
             stableQueueDisplayPosition(state, session(sessionId = "new-session", queuePosition = 37, seatSetupStep = 1)),
         )
+    }
+
+    @Test
+    fun sustainedProviderCorrectionNearFrontDoesNotFreezeDisplay() {
+        var state = OpenNowUiState(streamStatus = "queue",
+            streamSession = session(queuePosition = 2, seatSetupStep = 1), queuePosition = 2)
+        val displayed = listOf(16, 15, 14, 14, 9, 3, 1).map { position ->
+            val next = session(queuePosition = position, seatSetupStep = 1)
+            state = state.copy(streamSession = next, queuePosition = stableQueueDisplayPosition(state, next))
+            queueDisplayPosition(state)
+        }
+        assertEquals(listOf(2, 15, 14, 14, 9, 3, 1), displayed)
+        assertEquals("Queue position 1", queueLaunchStatusText(state))
     }
 
     @Test

@@ -225,6 +225,63 @@ class AndroidAuthRefreshTest {
         assertSame(cancellation, thrown)
     }
 
+    private fun fresh(token: String) = session(token).let { it.copy(tokens = it.tokens.copy(expiresAt = Long.MAX_VALUE)) }
+
+    @Test
+    fun queueFollowsWorkerRotationAndRefreshesExpiringCredentials() = runBlocking {
+        var active = fresh("launch")
+        var refreshes = 0
+        val auth = GfnQueuePollAuth(active, { active }, { rejected ->
+            assertEquals(null, rejected)
+            refreshes++
+            active = fresh("renewed")
+        }, { 0L })
+        assertEquals("launch", auth.poll { it })
+        active = fresh("worker")
+        assertEquals("worker", auth.poll { it })
+        active = session("expired")
+        assertEquals("renewed", auth.poll { it })
+        assertEquals(1, refreshes)
+    }
+
+    @Test
+    fun queueRetriesRejectedPollOnceAndThrottlesRepeatedRejections() = runBlocking {
+        var active = fresh("launch")
+        var now = 0L
+        var refreshes = 0
+        val auth = GfnQueuePollAuth(active, { active }, { rejected ->
+            assertSame(active, rejected)
+            active = fresh("retry-${++refreshes}")
+        }, { now })
+        val attempts = mutableListOf<String>()
+        suspend fun reject() = runCatching {
+            auth.poll<Unit> { attempts += it; throw GfnQueueUnauthorizedException() }
+        }.exceptionOrNull()
+        assertTrue(reject() is GfnQueueUnauthorizedException)
+        assertEquals(listOf("launch", "retry-1"), attempts)
+        now += 4_000
+        assertTrue(reject() is GfnQueueUnauthorizedException)
+        assertEquals(1, refreshes)
+        now += 60_000
+        assertEquals("ready", auth.poll { if (it == "retry-2") "ready" else throw GfnQueueUnauthorizedException() })
+        assertEquals(2, refreshes)
+    }
+
+    @Test
+    fun queueNeverReplaysAcrossAccountsAndDoesNotRefreshForNetworkErrors() = runBlocking {
+        val launch = fresh("launch")
+        var active: AuthSession? = launch
+        val auth = GfnQueuePollAuth(launch, { active }, {
+            active = launch.copy(user = launch.user.copy(userId = "other"))
+        }, { 0L })
+        val offline = IOException("offline")
+        assertSame(offline, runCatching { auth.poll<Unit> { throw offline } }.exceptionOrNull())
+        val thrown = runCatching { auth.poll<Unit> { throw GfnQueueUnauthorizedException() } }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+        active = null
+        assertTrue(runCatching { auth.poll<Unit> { error("unexpected poll") } }.exceptionOrNull() is CancellationException)
+    }
+
     @Test
     fun catalog401RetriesWithTheRefreshedCredential() = runBlocking {
         val rejected = session("old-access").let { it.copy(tokens = it.tokens.copy(idToken = "rejected-id")) }

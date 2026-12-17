@@ -700,6 +700,7 @@
     "controls_keyboard_help": "Add any keyboard key or mouse button. Tap a button below to change its size, style or remove it.",
     "controls_edit_button_hint": "Size, appearance or remove",
     "controls_edit_layout": "Move buttons on screen",
+    "controls_undo": "Undo",
     "controls_position_in_stream": "To move individual buttons, open On-screen controls during a stream and choose Move buttons on screen.",
     "controls_appearance": "Appearance",
     "controls_sizing": "Size & position",
@@ -837,6 +838,10 @@
     "store_ad_privacy_unavailable": "Could not open ad privacy choices. Try again."
   },
   "androidGameShortcuts": {
+    "game_more_actions": "More game actions",
+    "game_bookmark": "Bookmark",
+    "game_remove_bookmark": "Remove bookmark",
+    "game_delete": "Delete",
     "game_shortcut_add_to_home_screen": "Add to home screen",
     "game_shortcut_desktop_hint": "If no icon appears, allow OpenNOW under Desktop shortcuts in Settings and try again.",
     "game_shortcut_pin_failed": "Could not add the game shortcut. Try again from OpenNOW.",
@@ -980,6 +985,8 @@
     "launch_no_gfn_plan_action": "Open memberships",
     "settings_static_outlines": "Static outlines",
     "settings_static_outlines_desc": "Add thin outlines to game artwork, the top bar, and horizontal navigation. Turn off for lighter glass without disabling animated border effects.",
+    "settings_group_gameplay": "Gameplay",
+    "settings_group_app": "App",
     "settings_category_bug_reports": "Bug reports",
     "settings_category_bug_reports_summary": "Track reports and reply to the release team",
     "bug_report_inbox_title": "Your reports",

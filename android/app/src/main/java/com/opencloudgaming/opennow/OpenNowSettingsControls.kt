@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -26,7 +30,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
@@ -220,6 +234,9 @@ internal fun ChoiceMenuRow(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val displayLabel = selectedLabel.ifBlank { autoLabel }
+    val inlineValue = style.grouped && activeOutlineColor == null
+    val inputMode = LocalInputModeManager.current
+    val valueStyle = if (inlineValue) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge
     val labels: @Composable RowScope.() -> Unit = {
         ControlRowLabels(
             label = label,
@@ -238,22 +255,50 @@ internal fun ChoiceMenuRow(
     }
     val selector: @Composable () -> Unit = {
         Box {
-            OutlinedButton(onClick = { expanded = true }, enabled = enabled) {
-                Text(displayLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (inlineValue) {
+                val tint = if (enabled) style.supportingColor else style.supportingColor.copy(alpha = 0.45f)
+                Row(
+                    modifier = Modifier.padding(start = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        displayLabel, modifier = Modifier.weight(1f, fill = false),
+                        style = valueStyle, color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(Icons.Outlined.ExpandMore, null, modifier = Modifier.size(20.dp), tint = tint)
+                }
+            } else {
+                OutlinedButton(onClick = { expanded = true }, enabled = enabled) {
+                    Text(displayLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                ControllerFocusFrame(
+                    visible = enabled && activeOutlineColor != null,
+                    cornerRadius = 20.dp,
+                    tint = activeOutlineColor,
+                    secondaryTint = activeOutlineSecondaryColor,
+                    // Material's button keeps a 48 dp touch target around its visible 40 dp pill.
+                    // Follow the pill so the Cinema orbit is vertically centered on the border.
+                    verticalInset = 4.dp,
+                )
             }
-            ControllerFocusFrame(
-                visible = enabled && activeOutlineColor != null,
-                cornerRadius = 20.dp,
-                tint = activeOutlineColor,
-                secondaryTint = activeOutlineSecondaryColor,
-                // Material's button keeps a 48 dp touch target around its visible 40 dp pill.
-                // Follow the pill so the Cinema orbit is vertically centered on the border.
-                verticalInset = 4.dp,
-            )
             DropdownMenu(expanded = enabled && expanded, onDismissRequest = { expanded = false }) {
+                val initialFocus = remember { FocusRequester() }
+                val selected = options.firstOrNull {
+                    it.enabled && (if (selectedValue == null) it.label == selectedLabel else it.value == selectedValue)
+                } ?: options.firstOrNull { it.enabled }
+                LaunchedEffect(selected, expanded) {
+                    if (expanded && selected != null && inputMode.inputMode == InputMode.Keyboard) {
+                        initialFocus.requestFocus()
+                    }
+                }
                 options.forEach { option ->
                     var optionFocused by remember(option.value) { mutableStateOf(false) }
-                    Box {
+                    val choose = {
+                        expanded = false
+                        onSelect(option.value)
+                    }
+                    Box(Modifier.fillMaxWidth()) {
                         DropdownMenuItem(
                             text = {
                                 val disabledAlpha = if (option.enabled) 1f else 0.48f
@@ -280,13 +325,23 @@ internal fun ChoiceMenuRow(
                                 }
                             },
                             enabled = option.enabled,
-                            modifier = Modifier.onFocusChanged {
-                                optionFocused = option.enabled && (it.isFocused || it.hasFocus)
-                            },
-                            onClick = {
-                                expanded = false
-                                onSelect(option.value)
-                            },
+                            modifier = Modifier.fillMaxWidth()
+                                .then(if (option === selected) Modifier.focusRequester(initialFocus) else Modifier)
+                                .onFocusChanged { optionFocused = option.enabled && it.hasFocus }
+                                .onPreviewKeyEvent { event ->
+                                    // A popup has its own window, outside MainActivity's gamepad mapping.
+                                    when (event.key) {
+                                        Key.ButtonA, Key.ButtonB -> {
+                                            if (event.type == KeyEventType.KeyUp && expanded) {
+                                                if (event.key == Key.ButtonB) expanded = false
+                                                else if (option.enabled) choose()
+                                            }
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                },
+                            onClick = choose,
                         )
                         InteractionFocusFrame(
                             visible = optionFocused,
@@ -317,10 +372,11 @@ internal fun ChoiceMenuRow(
                 label, style.labelStyle.copy(fontWeight = style.labelWeight), softWrap = false,
             ).size.width
             val valueWidth = textMeasurer.measure(
-                displayLabel, MaterialTheme.typography.labelLarge, softWrap = false,
+                displayLabel, valueStyle, softWrap = false,
             ).size.width
             val chromeWidth = with(density) {
-                (48.dp + if (showDescription == null) 0.dp else 52.dp).roundToPx()
+                val selectorWidth = if (inlineValue) 34.dp else 48.dp
+                (selectorWidth + if (showDescription == null) 0.dp else 52.dp).roundToPx()
             }
             val stacked = labelWidth + valueWidth + chromeWidth > constraints.maxWidth
             Column(verticalArrangement = Arrangement.spacedBy(style.contentGap)) {

@@ -1,5 +1,3 @@
-import type { SubscriptionInfo } from "@shared/gfn";
-
 import type { LocalSessionTimerWarningState, StreamWarningState } from "./appTypes";
 import { normalizeMembershipTier } from "./queueAds";
 
@@ -18,19 +16,28 @@ export function warningMessage(t: TranslateFunction, code: StreamWarningState["c
   return t("session.warnings.maximumSessionTimeApproaching");
 }
 
-export function shouldShowFreeTierSessionWarnings(subscription: SubscriptionInfo | null): boolean {
-  return normalizeMembershipTier(subscription?.membershipTier) === "FREE";
+export function getFreeTierSessionLimitSeconds(
+  membershipTier: string | undefined,
+  providerCode: string | undefined,
+): number | null {
+  if (normalizeMembershipTier(membershipTier) !== "FREE") return null;
+  return providerCode?.trim().toUpperCase() === "TWM" ? 30 * 60 : 60 * 60;
 }
 
-export function hasCrossedWarningThreshold(
+export function getFreeTierWarningStage(
   previousSeconds: number | null,
   currentSeconds: number,
-  thresholdSeconds: number,
-): boolean {
-  if (previousSeconds === null) {
-    return currentSeconds === thresholdSeconds;
-  }
-  return previousSeconds > thresholdSeconds && currentSeconds <= thresholdSeconds;
+  limitSeconds: number,
+): LocalSessionTimerWarningState["stage"] | null {
+  const crossed = (threshold: number) =>
+    threshold < limitSeconds && (previousSeconds === null
+      ? currentSeconds === threshold
+      : previousSeconds > threshold && currentSeconds <= threshold);
+
+  if (crossed(60)) return "free-tier-final-minute";
+  if (crossed(15 * 60)) return "free-tier-15m";
+  if (crossed(30 * 60)) return "free-tier-30m";
+  return null;
 }
 
 export function getLocalSessionTimerWarning(

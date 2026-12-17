@@ -89,13 +89,11 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Cast
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Mouse
@@ -105,14 +103,12 @@ import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -3404,7 +3400,8 @@ private fun handleCatalogControllerAction(
 internal fun launcherBadgeForStoreKey(storeKey: String?): LauncherBadge =
     when (storeKey) {
         "STEAM" -> LauncherBadge(R.drawable.ic_store_steam, "Steam", Color(0xff17324d))
-        "EPIC", "EGS", "EPIC_GAMES_STORE" -> LauncherBadge(R.drawable.ic_store_epic, "Epic", Color(0xff111111))
+        "EPIC", "EGS", "EPIC_GAMES", "EPIC_GAMES_STORE" -> LauncherBadge(R.drawable.ic_store_epic, "Epic", Color(0xff111111), Color.Unspecified)
+        "GAIJIN", "GAIJIN_NET", "GAIJIN.NET", "GAIJIN_ENTERTAINMENT" -> LauncherBadge(R.drawable.ic_store_gaijin, "Gaijin", Color(0xffad2824))
         "HOYO", "HOYOVERSE", "HOYOPLAY", "HOYO_PLAY", "MIHOYO" -> LauncherBadge(R.drawable.ic_store_hoyo, "HoYo", Color(0xff2b62d9))
         "XBOX", "XBOX_GAME_PASS", "GAME_PASS" -> LauncherBadge(R.drawable.ic_store_xbox, "Xbox", Color(0xff107c10))
         "MICROSOFT", "MICROSOFT_STORE" -> LauncherBadge(R.drawable.ic_store_microsoft, "Microsoft Store", Color(0xff0067b8))
@@ -3507,6 +3504,20 @@ internal fun GameDetailsSheet(
     val requestLaunch = rememberGameDetailsLaunchActions(
         game, defaultVariantId, onPlay, onChooseStore, onPlayOnTv, onDismiss,
     )
+    val actionsMenu: @Composable (Modifier) -> Unit = { modifier ->
+        GameDetailsActionsMenu(
+            game = game,
+            favorite = favorite,
+            onFavorite = { onFavorite(game.id) },
+            defaultVariantId = defaultVariantId,
+            allowHomeShortcut = allowHomeShortcut,
+            removeEnabled = removeEnabled,
+            removeLabel = removeLabel,
+            removeConfirmationText = removeConfirmationText,
+            onRemove = onRemove,
+            modifier = modifier,
+        )
+    }
     val transitionRegistry = LocalGameDetailsTransitionRegistry.current
     val transitionOrigin = transitionRegistry?.originFor(game.id)
     val cardTransitionOrigin = transitionOrigin
@@ -3708,17 +3719,11 @@ internal fun GameDetailsSheet(
                 if (landscapeTvLayout) {
                     GameDetailsLandscapeContent(
                         game = game,
-                        favorite = favorite,
+                        actionsMenu = actionsMenu,
                         defaultVariantId = defaultVariantId,
                         onLaunch = requestLaunch,
-                        onFavorite = onFavorite,
                         connectedTvName = connectedTvName,
-                        removeLabel = removeLabel,
-                        removeConfirmationText = removeConfirmationText,
-                        removeEnabled = removeEnabled,
-                        onRemove = onRemove,
                         onAddToLibrary = onAddToLibrary,
-                        allowHomeShortcut = allowHomeShortcut,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3728,17 +3733,11 @@ internal fun GameDetailsSheet(
                 } else {
                     GameDetailsScrollableContent(
                         game = game,
-                        favorite = favorite,
+                        actionsMenu = actionsMenu,
                         defaultVariantId = defaultVariantId,
                         onLaunch = requestLaunch,
-                        onFavorite = onFavorite,
                         connectedTvName = connectedTvName,
-                        removeLabel = removeLabel,
-                        removeConfirmationText = removeConfirmationText,
-                        removeEnabled = removeEnabled,
-                        onRemove = onRemove,
                         onAddToLibrary = onAddToLibrary,
-                        allowHomeShortcut = allowHomeShortcut,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3778,17 +3777,11 @@ internal class SheetDismissGestureGate {
 @Composable
 private fun GameDetailsLandscapeContent(
     game: GameInfo,
-    favorite: Boolean,
+    actionsMenu: @Composable (Modifier) -> Unit,
     defaultVariantId: String?,
     onLaunch: (GameDetailsLaunchAction) -> Unit,
-    onFavorite: (String) -> Unit,
     connectedTvName: String?,
-    removeLabel: String?,
-    removeConfirmationText: String?,
-    removeEnabled: Boolean,
-    onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)?,
-    allowHomeShortcut: Boolean,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
@@ -3850,19 +3843,7 @@ private fun GameDetailsLandscapeContent(
                             .align(Alignment.TopStart)
                             .padding(10.dp),
                     )
-                    if (removeLabel != null && onRemove != null) {
-                        GameRemoveButton(
-                            label = removeLabel,
-                            confirmationText = removeConfirmationText,
-                            enabled = removeEnabled,
-                            onClick = onRemove,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp),
-                        )
-                    }
-                }
-                if (imageActionsOverlay) {
+                    actionsMenu(Modifier.align(Alignment.TopEnd).padding(10.dp))
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -3919,7 +3900,6 @@ private fun GameDetailsLandscapeContent(
                         game = game,
                         defaultVariantId = defaultVariantId,
                         description = description,
-                        allowHomeShortcut = allowHomeShortcut,
                     )
                 }
             } else {
@@ -3934,7 +3914,6 @@ private fun GameDetailsLandscapeContent(
                         game = game,
                         defaultVariantId = defaultVariantId,
                         description = description,
-                        allowHomeShortcut = allowHomeShortcut,
                     )
                 }
                 Row(
@@ -3959,15 +3938,7 @@ private fun GameDetailsLandscapeContent(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (removeLabel != null && onRemove != null) {
-                        GameRemoveButton(
-                            label = removeLabel,
-                            confirmationText = removeConfirmationText,
-                            enabled = removeEnabled,
-                            onClick = onRemove,
-                            size = 48.dp,
-                        )
-                    }
+                    actionsMenu(Modifier)
                     LongPressPlayButton(
                         onClick = primaryAction,
                         onLongClick = if (upgradeRequired) null else ({
@@ -3998,9 +3969,7 @@ private fun GameDetailsCompactInfoContent(
     game: GameInfo,
     defaultVariantId: String?,
     description: String?,
-    allowHomeShortcut: Boolean,
 ) {
-    if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
     GameAvailabilityBanner(game.availability(defaultVariantId), compact = true)
     OwnershipStatusRow(game = game, compact = true)
     MembershipUpgradeNotice(game)
@@ -4023,17 +3992,11 @@ private fun GameDetailsCompactInfoContent(
 @Composable
 private fun GameDetailsScrollableContent(
     game: GameInfo,
-    favorite: Boolean,
+    actionsMenu: @Composable (Modifier) -> Unit,
     defaultVariantId: String?,
     onLaunch: (GameDetailsLaunchAction) -> Unit,
-    onFavorite: (String) -> Unit,
     connectedTvName: String?,
-    removeLabel: String?,
-    removeConfirmationText: String?,
-    removeEnabled: Boolean,
-    onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)?,
-    allowHomeShortcut: Boolean,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
@@ -4110,7 +4073,6 @@ private fun GameDetailsScrollableContent(
             item {
                 Column(Modifier.padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val description = gameDescriptionForDetails(game)
-                    if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
                     GameAvailabilityBanner(game.availability(defaultVariantId), compact = false)
                     OwnershipStatusRow(game = game, compact = false)
                     MembershipUpgradeNotice(game)
@@ -4155,22 +4117,7 @@ private fun GameDetailsScrollableContent(
                         tint = if (dismissFocused) accent else TextMuted,
                     )
                 }
-                // favorite/onFavorite were already threaded into this composable but never used —
-                // on phones the only way to favourite a game was from the grid.
-                FavoriteIconButton(
-                    favorite = favorite,
-                    onClick = { onFavorite(game.id) },
-                    size = 48.dp,
-                )
-                if (removeLabel != null && onRemove != null) {
-                    GameRemoveButton(
-                        label = removeLabel,
-                        confirmationText = removeConfirmationText,
-                        enabled = removeEnabled,
-                        onClick = onRemove,
-                        size = 48.dp,
-                    )
-                }
+                actionsMenu(Modifier)
                 onAddToLibrary?.let { add ->
                     OutlinedButton(onClick = add) { Text(stringResource(R.string.boosteroid_add_game)) }
                 }
@@ -4445,80 +4392,6 @@ private fun FavoriteIconButton(favorite: Boolean, onClick: () -> Unit, modifier:
                 modifier = Modifier.size(size * 0.5f),
             )
         }
-    }
-}
-
-@Composable
-private fun GameRemoveButton(
-    label: String,
-    confirmationText: String? = null,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    size: Dp = 44.dp,
-) {
-    var focused by remember { mutableStateOf(false) }
-    var confirmOpen by remember(label) { mutableStateOf(false) }
-    val accent = MaterialTheme.colorScheme.primary
-    Box(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .size(maxOf(size, 44.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .semantics {
-                contentDescription = label
-                role = Role.Button
-            }
-            .clickable(enabled = enabled) { confirmOpen = true }
-            .focusable(enabled = enabled),
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            modifier = Modifier
-                .size(size)
-                .then(if (focused) Modifier.border(2.dp, accent, CircleShape) else Modifier),
-            shape = CircleShape,
-            color = Color.Black.copy(alpha = 0.58f),
-            tonalElevation = 0.dp,
-            border = if (LocalAbsoluteCinemaEffects.current) BorderStroke(1.dp, accent) else null,
-        ) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (enabled) {
-                    Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
-                        contentDescription = null,
-                        tint = TextPrimary,
-                        modifier = Modifier.size(size * 0.5f),
-                    )
-                } else {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(size * 0.5f),
-                        color = accent,
-                        strokeWidth = 2.dp,
-                    )
-                }
-            }
-        }
-    }
-    if (confirmOpen) {
-        AlertDialog(
-            onDismissRequest = { confirmOpen = false },
-            title = { Text(stringResource(R.string.store_remove_confirm_title)) },
-            text = { Text(confirmationText ?: label) },
-            confirmButton = {
-                TextButton(enabled = enabled, onClick = {
-                    confirmOpen = false
-                    onClick()
-                }) {
-                    Text(stringResource(R.string.library_remove_local_app_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmOpen = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
     }
 }
 

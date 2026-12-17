@@ -851,7 +851,7 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
         } else {
             AccountPlayTimeStatsPanel(
                 subscriptionInfo = state.subscriptionInfo,
-                fallbackMembershipTier = state.authSession?.user?.membershipTier,
+                authSession = state.authSession,
             )
             StorageAddonPanel(
                 storageAddon = state.subscriptionInfo?.storageAddon,
@@ -1005,8 +1005,9 @@ private fun ProviderChoiceRow(provider: LoginProvider, selected: Boolean, onClic
 }
 
 @Composable
-private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, fallbackMembershipTier: String?) {
-    val sessionLimit = smartSessionLimitFor(subscriptionInfo, fallbackMembershipTier)
+private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, authSession: AuthSession?) {
+    val fallbackMembershipTier = authSession?.user?.membershipTier
+    val sessionLimit = smartSessionLimitFor(subscriptionInfo, fallbackMembershipTier, authSession?.provider?.code)
     val monthlyLimit = monthlyHourLimitFor(subscriptionInfo, fallbackMembershipTier)
     val monthlyRemaining = monthlyHoursRemainingFor(subscriptionInfo, fallbackMembershipTier)
     val usedHours = subscriptionInfo?.usedHours?.takeIf { it > 0.0 }
@@ -1026,7 +1027,7 @@ private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, fallb
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 UsageMetricTile(
                     label = "Session",
-                    value = "${sessionLimit.limitHours}h",
+                    value = sessionLimit.duration.toString(),
                     detail = when (sessionLimit.mode) {
                         SessionTimerMode.Countdown -> "countdown"
                         SessionTimerMode.Stopwatch -> "stopwatch"

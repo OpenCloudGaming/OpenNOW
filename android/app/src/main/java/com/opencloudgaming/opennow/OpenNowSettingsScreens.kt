@@ -1,102 +1,74 @@
 package com.opencloudgaming.opennow
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.content.res.Configuration
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.annotation.StringRes
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BugReport
-import androidx.compose.material.icons.outlined.DeveloperMode
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Monitor
-import androidx.compose.material.icons.outlined.Palette
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Science
-import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material.icons.outlined.TouchApp
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.Tv
-import androidx.compose.material.icons.outlined.Movie
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.MaterialTheme
-import com.opencloudgaming.opennow.SettingsOutlinedButton as OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.opencloudgaming.opennow.ui.controls.ControlActionRow
+import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
+import com.opencloudgaming.opennow.ui.controls.LocalControlRowStyle
+import com.opencloudgaming.opennow.ui.controls.LocalControlSectionStyle
+import com.opencloudgaming.opennow.ui.controls.controlRowStyle
+import com.opencloudgaming.opennow.ui.controls.controlSectionStyle
+import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
+import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
-import com.opencloudgaming.opennow.ui.controls.ControlActionRow
-import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
-import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
 
 // Aliases onto the shared token layer — these used to be a byte-for-byte copy of the palette in
 // OpenNowScreens.kt, which meant any colour change had to be made twice or the two would drift.
@@ -195,44 +167,6 @@ internal enum class SearchTarget {
     Settings,
 }
 
-/**
- * Titles and summaries are string resources rather than hardcoded English constants, so Android's
- * app-owned `res/values-*` translations can cover them without a runtime translation table.
- *
- * Icons come from `material-icons-extended` (already a dependency) so each category gets a distinct
- * one. The previous set reused `ic_tab_store` for both Interface and Account, `ic_tab_settings` for
- * both General and About, and a magnifying glass for Advanced.
- */
-private enum class SettingsCategory(
-    @StringRes val titleRes: Int,
-    @StringRes val summaryRes: Int,
-    val icon: ImageVector,
-) {
-    General(R.string.settings_category_general, R.string.settings_category_general_summary, Icons.Outlined.Tune),
-    Stream(R.string.settings_category_stream, R.string.settings_category_stream_summary, Icons.Outlined.Monitor),
-    Recording(R.string.settings_category_recording, R.string.settings_category_recording_summary, Icons.Outlined.Movie),
-    OnScreenControls(R.string.controls_title, R.string.controls_summary, Icons.Outlined.TouchApp),
-    Input(R.string.settings_category_input, R.string.settings_category_input_summary, Icons.Outlined.SportsEsports),
-    Interface(R.string.settings_category_interface, R.string.settings_category_interface_summary, Icons.Outlined.Palette),
-    Account(R.string.settings_category_account, R.string.settings_category_account_summary, Icons.Outlined.Person),
-    BugReports(
-        R.string.settings_category_bug_reports,
-        R.string.settings_category_bug_reports_summary,
-        Icons.Outlined.BugReport,
-    ),
-    TvPairing(R.string.tv_pair_settings_title, R.string.tv_pair_settings_summary, Icons.Outlined.Tv),
-    Advanced(R.string.settings_category_advanced, R.string.settings_category_advanced_summary, Icons.Outlined.Science),
-    Changelogs(R.string.changelog_title, R.string.changelog_summary, Icons.Outlined.History),
-    About(R.string.settings_category_about, R.string.settings_category_about_summary, Icons.Outlined.Info),
-
-    /** Hidden until the About build-number gesture unlocks it. See `AndroidDeveloperOptions.kt`. */
-    Developer(
-        R.string.settings_category_developer,
-        R.string.settings_category_developer_summary,
-        Icons.Outlined.DeveloperMode,
-    ),
-}
-
 internal data class LauncherBadge(
     val iconRes: Int,
     val name: String,
@@ -309,18 +243,29 @@ internal fun SettingsScreen(
     backRequestToken: Int,
     onSearchQueryChange: (String) -> Unit,
     onDetailRouteChange: (Boolean) -> Unit,
+    onOpenSearch: () -> Unit,
     spacePresentation: Boolean = false,
-) {
+) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    val landscape = !tvProfile && !spacePresentation && maxWidth > maxHeight &&
+        LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val split = landscape && maxWidth >= 520.dp
+    val compact = landscape && maxHeight < 500.dp
+    val railWidth = (maxWidth * 0.28f).coerceIn(176.dp, 260.dp)
     var showSessionProxyWarning by remember { mutableStateOf(false) }
-    var selectedCategory by remember { mutableStateOf<SettingsCategory?>(null) }
-    val scrollState = rememberScrollState()
-    val landingListState = rememberLazyListState()
-    val detailListState = rememberLazyListState()
-    val listState = if (selectedCategory == null && searchQuery.isBlank()) landingListState else detailListState
+    var selectedCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
+    // The default pane is implicit so rotating the landing page back restores the list.
+    val displayedCategory = selectedCategory ?: SettingsCategory.Stream.takeIf { split }
+    val landingScroll = rememberScrollState()
+    val detailScroll = rememberScrollState()
+    val searchScroll = rememberScrollState()
+    val scrollState = when {
+        searchQuery.isNotBlank() -> searchScroll
+        displayedCategory == null -> landingScroll
+        else -> detailScroll
+    }
     val searchFocusRequester = remember { FocusRequester() }
     val detailFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
-    val focusManager = LocalFocusManager.current
     val controllerFamily = rememberPhysicalControllerFamily(enabled = true)
     val touchSettingsContext = LocalContext.current
     val gamingHandheld = remember { isGamingHandheldDevice() }
@@ -362,6 +307,10 @@ internal fun SettingsScreen(
             }
         }
     }
+    val selectCategory = rememberSettingsSelection<SettingsCategory>(Triple(selectedCategory, showSearch, backRequestToken)) {
+        onSearchQueryChange("")
+        selectedCategory = it
+    }
     LaunchedEffect(searchRequested) {
         if (searchRequested) {
             delay(90)
@@ -391,14 +340,21 @@ internal fun SettingsScreen(
         }
         viewModel.consumeSettingsRouteTarget(routeTarget)
     }
-    BackHandler(enabled = selectedCategory != null) {
+    BackHandler(enabled = selectedCategory != null && !(split && selectedCategory == SettingsCategory.Stream)) {
         selectedCategory = settingsCategoryParent(selectedCategory)
+    }
+    BackHandler(enabled = showSearch && !spacePresentation) { onSearchQueryChange("") }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isNotBlank()) searchScroll.scrollTo(0)
+    }
+    LaunchedEffect(selectedCategory, split, showSearch) {
+        onDetailRouteChange(showSearch || (selectedCategory != null &&
+            (!split || selectedCategory == SettingsCategory.TvPairing || selectedCategory == SettingsCategory.OnScreenControls)))
     }
     LaunchedEffect(selectedCategory, controllerNavigationEnabled) {
         val detailOpen = selectedCategory != null
-        onDetailRouteChange(detailOpen)
         if (detailOpen && !tvProfile) {
-            detailListState.scrollToItem(0)
+            detailScroll.scrollTo(0)
         }
         if (detailOpen && controllerNavigationEnabled && !spacePresentation) {
             delay(90)
@@ -413,8 +369,8 @@ internal fun SettingsScreen(
         }
     }
     LaunchedEffect(backRequestToken) {
-        if (backRequestToken > 0 && selectedCategory != null) {
-            selectedCategory = settingsCategoryParent(selectedCategory)
+        if (backRequestToken > 0) {
+            if (showSearch) onSearchQueryChange("") else selectedCategory = settingsCategoryParent(selectedCategory)
         }
     }
     DisposableEffect(Unit) {
@@ -433,7 +389,7 @@ internal fun SettingsScreen(
                 },
             )
         }
-        if (selectedCategory == SettingsCategory.OnScreenControls) {
+        val touchControls: @Composable () -> Unit = {
             OnScreenControlsSettings(
                 touch = state.settings.androidTouch,
                 stream = state.settings.stream,
@@ -442,11 +398,14 @@ internal fun SettingsScreen(
                 },
                 presets = state.settings.touchControlPresets,
                 gyroscopeAvailable = remember { hasMobileGyroscope(touchSettingsContext) },
-                onChange = { viewModel.updateSettings(state.settings.copy(androidTouch = it)) },
+                onChange = { updated -> viewModel.updateTouchLayout(null, null) { updated } },
                 onPresetsChange = viewModel::updateTouchPresets,
                 onBack = { selectedCategory = null },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+        if (spacePresentation && selectedCategory == SettingsCategory.OnScreenControls) {
+            touchControls()
         } else if (spacePresentation) {
             SpaceSettingsLayout(
                 state = state,
@@ -454,121 +413,117 @@ internal fun SettingsScreen(
                 selectedCategory = selectedCategory ?: SettingsCategory.General,
                 categories = categories,
                 detailFocusRequester = detailFocusRequester,
-                onSelectCategory = { onSearchQueryChange(""); selectedCategory = it },
+                onSelectCategory = selectCategory,
                 showSessionProxyWarning = { showSessionProxyWarning = true },
             )
-        } else if (tvProfile) {
-            SwipeToRefreshContainer(
-                refreshing = state.settingsRefreshing,
-                onRefresh = viewModel::refreshSettings,
-                modifier = Modifier.fillMaxSize(),
-                enabled = false,
-            ) {
-                Column(
-                    Modifier
-                        .fillMaxSize()
-                        .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) }
-                        .verticalScroll(scrollState)
-                        .padding(
-                            start = 20.dp,
-                            top = 20.dp,
-                            end = 20.dp,
-                            bottom = AppScrollEndSpacing,
-                        ),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    AnimatedVisibility(visible = showSearch) {
+        } else {
+            Row(Modifier.fillMaxSize()) {
+                if (split) {
+                    Box(Modifier.width(railWidth)) {
+                        SettingsNavigation(
+                            state, categories, selectCategory, viewModel::dismissAndroidUpdateNotice, onOpenSearch,
+                            rail = true,
+                            active = if (searchQuery.isBlank()) settingsCategoryParent(displayedCategory) ?: displayedCategory else null,
+                        )
+                    }
+                    VerticalDivider(color = OpenNowPalette.PanelHairline)
+                }
+                Column(Modifier.weight(1f)) {
+                    if (showSearch) {
                         NativeSearchField(
                             query = searchQuery,
                             onQueryChange = onSearchQueryChange,
                             placeholder = stringResource(R.string.search_settings),
                             focusRequester = searchFocusRequester,
                             gamepadImeMode = tvProfile,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
                         )
                     }
-                    SettingsRouteContent(
-                        targetState = selectedCategory,
-                        reduceMotion = reduceMotion,
-                        depth = ::settingsRouteDepth,
-                    ) { category ->
-                        SettingsBody(
-                            state = state,
-                            viewModel = viewModel,
-                            tvProfile = tvProfile,
-                            controllerFamily = controllerFamily,
-                            searchQuery = searchQuery,
-                            selectedCategory = category,
-                            categories = categories,
-                            detailFocusRequester = detailFocusRequester,
-                            onSelectCategory = {
-                                onSearchQueryChange("")
-                                selectedCategory = it
-                            },
-                            onBack = { selectedCategory = settingsCategoryParent(selectedCategory) },
-                            showSessionProxyWarning = { showSessionProxyWarning = true },
-                        )
-                    }
-                }
-            }
-        } else {
-            SwipeToRefreshContainer(
-                refreshing = state.settingsRefreshing,
-                onRefresh = viewModel::refreshSettings,
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                LazyColumn(
-                    Modifier
-                        .fillMaxSize(),
-                    state = listState,
-                    contentPadding = PaddingValues(
-                        start = 14.dp,
-                        top = 14.dp,
-                        end = 14.dp,
-                        bottom = AppScrollEndSpacing,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item {
-                        AnimatedVisibility(visible = showSearch) {
-                            NativeSearchField(
-                                query = searchQuery,
-                                onQueryChange = onSearchQueryChange,
-                                placeholder = stringResource(R.string.search_settings),
-                                focusRequester = searchFocusRequester,
-                                gamepadImeMode = tvProfile,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                    item {
-                        SettingsRouteContent(
-                            targetState = selectedCategory,
-                            reduceMotion = reduceMotion,
-                            depth = ::settingsRouteDepth,
-                        ) { category ->
-                            SettingsBody(
-                                state = state,
-                                viewModel = viewModel,
-                                tvProfile = tvProfile,
-                                controllerFamily = controllerFamily,
-                                searchQuery = searchQuery,
-                                selectedCategory = category,
-                                categories = categories,
-                                detailFocusRequester = detailFocusRequester,
-                                onSelectCategory = {
-                                    onSearchQueryChange("")
-                                    selectedCategory = it
-                                },
-                                onBack = { selectedCategory = settingsCategoryParent(selectedCategory) },
-                                showSessionProxyWarning = { showSessionProxyWarning = true },
-                            )
+                    SettingsControlStyle(compact, grouped = !tvProfile) {
+                        if (displayedCategory == SettingsCategory.OnScreenControls && searchQuery.isBlank()) {
+                            touchControls()
+                        } else {
+                            SettingsScrollPane(
+                                scrollState, tvProfile, compact, split, state.settingsRefreshing, viewModel::refreshSettings,
+                            ) {
+                                SettingsRouteContent(
+                                    targetState = displayedCategory,
+                                    reduceMotion = reduceMotion,
+                                    depth = ::settingsRouteDepth,
+                                ) { category ->
+                                    SettingsBody(
+                                        state = state,
+                                        viewModel = viewModel,
+                                        tvProfile = tvProfile,
+                                        controllerFamily = controllerFamily,
+                                        searchQuery = searchQuery,
+                                        selectedCategory = category,
+                                        categories = categories,
+                                        detailFocusRequester = detailFocusRequester,
+                                        onSelectCategory = selectCategory,
+                                        onBack = { selectedCategory = settingsCategoryParent(selectedCategory) },
+                                        onOpenSearch = onOpenSearch,
+                                        split = split,
+                                        showSessionProxyWarning = { showSessionProxyWarning = true },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsScrollPane(
+    scroll: ScrollState,
+    tvProfile: Boolean,
+    compact: Boolean,
+    split: Boolean,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    val gutter = when {
+        compact -> 12.dp
+        tvProfile || split -> 20.dp
+        else -> 16.dp
+    }
+    SwipeToRefreshContainer(refreshing, onRefresh, Modifier.fillMaxSize(), enabled = !tvProfile) {
+        Box(
+            Modifier.fillMaxSize()
+                .then(if (tvProfile) Modifier.onPreviewKeyEvent {
+                    handleVerticalDpadFocusMove(it, focusManager)
+                } else Modifier)
+                .verticalScroll(scroll)
+                .padding(start = gutter, end = gutter, top = if (compact) 8.dp else gutter, bottom = AppScrollEndSpacing),
+        ) {
+            content()
+        }
+    }
+}
+
+/** Keep 48 dp targets on short landscape screens, trimming only the space around controls. */
+@Composable
+private fun SettingsControlStyle(compact: Boolean, grouped: Boolean, content: @Composable () -> Unit) {
+    val rows = controlRowStyle()
+    val sections = controlSectionStyle()
+    CompositionLocalProvider(
+        LocalControlRowStyle provides if (grouped) rows.copy(
+            horizontalPadding = if (compact) 8.dp else rows.horizontalPadding,
+            verticalPadding = if (compact) 2.dp else 5.dp,
+            labelStyle = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium,
+            labelWeight = FontWeight.Medium,
+        ) else rows,
+        LocalControlSectionStyle provides if (grouped) sections.copy(
+            grouped = true,
+            itemSpacing = if (compact) 4.dp else 8.dp,
+        ) else sections,
+        content = content,
+    )
 }
 
 /** Console settings keep the section rail visible beside the live controls. */
@@ -611,6 +566,8 @@ private fun SettingsBody(
     detailFocusRequester: FocusRequester,
     onSelectCategory: (SettingsCategory) -> Unit,
     onBack: () -> Unit,
+    onOpenSearch: () -> Unit,
+    split: Boolean,
     showSessionProxyWarning: () -> Unit,
 ) {
     when {
@@ -625,27 +582,35 @@ private fun SettingsBody(
             )
         }
         selectedCategory == null -> {
-            SettingsCategoryLanding(
-                state = state,
-                viewModel = viewModel,
-                categories = categories,
-                onSelectCategory = onSelectCategory,
+            SettingsNavigation(
+                state, categories, onSelectCategory, viewModel::dismissAndroidUpdateNotice, onOpenSearch,
+                tvProfile = tvProfile,
             )
         }
         else -> {
             Column(
-                Modifier
-                    .fillMaxWidth()
-                    .lockedFocusGroup(),
+                Modifier.fillMaxWidth().then(if (split) Modifier.focusGroup() else Modifier.lockedFocusGroup()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                SettingsDetailHeader(
-                    title = if (selectedCategory == SettingsCategory.BugReports) "" else stringResource(selectedCategory.titleRes),
-                    summary = if (selectedCategory == SettingsCategory.BugReports) null else stringResource(selectedCategory.summaryRes),
-                    tvProfile = tvProfile,
-                    controllerFamily = controllerFamily,
-                    onBack = onBack,
-                )
+                if (split && settingsCategoryParent(selectedCategory) == null) {
+                    if (selectedCategory != SettingsCategory.BugReports) {
+                        Text(
+                            stringResource(selectedCategory.titleRes),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                    if (selectedCategory == SettingsCategory.General) SettingsDonationBanner()
+                } else {
+                    SettingsDetailHeader(
+                        title = if (selectedCategory == SettingsCategory.BugReports) "" else stringResource(selectedCategory.titleRes),
+                        summary = if (tvProfile && selectedCategory != SettingsCategory.BugReports) stringResource(selectedCategory.summaryRes) else null,
+                        tvProfile = tvProfile,
+                        controllerFamily = controllerFamily,
+                        onBack = onBack,
+                    )
+                }
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -2009,44 +1974,6 @@ private fun DeviceStreamRecommendationWarning(
 }
 
 @Composable
-private fun SettingsCategoryLanding(
-    state: OpenNowUiState,
-    viewModel: OpenNowViewModel,
-    categories: List<SettingsCategory>,
-    onSelectCategory: (SettingsCategory) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        SettingsDonationBanner()
-        SettingsAccountCard(
-            state = state,
-            onClick = { onSelectCategory(SettingsCategory.Account) },
-        )
-        AndroidUpdateNoticeRow(
-            update = state.androidUpdate,
-            dismissedKey = state.dismissedAndroidUpdateNoticeKey,
-            onOpenUpdates = { onSelectCategory(SettingsCategory.General) },
-            onDismiss = viewModel::dismissAndroidUpdateNotice,
-        )
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-        ) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                categories.filterNot { it == SettingsCategory.Account }.forEach { category ->
-                    SettingsCategoryRow(
-                        category = category,
-                        onClick = { onSelectCategory(category) },
-                    )
-                }
-            }
-        }
-        // About/Thanks used to be pasted in here because the category had no row of its own. It has
-        // one now, so this duplicate is gone and About renders once, inside its own category.
-    }
-}
-
-@Composable
 private fun AdvancedOptionsSettings(settings: AppSettings, viewModel: OpenNowViewModel) {
     SettingSwitch(
         label = stringResource(R.string.settings_nerd_mode),
@@ -2109,151 +2036,6 @@ private fun appLaunchPageLabel(page: AppLaunchPage): String =
     }
 
 @Composable
-private fun SettingsAccountCard(state: OpenNowUiState, onClick: () -> Unit) {
-    val account = state.activeCloudAccount
-        ?: state.savedAccounts.firstOrNull()
-    val displayName = account?.displayName?.takeIf { it.isNotBlank() }
-        ?: state.authSession?.user?.displayName?.takeIf { it.isNotBlank() }
-        ?: "NVIDIA Account"
-    val email = account?.email?.takeIf { it.isNotBlank() }
-        ?: state.authSession?.user?.email?.takeIf { it.isNotBlank() }
-    val tier = state.subscriptionInfo?.membershipTier?.takeIf { it.isNotBlank() }
-        ?: state.authSession?.user?.membershipTier?.takeIf { it.isNotBlank() }
-        ?: account?.membershipTier?.takeIf { it.isNotBlank() }
-    val detail = listOfNotNull(email, tier).joinToString(" - ").ifBlank {
-        if (state.authSession == null && account == null) "Sign in to sync your GeForce NOW account" else "Manage account"
-    }
-    var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(28.dp)
-    Box(Modifier.fillMaxWidth()) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .onFocusChanged { focused = it.isFocused }
-                .clickable(onClick = onClick),
-            shape = shape,
-            color = if (focused) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Surface(
-                    modifier = Modifier.size(52.dp),
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primary,
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        Text(
-                            displayName.firstOrNull()?.uppercaseChar()?.toString() ?: "N",
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        displayName,
-                        color = SettingsText,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        detail,
-                        color = SettingsTextMuted,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_right),
-                    contentDescription = null,
-                    tint = SettingsTextMuted,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-        InteractionFocusFrame(
-            visible = focused,
-            cornerRadius = 28.dp,
-            cinemaEffectEnabled = LocalAbsoluteCinemaEffects.current,
-        )
-    }
-}
-
-@Composable
-private fun SettingsCategoryRow(category: SettingsCategory, onClick: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
-    val accent = MaterialTheme.colorScheme.primary
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .onFocusChanged { focused = it.isFocused || it.hasFocus }
-                .background(if (focused) accent.copy(alpha = 0.22f) else Color.Transparent)
-                .clickable(onClick = onClick)
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            Surface(
-                modifier = Modifier.size(42.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = if (focused) accent else accent.copy(alpha = 0.16f),
-            ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    Icon(
-                        imageVector = category.icon,
-                        contentDescription = null,
-                        tint = if (focused) MaterialTheme.colorScheme.onPrimary else accent,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    stringResource(category.titleRes),
-                    color = if (focused) Color.White else SettingsText,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = if (focused) FontWeight.ExtraBold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    stringResource(category.summaryRes),
-                    color = if (focused) Color.White.copy(alpha = 0.86f) else SettingsTextMuted,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                painter = painterResource(R.drawable.ic_chevron_right),
-                contentDescription = null,
-                tint = if (focused) accent else SettingsTextMuted,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        InteractionFocusFrame(
-            visible = focused,
-            cornerRadius = 14.dp,
-            cinemaEffectEnabled = LocalAbsoluteCinemaEffects.current,
-        )
-    }
-}
-
-@Composable
 private fun CategorySettingsSection(
     selectedCategory: SettingsCategory?,
     category: SettingsCategory,
@@ -2263,32 +2045,8 @@ private fun CategorySettingsSection(
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     if (searchQuery.isNotBlank() || selectedCategory == null || selectedCategory == category) {
-        SearchableSettingsSection(searchQuery, title, *keywords, content = content)
+        // Keep headings in search results, but avoid repeating the page title on the first card.
+        val heading = if (searchQuery.isBlank() && !LocalSpaceUiPresentation.current && title == stringResource(category.titleRes)) "" else title
+        SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
     }
-}
-
-/**
- * Every category the user can currently reach. Account was previously reachable only via the
- * account card, and About had no row at all — its content was instead duplicated inline into the
- * landing list, so it rendered twice in the body while being absent from the category list.
- *
- * Developer options are absent until the About build-number gesture unlocks them, and disappear
- * again when hidden from inside the page.
- */
-private fun settingsCategories(developerOptionsUnlocked: Boolean): List<SettingsCategory> =
-    SettingsCategory.entries.filter {
-        it != SettingsCategory.TvPairing &&
-            (it != SettingsCategory.Developer || developerOptionsUnlocked)
-    }
-
-private fun settingsDetailCategories(developerOptionsUnlocked: Boolean): List<SettingsCategory> =
-    SettingsCategory.entries.filter { it != SettingsCategory.Developer || developerOptionsUnlocked }
-
-private fun settingsCategoryParent(category: SettingsCategory?): SettingsCategory? =
-    if (category == SettingsCategory.TvPairing) SettingsCategory.Account else null
-
-private fun settingsRouteDepth(category: SettingsCategory?): Int = when (category) {
-    null -> 0
-    SettingsCategory.TvPairing -> 2
-    else -> 1
 }

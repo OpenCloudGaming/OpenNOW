@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow.ui.controls
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,11 +17,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
+import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,7 +43,10 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.LocalSpaceUiPresentation
@@ -189,7 +203,7 @@ internal fun ControlSliderRow(
     val showFocus = style.showFocusRing && focused
     val bonanzaActive = LocalAbsoluteCinemaEverywhere.current
     val quantize = { raw: Float -> ((raw / step).roundToInt() * step).coerceIn(min, max) }
-    Box(modifier.fillMaxWidth()) {
+    Box(modifier.fillMaxWidth().groupedRow(style)) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -207,11 +221,9 @@ internal fun ControlSliderRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    formatSliderValue(local, min, max, step, unit, valueFormatter),
+                SliderReadout(
+                    local, formatSliderValue(local, min, max, step, unit, valueFormatter),
                     color = if (enabled) style.supportingColor else style.supportingColor.copy(alpha = DISABLED_ALPHA),
-                    // Tabular figures so the readout does not reflow while the thumb is dragged.
-                    style = MaterialTheme.typography.labelLarge.numeric(),
                 )
                 if (showDescription != null) {
                     ControlDescriptionButton(
@@ -222,7 +234,14 @@ internal fun ControlSliderRow(
                 }
             }
             CompositionLocalProvider(LocalLayoutDirection provides sliderLayoutDirection) {
+                val slider = remember(min, max) { SliderState(local, trackRange = min..max) }
+                slider.value = local
+                val colors = if (style.grouped) SliderDefaults.colors(
+                    inactiveTrackColor = style.supportingColor.copy(alpha = 0.28f),
+                ) else SliderDefaults.colors()
                 Slider(
+                    state = slider,
+                    colors = colors,
                     enabled = enabled,
                     modifier = Modifier
                         .onFocusChanged { focused = style.focusable && it.isFocused }
@@ -233,13 +252,28 @@ internal fun ControlSliderRow(
                             }
                         },
                     interactionSource = hoverInteraction,
-                    value = local,
+                    thumb = {
+                        if (style.grouped) {
+                            SliderDefaults.Thumb(hoverInteraction, enabled = enabled, colors = colors, thumbSize = DpSize(18.dp, 18.dp))
+                        } else {
+                            SliderDefaults.Thumb(hoverInteraction, enabled = enabled, colors = colors)
+                        }
+                    },
+                    track = { state ->
+                        if (style.grouped) {
+                            SliderDefaults.Track(
+                                sliderState = state, enabled = enabled, colors = colors,
+                                modifier = Modifier.height(6.dp), thumbTrackGapSize = 0.dp, drawStopIndicator = null,
+                            )
+                        } else {
+                            SliderDefaults.Track(sliderState = state, enabled = enabled, colors = colors)
+                        }
+                    },
                     onValueChange = {
                         local = quantize(it)
                         onChangePreview?.invoke(local)
                     },
                     onValueChangeFinished = { onChange(local) },
-                    valueRange = min..max,
                 )
             }
             descriptionProvider?.invoke(local)?.let { description ->
@@ -258,5 +292,50 @@ internal fun ControlSliderRow(
             cornerRadius = 14.dp,
             cinemaEffectEnabled = bonanzaActive,
         )
+    }
+}
+
+/** Keep only one outgoing number, even when a drag crosses dozens of steps in a second. */
+@Composable
+internal fun SliderReadout(
+    value: Float,
+    label: String,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    style: TextStyle = MaterialTheme.typography.labelLarge.numeric(),
+) {
+    if (LocalReduceForegroundMotion.current) {
+        Text(label, style = style, color = color)
+        return
+    }
+    val shift = remember { Animatable(0f) }
+    var previous by remember { mutableFloatStateOf(value) }
+    var previousLabel by remember { mutableStateOf(label) }
+    var outgoing by remember { mutableStateOf<String?>(null) }
+    var direction by remember { mutableFloatStateOf(1f) }
+    LaunchedEffect(outgoing) {
+        if (outgoing != null) {
+            shift.animateTo(0f, tween(OpenNowMotion.DurationFast))
+            outgoing = null
+        }
+    }
+    LaunchedEffect(label) {
+        if (previous != value && !shift.isRunning && outgoing == null) {
+            direction = if (value > previous) 1f else -1f
+            outgoing = previousLabel
+            shift.snapTo(direction)
+        }
+        previous = value
+        previousLabel = label
+    }
+    Box(Modifier.clipToBounds(), contentAlignment = Alignment.CenterEnd) {
+        outgoing?.let {
+            Text(it, style = style, color = color, maxLines = 1,
+                modifier = Modifier.matchParentSize().clearAndSetSemantics {}.graphicsLayer {
+                    translationY = (shift.value - direction) * size.height
+                }, textAlign = TextAlign.End)
+        }
+        Text(label, style = style, color = color, modifier = Modifier.graphicsLayer {
+            translationY = shift.value * size.height
+        })
     }
 }

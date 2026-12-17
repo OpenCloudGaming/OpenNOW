@@ -66,8 +66,8 @@ import {
 import { clearRuntimeSnapshot, loadRuntimeSnapshot, saveRuntimeSnapshot, type RuntimeSnapshot } from "./lib/runtimeSnapshot";
 import {
   getLocalSessionTimerWarning,
-  hasCrossedWarningThreshold,
-  shouldShowFreeTierSessionWarnings,
+  getFreeTierSessionLimitSeconds,
+  getFreeTierWarningStage,
   warningMessage,
   warningTone,
 } from "./lib/sessionWarnings";
@@ -112,10 +112,6 @@ function getAppStyle(posterSizeScale: number): AppStyle {
 const SESSION_READY_POLL_INTERVAL_MS = 2000;
 const SESSION_AD_POLL_INTERVAL_MS = 30000;
 const PLAYTIME_RESYNC_INTERVAL_MS = 5 * 60 * 1000;
-const FREE_TIER_SESSION_LIMIT_SECONDS = 60 * 60;
-const FREE_TIER_30_MIN_WARNING_SECONDS = 30 * 60;
-const FREE_TIER_15_MIN_WARNING_SECONDS = 15 * 60;
-const FREE_TIER_FINAL_MINUTE_WARNING_SECONDS = 60;
 const STREAM_WARNING_VISIBILITY_MS = 15 * 1000;
 
 type AppPage = "home" | "library" | "settings";
@@ -305,10 +301,12 @@ export function App(): JSX.Element {
   const { playtime, startSession: startPlaytimeSession, endSession: endPlaytimeSession } = usePlaytime();
   const sessionElapsedSeconds = useElapsedSeconds(sessionStartedAtMs, streamStatus === "streaming");
   const isStreaming = streamStatus === "streaming";
-  const freeTierSessionWarningsActive =
-    isStreaming && sessionStartedAtMs !== null && shouldShowFreeTierSessionWarnings(subscriptionInfo);
-  const freeTierSessionRemainingSeconds = freeTierSessionWarningsActive
-    ? Math.max(0, FREE_TIER_SESSION_LIMIT_SECONDS - sessionElapsedSeconds)
+  const freeTierSessionLimitSeconds = getFreeTierSessionLimitSeconds(
+    subscriptionInfo?.membershipTier,
+    authSession?.provider.code,
+  );
+  const freeTierSessionRemainingSeconds = isStreaming && sessionStartedAtMs !== null && freeTierSessionLimitSeconds !== null
+    ? Math.max(0, freeTierSessionLimitSeconds - sessionElapsedSeconds)
     : null;
   const visibleLocalSessionTimerWarning = useMemo(() => {
     if (localSessionTimerWarning === null || freeTierSessionRemainingSeconds === null) {
@@ -1433,24 +1431,20 @@ export function App(): JSX.Element {
   }, [sessionStartedAtMs, streamStatus]);
 
   useEffect(() => {
-    if (freeTierSessionRemainingSeconds === null) {
+    if (freeTierSessionRemainingSeconds === null || freeTierSessionLimitSeconds === null) {
       previousFreeTierRemainingSecondsRef.current = null;
       setLocalSessionTimerWarning(null);
       return;
     }
 
-    const previousSeconds = previousFreeTierRemainingSecondsRef.current;
-
-    if (hasCrossedWarningThreshold(previousSeconds, freeTierSessionRemainingSeconds, FREE_TIER_FINAL_MINUTE_WARNING_SECONDS)) {
-      setLocalSessionTimerWarning({ stage: "free-tier-final-minute", shownAtMs: Date.now() });
-    } else if (hasCrossedWarningThreshold(previousSeconds, freeTierSessionRemainingSeconds, FREE_TIER_15_MIN_WARNING_SECONDS)) {
-      setLocalSessionTimerWarning({ stage: "free-tier-15m", shownAtMs: Date.now() });
-    } else if (hasCrossedWarningThreshold(previousSeconds, freeTierSessionRemainingSeconds, FREE_TIER_30_MIN_WARNING_SECONDS)) {
-      setLocalSessionTimerWarning({ stage: "free-tier-30m", shownAtMs: Date.now() });
-    }
-
+    const stage = getFreeTierWarningStage(
+      previousFreeTierRemainingSecondsRef.current,
+      freeTierSessionRemainingSeconds,
+      freeTierSessionLimitSeconds,
+    );
+    if (stage) setLocalSessionTimerWarning({ stage, shownAtMs: Date.now() });
     previousFreeTierRemainingSecondsRef.current = freeTierSessionRemainingSeconds;
-  }, [freeTierSessionRemainingSeconds]);
+  }, [freeTierSessionRemainingSeconds, freeTierSessionLimitSeconds]);
 
   useEffect(() => {
     if (!localSessionTimerWarning) return;

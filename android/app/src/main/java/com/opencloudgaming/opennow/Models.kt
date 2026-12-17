@@ -7,6 +7,9 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 
 // Hoisted out of the per-game/per-store helpers below: these run across the whole catalogue, and
@@ -176,7 +179,7 @@ enum class SessionTimerMode {
 
 data class SmartSessionLimit(
     val tierLabel: String,
-    val limitHours: Int,
+    val duration: Duration,
     val mode: SessionTimerMode,
 )
 
@@ -192,7 +195,7 @@ internal fun sessionElapsedSeconds(startedAtMs: Long, nowMs: Long): Int =
     ((nowMs - startedAtMs).coerceAtLeast(0L) / 1000L).toInt()
 
 internal fun sessionRemainingSeconds(limit: SmartSessionLimit, startedAtMs: Long, nowMs: Long): Int {
-    val limitSeconds = limit.limitHours * 60 * 60
+    val limitSeconds = limit.duration.inWholeSeconds.toInt()
     return (limitSeconds - sessionElapsedSeconds(startedAtMs, nowMs)).coerceAtLeast(0)
 }
 
@@ -1161,13 +1164,20 @@ internal fun streamResolutionPlanLabel(plan: StreamResolutionPlan): String = whe
     StreamResolutionPlan.Ultimate -> "Ultimate"
 }
 
-internal fun smartSessionLimitFor(subscriptionInfo: SubscriptionInfo?, fallbackMembershipTier: String?): SmartSessionLimit {
+internal fun smartSessionLimitFor(
+    subscriptionInfo: SubscriptionInfo?,
+    fallbackMembershipTier: String?,
+    providerCode: String?,
+): SmartSessionLimit {
     val plan = effectiveStreamingPlan(subscriptionInfo, fallbackMembershipTier)
     val label = streamResolutionPlanLabel(plan)
     return when (plan) {
-        StreamResolutionPlan.Ultimate -> SmartSessionLimit(label, 8, SessionTimerMode.Stopwatch)
-        StreamResolutionPlan.Priority -> SmartSessionLimit(label, 6, SessionTimerMode.Stopwatch)
-        StreamResolutionPlan.Free -> SmartSessionLimit(label, 1, SessionTimerMode.Countdown)
+        StreamResolutionPlan.Ultimate -> SmartSessionLimit(label, 8.hours, SessionTimerMode.Stopwatch)
+        StreamResolutionPlan.Priority -> SmartSessionLimit(label, 6.hours, SessionTimerMode.Stopwatch)
+        StreamResolutionPlan.Free -> {
+            val duration = if (providerCode?.trim().equals("TWM", ignoreCase = true)) 30.minutes else 1.hours
+            SmartSessionLimit(label, duration, SessionTimerMode.Countdown)
+        }
     }
 }
 

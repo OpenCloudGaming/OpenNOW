@@ -22,6 +22,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
@@ -32,6 +33,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.offset
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.focus.onFocusChanged
 import com.opencloudgaming.opennow.LocalSpaceUiPresentation
 import com.opencloudgaming.opennow.rememberSpaceInteraction
@@ -85,7 +94,10 @@ data class ControlRowStyle(
     val focusable: Boolean,
     /** Whether the focus ring is drawn. Same value as [focusable] today, kept separate so it can diverge. */
     val showFocusRing: Boolean,
+    val dividerOffset: Dp? = null,
 ) {
+    val grouped: Boolean get() = dividerOffset != null
+
     companion object {
         /** Settings screen: opaque card-like rows, focus signalled by the ring alone. */
         @Composable
@@ -177,6 +189,7 @@ internal fun ControlRow(
     Box(
         modifier
             .fillMaxWidth()
+            .groupedRow(style)
             .padding(start = style.indentStep * indentLevel),
     ) {
         Row(
@@ -292,6 +305,7 @@ data class ControlSectionStyle(
     val titleWeight: FontWeight,
     val titleColor: Color,
     val itemSpacing: Dp,
+    val grouped: Boolean = false,
 ) {
     companion object {
         @Composable
@@ -321,12 +335,78 @@ internal fun controlSectionStyle(): ControlSectionStyle =
     LocalControlSectionStyle.current ?: ControlSectionStyle.settings()
 
 @Composable
+internal fun SettingsGroupHeading(title: String, modifier: Modifier = Modifier) {
+    Text(
+        title.uppercase(),
+        modifier = modifier.padding(start = 6.dp).semantics { heading() },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.1.sp,
+    )
+}
+
+// Draw in the gap above each control. The group's inner clip suppresses the first separator.
+internal fun Modifier.groupedRow(style: ControlRowStyle): Modifier {
+    val offset = style.dividerOffset ?: return this
+    // Notes and custom content stay inset. Give interactive rows the gutter back so
+    // the hit target, ripple and focus outline all extend to the card edges.
+    return layout { measurable, constraints ->
+        val inset = style.horizontalPadding.roundToPx()
+        val child = measurable.measure(constraints.offset(horizontal = 2 * inset))
+        layout(child.width - 2 * inset, child.height) { child.placeRelative(-inset, 0) }
+    }.drawBehind {
+        val y = -offset.toPx()
+        drawLine(OpenNowPalette.PanelHairline, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
+    }
+}
+
+@Composable
+private fun GroupedControlSection(
+    title: String,
+    modifier: Modifier,
+    style: ControlSectionStyle,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val rows = controlRowStyle().copy(
+        dividerOffset = style.itemSpacing / 2,
+        containerRest = Color.Transparent,
+        containerFocused = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+        horizontalPadding = 16.dp,
+    )
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (title.isNotBlank()) SettingsGroupHeading(title)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+        ) {
+            CompositionLocalProvider(LocalControlRowStyle provides rows) {
+                Column(
+                    Modifier.fillMaxWidth().padding(vertical = style.itemSpacing)
+                        .clipToBounds().padding(horizontal = rows.horizontalPadding),
+                    verticalArrangement = Arrangement.spacedBy(style.itemSpacing),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 internal fun ControlSection(
     title: String,
     modifier: Modifier = Modifier,
     style: ControlSectionStyle = controlSectionStyle(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    if (style.grouped) {
+        GroupedControlSection(title, modifier, style, content)
+        return
+    }
     val body: @Composable ColumnScope.() -> Unit = {
         if (title.isNotBlank()) Text(title, color = style.titleColor, style = style.titleStyle, fontWeight = style.titleWeight)
         content()

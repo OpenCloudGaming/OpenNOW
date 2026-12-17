@@ -3281,6 +3281,7 @@ class GfnSessionRepository(
             .build()
         val (code, text) = requestHttp.awaitText(request)
         recordDiagnosticResponse(diagnosticOperation, request, code, text)
+        if (code == 401) throw GfnQueueUnauthorizedException()
         val payload = OpenNowJson.parseToJsonElement(text).jsonObject
         // Keep provider errors typed, but never accept a ready payload from an HTTP failure.
         if (code !in 200..299 && payload.obj("requestStatus")?.int("statusCode") == 1) {

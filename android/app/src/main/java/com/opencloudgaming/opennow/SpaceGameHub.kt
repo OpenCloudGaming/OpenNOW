@@ -9,12 +9,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +66,6 @@ internal fun SpaceGameHub(
     val readScroll = remember(detailsScroll, scrollScope) { SpaceDetailsScroll(detailsScroll, scrollScope) }
     val scrollStep = with(LocalDensity.current) { 128.dp.toPx() }
     LaunchedEffect(game.id, gallery) { detailsScroll.scrollTo(0) }
-    var confirmRemove by remember(game.id) { mutableStateOf(false) }
     val screenshots = remember(game) { (listOfNotNull(game.screenshotUrl) + game.screenshotUrls).distinct().take(6) }
     LaunchedEffect(game.id, gallery, windowFocused) {
         if (windowFocused) requestFocusWithRetry(if (gallery) galleryRequester else playRequester)
@@ -82,7 +76,7 @@ internal fun SpaceGameHub(
             if (event.key !in listOf(Key.ButtonL1, Key.ButtonR1)) false
             else {
                 // Consume both edges, switch once on release, and keep the underlying shell on its page.
-                if (event.type == KeyEventType.KeyUp && screenshots.isNotEmpty() && !confirmRemove) gallery = !gallery
+                if (event.type == KeyEventType.KeyUp && screenshots.isNotEmpty()) gallery = !gallery
                 true
             }
         }.onKeyEvent { readScroll.handleVerticalKey(it, scrollStep) }.lockedFocusGroup()) {
@@ -137,15 +131,22 @@ internal fun SpaceGameHub(
                                                 Modifier.focusRequester(playRequester).spaceDetailsHeroAction().focusProperties { down = descriptionRequester }
                                                     .testTag("space-hub-play"), filled = true, minHeight = 52.dp,
                                                 onClick = { launch(GameDetailsLaunchAction.Play) })
-                                            SpaceIconButton(if (favorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                                                stringResource(if (favorite) R.string.controller_action_unfavorite else R.string.controller_action_favorite),
-                                                Modifier.testTag("space-hub-favorite").spaceDetailsHeroAction(), active = favorite, size = 52.dp, onClick = { onFavorite(game.id) })
+                                            GameDetailsActionsMenu(
+                                                game = game,
+                                                favorite = favorite,
+                                                onFavorite = { onFavorite(game.id) },
+                                                defaultVariantId = defaultVariantId,
+                                                allowHomeShortcut = allowHomeShortcut,
+                                                removeEnabled = removeEnabled,
+                                                removeLabel = removeLabel,
+                                                removeConfirmationText = removeConfirmationText,
+                                                onRemove = onRemove,
+                                            )
                                             if (connectedTvName != null) SpaceControl(stringResource(R.string.action_play_on_tv, connectedTvName),
                                                 Modifier.spaceDetailsHeroAction(), minHeight = 52.dp, onClick = { launch(GameDetailsLaunchAction.PlayOnTv) })
                                         }
                                     }
                                 }
-                                if (allowHomeShortcut) GameHomeShortcutButton(game, defaultVariantId)
                                 GameAvailabilityBanner(game.availability(defaultVariantId), compact = compact)
                             }
                         } else {
@@ -176,12 +177,6 @@ internal fun SpaceGameHub(
                     onAddToLibrary?.let { add ->
                         SpaceControl(stringResource(R.string.boosteroid_add_game), onClick = add)
                     }
-                    if (removeLabel != null && removeEnabled && onRemove != null) {
-                        SpaceControl(removeLabel, onClick = {
-                            if (removeConfirmationText != null) confirmRemove = true else onRemove()
-                        })
-                    }
-
                 }
                 if (detailsScroll.canScrollForward) {
                     SpaceScrollCue(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 12.dp))
@@ -189,12 +184,6 @@ internal fun SpaceGameHub(
                 }
 
             }
-        }
-        if (confirmRemove && onRemove != null) {
-            AlertDialog(onDismissRequest = { confirmRemove = false },
-                title = { Text(removeLabel.orEmpty()) }, text = { Text(removeConfirmationText.orEmpty()) },
-                confirmButton = { TextButton(onClick = { confirmRemove = false; onRemove() }) { Text(stringResource(R.string.action_continue)) } },
-                dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.action_cancel)) } })
         }
     }
     }

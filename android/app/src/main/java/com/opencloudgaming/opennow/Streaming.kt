@@ -757,6 +757,7 @@ class NativeStreamClient(
             rendererView.setEnableHardwareScaler(fixedSizeSurface)
             NativeInputDiagnostics.add(
                 "video renderer surface fixed=$fixedSizeSurface requested=${settings.resolution} " +
+                    "output=${settings.videoOutput} directSdr=${rendererView.prefersDirectSdr} " +
                     "display=${displayMetrics.widthPixels}x${displayMetrics.heightPixels}",
             )
             rendererView.setMirror(false)
@@ -858,8 +859,7 @@ class NativeStreamClient(
     }
 
     private fun StreamVideoSurface.setStreamScaling() {
-        // Keep the complete decoded frame inside the SurfaceView. Phone edge-to-edge
-        // presentation is applied by scaling the View itself, never by cropping video.
+        // StreamVideoSurface owns the destination bounds and keeps the full decoded frame.
         setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
     }
 

@@ -75,6 +75,34 @@ internal fun OnScreenControlsSettings(
     val rowStyle = controlRowStyle()
     val reduceMotion = LocalReduceMotion.current
     var page by rememberSaveable { mutableStateOf(TouchSettingsPage.Home) }
+    val openPage = rememberSettingsSelection<TouchSettingsPage>(page) { page = it }
+    var editorOpen by remember { mutableStateOf(false) }
+    val previewKeyboard = when (page) {
+        TouchSettingsPage.Keyboard -> true
+        TouchSettingsPage.Gamepad -> false
+        else -> touch.keyboardModeEnabled
+    }
+    val editLayout: @Composable () -> Unit = {
+        // The in-stream overlay always edits the active mode. Let the other
+        // mode open a draft without switching what the player is using.
+        val liveEditor = onEditLayout?.takeIf { previewKeyboard == touch.keyboardModeEnabled }
+        val canEdit = liveEditor == null || controlsVisible
+        ControlNavigationRow(
+            label = stringResource(R.string.controls_edit_layout),
+            leadingIcon = Icons.Outlined.OpenWith,
+            value = if (canEdit) null else stringResource(R.string.controls_show_to_move),
+            enabled = canEdit,
+            onClick = liveEditor ?: { editorOpen = true },
+        )
+    }
+    if (editorOpen) {
+        TouchLayoutSettingsEditor(
+            initial = touch,
+            keyboard = previewKeyboard,
+            onSave = { updated -> onChange(updated); editorOpen = false },
+            onDismiss = { editorOpen = false },
+        )
+    }
     var pickerOpen by rememberSaveable { mutableStateOf(false) }
     var editingButtonId by rememberSaveable { mutableStateOf<String?>(null) }
     val focusManager = LocalFocusManager.current
@@ -144,7 +172,22 @@ internal fun OnScreenControlsSettings(
                         when (destination) {
                             TouchSettingsPage.Home -> {
                                 item {
-                                    ControlSwitchRow(stringResource(R.string.controls_show), controlsVisible, onVisibilityChange)
+                                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                        val visibility = @Composable {
+                                            ControlSwitchRow(stringResource(R.string.controls_show), controlsVisible, onVisibilityChange)
+                                        }
+                                        if (maxWidth >= 520.dp) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Box(Modifier.weight(1f)) { visibility() }
+                                                Box(Modifier.weight(1f)) { editLayout() }
+                                            }
+                                        } else {
+                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                visibility()
+                                                editLayout()
+                                            }
+                                        }
+                                    }
                                 }
                                 if (gameLayouts != null) item { gameLayouts() }
                                 item {
@@ -153,31 +196,24 @@ internal fun OnScreenControlsSettings(
                                             stringResource(R.string.controls_gamepad),
                                             value = stringResource(if (gamepadLayoutActive) R.string.controls_selected else R.string.controls_gamepad_hint),
                                             leadingIcon = Icons.Outlined.SportsEsports,
-                                            onClick = { page = TouchSettingsPage.Gamepad },
+                                            onClick = { openPage(TouchSettingsPage.Gamepad) },
                                         )
                                         ControlNavigationRow(
                                             stringResource(R.string.controls_keyboard),
                                             value = stringResource(if (touch.keyboardModeEnabled) R.string.controls_selected else R.string.controls_keyboard_hint),
                                             leadingIcon = Icons.Outlined.Keyboard,
-                                            onClick = { page = TouchSettingsPage.Keyboard },
+                                            onClick = { openPage(TouchSettingsPage.Keyboard) },
                                         )
                                     }
-                                }
-                                if (onEditLayout != null) item {
-                                    ControlActionRow(
-                                        stringResource(R.string.controls_edit_layout), stringResource(R.string.controls_open), onEditLayout,
-                                        enabled = controlsVisible,
-                                        value = if (controlsVisible) null else stringResource(R.string.controls_show_to_move),
-                                    )
                                 }
                                 item {
                                     ControlSection(stringResource(R.string.controls_section_customize)) {
                                         ControlNavigationRow(stringResource(R.string.controls_appearance),
-                                            leadingIcon = Icons.Outlined.Palette, onClick = { page = TouchSettingsPage.Appearance })
+                                            leadingIcon = Icons.Outlined.Palette, onClick = { openPage(TouchSettingsPage.Appearance) })
                                         ControlNavigationRow(stringResource(R.string.controls_sizing),
-                                            leadingIcon = Icons.Outlined.OpenWith, onClick = { page = TouchSettingsPage.Sizing })
+                                            leadingIcon = Icons.Outlined.OpenWith, onClick = { openPage(TouchSettingsPage.Sizing) })
                                         ControlNavigationRow(stringResource(R.string.controls_sticks),
-                                            leadingIcon = Icons.Outlined.ControlCamera, onClick = { page = TouchSettingsPage.Sticks })
+                                            leadingIcon = Icons.Outlined.ControlCamera, onClick = { openPage(TouchSettingsPage.Sticks) })
                                         TouchControlPresetEditor(touch, presets, onChange, onPresetsChange)
                                     }
                                 }
@@ -185,21 +221,15 @@ internal fun OnScreenControlsSettings(
                             }
                             TouchSettingsPage.Keyboard -> {
                                 item { TouchLayoutSelection(touch.keyboardModeEnabled) { onModeChange(true) } }
-                                item { Text(stringResource(R.string.controls_keyboard_help), color = rowStyle.supportingColor, style = MaterialTheme.typography.bodyMedium) }
-                                item { TouchMouseSensitivitySlider(stream, onTouchMouseSensitivityChange) }
                                 item {
                                     ControlActionRow(
                                         stringResource(R.string.keyboard_overlay_add_button), stringResource(R.string.controls_add),
                                         onClick = { pickerOpen = true }, enabled = touch.keyboardButtons.size < MAX_KEYBOARD_OVERLAY_BUTTONS,
                                     )
                                 }
-                                if (onEditLayout != null) item {
-                                    ControlActionRow(
-                                        stringResource(R.string.controls_edit_layout), stringResource(R.string.controls_open), onEditLayout,
-                                        enabled = controlsVisible,
-                                        value = if (controlsVisible) null else stringResource(R.string.controls_show_to_move),
-                                    )
-                                } else item { Text(stringResource(R.string.controls_position_in_stream), color = rowStyle.supportingColor, style = MaterialTheme.typography.bodySmall) }
+                                item { editLayout() }
+                                item { Text(stringResource(R.string.controls_keyboard_help), color = rowStyle.supportingColor, style = MaterialTheme.typography.bodyMedium) }
+                                item { TouchMouseSensitivitySlider(stream, onTouchMouseSensitivityChange) }
                                 item {
                                     TouchMouseButtonDragSwitch(touch.mouseButtonDragEnabled) { enabled ->
                                         onChange(touch.copy(mouseButtonDragEnabled = enabled))
@@ -222,16 +252,14 @@ internal fun OnScreenControlsSettings(
                             TouchSettingsPage.Gamepad -> {
                                 item { TouchLayoutSelection(gamepadLayoutActive) { onModeChange(false) } }
                                 item { notice() }
-                                if (onEditLayout != null) item {
-                                    ControlActionRow(
-                                        stringResource(R.string.controls_edit_layout), stringResource(R.string.controls_open), onEditLayout,
-                                        enabled = controlsVisible,
-                                        value = if (controlsVisible) null else stringResource(R.string.controls_show_to_move),
-                                    )
+                                item { editLayout() }
+                                item {
+                                    ControlSection(stringResource(R.string.controls_section_customize)) {
+                                        TouchButtonAppearanceEditor(touch, onChange)
+                                        ControlNavigationRow(stringResource(R.string.settings_touch_visible_controls), onClick = { openPage(TouchSettingsPage.Visibility) })
+                                        ControlNavigationRow(stringResource(R.string.settings_touch_extra_buttons), onClick = { openPage(TouchSettingsPage.ExtraButtons) })
+                                    }
                                 }
-                                item { ControlNavigationRow(stringResource(R.string.settings_touch_visible_controls), onClick = { page = TouchSettingsPage.Visibility }) }
-                                item { ControlNavigationRow(stringResource(R.string.settings_touch_extra_buttons), onClick = { page = TouchSettingsPage.ExtraButtons }) }
-                                item { TouchButtonAppearanceEditor(touch, onChange) }
                             }
                             TouchSettingsPage.Visibility -> item {
                                 ControlSection(stringResource(R.string.settings_touch_visible_controls)) { GamepadVisibilitySettings(touch, onChange) }
@@ -254,7 +282,7 @@ internal fun OnScreenControlsSettings(
                             }
                             TouchSettingsPage.Sizing -> item {
                                 ControlSection(stringResource(R.string.controls_sizing)) {
-                                    Text(stringResource(R.string.controls_position_in_stream), color = rowStyle.supportingColor, style = MaterialTheme.typography.bodySmall)
+                                    editLayout()
                                     ControlActionRow(stringResource(R.string.stream_panel_reset_layout), stringResource(R.string.action_reset),
                                         onClick = { onChange(touch.withResetOffsets()) })
                                     SizingSettings(touch, onChange)
@@ -495,16 +523,23 @@ private fun SticksSettings(touch: AndroidTouchSettings, onChange: (AndroidTouchS
 }
 
 @Composable
+private fun GroupSizeSlider(group: TouchGroupSize, touch: AndroidTouchSettings, onChange: (AndroidTouchSettings) -> Unit) {
+    TouchSettingsSlider(stringResource(group.title), group.value(touch), 0.6f, 1.5f, 0.05f) {
+        onChange(group.resize(touch, it))
+    }
+}
+
+@Composable
 private fun SizingSettings(touch: AndroidTouchSettings, onChange: (AndroidTouchSettings) -> Unit) {
     TouchSettingsSlider(stringResource(R.string.stream_panel_layout_scale), touch.scale, 0.6f, 1.4f, 0.05f) { value -> onChange(touch.copy(scale = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_panel_button_size), touch.buttonScale, 0.65f, 1.5f, 0.05f) { value -> onChange(touch.copy(buttonScale = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_joysticks_stick_size), touch.stickScale, 0.65f, 1.5f, 0.05f) { value -> onChange(touch.copy(stickScale = value)) }
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_face_size), touch.faceButtonScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(faceButtonScale = value)) }
-    if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_dpad_size), touch.dpadScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(dpadScale = value)) }
+    if (!touch.keyboardModeEnabled) GroupSizeSlider(TouchGroupSize.Dpad, touch, onChange)
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_shoulders_size), touch.shoulderButtonScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(shoulderButtonScale = value)) }
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_center_size), touch.centerButtonScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(centerButtonScale = value)) }
-    TouchSettingsSlider(stringResource(R.string.settings_touch_left_stick_size), touch.leftStickScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(leftStickScale = value)) }
-    if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_right_stick_size), touch.rightStickScale, 0.6f, 1.5f, 0.05f) { value -> onChange(touch.copy(rightStickScale = value)) }
+    GroupSizeSlider(TouchGroupSize.LeftStick, touch, onChange)
+    if (!touch.keyboardModeEnabled) GroupSizeSlider(TouchGroupSize.RightStick, touch, onChange)
     if (!touch.keyboardModeEnabled) TouchSettingsSlider(stringResource(R.string.settings_touch_stick_knob_size), touch.stickKnobScale, 0.28f, 0.72f, 0.02f) { value -> onChange(touch.copy(stickKnobScale = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_panel_edge_padding), touch.edgePaddingDp, 0f, 72f, 1f, unit = "dp") { value -> onChange(touch.copy(edgePaddingDp = value)) }
     TouchSettingsSlider(stringResource(R.string.stream_panel_bottom_padding), touch.bottomPaddingDp, 0f, 120f, 1f, unit = "dp") { value -> onChange(touch.copy(bottomPaddingDp = value)) }

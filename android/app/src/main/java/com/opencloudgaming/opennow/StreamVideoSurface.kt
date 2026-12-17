@@ -63,7 +63,18 @@ internal fun aspectFitStreamSurfaceSize(
 
 /** Owns separate surface producers so MediaCodec and EGL never connect to the same Surface. */
 class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirectSdr: Boolean = false) : FrameLayout(context), VideoSink {
-    private val sdr = if (hdr) null else SurfaceViewRenderer(context)
+    private val sdr = if (hdr) null else object : SurfaceViewRenderer(context) {
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val frame = decodedSize
+            if (stretchToFit && frame != null) {
+                // WebRTC derives its EGL crop from these layout arguments. Give it the full
+                // decoded aspect while the actual SurfaceView spans the destination viewport.
+                super.onLayout(changed, 0, 0, frame.first, frame.second)
+            } else {
+                super.onLayout(changed, left, top, right, bottom)
+            }
+        }
+    }
     private val direct = if (hdr || preferDirectSdr) SurfaceView(context) else null
     private val surfaces = listOfNotNull(direct, sdr)
     @Volatile private var textureRequired = !preferDirectSdr
@@ -79,6 +90,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     @Volatile private var decodedSize: Pair<Int, Int>? = null
     internal var stretchToFit = false
         private set
+    private var hardwareScalerRequested = false
     private var firstFrame = true
     @Volatile private var recordingSink: VideoSink? = null
 
@@ -90,14 +102,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         if (!acceptingFrames || decodedSize == null || !isAttachedToWindow || width <= 0 || height <= 0) return null
         val video = surfaceView
         if (video.visibility != VISIBLE || video.width <= 0 || video.height <= 0) return null
-        val scaledWidth = video.width * video.scaleX
-        val scaledHeight = video.height * video.scaleY
-        return StreamVideoBounds(
-            left = video.x + video.pivotX * (1f - video.scaleX),
-            top = video.y + video.pivotY * (1f - video.scaleY),
-            width = scaledWidth,
-            height = scaledHeight,
-        )
+        return StreamVideoBounds(video.x, video.y, video.width.toFloat(), video.height.toFloat())
     }
 
     /** Copies only the active video layer, including the direct decoder path. Call on the UI thread. */
@@ -172,7 +177,11 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         val previous = decodedSize
         if (width <= 0 || height <= 0 || (previous?.first == width && previous.second == height)) return false
         decodedSize = width to height
-        post { requestLayout() }
+        post {
+            // The EGL crop must be recomputed even if a stretched view stays the same size.
+            sdr?.requestLayout()
+            requestLayout()
+        }
         return true
     }
 
@@ -200,32 +209,36 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val frame = decodedSize
-        val (videoWidth, videoHeight) = aspectFitStreamSurfaceSize(frame?.first ?: 0, frame?.second ?: 0, width, height)
+        // Direct MediaCodec uses SCALE_TO_FIT. Size the actual output plane so OEM
+        // compositors do not have to honor a separate View transform for stretch.
+        val (videoWidth, videoHeight) = if (stretchToFit) {
+            width to height
+        } else {
+            aspectFitStreamSurfaceSize(frame?.first ?: 0, frame?.second ?: 0, width, height)
+        }
         val x = (width - videoWidth) / 2
         val y = (height - videoHeight) / 2
         surfaces.forEach { surface ->
             surface.layout(x, y, x + videoWidth, y + videoHeight)
-            updatePresentationScale(surface)
         }
     }
 
-    fun setEnableHardwareScaler(enabled: Boolean) { sdr?.setEnableHardwareScaler(enabled) }
+    fun setEnableHardwareScaler(enabled: Boolean) {
+        hardwareScalerRequested = enabled
+        // WebRTC sizes fixed buffers for a center crop. Stretch needs the entire picture
+        // at the destination aspect, so draw into a layout-sized EGL buffer in that mode.
+        sdr?.setEnableHardwareScaler(enabled && !stretchToFit)
+    }
+
     fun setMirror(mirror: Boolean) { sdr?.setMirror(mirror) }
     fun setScalingType(type: RendererCommon.ScalingType) { sdr?.setScalingType(type) }
 
     fun updateStretchToFit(enabled: Boolean) {
         if (stretchToFit == enabled) return
         stretchToFit = enabled
-        surfaces.forEach(::updatePresentationScale)
-    }
-
-    private fun updatePresentationScale(surface: SurfaceView) {
-        // Keep the actual surface aspect-fitted so EGL and MediaCodec show the full frame.
-        // Scale from the laid-out bounds, which update as soon as the decoded size changes.
-        surface.scaleX = if (stretchToFit && surface.width > 0) width.toFloat() / surface.width else 1f
-        surface.scaleY = if (stretchToFit && surface.height > 0) height.toFloat() / surface.height else 1f
-        surface.translationX = if (stretchToFit) (width - surface.width) / 2f - surface.left else 0f
-        surface.translationY = if (stretchToFit) (height - surface.height) / 2f - surface.top else 0f
+        if (hardwareScalerRequested) sdr?.setEnableHardwareScaler(!enabled)
+        sdr?.requestLayout()
+        requestLayout()
     }
 
     /** Called on Main before the native worker tears down the renderer. */

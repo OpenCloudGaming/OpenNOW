@@ -39,16 +39,29 @@ class StreamResolutionTest {
 
     @Test
     fun smartSessionLimitsMatchMembershipTier() {
-        val free = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null)
-        val performance = smartSessionLimitFor(SubscriptionInfo(membershipTier = "PERFORMANCE"), null)
-        val ultimate = smartSessionLimitFor(SubscriptionInfo(membershipTier = "ULTIMATE"), null)
+        val free = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null, "NVIDIA")
+        val performance = smartSessionLimitFor(SubscriptionInfo(membershipTier = "PERFORMANCE"), null, "TWM")
+        val ultimate = smartSessionLimitFor(SubscriptionInfo(membershipTier = "ULTIMATE"), null, "TWM")
 
-        assertEquals(1, free.limitHours)
+        assertEquals("1h", free.duration.toString())
         assertEquals(SessionTimerMode.Countdown, free.mode)
-        assertEquals(6, performance.limitHours)
+        assertEquals("6h", performance.duration.toString())
         assertEquals(SessionTimerMode.Stopwatch, performance.mode)
-        assertEquals(8, ultimate.limitHours)
+        assertEquals("8h", ultimate.duration.toString())
         assertEquals(SessionTimerMode.Stopwatch, ultimate.mode)
+    }
+
+    @Test
+    fun twmFreeSessionCountsDownFromThirtyMinutes() {
+        val limit = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null, "TWM")
+        assertEquals(limit, smartSessionLimitFor(null, "FREE", " twm "))
+        assertEquals(SessionTimerMode.Countdown, limit.mode)
+        assertEquals("30m", limit.duration.toString())
+        assertEquals(1800, sessionRemainingSeconds(limit, 0L, 0L))
+        assertEquals(1, sessionRemainingSeconds(limit, 0L, 1_799_000L))
+        assertEquals(0, sessionRemainingSeconds(limit, 0L, 1_800_000L))
+        assertEquals(0, sessionRemainingSeconds(limit, 0L, 1_801_000L))
+        assertEquals(3600, sessionRemainingSeconds(smartSessionLimitFor(null, "FREE", null), 0L, 0L))
     }
 
     @Test

@@ -233,7 +233,11 @@ internal fun StreamScreen(
     val fallbackSessionStartedAtMs = remember(session?.sessionId) { System.currentTimeMillis() }
     val sessionStartedAtMs = session?.timerStartedAtMs ?: fallbackSessionStartedAtMs
     var timerNowMs by remember(session?.sessionId) { mutableStateOf(System.currentTimeMillis()) }
-    val smartSessionLimit = smartSessionLimitFor(state.subscriptionInfo, state.authSession?.user?.membershipTier)
+    val smartSessionLimit = smartSessionLimitFor(
+        state.subscriptionInfo,
+        state.authSession?.user?.membershipTier,
+        state.authSession?.provider?.code,
+    )
     val buttonToneEnabled = state.settings.controllerUiSounds
     val stretchToFit = state.settings.stretchStreamToFit
     val playButtonTone = {
@@ -1588,7 +1592,7 @@ internal enum class StreamGuideStep {
 
 private fun sessionTimerDisplay(limit: SmartSessionLimit, startedAtMs: Long, nowMs: Long): SessionTimerDisplay {
     val elapsedSeconds = sessionElapsedSeconds(startedAtMs, nowMs)
-    val limitSeconds = limit.limitHours * 60 * 60
+    val limitSeconds = limit.duration.inWholeSeconds.toInt()
     val remainingSeconds = sessionRemainingSeconds(limit, startedAtMs, nowMs)
     val warning = remainingSeconds <= 10 * 60
     val progress = if (limitSeconds > 0) (elapsedSeconds.toFloat() / limitSeconds).coerceIn(0f, 1f) else 0f
@@ -1596,13 +1600,13 @@ private fun sessionTimerDisplay(limit: SmartSessionLimit, startedAtMs: Long, now
         SessionTimerMode.Countdown -> SessionTimerDisplay(
             label = "${limit.tierLabel} countdown",
             value = formatSessionTimerDuration(remainingSeconds),
-            detail = "${limit.limitHours}h session limit",
+            detail = "${limit.duration} session limit",
             progress = progress,
             warning = warning,
         )
         SessionTimerMode.Stopwatch -> SessionTimerDisplay(
             label = "${limit.tierLabel} session",
-            value = "${formatSessionTimerDuration(elapsedSeconds)} / ${limit.limitHours}h",
+            value = "${formatSessionTimerDuration(elapsedSeconds)} / ${limit.duration}",
             detail = "Session stopwatch",
             progress = progress,
             warning = warning,

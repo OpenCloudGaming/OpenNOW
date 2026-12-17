@@ -81,16 +81,13 @@ internal fun queueDisplayPosition(session: SessionInfo?): Int? {
     return session?.queuePosition?.takeIf { it > 0 }
 }
 
-/** Keep the lowest observed queue position for one session, ignoring later higher snapshots. */
-internal fun lowerOnlyQueuePosition(previous: Int?, incoming: Int?): Int? =
-    if (incoming == null) null else previous?.coerceAtMost(incoming) ?: incoming
-
+/** Ignore one upward spike, but never pin a session to its historical minimum. */
 internal fun stableQueueDisplayPosition(state: OpenNowUiState, session: SessionInfo): Int? {
-    val incoming = queueDisplayPosition(session)
-    val previous = state.streamSession
-        ?.takeIf { it.sessionId == session.sessionId }
-        ?.let { queueDisplayPosition(state) }
-    return lowerOnlyQueuePosition(previous, incoming)
+    val incoming = queueDisplayPosition(session) ?: return null
+    val previous = state.streamSession?.takeIf { it.sessionId == session.sessionId } ?: return incoming
+    val displayed = queueDisplayPosition(state) ?: return incoming
+    val lastReport = queueDisplayPosition(previous) ?: return incoming
+    return if (incoming > displayed && lastReport <= displayed) displayed else incoming
 }
 
 internal fun shouldShowQueueLaunchStatus(state: OpenNowUiState): Boolean {

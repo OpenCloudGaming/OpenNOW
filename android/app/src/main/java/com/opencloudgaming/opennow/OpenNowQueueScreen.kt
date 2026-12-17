@@ -790,14 +790,13 @@ private fun activeQueuePosition(state: OpenNowUiState): Int? =
 private fun rememberStableQueuePosition(sessionId: String?, queuePosition: Int?): Int? {
     var stableQueuePosition by remember(sessionId) { mutableStateOf(queuePosition) }
     LaunchedEffect(sessionId, queuePosition) {
-        val nextPosition = lowerOnlyQueuePosition(stableQueuePosition, queuePosition)
-        if (nextPosition == stableQueuePosition) return@LaunchedEffect
-        if (nextPosition == null || stableQueuePosition == null) {
-            stableQueuePosition = nextPosition
+        if (queuePosition == stableQueuePosition) return@LaunchedEffect
+        if (queuePosition == null || stableQueuePosition == null) {
+            stableQueuePosition = queuePosition
             return@LaunchedEffect
         }
         delay(QUEUE_POSITION_VISUAL_SETTLE_MS)
-        stableQueuePosition = lowerOnlyQueuePosition(stableQueuePosition, nextPosition)
+        stableQueuePosition = queuePosition
     }
     return stableQueuePosition
 }

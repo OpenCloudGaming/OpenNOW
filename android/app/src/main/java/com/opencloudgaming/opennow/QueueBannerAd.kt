@@ -116,36 +116,48 @@ private fun QueueBannerView(
     }
     var hasAd by remember(banner) { mutableStateOf(false) }
     DisposableEffect(banner) {
+        val stats = AdDeliveryDiagnostics.queue
         val handler = Handler(Looper.getMainLooper())
         var disposed = false
         val requestAd = object : Runnable {
+            fun schedule(delayMs: Long) {
+                if (disposed) return
+                handler.removeCallbacks(this)
+                handler.postDelayed(this, delayMs)
+            }
+
+            fun retry() = schedule(if (hasAd) QUEUE_BANNER_FALLBACK_REFRESH_MS else QUEUE_BANNER_RETRY_MS)
+
             override fun run() {
                 // A request that never calls back can be retried once the SDK is idle.
                 handler.postDelayed(this, QUEUE_BANNER_FALLBACK_REFRESH_MS)
                 if (activity.lifecycle.currentState == Lifecycle.State.RESUMED && !banner.isLoading) {
                     try {
+                        stats.record(AdEvent.Request)
                         banner.loadAd(googleAdRequest())
                     } catch (error: RuntimeException) {
+                        stats.record(AdEvent.StartFailed)
+                        retry()
                         Log.w(QUEUE_BANNER_TAG, "Banner request could not start", error)
                     }
                 }
             }
         }
-        fun scheduleRequest(delayMs: Long) {
-            if (disposed) return
-            handler.removeCallbacks(requestAd)
-            handler.postDelayed(requestAd, delayMs)
-        }
         banner.adListener = object : AdListener() {
             override fun onAdLoaded() {
                 if (disposed) return
+                stats.record(AdEvent.Loaded)
                 hasAd = true
-                scheduleRequest(QUEUE_BANNER_FALLBACK_REFRESH_MS)
+                requestAd.schedule(QUEUE_BANNER_FALLBACK_REFRESH_MS)
             }
 
+            override fun onAdImpression() = stats.record(AdEvent.Impression)
+
             override fun onAdFailedToLoad(error: LoadAdError) {
+                if (disposed) return
+                stats.loadFailed(error)
                 Log.d(QUEUE_BANNER_TAG, "Banner load failed (${error.code})")
-                scheduleRequest(if (hasAd) QUEUE_BANNER_FALLBACK_REFRESH_MS else QUEUE_BANNER_RETRY_MS)
+                requestAd.retry()
             }
         }
         handler.post(requestAd)

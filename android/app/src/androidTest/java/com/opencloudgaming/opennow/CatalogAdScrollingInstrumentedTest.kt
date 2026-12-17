@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -41,7 +42,8 @@ class CatalogAdScrollingInstrumentedTest {
     fun aFourColumnCatalogPlacesUnfilledSlotsAfterCompleteRows() {
         val games = List(65) { GameInfo(id = "game-$it", title = "Game $it") }
         val interval = catalogAdInterval(4)
-        val ads = CatalogAdSlots(games.size, interval)
+        val ads = CatalogAdSlots(interval)
+        val count = mutableIntStateOf(33)
         lateinit var grid: LazyGridState
         compose.setContent {
             grid = rememberLazyGridState()
@@ -53,10 +55,15 @@ class CatalogAdScrollingInstrumentedTest {
                 item(key = "catalog-header", span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.height(64.dp))
                 }
-                catalogGameItems(games, ads, "game") { Box(Modifier.height(64.dp)) }
+                catalogGameItems(games.take(count.intValue), ads, "game") { Box(Modifier.height(64.dp)) }
             }
         }
 
+        // Expand a first-page preview without replacing the slot owner.
+        compose.runOnIdle {
+            assertEquals(35, grid.layoutInfo.totalItemsCount)
+            count.intValue = games.size
+        }
         val catalog = compose.onNodeWithTag("ad-catalog")
         for ((stop, index) in listOf(32 to 33, 64 to 66)) {
             val adKey = "catalog-ad-after-$stop"

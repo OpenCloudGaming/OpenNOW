@@ -112,7 +112,11 @@ class StreamVideoSurfaceInstrumentedTest {
         } finally {
             frame.release()
         }
-        compose.waitUntil(5_000) { surface.getChildAt(0).height in 1 until surface.height }
+        compose.runOnIdle {
+            assertTrue(surface.stretchToFit)
+            assertEquals(surface.width, surface.getChildAt(0).width)
+            assertEquals(surface.height, surface.getChildAt(0).height)
+        }
         val origin = IntArray(2)
         compose.runOnIdle { surface.getLocationOnScreen(origin) }
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -131,6 +135,26 @@ class StreamVideoSurfaceInstrumentedTest {
             } finally {
                 screenshot.recycle()
             }
+        }
+        // A full-HD frame on an ultrawide phone must return to equal side bars in fit mode.
+        val hd = VideoFrame(MediaCodecSurfaceBuffer(1920, 1080) { it }, 0, System.nanoTime())
+        try {
+            surface.onFrame(hd)
+        } finally {
+            hd.release()
+        }
+        compose.runOnIdle { surface.updateStretchToFit(false) }
+        compose.waitUntil(5_000) { surface.getChildAt(0).width in 1 until surface.width }
+        compose.runOnIdle {
+            val child = surface.getChildAt(0)
+            assertEquals(surface.height * 16f / 9f, child.width.toFloat(), 1f)
+            assertEquals(child.left.toFloat(), (surface.width - child.right).toFloat(), 1f)
+            surface.updateStretchToFit(true)
+        }
+        compose.waitUntil(5_000) { surface.getChildAt(0).width == surface.width }
+        compose.runOnIdle {
+            assertEquals(StreamVideoBounds(0f, 0f, surface.width.toFloat(), surface.height.toFloat()),
+                surface.laidOutVideoBounds())
         }
     }
 
@@ -153,6 +177,7 @@ class StreamVideoSurfaceInstrumentedTest {
                                     override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
                                 }, EglBase.CONFIG_PLAIN, GlRectDrawer())
                                 view.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                                view.setEnableHardwareScaler(true)
                             }
                         },
                         update = { it.updateStretchToFit(stretch.value) },
@@ -181,9 +206,22 @@ class StreamVideoSurfaceInstrumentedTest {
 
             awaitVideoEdges(leftFilled = false, topFilled = true)
             compose.runOnIdle { stretch.value = true }
+            fun assertUncroppedStretch(frameWidth: Int) {
+                // A solid frame would also pass if WebRTC center-cropped it to fill the view.
+                awaitVideoPixels(surface, frameWidth, 90, borderOnly = true) { screenshot ->
+                    fun bright(x: Int, y: Int) = Color.red(screenshot.getPixel(x, y)) > 200
+                    !bright(centerX, centerY) && bright(nearLeft, centerY) && bright(centerX, nearTop) &&
+                        bright(origin[0] + surface.width - 4, centerY) && bright(centerX, origin[1] + surface.height - 4)
+                }
+            }
+            assertUncroppedStretch(160)
+            compose.runOnIdle {
+                assertEquals(surface.width, surface.holder.surfaceFrame.width())
+                assertEquals(surface.height, surface.holder.surfaceFrame.height())
+            }
+            // Clear the previous border so a queued screenshot cannot satisfy the next check.
             awaitVideoEdges(leftFilled = true, topFilled = true)
-
-            awaitVideoEdges(leftFilled = true, topFilled = true, frameWidth = 256)
+            assertUncroppedStretch(256)
             compose.runOnIdle { assertEquals(256 to 90, surface.currentDecodedSize()) }
             compose.runOnIdle { stretch.value = false }
             awaitVideoEdges(leftFilled = true, topFilled = false, frameWidth = 256)
@@ -340,11 +378,11 @@ class StreamVideoSurfaceInstrumentedTest {
         }
     }
 
-    private fun awaitVideoPixels(surface: StreamVideoSurface, width: Int, height: Int, matches: (Bitmap) -> Boolean) {
+    private fun awaitVideoPixels(surface: StreamVideoSurface, width: Int, height: Int, borderOnly: Boolean = false, matches: (Bitmap) -> Boolean) {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         compose.waitUntil(5_000) {
             // Resize and surface creation can drop the first frame while EGL catches up.
-            submitFrame(surface, width, height, white = true)
+            submitFrame(surface, width, height, white = true, borderOnly = borderOnly)
             val screenshot = automation.takeScreenshot() ?: return@waitUntil false
             try {
                 matches(screenshot)
@@ -354,13 +392,19 @@ class StreamVideoSurfaceInstrumentedTest {
         }
     }
 
-    private fun submitFrame(surface: StreamVideoSurface, width: Int, height: Int, white: Boolean = false) {
+    private fun submitFrame(surface: StreamVideoSurface, width: Int, height: Int, white: Boolean = false, borderOnly: Boolean = false) {
         val buffer = JavaI420Buffer.allocate(width, height)
         if (white) {
             fun fill(plane: ByteBuffer, value: Int) {
                 for (index in 0 until plane.capacity()) plane.put(index, value.toByte())
             }
             fill(buffer.dataY, 235)
+            if (borderOnly) {
+                val yPlane = buffer.dataY
+                for (y in 5 until height - 5) {
+                    for (x in 5 until width - 5) yPlane.put(y * buffer.strideY + x, 16)
+                }
+            }
             fill(buffer.dataU, 128)
             fill(buffer.dataV, 128)
         }

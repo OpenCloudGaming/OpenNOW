@@ -74,6 +74,7 @@ internal fun AppearanceUnlockOffer(onEarned: () -> Unit, isCurrentDestination: (
                         try {
                             withTimeout(GOOGLE_AD_LOAD_TIMEOUT) { loadAppearanceReward(app) }
                         } catch (_: TimeoutCancellationException) {
+                            AdDeliveryDiagnostics.rewarded.record(AdEvent.Timeout)
                             Log.d(REWARD_TAG, "Rewarded ad request timed out")
                             null
                         }
@@ -92,11 +93,14 @@ internal fun AppearanceUnlockOffer(onEarned: () -> Unit, isCurrentDestination: (
                         return@launch
                     }
                     ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                        override fun onAdImpression() = AdDeliveryDiagnostics.rewarded.record(AdEvent.Impression)
+
                         override fun onAdDismissedFullScreenContent() {
                             offer = RewardOfferState.Idle
                         }
 
                         override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                            AdDeliveryDiagnostics.rewarded.record(AdEvent.ShowFailed)
                             Log.d(REWARD_TAG, "Rewarded ad could not show (${error.domain}/${error.code})")
                             offer = RewardOfferState.Unavailable
                         }
@@ -105,6 +109,7 @@ internal fun AppearanceUnlockOffer(onEarned: () -> Unit, isCurrentDestination: (
                     try {
                         ad.show(activity) { grantReward() }
                     } catch (error: RuntimeException) {
+                        AdDeliveryDiagnostics.rewarded.record(AdEvent.ShowFailed)
                         Log.w(REWARD_TAG, "Rewarded ad presentation failed", error)
                         offer = RewardOfferState.Unavailable
                     }
@@ -130,20 +135,26 @@ internal fun AppearanceUnlockOffer(onEarned: () -> Unit, isCurrentDestination: (
 
 private suspend fun loadAppearanceReward(app: Context): RewardedAd? = suspendCancellableCoroutine { result ->
     try {
+        AdDeliveryDiagnostics.rewarded.record(AdEvent.Request)
         RewardedAd.load(
             app,
             BuildConfig.COLOURS_REWARDED_AD_UNIT_ID,
             googleAdRequest(),
             object : RewardedAdLoadCallback() {
-                override fun onAdLoaded(ad: RewardedAd) = result.resume(ad)
+                override fun onAdLoaded(ad: RewardedAd) {
+                    AdDeliveryDiagnostics.rewarded.record(AdEvent.Loaded)
+                    result.resume(ad)
+                }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
+                    AdDeliveryDiagnostics.rewarded.loadFailed(error)
                     Log.d(REWARD_TAG, "Rewarded ad unavailable (${error.domain}/${error.code})")
                     result.resume(null)
                 }
             },
         )
     } catch (error: RuntimeException) {
+        AdDeliveryDiagnostics.rewarded.record(AdEvent.StartFailed)
         Log.w(REWARD_TAG, "Rewarded ad request failed", error)
         result.resume(null)
     }

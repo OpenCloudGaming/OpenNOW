@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.annotation.StringRes
 import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
+import com.opencloudgaming.opennow.ui.controls.SliderReadout
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -190,7 +191,7 @@ internal fun TouchButtonAppearanceDialog(
             modifier = Modifier.fillMaxWidth(),
         )
         val sizeLabel = stringResource(R.string.touch_button_size)
-        Text(stringResource(R.string.touch_button_size_value, (sizeScale * 100).roundToInt()),
+        SliderReadout(sizeScale, stringResource(R.string.touch_button_size_value, (sizeScale * 100).roundToInt()),
             style = MaterialTheme.typography.titleSmall)
         Slider(
             value = sizeScale,

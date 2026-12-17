@@ -2872,7 +2872,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return latestSession.tokens.idToken ?: latestSession.tokens.accessToken
     }
 
-    private suspend fun launchAuthToken(expected: AuthSession): String {
+    private suspend fun launchAuthSession(expected: AuthSession): AuthSession {
         val refreshed = authSessionForLaunch(
             expected = expected,
             load = { authStore.reload(); authStore.activeSession() },
@@ -2883,7 +2883,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             "The signed-in account changed. Start the game again."
         }
         _state.update { it.copy(authSession = current.copy(tokens = refreshed.tokens), savedAccounts = savedAccountsSnapshot()) }
-        return refreshed.tokens.idToken ?: refreshed.tokens.accessToken
+        return refreshed
     }
 
     private fun refreshAccountConnectorsAfterLinking(
@@ -3298,7 +3298,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 val requestedVariantId = game.variants.getOrNull(game.selectedVariantIndex)?.id
                     ?: game.variants.firstOrNull()?.id
                 var launchGame = game
@@ -3400,7 +3401,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     dlssOverrides = dlssRequestFor(auth),
                 )
                 recordDebugEvent("queue", "Created session ${created.debugSummary()}")
-                pollUntilReady(token, created, settings)
+                pollUntilReady(launchAuth, created, settings)
             }.onSuccess { readySession ->
                 if (readySession == null) return@onSuccess
                 markSessionReadyForNativeStream(readySession, settings)
@@ -3784,7 +3785,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             var settings = pending.settings
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 settings = prepareNewSessionInput(pending.game, settings)
                 val appLaunchMode = appLaunchModeFor(pending.game, settings)
                 runCatching { sessionRepository.stopActiveSession(token, pending.activeSession, pending.settings) }
@@ -3806,7 +3808,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     dlssOverrides = dlssRequestFor(auth),
                 )
                 recordDebugEvent("queue", "Created replacement session ${created.debugSummary()}")
-                pollUntilReady(token, created, settings)
+                pollUntilReady(launchAuth, created, settings)
             }.onSuccess { readySession ->
                 markSessionReadyForNativeStream(readySession, settings)
             }.onFailure { error ->
@@ -3886,7 +3888,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 val active = cachedActive ?: sessionRepository.getActiveSessions(token, baseUrl, settings)
                     .let { activeSessionLaunchConflict(it, launchAppId = null, settings = settings) }
                     ?: error("No active cloud session was found. Start a game to create a new one.")
@@ -3909,7 +3912,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         launchPhase = if (active.isReadyForClaim()) "Resuming session" else loadingPhaseFor(active.toPendingSession(zone = "prod")),
                     )
                 }
-                resumeKnownActiveSession(token, active, resumeSettings, baseUrl)
+                resumeKnownActiveSession(launchAuth, active, resumeSettings, baseUrl)
             }.onSuccess { readySession ->
                 recordDebugEvent("stream", "Resume ready for native stream ${readySession.debugSummary()}")
                 markSessionReadyForNativeStream(readySession, state.value.activeStreamSettings ?: settings)
@@ -3979,8 +3982,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
-                resumeKnownActiveSession(token, pending.activeSession, resumeSettings, pending.baseUrl)
+                resumeKnownActiveSession(launchAuthSession(auth), pending.activeSession, resumeSettings, pending.baseUrl)
             }.onSuccess { readySession ->
                 recordDebugEvent("stream", "Pending resume ready for native stream ${readySession.debugSummary()}")
                 markSessionReadyForNativeStream(readySession, resumeSettings)
@@ -4559,7 +4561,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     ?: error("The running session could not be found anymore, so recovery was not possible.")
                 recordDebugEvent("recovery", "Claiming recovery candidate ${fallbackCandidate.debugSummary()}")
                 val readySession = claimActiveSessionOrContinuePolling(
-                    token = token,
+                    auth = auth,
                     active = fallbackCandidate,
                     settings = currentSettings,
                     // Rejected, missing, or timed-out attachments need one ordinary resume
@@ -4771,6 +4773,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             ))
             put("failureAssessment", assessment)
             put("streamConnections", streamConnections)
+            put("adDelivery", AdDeliveryDiagnostics.snapshot())
             put("processExitHistory", OpenNowJson.encodeToJsonElement(exitHistory))
             previousJavaCrash?.let { put("previousJavaCrash", it) }
             put("capturedAt", diagnosticTimestamp(now))
@@ -5621,7 +5624,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun resumeKnownActiveSession(
-        token: String,
+        auth: AuthSession,
         active: ActiveSessionInfo,
         settings: StreamSettings,
         baseUrl: String,
@@ -5635,14 +5638,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         if (active.isReadyForClaim()) {
             recordDebugEvent("queue", "Active session already ready for claim ${active.debugSummary()}")
             _state.update { it.copy(launchPhase = "Resuming session") }
-            return claimActiveSessionOrContinuePolling(token, active, settings)
+            return claimActiveSessionOrContinuePolling(auth, active, settings)
         }
 
         val pending = active.toPendingSession(zone = "prod")
         recordDebugEvent("queue", "Hydrating active session before resume ${pending.debugSummary()}")
         val hydrated = runCatching {
             sessionRepository.pollSession(
-                token = token,
+                token = auth.gfnRequestToken(),
                 streamingBaseUrl = active.streamingBaseUrl ?: baseUrl,
                 serverIp = active.serverIp,
                 zone = "prod",
@@ -5676,9 +5679,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             )
             recordDebugEvent("queue", "Resume session became ready ${latest.debugSummary()}")
             _state.update { it.copy(launchPhase = "Resuming session") }
-            return claimActiveSessionOrContinuePolling(token, hydratedActive, settings)
+            return claimActiveSessionOrContinuePolling(auth, hydratedActive, settings)
         }
-        return pollUntilReady(token, latest, settings)
+        return pollUntilReady(auth, latest, settings)
     }
 
     /**
@@ -5773,7 +5776,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun claimActiveSessionOrContinuePolling(
-        token: String,
+        auth: AuthSession,
         active: ActiveSessionInfo,
         settings: StreamSettings,
         recoveryMode: Boolean = false,
@@ -5782,7 +5785,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             // Claiming re-sends the session request body, so repeating the mode the session was
             // created with keeps it from being downgraded mid-flight.
             sessionRepository.claimSession(
-                token = token,
+                token = auth.gfnRequestToken(),
                 active = active,
                 settings = settings,
                 appLaunchMode = appLaunchModeFor(_state.value.streamGame, settings),
@@ -5804,11 +5807,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     queueAdActiveId = chooseQueueAdActiveId(it.queueAdActiveId, latest),
                 )
             }
-            pollUntilReady(token, latest, settings)
+            pollUntilReady(auth, latest, settings)
         }
     }
 
-    private suspend fun pollUntilReady(token: String, created: SessionInfo, settings: StreamSettings): SessionInfo {
+    private suspend fun pollUntilReady(auth: AuthSession, created: SessionInfo, settings: StreamSettings): SessionInfo {
+        val pollAuth = GfnQueuePollAuth(
+            account = auth,
+            active = authStore::activeSession,
+            elapsedMs = SystemClock::elapsedRealtime,
+            refresh = { rejected ->
+                authRepository.restore(removeExpiredSessionOnFailure = false, rejectedSession = rejected)
+            },
+        )
         var latest = created
         var pollCount = 0
         val queueTrend = QueueTrendEstimator(created.sessionId)
@@ -5862,16 +5873,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             pollCount += 1
             val pollTarget = assignedPollBase ?: launchBase
             val polled = try {
-                sessionRepository.pollSession(
-                    token = token,
-                    streamingBaseUrl = pollTarget,
-                    serverIp = null,
-                    zone = latest.zone,
-                    sessionId = latest.sessionId,
-                    clientId = latest.clientId,
-                    deviceId = latest.deviceId,
-                    settings = settings,
-                )
+                pollAuth.poll { token ->
+                    sessionRepository.pollSession(
+                        token = token,
+                        streamingBaseUrl = pollTarget,
+                        serverIp = null,
+                        zone = latest.zone,
+                        sessionId = latest.sessionId,
+                        clientId = latest.clientId,
+                        deviceId = latest.deviceId,
+                        settings = settings,
+                    )
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (shouldStopGfnQueuePolling(e)) {
@@ -5896,8 +5909,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 throw TerminalSessionStatusException(latest.status, latest)
             }
             updateWaitEstimate(latest)
+            val activeAuth = authStore.activeSession()?.takeIf { it.isSameAuthAccount(auth) }
+                ?: throw CancellationException("The signed-in account changed")
             _state.update {
+                if (!it.authSession.isSameAuthAccount(auth)) return@update it
                 it.copy(
+                    authSession = it.authSession?.copy(tokens = activeAuth.tokens),
                     streamSession = latest,
                     launchPhase = loadingPhaseFor(latest),
                     queuePosition = stableQueueDisplayPosition(it, latest),

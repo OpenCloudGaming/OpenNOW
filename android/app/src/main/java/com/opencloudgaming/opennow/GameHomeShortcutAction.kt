@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,15 +29,18 @@ internal fun needsDesktopShortcutHint(sdk: Int, manufacturer: String, brand: Str
     sdk in Build.VERSION_CODES.O..Build.VERSION_CODES.O_MR1 &&
         (manufacturer.equals("vivo", ignoreCase = true) || brand.equals("vivo", ignoreCase = true))
 
+internal class GameHomeShortcutAction(val enabled: Boolean, val onClick: () -> Unit)
+
+// Keep the picker and the pin request alive when the actions menu closes.
 @Composable
-internal fun GameHomeShortcutButton(game: GameInfo, defaultVariantId: String?) {
+internal fun gameHomeShortcutAction(game: GameInfo, defaultVariantId: String?): GameHomeShortcutAction? {
     val context = LocalContext.current
     var supported by remember(context) { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         supported = supportsGameHomeShortcutPinning(context)
     }
     val variants = remember(game.variants) { launchableGameVariants(game.variants).filter { it.id.isNotBlank() } }
-    if (!supported || variants.isEmpty()) return
+    if (!supported || variants.isEmpty()) return null
 
     val scope = rememberCoroutineScope()
     var choosingStore by remember(game.id) { mutableStateOf(false) }
@@ -60,17 +62,6 @@ internal fun GameHomeShortcutButton(game: GameInfo, defaultVariantId: String?) {
         }
     }
 
-    val addShortcut = {
-        val variant = variants.firstOrNull { it.id == defaultVariantId } ?: variants.singleOrNull()
-        if (variant != null) pin(variant) else choosingStore = true
-    }
-    val label = stringResource(R.string.game_shortcut_add_to_home_screen)
-    if (LocalSpaceUiPresentation.current) {
-        SpaceControl(label, enabled = !requesting, onClick = addShortcut)
-    } else {
-        OutlinedButton(enabled = !requesting, onClick = addShortcut) { Text(label) }
-    }
-
     if (choosingStore) {
         AlertDialog(
             onDismissRequest = { choosingStore = false },
@@ -89,5 +80,10 @@ internal fun GameHomeShortcutButton(game: GameInfo, defaultVariantId: String?) {
                 TextButton(onClick = { choosingStore = false }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
+    }
+
+    return GameHomeShortcutAction(enabled = !requesting) {
+        val variant = variants.firstOrNull { it.id == defaultVariantId } ?: variants.singleOrNull()
+        if (variant != null) pin(variant) else choosingStore = true
     }
 }

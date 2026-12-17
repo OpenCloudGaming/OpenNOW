@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.opencloudgaming.opennow.ui.controls.SliderReadout
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
@@ -100,12 +101,13 @@ internal fun Modifier.editTouchButtonOnTap(button: String): Modifier {
 }
 
 private val LocalTouchInputEnabled = staticCompositionLocalOf { true }
+private val LocalDraftMoveFinished = staticCompositionLocalOf<(() -> Unit)?> { null }
 private val LocalTouchButtonDragOutput = staticCompositionLocalOf<TouchMouseOutput?> { null }
 
 @Composable
 internal fun TouchOverlay(
     client: TouchOverlayInput,
-    mouseOutput: TouchMouseOutput,
+    mouseOutput: TouchMouseOutput?,
     touch: AndroidTouchSettings,
     onButtonTone: () -> Unit,
     layoutEditing: Boolean,
@@ -118,6 +120,7 @@ internal fun TouchOverlay(
     inputEnabled: Boolean = true,
     inputResetKey: Any = Unit,
     controlsHidden: Boolean = false,
+    draftEditor: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var editingButton by remember(layoutEditing) { mutableStateOf<String?>(null) }
@@ -157,13 +160,24 @@ internal fun TouchOverlay(
     val currentOnSaveAllOffsets by rememberUpdatedState(onSaveAllOffsets)
     DisposableEffect(layoutEditing) {
         onDispose {
-            if (layoutEditing && localOffsets.isNotEmpty()) {
+            if (layoutEditing && !draftEditor && localOffsets.isNotEmpty()) {
                 currentOnSaveAllOffsets(localOffsets.toMap())
             }
         }
     }
 
-    DisposableEffect(client) {
+    // In Settings a completed drag is a single undo step. During gameplay keep
+    // batching all pending offsets until editing closes, as before.
+    val finishMove: () -> Unit = remember(layoutEditing) {
+        {
+            if (localOffsets.isNotEmpty()) {
+                currentOnSaveAllOffsets(localOffsets.toMap())
+                localOffsets.clear()
+            }
+        }
+    }
+
+    if (!draftEditor) DisposableEffect(client) {
         onDispose {
             NativeStreamInputRouter.clearTouchControllerPassthroughBounds()
         }
@@ -185,8 +199,11 @@ internal fun TouchOverlay(
         LocalTouchStickKnobScale provides touch.stickKnobScale,
         LocalTouchInputEnabled provides (inputEnabled && !layoutEditing && foreground),
         LocalTouchButtonDragOutput provides mouseOutput,
+        LocalDraftMoveFinished provides finishMove.takeIf { draftEditor },
     ) {
-        key(client, touch, layoutEditing, inputResetKey) {
+        // A draft has no held gameplay input to reset. Keep its control tree in
+        // place while the live scale and opacity sliders send preview frames.
+        key(client, if (draftEditor) null else touch, layoutEditing, inputResetKey) {
             BoxWithConstraints(
                 modifier
                     .fillMaxSize()
@@ -283,7 +300,9 @@ internal fun TouchOverlay(
                             aimZoneSensitivity = touch.aimZoneSensitivity,
                             joystickDeadZone = touch.joystickDeadZone,
                             layoutEditing = layoutEditing,
-                            getLocalOffset = getOrientationLocalOffset,
+                            viewportWidth = maxWidth,
+                            getStoredOffset = { key -> getStoredOffset(key + suffix) },
+                            baseOffset = getOrientationLocalOffset,
                             onLocalOffsetChange = onOrientationLocalOffsetChange,
                             onButtonTone = onButtonTone,
                         )
@@ -438,12 +457,13 @@ private fun BoxScope.KeyboardTouchControls(
 internal fun TouchStickSizeDialog(
     scale: Float,
     onSave: (Float) -> Unit,
-    onRemove: () -> Unit,
+    onRemove: (() -> Unit)?,
     onDismiss: () -> Unit,
+    title: String = stringResource(R.string.settings_touch_left_stick_size),
 ) {
     var draft by rememberSaveable { mutableStateOf(scale) }
     TouchEditorDialog(
-        title = stringResource(R.string.settings_touch_left_stick_size),
+        title = title,
         onDismiss = onDismiss,
         actions = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_cancel)) }
@@ -451,9 +471,9 @@ internal fun TouchStickSizeDialog(
         },
     ) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text("${(draft * 100).roundToInt()}%")
+            SliderReadout(draft, "${(draft * 100).roundToInt()}%")
             Slider(value = draft, onValueChange = { draft = it }, valueRange = 0.6f..1.5f)
-            TextButton(onClick = onRemove) { Text(stringResource(R.string.keyboard_overlay_remove_button)) }
+            if (onRemove != null) TextButton(onClick = onRemove) { Text(stringResource(R.string.keyboard_overlay_remove_button)) }
         }
     }
 }
@@ -663,7 +683,9 @@ private fun PortraitTouchControls(
     aimZoneSensitivity: Float,
     joystickDeadZone: Float,
     layoutEditing: Boolean,
-    getLocalOffset: (String) -> TouchOffset,
+    viewportWidth: Dp,
+    getStoredOffset: (String) -> TouchOffset?,
+    baseOffset: (String) -> TouchOffset,
     onLocalOffsetChange: (String, Float, Float) -> Unit,
     onButtonTone: () -> Unit,
 ) {
@@ -673,6 +695,26 @@ private fun PortraitTouchControls(
     val buttonSize48 = 48.dp * centerScale
     val buttonSize44 = 44.dp * centerScale
     val faceWidth = buttonSize48 * 2.44f
+
+    // Keep the original anchors for saved positions. Without an override, stack
+    // the two clusters above the sticks instead of fitting four across a phone.
+    val edge = 28.dp
+    val aboveSticks = maxOf(leftStickDiameter, rightStickDiameter) + buttonSize48 + 18.dp
+    val menuShift = (viewportWidth - 64.dp) / 2 - buttonSize44 - 4.dp
+    fun getLocalOffset(key: String): TouchOffset {
+        getStoredOffset(key)?.let { return it }
+        val base = baseOffset(key)
+        fun shifted(x: Dp, y: Dp = 0.dp) = TouchOffset(base.x + x.value, base.y + y.value)
+        return when (key) {
+            "lt", "lb" -> shifted(-edge)
+            "rt", "rb" -> shifted(edge)
+            "select", "start" -> shifted(-menuShift)
+            "dpad" -> shifted(-leftStickDiameter - 12.dp - edge, -aboveSticks)
+            "face" -> shifted(edge, -aboveSticks)
+            "rstick", "r3" -> shifted(faceWidth + 12.dp)
+            else -> base
+        }
+    }
 
     Box(
         Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)
@@ -710,7 +752,7 @@ private fun PortraitTouchControls(
             scale = buttonScale * extraButtonScale * layoutScale,
             client = client,
             layoutEditing = layoutEditing,
-            getLocalOffset = getLocalOffset,
+            getLocalOffset = ::getLocalOffset,
             onLocalOffsetChange = onLocalOffsetChange,
             onButtonTone = onButtonTone,
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
@@ -754,6 +796,7 @@ private fun PortraitTouchControls(
 
         if (TouchControlGroup.LeftStick in visibleControlGroups) TouchControlGroup(
             id = "portrait-lstick",
+            sizeControl = TouchGroupSize.LeftStick,
             layoutEditing = layoutEditing,
             offsetX = getLocalOffset("lstick").x.dp,
             offsetY = getLocalOffset("lstick").y.dp,
@@ -786,6 +829,7 @@ private fun PortraitTouchControls(
 
         if (TouchControlGroup.Dpad in visibleControlGroups) TouchControlGroup(
             id = "portrait-dpad",
+            sizeControl = TouchGroupSize.Dpad,
             layoutEditing = layoutEditing,
             offsetX = getLocalOffset("dpad").x.dp,
             offsetY = getLocalOffset("dpad").y.dp,
@@ -856,6 +900,7 @@ private fun PortraitTouchControls(
         if (aimMode == TouchAimMode.LockJoystick && TouchControlGroup.RightStick in visibleControlGroups) {
             TouchControlGroup(
                 id = "portrait-rstick",
+                sizeControl = TouchGroupSize.RightStick,
                 layoutEditing = layoutEditing,
                 offsetX = getLocalOffset("rstick").x.dp,
                 offsetY = getLocalOffset("rstick").y.dp,
@@ -1072,6 +1117,7 @@ private fun BoxScope.LandscapeTouchControls(
         val dpadWidth = if (TouchControlGroup.Dpad in visibleControlGroups) touchDpadBoxSize(dpadButtonSize) else 0.dp
         if (TouchControlGroup.Dpad in visibleControlGroups) TouchControlGroup(
             id = "landscape-dpad",
+            sizeControl = TouchGroupSize.Dpad,
             layoutEditing = layoutEditing,
             offsetX = getLocalOffset("dpad").x.dp,
             offsetY = getLocalOffset("dpad").y.dp,
@@ -1084,6 +1130,7 @@ private fun BoxScope.LandscapeTouchControls(
         val leftStickDiameter = 112.dp * stickScale * leftStickScale * layoutScale
         if (TouchControlGroup.LeftStick in visibleControlGroups) TouchControlGroup(
             id = "landscape-lstick",
+            sizeControl = TouchGroupSize.LeftStick,
             layoutEditing = layoutEditing,
             offsetX = getLocalOffset("lstick").x.dp,
             offsetY = getLocalOffset("lstick").y.dp,
@@ -1122,6 +1169,7 @@ private fun BoxScope.LandscapeTouchControls(
         if (aimMode == TouchAimMode.LockJoystick && TouchControlGroup.RightStick in visibleControlGroups) {
             TouchControlGroup(
                 id = "landscape-rstick",
+                sizeControl = TouchGroupSize.RightStick,
                 layoutEditing = layoutEditing,
                 offsetX = getLocalOffset("rstick").x.dp,
                 offsetY = getLocalOffset("rstick").y.dp,
@@ -1357,52 +1405,52 @@ internal fun TouchControlGroup(
     onOffsetChange: (Float, Float) -> Unit,
     onEdit: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    sizeControl: TouchGroupSize? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val resize = LocalTouchResize.current
+    val editModifier = when {
+        !layoutEditing -> Modifier
+        onEdit != null -> Modifier.clickable(onClick = onEdit)
+        sizeControl != null && resize != null -> Modifier.clickable(
+            onClickLabel = stringResource(sizeControl.title),
+        ) { resize(sizeControl) }
+        else -> Modifier
+    }
     Box(
         modifier
-            .draggableTouchOverlay(layoutEditing, offsetX, offsetY, onOffsetChange)
-            .then(if (layoutEditing && onEdit != null) Modifier.clickable(onClick = onEdit) else Modifier)
-            .onGloballyPositioned { coordinates ->
-                val bounds = coordinates.boundsInRoot()
-                NativeStreamInputRouter.setTouchControllerPassthroughBound(
-                    id,
-                    bounds.left.roundToInt(),
-                    bounds.top.roundToInt(),
-                    bounds.right.roundToInt(),
-                    bounds.bottom.roundToInt(),
-                )
-            },
+            .draggableTouchOverlay(layoutEditing, offsetX, offsetY, onOffsetChange, LocalDraftMoveFinished.current)
+            .then(editModifier)
+            .touchPassthroughBounds(id),
         contentAlignment = Alignment.Center,
     ) {
         content()
         if (layoutEditing) {
+            // Keep the button face readable and tappable, even on small controls.
             Box(
-                Modifier
-                    .matchParentSize()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.72f), RoundedCornerShape(18.dp)),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                Box(
-                    modifier = Modifier.padding(top = 4.dp).clip(RoundedCornerShape(999.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)),
-                ) {
-                    Text(
-                        stringResource(R.string.touch_drag_label),
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
-                }
-            }
+                Modifier.matchParentSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.06f), RoundedCornerShape(18.dp))
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(18.dp)),
+            )
         }
     }
+}
+
+@Composable
+private fun Modifier.touchPassthroughBounds(id: String): Modifier {
+    if (LocalDraftMoveFinished.current != null) return this
     DisposableEffect(id) {
-        onDispose {
-            NativeStreamInputRouter.clearTouchControllerPassthroughBound(id)
-        }
+        onDispose { NativeStreamInputRouter.clearTouchControllerPassthroughBound(id) }
+    }
+    return onGloballyPositioned { coordinates ->
+        val bounds = coordinates.boundsInRoot()
+        NativeStreamInputRouter.setTouchControllerPassthroughBound(
+            id,
+            bounds.left.roundToInt(),
+            bounds.top.roundToInt(),
+            bounds.right.roundToInt(),
+            bounds.bottom.roundToInt(),
+        )
     }
 }
 
@@ -1485,22 +1533,12 @@ private fun LockZoneAimSurface(
     DisposableEffect(client, id) {
         onDispose {
             client.setVirtualRightStick(0f, 0f)
-            NativeStreamInputRouter.clearTouchControllerPassthroughBound(id)
         }
     }
 
     Box(
         modifier
-            .onGloballyPositioned { coordinates ->
-                val bounds = coordinates.boundsInRoot()
-                NativeStreamInputRouter.setTouchControllerPassthroughBound(
-                    id,
-                    bounds.left.roundToInt(),
-                    bounds.top.roundToInt(),
-                    bounds.right.roundToInt(),
-                    bounds.bottom.roundToInt(),
-                )
-            }
+            .touchPassthroughBounds(id)
             .pointerInput(client, deadZone, sensitivity, enabled, maxTravelPx) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {

@@ -1,6 +1,8 @@
 package com.opencloudgaming.opennow.ui.controls
 
 import android.app.AlertDialog
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,11 +47,13 @@ internal fun ControlDescriptionButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
+    val grouped = controlRowStyle().grouped
     IconButton(onClick = onClick, modifier = modifier, enabled = enabled) {
         Icon(
             painter = painterResource(R.drawable.ic_help),
             contentDescription = stringResource(R.string.control_show_description),
-            tint = MaterialTheme.colorScheme.primary,
+            modifier = if (grouped) Modifier.size(19.dp) else Modifier,
+            tint = if (grouped) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
         )
     }
 }

@@ -1285,6 +1285,7 @@ private fun MainShell(
                                             backRequestToken = settingsBackRequestToken,
                                             onSearchQueryChange = { settingsSearchQuery = it },
                                             onDetailRouteChange = { settingsDetailRouteOpen = it },
+                                            onOpenSearch = { revealSearch(SearchTarget.Settings) },
                                             spacePresentation = true,
                                         )
                                     },
@@ -1493,6 +1494,7 @@ private fun MainShell(
                                                 }
                                             },
                                             onDetailRouteChange = { settingsDetailRouteOpen = it },
+                                            onOpenSearch = { revealSearch(SearchTarget.Settings) },
                                         )
                                         AppPage.Stream -> if (state.boosteroid.active) {
                                             viewModel.BoosteroidStream(state)
@@ -2711,6 +2713,9 @@ internal fun handleSliderDpadInput(
     focusManager: FocusManager,
     onValueAdjusted: (Float) -> Unit,
 ): Boolean {
+    // Material Slider calls onValueChangeFinished on horizontal key-up. We already
+    // commit each step on key-down, including repeats while the D-pad is held.
+    if (event.type == KeyEventType.KeyUp) return event.key == Key.DirectionLeft || event.key == Key.DirectionRight
     if (event.type != KeyEventType.KeyDown) return false
     return when (event.key) {
         Key.DirectionUp -> focusManager.moveFocus(FocusDirection.Up)

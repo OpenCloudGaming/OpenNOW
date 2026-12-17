@@ -54,9 +54,9 @@ class CatalogAdsTest {
     fun slotsArePlacedAfterACompleteRowAtLeastThirtyGamesApart() {
         val threeColumnInterval = catalogAdInterval(3)
         val fourColumnInterval = catalogAdInterval(4)
-        assertEquals(emptyList<Int>(), CatalogAdSlots(29, threeColumnInterval).stops.toList())
-        assertEquals(listOf(30, 60, 90), CatalogAdSlots(99, threeColumnInterval).stops.toList())
-        assertEquals(listOf(32, 64, 96), CatalogAdSlots(99, fourColumnInterval).stops.toList())
+        assertEquals(emptyList<Int>(), CatalogAdSlots(threeColumnInterval).stops(29).toList())
+        assertEquals(listOf(30, 60, 90), CatalogAdSlots(threeColumnInterval).stops(99).toList())
+        assertEquals(listOf(32, 64, 96), CatalogAdSlots(fourColumnInterval).stops(99).toList())
     }
 
     @Test
