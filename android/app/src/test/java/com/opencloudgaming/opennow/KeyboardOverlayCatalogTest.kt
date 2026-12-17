@@ -37,6 +37,7 @@ class KeyboardOverlayCatalogTest {
             "insert", "home", "end", "arrow_up", "arrow_down", "arrow_left", "arrow_right",
             "shift_left", "shift_right", "ctrl_left", "ctrl_right", "alt_left", "alt_right",
             "meta_left", "meta_right", "print_screen", "pause_break", "mouse_left", "mouse_middle", "mouse_right",
+            "mouse_wheel_up", "mouse_wheel_down",
         ).forEach { assertTrue("Missing $it", it in actions) }
 
         val unencodable = keyboardButtonCatalog.mapNotNull { option ->
@@ -46,6 +47,10 @@ class KeyboardOverlayCatalogTest {
         }
         assertTrue("Catalog actions without an encoder mapping: $unencodable", unencodable.isEmpty())
         assertEquals(setOf(1, 2, 3), keyboardButtonCatalog.mapNotNull(KeyboardButtonOption::mouseButton).toSet())
+        assertEquals(120, keyboardButtonOption("mouse_wheel_up")?.wheelDelta)
+        assertEquals(-120, keyboardButtonOption("mouse_wheel_down")?.wheelDelta)
+        assertNull(keyboardButtonOption("mouse_wheel_up")?.mouseButton)
+        assertNull(keyboardButtonOption("mouse_wheel_down")?.keyCode)
     }
 
     @Test

@@ -21,6 +21,7 @@ internal data class KeyboardButtonOption(
     val category: KeyboardButtonCategory,
     val keyCode: Int? = null,
     val mouseButton: Int? = null,
+    val wheelDelta: Int? = null,
 )
 
 private fun keyOption(
@@ -34,15 +35,20 @@ private fun keyOption(
 private fun mouseOption(id: String, label: String, capLabel: String, button: Int) =
     KeyboardButtonOption(id, label, capLabel, KeyboardButtonCategory.Mouse, mouseButton = button)
 
+private fun wheelOption(id: String, label: String, capLabel: String, delta: Int) =
+    KeyboardButtonOption(id, label, capLabel, KeyboardButtonCategory.Mouse, wheelDelta = delta)
+
 /**
  * The catalog contains regular PC keyboard keys that the native stream protocol can encode,
- * plus the three standard mouse buttons. The picker can add the same action more than once.
+ * plus mouse buttons and one-notch wheel actions. The picker can add an action more than once.
  */
 internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
     buildList {
         add(mouseOption("mouse_left", "Mouse left button", "LMB", 1))
         add(mouseOption("mouse_middle", "Mouse middle button", "MMB", 2))
         add(mouseOption("mouse_right", "Mouse right button", "RMB", 3))
+        add(wheelOption("mouse_wheel_up", "Mouse scroll up", "SCR ↑", 120))
+        add(wheelOption("mouse_wheel_down", "Mouse scroll down", "SCR ↓", -120))
 
         addAll(('A'..'Z').map { letter ->
             val index = letter - 'A'
