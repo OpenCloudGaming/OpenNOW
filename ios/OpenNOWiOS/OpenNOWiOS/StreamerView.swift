@@ -722,6 +722,7 @@ struct StreamerView: View {
         onClose: @escaping () -> Void,
         onEndSession: (() -> Void)? = nil,
         onRetry: (() -> Void)? = nil,
+        retryBudgetLeft: @escaping () -> Bool = { true },
         onReopen: (() -> Void)? = nil,
         onVideoRequest: ((String, Int) -> Void)? = nil
     ) {
@@ -749,6 +750,7 @@ struct StreamerView: View {
                 onSubmitBugReport: onSubmitBugReport,
                 onClose: onClose,
                 onRetry: onRetry,
+                retryBudgetLeft: retryBudgetLeft,
                 onReopen: onReopen,
                 onVideoRequest: onVideoRequest,
                 onEndSession: onEndSession
@@ -3978,6 +3980,10 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     /// Ends the cloud session after the drawer's confirmation. Nil falls back to `onClose`.
     private let onEndSession: (() -> Void)?
     private let onRetry: (() -> Void)?
+    private let retryBudgetLeft: () -> Bool
+    /// `onRetry` while the parent still allows an automatic retry. Read at the moment of need:
+    /// a coordinator outlives the parent's budget resetting once its stream has settled.
+    private var autoRetry: (() -> Void)? { retryBudgetLeft() ? onRetry : nil }
     private let logger = Logger(subsystem: "OpenNOWiOS", category: "NativeStreamer")
     /// Follows the app leaving and returning during a stream. The SwiftUI scene phase stops
     /// reaching this view once it is presented by UIKit: it arrives at launch and never again, so
@@ -4110,7 +4116,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     private var sessionWarningDismissTask: Task<Void, Never>?
     private var networkMonitorStarted = false
     private var networkWatch = NativeStreamNetworkWatch()
-    private var reconnectWhenNetworkReturns = false
+    private var nativeReconnectPending = false
     private var streamInputMode: NativeStreamInputMode
     private var physicalKeyboardMouseConnected: Bool
     private var pendingInputModePrompt: NativeStreamInputModePrompt?
@@ -4138,6 +4144,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         onSubmitBugReport: @escaping (BugReportDraft, BugReportPreflightDeck) async -> Result<String, Error>,
         onClose: @escaping () -> Void,
         onRetry: (() -> Void)?,
+        retryBudgetLeft: @escaping () -> Bool = { true },
         onReopen: (() -> Void)? = nil,
         onVideoRequest: ((String, Int) -> Void)? = nil,
         onEndSession: (() -> Void)? = nil
@@ -4196,6 +4203,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         self.onClose = onClose
         self.onEndSession = onEndSession
         self.onRetry = onRetry
+        self.retryBudgetLeft = retryBudgetLeft
         self.membershipTier = membershipTier
         self.onReopen = onReopen
         self.onVideoRequest = onVideoRequest
@@ -4290,7 +4298,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             transport: session.usesNativeTransport(settings: settings) ? "Native NVST" : "WebRTC")
         refreshDeviceStatus()
         if let historyRecord { sessionHistory?.update(historyRecord, force: true) }
-        retryAvailable = onRetry != nil
+        retryAvailable = autoRetry != nil
         updateStatus("Checking codecs", detail: codecReport.summary)
 
         let requires444 = StreamSettingsResolver.colorQuality(for: settings) == .tenBit444
@@ -4415,19 +4423,11 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }
         markMediaTransportDisconnected()
         // The cloud session outlives a dropped connection: open the stream on it again, as leaving
-        // and rejoining would. `onRetry` is withheld once several reconnects in a row have failed.
-        if onRetry != nil {
+        // and rejoining would, until several reconnects in a row have failed.
+        if autoRetry != nil {
             logger.warning("Reconnecting native stream after: \(reason, privacy: .public)")
-            if latestScenePhase != .active {
-                needsForegroundReconnect = true
-                updateStatus("Reconnecting", detail: "Connection paused while OpenNOW was in the background")
-            } else if networkWatch.satisfied {
-                updateStatus("Reconnecting", detail: "The connection dropped. Your game keeps running.")
-                reconnectNativeStream()
-            } else {
-                reconnectWhenNetworkReturns = true
-                updateStatus("Reconnecting", detail: "Waiting for the network. Your game keeps running.")
-            }
+            nativeReconnectPending = true
+            reconnectNativeStreamIfReady()
             return
         }
         updateStatus("Native NVST failed", detail: reason)
@@ -4435,9 +4435,27 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         onTransportFailure()
     }
 
-    private func reconnectNativeStream() {
+    /// Reopening needs the app on screen and a usable network; until both hold, the pending
+    /// reconnect waits for the scene or network change that completes them.
+    private func reconnectNativeStreamIfReady() {
+        guard nativeReconnectPending, !stopped else { return }
+        guard latestScenePhase == .active else {
+            updateStatus("Reconnecting", detail: "Connection paused while OpenNOW was in the background")
+            return
+        }
+        guard networkWatch.satisfied else {
+            updateStatus("Reconnecting", detail: "Waiting for the network. Your game keeps running.")
+            return
+        }
+        nativeReconnectPending = false
+        updateStatus("Reconnecting", detail: "The connection dropped. Your game keeps running.")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.stopped else { return }
+            guard self.latestScenePhase == .active, self.networkWatch.satisfied else {
+                self.nativeReconnectPending = true
+                self.reconnectNativeStreamIfReady()
+                return
+            }
             self.retry()
         }
     }
@@ -4520,6 +4538,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }
         if phase == .active {
             reconnectAfterBackgroundIfNeeded()
+            reconnectNativeStreamIfReady()
             scheduleGuidancePresentation()
         }
     }
@@ -5170,14 +5189,12 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         networkMonitor.start(queue: networkMonitorQueue)
     }
 
-    private func handleNetworkPath(satisfied: Bool, address: String?) {
+    func handleNetworkPath(satisfied: Bool, address: String?) {
         let addressChanged = networkWatch.observe(satisfied: satisfied, address: address)
         guard satisfied else { return }
-        if reconnectWhenNetworkReturns {
-            reconnectWhenNetworkReturns = false
-            log("Network is back; reconnecting the native stream")
-            reconnectNativeStream()
-        } else if addressChanged {
+        if nativeReconnectPending {
+            reconnectNativeStreamIfReady()
+        } else if addressChanged, usesNativeReceiver {
             // Waiting for the video to time out would leave a frozen picture for 20 seconds.
             handleNativeStreamFailure(reason: "The network changed")
         }
@@ -6777,7 +6794,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     private func scheduleAutoRetryIfNeeded(for message: String) -> Bool {
-        guard let onRetry,
+        guard let onRetry = autoRetry,
               !autoRetryScheduled,
               isTransientStartupFailure(message) else {
             return false
@@ -6868,7 +6885,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     private func reconnectAfterBackgroundIfNeeded() {
         guard needsForegroundReconnect else { return }
         needsForegroundReconnect = false
-        guard let onRetry else { return }
+        guard let onRetry = autoRetry else { return }
         updateStatus("Reconnecting", detail: "App returned from background")
         logger.warning("Restarting native streamer after background interruption")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in

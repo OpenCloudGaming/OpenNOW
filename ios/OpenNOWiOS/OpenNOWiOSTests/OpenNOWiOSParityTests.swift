@@ -5348,6 +5348,49 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(failures, 0, "A reconnect must not hand the failure to session reconciliation")
     }
 
+    @MainActor
+    func testNativeReconnectWaitsForBothTheAppAndTheNetwork() {
+        var retries = 0
+        let coordinator = makeTouchControlsCoordinator(settings: .default, onRetry: { retries += 1 })
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.4)) }
+        coordinator.handleScenePhase(.background)
+        coordinator.handleNetworkPath(satisfied: false, address: nil)
+        coordinator.handleNativeStreamFailure(reason: "connection lost")
+        coordinator.handleScenePhase(.active)
+        settle()
+        XCTAssertEqual(retries, 0, "Back in the app but still offline")
+        XCTAssertEqual(coordinator.detailText, "Waiting for the network. Your game keeps running.")
+        coordinator.handleScenePhase(.background)
+        coordinator.handleNetworkPath(satisfied: true, address: "10.0.0.7")
+        settle()
+        XCTAssertEqual(retries, 0, "Online again but the app is still away")
+        coordinator.handleScenePhase(.active)
+        settle()
+        XCTAssertEqual(retries, 1)
+    }
+
+    @MainActor
+    func testNativeReconnectReadsTheRetryBudgetWhenTheConnectionDrops() {
+        var budgetLeft = false
+        var retries = 0
+        var failures = 0
+        let coordinator = makeTouchControlsCoordinator(settings: .default,
+            onTransportFailure: { failures += 1 }, onRetry: { retries += 1 }, retryBudgetLeft: { budgetLeft })
+        budgetLeft = true // the parent's count reset after this coordinator was created
+        coordinator.handleNativeStreamFailure(reason: "connection lost")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(retries, 1)
+        XCTAssertEqual(failures, 0)
+
+        let exhausted = makeTouchControlsCoordinator(settings: .default,
+            onTransportFailure: { failures += 1 }, onRetry: { retries += 1 }, retryBudgetLeft: { false })
+        exhausted.handleNativeStreamFailure(reason: "connection lost")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(retries, 1)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(exhausted.statusText, "Native NVST failed")
+    }
+
     func testNetworkWatchFlagsOnlyANewAddress() {
         var watch = NativeStreamNetworkWatch()
         XCTAssertFalse(watch.observe(satisfied: true, address: "192.168.1.20"), "The first path sets the baseline")
@@ -5472,7 +5515,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
         onTermination: @escaping (NvstSeatTermination) -> Void = { _ in },
         onTransportFailure: @escaping () -> Void = {},
         onPreferencesChange: @escaping (StreamerPreferences) -> Void = { _ in },
-        onRetry: (() -> Void)? = nil) -> NativeStreamCoordinator {
+        onRetry: (() -> Void)? = nil,
+        retryBudgetLeft: @escaping () -> Bool = { true }) -> NativeStreamCoordinator {
         NativeStreamCoordinator(
             session: Self.makeActiveSession(game: Self.makeGame(title: "Touch controls", controls: []), status: 3),
             settings: settings, membershipTier: "ULTIMATE", sessionHistory: nil,
@@ -5483,7 +5527,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
             onTransportStable: {}, onStreamTermination: onTermination, onTransportFailure: onTransportFailure,
             onSelectedVideoProfileRetry: { _ in }, onRuntimeSample: { _ in },
             onSettingsChange: { _ in }, onBuildBugReportDeck: { BugReportPreflightDeck() },
-            onSubmitBugReport: { _, _ in .failure(BugReportError.invalid("Test")) }, onClose: {}, onRetry: onRetry)
+            onSubmitBugReport: { _, _ in .failure(BugReportError.invalid("Test")) }, onClose: {}, onRetry: onRetry,
+            retryBudgetLeft: retryBudgetLeft)
     }
 
     func testSplitTouchpadUsesLandingPointAndClampsAtFullTravel() {

@@ -1219,13 +1219,15 @@ struct MainTabView: View {
                 store.rollBackUnconfirmedInStreamQualityChange()
                 Task { await store.endSession() }
             },
-            onRetry: streamerAutoRetryCount < Self.maxStreamerAutoRetries ? {
+            onRetry: {
                 presentedStreamerSession = nil
                 streamerAutoRetryCount += 1
                 store.rollBackUnconfirmedInStreamQualityChange()
                 store.dismissStreamer(reconnecting: true)
                 store.scheduleStreamerReopen()
-            } : nil,
+            },
+            // Read when a retry is due: the count resets once a reopened stream settles.
+            retryBudgetLeft: { streamerAutoRetryCount < Self.maxStreamerAutoRetries },
             onReopen: {
                 presentedStreamerSession = nil
                 store.dismissStreamer(reconnecting: true)
