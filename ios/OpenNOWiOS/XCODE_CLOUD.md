@@ -2,6 +2,10 @@
 
 This fork ships its TestFlight builds with [`BuildScripts/testflight.sh`](BuildScripts/testflight.sh). It archives the app in Release under your own Apple team and bundle ID, uploads it to App Store Connect, and leaves the committed team and bundle IDs untouched. The comment at the top of the script lists its inputs (`IOS_TEAM_ID`, `IOS_BUNDLE_ID`, optional App Store Connect API key, and the optional `IOS_REPORTS_REPO` / `IOS_REPORTS_TOKEN` that decide where the build sends problem and session reports; without both, the build sends none).
 
+## On every push to main
+
+[`.github/workflows/ios-testflight.yml`](../../.github/workflows/ios-testflight.yml) runs the same script on Blacksmith's macOS 27 runner (Xcode 27) whenever a push to `main` changes `ios/`, and can be started by hand from `main`. One upload runs at a time. Its secrets live in the `ios-testflight` environment, which only deploys from `main`: the App Store Connect API key (`OPENNOW_APPLE_API_KEY_BASE64`, `_ID`, `_ISSUER_ID`), an Apple Development certificate made for CI (`OPENNOW_IOS_DEVELOPMENT_P12_BASE64`, `_PASSWORD`; it expires 2027-12-18) and `OPENNOW_IOS_REPORTS_TOKEN`. The upload re-signs the archive with Apple's cloud-managed distribution certificate, so no distribution certificate is stored.
+
 ## Xcode Cloud
 
 Xcode Cloud can do the same on every push. Upstream [OpenCloudGaming/OpenNOW](https://github.com/OpenCloudGaming/OpenNOW) runs its own Xcode Cloud product on its `kief5555/ios` branch; that product and its App Store Connect app belong to upstream. To use Xcode Cloud with this fork, connect `volturine/OpenNOW` (or your own fork) to an App Store Connect app under your team. Apple manages signing and uploads, so GitHub signing secrets and an App Store Connect API key are unnecessary.

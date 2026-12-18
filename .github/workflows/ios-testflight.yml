@@ -1,0 +1,74 @@
+name: iOS TestFlight
+
+# Every push to main that changes the iOS app archives it and uploads it to the fork's own
+# TestFlight app (com.kripso.opennow); the Internal group gets each build once Apple has
+# processed it. The ios-testflight environment only deploys from main and holds the secrets.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-testflight.yml"
+  workflow_dispatch:
+
+concurrency:
+  # One upload at a time; a newer push waits instead of cancelling a running upload.
+  group: ios-testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    # The app uses iOS 27 APIs, so it needs Xcode 27, the default on Blacksmith's macOS 27 image.
+    runs-on: blacksmith-6vcpu-macos-27
+    environment: ios-testflight
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Archive and upload to TestFlight
+        shell: bash
+        env:
+          OPENNOW_APPLE_API_KEY_BASE64: ${{ secrets.OPENNOW_APPLE_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.OPENNOW_APPLE_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.OPENNOW_APPLE_API_ISSUER_ID }}
+          OPENNOW_IOS_DEVELOPMENT_P12_BASE64: ${{ secrets.OPENNOW_IOS_DEVELOPMENT_P12_BASE64 }}
+          OPENNOW_IOS_DEVELOPMENT_P12_PASSWORD: ${{ secrets.OPENNOW_IOS_DEVELOPMENT_P12_PASSWORD }}
+          IOS_REPORTS_TOKEN: ${{ secrets.OPENNOW_IOS_REPORTS_TOKEN }}
+          IOS_REPORTS_REPO: kripso/opennow-reports
+          IOS_TEAM_ID: VAGCTK9TAN
+          IOS_BUNDLE_ID: com.kripso.opennow
+          IOS_OUT_DIR: ${{ runner.temp }}/opennow-ios-release
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+
+          # The archive is signed with an Apple Development certificate kept for CI; the upload
+          # re-signs it with Apple's cloud-managed distribution certificate through the API key.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 32)"
+          export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          certificate="$RUNNER_TEMP/development.p12"
+          original_keychains="$(security list-keychains -d user | xargs)"
+          cleanup() {
+            security list-keychains -d user -s $original_keychains || true
+            security delete-keychain "$keychain" || true
+            rm -f "$ASC_KEY_PATH" "$certificate"
+          }
+          trap cleanup EXIT
+          printf '%s' "$OPENNOW_APPLE_API_KEY_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+          printf '%s' "$OPENNOW_IOS_DEVELOPMENT_P12_BASE64" | base64 --decode > "$certificate"
+          chmod 600 "$ASC_KEY_PATH" "$certificate"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $original_keychains
+          security import "$certificate" -k "$keychain" -P "$OPENNOW_IOS_DEVELOPMENT_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+
+          bash ios/OpenNOWiOS/BuildScripts/testflight.sh
