@@ -5336,6 +5336,30 @@ final class OpenNOWiOSParityTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeFailureReconnectsOnTheSameSessionWhileRetriesRemain() {
+        var failures = 0
+        let reconnected = expectation(description: "stream reopened")
+        let coordinator = makeTouchControlsCoordinator(settings: .default,
+            onTransportFailure: { failures += 1 }, onRetry: { reconnected.fulfill() })
+        coordinator.handleNativeStreamFailure(reason: "Native NVST video stopped arriving or decoding.")
+        coordinator.handleNativeStreamFailure(reason: "duplicate close")
+        XCTAssertEqual(coordinator.statusText, "Reconnecting")
+        wait(for: [reconnected], timeout: 2)
+        XCTAssertEqual(failures, 0, "A reconnect must not hand the failure to session reconciliation")
+    }
+
+    func testNetworkWatchFlagsOnlyANewAddress() {
+        var watch = NativeStreamNetworkWatch()
+        XCTAssertFalse(watch.observe(satisfied: true, address: "192.168.1.20"), "The first path sets the baseline")
+        XCTAssertFalse(watch.observe(satisfied: false, address: nil))
+        XCTAssertFalse(watch.satisfied)
+        XCTAssertFalse(watch.observe(satisfied: true, address: "192.168.1.20"), "The same network coming back can resume")
+        XCTAssertTrue(watch.observe(satisfied: true, address: "10.0.0.7"), "Another network ends the stream")
+        XCTAssertFalse(watch.observe(satisfied: true, address: nil), "An unknown address is not a change")
+        XCTAssertFalse(watch.observe(satisfied: true, address: "10.0.0.7"))
+    }
+
+    @MainActor
     func testLocalStopIgnoresLateNativeTermination() {
         var events: [NvstSeatTermination] = []
         let coordinator = makeTouchControlsCoordinator(settings: .default, onTermination: { events.append($0) })
@@ -5447,7 +5471,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
     private func makeTouchControlsCoordinator(settings: AppSettings,
         onTermination: @escaping (NvstSeatTermination) -> Void = { _ in },
         onTransportFailure: @escaping () -> Void = {},
-        onPreferencesChange: @escaping (StreamerPreferences) -> Void = { _ in }) -> NativeStreamCoordinator {
+        onPreferencesChange: @escaping (StreamerPreferences) -> Void = { _ in },
+        onRetry: (() -> Void)? = nil) -> NativeStreamCoordinator {
         NativeStreamCoordinator(
             session: Self.makeActiveSession(game: Self.makeGame(title: "Touch controls", controls: []), status: 3),
             settings: settings, membershipTier: "ULTIMATE", sessionHistory: nil,
@@ -5458,7 +5483,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
             onTransportStable: {}, onStreamTermination: onTermination, onTransportFailure: onTransportFailure,
             onSelectedVideoProfileRetry: { _ in }, onRuntimeSample: { _ in },
             onSettingsChange: { _ in }, onBuildBugReportDeck: { BugReportPreflightDeck() },
-            onSubmitBugReport: { _, _ in .failure(BugReportError.invalid("Test")) }, onClose: {}, onRetry: nil)
+            onSubmitBugReport: { _, _ in .failure(BugReportError.invalid("Test")) }, onClose: {}, onRetry: onRetry)
     }
 
     func testSplitTouchpadUsesLandingPointAndClampsAtFullTravel() {

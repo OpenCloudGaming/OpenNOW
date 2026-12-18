@@ -96,6 +96,40 @@ enum NativeStreamTransportPolicy {
     static let allowsTCPCandidates = true
 }
 
+/// Tells a network change that ends the native stream from one it can ride out. The host keeps
+/// sending to the address the stream was opened from, so a new local IPv4 address (another Wi-Fi
+/// network, Wi-Fi to cellular) means nothing more will arrive; a path that only drops and comes
+/// back on the same address can resume.
+struct NativeStreamNetworkWatch {
+    private(set) var satisfied = true
+    private var address: String?
+
+    /// Returns true when the path is usable again on a different address than before.
+    mutating func observe(satisfied: Bool, address: String?) -> Bool {
+        self.satisfied = satisfied
+        guard satisfied, let address else { return false }
+        defer { self.address = address }
+        return self.address.map { $0 != address } ?? false
+    }
+
+    /// The IPv4 address of the interface the path prefers.
+    static func address(for path: NWPath) -> String? {
+        guard let name = path.availableInterfaces.first?.name else { return nil }
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let socketAddress = entry.pointee.ifa_addr, socketAddress.pointee.sa_family == UInt8(AF_INET),
+                  String(cString: entry.pointee.ifa_name) == name else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(socketAddress, socklen_t(socketAddress.pointee.sa_len), &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            return String(cString: host)
+        }
+        return nil
+    }
+}
+
 struct NativeStreamRemoteIceBuffer {
     private var remoteDescriptionReady = false
     private(set) var pending: [RTCIceCandidate] = []
@@ -4075,6 +4109,8 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     private var sessionWarningTracker = StreamSessionWarningTracker()
     private var sessionWarningDismissTask: Task<Void, Never>?
     private var networkMonitorStarted = false
+    private var networkWatch = NativeStreamNetworkWatch()
+    private var reconnectWhenNetworkReturns = false
     private var streamInputMode: NativeStreamInputMode
     private var physicalKeyboardMouseConnected: Bool
     private var pendingInputModePrompt: NativeStreamInputModePrompt?
@@ -4378,9 +4414,32 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             $0.stage = "nvst_failed"
         }
         markMediaTransportDisconnected()
+        // The cloud session outlives a dropped connection: open the stream on it again, as leaving
+        // and rejoining would. `onRetry` is withheld once several reconnects in a row have failed.
+        if onRetry != nil {
+            logger.warning("Reconnecting native stream after: \(reason, privacy: .public)")
+            if latestScenePhase != .active {
+                needsForegroundReconnect = true
+                updateStatus("Reconnecting", detail: "Connection paused while OpenNOW was in the background")
+            } else if networkWatch.satisfied {
+                updateStatus("Reconnecting", detail: "The connection dropped. Your game keeps running.")
+                reconnectNativeStream()
+            } else {
+                reconnectWhenNetworkReturns = true
+                updateStatus("Reconnecting", detail: "Waiting for the network. Your game keeps running.")
+            }
+            return
+        }
         updateStatus("Native NVST failed", detail: reason)
-        retryAvailable = onRetry != nil
+        retryAvailable = false
         onTransportFailure()
+    }
+
+    private func reconnectNativeStream() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.retry()
+        }
     }
 
     private func updateNativeNVSTStats(_ sample: NativeStreamNVSTSample) {
@@ -5097,8 +5156,11 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         networkMonitorStarted = true
         networkMonitor.pathUpdateHandler = { [weak self] path in
             let transport = NativeStreamNetworkTransport(path: path)
+            let satisfied = path.status == .satisfied
+            let address = satisfied ? NativeStreamNetworkWatch.address(for: path) : nil
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped else { return }
+                self.handleNetworkPath(satisfied: satisfied, address: address)
                 var updatedStatus = self.deviceStatus
                 guard updatedStatus.networkTransport != transport else { return }
                 updatedStatus.networkTransport = transport
@@ -5106,6 +5168,19 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             }
         }
         networkMonitor.start(queue: networkMonitorQueue)
+    }
+
+    private func handleNetworkPath(satisfied: Bool, address: String?) {
+        let addressChanged = networkWatch.observe(satisfied: satisfied, address: address)
+        guard satisfied else { return }
+        if reconnectWhenNetworkReturns {
+            reconnectWhenNetworkReturns = false
+            log("Network is back; reconnecting the native stream")
+            reconnectNativeStream()
+        } else if addressChanged {
+            // Waiting for the video to time out would leave a frozen picture for 20 seconds.
+            handleNativeStreamFailure(reason: "The network changed")
+        }
     }
 
     private func stopNetworkMonitoring() {
