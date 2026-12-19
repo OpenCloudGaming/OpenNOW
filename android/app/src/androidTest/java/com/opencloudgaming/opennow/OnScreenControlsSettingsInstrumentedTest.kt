@@ -120,7 +120,11 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("Touch layouts").performClick()
         compose.onNodeWithText("Import layout").performClick()
         compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput(code)
-        compose.onNode(hasText("Import layout") and hasClickAction()).performClick()
+        compose.onNode(hasText("Preview") and hasClickAction()).performClick()
+        compose.waitUntil(5000) { compose.onAllNodesWithTag("preset-preview").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { assertTrue(settings.gameTouchLayouts.isEmpty()) }
+        compose.onNode(hasText("Import") and hasClickAction()).performClick()
+        compose.onNodeWithText("Import anyway").performClick()
         compose.runOnIdle {
             val selected = settings.gameTouchLayouts.getValue(gameKey).selected!!
             assertEquals("Shared HUD", selected.name)
@@ -328,6 +332,20 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("Gamepad buttons").performScrollTo().performClick()
         compose.onNodeWithText("Use this layout").performScrollTo().assertIsEnabled()
         compose.runOnIdle { assertTrue(selections.isEmpty()) }
+    }
+
+    @Test fun aimZoneBehaviourCanBeChangedWithoutSwitchingInputMode() {
+        var saved = AndroidTouchSettings(aimMode = TouchAimMode.LockZone)
+        show(initial = saved, onChange = { saved = it })
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Sticks & motion aiming"))
+        compose.onNodeWithText("Sticks & motion aiming").performClick()
+        compose.onNodeWithText("Aim Zone behaviour").performScrollTo().performClick()
+        compose.onNodeWithText("Swipe").performClick()
+        compose.runOnIdle {
+            assertEquals(AimZoneBehaviour.Swipe, saved.aimZoneBehaviour)
+            assertEquals(TouchAimMode.LockZone, saved.aimMode)
+            assertFalse(saved.keyboardModeEnabled)
+        }
     }
 
     @Test fun browsingGamepadControlsPreservesAnExplicitKeyboardChoice() {

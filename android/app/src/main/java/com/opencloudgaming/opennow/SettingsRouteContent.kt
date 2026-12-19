@@ -17,7 +17,10 @@ import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import kotlin.math.roundToInt
 
-/** Leave a few frames for Android's press ripple before disposing the tapped row. */
+// Android RippleForeground.RIPPLE_ENTER_DURATION. Wait for expansion, not the fade-out.
+private const val SettingsRippleEnterMillis = 225L
+
+/** Keep the tapped row alive through ripple expansion. Key input always navigates immediately. */
 @Composable
 internal fun <T> rememberSettingsSelection(route: Any?, navigate: (T) -> Unit): (T) -> Unit {
     val input = LocalInputModeManager.current
@@ -36,7 +39,7 @@ internal fun <T> rememberSettingsSelection(route: Any?, navigate: (T) -> Unit): 
                         val start = withFrameMillis { it }
                         do {
                             val elapsed = withFrameMillis { it } - start
-                        } while (elapsed < OpenNowMotion.DurationFast / 2)
+                        } while (elapsed < SettingsRippleEnterMillis)
                         currentNavigate(destination)
                     }
                 }

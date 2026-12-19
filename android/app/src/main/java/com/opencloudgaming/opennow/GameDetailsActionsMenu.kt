@@ -6,7 +6,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.SportsEsports
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.AlertDialog
@@ -42,6 +43,7 @@ internal fun GameDetailsActionsMenu(
     removeConfirmationText: String?,
     onRemove: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onChooseLayout: (() -> Unit)? = null,
 ) {
     var expanded by remember(game.id) { mutableStateOf(false) }
     var confirmOpen by remember(game.id, removeLabel) { mutableStateOf(false) }
@@ -50,7 +52,7 @@ internal fun GameDetailsActionsMenu(
     val accent = MaterialTheme.colorScheme.primary
     Box(modifier) {
         if (LocalSpaceUiPresentation.current) {
-            SpaceIconButton(Icons.Filled.MoreVert, label, Modifier.spaceDetailsHeroAction(), size = 52.dp) {
+            SpaceIconButton(Icons.Filled.MoreHoriz, label, Modifier.spaceDetailsHeroAction(), size = 52.dp) {
                 expanded = true
             }
         } else {
@@ -67,10 +69,20 @@ internal fun GameDetailsActionsMenu(
                         else -> Modifier
                     }),
             ) {
-                Icon(Icons.Filled.MoreVert, contentDescription = label, tint = TextPrimary)
+                Icon(Icons.Filled.MoreHoriz, contentDescription = label, tint = TextPrimary)
             }
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (onChooseLayout != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.game_touch_layouts)) },
+                    leadingIcon = { Icon(Icons.Outlined.SportsEsports, contentDescription = null) },
+                    onClick = {
+                        expanded = false
+                        onChooseLayout()
+                    },
+                )
+            }
             if (shortcut != null) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.game_shortcut_add_to_home_screen)) },

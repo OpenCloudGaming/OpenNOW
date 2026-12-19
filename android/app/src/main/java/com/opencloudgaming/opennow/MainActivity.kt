@@ -68,7 +68,9 @@ class MainActivity : ComponentActivity() {
     private var nextExternalMousePointerCaptureRequestMs = 0L
     private var defaultRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     private var phoneStreamOrientationLocked = false
-    private var spaceUiOrientationLocked = false
+    private var appLandscapeLocked = false
+    private var touchEditorOpen = false
+    private var presetFullscreen = false
     private var streamPanelExpanded = false
     private var streamPictureInPictureReady = false
     private var streamPictureInPictureAspectRatio = Rational(16, 9)
@@ -149,7 +151,7 @@ class MainActivity : ComponentActivity() {
                         inStream = state.page == AppPage.Stream,
                     ),
                 )
-                spaceUiOrientationLocked = state.settings.experimentalSpaceUi
+                appLandscapeLocked = state.settings.experimentalSpaceUi || state.settings.forceLandscape
                 applyPhoneStreamOrientationLock(
                     shouldLockPhoneStreamLandscape(state, resources.configuration.smallestScreenWidthDp),
                 )
@@ -257,7 +259,7 @@ class MainActivity : ComponentActivity() {
         } else if (spaceUiSystemBarsHidden) {
             applyStreamSystemBars(active = false)
         }
-        if (phoneStreamOrientationLocked || spaceUiOrientationLocked) {
+        if (phoneStreamOrientationLocked || appLandscapeLocked || touchEditorOpen || presetFullscreen) {
             applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
         }
     }
@@ -677,8 +679,19 @@ class MainActivity : ComponentActivity() {
     private fun applyPhoneStreamOrientationLock(active: Boolean) {
         phoneStreamOrientationLocked = active
         val nextOrientation = openNowRequestedOrientation(defaultRequestedOrientation, active,
-            streamPanelExpanded, spaceUiOrientationLocked, isInMultiWindowMode)
+            streamPanelExpanded, appLandscapeLocked, isInMultiWindowMode, touchEditorOpen || presetFullscreen)
         if (requestedOrientation != nextOrientation) requestedOrientation = nextOrientation
+    }
+
+    internal fun setPresetFullscreen(active: Boolean) {
+        presetFullscreen = active
+        applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
+    }
+
+    internal fun setTouchEditorOpen(open: Boolean) {
+        if (touchEditorOpen == open) return
+        touchEditorOpen = open
+        applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
     }
 
     internal fun setStreamPanelExpanded(expanded: Boolean) {

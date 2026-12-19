@@ -91,6 +91,7 @@ private fun commonFirstInstallSettings(): AppSettings = AppSettings(
         opacity = 0.82f, // 0..1.
         scale = 1f,
         joystickMode = TouchJoystickMode.Dynamic, // Fixed or Dynamic.
+        aimZoneBehaviour = AimZoneBehaviour.Swipe,
         aimMode = TouchAimMode.LockJoystick, // LockJoystick or LockZone.
         joystickDeadZone = DEFAULT_TOUCH_JOYSTICK_DEAD_ZONE, // Fraction, 0..1.
         nativeTouchMode = NativeTouchMode.Auto, // Auto, Off, Always.

@@ -51,6 +51,7 @@ internal fun SpaceGameHub(
     onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)? = null,
     allowHomeShortcut: Boolean = false,
+    onChooseLayout: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     tvProfile: Boolean = false,
 ) {
@@ -137,6 +138,7 @@ internal fun SpaceGameHub(
                                                 onFavorite = { onFavorite(game.id) },
                                                 defaultVariantId = defaultVariantId,
                                                 allowHomeShortcut = allowHomeShortcut,
+                                                onChooseLayout = onChooseLayout,
                                                 removeEnabled = removeEnabled,
                                                 removeLabel = removeLabel,
                                                 removeConfirmationText = removeConfirmationText,

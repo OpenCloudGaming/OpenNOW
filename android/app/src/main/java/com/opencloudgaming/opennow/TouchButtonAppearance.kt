@@ -19,7 +19,8 @@ data class TouchButtonAppearance(
 internal fun TouchButtonAppearance?.aimsOnDrag(defaultEnabled: Boolean): Boolean =
     this?.aimOnDrag ?: defaultEnabled
 
-internal val touchButtonKeys = listOf("A", "B", "X", "Y", "LT", "RT", "LB", "RB", "LS", "RS", "◀", "▶") +
+internal val individualGamepadButtons = listOf("A", "B", "X", "Y", "LT", "RT", "LB", "RB", "LS", "RS", "◀", "▶")
+internal val touchButtonKeys = individualGamepadButtons +
     (1..TOUCH_EXTRA_BUTTON_COUNT).map { "extra$it" }
 internal fun AndroidTouchSettings.touchButtonAppearanceKeys(): List<String> =
     (touchButtonKeys.filterNot { it.startsWith("keyboard_") } + keyboardButtons.map(KeyboardOverlayButton::appearanceKey)).distinct()

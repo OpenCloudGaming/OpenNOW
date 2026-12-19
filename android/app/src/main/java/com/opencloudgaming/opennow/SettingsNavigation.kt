@@ -14,12 +14,16 @@ import androidx.annotation.StringRes
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.DeveloperMode
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Monitor
+import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
@@ -52,9 +56,11 @@ internal enum class SettingsCategory(
     val icon: ImageVector,
 ) {
     General(R.string.settings_category_general, R.string.settings_category_general_summary, Icons.Outlined.Tune),
+    Updates(R.string.settings_category_updates, R.string.settings_category_updates_summary, Icons.Outlined.Download),
     Stream(R.string.settings_category_stream, R.string.settings_category_stream_summary, Icons.Outlined.Monitor),
     Recording(R.string.settings_category_recording, R.string.settings_category_recording_summary, Icons.Outlined.Movie),
     OnScreenControls(R.string.controls_title, R.string.controls_summary, Icons.Outlined.TouchApp),
+    Overlay(R.string.overlay_title, R.string.overlay_summary, Icons.Outlined.Insights),
     Input(R.string.settings_category_input, R.string.settings_category_input_summary, Icons.Outlined.SportsEsports),
     Interface(R.string.settings_category_interface, R.string.settings_category_interface_summary, Icons.Outlined.Palette),
     Account(R.string.settings_category_account, R.string.settings_category_account_summary, Icons.Outlined.Person),
@@ -63,6 +69,8 @@ internal enum class SettingsCategory(
         R.string.settings_category_bug_reports_summary,
         Icons.Outlined.BugReport,
     ),
+    RequestGame(R.string.settings_request_game, R.string.settings_request_game_summary, Icons.Outlined.AddCircleOutline),
+    TestNetwork(R.string.settings_test_network, R.string.settings_test_network_summary, Icons.Outlined.Speed),
     TvPairing(R.string.tv_pair_settings_title, R.string.tv_pair_settings_summary, Icons.Outlined.Tv),
     Advanced(R.string.settings_category_advanced, R.string.settings_category_advanced_summary, Icons.Outlined.Science),
     Changelogs(R.string.changelog_title, R.string.changelog_summary, Icons.Outlined.History),
@@ -78,20 +86,22 @@ internal enum class SettingsCategory(
 
 internal fun settingsCategories(developerOptionsUnlocked: Boolean): List<SettingsCategory> =
     SettingsCategory.entries.filter {
-        it != SettingsCategory.TvPairing &&
+        settingsCategoryParent(it) == null &&
             (it != SettingsCategory.Developer || developerOptionsUnlocked)
     }
 
-internal fun settingsDetailCategories(developerOptionsUnlocked: Boolean): List<SettingsCategory> =
-    SettingsCategory.entries.filter { it != SettingsCategory.Developer || developerOptionsUnlocked }
+internal val gfnSupportCategories = listOf(SettingsCategory.RequestGame, SettingsCategory.TestNetwork)
 
 internal fun settingsCategoryParent(category: SettingsCategory?): SettingsCategory? =
-    if (category == SettingsCategory.TvPairing) SettingsCategory.Account else null
+    when (category) {
+        SettingsCategory.TvPairing -> SettingsCategory.Account
+        SettingsCategory.Updates -> SettingsCategory.General
+        else -> null
+    }
 
 internal fun settingsRouteDepth(category: SettingsCategory?): Int = when (category) {
     null -> 0
-    SettingsCategory.TvPairing -> 2
-    else -> 1
+    else -> if (settingsCategoryParent(category) != null) 2 else 1
 }
 
 @Composable
@@ -145,14 +155,15 @@ private fun SettingsAccountCard(
 
 private val navigationGroups = listOf(
     R.string.settings_group_gameplay to listOf(
-        SettingsCategory.Stream, SettingsCategory.Recording, SettingsCategory.Input, SettingsCategory.OnScreenControls,
+        SettingsCategory.Stream, SettingsCategory.Recording, SettingsCategory.Input, SettingsCategory.OnScreenControls, SettingsCategory.Overlay,
     ),
     R.string.settings_group_app to listOf(
         SettingsCategory.General, SettingsCategory.Interface,
         SettingsCategory.Advanced, SettingsCategory.Developer,
     ),
     R.string.stream_panel_section_support to listOf(
-        SettingsCategory.BugReports, SettingsCategory.Changelogs, SettingsCategory.About,
+        SettingsCategory.BugReports, SettingsCategory.RequestGame, SettingsCategory.TestNetwork,
+        SettingsCategory.Changelogs, SettingsCategory.About,
     ),
 )
 
@@ -161,7 +172,6 @@ internal fun SettingsNavigation(
     state: OpenNowUiState,
     categories: List<SettingsCategory>,
     onSelectCategory: (SettingsCategory) -> Unit,
-    onDismissUpdate: () -> Unit,
     onOpenSearch: () -> Unit,
     rail: Boolean = false,
     active: SettingsCategory? = null,
@@ -200,12 +210,6 @@ internal fun SettingsNavigation(
                 onSelectCategory(SettingsCategory.Account)
             }
             if (!rail) SettingsDonationBanner()
-            AndroidUpdateNoticeRow(
-                update = state.androidUpdate,
-                dismissedKey = state.dismissedAndroidUpdateNoticeKey,
-                onOpenUpdates = { onSelectCategory(SettingsCategory.General) },
-                onDismiss = onDismissUpdate,
-            )
             navigationGroups.forEachIndexed { index, (label, members) ->
                 if (rail) {
                     if (index > 0) HorizontalDivider(color = OpenNowPalette.PanelHairline)
@@ -232,8 +236,19 @@ internal fun SettingsNavigation(
                     }
                 }
             }
+            SettingsVersion(Modifier.align(Alignment.CenterHorizontally))
         }
     }
+}
+
+@Composable
+internal fun SettingsVersion(modifier: Modifier = Modifier) {
+    Text(
+        "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        modifier = modifier.padding(vertical = 6.dp),
+        style = MaterialTheme.typography.bodySmall,
+        color = if (LocalSpaceUiPresentation.current) SpaceMuted else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -245,7 +260,7 @@ private fun SettingsCategoryRow(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    NavigationRow(rail, active, onClick) { highlight ->
+    NavigationRow(rail, active, onClick, grouped = !rail) { highlight ->
         Icon(category.icon, null, tint = if (highlight) colors.primary else colors.onSurface,
             modifier = Modifier.size(if (rail) 19.dp else 22.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -268,6 +283,7 @@ private fun NavigationRow(
     active: Boolean,
     onClick: () -> Unit,
     background: Color = Color.Transparent,
+    grouped: Boolean = false,
     content: @Composable RowScope.(Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -290,7 +306,7 @@ private fun NavigationRow(
                 .fillMaxWidth()
                 .heightIn(min = if (rail) 48.dp else 56.dp)
                 .then(selection)
-                .clip(RoundedCornerShape(radius))
+                .then(if (grouped) Modifier else Modifier.clip(RoundedCornerShape(radius)))
                 .onFocusChanged { focused = it.isFocused }
                 .background(if (highlight) colors.primary.copy(alpha = 0.13f) else background)
                 .clickable(onClick = onClick)

@@ -103,5 +103,5 @@ private fun AppSettings.withGameTouchLayouts(gameKey: String, profile: GameTouch
 
 internal const val MAX_GAME_TOUCH_LAYOUT_NAME_LENGTH = 64
 
-private fun cleanLayoutName(name: String): String =
+internal fun cleanLayoutName(name: String): String =
     name.filterNot(Char::isISOControl).trim().take(MAX_GAME_TOUCH_LAYOUT_NAME_LENGTH)

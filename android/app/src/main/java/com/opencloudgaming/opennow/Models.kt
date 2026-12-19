@@ -90,6 +90,8 @@ enum class UiAccent {
 enum class StreamStatsStyle {
     Compact,
     Detailed,
+    Vertical,
+    Badge,
 }
 
 @Serializable
@@ -333,6 +335,9 @@ enum class TouchJoystickMode {
 }
 
 @Serializable
+enum class AimZoneBehaviour { Continuous, Swipe }
+
+@Serializable
 enum class TouchAimMode {
     LockJoystick,
     LockZone,
@@ -409,7 +414,16 @@ enum class TouchPresetGenre {
 }
 
 @Serializable
-data class TouchOffset(val x: Float = 0f, val y: Float = 0f)
+data class TouchViewport(val width: Float, val height: Float)
+
+@Serializable
+data class TouchOffset(
+    val x: Float = 0f,
+    val y: Float = 0f,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val viewport: TouchViewport? = null,
+)
 
 /** A user-added, independently positioned keyboard or mouse input in the PC-style touch overlay. */
 @Serializable
@@ -477,11 +491,16 @@ data class AndroidTouchSettings(
     val extraButtonScale: Float = 1f,
     val joystickMode: TouchJoystickMode = TouchJoystickMode.Fixed,
     val aimMode: TouchAimMode = TouchAimMode.LockJoystick,
+    // Saved settings and layouts from before the selector used continuous aiming.
+    val aimZoneBehaviour: AimZoneBehaviour = AimZoneBehaviour.Continuous,
     /** Multiplies the visible and interactive Lock Zone footprint without changing its response. */
     val aimZoneScale: Float = 1f,
     /** Multiplies Lock Zone right-stick response without changing the zone footprint. */
     val aimZoneSensitivity: Float = 1f,
     val joystickDeadZone: Float = DEFAULT_TOUCH_JOYSTICK_DEAD_ZONE,
+    val cameraSensitivityX: Float = 1f,
+    val cameraSensitivityY: Float = 1f,
+    val hiddenButtons: Set<String> = emptySet(),
     /** Opt-in motion aiming. Kept off for compatibility and to avoid unexpected camera motion. */
     val gyroscopeEnabled: Boolean = false,
     val gyroscopeSensitivity: Float = 1f,
@@ -691,6 +710,7 @@ data class AppSettings(
     val nerdMode: Boolean = false,
     /** Opt-in experimental console shell. */
     val experimentalSpaceUi: Boolean = false,
+    val forceLandscape: Boolean = false,
     val hideStreamButtons: Boolean = false,
     val showTouchControlsStatusButton: Boolean = false,
     val streamKeyboardClearConfirmationDisabled: Boolean = false,
@@ -703,6 +723,7 @@ data class AppSettings(
     val streamStatsCustomX: Float? = null,
     val streamStatsCustomY: Float? = null,
     val streamStatsMetrics: StreamStatsMetrics = StreamStatsMetrics(),
+    val overlay: OverlayAppearance = OverlayAppearance(),
     val streamStatsBackgroundEnabled: Boolean = true,
     val streamStatsBackgroundOpacity: Float = DEFAULT_STREAM_STATS_BACKGROUND_OPACITY,
     /** Controller rumble when available, with device haptics as the fallback output. */

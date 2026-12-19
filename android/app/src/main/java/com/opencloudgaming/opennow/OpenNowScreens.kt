@@ -100,6 +100,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -250,6 +251,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -773,6 +775,13 @@ private fun OpenNowAppContent(
         physicalControllerConnected = physicalControllerConnected,
         runtimeCodecReport = state.codecReport,
     ) {
+        val controllerLink by viewModel.controllerLink.collectAsStateWithLifecycle()
+        controllerLink?.let { link ->
+            key(link) {
+                ControllerLinkDialog(link, state.settings.touchControlPresets,
+                    viewModel::updateTouchPresets, viewModel::closeControllerLink)
+            }
+        }
         SpaceUiTheme(
             enabled = state.usesSpaceUiTheme,
             physicalControllerConnected = physicalControllerConnected,
@@ -1160,6 +1169,9 @@ private fun MainShell(
         }
 
         Scaffold(
+            modifier = if (state.pendingPrintedWasteGame != null) {
+                Modifier.clearAndSetSemantics {}.focusProperties { canFocus = false }
+            } else Modifier,
             containerColor = Color.Transparent,
             contentWindowInsets = if (streamingActive || tvProfile || (spaceUi && horizontalChrome)) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
             bottomBar = {
@@ -1562,6 +1574,18 @@ private fun MainShell(
                     } else null
                     val allowHomeShortcut = !tvProfile && !state.settings.demoMode && state.authSession != null &&
                         !state.boosteroid.active && !game.isBoosteroidGame
+                    val layoutKey = game.touchLayoutKey()?.takeUnless { tvProfile }
+                    var choosingLayout by remember(game.id) { mutableStateOf(false) }
+                    val chooseLayout: (() -> Unit)? = if (layoutKey == null) null else ({ choosingLayout = true })
+                    if (choosingLayout && layoutKey != null) {
+                        LaunchTouchProfileDialog(
+                            settings = state.settings,
+                            layouts = state.settings.gameTouchLayouts[layoutKey] ?: GameTouchLayouts(),
+                            onSelect = { viewModel.selectGameTouchLayout(layoutKey, it) },
+                            onAdd = { preset -> viewModel.addGameTouchLayout(layoutKey, preset.name, preset.controls) },
+                            onDismiss = { choosingLayout = false },
+                        )
+                    }
                     ControllerModalOverlay(onDismissRequest = viewModel::clearSelectedGame) {
                         // Keep details in the app's window so the activated artwork and destination
                         // banner share coordinates and the first visible frame follows the haptic.
@@ -1581,6 +1605,7 @@ private fun MainShell(
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
                             allowHomeShortcut = allowHomeShortcut,
+                            onChooseLayout = chooseLayout,
                             onDismiss = viewModel::clearSelectedGame,
                         ) else GameDetailsSheet(
                             game = game,
@@ -1599,15 +1624,9 @@ private fun MainShell(
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
                             allowHomeShortcut = allowHomeShortcut,
+                            onChooseLayout = chooseLayout,
                             onDismiss = viewModel::clearSelectedGame,
                         )
-                    }
-                }
-                state.pendingPrintedWasteGame?.let { game ->
-                    ControllerModalDialog(onDismissRequest = viewModel::dismissPrintedWasteSelector) {
-                        AnimatedLaunchOverlay(Modifier.fillMaxSize()) {
-                            PrintedWasteSelector(state, game, viewModel)
-                        }
                     }
                 }
                 state.pendingMembershipNotice?.let { notice ->
@@ -1656,16 +1675,40 @@ private fun MainShell(
                 }
             }
         }
+        // Cover the entire shell, including the bottom bar, in the same window as game details.
+        state.pendingPrintedWasteGame?.let { game ->
+            PrintedWasteSelectorOverlay(onDismissRequest = viewModel::dismissPrintedWasteSelector) {
+                PrintedWasteSelector(state, game, viewModel)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PrintedWasteSelectorOverlay(
+    onDismissRequest: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    // Keep the scrim stationary during entry and part of the activity snapshot in Recents.
+    ControllerModalOverlay(
+        onDismissRequest = onDismissRequest,
+        modifier = Modifier
+            .background(Color.Black.copy(alpha = 0.72f))
+            .clickable(enabled = false) {}
+            .safeDrawingPadding(),
+    ) {
+        AnimatedLaunchOverlay(Modifier.fillMaxSize(), content = content)
     }
 }
 
 @Composable
 private fun ControllerModalOverlay(
     onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     Box(
-        Modifier
+        modifier
             .fillMaxSize()
             .zIndex(10f)
             .onPreviewKeyEvent { event ->

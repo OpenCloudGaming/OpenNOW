@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -17,13 +18,20 @@ import org.snakeyaml.engine.v2.api.Dump
 import org.snakeyaml.engine.v2.api.DumpSettings
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
+import org.snakeyaml.engine.v2.api.lowlevel.Parse
+import org.snakeyaml.engine.v2.events.AliasEvent
+import org.snakeyaml.engine.v2.events.CollectionEndEvent
+import org.snakeyaml.engine.v2.events.CollectionStartEvent
+import org.snakeyaml.engine.v2.events.NodeEvent
+import org.snakeyaml.engine.v2.events.ScalarEvent
 import org.snakeyaml.engine.v2.common.FlowStyle
 import org.snakeyaml.engine.v2.schema.JsonSchema
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import okio.ByteString.Companion.decodeBase64
 
 internal const val MAX_TOUCH_PRESETS = 40
-internal const val MAX_TOUCH_PRESET_CODE = 65536
+internal const val MAX_TOUCH_PRESET_CODE = 384 * 1024
 
 @Serializable
 data class TouchControlPreset(
@@ -36,26 +44,24 @@ data class TouchControlPreset(
 
 @Serializable
 private data class SharedTouchPreset(
-    val format: String = "opennow-touch",
-    val version: Int = 1,
+    @Required val format: String = "opennow-touch",
+    @Required val version: Int = 1,
     val name: String,
     val genre: TouchPresetGenre = TouchPresetGenre.Custom,
     val description: String = "",
     val controls: AndroidTouchSettings,
 )
 
-private val touchPresetJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-private val touchPresetYamlLoader = Load(
-    LoadSettings.builder()
+private val touchPresetJson = Json { encodeDefaults = true }
+private val presetLoadSettings = LoadSettings.builder()
         .setLabel("OpenNOW touch preset")
         .setSchema(JsonSchema())
         .setAllowDuplicateKeys(false)
         .setAllowRecursiveKeys(false)
         .setAllowNonScalarKeys(false)
-        .setMaxAliasesForCollections(16)
+        .setMaxAliasesForCollections(0)
         .setCodePointLimit(MAX_TOUCH_PRESET_CODE)
-        .build(),
-)
+        .build()
 private val touchPresetYamlDumper = Dump(
     DumpSettings.builder()
         .setSchema(JsonSchema())
@@ -116,22 +122,75 @@ internal fun exportTouchPresetJson(preset: TouchControlPreset): String = touchPr
     ),
 )
 
-internal fun importTouchPreset(code: String): TouchControlPreset? {
-    if (code.length > MAX_TOUCH_PRESET_CODE) return null
-    return runCatching {
-        val trimmed = code.trim()
-        val shared = if (trimmed.startsWith("{")) {
-            touchPresetJson.decodeFromString<SharedTouchPreset>(trimmed)
-        } else {
-            val value = touchPresetYamlLoader.loadFromString(trimmed)
-            touchPresetJson.decodeFromJsonElement<SharedTouchPreset>(value.toJsonElement())
+private val unsafePresetText = Regex("[\\p{Cc}\\u061c\\u200b\\u200e\\u200f\\ufeff\\u202a-\\u202e\\u2066-\\u2069]")
+internal fun String.isSafePresetText(limit: Int): Boolean = length <= limit && !unsafePresetText.containsMatchIn(this)
+
+// Inspect the event stream before constructing objects. Both JSON and exported YAML are
+// plain data trees. Neither format needs tags, aliases, anchors or recursive references.
+private fun readPresetDocument(text: String): SharedTouchPreset {
+    var depth = 0
+    var count = 0
+    for (event in Parse(presetLoadSettings).parseString(text)) {
+        require(++count <= 24_000)
+        if (event is NodeEvent) require(!event.anchor.isPresent)
+        when (event) {
+            is AliasEvent -> error("Aliases are not supported")
+            is CollectionStartEvent -> require(!event.tag.isPresent && ++depth <= 12)
+            is CollectionEndEvent -> depth--
+            is ScalarEvent -> require(!event.tag.isPresent && event.value.length <= MAX_ENCODED_ICON_LENGTH)
+            else -> Unit
         }
+    }
+    val value = Load(presetLoadSettings).loadFromString(text)
+    return touchPresetJson.decodeFromJsonElement<SharedTouchPreset>(value.toJsonElement())
+}
+
+internal fun importTouchPreset(code: String): TouchControlPreset? = parsePreset(code, community = false)
+
+// Run on a worker before exposing local files or pasted layouts to the preview.
+internal fun importLocalPreset(code: String): TouchControlPreset? {
+    val preset = importTouchPreset(code) ?: return null
+    for (appearance in preset.controls.buttonAppearances.values) {
+        val image = appearance.customIcon ?: continue
+        val bitmap = runCatching { decodeTouchButtonImage(image) }.getOrNull() ?: return null
+        bitmap.recycle()
+    }
+    return preset
+}
+
+internal fun importCommunityPreset(code: String): TouchControlPreset? = parsePreset(code, community = true)
+
+private fun parsePreset(code: String, community: Boolean): TouchControlPreset? {
+    if (code.length > (if (community) 65536 else MAX_TOUCH_PRESET_CODE)) return null
+    return runCatching {
+        val shared = readPresetDocument(code.trim())
         require(shared.format == "opennow-touch" && shared.version == 1)
-        val customKeyboardButtons = normalizeKeyboardOverlayButtons(shared.controls.keyboardButtons)
-        require(shared.controls.offsets.size <= 100 + customKeyboardButtons.size * 2)
-        require(shared.controls.buttonAppearances.size <= touchButtonKeys.size + customKeyboardButtons.size)
-        newTouchPreset(shared.name, shared.controls, shared.genre, shared.description)
-            .also { require(it.name.isNotBlank()) }
+        require(shared.name.isNotBlank() && shared.name.isSafePresetText(64) && shared.description.isSafePresetText(240))
+        val controls = shared.controls
+        val buttons = normalizeKeyboardOverlayButtons(controls.keyboardButtons)
+        require(buttons.size == controls.keyboardButtons.size)
+        require(controls.hiddenButtons.all { it in individualGamepadButtons })
+        require(controls.extraButtonActions.size <= TOUCH_EXTRA_BUTTON_COUNT)
+        require(controls.extraButtonCombos.all { (key, combo) ->
+            (0 until TOUCH_EXTRA_BUTTON_COUNT).any { key == extraButtonComboKey(it) } &&
+                combo.actions.size <= MAX_TOUCH_EXTRA_BUTTON_COMBO_ACTIONS
+        })
+        require(controls.offsets.size <= 100 + buttons.size * 2)
+        require(controls.offsets.all { (key, offset) ->
+            key.isSafePresetText(128) && offset.x in -100000f..100000f && offset.y in -100000f..100000f &&
+                (offset.viewport == null || (offset.viewport.width in 1f..10000f && offset.viewport.height in 1f..10000f))
+        })
+        val allowedKeys = controls.touchButtonAppearanceKeys().toSet()
+        require(controls.buttonAppearances.keys.all { it in allowedKeys })
+        for (appearance in controls.buttonAppearances.values) {
+            require(appearance.label.isSafePresetText(TOUCH_BUTTON_LABEL_LIMIT))
+            require(appearance.icon == null || TouchButtonIcon.entries.any { it.name == appearance.icon })
+            appearance.customIcon?.let { image ->
+                require(!community && image.normalizedTouchButtonImage() != null)
+                require(image.decodeBase64()?.base64() == image)
+            }
+        }
+        newTouchPreset(shared.name, controls, shared.genre, shared.description)
     }.getOrNull()
 }
 
@@ -307,7 +366,51 @@ internal fun builtinTouchPresets(): List<TouchControlPreset> {
 internal enum class TouchTheme(val titleRes: Int, val style: TouchControllerStyle, val tint: ControllerThemeRgb) {
     Aurora(R.string.touch_theme_aurora, TouchControllerStyle.Neon, ControllerThemeRgb(72, 235, 197)),
     Midnight(R.string.touch_theme_midnight, TouchControllerStyle.Frost, ControllerThemeRgb(128, 157, 255)),
+    Contrast(R.string.controls_contrast, TouchControllerStyle.Contrast, ControllerThemeRgb(255, 255, 255)),
     Rose(R.string.touch_theme_rose, TouchControllerStyle.Arcade, ControllerThemeRgb(255, 142, 196));
 
     fun apply(touch: AndroidTouchSettings): AndroidTouchSettings = touch.copy(touchControllerStyle = style, touchSkinTint = tint)
+}
+
+/** Backfill old shared positions once. Newly edited positions already know their viewport. */
+internal fun TouchControlPreset.withSourceViewport(window: TouchViewport): TouchControlPreset {
+    val defaults = AndroidTouchSettings().offsets
+    val long = maxOf(window.width, window.height)
+    val short = minOf(window.width, window.height)
+    val positions = controls.offsets.mapValues { (key, offset) ->
+        if (offset.viewport != null || defaults[key] == offset) return@mapValues offset
+        val landscape = key.endsWith("_landscape")
+        val width = (if (landscape) long else short) - 2 * controls.edgePaddingDp
+        val height = (if (landscape) short else long) - 10f - controls.bottomPaddingDp
+        if (width > 0f && height > 0f) offset.copy(viewport = TouchViewport(width, height)) else offset
+    }
+    return copy(controls = controls.copy(offsets = positions))
+}
+
+/** Thumb layouts pull the triggers down and in. Claw layouts move each index pair to the upper edge. */
+internal fun clawControls(fingers: Int): AndroidTouchSettings {
+    require(fingers in 2..4)
+    val base = AndroidTouchSettings(
+        scale = .85f,
+        buttonScale = 1f,
+        hiddenButtons = setOf("LS", "RS"),
+        extraButtonActions = List(TOUCH_EXTRA_BUTTON_COUNT) { TouchExtraButtonAction.None },
+    )
+    val offsets = base.offsets.toMutableMap()
+    // Leave room for the face buttons' 48 dp minimum hit targets next to the right stick.
+    for (key in listOf("lstick", "dpad", "face")) offsets["${key}_landscape"] = TouchOffset()
+    offsets["rstick_landscape"] = TouchOffset(-52f, 0f)
+    fun shoulders(side: String, direction: Float, index: Boolean) {
+        val inset = if (index) 8f else 74f
+        val drop = if (index) -34f else 42f
+        offsets["${side}t_landscape"] = TouchOffset(direction * inset, drop)
+        offsets["${side}b_landscape"] = TouchOffset(direction * (inset + 74f), drop - 54f)
+        val portrait = TouchViewport(360f, 760f)
+        val y = if (index) 0f else 360f
+        offsets["${side}t_portrait"] = TouchOffset(-direction * 24f, y, portrait)
+        offsets["${side}b_portrait"] = TouchOffset(direction * 50f, y - 54f, portrait)
+    }
+    shoulders("l", 1f, fingers >= 3)
+    shoulders("r", -1f, fingers == 4)
+    return base.copy(offsets = offsets)
 }

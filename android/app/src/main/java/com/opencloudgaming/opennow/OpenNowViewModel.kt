@@ -68,7 +68,7 @@ enum class AppPage {
 enum class SettingsRouteTarget {
     BugReports,
     Account,
-    General,
+    Updates,
     Stream,
     Interface,
 }
@@ -1897,7 +1897,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 page = AppPage.Settings,
                 selectedGame = null,
-                settingsRouteTarget = SettingsRouteTarget.General,
+                settingsRouteTarget = SettingsRouteTarget.Updates,
             )
         }
     }
@@ -2688,6 +2688,17 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         androidUpdateJob?.cancel()
         androidUpdateJob = null
         appUpdater.markCheckDeferredForStreaming()
+    }
+
+    internal suspend fun testNetwork(
+        includeSpeed: Boolean,
+        onStep: (NetworkTestStep) -> Unit,
+    ): NetworkTestResult {
+        val current = state.value
+        val session = current.authSession
+        val provider = session?.provider ?: current.selectedProvider
+        val token = session?.tokens?.let { it.idToken ?: it.accessToken }
+        return testGfnNetwork(getApplication(), provider, token, serverInfoRepository, includeSpeed, onStep)
     }
 
     fun refreshSettings() {
@@ -4661,9 +4672,23 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         play(game, skipStoreChoice = true)
     }
 
+    private val _controllerLink = MutableStateFlow<ControllerLink?>(null)
+    internal val controllerLink = _controllerLink.asStateFlow()
+
+    internal fun closeControllerLink() {
+        _controllerLink.value = null
+    }
+
     fun handleExternalLaunchIntent(intent: Intent?) {
         if (intent == null) return
         val uri = intent.data
+        if (uri?.scheme == "opennow" && uri.host == "controller") {
+            // This namespace never falls through to game launching, even for a malformed id.
+            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+                _controllerLink.value = controllerLinkFrom(uri)
+            }
+            return
+        }
         if (localTvConnector.isPairUri(uri)) {
             if (state.value.androidTvProfile) {
                 _state.update { it.copy(error = "Pairing links must be opened on the Android phone") }

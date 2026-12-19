@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">Очистите поиск или фильтры, чтобы показать больше игр.</string>
     <string name="store_jump_back_in">Вернуться в игру</string>
     <string name="store_coming_next">Скоро</string>
+    <string name="store_no_internet">Нет подключения к интернету. Включите Wi-Fi и мобильные данные.</string>
     <string name="store_coming_next_subtitle">Новинки GeForce NOW</string>
     <string name="store_continue_playing">Продолжить игру</string>
     <string name="store_in_queue">В очереди</string>

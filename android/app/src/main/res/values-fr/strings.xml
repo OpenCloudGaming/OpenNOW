@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">Effacez la recherche ou les filtres pour afficher plus de jeux.</string>
     <string name="store_jump_back_in">Reprendre</string>
     <string name="store_coming_next">Prochainement</string>
+    <string name="store_no_internet">Pas de connexion Internet. Veuillez activer le Wi-Fi et les données mobiles.</string>
     <string name="store_coming_next_subtitle">Nouveautés de GeForce NOW</string>
     <string name="store_continue_playing">Continuer à jouer</string>
     <string name="store_in_queue">Dans la file d’attente</string>

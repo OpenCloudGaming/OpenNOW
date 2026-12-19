@@ -110,6 +110,7 @@ internal fun AppSettings.clearingLocalAppShelf(): AppSettings = copy(localAppPac
 internal fun AppSettings.resettingInterface(): AppSettings {
     val defaults = AppSettings()
     return copy(
+        forceLandscape = defaults.forceLandscape,
         uiAccent = defaults.uiAccent,
         dynamicColor = defaults.dynamicColor,
         expressiveUi = defaults.expressiveUi,

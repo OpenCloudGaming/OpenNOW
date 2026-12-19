@@ -35,6 +35,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.opencloudgaming.opennow.ui.controls.ControlActionRow
 import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
+import com.opencloudgaming.opennow.ui.controls.ControlSection
 import com.opencloudgaming.opennow.ui.controls.LocalControlRowStyle
 import com.opencloudgaming.opennow.ui.controls.LocalControlSectionStyle
 import com.opencloudgaming.opennow.ui.controls.controlRowStyle
@@ -275,8 +277,10 @@ internal fun SettingsScreen(
         gamingHandheld = gamingHandheld,
     )
     val showSearch = searchRequested || searchQuery.isNotBlank()
-    val categories = remember(state.settings.developerOptionsUnlocked) {
-        settingsCategories(state.settings.developerOptionsUnlocked)
+    val categories = remember(state.settings.developerOptionsUnlocked, state.boosteroid.active) {
+        settingsCategories(state.settings.developerOptionsUnlocked).filterNot {
+            state.boosteroid.active && it in gfnSupportCategories
+        }
     }
     val reduceMotion = LocalReduceMotion.current
     val platformBringIntoViewSpec = LocalBringIntoViewSpec.current
@@ -320,7 +324,7 @@ internal fun SettingsScreen(
     }
     LaunchedEffect(categories) {
         if (selectedCategory != null &&
-            selectedCategory !in settingsDetailCategories(state.settings.developerOptionsUnlocked)
+            (settingsCategoryParent(selectedCategory) ?: selectedCategory) !in categories
         ) {
             selectedCategory = null
         }
@@ -330,7 +334,7 @@ internal fun SettingsScreen(
         val routeCategory = when (routeTarget) {
             SettingsRouteTarget.BugReports -> SettingsCategory.BugReports
             SettingsRouteTarget.Account -> SettingsCategory.Account
-            SettingsRouteTarget.General -> SettingsCategory.General
+            SettingsRouteTarget.Updates -> SettingsCategory.Updates
             SettingsRouteTarget.Stream -> SettingsCategory.Stream
             SettingsRouteTarget.Interface -> SettingsCategory.Interface
         }
@@ -349,7 +353,7 @@ internal fun SettingsScreen(
     }
     LaunchedEffect(selectedCategory, split, showSearch) {
         onDetailRouteChange(showSearch || (selectedCategory != null &&
-            (!split || selectedCategory == SettingsCategory.TvPairing || selectedCategory == SettingsCategory.OnScreenControls)))
+            (!split || settingsCategoryParent(selectedCategory) != null || selectedCategory == SettingsCategory.OnScreenControls)))
     }
     LaunchedEffect(selectedCategory, controllerNavigationEnabled) {
         val detailOpen = selectedCategory != null
@@ -421,7 +425,7 @@ internal fun SettingsScreen(
                 if (split) {
                     Box(Modifier.width(railWidth)) {
                         SettingsNavigation(
-                            state, categories, selectCategory, viewModel::dismissAndroidUpdateNotice, onOpenSearch,
+                            state, categories, selectCategory, onOpenSearch,
                             rail = true,
                             active = if (searchQuery.isBlank()) settingsCategoryParent(displayedCategory) ?: displayedCategory else null,
                         )
@@ -540,13 +544,10 @@ private fun SpaceSettingsLayout(
     val sections = categories.map { category ->
         SpaceSettingsSection(category.name, stringResource(category.titleRes), stringResource(category.summaryRes), category.icon)
     }
-    SpaceSettingsFrame(sections, selectedCategory.name,
+    SpaceSettingsFrame(sections, (settingsCategoryParent(selectedCategory) ?: selectedCategory).name,
         onSelect = { id -> onSelectCategory(SettingsCategory.valueOf(id)) }) {
         Column(Modifier.fillMaxWidth().focusRequester(detailFocusRequester).focusGroup(),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (selectedCategory == SettingsCategory.General) {
-                SettingsDonationBanner()
-            }
             SettingsContent(state, viewModel, searchQuery = "", selectedCategory = selectedCategory,
                 onSelectCategory = onSelectCategory, showSessionProxyWarning = showSessionProxyWarning)
         }
@@ -583,7 +584,7 @@ private fun SettingsBody(
         }
         selectedCategory == null -> {
             SettingsNavigation(
-                state, categories, onSelectCategory, viewModel::dismissAndroidUpdateNotice, onOpenSearch,
+                state, categories, onSelectCategory, onOpenSearch,
                 tvProfile = tvProfile,
             )
         }
@@ -601,7 +602,6 @@ private fun SettingsBody(
                             modifier = Modifier.padding(top = 4.dp),
                         )
                     }
-                    if (selectedCategory == SettingsCategory.General) SettingsDonationBanner()
                 } else {
                     SettingsDetailHeader(
                         title = if (selectedCategory == SettingsCategory.BugReports) "" else stringResource(selectedCategory.titleRes),
@@ -640,6 +640,20 @@ private fun SettingsContent(
     onSelectCategory: (SettingsCategory) -> Unit,
     showSessionProxyWarning: () -> Unit,
 ) {
+    if (selectedCategory in gfnSupportCategories && !state.boosteroid.active) {
+        if (selectedCategory == SettingsCategory.RequestGame) {
+            RequestGamePanel()
+        } else {
+            key(state.authSession?.user?.userId, state.authSession?.provider ?: state.selectedProvider) {
+                NetworkTestPanel(
+                    stream = state.settings.stream,
+                    onOpenStream = { onSelectCategory(SettingsCategory.Stream) },
+                    test = viewModel::testNetwork,
+                )
+            }
+        }
+        return
+    }
     val settings = state.settings
     val context = LocalContext.current
     val changelogs by produceState(emptyList<ChangelogEntry>(), context) {
@@ -752,14 +766,28 @@ private fun SettingsContent(
             }
         }
     }
-    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, "App updates", "update", "updates", "disable update checking", "checking", "check", "download", "install", "apk") {
-                if (state.androidUpdate.apkUpdatesAllowed) {
-                    SettingSwitch(stringResource(R.string.settings_disable_update_checking), !settings.autoCheckForUpdates) { disabled ->
-                        viewModel.updateSettings(settings.copy(autoCheckForUpdates = !disabled))
-                    }
-                }
-                AndroidUpdatePanel(state = state, viewModel = viewModel)
+    val updates = SettingsCategory.Updates
+    if (selectedCategory == SettingsCategory.General && searchQuery.isBlank()) {
+        SettingsDonationBanner()
+        ControlSection("") {
+            ControlNavigationRow(
+                label = stringResource(updates.titleRes),
+                leadingIcon = updates.icon,
+                value = if (state.androidUpdate.visibleNoticeKey(state.dismissedAndroidUpdateNoticeKey) != null)
+                    updateStatusTitle(state.androidUpdate) else null,
+                onClick = { onSelectCategory(updates) },
+            )
+        }
+    }
+    CategorySettingsSection(selectedCategory, updates, searchQuery, stringResource(updates.titleRes),
+        "update", "updates", "disable update checking", "checking", "check", "download", "install", "apk") {
+        if (state.androidUpdate.apkUpdatesAllowed) {
+            SettingSwitch(stringResource(R.string.settings_disable_update_checking), !settings.autoCheckForUpdates) { disabled ->
+                viewModel.updateSettings(settings.copy(autoCheckForUpdates = !disabled))
             }
+        }
+        AndroidUpdatePanel(state = state, viewModel = viewModel)
+    }
     val gameLanguageLabel = stringResource(R.string.settings_game_language)
     CategorySettingsSection(
         selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_language),
@@ -1512,11 +1540,16 @@ private fun SettingsContent(
                     }
                 }
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_appearance), "interface", "ui", "appearance", "space", "experimental", "console", "controller", "landscape", "dynamic color", "system colors", "accent", "expressive", "border", "effects", "bonanza", "cinema", "catalog", "background", "navigation", "sidebar", "opacity", "transparency", "wallpaper", "image", "custom", "tv", "safe area", "screen padding", "overscan", "useless mascot", "screensaver", "inactivity") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_appearance), "interface", "ui", "appearance", "space", "experimental", "console", "controller", "force landscape", "orientation", "rotation", "dynamic color", "system colors", "accent", "expressive", "border", "effects", "bonanza", "cinema", "catalog", "background", "navigation", "sidebar", "opacity", "transparency", "wallpaper", "image", "custom", "tv", "safe area", "screen padding", "overscan", "useless mascot", "screensaver", "inactivity") {
                 SpaceUiSettingsToggle(
                     checked = settings.experimentalSpaceUi,
                     onCheckedChange = viewModel::setSpaceUiEnabled,
                 )
+                SettingSwitch(
+                    label = stringResource(R.string.settings_force_landscape),
+                    description = stringResource(R.string.settings_force_landscape_desc),
+                    checked = settings.forceLandscape,
+                ) { viewModel.updateSettings(settings.copy(forceLandscape = it)) }
                 if (!state.canCustomizeAppearance && state.adPolicy?.personalization == true) {
                     AppearanceUnlockOffer(
                         onEarned = viewModel::unlockAppearanceCustomization,
@@ -1687,42 +1720,16 @@ private fun SettingsContent(
                 }
                 SettingSwitch(stringResource(R.string.settings_hide_server_selector), settings.hideServerSelector) { viewModel.updateSettings(settings.copy(hideServerSelector = it)) }
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_status_bar), "interface", "stats", "status bar", "position", "fps", "ping", "bitrate", "keyboard", "button", "background", "opacity", "transparent") {
-                SettingSwitch(stringResource(R.string.settings_show_stats), settings.showStatsOnLaunch) { viewModel.updateSettings(settings.copy(showStatsOnLaunch = it)) }
-                SettingSwitch(
-                    label = stringResource(R.string.settings_stream_keyboard_button),
-                    checked = !settings.hideStreamButtons,
-                ) { enabled ->
-                    viewModel.updateSettings(settings.copy(hideStreamButtons = !enabled))
-                }
-                SettingSwitch(
-                    label = stringResource(StreamStatusItem.TouchControls.labelRes),
-                    checked = StreamStatusItem.TouchControls.enabledIn(settings),
-                ) { enabled ->
-                    viewModel.updateSettings(StreamStatusItem.TouchControls.setEnabled(settings, enabled))
-                }
-                ChoiceRow("Status bar appearance", StreamStatsStyle.entries.map { it.label }, settings.streamStatsStyle.label) { label ->
-                    StreamStatsStyle.entries.firstOrNull { it.label == label }?.let { style ->
-                        viewModel.updateSettings(settings.copy(streamStatsStyle = style))
-                    }
-                }
-                SettingSwitch(stringResource(R.string.stream_statusbar_background), settings.streamStatsBackgroundEnabled) { enabled ->
-                    viewModel.updateSettings(settings.copy(streamStatsBackgroundEnabled = enabled))
-                }
-                if (settings.streamStatsBackgroundEnabled) {
-                    NumberSlider(
-                        stringResource(R.string.stream_statusbar_background_opacity),
-                        settings.streamStatsBackgroundOpacity,
-                        0f, 1f, 0.01f,
-                    ) { opacity -> viewModel.updateSettings(settings.copy(streamStatsBackgroundOpacity = opacity)) }
-                }
-                ChoiceRow(stringResource(R.string.settings_stats_position), StreamStatsPosition.entries.map { it.label },
-                    if (settings.streamStatsCustomX != null) stringResource(R.string.stream_statusbar_custom_position) else settings.streamStatsPosition.label) { label ->
-                    StreamStatsPosition.entries.firstOrNull { it.label == label }?.let { position ->
-                        viewModel.updateSettings(settings.copy(streamStatsPosition = position, streamStatsCustomX = null, streamStatsCustomY = null))
-                    }
-                }
-            }
+    if (selectedCategory == SettingsCategory.Interface && searchQuery.isBlank()) ControlSection("") {
+        ControlNavigationRow(
+            label = stringResource(R.string.overlay_title),
+            leadingIcon = SettingsCategory.Overlay.icon,
+            onClick = { onSelectCategory(SettingsCategory.Overlay) },
+        )
+    }
+    if (selectedCategory == SettingsCategory.Overlay || searchQuery.isNotBlank()) {
+        OverlaySettings(settings, searchQuery, viewModel::updateSettings)
+    }
     CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_sounds_sessions), "interface", "controller", "sounds", "button", "tone", "session counter", "session report", "quality summary", "intro", "music", "queue") {
                 SettingSwitch(
                     label = stringResource(R.string.settings_button_press_tones),
@@ -1779,6 +1786,15 @@ private fun SettingsContent(
                     searchMode = searchQuery.isNotBlank(),
                 )
             }
+    if (searchQuery.isNotBlank() && !boosteroidActive) {
+        for (category in gfnSupportCategories) {
+            val title = stringResource(category.titleRes)
+            val keywords = if (category == SettingsCategory.TestNetwork) "ping latency wifi region" else "games catalog NVIDIA"
+            SearchableSettingsSection(searchQuery, "", title, stringResource(category.summaryRes), "support", keywords) {
+                ControlNavigationRow(title, onClick = { onSelectCategory(category) }, leadingIcon = category.icon)
+            }
+        }
+    }
     CategorySettingsSection(selectedCategory, SettingsCategory.BugReports, searchQuery, if (selectedCategory == SettingsCategory.BugReports && searchQuery.isBlank()) "" else stringResource(R.string.settings_category_bug_reports), "bug", "report", "issue", "status", "reply", "comment", "support", "published", "vote", "logs") {
                 BugReportsSettings(
                     publishedState = state.publishedBugs,
@@ -1810,13 +1826,6 @@ private fun SettingsContent(
                 )
             }
     CategorySettingsSection(selectedCategory, SettingsCategory.Advanced, searchQuery, stringResource(R.string.settings_experimental_streaming), "experimental", "stream", "network", "dynamic", "adjustment", "nvst", "l4s", "session", "launch", "failure", "battery", "optimization", "background", "allow", "run", "slide", "direct click", "double tap", "finger", "mouse", "touch") {
-                if (!LocalSpaceUiPresentation.current) {
-                    Text(
-                        stringResource(R.string.settings_experimental_streaming_warning),
-                        color = SettingsTextMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
                 SettingSwitch(
                     label = stringResource(R.string.stream_slide_direct_click_experimental),
                     checked = settings.androidTouch.experimentalSlideDirectClick,

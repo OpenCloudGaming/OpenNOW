@@ -24,6 +24,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -220,6 +224,13 @@ internal fun GameTouchLayoutPicker(
 private fun ImportGameTouchLayoutDialog(onDismiss: () -> Unit, onImport: (TouchControlPreset) -> Unit) {
     var code by remember { mutableStateOf("") }
     var invalid by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<TouchControlPreset?>(null) }
+    var parsing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    pending?.let { preset ->
+        PresetImportPreview(preset, { pending = null }) { onImport(preset) }
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.game_touch_layout_import)) },
@@ -228,6 +239,7 @@ private fun ImportGameTouchLayoutDialog(onDismiss: () -> Unit, onImport: (TouchC
                 Text(stringResource(R.string.game_touch_layout_import_hint))
                 OutlinedTextField(
                     value = code,
+                    enabled = !parsing,
                     onValueChange = { code = it.take(MAX_TOUCH_PRESET_CODE + 1); invalid = false },
                     label = { Text(stringResource(R.string.touch_preset_code)) },
                     isError = invalid,
@@ -238,10 +250,15 @@ private fun ImportGameTouchLayoutDialog(onDismiss: () -> Unit, onImport: (TouchC
             }
         },
         confirmButton = {
-            TextButton(enabled = code.isNotBlank(), onClick = {
-                val preset = importTouchPreset(code)
-                if (preset != null) onImport(preset) else invalid = true
-            }) { Text(stringResource(R.string.game_touch_layout_import)) }
+            TextButton(enabled = !parsing && code.isNotBlank(), onClick = {
+                val input = code
+                parsing = true
+                scope.launch {
+                    pending = withContext(Dispatchers.Default) { importLocalPreset(input) }
+                    invalid = pending == null
+                    parsing = false
+                }
+            }) { Text(stringResource(R.string.touch_preset_preview)) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
@@ -261,4 +278,64 @@ private fun GameTouchLayoutOption(name: String, selected: Boolean, onSelect: () 
         RadioButton(selected = selected, onClick = null)
         Text(name, modifier = Modifier.padding(start = 12.dp))
     }
+}
+
+/** Selecting a saved preset takes a per-game snapshot, independent of later global edits. */
+@Composable
+internal fun LaunchTouchProfileDialog(
+    settings: AppSettings,
+    layouts: GameTouchLayouts,
+    onSelect: (String?) -> Unit,
+    onAdd: (TouchControlPreset) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val templates = clawPresets()
+    fun choose(preset: TouchControlPreset) {
+        val controls = preset.controls.normalizedTouchControls()
+        val name = cleanLayoutName(preset.name)
+        val existing = layouts.layouts.firstOrNull { it.name == name && it.controls == controls }
+        if (existing == null) onAdd(preset) else onSelect(existing.id)
+        onDismiss()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.game_touch_layouts)) },
+        text = {
+            LazyColumn(Modifier.selectableGroup()) {
+                item {
+                    GameTouchLayoutOption(stringResource(R.string.game_touch_layout_default), layouts.selected == null) {
+                        onSelect(null)
+                        onDismiss()
+                    }
+                }
+                items(layouts.layouts) { layout ->
+                    GameTouchLayoutOption(layout.name, layouts.selectedId == layout.id) {
+                        onSelect(layout.id)
+                        onDismiss()
+                    }
+                }
+                if (settings.touchControlPresets.isNotEmpty()) {
+                    item { ProfileHeading(stringResource(R.string.controls_saved)) }
+                    items(settings.touchControlPresets) { preset ->
+                        GameTouchLayoutOption(preset.name, false) { choose(preset) }
+                    }
+                }
+                item { ProfileHeading(stringResource(R.string.controls_templates)) }
+                items(templates) { preset ->
+                    GameTouchLayoutOption(preset.name, false) {
+                        choose(preset.copy(controls = settings.androidTouch.applyingGamepadStarter(preset)))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
+}
+
+@Composable
+private fun ProfileHeading(label: String) {
+    Text(label, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary)
 }

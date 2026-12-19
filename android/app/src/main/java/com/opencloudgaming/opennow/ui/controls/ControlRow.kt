@@ -33,7 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.layout
@@ -47,8 +46,10 @@ import com.opencloudgaming.opennow.rememberSpaceInteraction
 import com.opencloudgaming.opennow.spaceAnimatedSurface
 import com.opencloudgaming.opennow.focusMoveHaptics
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -94,9 +95,9 @@ data class ControlRowStyle(
     val focusable: Boolean,
     /** Whether the focus ring is drawn. Same value as [focusable] today, kept separate so it can diverge. */
     val showFocusRing: Boolean,
-    val dividerOffset: Dp? = null,
+    val groupInset: Dp? = null,
 ) {
-    val grouped: Boolean get() = dividerOffset != null
+    val grouped: Boolean get() = groupInset != null
 
     companion object {
         /** Settings screen: opaque card-like rows, focus signalled by the ring alone. */
@@ -186,16 +187,16 @@ internal fun ControlRow(
     val hovered by hoverInteraction.collectIsHoveredAsState()
     val showFocus = style.showFocusRing && focused
     val bonanzaActive = LocalAbsoluteCinemaEverywhere.current
+    val indent = style.indentStep * indentLevel
     Box(
         modifier
             .fillMaxWidth()
             .groupedRow(style)
-            .padding(start = style.indentStep * indentLevel),
+            .padding(start = if (style.grouped) 0.dp else indent),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
                 .then(motion?.modifier ?: Modifier)
                 .hoverable(hoverInteraction, enabled = enabled)
                 .onFocusChanged { focused = style.focusable && (it.isFocused || it.hasFocus) }
@@ -218,6 +219,9 @@ internal fun ControlRow(
                     }
                 }
                 .then(if (onClick == null) Modifier.focusable(enabled = style.focusable) else Modifier)
+                .padding(vertical = style.groupInset ?: 0.dp)
+                .heightIn(min = 48.dp)
+                .padding(start = if (style.grouped) indent else 0.dp)
                 .padding(horizontal = style.horizontalPadding, vertical = style.verticalPadding),
             verticalAlignment = verticalAlignment,
             content = content,
@@ -248,6 +252,7 @@ internal fun Modifier.controlRowSurface(style: ControlRowStyle, showFocus: Boole
 @Composable
 internal fun Modifier.controlRowContainer(style: ControlRowStyle, showFocus: Boolean,
     emphasis: State<Float>? = null): Modifier = controlRowSurface(style, showFocus, emphasis)
+    .padding(vertical = style.groupInset ?: 0.dp)
     .padding(horizontal = style.horizontalPadding, vertical = style.verticalPadding)
 
 /**
@@ -346,18 +351,19 @@ internal fun SettingsGroupHeading(title: String, modifier: Modifier = Modifier) 
     )
 }
 
-// Draw in the gap above each control. The group's inner clip suppresses the first separator.
+// Keep custom content inset, but let each control occupy both side gutters and
+// half the gap on either side. The card clips the first divider and outer corners.
 internal fun Modifier.groupedRow(style: ControlRowStyle): Modifier {
-    val offset = style.dividerOffset ?: return this
-    // Notes and custom content stay inset. Give interactive rows the gutter back so
-    // the hit target, ripple and focus outline all extend to the card edges.
+    val groupInset = style.groupInset ?: return this
     return layout { measurable, constraints ->
-        val inset = style.horizontalPadding.roundToPx()
-        val child = measurable.measure(constraints.offset(horizontal = 2 * inset))
-        layout(child.width - 2 * inset, child.height) { child.placeRelative(-inset, 0) }
+        val x = style.horizontalPadding.roundToPx()
+        val y = groupInset.roundToPx()
+        val child = measurable.measure(constraints.offset(horizontal = 2 * x, vertical = 2 * y))
+        layout(child.width - 2 * x, child.height - 2 * y) { child.placeRelative(-x, -y) }
     }.drawBehind {
-        val y = -offset.toPx()
-        drawLine(OpenNowPalette.PanelHairline, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
+        val stroke = 1.dp.toPx()
+        val y = -stroke / 2
+        drawLine(OpenNowPalette.PanelHairline, Offset(0f, y), Offset(size.width, y), stroke)
     }
 }
 
@@ -368,8 +374,11 @@ private fun GroupedControlSection(
     style: ControlSectionStyle,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    // Round once so two half-gaps meet exactly even on fractional display densities.
+    val inset = with(LocalDensity.current) { (style.itemSpacing / 2).roundToPx().toDp() }
     val rows = controlRowStyle().copy(
-        dividerOffset = style.itemSpacing / 2,
+        shape = RectangleShape,
+        groupInset = inset,
         containerRest = Color.Transparent,
         containerFocused = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
         horizontalPadding = 16.dp,
@@ -386,9 +395,8 @@ private fun GroupedControlSection(
         ) {
             CompositionLocalProvider(LocalControlRowStyle provides rows) {
                 Column(
-                    Modifier.fillMaxWidth().padding(vertical = style.itemSpacing)
-                        .clipToBounds().padding(horizontal = rows.horizontalPadding),
-                    verticalArrangement = Arrangement.spacedBy(style.itemSpacing),
+                    Modifier.fillMaxWidth().padding(horizontal = rows.horizontalPadding, vertical = inset),
+                    verticalArrangement = Arrangement.spacedBy(inset * 2),
                     content = content,
                 )
             }

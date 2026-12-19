@@ -42,3 +42,20 @@ internal class NativeTouchMouseOutput(private val client: NativeStreamClient) : 
     override fun sendTouchMouseRightClick() = client.sendTouchMouseRightClick()
     override fun sendTouchMouseWheel(delta: Int) = client.sendTouchMouseWheel(delta)
 }
+
+/** Keep fractional notches across move events, including direction changes. */
+internal class TouchWheelAccumulator {
+    private var remaining = 0f
+
+    fun reset() { remaining = 0f }
+
+    fun move(dy: Float, output: TouchMouseOutput) {
+        val step = output.settings.mouseScrollSensitivity.coerceIn(10, 100)
+        remaining -= dy
+        val notches = (remaining / step).toInt()
+        if (notches != 0) {
+            output.sendTouchMouseWheel(notches * 120)
+            remaining -= notches * step
+        }
+    }
+}

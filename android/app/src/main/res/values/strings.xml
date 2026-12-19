@@ -191,6 +191,7 @@
     <string name="store_empty_search_filters_body">Clear search or filters to show more games.</string>
     <string name="store_jump_back_in">Jump back in</string>
     <string name="store_coming_next">Featured games</string>
+    <string name="store_no_internet">No internet, please turn on Wi-Fi and cellular data.</string>
     <string name="store_coming_next_subtitle">Latest additions to GeForce NOW</string>
     <string name="store_continue_playing">Continue playing</string>
     <string name="store_in_queue">In queue</string>

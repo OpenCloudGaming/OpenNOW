@@ -4,11 +4,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -37,6 +37,8 @@ internal fun SettingsDetailHeader(
     val rowStyle = controlRowStyle()
     val space = LocalSpaceUiPresentation.current
     val inlineTitle = !space && !showHardwareBackHint
+    // The clickable modifier draws outside Surface's own clip. Bound the ripple to the same shape.
+    val backClick = Modifier.clip(CircleShape).clickable(onClick = onBack)
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -53,10 +55,10 @@ internal fun SettingsDetailHeader(
                                     LocalAbsoluteCinemaEffects.current,
                                     LocalActiveSelectionColor.current,
                                 ),
-                                shape = RoundedCornerShape(999.dp),
+                                shape = CircleShape,
                             )
-                            .clickable(onClick = onBack),
-                        shape = RoundedCornerShape(999.dp),
+                            .then(backClick),
+                        shape = CircleShape,
                         color = if (backFocused) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f) else Color.Transparent,
                     ) {
                         Row(
@@ -127,7 +129,7 @@ internal fun SettingsDetailHeader(
                     Surface(
                         modifier = Modifier
                             .size(48.dp)
-                            .clickable(onClick = onBack),
+                            .then(backClick),
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surfaceVariant,
                     ) {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowColumn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -79,8 +80,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
@@ -286,10 +289,17 @@ internal fun StreamStatsPill(
     touchControlsHidden: Boolean = false,
     onTouchControlsToggle: (() -> Unit)? = null,
     touchControlsToggleEnabled: Boolean = true,
+    appearance: OverlayAppearance = OverlayAppearance(),
+    preview: Boolean = false,
 ) {
     if (metrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
-    val compact = style == StreamStatsStyle.Compact
-    val deviceStatus = rememberCompactStreamDeviceStatus(includeWifiName = metrics.wifiSsid)
+    val detailed = style == StreamStatsStyle.Detailed
+    val vertical = style == StreamStatsStyle.Vertical
+    val badge = style == StreamStatsStyle.Badge
+    val compact = !vertical && !detailed
+    val deviceStatus = if (preview) CompactStreamDeviceStatus(
+        batteryPercent = 78, networkKind = AndroidNetworkKind.Wifi, networkBars = 4, wifiName = "Wi-Fi",
+    ) else rememberCompactStreamDeviceStatus(includeWifiName = metrics.wifiSsid)
     val touchControlsButton: @Composable () -> Unit = {
         if (onTouchControlsToggle != null) {
             StreamStatusButton(
@@ -299,6 +309,7 @@ internal fun StreamStatsPill(
                 passthroughId = PASSTHROUGH_ID_STATUS_BAR_TOUCH_CONTROLS,
                 onClick = onTouchControlsToggle,
                 enabled = touchControlsToggleEnabled,
+                preview = preview,
             )
         }
     }
@@ -309,46 +320,50 @@ internal fun StreamStatsPill(
                 description = R.string.stream_panel_cd_keyboard,
                 passthroughId = PASSTHROUGH_ID_STATUS_BAR_KEYBOARD,
                 onClick = onKeyboardOpen,
+                preview = preview,
             )
         }
     }
-    Surface(
-        modifier = modifier
-            .padding(OpenNowSpacing.sm)
-            .widthIn(max = if (compact) 720.dp else 300.dp),
-        shape = RoundedCornerShape(if (compact && !metrics.hasDlss) OpenNowRadius.full else OpenNowRadius.lg),
-        // This sits over gameplay, so keep the capsule clean and borderless. Top-level Cinema
-        // chrome must not leak into the in-stream status overlay.
-        color = Panel.copy(alpha = backgroundAlpha),
-        tonalElevation = 0.dp,
-    ) {
-        Column(
-            Modifier.padding(horizontal = OpenNowSpacing.md, vertical = if (compact) 6.dp else OpenNowSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs),
+    val typography = MaterialTheme.typography
+    val text = typography.labelSmall.copy(
+        fontSize = typography.labelSmall.fontSize * appearance.textScale,
+        lineHeight = typography.labelSmall.lineHeight * appearance.textScale,
+        shadow = if (appearance.shadow) Shadow(Color.Black, androidx.compose.ui.geometry.Offset(1f, 2f), 4f) else null,
+    )
+    MaterialTheme(typography = typography.copy(labelSmall = text)) {
+        Surface(
+            modifier = modifier.alpha(appearance.opacity).padding(if (badge) 4.dp else OpenNowSpacing.sm)
+                .widthIn(max = if (detailed) 300.dp else 720.dp),
+            shape = RoundedCornerShape(if (badge) 8.dp else if (compact && !metrics.hasDlss) 20.dp else OpenNowRadius.lg),
+            color = Panel.copy(alpha = backgroundAlpha),
+            tonalElevation = 0.dp,
         ) {
-            FlowRow(
-                modifier = if (compact) Modifier else Modifier.fillMaxWidth(),
-                maxItemsInEachRow = if (compact) Int.MAX_VALUE else 2,
-                horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (compact) touchControlsButton()
-                StreamStatsMetricItems(
-                    streamStats,
-                    streamSettings,
-                    metrics,
-                    deviceStatus,
-                    sessionStartBatteryPercent,
-                    sessionStartedAtMs,
-                    sessionNowMs,
-                    serverLocation,
-                    itemModifier = if (compact) Modifier else Modifier.weight(1f),
-                )
-                if (!compact) touchControlsButton()
-                keyboardButton()
+            Column(Modifier.padding(horizontal = if (badge) 6.dp else OpenNowSpacing.md,
+                vertical = if (badge) 2.dp else if (compact) 6.dp else OpenNowSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.xs)) {
+                val items: @Composable (Modifier) -> Unit = { itemModifier ->
+                    if (compact) touchControlsButton()
+                    StreamStatsMetricItems(
+                        streamStats, streamSettings, metrics, deviceStatus, sessionStartBatteryPercent,
+                        sessionStartedAtMs, sessionNowMs, serverLocation, appearance, badge, itemModifier,
+                    )
+                    if (!compact) touchControlsButton()
+                    keyboardButton()
+                }
+                if (vertical) {
+                    FlowColumn(verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) { items(Modifier) }
+                } else {
+                    FlowRow(
+                        modifier = if (detailed) Modifier.fillMaxWidth() else Modifier,
+                        maxItemsInEachRow = if (detailed) 2 else Int.MAX_VALUE,
+                        horizontalArrangement = Arrangement.spacedBy(if (badge) 6.dp else OpenNowSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(if (badge) 2.dp else 6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) { items(if (detailed) Modifier.weight(1f) else Modifier) }
+                }
+                DlssStatsRow(metrics, streamStats.dlss, compact)
             }
-            DlssStatsRow(metrics, streamStats.dlss, compact)
         }
     }
 }
@@ -360,12 +375,12 @@ private fun StreamStatusButton(
     passthroughId: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    preview: Boolean = false,
 ) {
     Box(
-        modifier = Modifier
-            .size(28.dp)
+        modifier = Modifier.size(28.dp).then(if (preview) Modifier else Modifier
             .streamTouchPassthrough(passthroughId, inflate = 8.dp)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -414,6 +429,8 @@ private fun StreamStatsMetricItems(
     sessionStartedAtMs: Long,
     sessionNowMs: Long,
     serverLocation: String?,
+    appearance: OverlayAppearance,
+    badge: Boolean,
     /** Applied to every item; the expanded layout passes a weight so its two columns line up. */
     itemModifier: Modifier = Modifier,
 ) {
@@ -431,9 +448,9 @@ private fun StreamStatsMetricItems(
     if (metrics.ping) {
         val ping = streamStats.pingMs
         StreamStatsText(
-            value = stringResource(R.string.stream_stats_ping, ping?.let { "${it}ms" } ?: NO_STAT_VALUE),
+            value = if (badge && ping != null) "${ping}ms" else stringResource(R.string.stream_stats_ping, ping?.let { "${it}ms" } ?: NO_STAT_VALUE),
             modifier = itemModifier,
-            quality = ping?.let(StreamQuality::latency),
+            quality = ping?.let(appearance::pingLevel),
             contentDescription = ping?.let { stringResource(R.string.stream_stats_cd_ping, it) },
         )
     }
@@ -460,16 +477,16 @@ private fun StreamStatsMetricItems(
             // %.2f, matching the session report — %.1f hid the 0.5% boundary the ladder cares about.
             val formatted = "%.2f".format(Locale.US, loss)
             StreamStatsText(
-                value = stringResource(R.string.stream_stats_loss, formatted),
+                value = if (badge) "$formatted%" else stringResource(R.string.stream_stats_loss, formatted),
                 modifier = itemModifier,
-                quality = StreamQuality.packetLoss(loss),
+                quality = appearance.lossLevel(loss),
                 contentDescription = stringResource(R.string.stream_stats_cd_loss, formatted),
             )
         }
     }
     if (metrics.bitrate) {
         StreamStatsText(
-            formatRuntimeBitrateStatus(
+            if (badge) formatRuntimeBitrate(streamStats.bitrateKbps) else formatRuntimeBitrateStatus(
                 actualBitrateKbps = streamStats.bitrateKbps,
                 requestedMaxBitrateMbps = streamSettings.maxBitrateMbps,
             ),
@@ -485,7 +502,7 @@ private fun StreamStatsMetricItems(
     if (metrics.playtime) {
         val elapsed = formatSessionTimerDuration(sessionElapsedSeconds(sessionStartedAtMs, sessionNowMs))
         StreamStatsText(
-            value = stringResource(R.string.stream_stats_playtime, elapsed),
+            value = if (badge) elapsed else stringResource(R.string.stream_stats_playtime, elapsed),
             modifier = itemModifier,
             contentDescription = stringResource(R.string.stream_stats_playtime_cd, elapsed),
         )

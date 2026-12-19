@@ -672,7 +672,7 @@ private fun formatMbps(kbps: Int): String =
 
 private const val MIN_CONFIDENT_SESSION_REPORT_SAMPLES = 10
 private const val MAX_SESSION_REPORT_RECOMMENDATIONS = 4
-private const val STREAM_NETWORK_HEADROOM_KBPS_PER_MBPS = 1_200
+internal const val STREAM_NETWORK_HEADROOM_KBPS_PER_MBPS = 1_200
 
 /** Upper semicircle: empty at 0, completely filled at 100. */
 internal fun sessionScoreSweepDegrees(score: Int): Float = score.coerceIn(0, 100) * 1.8f

@@ -4,11 +4,16 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import coil3.imageLoader
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -30,6 +35,36 @@ class GameHomeShortcutInstrumentedTest {
         title = "Example Game",
         variants = listOf(steam, xbox),
     )
+
+    @Test
+    fun shortcutUsesCachedCatalogPosterAtDifferentLauncherSize() = runBlocking {
+        val poster = "https://img.nvidiagrid.net/apps/test/ZZ/GAME_BOX_ART_shortcut.jpg"
+        val cachedUrl = optimizedNvidiaImageUrl(poster, catalogCardImageRequestWidth(300, tvProfile = false))
+        val cache = checkNotNull(context.imageLoader.diskCache)
+        val editor = checkNotNull(cache.openEditor(cachedUrl))
+        val bitmap = Bitmap.createBitmap(384, 576, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.CYAN) }
+        editor.data.toFile().outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        editor.commit()
+        try {
+            val icon = checkNotNull(loadGameHomeShortcutIcon(context, game.copy(imageUrl = poster), 96))
+            val result = (icon.loadDrawable(context) as BitmapDrawable).bitmap
+            assertEquals(96, result.width)
+            assertEquals(96, result.height)
+            assertEquals(Color.CYAN, result.getPixel(48, 48))
+        } finally {
+            cache.remove(cachedUrl)
+        }
+    }
+
+    @Test
+    fun shortcutCanUseDetailArtworkWithoutAMobilePoster() = runBlocking {
+        val banner = "android.resource://${context.packageName}/${R.drawable.opennow_banner}"
+        val icon = checkNotNull(loadGameHomeShortcutIcon(context, game.copy(tvBannerUrl = banner), 96))
+        val result = (icon.loadDrawable(context) as BitmapDrawable).bitmap
+        assertEquals(96, result.width)
+        assertEquals(96, result.height)
+        assertNull(loadGameHomeShortcutIcon(context, game, 96))
+    }
 
     @Test
     fun legacyShortcutPermissionStopsAtAndroid81() {

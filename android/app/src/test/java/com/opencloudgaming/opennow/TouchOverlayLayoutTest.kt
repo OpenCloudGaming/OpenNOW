@@ -8,6 +8,16 @@ import org.junit.Test
 
 class TouchOverlayLayoutTest {
     @Test
+    fun aimZoneUsesSwipeSpeedAndReversesWithoutCrossingTheInitialPress() {
+        fun aim(dx: Float, ms: Long) = touchAimVelocity(Offset(dx, 0f), ms, 600f, 0f, 1f)
+        assertEquals(Offset(0.5f, 0f), aim(6f, 20))
+        assertEquals(aim(6f, 20), aim(3f, 10))
+        assertEquals(Offset.Zero, aim(0f, 16))
+        assertEquals(Offset(-0.5f, 0f), aim(-6f, 20))
+        assertEquals(Offset(1f, 0f), aim(30f, 1000))
+    }
+
+    @Test
     fun keepsLandscapeTopControlsBelowPhoneTopInformationBand() {
         val clearance = landscapeTouchTopControlClearanceDp(viewportHeightDp = 390f, controlScale = 1f)
 

@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">Wis de zoekopdracht of filters om meer games te tonen.</string>
     <string name="store_jump_back_in">Verder spelen</string>
     <string name="store_coming_next">Binnenkort</string>
+    <string name="store_no_internet">Geen internetverbinding. Schakel wifi en mobiele data in.</string>
     <string name="store_coming_next_subtitle">Nieuwe titels op GeForce NOW</string>
     <string name="store_continue_playing">Doorgaan met spelen</string>
     <string name="store_in_queue">In de wachtrij</string>

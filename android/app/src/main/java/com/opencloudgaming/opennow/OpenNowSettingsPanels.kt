@@ -436,7 +436,7 @@ private fun formatCurrentUpdateVersion(update: AndroidUpdateState): String =
         "build ${update.currentVersionCode}",
     ).joinToString(" ")
 
-private fun updateStatusTitle(update: AndroidUpdateState): String =
+internal fun updateStatusTitle(update: AndroidUpdateState): String =
     when (update.status) {
         AndroidUpdateStatus.Available -> "Update available"
         AndroidUpdateStatus.Downloading -> "Downloading update"
@@ -1607,16 +1607,14 @@ private fun CodecCapabilityRow(capability: CodecCapability) {
 private fun yesNo(value: Boolean): String = if (value) "yes" else "no"
 
 internal val StreamStatsStyle.label: String
-    get() = when (this) {
-        StreamStatsStyle.Compact -> "Single line"
-        StreamStatsStyle.Detailed -> "Multiline"
-    }
+    @Composable get() = stringResource(when (this) {
+        StreamStatsStyle.Compact -> R.string.overlay_horizontal
+        StreamStatsStyle.Detailed -> R.string.overlay_multiline
+        StreamStatsStyle.Vertical -> R.string.overlay_vertical
+        StreamStatsStyle.Badge -> R.string.overlay_badge
+    })
 
-internal fun StreamStatsStyle.next(): StreamStatsStyle =
-    when (this) {
-        StreamStatsStyle.Compact -> StreamStatsStyle.Detailed
-        StreamStatsStyle.Detailed -> StreamStatsStyle.Compact
-    }
+internal fun StreamStatsStyle.next(): StreamStatsStyle = StreamStatsStyle.entries[(ordinal + 1) % StreamStatsStyle.entries.size]
 
 internal val StreamStatsPosition.label: String
     get() = when (this) {

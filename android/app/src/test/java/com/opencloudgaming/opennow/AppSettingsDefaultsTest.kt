@@ -8,6 +8,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppSettingsDefaultsTest {
+    @Test fun aimZoneKeepsExistingLayoutsAndUsesSwipeForFreshInstalls() {
+        for (play in listOf(false, true)) {
+            assertEquals(AimZoneBehaviour.Swipe, loadAndroidSettings(null, play).androidTouch.aimZoneBehaviour)
+            assertEquals(AimZoneBehaviour.Continuous, loadAndroidSettings("{}", play).androidTouch.aimZoneBehaviour)
+            val old = loadAndroidSettings("""{"androidTouch":{"aimMode":"LockZone"}}""", play)
+            assertEquals(TouchAimMode.LockZone, old.androidTouch.aimMode)
+            assertEquals(AimZoneBehaviour.Continuous, old.androidTouch.aimZoneBehaviour)
+            for (choice in AimZoneBehaviour.entries) {
+                val saved = old.copy(androidTouch = old.androidTouch.copy(aimZoneBehaviour = choice))
+                val raw = OpenNowJson.encodeToString(AppSettings.serializer(), saved)
+                assertEquals(choice, loadAndroidSettings(raw, play).androidTouch.aimZoneBehaviour)
+            }
+        }
+    }
+
     @Test fun mouseButtonDragAimingIsOptInAndSavedChoicesArePreserved() {
         assertFalse(loadAndroidSettings(null, playStoreRelease = true).androidTouch.mouseButtonDragEnabled)
         assertFalse(loadAndroidSettings("""{"androidTouch":{}}""", playStoreRelease = true).androidTouch.mouseButtonDragEnabled)

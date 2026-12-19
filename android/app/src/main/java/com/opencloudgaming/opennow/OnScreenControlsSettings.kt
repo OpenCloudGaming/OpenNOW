@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -11,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.ControlCamera
 import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
@@ -46,6 +48,10 @@ private enum class TouchSettingsPage(@StringRes val title: Int) {
     Appearance(R.string.controls_appearance),
     Sizing(R.string.controls_sizing),
     Sticks(R.string.controls_sticks),
+    Presets(R.string.touch_presets_themes),
+    SavePreset(R.string.touch_preset_save_current),
+    Examples(R.string.touch_preset_examples),
+    Community(R.string.touch_community),
 }
 
 /** One owner for the settings and live-stream customization flows. The host owns persistence
@@ -96,6 +102,13 @@ internal fun OnScreenControlsSettings(
         )
     }
     if (editorOpen) {
+        if (!livePreview) {
+            val activity = LocalActivity.current as? MainActivity
+            DisposableEffect(activity) {
+                activity?.setTouchEditorOpen(true)
+                onDispose { activity?.setTouchEditorOpen(false) }
+            }
+        }
         TouchLayoutSettingsEditor(
             initial = touch,
             keyboard = previewKeyboard,
@@ -116,6 +129,7 @@ internal fun OnScreenControlsSettings(
     }
     val goBack = { if (page == TouchSettingsPage.Home) onBack() else page = when (page) {
         TouchSettingsPage.Visibility, TouchSettingsPage.ExtraButtons -> TouchSettingsPage.Gamepad
+        TouchSettingsPage.SavePreset, TouchSettingsPage.Examples, TouchSettingsPage.Community -> TouchSettingsPage.Presets
         else -> TouchSettingsPage.Home
     } }
     BackHandler { goBack() }
@@ -150,7 +164,8 @@ internal fun OnScreenControlsSettings(
                 reduceMotion = reduceMotion,
                 depth = { destination -> when (destination) {
                     TouchSettingsPage.Home -> 0
-                    TouchSettingsPage.Visibility, TouchSettingsPage.ExtraButtons -> 2
+                    TouchSettingsPage.Visibility, TouchSettingsPage.ExtraButtons, TouchSettingsPage.SavePreset,
+                    TouchSettingsPage.Examples, TouchSettingsPage.Community -> 2
                     else -> 1
                 } },
                 modifier = Modifier.weight(1f),
@@ -158,7 +173,10 @@ internal fun OnScreenControlsSettings(
             ) { destination ->
                 // A destination starts at its first row without retaining another settings tree.
                 key(destination) {
-                    LazyColumn(
+                    if (destination == TouchSettingsPage.Community) {
+                        CommunityTouchPresets(presets, onPresetsChange, Modifier.fillMaxSize()
+                            .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) })
+                    } else LazyColumn(
                         Modifier.fillMaxSize()
                             .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
                         state = rememberLazyListState(),
@@ -208,13 +226,14 @@ internal fun OnScreenControlsSettings(
                                 }
                                 item {
                                     ControlSection(stringResource(R.string.controls_section_customize)) {
+                                        ControlNavigationRow(stringResource(R.string.touch_presets_themes),
+                                            leadingIcon = Icons.Outlined.Dashboard, onClick = { openPage(TouchSettingsPage.Presets) })
                                         ControlNavigationRow(stringResource(R.string.controls_appearance),
                                             leadingIcon = Icons.Outlined.Palette, onClick = { openPage(TouchSettingsPage.Appearance) })
                                         ControlNavigationRow(stringResource(R.string.controls_sizing),
                                             leadingIcon = Icons.Outlined.OpenWith, onClick = { openPage(TouchSettingsPage.Sizing) })
                                         ControlNavigationRow(stringResource(R.string.controls_sticks),
                                             leadingIcon = Icons.Outlined.ControlCamera, onClick = { openPage(TouchSettingsPage.Sticks) })
-                                        TouchControlPresetEditor(touch, presets, onChange, onPresetsChange)
                                     }
                                 }
                                 item { additionalSettings() }
@@ -288,6 +307,31 @@ internal fun OnScreenControlsSettings(
                                     SizingSettings(touch, onChange)
                                 }
                             }
+                            TouchSettingsPage.Presets -> {
+                                item {
+                                    TouchPresetLibrary(
+                                        presets, onPresetsChange,
+                                        onSave = { openPage(TouchSettingsPage.SavePreset) },
+                                        onExamples = { openPage(TouchSettingsPage.Examples) },
+                                        onCommunity = { openPage(TouchSettingsPage.Community) },
+                                    )
+                                }
+                                items(presets, key = { it.id }) { preset ->
+                                    SavedTouchPreset(preset, touch, onChange,
+                                        onReplace = { updated -> onPresetsChange(presets.map { if (it.id == preset.id) updated else it }) },
+                                        onDelete = { onPresetsChange(presets.filterNot { it.id == preset.id }) })
+                                }
+                            }
+                            TouchSettingsPage.SavePreset -> item {
+                                SaveTouchPreset(touch) { preset ->
+                                    if (presets.size < MAX_TOUCH_PRESETS) {
+                                        onPresetsChange(presets + preset)
+                                        goBack()
+                                    }
+                                }
+                            }
+                            TouchSettingsPage.Examples -> item { TouchExamples(touch, onChange) }
+                            TouchSettingsPage.Community -> Unit
                             TouchSettingsPage.Sticks -> item {
                                 ControlSection(stringResource(R.string.controls_sticks)) { SticksSettings(touch, onChange, gyroscopeAvailable) }
                             }
@@ -389,6 +433,12 @@ private fun GamepadVisibilitySettings(touch: AndroidTouchSettings, onChange: (An
             onChange(touch.withControlVisible(group, visible))
         }
     }
+    Text(stringResource(R.string.controls_individual), style = MaterialTheme.typography.titleSmall)
+    individualGamepadButtons.forEach { button ->
+        SettingSwitch(button, button !in touch.hiddenButtons) { visible ->
+            onChange(touch.copy(hiddenButtons = if (visible) touch.hiddenButtons - button else touch.hiddenButtons + button))
+        }
+    }
 }
 
 @Composable
@@ -443,6 +493,12 @@ private fun GamepadExtraButtonsSettings(touch: AndroidTouchSettings, onChange: (
 @Composable
 private fun SticksSettings(touch: AndroidTouchSettings, onChange: (AndroidTouchSettings) -> Unit, gyroscopeAvailable: Boolean) {
     if (!touch.keyboardModeEnabled) {
+        TouchSettingsSlider(stringResource(R.string.controls_camera_x), touch.cameraSensitivityX, .25f, 3f, .05f) {
+            onChange(touch.copy(cameraSensitivityX = it))
+        }
+        TouchSettingsSlider(stringResource(R.string.controls_camera_y), touch.cameraSensitivityY, .25f, 3f, .05f) {
+            onChange(touch.copy(cameraSensitivityY = it))
+        }
         val touchAimOptions = listOf(
             SettingsChoiceOption(TouchAimMode.LockJoystick.name, stringResource(R.string.stream_joysticks_lock_joystick)),
             SettingsChoiceOption(TouchAimMode.LockZone.name, stringResource(R.string.stream_joysticks_lock_zone)),
@@ -452,6 +508,16 @@ private fun SticksSettings(touch: AndroidTouchSettings, onChange: (AndroidTouchS
             onChange(touch.copy(aimMode = mode))
         }
         TouchSettingsExpansion(touch.aimMode == TouchAimMode.LockZone) {
+            ChoiceOptionRow(
+                stringResource(R.string.controls_aim_zone_behaviour),
+                listOf(
+                    SettingsChoiceOption(AimZoneBehaviour.Continuous.name, stringResource(R.string.controls_aim_continuous)),
+                    SettingsChoiceOption(AimZoneBehaviour.Swipe.name, stringResource(R.string.controls_aim_swipe)),
+                ),
+                touch.aimZoneBehaviour.name,
+            ) { value ->
+                onChange(touch.copy(aimZoneBehaviour = AimZoneBehaviour.valueOf(value)))
+            }
             TouchSettingsSlider(
                 stringResource(R.string.stream_joysticks_aim_zone_scale),
                 touch.aimZoneScale,

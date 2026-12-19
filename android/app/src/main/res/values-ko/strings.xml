@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">검색 또는 필터를 지우면 더 많은 게임이 표시됩니다.</string>
     <string name="store_jump_back_in">다시 시작</string>
     <string name="store_coming_next">출시 예정</string>
+    <string name="store_no_internet">인터넷에 연결되어 있지 않습니다. Wi-Fi와 모바일 데이터를 켜 주세요.</string>
     <string name="store_coming_next_subtitle">GeForce NOW 신규 게임</string>
     <string name="store_continue_playing">계속 플레이</string>
     <string name="store_in_queue">대기열에 있음</string>

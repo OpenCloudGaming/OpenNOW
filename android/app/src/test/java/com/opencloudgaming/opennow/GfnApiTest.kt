@@ -824,6 +824,48 @@ class GfnApiTest {
     }
 
     @Test
+    fun digWebRtcLaunchAndResumeMatchTheRequestedTransportOnPhoneAndTv() {
+        for (base in listOf("https://latam-north.dig.geforcenow.nvidiagrid.net", "https://prod.dig.geforcenow.nvidiagrid.net")) {
+            for (tv in listOf(false, true)) {
+                for (settings in listOf(
+                    StreamSettings(resolution = "1376x640", aspectRatio = "19.5:9", fps = 60),
+                    StreamSettings(resolution = "1920x1080", fps = 60),
+                    StreamSettings(resolution = "2560x1440", fps = 60),
+                )) {
+                    val desktop = settings.prefersDesktopWebRtcCloudMatchMode()
+                    val headers = cloudMatchHeaders("token", "client", "device", true, base,
+                        appLaunchMode = GfnAppLaunchMode.GAMEPAD_FRIENDLY, isAndroidTv = tv,
+                        preferNativeDesktopMode = settings.requiresNativeDesktopCloudMatchMode(),
+                        preferDesktopWebRtcMode = desktop)
+                    assertEquals("WEBRTC", headers["nv-client-streamer"])
+                    assertEquals("BROWSER", headers["nv-client-type"])
+                    assertEquals(if (desktop) "DESKTOP" else "PHONE", headers["nv-device-type"])
+                    assertTrue(headers["User-Agent"].orEmpty().contains("Chrome/"))
+                    val data = buildMinimalClaimRequestBody("123", "device", settings, streamingBaseUrl = base,
+                        isAndroidTv = tv).getValue("sessionRequestData").jsonObject
+                    assertEquals("browser", data.getValue("clientPlatformName").jsonPrimitive.content)
+                    assertFalse(data.getValue("secureRTSPSupported").jsonPrimitive.boolean)
+                    val monitor = data.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
+                    assertEquals(streamResolutionPixels(settings).first, monitor.getValue("widthInPixels").jsonPrimitive.int)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun digRoutingPreservesNativeAndUnrelatedRequests() {
+        val base = "https://latam-north.dig.geforcenow.nvidiagrid.net"
+        val mode = GfnAppLaunchMode.GAMEPAD_FRIENDLY
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base, mode,
+            preferNvstTransport = true)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base, mode,
+            preferNativeDesktopMode = true)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true,
+            "$base.example.org", mode)["nv-client-type"])
+    }
+
+    @Test
     fun yesResumeUsesWebRtcUnlessNvstIsExplicitlySelected() {
         for (base in listOf("https://my-yes.yes.geforcenow.nvidiagrid.net", "https://prod.yes.geforcenow.nvidiagrid.net")) {
             for (settings in listOf(

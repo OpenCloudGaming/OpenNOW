@@ -221,6 +221,9 @@ private val ALLIANCE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     desktopMonitorDescriptor = true,
 )
 
+private fun isDigCloudMatchHost(host: String?): Boolean =
+    host == "dig.geforcenow.nvidiagrid.net" || host?.endsWith(".dig.geforcenow.nvidiagrid.net") == true
+
 // SDR desktop WebRTC, native NVST/HDR, and mobile touch have separate identities.
 // Generic follow-up requests keep their existing identity; only CREATE/RESUME carry
 // the selected profile and can change the allocation's client class.
@@ -237,10 +240,14 @@ private fun cloudMatchClientIdentity(
 ): CloudMatchClientIdentity {
     // Website client mode uses NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY (WebRTC platform="browser")
     val host = streamingBaseUrl?.toHttpUrlOrNull()?.host?.lowercase(Locale.US)
+    // DIG can return only RTSP endpoints for a native Windows identity even when
+    // GSStreamerType requests WebRTC. Keep CREATE and RESUME on the same browser profile.
+    val digWebRtc = isDigCloudMatchHost(host) && appLaunchMode != null &&
+        !preferNvstTransport && !preferNativeAndroidMode && (!preferNativeDesktopMode || preferDesktopWebRtcMode)
     val desktopWebRtc = preferDesktopWebRtcMode && !preferNvstTransport && !preferNativeAndroidMode && appLaunchMode != null &&
         appLaunchMode != GfnAppLaunchMode.TOUCH_FRIENDLY &&
-        (streamingBaseUrl.isNullOrBlank() || host?.let(::isNvidiaCloudMatchHost) == true)
-    if (preferBrowserMode) {
+        (digWebRtc || streamingBaseUrl.isNullOrBlank() || host?.let(::isNvidiaCloudMatchHost) == true)
+    if (preferBrowserMode || digWebRtc) {
         return if (desktopWebRtc) NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY else NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY
     }
     // For touch-friendly launches, use NVIDIA_NATIVE_TOUCH_CLOUD_MATCH_IDENTITY (or browser mode)
@@ -1090,10 +1097,12 @@ internal fun cloudMatchHeaders(
         isAndroidTv = isAndroidTv,
         useDesktopNativeTvIdentity = useDesktopNativeTvIdentity,
     )
+    val mobileBrowser = identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY &&
+        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY ||
+            isDigCloudMatchHost(streamingBaseUrl?.toHttpUrlOrNull()?.host))
     val userAgent = when {
         identity == NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY -> identity.userAgent
-        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY) &&
-            identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY -> identity.userAgent
+        mobileBrowser -> identity.userAgent
         identity == NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY -> identity.userAgent
         isAndroidTv -> GFN_ANDROID_TV_USER_AGENT
         appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY -> GFN_ANDROID_TOUCH_USER_AGENT
@@ -1101,8 +1110,7 @@ internal fun cloudMatchHeaders(
     }
     val deviceType = when {
         identity == NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY -> identity.deviceType
-        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY) &&
-            identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY -> identity.deviceType
+        mobileBrowser -> identity.deviceType
         isAndroidTv -> "DESKTOP"
         appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY -> "TABLET"
         else -> identity.deviceType
@@ -3146,22 +3154,8 @@ class PrintedWasteRepository(
     suspend fun pingRegions(regions: List<StreamRegion>): List<PingResult> = coroutineScope {
         regions.map { region ->
             async(Dispatchers.IO) {
-                val url = region.url.toHttpUrlOrNull()
-                    ?: return@async PingResult(region.url, error = "Invalid URL")
-                val hostname = url.host
-                val port = if (url.isHttps) 443 else 80
-                val validPings = mutableListOf<Long>()
-
-                // The selector waits for the slowest region, so multi-second probes make
-                // one unreachable edge look like a frozen queue screen. A short warm-up
-                // plus two samples is enough to rank playable streaming regions while
-                // bounding the entire parallel pass to roughly two seconds.
-                tcpPing(hostname, port, timeoutMs = 750)
-                repeat(2) { index ->
-                    if (index > 0) delay(50)
-                    tcpPing(hostname, port, timeoutMs = 750)?.let(validPings::add)
-                }
-
+                // Keep the queue selector's short warm-up and two-sample average.
+                val validPings = regionPingSamples(region.url, count = 2, warmUp = true)
                 if (validPings.isEmpty()) {
                     PingResult(region.url, error = "All ping tests failed")
                 } else {
@@ -3170,15 +3164,6 @@ class PrintedWasteRepository(
             }
         }.map { it.await() }
     }
-
-    private fun tcpPing(hostname: String, port: Int, timeoutMs: Int): Long? =
-        runCatching {
-            Socket().use { socket ->
-                val start = System.nanoTime()
-                socket.connect(InetSocketAddress(hostname, port), timeoutMs)
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-            }
-        }.getOrNull()
 }
 
 data class GfnSessionDiagnosticResponse(
@@ -3819,13 +3804,7 @@ class GfnSessionRepository(
                 if (urls.isEmpty()) null else IceServer(urls, obj.string("username"), obj.string("credential"))
             }
             .orEmpty()
-        return servers.ifEmpty {
-            listOf(
-                IceServer(listOf("stun:s1.stun.gamestream.nvidia.com:19308")),
-                IceServer(listOf("stun:stun.l.google.com:19302")),
-                IceServer(listOf("stun:stun1.l.google.com:19302")),
-            )
-        }
+        return servers.ifEmpty { GFN_STUN_SERVERS.map { IceServer(listOf("stun:$it")) } }
     }
 
     private fun streamingServerIp(payload: JsonObject): String? =

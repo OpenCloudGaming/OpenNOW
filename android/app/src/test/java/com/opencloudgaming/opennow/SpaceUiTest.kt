@@ -6,6 +6,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpaceUiTest {
+    @Test fun offlineTouchEditorRequestsLandscapeOnlyWhileOpenInFullscreen() {
+        val portrait = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        fun orientation(open: Boolean, multiWindow: Boolean = false, space: Boolean = false) =
+            openNowRequestedOrientation(portrait, streamLocked = false, streamPanelExpanded = false,
+                appLandscapeLocked = space, inMultiWindow = multiWindow, touchEditorOpen = open)
+
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, orientation(true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, orientation(true, multiWindow = true))
+        assertEquals(portrait, orientation(false))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, orientation(false, space = true))
+    }
+
     @Test fun setupAndBrowsingUseTheSameSavedModeRegardlessOfReward() {
         val session = AuthSession(defaultProvider(), AuthTokens("test", expiresAt = 0L), AuthUser("1", "Test"))
         for (space in listOf(true, false)) for (unlocked in listOf(true, false)) {

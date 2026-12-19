@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlin.math.min
+import com.opencloudgaming.opennow.ui.controls.AnimatedCount
 import com.opencloudgaming.opennow.ui.controls.ControlActionRow
 import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
 import com.opencloudgaming.opennow.ui.controls.ControlRowStyle
@@ -723,11 +724,9 @@ private fun ControlBitrateLiveHint(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            Text(
-                stringResource(R.string.stream_panel_bitrate_live_summary, liveBitrateMbps),
-                color = TextMuted,
-                style = MaterialTheme.typography.labelSmall,
-            )
+            AnimatedCount(liveBitrateMbps, TextMuted, MaterialTheme.typography.labelSmall) { mbps ->
+                stringResource(R.string.stream_panel_bitrate_live_summary, mbps)
+            }
         }
         Text(
             stringResource(R.string.stream_panel_bitrate_next_session_hint),
@@ -2694,6 +2693,7 @@ private fun LazyListScope.statusBarPageItems(
             )
             ControlActionRow(
                 label = stringResource(R.string.stream_statusbar_position),
+                enabled = !settings.overlay.locked,
                 actionLabel = if (settings.streamStatsCustomX != null) stringResource(R.string.stream_statusbar_custom_position)
                     else settings.streamStatsPosition.label,
                 onClick = {
@@ -2706,7 +2706,7 @@ private fun LazyListScope.statusBarPageItems(
     }
     item {
         Text(
-            stringResource(R.string.stream_statusbar_drag_hint),
+            stringResource(if (settings.overlay.locked) R.string.overlay_locked_hint else R.string.stream_statusbar_drag_hint),
             color = TextMuted,
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 8.dp),
@@ -2721,7 +2721,7 @@ private fun LazyListScope.statusBarPageItems(
                 onStatusBarDraggingToggle()
             },
             value = onOffLabel(statusBarDragging),
-            enabled = statsVisible && StreamStatusItem.entries.any {
+            enabled = !settings.overlay.locked && statsVisible && StreamStatusItem.entries.any {
                 it.enabledIn(settings) && (it != StreamStatusItem.TouchControls || touchControlsVisible)
             },
         )

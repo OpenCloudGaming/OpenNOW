@@ -48,6 +48,7 @@ internal fun SpaceSettingsFrame(sections: List<SpaceSettingsSection>, selectedId
                         Text(item.title, color = SpaceWhite, modifier = Modifier.padding(start = 12.dp).weight(1f), style = MaterialTheme.typography.bodyMedium)
                     }
                 }
+                item { SettingsVersion(Modifier.fillMaxWidth().wrapContentWidth()) }
             } else LazyRow(contentPadding = PaddingValues(horizontal = 8.dp, vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(sections, key = { it.id }) { item ->
                     SpaceControl(item.title, rectangular = true, active = item.id == selectedId, modifier = Modifier.onPreviewKeyEvent { event ->
@@ -60,6 +61,7 @@ internal fun SpaceSettingsFrame(sections: List<SpaceSettingsSection>, selectedId
             Column(Modifier.fillMaxSize().focusRequester(entry).focusGroup().spaceArrival(selectedId).verticalScroll(scroll).padding(horizontal = if (wide) 20.dp else 12.dp).padding(top = 20.dp, bottom = 48.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Text(section.title, color = SpaceWhite, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Light)
                 content()
+                if (!wide) SettingsVersion(Modifier.fillMaxWidth().wrapContentWidth())
             }
         }
         if (wide) Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {

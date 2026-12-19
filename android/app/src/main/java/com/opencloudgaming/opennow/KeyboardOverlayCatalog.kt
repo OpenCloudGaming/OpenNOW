@@ -22,6 +22,7 @@ internal data class KeyboardButtonOption(
     val keyCode: Int? = null,
     val mouseButton: Int? = null,
     val wheelDelta: Int? = null,
+    val shift: Boolean = false,
 )
 
 private fun keyOption(
@@ -96,6 +97,8 @@ internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
         add(keyOption("num_lock", "Num Lock", "NUM", KeyboardButtonCategory.Modifiers, KeyEvent.KEYCODE_NUM_LOCK))
         add(keyOption("scroll_lock", "Scroll Lock", "SCRL", KeyboardButtonCategory.Modifiers, KeyEvent.KEYCODE_SCROLL_LOCK))
 
+        add(KeyboardButtonOption("symbol_tilde", "Tilde (~)", "~", KeyboardButtonCategory.Symbols,
+            keyCode = KeyEvent.KEYCODE_GRAVE, shift = true))
         val symbols = listOf(
             Triple("minus", "-", KeyEvent.KEYCODE_MINUS),
             Triple("equals", "=", KeyEvent.KEYCODE_EQUALS),

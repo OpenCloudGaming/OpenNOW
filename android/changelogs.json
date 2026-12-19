@@ -1,4 +1,26 @@
 {
+  "232": {
+    "version": "2.7.6",
+    "notes": [
+      "New settings UI refresh",
+      "**BRAND NEW** controller layout presets options and sharing",
+      "Speed improvements",
+      "Game actions positioning",
+      "Store Icons update",
+      "TWM provider free time limit update",
+      "On screen controller customization settings rework",
+      "Updated translations",
+      "New speed test option",
+      "Request game clarification",
+      "Icon sizing for on screen controller",
+      "Icon SVG importing & Customization",
+      "MMB support",
+      "Landscape Fixes",
+      "Recording positioning fixes",
+      "DIG provider streaming fixes",
+      "Aim Zone setting"
+    ]
+  },
   "222": {
     "version": "2.6.6",
     "notes": [

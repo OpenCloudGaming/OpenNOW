@@ -598,13 +598,7 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
     }
     val context = LocalContext.current
 
-    BoxWithConstraints(
-        Modifier
-            .fillMaxSize()
-            .lockedFocusGroup()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .clickable(enabled = false) {},
-    ) {
+    BoxWithConstraints(Modifier.fillMaxSize().lockedFocusGroup()) {
         val phoneLandscape = isPhoneLandscape(maxWidth, maxHeight)
         Box(
             Modifier.fillMaxSize(),

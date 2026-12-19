@@ -4521,6 +4521,17 @@ class NativeStreamClient(
             "physicalActive=$physicalControllerActive virtualVisible=${includeVirtual && virtualControllerVisible} " +
                 inputChannelStateSummary()
         }
+        // Keep evidence of simultaneous controls after later single-stick packets replace last-stick.
+        if (includeVirtual && virtualLeftStickActive && (virtualRightStickActive ||
+                (virtualButtons and buttons) != 0 || virtualLeftTrigger != 0 || virtualRightTrigger != 0)) {
+            NativeInputDiagnostics.retainThrottled(
+                key = "controller.virtual-combined.$controllerId",
+                minimumIntervalMs = ANALOG_DIAGNOSTIC_INTERVAL_MS,
+            ) {
+                "combined virtual gamepad slot=$controllerId sent=$sent buttons=$buttons " +
+                    "triggers=$leftTrigger,$rightTrigger left=$leftStickX,$leftStickY right=$rightStickX,$rightStickY"
+            }
+        }
         if (leftStickX != 0 || leftStickY != 0 || rightStickX != 0 || rightStickY != 0) {
             NativeInputDiagnostics.retainThrottled(
                 key = "controller.last-stick.$controllerId",

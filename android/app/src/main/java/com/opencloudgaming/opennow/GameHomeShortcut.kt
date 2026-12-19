@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.util.Base64
 import androidx.annotation.RequiresApi
 import coil3.imageLoader
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
@@ -129,14 +130,19 @@ internal suspend fun requestGameHomeShortcut(context: Context, game: GameInfo, v
                 return@withContext false
             }
             val shortcut = GameHomeShortcut(game, variant)
-            val icon = withTimeoutOrNull(1_000L) {
-                loadGameHomeShortcutIcon(context, game, minOf(manager.iconMaxWidth, manager.iconMaxHeight))
-            } ?: Icon.createWithResource(context, R.drawable.opennow_icon)
+            val icon = loadGameHomeShortcutIcon(context, game, minOf(manager.iconMaxWidth, manager.iconMaxHeight))
             val info = ShortcutInfo.Builder(context, shortcut.id)
                 .setShortLabel(game.title)
-                .setIcon(icon)
+                .setIcon(icon ?: Icon.createWithResource(context, R.drawable.opennow_icon))
                 .setIntent(shortcut.toIntent(context.packageName))
                 .build()
+            // Android reuses the stored shortcut for an existing ID, ignoring the new pin artwork.
+            if (icon != null && manager.pinnedShortcuts.any { it.id == shortcut.id }) {
+                if (!manager.updateShortcuts(listOf(info))) {
+                    record("update_rejected")
+                    return@withContext false
+                }
+            }
             val submitted = manager.requestPinShortcut(info, GameShortcutPinnedReceiver.callback(context, requestId))
             record(if (submitted) "submitted" else "rejected")
             submitted
@@ -149,18 +155,39 @@ internal suspend fun requestGameHomeShortcut(context: Context, game: GameInfo, v
     }
 
 @RequiresApi(Build.VERSION_CODES.O)
-private suspend fun loadGameHomeShortcutIcon(context: Context, game: GameInfo, size: Int): Icon? {
+internal suspend fun loadGameHomeShortcutIcon(context: Context, game: GameInfo, size: Int): Icon? {
     if (size <= 0) return null
-    val url = catalogCardImageUrl(game, tvProfile = false, requestWidth = size) ?: return null
+    // Coil keys the CDN response by URL, including width. Try the actual catalog and detail
+    // requests before going online, even when the launcher asks for a smaller bitmap.
+    val cards = catalogCardImageWidths.mapNotNull { width ->
+        catalogCardImageUrl(game, tvProfile = true, requestWidth = width)
+    }.distinct()
+    val hero = gameHeroImageUrl(context, game)
+    for (url in cards + listOfNotNull(hero)) {
+        shortcutArtwork(context, url, size, CachePolicy.DISABLED)?.let { return it }
+    }
+
+    // Bound cold loads separately so a slow poster cannot exhaust the detail art fallback.
+    for (url in listOfNotNull(cards.firstOrNull(), hero).distinct()) {
+        withTimeoutOrNull(3_000L) {
+            shortcutArtwork(context, url, size, CachePolicy.ENABLED)
+        }?.let { return it }
+    }
+    return null
+}
+
+@RequiresApi(Build.VERSION_CODES.O)
+private suspend fun shortcutArtwork(context: Context, url: String, size: Int, network: CachePolicy): Icon? {
     val request = ImageRequest.Builder(context)
-        .data(url)
+        .data(imageDataForSource(url) ?: return null)
+        .networkCachePolicy(network)
         .size(size)
         .scale(Scale.FILL)
         .allowHardware(false)
         .build()
     val result = context.imageLoader.execute(request) as? SuccessResult ?: return null
     val bitmap = result.image.toBitmap()
-    val side = minOf(size, bitmap.width, bitmap.height)
+    val side = minOf(bitmap.width, bitmap.height)
     val square = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
-    return Icon.createWithBitmap(square)
+    return Icon.createWithBitmap(if (side > size) Bitmap.createScaledBitmap(square, size, size, true) else square)
 }

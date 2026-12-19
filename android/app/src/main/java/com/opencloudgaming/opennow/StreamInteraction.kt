@@ -886,7 +886,7 @@ internal class TouchMouseState {
     private var secondPointerDownY = 0f
     private var secondPointerLastY = 0f
     private var isScrollGesture = false
-    private var scrollAccumulator = 0f
+    private val scrollAccumulator = TouchWheelAccumulator()
     private var scrollGestureOccurred = false
 
     /** Releases the in-flight gesture when input mode, focus, or session changes. */
@@ -903,7 +903,7 @@ internal class TouchMouseState {
         motionAccumulator.reset()
         secondPointerId = -1
         isScrollGesture = false
-        scrollAccumulator = 0f
+        scrollAccumulator.reset()
         scrollGestureOccurred = false
     }
 
@@ -1094,17 +1094,11 @@ internal class TouchMouseState {
                             isScrollGesture = true
                             scrollGestureOccurred = true
                             twoFingerTapCandidate = false
-                            scrollAccumulator = 0f
+                            scrollAccumulator.reset()
                             NativeInputDiagnostics.add("touch scroll start")
                         }
                         if (isScrollGesture) {
-                            val scrollPxPerNotch = client.settings.mouseScrollSensitivity.toFloat().coerceIn(10f, 100f)
-                            scrollAccumulator -= secDy
-                            val notches = (scrollAccumulator / scrollPxPerNotch).toInt()
-                            if (notches != 0) {
-                                client.sendTouchMouseWheel(notches * 120)
-                                scrollAccumulator -= notches * scrollPxPerNotch
-                            }
+                            scrollAccumulator.move(secDy, client)
                             return true
                         }
                     }
@@ -1131,7 +1125,7 @@ internal class TouchMouseState {
                     if (upId == secondPointerId) {
                         secondPointerId = -1
                         isScrollGesture = false
-                        scrollAccumulator = 0f
+                        scrollAccumulator.reset()
                     }
                     if (upId == activePointerId) {
                         finishPointer(event, index, client, ::positionAt)

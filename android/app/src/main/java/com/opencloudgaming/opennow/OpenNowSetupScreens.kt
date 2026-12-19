@@ -1615,7 +1615,7 @@ private fun SetupFakeStatusLine(settings: AppSettings, expanded: Boolean) {
     val enabledItems = StreamStatusItem.entries.filter { it.enabledIn(settings) }
     val values = enabledItems.mapNotNull { item -> item.previewValueRes?.let { stringResource(it) } }
     val keyboardEnabled = StreamStatusItem.Keyboard.enabledIn(settings)
-    val detailed = settings.streamStatsStyle == StreamStatsStyle.Detailed
+    val detailed = settings.streamStatsStyle == StreamStatsStyle.Detailed || settings.streamStatsStyle == StreamStatsStyle.Vertical
     Surface(
         modifier = Modifier
             .padding(if (expanded) 14.dp else 8.dp)

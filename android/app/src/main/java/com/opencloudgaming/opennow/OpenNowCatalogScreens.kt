@@ -4,9 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.SystemClock
-import android.net.NetworkCapabilities
 import androidx.annotation.StringRes
 import android.view.KeyEvent
 import android.widget.Toast
@@ -174,12 +175,15 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -188,6 +192,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.LifecycleStartEffect
 import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
@@ -310,6 +315,7 @@ internal fun HomeScreen(
                     ),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (!tvProfile) StoreOfflineNotice()
                 AnimatedVisibility(visible = showSearch) {
                     NativeSearchField(
                         modifier = Modifier
@@ -440,6 +446,42 @@ internal fun HomeScreen(
             }
         }
     }
+}
+
+@Composable
+private fun StoreOfflineNotice() {
+    val context = LocalContext.current.applicationContext
+    val connectivity = remember(context) { context.getSystemService(ConnectivityManager::class.java) } ?: return
+    var offline by remember { mutableStateOf(false) }
+    LifecycleStartEffect(connectivity) {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                offline = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+
+            override fun onLost(network: Network) {
+                offline = true
+            }
+        }
+        connectivity.registerDefaultNetworkCallback(callback)
+        // No callback is sent when the screen opens without a default network.
+        offline = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true
+        onStopOrDispose { connectivity.unregisterNetworkCallback(callback) }
+    }
+    if (!offline) return
+    Text(
+        text = stringResource(R.string.store_no_internet),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = OpenNowSpacing.ScreenEdge)
+            .background(OpenNowPalette.ErrorContainer, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        color = OpenNowPalette.OnErrorContainer,
+        style = MaterialTheme.typography.labelMedium.copy(lineBreak = LineBreak.Heading),
+        textAlign = TextAlign.Center,
+    )
 }
 
 @Composable
@@ -3096,10 +3138,10 @@ private fun catalogGridCardImageRequestWidth(
  */
 internal fun catalogCardImageRequestWidth(cardWidthPx: Int, tvProfile: Boolean): Int = when {
     tvProfile -> TV_CARD_IMAGE_REQUEST_WIDTH
-    cardWidthPx <= 240 -> 256
-    cardWidthPx <= 340 -> 384
-    cardWidthPx <= 460 -> 512
-    else -> 640
+    cardWidthPx <= 240 -> SMALL_CARD_IMAGE_REQUEST_WIDTH
+    cardWidthPx <= 340 -> MEDIUM_CARD_IMAGE_REQUEST_WIDTH
+    cardWidthPx <= 460 -> MOBILE_CARD_IMAGE_REQUEST_WIDTH
+    else -> LARGE_CARD_IMAGE_REQUEST_WIDTH
 }
 
 /** Bounded Store precomposition budget that protects the tighter high-refresh frame deadline. */
@@ -3337,7 +3379,18 @@ internal fun catalogCardImageUrl(
 }
 
 private const val TV_CARD_IMAGE_REQUEST_WIDTH = 272
+private const val SMALL_CARD_IMAGE_REQUEST_WIDTH = 256
+private const val MEDIUM_CARD_IMAGE_REQUEST_WIDTH = 384
 private const val MOBILE_CARD_IMAGE_REQUEST_WIDTH = 512
+private const val LARGE_CARD_IMAGE_REQUEST_WIDTH = 640
+
+internal val catalogCardImageWidths = listOf(
+    MOBILE_CARD_IMAGE_REQUEST_WIDTH,
+    MEDIUM_CARD_IMAGE_REQUEST_WIDTH,
+    SMALL_CARD_IMAGE_REQUEST_WIDTH,
+    TV_CARD_IMAGE_REQUEST_WIDTH,
+    LARGE_CARD_IMAGE_REQUEST_WIDTH,
+)
 
 @Suppress("UNUSED_PARAMETER")
 internal fun shouldOverlayCatalogCardTitle(tvProfile: Boolean): Boolean = false
@@ -3499,6 +3552,7 @@ internal fun GameDetailsSheet(
     onRemove: (() -> Unit)? = null,
     onAddToLibrary: (() -> Unit)? = null,
     allowHomeShortcut: Boolean = false,
+    onChooseLayout: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val requestLaunch = rememberGameDetailsLaunchActions(
@@ -3511,6 +3565,7 @@ internal fun GameDetailsSheet(
             onFavorite = { onFavorite(game.id) },
             defaultVariantId = defaultVariantId,
             allowHomeShortcut = allowHomeShortcut,
+            onChooseLayout = onChooseLayout,
             removeEnabled = removeEnabled,
             removeLabel = removeLabel,
             removeConfirmationText = removeConfirmationText,
@@ -4399,7 +4454,7 @@ internal fun gameDescriptionForDetails(game: GameInfo): String? =
     game.description?.takeIf { it.isNotBlank() }
         ?: game.longDescription?.takeIf { it.isNotBlank() }
 
-private fun gameHeroImageUrl(context: Context, game: GameInfo?): String? {
+internal fun gameHeroImageUrl(context: Context, game: GameInfo?): String? {
     val url = game?.screenshotUrl?.takeIf { it.isNotBlank() }
         ?: game?.tvBannerUrl?.takeIf { it.isNotBlank() }
         ?: game?.screenshotUrls?.firstOrNull { it.isNotBlank() }

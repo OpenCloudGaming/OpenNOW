@@ -2953,6 +2953,18 @@
                 "joystickDeadZone": {
                     "type": "number"
                 },
+                "cameraSensitivityX": {
+                    "type": "number"
+                },
+                "cameraSensitivityY": {
+                    "type": "number"
+                },
+                "hiddenButtons": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "gyroscopeEnabled": {
                     "type": "boolean"
                 },
@@ -3087,9 +3099,35 @@
                 },
                 "y": {
                     "type": "number"
+                },
+                "viewport": {
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/TouchViewport"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [],
+            "additionalProperties": true
+        },
+        "TouchViewport": {
+            "type": "object",
+            "properties": {
+                "width": {
+                    "type": "number"
+                },
+                "height": {
+                    "type": "number"
+                }
+            },
+            "required": [
+                "width",
+                "height"
+            ],
             "additionalProperties": true
         },
         "TouchExtraButtonCombo": {

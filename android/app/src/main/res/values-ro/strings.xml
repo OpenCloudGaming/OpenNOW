@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">Șterge căutarea sau filtrele pentru a afișa mai multe jocuri.</string>
     <string name="store_jump_back_in">Revino în joc</string>
     <string name="store_coming_next">În curând</string>
+    <string name="store_no_internet">Nu există conexiune la internet. Activează Wi-Fi și datele mobile.</string>
     <string name="store_coming_next_subtitle">Titluri noi pe GeForce NOW</string>
     <string name="store_continue_playing">Continuă jocul</string>
     <string name="store_in_queue">În coadă</string>

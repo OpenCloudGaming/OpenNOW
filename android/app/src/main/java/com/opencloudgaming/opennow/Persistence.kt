@@ -353,6 +353,7 @@ internal fun AppSettings.normalizedForAndroid(): AppSettings {
         gameBordersDefaultVersion = GAME_BORDERS_DEFAULT_VERSION,
         streamMenuShortcut = androidKeyboardShortcutDisplay(streamMenuShortcut),
         streamKeyboardButtonPosition = streamKeyboardButtonPosition.normalized(),
+        overlay = overlay.normalized(),
         streamStatsBackgroundOpacity = streamStatsBackgroundOpacity.finiteIn(
             0f, 1f, DEFAULT_STREAM_STATS_BACKGROUND_OPACITY,
         ),
@@ -1022,6 +1023,9 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
             3f,
             touchDefaults.aimZoneSensitivity,
         ),
+        cameraSensitivityX = cameraSensitivityX.finiteIn(0.25f, 3f, 1f),
+        cameraSensitivityY = cameraSensitivityY.finiteIn(0.25f, 3f, 1f),
+        hiddenButtons = hiddenButtons.intersect(individualGamepadButtons.toSet()),
         joystickDeadZone = joystickDeadZone.finiteIn(0f, 0.3f, touchDefaults.joystickDeadZone),
         gyroscopeSensitivity = gyroscopeSensitivity.finiteIn(0.25f, 3f, touchDefaults.gyroscopeSensitivity),
         gyroscopeDeadZone = gyroscopeDeadZone.finiteIn(0f, 0.2f, touchDefaults.gyroscopeDeadZone),
@@ -1038,6 +1042,7 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
             TouchOffset(
                 x = offset.x.takeIf { it.isFinite() } ?: 0f,
                 y = offset.y.takeIf { it.isFinite() } ?: 0f,
+                viewport = offset.viewport?.takeIf { it.width in 1f..10000f && it.height in 1f..10000f },
             )
         },
     )

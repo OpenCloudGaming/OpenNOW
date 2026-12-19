@@ -145,22 +145,44 @@ internal fun TouchButtonAppearanceDialog(
     val defaultAimOnDrag = keyboardOption?.mouseButton != null && touch.mouseButtonDragEnabled
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
-    var importingIcon by remember { mutableStateOf(false) }
+    var importingIcon by remember(button) { mutableStateOf(false) }
+    // Retain the full preview only until the editor closes, for lossless crop adjustments.
+    var appliedCrop by remember(button) { mutableStateOf<IconCropDraft?>(null) }
+    var pendingCrop by remember(button) { mutableStateOf<IconCropDraft?>(null) }
     var iconImportFailed by rememberSaveable(button) { mutableStateOf(false) }
+    fun selectBuiltInIcon(choice: TouchButtonIcon?) {
+        icon = choice?.name
+        customIcon = null
+        appliedCrop = null
+        iconImportFailed = false
+    }
     val iconPicker = rememberLauncherForActivityResult(TouchButtonImagePicker) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         importingIcon = true
         iconImportFailed = false
         scope.launch {
-            val image = withContext(Dispatchers.IO) { importTouchButtonImage(resolver, uri) }
+            val image = withContext(Dispatchers.IO) { loadTouchButtonImage(resolver, uri) }
             if (image != null) {
-                customIcon = image
-                icon = null
+                pendingCrop = IconCropDraft(image)
             } else {
                 iconImportFailed = true
             }
             importingIcon = false
         }
+    }
+    pendingCrop?.let { pending ->
+        TouchButtonIconCropDialog(
+            draft = pending,
+            form = touchSkinForm(touch.touchControllerStyle),
+            shape = shape,
+            onDismiss = { pendingCrop = null },
+            onApply = { selection, image ->
+                appliedCrop = selection
+                customIcon = image
+                icon = null
+                pendingCrop = null
+            },
+        )
     }
     val draft = TouchButtonAppearance(
         label = label,
@@ -247,7 +269,7 @@ internal fun TouchButtonAppearanceDialog(
             FilterChip(
                 selected = icon == null && customIcon == null,
                 enabled = !importingIcon,
-                onClick = { icon = null; customIcon = null; iconImportFailed = false },
+                onClick = { selectBuiltInIcon(null) },
                 label = { Text(stringResource(R.string.touch_icon_text)) },
             )
             OutlinedButton(
@@ -266,6 +288,12 @@ internal fun TouchButtonAppearanceDialog(
                     else R.string.touch_icon_import,
                 ))
             }
+            customIcon?.let { image ->
+                OutlinedButton(enabled = !importingIcon, onClick = {
+                    pendingCrop = appliedCrop ?: decodeTouchButtonImage(image)?.let { IconCropDraft(it) }
+                    iconImportFailed = pendingCrop == null
+                }) { Text(stringResource(R.string.touch_icon_crop)) }
+            }
         }
         if (iconImportFailed) {
             Text(stringResource(R.string.touch_icon_import_error), color = MaterialTheme.colorScheme.error)
@@ -276,7 +304,7 @@ internal fun TouchButtonAppearanceDialog(
                     val name = stringResource(choice.labelRes)
                     OutlinedButton(
                         enabled = !importingIcon,
-                        onClick = { icon = choice.name; customIcon = null; iconImportFailed = false },
+                        onClick = { selectBuiltInIcon(choice) },
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(4.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -295,13 +323,11 @@ internal fun TouchButtonAppearanceDialog(
         if (!touch.touchButtonLabels) Text(stringResource(R.string.touch_labels_enable_hint))
         TextButton(enabled = !importingIcon, onClick = {
             label = ""
-            icon = null
+            selectBuiltInIcon(null)
             shape = TouchButtonShape.Theme
             toggle = false
             sizeScale = 1f
             aimOnDrag = null
-            customIcon = null
-            iconImportFailed = false
         }) {
             Text(stringResource(R.string.touch_editor_reset))
         }

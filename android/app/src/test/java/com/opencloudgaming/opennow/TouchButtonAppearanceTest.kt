@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TouchButtonAppearanceTest {
+    @Test fun iconCropKeepsPinchAnchorAndClampsAtSourceEdges() {
+        val initial = IconCrop(800, 400)
+        val zoomed = initial.transform(2f, anchorX = 0.25f, anchorY = -0.25f)
+        assertEquals(200f, zoomed.extent, 0f)
+        assertEquals(450f, zoomed.centerX, 0f)
+        assertEquals(150f, zoomed.centerY, 0f)
+        val corner = zoomed.transform(2f, panX = -5f, panY = 5f)
+        assertEquals(700f, corner.centerX, 0f)
+        assertEquals(100f, corner.centerY, 0f)
+        assertEquals(initial.copy(zoom = 0.5f), corner.transform(0f))
+        assertEquals(IconCrop.MAX_ZOOM, corner.transform(100f).zoom, 0f)
+    }
+
     @Test fun customizationRoundTripsAndDoesNotChangeTheAssignedAction() {
         val touch = AndroidTouchSettings()
             .withExtraButtonAction(0, TouchExtraButtonAction.RightTrigger)

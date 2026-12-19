@@ -142,7 +142,8 @@ internal fun TouchLayoutEditorPanel(
 ) {
     BoxWithConstraints(modifier.safeDrawingPadding().padding(8.dp)) {
         // Leave the top shoulder buttons clear in portrait and the middle clear during play.
-        var offset by remember(maxWidth, maxHeight, adjustments != null) { mutableStateOf(TouchOffset()) }
+        var offset by remember(maxWidth, maxHeight) { mutableStateOf(TouchOffset()) }
+        val compactTools = tools != null && maxWidth < 340.dp
         val dock = when {
             maxHeight > maxWidth -> androidx.compose.ui.BiasAlignment(0f, -0.35f)
             tools != null -> Alignment.Center
@@ -178,10 +179,12 @@ internal fun TouchLayoutEditorPanel(
                         Button(
                             onClick = onDone,
                             shape = RoundedCornerShape(999.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = if (compactTools) 6.dp else 14.dp, vertical = 8.dp),
                         ) {
-                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
+                            if (!compactTools) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
                             Text(stringResource(if (tools == null) R.string.stream_panel_done else R.string.touch_editor_save),
                                 style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                         }

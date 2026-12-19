@@ -40,7 +40,7 @@ val liveCatalogTopAdUnit = "ca-app-pub-7122298728977161/6903384802"
 val liveCatalogInlineAdUnit = "ca-app-pub-7122298728977161/1978231300"
 val testCatalogAdUnit = "ca-app-pub-3940256099942544/2247696110"
 val liveColoursAdUnit = "ca-app-pub-7122298728977161/7896458732"
-val liveQueueBannerAdUnit = "ca-app-pub-7122298728977161/4335216154"
+val liveQueueBannerAdUnit = "ca-app-pub-7122298728977161/8457821230"
 
 android {
     namespace = "com.opencloudgaming.opennow"
@@ -57,8 +57,8 @@ android {
         // target changes are audited; LAN access is permission-gated at its feature boundary.
         //noinspection EditedTargetSdkVersion
         targetSdk = 37
-        versionCode = 227
-        versionName = "2.7.1"
+        versionCode = 232
+        versionName = "2.7.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())
@@ -246,6 +246,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("androidx.work:work-runtime:2.12.0")
 
+    implementation("com.caverock:androidsvg-aar:1.4")
     implementation("io.coil-kt.coil3:coil-compose:3.6.3")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
 

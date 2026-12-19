@@ -47,6 +47,7 @@
     <string name="store_empty_search_filters_body">検索またはフィルターをクリアすると、さらにゲームが表示されます。</string>
     <string name="store_jump_back_in">もう一度プレイ</string>
     <string name="store_coming_next">近日登場</string>
+    <string name="store_no_internet">インターネットに接続されていません。Wi-Fi とモバイルデータ通信をオンにしてください。</string>
     <string name="store_coming_next_subtitle">GeForce NOW の新着タイトル</string>
     <string name="store_continue_playing">プレイを続ける</string>
     <string name="store_in_queue">待機中</string>
