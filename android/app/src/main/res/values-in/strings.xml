@@ -1147,7 +1147,7 @@
     <string name="touch_preset_import">Impor</string>
     <string name="touch_preset_code">Preset YAML</string>
     <string name="touch_preset_code_hint">Salin YAML ini ke berkas .yaml atau bagikan sebagai teks. Nilai yang didukung bisa diedit sebelum diimpor. Kode preset JSON OpenNOW lama tetap didukung.</string>
-    <string name="touch_preset_invalid">Kode preset sentuh OpenNOW ini tidak didukung.</string>
+    <string name="touch_preset_invalid">Preset ini tidak valid atau tidak aman untuk diimpor.</string>
     <string name="touch_preset_applied">Diterapkan ke kontrol saat ini.</string>
     <string name="touch_preset_saved">Preset disimpan.</string>
     <string name="touch_preset_deleted">Preset dihapus.</string>
@@ -1234,7 +1234,7 @@
     <string name="stream_input_use_keyboard_mouse_controller">Keyboard, mouse, atau kontroler</string>
     <string name="stream_menu_shortcut">Pintasan membuka kontrol stream</string>
     <string name="stream_menu_shortcut_description">Pilih pintasan keyboard fisik untuk membuka menu stream. Shift + klik kanan tidak lagi membukanya kecuali Anda menetapkan kombinasi tombol Menu secara eksplisit.</string>
-    <string name="settings_back_as_escape">Kembali mengirim Esc</string>
+    <string name="settings_back_as_escape">Tombol Kembali di keyboard mengirim Esc</string>
     <string name="settings_back_as_escape_description">Tombol Kembali dari keyboard fisik dikirim ke game sebagai Esc saat bermain. Pakai ini kalau keyboard Anda mengirim Esc sebagai Kembali. Untuk membuka kontrol sesi: tekan Kembali di Android, geser dari tepi kiri layar, atau pakai pintasan yang sudah Anda atur.</string>
     <string name="stream_menu_shortcut_configure">Konfigurasi</string>
     <string name="stream_menu_shortcut_dialog_title">Pintasan membuka kontrol stream</string>
@@ -1583,8 +1583,8 @@
     <string name="published_bugs_status_released">Sudah diperbaiki · update ke v%1$s</string>
     <string name="published_bugs_progress">Progres perbaikan</string>
     <string name="published_bugs_percent">%1$d%%</string>
-    <string name="published_bugs_vote">Upvote · %1$d</string>
-    <string name="published_bugs_voted">Sudah upvote · %1$d</string>
+    <string name="published_bugs_vote">Beri suara · %1$d</string>
+    <string name="published_bugs_voted">Sudah memberi suara · %1$d</string>
     <string name="published_bugs_add_logs">Tambah log</string>
     <string name="published_bugs_details">Lihat detail</string>
     <string name="published_bugs_load_more">Muat bug lainnya</string>
