@@ -214,8 +214,8 @@ internal fun SetupFlowContent(
                         ),
                 )
             } else {
-                Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background))
-                if (settings.ambientBackgroundEnabled) AmbientBackground()
+                Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background).glassBackdrop())
+                if (settings.ambientBackgroundEnabled && !glassEnabled && !LocalLightweightUi.current) AmbientBackground()
             }
             Column(
                 Modifier
@@ -499,6 +499,7 @@ private fun SetupAppearanceStep(
         Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
     ) {
+        InterfaceStylePicker(settings, state.canCustomizeAppearance, onSettingsChange)
         val preview: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md)) {
                 SetupAppearancePreview(state)
@@ -553,13 +554,6 @@ private fun SetupAppearanceStep(
                     description = stringResource(R.string.setup_appearance_favorite_icon_desc),
                 ) {
                     onSettingsChange(settings.copy(showFavoriteIconOnGameCards = it))
-                }
-                SettingSwitch(
-                    label = stringResource(R.string.setup_appearance_expressive),
-                    checked = settings.expressiveUi,
-                    description = stringResource(R.string.setup_appearance_expressive_desc),
-                ) {
-                    onSettingsChange(settings.copy(expressiveUi = it))
                 }
                 SettingSwitch(
                     label = stringResource(R.string.settings_live_selected_outlines),
@@ -787,12 +781,14 @@ private fun SetupAppearancePreview(state: OpenNowUiState) {
             fontWeight = FontWeight.SemiBold,
         )
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().glassEdge(windowShape),
             shape = windowShape,
             // The system-wallpaper choice is a real preview: this surface becomes transparent and
             // Android keeps drawing the user's static or live wallpaper underneath it.
             color = if (settings.systemWallpaperBackground) {
                 Color.Transparent
+            } else if (glassEnabled) {
+                MaterialTheme.colorScheme.surfaceVariant
             } else {
                 MaterialTheme.colorScheme.background
             },
@@ -1980,6 +1976,7 @@ private fun SetupReadyStep(settings: AppSettings, tvProfile: Boolean) {
     }
     ControlSection(title = "") {
         SetupSummaryRow(stringResource(R.string.setup_background), backgroundValue)
+        SetupSummaryRow(stringResource(R.string.interface_style), stringResource(settings.interfaceStyle.label))
         SetupSummaryRow(stringResource(R.string.setup_appearance_accent), uiAccentLabel(settings.uiAccent))
         SetupSummaryRow(
             stringResource(R.string.setup_summary_streaming),

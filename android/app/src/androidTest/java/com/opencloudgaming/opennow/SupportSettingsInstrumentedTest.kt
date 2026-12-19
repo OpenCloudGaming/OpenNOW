@@ -85,4 +85,61 @@ class SupportSettingsInstrumentedTest {
         start.assertIsDisplayed()
         compose.runOnIdle { check(stopped) }
     }
+
+    @Test fun fullTestShowsBothSpeedsWithoutWifiSignalData() {
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    NetworkTestPanel(StreamSettings(), {}) { speed, step ->
+                        check(speed)
+                        step(NetworkTestStep.Upload)
+                        NetworkTestResult(
+                            AndroidRuntimeDiagnosticsSnapshot(networkKind = AndroidNetworkKind.Wifi),
+                            speedRequested = true,
+                            download = TransferMeasurement(42_000),
+                            upload = TransferMeasurement(12_500),
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText(compose.activity.getString(R.string.network_test_full)).performScrollTo().performClick()
+        for (speed in listOf(42.0, 12.5)) {
+            compose.onNodeWithText(compose.activity.getString(R.string.network_test_mbps, speed))
+                .performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    @Test fun aboutVersionStillUnlocksDeveloperOptions() {
+        var settings = AppSettings()
+        compose.setContent {
+            OpenNowTheme(settings, physicalControllerConnected = false) {
+                ExpressiveSection { AppVersionPanel(settings) { settings = it } }
+            }
+        }
+        val build = compose.onNodeWithText("Build ${BuildConfig.VERSION_CODE}")
+        repeat(DEVELOPER_OPTIONS_TAP_COUNT) { build.performClick() }
+        compose.runOnIdle { check(settings.developerOptionsUnlocked) }
+    }
+
+    @Test fun accountActionsAndUsageRemainReachable() {
+        val state = OpenNowUiState(savedAccounts = listOf(SavedAccount("sample", "Test Player")))
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        compose.setContent {
+            OpenNowTheme(state.settings, physicalControllerConnected = false) {
+                ExpressiveSection {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        AccountSettingsPanel(state, model, {})
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Test Player").assertIsDisplayed()
+        for (label in listOf(R.string.account_switch, R.string.account_add, R.string.account_sign_out,
+            R.string.account_play_time_stats, R.string.account_cloud_storage, R.string.settings_store_connections)) {
+            compose.onNodeWithText(compose.activity.getString(label)).performScrollTo().assertIsDisplayed()
+        }
+    }
 }

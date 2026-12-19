@@ -79,16 +79,17 @@ import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.floor
 
-internal enum class LoginService { Nvidia, Boosteroid }
+internal enum class LoginService { Nvidia, Boosteroid, Xbox }
 
 @Composable
 internal fun LoginServiceSelector(
     selected: LoginService?,
     onNvidia: () -> Unit,
     onBoosteroid: () -> Unit,
+    onXbox: () -> Unit,
     nvidiaChoice: (@Composable () -> Unit)? = null,
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (nvidiaChoice != null) nvidiaChoice()
         else FilterChip(
             selected = selected == LoginService.Nvidia,
@@ -99,6 +100,11 @@ internal fun LoginServiceSelector(
             selected = selected == LoginService.Boosteroid,
             onClick = onBoosteroid,
             label = { Text(stringResource(R.string.boosteroid_name)) },
+        )
+        FilterChip(
+            selected = selected == LoginService.Xbox,
+            onClick = onXbox,
+            label = { Text(stringResource(R.string.xbox_name)) },
         )
     }
 }
@@ -188,13 +194,14 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                 )
                 Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 24.dp))
                 if (BOOSTEROID_AVAILABLE) {
-                    if (deviceLoginPrompt == null && !normalLoginBusy && !state.boosteroid.signingIn) {
+                    if (deviceLoginPrompt == null && !normalLoginBusy && !state.partner.signingIn) {
                         val showAllianceOptions = state.providers.size > 1 ||
                             !state.selectedProvider.code.equals("NVIDIA", ignoreCase = true)
                         LoginServiceSelector(
                             selected = LoginService.Nvidia,
                             onNvidia = {},
                             onBoosteroid = viewModel::signInToBoosteroid,
+                            onXbox = { viewModel.addCloudAccount(xboxLoginProvider) },
                             nvidiaChoice = if (showAllianceOptions) {
                                 {
                                     ProviderPicker(
@@ -216,7 +223,7 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                 } ?: Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = { viewModel.login() },
-                        enabled = !normalLoginBusy && !state.boosteroid.signingIn,
+                        enabled = !normalLoginBusy && !state.partner.signingIn,
                         modifier = Modifier.focusRequester(signInFocusRequester),
                         colors = ButtonDefaults.buttonColors(
                             disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),

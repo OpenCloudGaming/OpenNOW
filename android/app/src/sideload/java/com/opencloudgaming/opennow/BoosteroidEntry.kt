@@ -6,5 +6,5 @@ import kotlinx.coroutines.CoroutineScope
 
 internal const val BOOSTEROID_AVAILABLE = true
 
-internal fun createBoosteroidIntegration(application: Application, scope: CoroutineScope): BoosteroidIntegration =
-    BoosteroidController(application, scope)
+internal fun createPartners(application: Application, scope: CoroutineScope): List<PartnerIntegration> =
+    listOf(BoosteroidController(application, scope), com.opencloudgaming.opennow.xbox.XboxController(application, scope))

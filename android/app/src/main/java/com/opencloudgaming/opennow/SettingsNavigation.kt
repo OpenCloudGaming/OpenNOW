@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -46,9 +47,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.opencloudgaming.opennow.ui.controls.SettingsGroupHeading
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
-import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
 
 internal enum class SettingsCategory(
     @StringRes val titleRes: Int,
@@ -115,7 +114,7 @@ private fun SettingsAccountCard(
     val label = stringResource(R.string.settings_category_account)
     val email = account?.email?.takeIf { it.isNotBlank() }
     val name = account?.displayName?.takeIf { it.isNotBlank() } ?: email ?: label
-    val tier = state.subscriptionInfo?.membershipTier?.takeUnless { state.boosteroid.active || it.isBlank() }
+    val tier = state.subscriptionInfo?.membershipTier?.takeUnless { state.partner.active || it.isBlank() }
         ?: account?.membershipTier?.takeIf { it.isNotBlank() }
     val subtitle = when {
         account == null -> if (rail) null else stringResource(R.string.settings_category_account_summary)
@@ -123,13 +122,10 @@ private fun SettingsAccountCard(
         else -> listOfNotNull(email?.takeUnless { it == name }, tier).joinToString(" · ").ifBlank { null }
     }
     val colors = MaterialTheme.colorScheme
-    NavigationRow(rail, active, onClick, colors.surfaceVariant) {
-        Box(
-            Modifier.size(if (rail) 34.dp else 46.dp).background(colors.primary, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
+    NavigationRow(rail, active, onClick, background = if (rail) colors.surfaceVariant else accentSurface()) {
+        ExpressiveBadge(if (rail) 34.dp else 56.dp, profile = true) {
             if (account == null) {
-                Icon(SettingsCategory.Account.icon, null, tint = colors.onPrimary)
+                Icon(SettingsCategory.Account.icon, null, modifier = Modifier.size(if (rail) 20.dp else 28.dp))
             } else {
                 Text(
                     name.substring(0, name.offsetByCodePoints(0, 1)).uppercase(), color = colors.onPrimary,
@@ -141,7 +137,8 @@ private fun SettingsAccountCard(
             Text(
                 name, color = colors.onSurface,
                 modifier = if (name == label) Modifier else Modifier.semantics { contentDescription = label },
-                style = if (rail) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                style = if (rail) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             if (subtitle != null) Text(
@@ -167,6 +164,7 @@ private val navigationGroups = listOf(
     ),
 )
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun SettingsNavigation(
     state: OpenNowUiState,
@@ -176,7 +174,7 @@ internal fun SettingsNavigation(
     rail: Boolean = false,
     active: SettingsCategory? = null,
     tvProfile: Boolean = false,
-) {
+) = ExpressiveSection {
     val colors = MaterialTheme.colorScheme
     Column(
         modifier = if (rail) Modifier.fillMaxSize().focusGroup()
@@ -191,14 +189,19 @@ internal fun SettingsNavigation(
                 stringResource(R.string.nav_settings),
                 modifier = Modifier.weight(1f).semantics { heading() },
                 color = colors.onBackground,
-                style = if (rail) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineLarge,
+                style = if (rail) MaterialTheme.typography.titleLarge else MaterialTheme.typography.displaySmall,
+                fontWeight = FontWeight.Bold,
             )
-            IconButton(
+            FilledIconButton(
                 onClick = onOpenSearch,
-                modifier = Modifier.background(colors.surfaceVariant, CircleShape),
+                modifier = Modifier.size(if (rail) 48.dp else 52.dp),
+                shapes = IconButtonDefaults.shapes(),
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = accentSurface(), contentColor = colors.primary,
+                ),
             ) {
                 Icon(painterResource(R.drawable.ic_search), stringResource(R.string.search_settings),
-                    tint = colors.onSurface, modifier = Modifier.size(22.dp))
+                    modifier = Modifier.size(24.dp))
             }
         }
         Column(
@@ -210,22 +213,36 @@ internal fun SettingsNavigation(
                 onSelectCategory(SettingsCategory.Account)
             }
             if (!rail) SettingsDonationBanner()
-            navigationGroups.forEachIndexed { index, (label, members) ->
+            navigationGroups.forEach { (label, members) ->
+                val visible = remember(categories, members) { members.filter { it in categories } }
+                if (visible.isEmpty()) return@forEach
                 if (rail) {
-                    if (index > 0) HorizontalDivider(color = OpenNowPalette.PanelHairline)
+                    HorizontalDivider(color = OpenNowPalette.PanelHairline)
                 } else {
-                    SettingsGroupHeading(stringResource(label), Modifier.padding(top = 8.dp))
+                    Text(
+                        stringResource(label),
+                        Modifier.padding(start = 6.dp, top = 6.dp).semantics { heading() },
+                        color = colors.primary,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
+                val groupShape = panelShape()
                 Column(
-                    if (rail) Modifier else Modifier.clip(MaterialTheme.shapes.large).background(colors.surfaceVariant),
+                    modifier = if (rail) Modifier else Modifier.fillMaxWidth()
+                        .glassEdge(groupShape).clip(groupShape).background(colors.surfaceVariant),
+                    verticalArrangement = Arrangement.spacedBy(if (rail) 2.dp else 0.dp),
                 ) {
-                    members.forEachIndexed row@{ rowIndex, category ->
-                        if (category !in categories) return@row
-                        if (!rail && rowIndex > 0) HorizontalDivider(color = OpenNowPalette.PanelHairline)
+                    visible.forEachIndexed { index, category ->
+                        if (!rail && index > 0) HorizontalDivider(
+                            Modifier.padding(start = 68.dp, end = 16.dp),
+                            color = colors.onSurface.copy(alpha = .12f),
+                        )
                         SettingsCategoryRow(
                             category = category,
                             rail = rail,
                             active = active == category,
+                            shape = if (rail) CircleShape else RectangleShape,
                             summary = when {
                                 rail -> null
                                 tvProfile || category == SettingsCategory.Stream -> stringResource(category.summaryRes)
@@ -256,13 +273,23 @@ private fun SettingsCategoryRow(
     category: SettingsCategory,
     rail: Boolean,
     active: Boolean,
+    shape: androidx.compose.ui.graphics.Shape,
     summary: String?,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    NavigationRow(rail, active, onClick, grouped = !rail) { highlight ->
-        Icon(category.icon, null, tint = if (highlight) colors.primary else colors.onSurface,
-            modifier = Modifier.size(if (rail) 19.dp else 22.dp))
+    val background = Color.Transparent
+    NavigationRow(rail, active, onClick, background, shape) { highlight ->
+        if (rail) {
+            Icon(category.icon, null, tint = if (highlight) colors.primary else colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp))
+        } else {
+            Box(Modifier.size(38.dp).background(if (highlight) colors.primary else accentSurface(), CircleShape),
+                contentAlignment = Alignment.Center) {
+                Icon(category.icon, null, tint = if (highlight) colors.onPrimary else colors.primary,
+                    modifier = Modifier.size(22.dp))
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
                 stringResource(category.titleRes),
@@ -282,14 +309,14 @@ private fun NavigationRow(
     rail: Boolean,
     active: Boolean,
     onClick: () -> Unit,
-    background: Color = Color.Transparent,
-    grouped: Boolean = false,
+    background: Color,
+    shape: androidx.compose.ui.graphics.Shape = panelShape(if (rail) 20 else 28),
     content: @Composable RowScope.(Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     val highlight = focused || active
-    val radius = if (rail) OpenNowRadius.md else OpenNowRadius.lg
+    val focusRadius = if (rail) 24.dp else 20.dp
     // Deep links and rotation can select an item below the visible part of a short rail.
     val selection = if (rail) {
         val requester = remember { BringIntoViewRequester() }
@@ -300,15 +327,15 @@ private fun NavigationRow(
         }
         Modifier.bringIntoViewRequester(requester).semantics { selected = active }
     } else Modifier
-    Box(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth().glassEdge(shape, glassEnabled && !rail && background != Color.Transparent)) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = if (rail) 48.dp else 56.dp)
                 .then(selection)
-                .then(if (grouped) Modifier else Modifier.clip(RoundedCornerShape(radius)))
+                .clip(if (focused) RoundedCornerShape(focusRadius) else shape)
                 .onFocusChanged { focused = it.isFocused }
-                .background(if (highlight) colors.primary.copy(alpha = 0.13f) else background)
+                .background(if (highlight) accentSurface() else background)
                 .clickable(onClick = onClick)
                 .padding(horizontal = if (rail) 10.dp else 16.dp, vertical = if (rail) 6.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -320,6 +347,6 @@ private fun NavigationRow(
                 tint = colors.onSurfaceVariant, modifier = Modifier.size(20.dp),
             )
         }
-        InteractionFocusFrame(focused, radius, LocalAbsoluteCinemaEffects.current)
+        InteractionFocusFrame(focused, focusRadius, LocalAbsoluteCinemaEffects.current)
     }
 }

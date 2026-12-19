@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow.ui.controls
 
+import com.opencloudgaming.opennow.glassEdge
+import com.opencloudgaming.opennow.panelShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -384,10 +386,16 @@ private fun GroupedControlSection(
         horizontalPadding = 16.dp,
     )
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (title.isNotBlank()) SettingsGroupHeading(title)
+        if (title.isNotBlank()) Text(
+            title,
+            modifier = Modifier.padding(start = 6.dp).semantics { heading() },
+            color = style.titleColor,
+            style = style.titleStyle,
+            fontWeight = style.titleWeight,
+        )
         Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
+            modifier = Modifier.fillMaxWidth().glassEdge(panelShape()),
+            shape = panelShape(),
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 contentColor = MaterialTheme.colorScheme.onSurface,

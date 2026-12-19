@@ -98,7 +98,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -142,7 +141,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
@@ -453,42 +451,61 @@ internal fun shouldShowAppWallpaper(
         (page == AppPage.Home || page == AppPage.Library || page == AppPage.Settings) &&
         shouldShowCatalogWallpaper(settings)
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OpenNowTheme(
     settings: AppSettings,
     physicalControllerConnected: Boolean,
     runtimeCodecReport: RuntimeCodecReport? = null,
+    prioritizeStream: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val accent = settings.uiAccent.themeColor
-    val fallbackScheme = darkColorScheme(
-        primary = accent,
-        onPrimary = OpenNowPalette.OnAccent,
-        background = Background,
-        surface = Panel,
-        surfaceVariant = PanelAlt,
-        onBackground = TextPrimary,
-        onSurface = TextPrimary,
-        onSurfaceVariant = TextMuted,
-        secondary = settings.uiAccent.themeSecondaryColor,
-        errorContainer = OpenNowPalette.ErrorContainer,
-        onErrorContainer = OpenNowPalette.OnErrorContainer,
-    )
-    val colorScheme = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        dynamicDarkColorScheme(context).copy(
+    val configuration = LocalConfiguration.current
+    val colorScheme = remember(context, configuration, settings.uiAccent, settings.dynamicColor, settings.interfaceStyle) {
+        val fallbackScheme = darkColorScheme(
             primary = accent,
             onPrimary = OpenNowPalette.OnAccent,
+            background = Background,
+            surface = Panel,
+            surfaceVariant = PanelAlt,
+            onBackground = TextPrimary,
+            onSurface = TextPrimary,
+            onSurfaceVariant = TextMuted,
             secondary = settings.uiAccent.themeSecondaryColor,
-            tertiary = Green,
             errorContainer = OpenNowPalette.ErrorContainer,
             onErrorContainer = OpenNowPalette.OnErrorContainer,
         )
-    } else {
-        fallbackScheme
+        val base = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            dynamicDarkColorScheme(context).copy(
+                primary = accent,
+                onPrimary = OpenNowPalette.OnAccent,
+                secondary = settings.uiAccent.themeSecondaryColor,
+                tertiary = Green,
+                errorContainer = OpenNowPalette.ErrorContainer,
+                onErrorContainer = OpenNowPalette.OnErrorContainer,
+            )
+        } else {
+            fallbackScheme
+        }
+        when (settings.interfaceStyle) {
+            InterfaceStyle.Default -> base
+            InterfaceStyle.Material3 -> base.copy(
+                surfaceVariant = androidx.compose.ui.graphics.lerp(base.surfaceVariant, accent, .045f),
+            )
+            InterfaceStyle.LiquidGlass -> base.copy(
+                surface = base.surface.copy(alpha = .82f),
+                surfaceVariant = base.surfaceVariant.copy(alpha = .68f),
+                onSurfaceVariant = Color(0xffe0e7ef),
+            )
+        }
     }
     val lowRamDevice = remember(context) {
-        (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memory = ActivityManager.MemoryInfo()
+        runCatching { manager?.getMemoryInfo(memory) }
+        needsLightweightUi(manager?.isLowRamDevice == true, memory.totalMem, android.os.Process.is64Bit())
     }
     val automaticallyReduceMotion = shouldAutomaticallyReduceUiMotion(
         lowPowerGpuProfile = runtimeCodecReport?.lowPowerGpuProfile == true,
@@ -508,7 +525,8 @@ fun OpenNowTheme(
         }.getOrDefault(1f)
         shouldReduceControllerFocusMotion(systemScale, settings.controllerBackgroundAnimations)
     }
-    val reduceMotion = userOrSystemReduceMotion || automaticallyReduceMotion
+    val lightweight = automaticallyReduceMotion || prioritizeStream
+    val reduceMotion = userOrSystemReduceMotion || lightweight
     val selectionEffectStyle = settings.activeSelectionEffectStyle()
     val gamingHandheld = remember { isGamingHandheldDevice() }
     val openNowHaptics = rememberOpenNowHaptics(
@@ -517,8 +535,10 @@ fun OpenNowTheme(
         handheldFeedback = gamingHandheld,
     )
     CompositionLocalProvider(
+        LocalInterfaceStyle provides settings.interfaceStyle,
+        LocalLightweightUi provides lightweight,
         LocalReduceMotion provides reduceMotion,
-        LocalReduceForegroundMotion provides userOrSystemReduceMotion,
+        LocalReduceForegroundMotion provides (userOrSystemReduceMotion || prioritizeStream),
         LocalOpenNowHaptics provides openNowHaptics,
         LocalActiveSelectionColor provides selectionEffectStyle.color,
         LocalActiveSelectionSecondaryColor provides selectionEffectStyle.secondaryColor,
@@ -534,11 +554,32 @@ fun OpenNowTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = OpenNowTypography,
-            shapes = OpenNowShapes,
+            shapes = remember(settings.interfaceStyle) {
+                when (settings.interfaceStyle) {
+                    InterfaceStyle.Default -> OpenNowShapes
+                    InterfaceStyle.Material3 -> androidx.compose.material3.Shapes()
+                    InterfaceStyle.LiquidGlass -> OpenNowShapes.copy(
+                        medium = RoundedCornerShape(18.dp),
+                        large = RoundedCornerShape(24.dp),
+                        extraLarge = RoundedCornerShape(30.dp),
+                    )
+                }
+            },
+            motionScheme = remember(reduceMotion, settings.interfaceStyle) {
+                if (!reduceMotion && settings.interfaceStyle == InterfaceStyle.Material3)
+                    androidx.compose.material3.MotionScheme.expressive() else androidx.compose.material3.MotionScheme.standard()
+            },
             content = content,
         )
     }
 }
+
+// UI-only policy. Do not change codec selection or negotiated stream quality.
+internal fun needsLightweightUi(lowRam: Boolean, totalBytes: Long, is64Bit: Boolean): Boolean =
+    lowRam || !is64Bit || totalBytes in 1L..(4L * 1024 * 1024 * 1024)
+
+internal fun prioritizeStreamRendering(status: String): Boolean =
+    status != "idle" && status != "queue"
 
 internal fun shouldAutomaticallyReduceUiMotion(
     lowPowerGpuProfile: Boolean,
@@ -557,7 +598,12 @@ fun OpenNowApp(
     onMicrophoneCaptureActiveChange: (Boolean) -> Unit = {},
 ) {
     val actualState by viewModel.screenState.collectAsStateWithLifecycle()
-    val state = rememberDemoPresentation(actualState)
+    val visibleSettings = remember(actualState.settings, actualState.canCustomizeAppearance) {
+        actualState.settings.forAppearanceAccess(actualState.canCustomizeAppearance)
+    }
+    val state = rememberDemoPresentation(
+        if (visibleSettings === actualState.settings) actualState else actualState.copy(settings = visibleSettings),
+    )
     CompositionLocalProvider(LocalDemoMode provides actualState.settings.demoMode) {
         OpenNowAppContent(viewModel, state, onMicrophoneCaptureActiveChange)
     }
@@ -618,7 +664,7 @@ private fun OpenNowAppContent(
     val showUpdatePrompt = updatePromptKey != null &&
         updatePromptKey != hiddenUpdatePromptKey &&
         !showSetupFlow &&
-        !state.boosteroid.signingIn &&
+        !state.partner.signingIn &&
         !showSessionReport &&
         !showCompletedSessionBugReport &&
         !diagnosticDialogVisible &&
@@ -631,7 +677,7 @@ private fun OpenNowAppContent(
         !showSessionReport &&
         !showCompletedSessionBugReport &&
         !diagnosticDialogVisible &&
-        state.deviceLoginPrompt == null && !state.boosteroid.signingIn &&
+        state.deviceLoginPrompt == null && !state.partner.signingIn &&
         state.pendingStoreChoiceGame == null &&
         state.pendingMembershipNotice == null &&
         state.pendingPrintedWasteGame == null &&
@@ -774,6 +820,7 @@ private fun OpenNowAppContent(
         settings = state.settings,
         physicalControllerConnected = physicalControllerConnected,
         runtimeCodecReport = state.codecReport,
+        prioritizeStream = prioritizeStreamRendering(state.streamStatus),
     ) {
         val controllerLink by viewModel.controllerLink.collectAsStateWithLifecycle()
         controllerLink?.let { link ->
@@ -787,6 +834,7 @@ private fun OpenNowAppContent(
             physicalControllerConnected = physicalControllerConnected,
         ) {
             val primaryColor = MaterialTheme.colorScheme.primary
+            val showLoginGlow = !systemWallpaperVisible && !state.hasCloudAccount && !showSetupFlow && !LocalLightweightUi.current
             CompositionLocalProvider(
                 LocalTvLoadingProfile provides state.androidTvProfile,
                 LocalControllerFocusEnabled provides controllerFocusEnabled,
@@ -800,7 +848,7 @@ private fun OpenNowAppContent(
                             else MaterialTheme.colorScheme.background,
                         )
                         .drawWithCache {
-                            if (systemWallpaperVisible) {
+                            if (!showLoginGlow) {
                                 onDrawBehind { }
                             } else {
                                 val brush = Brush.radialGradient(
@@ -829,18 +877,18 @@ private fun OpenNowAppContent(
                             else -> LoginScreen(state, viewModel)
                         }
                     }
-                    state.boosteroid.loginPrompt?.let { prompt ->
+                    state.partner.loginPrompt?.let { prompt ->
                         LaunchedEffect(prompt.verificationUri, state.androidTvProfile) {
                             if (!state.androidTvProfile) openExternalUrl(context, prompt.verificationUri)
                         }
                         AlertDialog(
-                            onDismissRequest = viewModel::cancelBoosteroidSignIn,
+                            onDismissRequest = viewModel::cancelPartnerSignIn,
                             title = { Text(stringResource(R.string.action_sign_in)) },
                             text = {
                                 DeviceLoginPanel(
                                     prompt = prompt,
                                     phase = stringResource(R.string.boosteroid_waiting_for_sign_in),
-                                    onCancel = viewModel::cancelBoosteroidSignIn,
+                                    onCancel = viewModel::cancelPartnerSignIn,
                                     modifier = Modifier.fillMaxWidth(),
                                     qrMaxSize = 175.dp,
                                 )
@@ -848,13 +896,13 @@ private fun OpenNowAppContent(
                             confirmButton = {},
                         )
                     }
-                    state.boosteroid.error?.let { message ->
+                    state.partner.error?.let { message ->
                         AlertDialog(
-                            onDismissRequest = viewModel::dismissBoosteroidError,
+                            onDismissRequest = viewModel::dismissPartnerError,
                             title = { Text(stringResource(R.string.app_name)) },
                             text = { Text(stringResource(message)) },
                             confirmButton = {
-                                TextButton(onClick = viewModel::dismissBoosteroidError) {
+                                TextButton(onClick = viewModel::dismissPartnerError) {
                                     Text(stringResource(R.string.action_ok))
                                 }
                             },
@@ -976,7 +1024,7 @@ private fun OpenNowAppContent(
                         state.pendingBatteryOptimizationLaunch == null && state.pendingLaunchRecovery == null &&
                         state.error == null && !state.loginToolsVisible) {
                         if (!state.supportNoticeDismissed && !state.initializing &&
-                            !state.boosteroid.signingIn && state.boosteroid.error == null &&
+                            !state.partner.signingIn && state.partner.error == null &&
                             !spaceUiEnableConfirmationPending && !state.awaitingLaunchInputModeChoice
                         ) {
                             SupportNoticeDialog(onDismiss = viewModel::dismissSupportNotice)
@@ -1134,6 +1182,14 @@ private fun MainShell(
         val phoneLandscapeChrome = !tvProfile && !inStream && isPhoneLandscape(maxWidth, maxHeight)
         val portraitChrome = !inStream && maxHeight >= maxWidth
         val showNavigationRail = !inStream && (tvProfile || phoneLandscapeChrome)
+        val currentTarget = when (state.page) {
+            AppPage.Home -> SearchTarget.Store
+            AppPage.Library -> SearchTarget.Library
+            AppPage.Settings -> SearchTarget.Settings
+            AppPage.Stream -> null
+        }
+        val bottomSearch = glassEnabled && !spaceUi && !showNavigationRail &&
+            currentTarget != null && visibleSearchTarget == currentTarget
         val scrollChromePage = state.page == AppPage.Home || state.page == AppPage.Library
         val wallpaperPage = scrollChromePage || state.page == AppPage.Settings
         val tvCatalogChrome = tvProfile && scrollChromePage
@@ -1151,20 +1207,27 @@ private fun MainShell(
             }
         }
         val systemWallpaperVisible = shouldShowSystemWallpaperBackground(state.settings, inStream)
-        if (!systemWallpaperVisible) {
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+        // The root already supplies the opaque base. Video and wallpaper need no extra wash.
+        if (!inStream && !systemWallpaperVisible && !spaceUi && glassEnabled &&
+            !state.settings.nerdCatalogBackground && !LocalLightweightUi.current
+        ) {
+            Box(Modifier.fillMaxSize().glassBackdrop())
         }
         // A chosen app wallpaper stays visible through Settings as well as Store and Library.
         // Stream surfaces remain opaque so custom art can never compete with video or overlays.
         val wallpaperVisible = !spaceUi && shouldShowAppWallpaper(state.page, inStream, state.settings)
+        val tabBackdrop = rememberTabBackdrop(wallpaperVisible && !showNavigationRail)
         if (wallpaperVisible) {
             CatalogWallpaperBackdrop(
+                modifier = Modifier.tabBackdropSource(tabBackdrop),
                 settings = state.settings,
                 tvProfile = tvProfile,
                 width = maxWidth,
                 height = maxHeight,
             )
-        } else if (!inStream && !spaceUi && state.settings.ambientBackgroundEnabled) {
+        } else if (!inStream && !spaceUi && !LocalLightweightUi.current &&
+            (!glassEnabled || systemWallpaperVisible) && state.settings.ambientBackgroundEnabled
+        ) {
             AmbientBackground()
         }
 
@@ -1184,45 +1247,40 @@ private fun MainShell(
                                 onCancel = { viewModel.stopStream(StreamStopOrigin.MinimizedQueueCancel) },
                             )
                         }
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            tonalElevation = 0.dp,
-                        ) {
-                            BottomNavItem(
-                                selected = state.page == AppPage.Home,
-                                onClick = {
+                        if (bottomSearch && currentTarget != null) {
+                            val query = when (currentTarget) {
+                                SearchTarget.Store -> state.catalogSearch
+                                SearchTarget.Library -> state.librarySearch
+                                SearchTarget.Settings -> settingsSearchQuery
+                            }
+                            val update: (String) -> Unit = when (currentTarget) {
+                                SearchTarget.Store -> viewModel::setCatalogSearch
+                                SearchTarget.Library -> viewModel::setLibrarySearch
+                                SearchTarget.Settings -> { text -> settingsSearchQuery = text }
+                            }
+                            GlassSearchBar(
+                                target = currentTarget,
+                                query = query,
+                                searching = currentTarget == SearchTarget.Store && state.catalogQueryLoading && query.isNotBlank(),
+                                onQueryChange = update,
+                                onClose = {
+                                    if (query.isNotEmpty()) update("")
                                     visibleSearchTarget = null
-                                    viewModel.setPage(AppPage.Home)
                                 },
-                                iconRes = R.drawable.ic_tab_store,
-                                label = stringResource(R.string.nav_store),
                             )
-                            BottomNavItem(
-                                // Search is a mode, not a destination: it never claims selection.
-                                selected = false,
-                                onClick = { revealSearch() },
-                                iconRes = R.drawable.ic_search,
-                                label = stringResource(R.string.nav_search),
-                            )
-                            BottomNavItem(
-                                selected = state.page == AppPage.Library,
-                                onClick = {
+                        } else AppBottomTabs(
+                            backdrop = tabBackdrop,
+                            page = state.page,
+                            hasMessage = state.appMessage != null,
+                            onSearch = { revealSearch() },
+                            onNavigate = { page ->
+                                if (page == AppPage.Settings) navigateFromAppChrome(page)
+                                else {
                                     visibleSearchTarget = null
-                                    viewModel.setPage(AppPage.Library)
-                                },
-                                iconRes = R.drawable.ic_tab_library,
-                                label = stringResource(R.string.nav_library),
-                            )
-                            BottomNavItem(
-                                selected = state.page == AppPage.Settings,
-                                onClick = {
-                                    navigateFromAppChrome(AppPage.Settings)
-                                },
-                                iconRes = R.drawable.ic_tab_settings,
-                                label = stringResource(R.string.nav_settings),
-                                showNotificationDot = state.appMessage != null,
-                            )
-                        }
+                                    viewModel.setPage(page)
+                                }
+                            },
+                        )
                     }
                 }
             },
@@ -1465,6 +1523,7 @@ private fun MainShell(
                                             topBarFocusRequester = catalogFilterFocusRequester.takeIf {
                                                 storeControlsInTopBar
                                             },
+                                            bottomSearch = bottomSearch,
                                             searchRequested = visibleSearchTarget == SearchTarget.Store,
                                             catalogAdAccess = catalogAdAccess,
                                             onSearchDismissed = {
@@ -1483,6 +1542,7 @@ private fun MainShell(
                                             topBarFocusRequester = catalogFilterFocusRequester.takeIf {
                                                 libraryControlsInTopBar
                                             },
+                                            bottomSearch = bottomSearch,
                                             searchRequested = visibleSearchTarget == SearchTarget.Library,
                                             catalogAdAccess = catalogAdAccess,
                                             onSearchDismissed = {
@@ -1496,6 +1556,7 @@ private fun MainShell(
                                             state = state,
                                             viewModel = viewModel,
                                             tvProfile = tvProfile,
+                                            bottomSearch = bottomSearch,
                                             searchRequested = visibleSearchTarget == SearchTarget.Settings,
                                             searchQuery = settingsSearchQuery,
                                             backRequestToken = settingsBackRequestToken,
@@ -1508,8 +1569,8 @@ private fun MainShell(
                                             onDetailRouteChange = { settingsDetailRouteOpen = it },
                                             onOpenSearch = { revealSearch(SearchTarget.Settings) },
                                         )
-                                        AppPage.Stream -> if (state.boosteroid.active) {
-                                            viewModel.BoosteroidStream(state)
+                                        AppPage.Stream -> if (state.partner.active) {
+                                            viewModel.PartnerStream(state)
                                         } else {
                                             StreamScreen(
                                                 state = state,
@@ -1543,13 +1604,13 @@ private fun MainShell(
                         StorePersonalRail.InQueue -> stringResource(R.string.store_remove_from_queue, game.title)
                         null -> when {
                             !libraryRemoval -> null
-                            state.boosteroid.active -> stringResource(R.string.boosteroid_remove_game)
+                            state.partner.active -> stringResource(R.string.boosteroid_remove_game)
                             else -> stringResource(R.string.library_remove_gfn_game, game.title)
                         }
                     }
                     val removeConfirmationText = if (libraryRemoval) {
                         stringResource(
-                            if (state.boosteroid.active) R.string.boosteroid_remove_game_body else R.string.library_remove_gfn_game_body,
+                            if (state.partner.active) R.string.boosteroid_remove_game_body else R.string.library_remove_gfn_game_body,
                             game.title,
                             libraryVariants.map { gameStoreDisplayName(it.store) }.distinct().joinToString(", "),
                         )
@@ -1569,11 +1630,11 @@ private fun MainShell(
                         }
                         null -> if (libraryRemoval) ({ viewModel.removeLibraryGame(game) }) else null
                     }
-                    val onAddToLibrary = if (state.boosteroid.active && !isGameInLibrary(game)) {
-                        { viewModel.addBoosteroidLibraryGame(game) }
+                    val onAddToLibrary = if (state.partner.active && !isGameInLibrary(game)) {
+                        { viewModel.addPartnerLibraryGame(game) }
                     } else null
                     val allowHomeShortcut = !tvProfile && !state.settings.demoMode && state.authSession != null &&
-                        !state.boosteroid.active && !game.isBoosteroidGame
+                        !state.partner.active && !game.isPartnerGame
                     val layoutKey = game.touchLayoutKey()?.takeUnless { tvProfile }
                     var choosingLayout by remember(game.id) { mutableStateOf(false) }
                     val chooseLayout: (() -> Unit)? = if (layoutKey == null) null else ({ choosingLayout = true })
@@ -1783,9 +1844,10 @@ private fun AppNavigationRail(
         contentAlignment = if (showSettingsBack) Alignment.BottomCenter else Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(26.dp),
-            color = navigationRailScrim(
+            modifier = Modifier.fillMaxWidth().glassEdge(panelShape(26)),
+            shape = panelShape(26),
+            color = if (glassEnabled && state.settings.navigationRailBackgroundOpacity == null)
+                MaterialTheme.colorScheme.surface else navigationRailScrim(
                 darkenForCatalogBackground = darkenForCatalogBackground,
                 staticOutlines = staticOutlines,
                 tvProfile = state.androidTvProfile,
@@ -2063,7 +2125,7 @@ private data class TopBarMusicControl(
 )
 
 @Composable
-private fun RowScope.BottomNavItem(
+internal fun RowScope.BottomNavItem(
     selected: Boolean,
     onClick: () -> Unit,
     iconRes: Int,
@@ -2071,7 +2133,6 @@ private fun RowScope.BottomNavItem(
     showNotificationDot: Boolean = false,
 ) {
     val haptics = LocalOpenNowHaptics.current
-    // See AppNavigationRailItem: the tab bar is the rail rotated, and keeps the same fixed tint.
     val navTint = NavigationSelectionColor
     val reduceMotion = LocalReduceMotion.current
     val iconScale by animateFloatAsState(
@@ -2131,7 +2192,7 @@ private fun RowScope.BottomNavItem(
 }
 
 @Composable
-private fun NavigationNotificationDot(modifier: Modifier = Modifier) {
+internal fun NavigationNotificationDot(modifier: Modifier = Modifier) {
     Box(
         modifier
             .size(8.dp)
@@ -2157,12 +2218,17 @@ private fun TopStatusBar(
     showChromeScrim: Boolean = true,
     content: @Composable RowScope.() -> Unit = {},
 ) {
-    val barScrim = if (showChromeScrim) ChromeScrim else Color.Transparent
+    val barScrim = when {
+        glassEnabled -> MaterialTheme.colorScheme.surfaceVariant
+        showChromeScrim -> ChromeScrim
+        else -> Color.Transparent
+    }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 5.dp),
-        shape = RoundedCornerShape(24.dp),
+            .padding(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 5.dp)
+            .glassEdge(panelShape()),
+        shape = panelShape(),
         color = barScrim,
         border = if (LocalGameCardBordersEnabled.current) {
             BorderStroke(0.5.dp, Color.White)
@@ -2312,7 +2378,7 @@ internal fun TopBarProfileMenu(
         ) {
             OpenNowAppIcon(
                 size = 32.dp,
-                boosteroid = state.boosteroid.active,
+                boosteroid = state.partner.active && !state.xboxActive,
                 animate = shouldAnimateOpenNowAppIcon(
                     codecReport = state.codecReport,
                     reduceMotion = LocalReduceMotion.current,
@@ -2592,6 +2658,7 @@ internal fun NativeSearchField(
     focusRequester: FocusRequester? = null,
     onOpen: (() -> Unit)? = null,
     gamepadImeMode: Boolean = false,
+    embedded: Boolean = false,
 ) {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -2612,15 +2679,15 @@ internal fun NativeSearchField(
     Surface(
         modifier = modifier.height(56.dp),
         shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        color = if (embedded) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
         tonalElevation = 2.dp,
     ) {
         Row(
             Modifier
                 .fillMaxSize()
-                .padding(start = 18.dp, end = if (query.isBlank()) 18.dp else 6.dp),
+                .padding(start = 18.dp, end = if (embedded) 0.dp else if (query.isBlank()) 18.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (embedded) 6.dp else 12.dp),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_search),

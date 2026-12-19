@@ -96,6 +96,7 @@ class AndroidDeveloperOptionsTest {
 
         val reset = customized.resettingInterface()
 
+        assertEquals(InterfaceStyle.Default, reset.interfaceStyle)
         assertEquals(AppSettings().uiAccent, reset.uiAccent)
         assertFalse(reset.absoluteCinemaEffects)
         assertFalse(reset.nerdCatalogBackground)

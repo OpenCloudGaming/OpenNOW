@@ -826,14 +826,14 @@
     "ad_support_copied": "Ad support ID copied",
     "support_notice_title": "A note from OpenNOW",
     "support_notice_body": "Hello,\n\nI just wanted to thank everyone for using OpenNOW.  I know it's been a great application for many and I'm happy that I'm supporting more devices and allowing gamers from across the world to experience games that they haven't been able to.\n\nPart of developing these apps causes me to stress over school and having to spend my own money on testing tools, or automated bug checking that prevents bad bugs from going into production.  I've been struggling for some cash recently.  I wanted to thank those who have donated, but unfortunately, it's not enough to pay my bills for developing this app.  I have 3 different Android phones dedicated to testing, which shows you how serious I am.\n\nI will be putting in very minimal ads into this app, as many users have suggested me.  I personally hate ads, which is why I plan for them to be as un-intrusive as possible, and I am making a promise that I won't add more except to the places I've mentioned:\n\n- Store\n- Library\n- Queue Selector\n- Queueing screen\n- App customization (one video that's it. Won't do more.)\n\nAs always, if you have any suggestions, feel free to let me know through the bug reporting feature. Again, I will never put up pop-up Ads and I'll try my best to integrate them so they are hardly noticeable. If I hit enough donations, I will disable them entirely.\n\nThanks for your understanding.",
-    "appearance_unlock_description": "Watch one ad to permanently unlock colours and backgrounds for this OpenNOW installation.",
+    "appearance_unlock_description": "Watch one ad to permanently unlock Material 3, Liquid Glass, colours and backgrounds for this OpenNOW installation.",
     "appearance_unlock_watch": "Watch one ad",
     "appearance_unlock_loading": "Loading ad…",
     "appearance_unlock_unavailable": "An ad is unavailable right now. You can try again later.",
     "dev_clear_ad_state": "Clear ad state",
     "dev_clear_ad_state_desc": "Reset the Interface reward so you can watch the ad again.",
     "dev_toast_ad_state_cleared": "Interface ad reset. Open Interface to watch it again.",
-    "appearance_backup_locked": "Your current colours and backgrounds will stay in place until customization is unlocked."
+    "appearance_backup_locked": "Your current interface style, colours and backgrounds will stay in place until customization is unlocked."
   },
   "androidStoreAds": {
     "store_ad_attribution": "Sponsored",
@@ -853,6 +853,9 @@
     "game_shortcut_launch_busy": "Finish the current launch or session before starting another game."
   },
   "androidBoosteroid": {
+    "xbox_name": "Xbox",
+    "xbox_queue_estimate": "Estimated Xbox wait · %1$d seconds",
+    "xbox_stop_failed": "Xbox could not confirm that the session ended.",
     "boosteroid_name": "Boosteroid",
     "login_service_nvidia": "NVIDIA",
     "cloud_account_select_provider": "Choose the service for the account you want to add.",

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.draw.blur
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +71,7 @@ internal fun CatalogWallpaperBackdrop(
     tvProfile: Boolean,
     width: Dp,
     height: Dp,
+    modifier: Modifier = Modifier,
 ) {
     val showBackdrop = shouldShowCatalogWallpaper(settings)
     if (!showBackdrop) {
@@ -84,7 +86,10 @@ internal fun CatalogWallpaperBackdrop(
         width > height -> 0.28f
         else -> 0.36f
     }
-    Box(Modifier.fillMaxSize().clipToBounds()) {
+    // One static wallpaper layer, never a separate blur for every scrolling row.
+    val soften = glassEnabled && android.os.Build.VERSION.SDK_INT >= 31 &&
+        !com.opencloudgaming.opennow.ui.theme.LocalReduceMotion.current
+    Box(modifier.fillMaxSize().clipToBounds().then(if (soften) Modifier.blur(10.dp) else Modifier)) {
         when (wallpaper) {
             is CatalogWallpaperSelection.BuiltIn -> {
                 CatalogBuiltInWallpaperBackdrop(wallpaper.preset, Modifier.matchParentSize())

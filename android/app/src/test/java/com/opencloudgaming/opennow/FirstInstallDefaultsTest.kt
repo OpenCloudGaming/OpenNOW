@@ -80,7 +80,11 @@ class FirstInstallDefaultsTest {
     fun startingProfilesPreserveCurrentUserVisibleDefaults() {
         val previousDefault = AppSettings().withCurrentNvstOptInDefault()
             .withCurrentStreamPresentationDefaults().normalizedForAndroid()
-            .let { it.copy(androidTouch = it.androidTouch.copy(joystickMode = TouchJoystickMode.Dynamic)) }
+            .withInterfaceStyle(InterfaceStyle.Default)
+            .let { it.copy(androidTouch = it.androidTouch.copy(
+                joystickMode = TouchJoystickMode.Dynamic,
+                aimZoneBehaviour = AimZoneBehaviour.Swipe,
+            )) }
         assertEquals(previousDefault.copy(stream = previousDefault.stream.copy(
             videoOutput = StreamVideoOutput.MediaCodecSurface, colorQuality = ColorQuality.EightBit420)),
             loadAndroidSettings(null, playStoreRelease = false))

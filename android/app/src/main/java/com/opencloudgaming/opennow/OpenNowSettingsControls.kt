@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -256,9 +257,11 @@ internal fun ChoiceMenuRow(
     val selector: @Composable () -> Unit = {
         Box {
             if (inlineValue) {
-                val tint = if (enabled) style.supportingColor else style.supportingColor.copy(alpha = 0.45f)
+                val tint = if (enabled) MaterialTheme.colorScheme.primary else style.supportingColor.copy(alpha = 0.45f)
                 Row(
-                    modifier = Modifier.padding(start = 8.dp),
+                    modifier = Modifier.padding(start = 8.dp)
+                        .background(accentSurface(), RoundedCornerShape(18.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -375,7 +378,7 @@ internal fun ChoiceMenuRow(
                 displayLabel, valueStyle, softWrap = false,
             ).size.width
             val chromeWidth = with(density) {
-                val selectorWidth = if (inlineValue) 34.dp else 48.dp
+                val selectorWidth = if (inlineValue) 54.dp else 48.dp
                 (selectorWidth + if (showDescription == null) 0.dp else 52.dp).roundToPx()
             }
             val stacked = labelWidth + valueWidth + chromeWidth > constraints.maxWidth

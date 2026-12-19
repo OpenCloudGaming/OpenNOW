@@ -695,6 +695,9 @@
     <string name="settings_disable_update_checking">Disable update checking</string>
     <string name="settings_nerd_mode">Advanced options</string>
     <string name="settings_nerd_mode_desc">Shows experimental catalog and tuning options. The Advanced diagnostics tab stays available.</string>
+    <string name="interface_style">Interface style</string>
+    <string name="interface_material_3" translatable="false">Material 3</string>
+    <string name="interface_liquid_glass" translatable="false">Liquid Glass</string>
     <string name="settings_expressive_ui">Expressive card styling</string>
     <string name="settings_expressive_ui_desc">Uses brighter card surfaces and softer corners. Turn it off for a flatter, quieter Material style.</string>
     <string name="settings_live_selected_outlines">Add games border</string>

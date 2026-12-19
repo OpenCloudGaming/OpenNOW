@@ -108,12 +108,13 @@ internal fun AppSettings.clearingLocalAppShelf(): AppSettings = copy(localAppPac
 
 /** Every appearance choice back to the shipped defaults, leaving account and stream alone. */
 internal fun AppSettings.resettingInterface(): AppSettings {
-    val defaults = AppSettings()
+    val defaults = AppSettings().withInterfaceStyle(InterfaceStyle.Default)
     return copy(
         forceLandscape = defaults.forceLandscape,
         uiAccent = defaults.uiAccent,
         dynamicColor = defaults.dynamicColor,
         expressiveUi = defaults.expressiveUi,
+        liquidGlass = defaults.liquidGlass,
         absoluteCinemaEffects = defaults.absoluteCinemaEffects,
         absoluteCinemaEverywhere = defaults.absoluteCinemaEverywhere,
         liveSelectedOutlines = defaults.liveSelectedOutlines,

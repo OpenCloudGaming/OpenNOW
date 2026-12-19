@@ -85,8 +85,11 @@ import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -190,11 +193,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleStartEffect
-import coil3.SingletonImageLoader
-import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -223,6 +222,7 @@ internal fun HomeScreen(
     onSearchDismissed: () -> Unit,
     onScrollChromeHiddenChange: (Boolean) -> Unit,
     catalogAdAccess: CatalogAdAccess? = null,
+    bottomSearch: Boolean = false,
 ) {
     val landscapeLayout = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val catalogGames = state.games.ifEmpty { state.catalogResult.games }
@@ -285,8 +285,9 @@ internal fun HomeScreen(
     DisposableEffect(Unit) {
         onDispose { onScrollChromeHiddenChange(false) }
     }
-    LaunchedEffect(searchRequested) {
-        if (searchRequested) {
+    LaunchedEffect(searchRequested, bottomSearch) {
+        if (searchRequested && bottomSearch) gridState.scrollToItem(0)
+        if (searchRequested && !bottomSearch) {
             delay(90)
             runCatching { searchFocusRequester.requestFocus() }
             keyboardController?.show()
@@ -316,7 +317,7 @@ internal fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (!tvProfile) StoreOfflineNotice()
-                AnimatedVisibility(visible = showSearch) {
+                AnimatedVisibility(visible = showSearch && !bottomSearch) {
                     NativeSearchField(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -619,6 +620,7 @@ internal fun LibraryScreen(
     onSearchDismissed: () -> Unit,
     onScrollChromeHiddenChange: (Boolean) -> Unit,
     catalogAdAccess: CatalogAdAccess? = null,
+    bottomSearch: Boolean = false,
 ) {
     val haptics = LocalOpenNowHaptics.current
     val selectGameWithHaptic: (GameInfo) -> Unit = { game ->
@@ -661,8 +663,8 @@ internal fun LibraryScreen(
     DisposableEffect(Unit) {
         onDispose { onScrollChromeHiddenChange(false) }
     }
-    LaunchedEffect(searchRequested) {
-        if (searchRequested) {
+    LaunchedEffect(searchRequested, bottomSearch) {
+        if (searchRequested && !bottomSearch) {
             delay(90)
             runCatching { searchFocusRequester.requestFocus() }
             keyboardController?.show()
@@ -687,7 +689,7 @@ internal fun LibraryScreen(
                     ),
                 verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm),
             ) {
-                AnimatedVisibility(visible = showSearch) {
+                AnimatedVisibility(visible = showSearch && !bottomSearch) {
                     NativeSearchField(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3293,6 +3295,7 @@ private fun GameCard(
                             else -> handleDpadFocusMove(event, focusManager)
                         }
                     }
+                    .glassEdge(cardShape, glassEnabled && !LocalLightweightUi.current)
                     .focusable(interactionSource = interaction),
                 colors = CardDefaults.cardColors(
                     containerColor = if (expressiveUi) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f) else Panel,
@@ -3554,7 +3557,7 @@ internal fun GameDetailsSheet(
     allowHomeShortcut: Boolean = false,
     onChooseLayout: (() -> Unit)? = null,
     onDismiss: () -> Unit,
-) {
+) = ExpressiveSection {
     val requestLaunch = rememberGameDetailsLaunchActions(
         game, defaultVariantId, onPlay, onChooseStore, onPlayOnTv, onDismiss,
     )
@@ -3742,9 +3745,10 @@ internal fun GameDetailsSheet(
                         shape = surfaceShape
                     }
                 }
+                .glassEdge(surfaceShape)
                 .clickable(onClick = {}),
             shape = surfaceShape,
-            color = Panel,
+            color = if (glassEnabled) MaterialTheme.colorScheme.surface else Panel,
             tonalElevation = 8.dp,
         ) {
             Column(Modifier.fillMaxSize()) {
@@ -3859,7 +3863,7 @@ private fun GameDetailsLandscapeContent(
         horizontalArrangement = Arrangement.spacedBy(if (shortHeight) 16.dp else 22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val imageShape = RoundedCornerShape(20.dp)
+        val imageShape = RoundedCornerShape(28.dp)
         Box(
             Modifier
                 .weight(0.92f)
@@ -3934,7 +3938,7 @@ private fun GameDetailsLandscapeContent(
             }
             AbsoluteCinemaEverywhereFrame(
                 visible = gameFocused || gameImageHovered,
-                cornerRadius = 20.dp,
+                cornerRadius = 28.dp,
             )
         }
 
@@ -4069,7 +4073,7 @@ private fun GameDetailsScrollableContent(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
-                val imageShape = RoundedCornerShape(OpenNowRadius.lg)
+                val imageShape = RoundedCornerShape(28.dp)
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -4121,7 +4125,7 @@ private fun GameDetailsScrollableContent(
                     }
                     AbsoluteCinemaEverywhereFrame(
                         visible = gameFocused || gameImageHovered,
-                        cornerRadius = OpenNowRadius.lg,
+                        cornerRadius = 28.dp,
                     )
                 }
             }
@@ -4147,7 +4151,7 @@ private fun GameDetailsScrollableContent(
                 }
             }
         }
-        Surface(color = Panel.copy(alpha = 0.98f), tonalElevation = 8.dp) {
+        Surface(color = PanelAlt, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
             // Play is the point of the screen, so it takes the width. Dismiss and the secondary
             // actions become fixed-size icons rather than equal-weight buttons that squeezed Play
             // down to a third of the bar whenever a TV was connected.
@@ -4211,20 +4215,20 @@ internal fun LaunchOptionsList(
     compact: Boolean,
 ) {
     val space = LocalSpaceUiPresentation.current
-    val variants = launchableGameVariants(game.variants)
+    val variants = launchableGameVariants(game.variants).let { if (compact) it.take(3) else it }
     if (variants.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(if (space) 8.dp else 4.dp)) {
         Text(
             stringResource(R.string.store_selector_launchers),
             color = TextMuted,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
         )
-        variants.take(if (compact) 3 else variants.size).forEach { variant ->
+        variants.forEachIndexed { index, variant ->
             val isDefault = variant.id == defaultVariantId
             Surface(
                 modifier = Modifier.fillMaxWidth().then(if (space) Modifier.spaceReadableBlock(contentPadding = 0.dp) else Modifier),
-                shape = RoundedCornerShape(if (space) 4.dp else if (compact) 12.dp else 14.dp),
+                shape = if (space) RoundedCornerShape(4.dp) else groupedRowShape(index, variants.lastIndex),
                 color = if (isDefault) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else if (space) SpaceWhite.copy(alpha = .035f) else PanelAlt,
                 contentColor = TextPrimary,
             ) {
@@ -4257,7 +4261,7 @@ internal fun LaunchOptionsList(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun LongPressPlayButton(
     onClick: () -> Unit,
@@ -4272,14 +4276,17 @@ private fun LongPressPlayButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val controllerFocused = focused && controllerFocusEnabled
-    val shape = RoundedCornerShape(999.dp)
+    val reduced = LocalReduceMotion.current
+    val corner by animateDpAsState(
+        targetValue = if (pressed && !reduced) 14.dp else 28.dp,
+        animationSpec = if (reduced) snap() else MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "game-details-play-corner",
+    )
+    val shape = RoundedCornerShape(corner)
     val accent = MaterialTheme.colorScheme.primary
     val focusScale = animateFloatAsState(
-        targetValue = if (pressed) 0.95f else gameDetailsPlayFocusScale(controllerFocused),
-        animationSpec = tween(
-            durationMillis = OpenNowMotion.DurationFast,
-            easing = OpenNowMotion.EasingStandard,
-        ),
+        targetValue = if (pressed && !reduced) 0.95f else gameDetailsPlayFocusScale(controllerFocused),
+        animationSpec = if (reduced) snap() else MaterialTheme.motionScheme.fastSpatialSpec(),
         label = "game-details-play-focus-scale",
     )
     val containerColor by animateColorAsState(
@@ -4296,7 +4303,7 @@ private fun LongPressPlayButton(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
+                .height(56.dp)
                 .then(
                     focusRequester?.let { requester -> Modifier.focusRequester(requester) }
                         ?: Modifier,
@@ -4357,6 +4364,7 @@ private fun LongPressPlayButton(
                 Text(
                     stringResource(if (upgradeRequired) R.string.catalog_upgrade_to_play else R.string.action_play),
                     color = Color.Black,
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = if (controllerFocused) FontWeight.ExtraBold else FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -4367,7 +4375,7 @@ private fun LongPressPlayButton(
             visible =
                 (controllerFocused && LocalAbsoluteCinemaEffects.current) ||
                     (hovered && LocalAbsoluteCinemaEverywhere.current),
-            cornerRadius = 24.dp,
+            cornerRadius = corner,
             tint = LocalActiveSelectionColor.current,
             secondaryTint = LocalActiveSelectionSecondaryColor.current,
         )
@@ -4561,7 +4569,7 @@ private fun GameImageTitleOverlay(
         Text(
             game.title,
             color = TextPrimary,
-            style = (if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall).copy(
+            style = (if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium).copy(
                 shadow = textShadow,
             ),
             fontWeight = FontWeight.Bold,
@@ -4731,7 +4739,14 @@ private fun GameGenreChips(game: GameInfo, compact: Boolean) {
         contentPadding = PaddingValues(end = if (compact) 6.dp else 8.dp),
     ) {
         items(genres, key = { it }) { label ->
-            AssistChip(onClick = {}, label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
+                Text(label, Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -4860,141 +4875,6 @@ private fun GameScreenshotGallery(game: GameInfo, compact: Boolean) {
 }
 
 @Composable
-private fun FullscreenScreenshotViewer(
-    screenshots: List<String>,
-    initialIndex: Int,
-    requestWidth: Int,
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    var index by remember(screenshots, initialIndex) { mutableIntStateOf(initialIndex.coerceIn(screenshots.indices)) }
-    var horizontalDrag by remember { mutableFloatStateOf(0f) }
-    val swipeThreshold = with(LocalDensity.current) { 56.dp.toPx() }
-    val dragState = rememberDraggableState { delta -> horizontalDrag += delta }
-    LaunchedEffect(screenshots, index, requestWidth) {
-        val imageLoader = SingletonImageLoader.get(context)
-        listOf(index - 1, index + 1)
-            .filter { it in screenshots.indices }
-            .forEach { adjacentIndex ->
-                imageLoader.execute(
-                    ImageRequest.Builder(context)
-                        .data(optimizedNvidiaImageUrl(screenshots[adjacentIndex], requestWidth))
-                        .build(),
-                )
-            }
-    }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false,
-            usePlatformDefaultWidth = false,
-        ),
-    ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .draggable(
-                    state = dragState,
-                    orientation = Orientation.Horizontal,
-                    enabled = screenshots.size > 1,
-                    onDragStarted = { horizontalDrag = 0f },
-                    onDragStopped = {
-                        if (abs(horizontalDrag) >= swipeThreshold) {
-                            index = if (horizontalDrag < 0f) {
-                                (index + 1).coerceAtMost(screenshots.lastIndex)
-                            } else {
-                                (index - 1).coerceAtLeast(0)
-                            }
-                        }
-                        horizontalDrag = 0f
-                    },
-                )
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-                    when (event.key) {
-                        Key.DirectionLeft -> {
-                            index = (index - 1).coerceAtLeast(0)
-                            true
-                        }
-                        Key.DirectionRight -> {
-                            index = (index + 1).coerceAtMost(screenshots.lastIndex)
-                            true
-                        }
-                        else -> false
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            UrlImage(
-                url = optimizedNvidiaImageUrl(screenshots[index], requestWidth),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(12.dp),
-                contentScale = ContentScale.Fit,
-            )
-            if (screenshots.size > 1) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 18.dp),
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.64f),
-                ) {
-                    Text(
-                        "${index + 1} / ${screenshots.size}",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    )
-                }
-            }
-            if (screenshots.size > 1) {
-                ScreenshotViewerButton(
-                    icon = Icons.Outlined.ChevronLeft,
-                    description = "Previous screenshot",
-                    enabled = index > 0,
-                    modifier = Modifier.align(Alignment.CenterStart).padding(16.dp),
-                ) { index = (index - 1).coerceAtLeast(0) }
-                ScreenshotViewerButton(
-                    icon = Icons.Outlined.ChevronRight,
-                    description = "Next screenshot",
-                    enabled = index < screenshots.lastIndex,
-                    modifier = Modifier.align(Alignment.CenterEnd).padding(16.dp),
-                ) { index = (index + 1).coerceAtMost(screenshots.lastIndex) }
-            }
-            ScreenshotViewerButton(
-                icon = Icons.Outlined.Close,
-                description = stringResource(R.string.action_dismiss),
-                modifier = Modifier.align(Alignment.TopEnd).padding(18.dp),
-                onClick = onDismiss,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ScreenshotViewerButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    description: String,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = Color.Black.copy(alpha = if (enabled) 0.72f else 0.3f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = if (enabled) 0.3f else 0.1f)),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = description, tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f), modifier = Modifier.size(26.dp))
-        }
-    }
-}
-
-@Composable
 private fun GameDescriptionDisclosure(
     description: String?,
     compact: Boolean,
@@ -5093,31 +4973,28 @@ internal fun formatGameMetadataLabel(raw: String): String {
 private fun CompactDetailRows(game: GameInfo) {
     val allRows = gameDetailRows(game)
     val rows = (allRows.take(4) + allRows.drop(4).filter { it.actionUrl != null }).distinct()
-    if (rows.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        rows.forEach { row ->
-            DetailRow(row = row, compact = true)
-        }
-    }
+    DetailRowGroup(rows, compact = true)
 }
 
 @Composable
-internal fun DetailRows(game: GameInfo) {
-    val rows = gameDetailRows(game)
+internal fun DetailRows(game: GameInfo) = DetailRowGroup(gameDetailRows(game), compact = false)
+
+@Composable
+private fun DetailRowGroup(rows: List<GameDetailRow>, compact: Boolean) {
     if (rows.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        rows.forEach { row ->
-            DetailRow(row = row, compact = false)
+    val space = LocalSpaceUiPresentation.current
+    Column(verticalArrangement = Arrangement.spacedBy(if (space) 8.dp else 4.dp)) {
+        rows.forEachIndexed { index, row ->
+            val shape = if (space) RoundedCornerShape(4.dp) else groupedRowShape(index, rows.lastIndex)
+            DetailRow(row, compact, shape)
         }
     }
 }
-
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DetailRow(row: GameDetailRow, compact: Boolean) {
+private fun DetailRow(row: GameDetailRow, compact: Boolean, shape: RoundedCornerShape) {
     val space = LocalSpaceUiPresentation.current
-    val shape = RoundedCornerShape(if (space) 4.dp else if (compact) 10.dp else 12.dp)
     Row(
         Modifier
             .fillMaxWidth()
@@ -5227,7 +5104,7 @@ internal fun StoreLaunchSelector(
     onSetDefaultStore: (String, String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-) {
+) = ExpressiveSection(enabled = !LocalSpaceUiPresentation.current) {
     val variants = remember(game) { launchableGameVariants(game.variants) }
     val context = LocalContext.current
     val initialVariantId = remember(game.id, defaultVariantId, variants) {
@@ -5251,123 +5128,33 @@ internal fun StoreLaunchSelector(
             .background(Color.Black.copy(alpha = 0.72f))
             .clickable(enabled = false) {},
     ) {
-        val phoneLandscape = isPhoneLandscape(maxWidth, maxHeight)
         val landscape = maxWidth > maxHeight
-        Box(
-            Modifier.fillMaxSize(),
-            contentAlignment = if (phoneLandscape) Alignment.CenterEnd else Alignment.Center,
-        ) {
-            Card(
-                modifier = modifier
-                    .then(
-                        if (phoneLandscape) {
-                            Modifier
-                                .padding(end = 12.dp)
-                                .fillMaxWidth(0.9f)
-                                .fillMaxHeight(0.9f)
-                        } else {
-                            Modifier
-                                .fillMaxWidth(if (landscape) 0.78f else 0.92f)
-                                .fillMaxHeight(if (landscape) 0.86f else 0.64f)
-                        },
-                    ),
-                colors = CardDefaults.cardColors(containerColor = if (LocalSpaceUiPresentation.current) SpaceInk else Panel, contentColor = TextPrimary),
-                shape = RoundedCornerShape(if (LocalSpaceUiPresentation.current) 8.dp else 22.dp),
-            ) {
-                if (phoneLandscape) {
-                    Row(
-                        Modifier.fillMaxSize().padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LaunchGameSummary(
-                            game = game,
-                            subtitle = stringResource(R.string.store_selector_choose_launcher),
-                            modifier = Modifier
-                                .width(190.dp)
-                                .fillMaxHeight(),
-                        )
-                        StoreLaunchOptionsColumn(
-                            variants = variants,
-                            selectedVariantId = selectedVariantId,
-                            defaultVariantId = defaultVariantId,
-                            rememberDefaultStore = rememberDefaultStore,
-                            selectedVariant = selectedVariant,
-                            continueFocusRequester = continueFocusRequester,
-                            onSelectVariant = { selectedVariantId = it },
-                            onRememberDefaultStoreChange = { rememberDefaultStore = it },
-                            onDismiss = onDismiss,
-                            onContinue = { variant ->
-                                if (rememberDefaultStore || defaultVariantId != null) {
-                                    onSetDefaultStore(game.id, if (rememberDefaultStore) variant.id else null)
-                                }
-                                if (rememberDefaultStore) {
-                                    Toast.makeText(context, context.getString(R.string.store_selector_long_press_tip), Toast.LENGTH_LONG).show()
-                                }
-                                onLaunch(game, variant)
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
+        LaunchSelectorCard(
+            game, stringResource(R.string.store_selector_choose_launcher), modifier,
+            widthFraction = if (landscape) .78f else .92f,
+            heightFraction = if (landscape) .86f else .64f,
+        ) { layout ->
+            StoreLaunchOptionsColumn(
+                variants = variants,
+                selectedVariantId = selectedVariantId,
+                defaultVariantId = defaultVariantId,
+                rememberDefaultStore = rememberDefaultStore,
+                selectedVariant = selectedVariant,
+                continueFocusRequester = continueFocusRequester,
+                onSelectVariant = { selectedVariantId = it },
+                onRememberDefaultStoreChange = { rememberDefaultStore = it },
+                onDismiss = onDismiss,
+                onContinue = { variant ->
+                    if (rememberDefaultStore || defaultVariantId != null) {
+                        onSetDefaultStore(game.id, if (rememberDefaultStore) variant.id else null)
                     }
-                } else {
-                    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            UrlImage(
-                                game.imageUrl,
-                                Modifier
-                                    .width(58.dp)
-                                    .height(76.dp)
-                                    .clip(RoundedCornerShape(12.dp)),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(game.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(stringResource(R.string.store_selector_choose_launcher), color = TextMuted, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        StoreLaunchOptionsColumn(
-                            variants = variants,
-                            selectedVariantId = selectedVariantId,
-                            defaultVariantId = defaultVariantId,
-                            rememberDefaultStore = rememberDefaultStore,
-                            selectedVariant = selectedVariant,
-                            continueFocusRequester = continueFocusRequester,
-                            onSelectVariant = { selectedVariantId = it },
-                            onRememberDefaultStoreChange = { rememberDefaultStore = it },
-                            onDismiss = onDismiss,
-                            onContinue = { variant ->
-                                if (rememberDefaultStore || defaultVariantId != null) {
-                                    onSetDefaultStore(game.id, if (rememberDefaultStore) variant.id else null)
-                                }
-                                if (rememberDefaultStore) {
-                                    Toast.makeText(context, context.getString(R.string.store_selector_long_press_tip), Toast.LENGTH_LONG).show()
-                                }
-                                onLaunch(game, variant)
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                    if (rememberDefaultStore) {
+                        Toast.makeText(context, context.getString(R.string.store_selector_long_press_tip), Toast.LENGTH_LONG).show()
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LaunchGameSummary(game: GameInfo, subtitle: String, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        UrlImage(
-            game.imageUrl,
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(16.dp)),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(game.title, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    onLaunch(game, variant)
+                },
+                modifier = layout,
+            )
         }
     }
 }
@@ -5388,12 +5175,13 @@ private fun StoreLaunchOptionsColumn(
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f).selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            items(variants, key = { it.id }) { variant ->
+            itemsIndexed(variants, key = { _, item -> item.id }) { index, variant ->
                 StoreLaunchVariantRow(
                     variant = variant,
+                    rowShape = groupedRowShape(index, variants.lastIndex),
                     selected = variant.id == selectedVariantId,
                     savedDefault = variant.id == defaultVariantId,
                     onClick = { onSelectVariant(variant.id) },
@@ -5438,21 +5226,15 @@ private fun StoreLaunchOptionsColumn(
                 SpaceControl(stringResource(R.string.action_continue), Modifier.weight(1f).focusRequester(continueFocusRequester),
                     filled = true, enabled = selectedVariant != null, onClick = { selectedVariant?.let(onContinue) })
             } else {
-            OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.action_cancel))
-            }
-            Button(
-                onClick = {
-                    val variant = selectedVariant ?: return@Button
-                    onContinue(variant)
-                },
-                enabled = selectedVariant != null,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(continueFocusRequester),
-            ) {
-                Text(stringResource(R.string.action_continue), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+                OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+                LaunchSelectorAction(
+                    label = stringResource(R.string.action_continue),
+                    enabled = selectedVariant != null,
+                    modifier = Modifier.weight(1f).focusRequester(continueFocusRequester),
+                    onClick = { selectedVariant?.let(onContinue) },
+                )
             }
         }
     }
@@ -5461,6 +5243,7 @@ private fun StoreLaunchOptionsColumn(
 @Composable
 private fun StoreLaunchVariantRow(
     variant: GameVariant,
+    rowShape: RoundedCornerShape,
     selected: Boolean,
     savedDefault: Boolean,
     onClick: () -> Unit,
@@ -5480,23 +5263,15 @@ private fun StoreLaunchVariantRow(
         return
     }
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = if (selected || focused) RoundedCornerShape(20.dp) else rowShape
     Box(Modifier.fillMaxWidth()) {
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().clip(shape)
                 .onFocusChanged { focused = it.isFocused }
-                .border(
-                    width = if (focused || selected) 2.dp else 1.dp,
-                    color = cinemaBorderColor(
-                        LocalAbsoluteCinemaEffects.current,
-                        LocalActiveSelectionColor.current,
-                    ),
-                    shape = shape,
-                )
-                .clickable { onClick() },
+                .selectable(selected, role = Role.RadioButton, onClick = onClick),
             shape = shape,
-            color = if (focused) Color.White.copy(alpha = 0.12f) else if (selected) LocalSelectionTintColor.current.copy(alpha = 0.18f) else PanelAlt,
+            border = if (focused) BorderStroke(2.dp, LocalActiveSelectionColor.current) else null,
+            color = if (selected || focused) accentSurface() else PanelAlt,
             contentColor = TextPrimary,
         ) {
             Row(
@@ -5533,7 +5308,7 @@ private fun StoreLaunchVariantRow(
         }
         ControllerFocusFrame(
             visible = selected && LocalActiveSelectionEnabled.current,
-            cornerRadius = 14.dp,
+            cornerRadius = 20.dp,
             tint = LocalActiveSelectionColor.current,
             secondaryTint = LocalActiveSelectionSecondaryColor.current,
         )

@@ -48,6 +48,7 @@ data class AndroidPublishedBugsState(
     val uploadingLogs: Boolean = false,
     val error: String? = null,
     val uploadedBugId: String? = null,
+    val lastRefreshElapsedMs: Long? = null,
 )
 
 internal fun parseAndroidPublishedBug(json: JsonObject): AndroidPublishedBug {

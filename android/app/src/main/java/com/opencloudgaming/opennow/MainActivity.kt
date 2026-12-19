@@ -277,7 +277,7 @@ class MainActivity : ComponentActivity() {
         if (streamSystemUiActive && event.isAndroidVolumeKey()) {
             return super.dispatchKeyEvent(event)
         }
-        if ((startupDataReady && viewModel.dispatchBoosteroidKey(event)) || NativeStreamInputRouter.dispatchKey(event)) {
+        if ((startupDataReady && viewModel.dispatchPartnerKey(event)) || NativeStreamInputRouter.dispatchKey(event)) {
             return true
         }
         val normalizedStreamUiKeyCode = NativeStreamInputRouter.normalizedStreamUiKeyCode(event)
@@ -326,7 +326,7 @@ class MainActivity : ComponentActivity() {
         // Backgrounding mid-tap gives us no UP or CANCEL, so without this the host keeps the mouse
         // button held down. PiP does not stop the activity, hence the separate call above.
         NativeStreamInputRouter.releaseInputForLifecycle("activity-stopped")
-        if (startupDataReady) viewModel.releaseBoosteroidInput()
+        if (startupDataReady) viewModel.releasePartnerInput()
     }
 
     private fun KeyEvent.isAndroidVolumeKey(): Boolean =
@@ -358,7 +358,7 @@ class MainActivity : ComponentActivity() {
                 requestExternalMousePointerCaptureIfNeeded(event)
             }
         }
-        return (startupDataReady && viewModel.dispatchBoosteroidMotion(event)) ||
+        return (startupDataReady && viewModel.dispatchPartnerMotion(event)) ||
             NativeStreamInputRouter.dispatchMotion(event) ||
             dispatchGamepadHatNavigation(event) ||
             super.dispatchGenericMotionEvent(event)
@@ -532,7 +532,7 @@ class MainActivity : ComponentActivity() {
             // Pixel desktop and other freeform environments can intercept a shortcut after its
             // DOWN event (for example Alt+Tab), so no matching UP reaches this window.
             NativeStreamInputRouter.releaseInputForLifecycle("window-focus-lost")
-            if (startupDataReady) viewModel.releaseBoosteroidInput()
+            if (startupDataReady) viewModel.releasePartnerInput()
         } else if (streamSystemUiActive) {
             applyStreamSystemUi(true, force = true)
             applyStreamDisplayRefreshRate(streamDisplayRefreshActive, streamDisplayRefreshFps, force = true)

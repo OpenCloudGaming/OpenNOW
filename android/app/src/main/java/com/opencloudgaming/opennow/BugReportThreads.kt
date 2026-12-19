@@ -66,6 +66,7 @@ data class AndroidBugReportThreadsState(
     val errorReportId: String? = null,
     val actionError: String? = null,
     val actionErrorReportId: String? = null,
+    val lastRefreshElapsedMs: Long? = null,
 )
 
 internal suspend fun closeAndroidBugReport(

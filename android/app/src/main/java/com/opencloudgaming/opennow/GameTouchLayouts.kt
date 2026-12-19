@@ -19,7 +19,7 @@ data class GameTouchLayouts(
 }
 
 internal fun GameInfo.touchLayoutKey(): String? =
-    gameTrackingKey(this).takeIf(String::isNotBlank)?.let { "gfn:$it" }
+    if (id.startsWith(XBOX_GAME_PREFIX)) id else gameTrackingKey(this).takeIf(String::isNotBlank)?.let { "gfn:$it" }
 
 /** Input routing and the choice of gamepad vs. keyboard stay independent of the layout. */
 internal fun AndroidTouchSettings.withInputPreferencesFrom(input: AndroidTouchSettings): AndroidTouchSettings =

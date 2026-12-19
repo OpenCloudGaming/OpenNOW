@@ -295,7 +295,7 @@ data class OpenNowUiState(
     val initializing: Boolean = false,
     val page: AppPage = AppPage.Home,
     val authSession: AuthSession? = null,
-    val boosteroid: BoosteroidPresentation = BoosteroidPresentation(),
+    val partner: PartnerPresentation = PartnerPresentation(),
     val providers: List<LoginProvider> = listOf(defaultProvider()),
     val selectedProvider: LoginProvider = defaultProvider(),
     val savedAccounts: List<SavedAccount> = emptyList(),
@@ -661,11 +661,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private val _queueWait = MutableStateFlow<QueueWaitUpdate?>(null)
     internal val queueWait = _queueWait.asStateFlow()
 
-    private val boosteroid: BoosteroidIntegration? = createBoosteroidIntegration(application, viewModelScope)
-    internal val screenState: StateFlow<OpenNowUiState> = boosteroid?.let { service ->
-        combine(state, service.presentation, OpenNowUiState::withBoosteroidPresentation)
+    private val partners = createPartners(application, viewModelScope)
+    private val partner get() = partners.firstOrNull { it.active }
+    private fun partnerFor(game: GameInfo) = partner?.takeIf { it.providerCode == game.partnerCode }
+
+    internal val screenState: StateFlow<OpenNowUiState> = if (partners.isEmpty()) state else
+        combine(state, combine(partners.map { it.presentation }) { it }, OpenNowUiState::withPartners)
             .stateIn(viewModelScope, SharingStarted.Eagerly, state.value)
-    } ?: state
 
     private var gamesJob: Job? = null
     private var gameDetailsJob: Job? = null
@@ -1262,6 +1264,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     loading = false,
                     bugs = if (loadMore) (it.publishedBugs.bugs + page.bugs).distinctBy(AndroidPublishedBug::id) else page.bugs,
                     nextCursor = page.nextCursor,
+                    lastRefreshElapsedMs = SystemClock.elapsedRealtime(),
                 )) }
             } catch (error: CancellationException) {
                 throw error
@@ -1362,6 +1365,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         bugReportThreads = it.bugReportThreads.copy(
                             loading = false,
+                            lastRefreshElapsedMs = SystemClock.elapsedRealtime(),
                             reports = reports,
                             error = null,
                             errorReportId = null,
@@ -1717,7 +1721,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun playOnLocalTv(game: GameInfo) {
-        if (boosteroid?.active == true || game.isBoosteroidGame) return
+        if (partner != null || game.isPartnerGame) return
         if (state.value.androidTvProfile) return
         localTvConnector.sendLaunch(gameTrackingKey(game), game.title)
     }
@@ -1913,30 +1917,34 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun canSwitchCloudAccount(): Boolean =
-        boosteroid?.busy != true && !screenState.value.isAndroidUpdateCheckBlockedByStream() &&
+        partners.none { it.busy } && !screenState.value.isAndroidUpdateCheckBlockedByStream() &&
             !state.value.isAndroidUpdateCheckBlockedByStream() &&
             launchJob?.isActive != true && printedWasteLoadJob?.isActive != true &&
             state.value.pendingPrintedWasteGame == null && state.value.pendingStoreChoiceGame == null &&
             state.value.pendingBatteryOptimizationLaunch == null && state.value.pendingLaunchRecovery == null &&
             state.value.pendingMembershipNotice == null && state.value.activeSessionDecision == null
 
-    internal fun signInToBoosteroid() {
+    internal fun signInToBoosteroid() = signInToPartner(BOOSTEROID_PROVIDER_CODE)
+
+    private fun signInToPartner(code: String) {
+        val next = partners.firstOrNull { it.providerCode == code } ?: return
         if (!canSwitchCloudAccount()) return
         cancelLogin()
         _state.update { it.copy(selectedGame = null, selectedGameRail = null, error = null) }
-        boosteroid?.signInOrSwitch()
+        partner?.takeUnless { it === next }?.switchAway()
+        next.signInOrSwitch()
     }
 
-    internal fun cancelBoosteroidSignIn() { boosteroid?.cancelSignIn() }
+    internal fun cancelPartnerSignIn() { partners.forEach { it.cancelSignIn() } }
 
-    internal fun dismissBoosteroidError() { boosteroid?.dismissError() }
+    internal fun dismissPartnerError() { partners.forEach { it.dismissError() } }
 
     internal fun switchCloudAccount(account: SavedAccount) {
         if (!canSwitchCloudAccount()) return
-        if (account.providerCode == BOOSTEROID_PROVIDER_CODE) {
-            signInToBoosteroid()
+        if (partners.any { it.providerCode == account.providerCode }) {
+            signInToPartner(account.providerCode)
         } else {
-            boosteroid?.switchAway()
+            partner?.switchAway()
             clearSelectedGame()
             if (state.value.authSession?.user?.userId != account.userId) switchAccount(account.userId)
         }
@@ -1944,10 +1952,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun addCloudAccount(provider: LoginProvider) {
         if (!canSwitchCloudAccount()) return
-        if (provider.code == BOOSTEROID_PROVIDER_CODE) {
-            signInToBoosteroid()
+        if (partners.any { it.providerCode == provider.code }) {
+            signInToPartner(provider.code)
         } else {
-            boosteroid?.switchAway()
+            partner?.switchAway()
             selectProvider(provider)
             login(provider)
         }
@@ -1955,32 +1963,32 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun signOutCloudAccount() {
         if (!canSwitchCloudAccount()) return
-        if (boosteroid?.active == true) boosteroid.signOut() else logout()
+        partner?.signOut() ?: logout()
     }
 
     internal fun signOutAllCloudAccounts() {
         if (!canSwitchCloudAccount()) return
-        boosteroid?.signOut()
+        partners.forEach { it.signOut() }
         logoutAll()
     }
 
-    internal fun addBoosteroidLibraryGame(game: GameInfo) {
-        if (boosteroid?.active == true && game.isBoosteroidGame) boosteroid.setInstalled(game, true)
+    internal fun addPartnerLibraryGame(game: GameInfo) {
+        partnerFor(game)?.setInstalled(game, true)
     }
 
-    internal fun syncBoosteroidLibrary(platform: String) {
-        if (boosteroid?.active == true) boosteroid.syncLibrary(platform)
+    internal fun syncPartnerLibrary(platform: String) {
+        partner?.syncLibrary(platform)
     }
 
-    internal fun dispatchBoosteroidKey(event: KeyEvent): Boolean = boosteroid?.dispatchKey(event) == true
+    internal fun dispatchPartnerKey(event: KeyEvent): Boolean = partner?.dispatchKey(event) == true
 
-    internal fun dispatchBoosteroidMotion(event: MotionEvent): Boolean = boosteroid?.dispatchMotion(event) == true
+    internal fun dispatchPartnerMotion(event: MotionEvent): Boolean = partner?.dispatchMotion(event) == true
 
-    internal fun releaseBoosteroidInput() { boosteroid?.releaseInput() }
+    internal fun releasePartnerInput() { partner?.releaseInput() }
 
     @Composable
-    internal fun BoosteroidStream(state: OpenNowUiState) {
-        boosteroid?.Stream(state, this)
+    internal fun PartnerStream(state: OpenNowUiState) {
+        partner?.Stream(state, this)
     }
 
     fun openStreamSettings() {
@@ -2322,7 +2330,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshGames() {
-        if (boosteroid?.active == true) return boosteroid.refresh()
+        partner?.let { return it.refresh() }
         val session = state.value.authSession ?: return
         catalogRetryJob?.cancel()
         catalogRetryAttempt = 0
@@ -2332,7 +2340,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCatalogSearch(query: String) {
-        if (boosteroid?.active == true) return boosteroid.search(query)
+        partner?.let { return it.search(query) }
         _state.update { it.copy(catalogSearch = query, catalogQueryLoading = true) }
         refreshCatalogDebounced(debounceSearch = true)
     }
@@ -2363,14 +2371,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCatalogSort(sortId: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         _state.update { it.copy(catalogSortId = sortId, catalogQueryLoading = true) }
         settingsStore.update { it.copy(catalogSortId = sortId) }
         refreshCatalogDebounced()
     }
 
     fun toggleCatalogFilter(filterId: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         val nextFilters = state.value.catalogFilterIds.let { current ->
             if (filterId in current) current - filterId else current + filterId
         }
@@ -2380,18 +2388,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearCatalogFilters() {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         _state.update { it.copy(catalogFilterIds = emptyList(), catalogQueryLoading = true) }
         settingsStore.update { it.copy(catalogFilterIds = emptyList()) }
         refreshCatalogDebounced()
     }
 
     fun selectGame(game: GameInfo, sourceRail: StorePersonalRail? = null) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.selectGame(game)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.selectGame(game)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         gameDetailsJob?.cancel()
         _state.update { it.copy(selectedGame = game, selectedGameRail = sourceRail) }
         if (!shouldHydrateGameDetails(game)) return
@@ -2434,18 +2442,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSelectedGame() {
-        if (boosteroid?.active == true) return boosteroid.selectGame(null)
+        partner?.let { return it.selectGame(null) }
         gameDetailsJob?.cancel()
         gameDetailsJob = null
         _state.update { it.copy(selectedGame = null, selectedGameRail = null) }
     }
 
     fun removeLibraryGame(game: GameInfo) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.setInstalled(game, false)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.setInstalled(game, false)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         val session = state.value.authSession ?: return
         val variantIds = game.variants.filter(::isOwnedGameVariant).map { it.id }.filter { it.isNotBlank() }.distinct()
         if (variantIds.isEmpty() || state.value.removingLibraryGameId != null) return
@@ -2528,8 +2536,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     fun updateSettings(next: AppSettings) {
         val current = settingsStore.settings.value
         val allowed = keepLockedAppearance(next.copy(gameTouchLayouts = current.gameTouchLayouts), current)
-        if (boosteroid?.active == true) {
-            if (allowed.stream != screenState.value.settings.stream) boosteroid.updateStreamSettings(allowed.stream)
+        if (partner != null) {
+            if (allowed.stream != screenState.value.settings.stream) partner?.updateStreamSettings(allowed.stream)
             settingsStore.replace(allowed.copy(stream = current.stream, streamPreset = current.streamPreset))
         } else {
             settingsStore.replace(allowed)
@@ -2702,7 +2710,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshSettings() {
-        if (boosteroid?.active == true) return boosteroid.refresh()
+        partner?.let { return it.refresh() }
         if (settingsRefreshJob?.isActive == true) return
         settingsRefreshJob = viewModelScope.launch {
             _state.update { it.copy(settingsRefreshing = true, error = null) }
@@ -2965,19 +2973,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     /** Recording preferences do not change the selected streaming preset or live transport. */
     fun updateRecordingSettings(transform: (StreamSettings) -> StreamSettings) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = transform(current.stream))
         }
     }
 
     fun updateGameLanguage(language: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current -> current.copy(stream = current.stream.copy(gameLanguage = language)) }
     }
 
     fun updateStreamSettings(transform: (StreamSettings) -> StreamSettings) {
-        if (boosteroid?.active == true) return boosteroid.updateStreamSettings(transform(screenState.value.settings.stream))
+        partner?.let { return it.updateStreamSettings(transform(screenState.value.settings.stream)) }
         val snapshot = state.value
         settingsStore.update {
             it.copy(
@@ -2991,24 +2999,24 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateVideoOutput(output: StreamVideoOutput) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current -> current.copy(stream = current.stream.copy(videoOutput = output)) }
     }
 
     internal fun updateDlssOverrides(transform: (DlssOverrides) -> DlssOverrides) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current -> current.copy(dlssOverrides = transform(current.dlssOverrides)) }
     }
 
     fun updateDynamicNetworkAdjustment(enabled: Boolean) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = current.stream.copy(experimentalDynamicNetworkAdjustment = enabled))
         }
     }
 
     fun updateDynamicMinimumBitrate(mbps: Int) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = current.stream.copy(experimentalDynamicMinimumBitrateMbps = mbps))
         }
@@ -3016,14 +3024,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     fun applyStreamPreset(preset: StreamPreset) {
         val snapshot = state.value
-        if (boosteroid?.active == true) {
+        if (partner != null) {
             val stream = screenState.value.settings.stream
             val next = if (preset == StreamPreset.Recommended) {
                 (deviceRecommendation ?: recommendedAndroidStreamProfile(getApplication(), snapshot.codecReport)).stream
             } else {
                 stream.applyingStreamPreset(preset)
             }
-            boosteroid.updateStreamSettings(next)
+            partner?.updateStreamSettings(next)
             return
         }
         settingsStore.update { settings ->
@@ -3132,7 +3140,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun chooseStore(game: GameInfo) {
-        if (boosteroid?.active == true || game.isBoosteroidGame) return play(game)
+        if (partner != null || game.isPartnerGame) return play(game)
         val launchVariants = launchableGameVariants(game.variants)
         if (launchVariants.size > 1) {
             _state.update { it.copy(pendingStoreChoiceGame = game, selectedGame = null, error = null) }
@@ -3155,11 +3163,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         skipBatteryOptimizationPrompt: Boolean = false,
         streamSettingsOverride: StreamSettings? = null,
     ) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.play(game, screenState.value.settings.stream)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.play(game, screenState.value.settings.stream)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         if (state.value.streamStatus == "stopping") return
         if (launchJob?.isActive == true || printedWasteLoadJob?.isActive == true) {
             recordDebugEvent("launch", "Ignored play request while another launch is active game=${game.title}")
@@ -3632,7 +3640,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopStream(origin: StreamStopOrigin) {
-        if (boosteroid?.active == true) return boosteroid.stop()
+        partner?.let { return it.stop() }
         val beforeStop = state.value
         if (beforeStop.streamStatus == "stopping") return
         streamSessionRecoveryTracker.reset()
@@ -3859,7 +3867,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resumeActiveSession() {
-        if (boosteroid?.active == true) return boosteroid.resume(screenState.value.settings.stream)
+        partner?.let { return it.resume(screenState.value.settings.stream) }
         if (state.value.streamStatus == "stopping") return
         if (launchJob?.isActive == true) {
             recordDebugEvent("queue", "Ignored resume request while another launch is active")
@@ -4652,8 +4660,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // The shortcut always starts a GFN game, including when Boosteroid was last open.
-        if (boosteroid?.active == true) boosteroid.switchAway()
+        // The shortcut always starts a GFN game, including when another provider was last open.
+        partner?.switchAway()
         if (snapshot.authSession == null || shouldShowSetupFlow(snapshot.settings)) {
             val message = if (snapshot.authSession == null) R.string.game_shortcut_sign_in
                 else R.string.game_shortcut_finish_setup

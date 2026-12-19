@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -31,12 +32,12 @@ class SetupIntroInstrumentedTest {
         compose.setContent {
             val state = OpenNowUiState(
                 authSession = AuthSession(defaultProvider(), AuthTokens("test", expiresAt = 0L), AuthUser("1", "Test")),
-                settings = choices.value,
+                settings = choices.value.forAppearanceAccess(unlocked.value || tv),
                 androidTvProfile = tv,
                 subscriptionInfo = subscription.value,
                 appearanceCustomizationUnlocked = unlocked.value,
             )
-            OpenNowTheme(choices.value, physicalControllerConnected = false) {
+            OpenNowTheme(state.settings, physicalControllerConnected = false) {
                 SpaceUiTheme(enabled = state.usesSpaceUiTheme) {
                     SetupFlowContent(
                         state = state,
@@ -99,12 +100,14 @@ class SetupIntroInstrumentedTest {
     }
 
     @Test
-    fun onlyBackgroundsAndColoursRequireAnAd() {
+    fun stylesColoursAndBackgroundsShareTheRewardWhileLayoutStaysFree() {
         unlocked.value = false
         subscription.value = SubscriptionInfo(membershipTier = "FREE", isGamePlayAllowed = true)
         val initial = AppSettings(showCardTitles = false, vibrationEnabled = false, showStatsOnLaunch = true)
         showIntro(initial)
         text(R.string.setup_action_start).performClick()
+        text(R.string.interface_liquid_glass).performScrollTo().assertIsNotEnabled()
+        text(R.string.interface_material_3).assertIsNotEnabled()
         text(R.string.appearance_unlock_description).assertExists()
         text(R.string.setup_background_nothing).assertIsNotEnabled()
         icon(R.string.accent_pixel).assertIsNotEnabled()
@@ -128,6 +131,7 @@ class SetupIntroInstrumentedTest {
         text(R.string.setup_action_next).performClick()
         text(R.string.setup_action_finish).performClick()
         val saved = requireNotNull(completed)
+        assertEquals(InterfaceStyle.Default, saved.interfaceStyle)
         assertTrue(saved.showCardTitles)
         assertTrue(saved.vibrationEnabled)
         assertEquals(!initial.showSessionReportAfterStream, saved.showSessionReportAfterStream)
@@ -138,16 +142,27 @@ class SetupIntroInstrumentedTest {
     }
 
     @Test
-    fun oneRewardEnablesBothBackgroundsAndColours() {
+    fun oneRewardEnablesStylesBackgroundsAndColours() {
         unlocked.value = false
         showIntro()
         text(R.string.setup_action_start).performClick()
         text(R.string.appearance_unlock_watch).assertExists()
         unlocked.value = true
         text(R.string.appearance_unlock_watch).assertDoesNotExist()
-        text(R.string.setup_background_nothing).assertIsEnabled().performClick()
+        text(R.string.interface_liquid_glass).performScrollTo().assertIsEnabled().performClick().assertIsSelected()
+        text(R.string.interface_material_3).assertIsEnabled().performClick().assertIsSelected()
+        text(R.string.setup_background_nothing).performScrollTo().assertIsEnabled().performClick()
         icon(R.string.accent_pixel).assertIsEnabled().performClick()
         text(R.string.accent_pixel).assertExists()
+    }
+
+    @Test
+    fun previousAppearanceRewardAlreadyEnablesStyles() {
+        showIntro(firstInstallSettings(false))
+        text(R.string.setup_action_start).performClick()
+        text(R.string.appearance_unlock_watch).assertDoesNotExist()
+        text(R.string.interface_material_3).assertIsEnabled()
+        text(R.string.interface_liquid_glass).performScrollTo().performClick().assertIsSelected()
     }
 
     @Test

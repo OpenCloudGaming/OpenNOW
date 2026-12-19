@@ -19,7 +19,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +31,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -47,6 +47,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -80,6 +84,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -111,7 +116,9 @@ internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewMod
             )
         }
     }) { footerHeight ->
-        QueueLoadingContent(state, viewModel, footerHeight)
+        ExpressiveSection(enabled = !state.settings.experimentalSpaceUi) {
+            QueueLoadingContent(state, viewModel, footerHeight)
+        }
     }
 }
 
@@ -185,8 +192,18 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         launchStatus.kind == QueueLaunchStatusKind.SettingUpRig
     val setupProgress = remember(session?.sessionId) { Animatable(0f) }
     val setupProgressProvider = remember(setupProgress) { { setupProgress.value } }
-    LaunchedEffect(isSettingUp, session?.sessionId) {
-        if (isSettingUp) {
+    val reduceMotion = LocalReduceMotion.current
+    LaunchedEffect(isSettingUp, session?.sessionId, reduceMotion) {
+        if (isSettingUp && reduceMotion) {
+            // Keep setup feedback without running a frame clock alongside decoder startup.
+            val start = SystemClock.elapsedRealtime()
+            do {
+                val elapsed = SystemClock.elapsedRealtime() - start
+                setupProgress.snapTo(QUEUE_SETUP_PROGRESS_LIMIT * (elapsed.toFloat() / QUEUE_SETUP_PROGRESS_DURATION_MS).coerceAtMost(1f))
+                if (elapsed >= QUEUE_SETUP_PROGRESS_DURATION_MS) break
+                delay(250L)
+            } while (true)
+        } else if (isSettingUp) {
             setupProgress.snapTo(0f)
             setupProgress.animateTo(
                 targetValue = QUEUE_SETUP_PROGRESS_LIMIT,
@@ -202,7 +219,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
     if (state.settings.experimentalSpaceUi && !hasPlayableAd) {
         val statusAlignment = remember(footerHeight) { Alignment.CenterStart.centerAboveQueueFooter(footerHeight) }
         SpaceLaunchScreen(state, queueCopy,
-            queuePosition = visibleQueuePosition.takeIf { launchStatus.kind == QueueLaunchStatusKind.QueuePosition },
+            queuePosition = launchStatus.queuePosition,
             waitCopy = waitCopy,
             connectingProgress = setupProgressProvider.takeIf { isSettingUp },
             onMinimize = viewModel::minimizeStreamLaunch,
@@ -210,7 +227,6 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
             statusAlignment = statusAlignment)
         return
     }
-    val reduceMotion = LocalReduceMotion.current
     val entranceState = remember(game?.id) {
         MutableTransitionState(false).apply { targetState = true }
     }
@@ -224,12 +240,16 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         contentAlignment = Alignment.Center,
     ) {
         if (state.settings.experimentalSpaceUi) Box(Modifier.fillMaxSize().background(SpaceInk))
-        else QueueAmbientBackdrop(
+        else if (reduceMotion || isSettingUp || hasPlayableAd || !androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused) {
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                listOf(accentSurface(), Background),
+            )))
+        } else QueueAmbientBackdrop(
             accent = state.settings.uiAccent.color,
-            queuePosition = visibleQueuePosition,
+            queuePosition = launchStatus.queuePosition,
         )
         val useLandscapeAdLayout = hasPlayableAd && maxWidth > maxHeight
-        val canScrollQueueStatus = maxHeight < 360.dp
+        val horizontal = maxWidth >= 560.dp && maxWidth > maxHeight
 
         Box(
             Modifier
@@ -262,7 +282,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                         viewModel = viewModel,
                         game = game,
                         queueCopy = queueCopy,
-                        queuePosition = visibleQueuePosition,
+                        queuePosition = launchStatus.queuePosition,
                         waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
@@ -275,18 +295,20 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                             .widthIn(max = if (useLandscapeAdLayout) 900.dp else 620.dp),
                     )
                 } else {
-                    val scroll = if (canScrollQueueStatus) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                    val classic = LocalInterfaceStyle.current == InterfaceStyle.Default
                     QueueStatusPanel(
                         game = game,
                         queueCopy = queueCopy,
-                        queuePosition = visibleQueuePosition,
+                        queuePosition = launchStatus.queuePosition,
                         waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
-                        compact = false,
+                        horizontal = horizontal,
                         onMinimize = viewModel::minimizeStreamLaunch,
                         onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
-                        modifier = Modifier.fillMaxWidth().then(scroll),
+                        modifier = (if (classic) Modifier else Modifier.widthIn(max = if (horizontal) 780.dp else 396.dp))
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
                     )
                 }
             }
@@ -300,75 +322,59 @@ private fun QueueAmbientBackdrop(
     queuePosition: Int?,
     modifier: Modifier = Modifier,
 ) {
-    val reduceMotion = LocalReduceMotion.current
-    val driftA: State<Float>
-    val driftB: State<Float>
-    val phase: State<Float>
-    val shimmer: State<Float>
-    val orbADim: State<Float>
-    val orbBDim: State<Float>
-    if (reduceMotion) {
-        driftA = remember { mutableFloatStateOf(0f) }
-        driftB = remember { mutableFloatStateOf(0f) }
-        phase = remember { mutableFloatStateOf(0f) }
-        shimmer = remember { mutableFloatStateOf(0f) }
-        orbADim = remember { mutableFloatStateOf(0.52f) }
-        orbBDim = remember { mutableFloatStateOf(0.4f) }
-    } else {
-        val transition = rememberInfiniteTransition(label = "queue-ambient")
-        driftA = transition.animateFloat(
-            initialValue = -1f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 11000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-drift-a",
-        )
-        driftB = transition.animateFloat(
-            initialValue = 1f,
-            targetValue = -1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 14000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-drift-b",
-        )
-        phase = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 16000, easing = LinearEasing),
-            ),
-            label = "queue-ambient-phase",
-        )
-        shimmer = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 5200, easing = LinearEasing),
-            ),
-            label = "queue-ambient-shimmer",
-        )
-        orbADim = transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 0.72f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 8200, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-orb-a-dim",
-        )
-        orbBDim = transition.animateFloat(
-            initialValue = 0.26f,
-            targetValue = 0.56f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 9800, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-orb-b-dim",
-        )
-    }
+    val transition = rememberInfiniteTransition(label = "queue-ambient")
+    val driftA = transition.animateFloat(
+        initialValue = -1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 11000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-drift-a",
+    )
+    val driftB = transition.animateFloat(
+        initialValue = 1f,
+        targetValue = -1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 14000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-drift-b",
+    )
+    val phase = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 16000, easing = LinearEasing),
+        ),
+        label = "queue-ambient-phase",
+    )
+    val shimmer = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 5200, easing = LinearEasing),
+        ),
+        label = "queue-ambient-shimmer",
+    )
+    val orbADim = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.72f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 8200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-orb-a-dim",
+    )
+    val orbBDim = transition.animateFloat(
+        initialValue = 0.26f,
+        targetValue = 0.56f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 9800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-orb-b-dim",
+    )
 
     BoxWithConstraints(
         modifier
@@ -840,19 +846,17 @@ private fun QueueWaitLabel(copy: String) {
     Text(copy, color = TextMuted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun QueueProgressIndicator(
     connectingProgress: (() -> Float)?,
     modifier: Modifier = Modifier,
 ) {
-    if (connectingProgress == null) {
-        LinearProgressIndicator(modifier)
-    } else {
-        LinearProgressIndicator(
-            progress = connectingProgress,
-            modifier = modifier,
-            drawStopIndicator = {},
-        )
+    when {
+        connectingProgress != null -> ExpressiveProgress(connectingProgress, modifier)
+        LocalReduceMotion.current || LocalInterfaceStyle.current != InterfaceStyle.Material3 -> LinearProgressIndicator(modifier)
+        else -> LinearWavyProgressIndicator(modifier = modifier,
+            trackColor = MaterialTheme.colorScheme.primary.copy(alpha = .2f))
     }
 }
 
@@ -876,126 +880,117 @@ private fun QueueStatusPanel(
     waitCopy: String?,
     connectingProgress: (() -> Float)?,
     error: String?,
-    compact: Boolean,
+    horizontal: Boolean,
     onMinimize: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    Column(
-        modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        val imageWidth = if (compact) 154.dp else 220.dp
+    if (LocalInterfaceStyle.current == InterfaceStyle.Default) {
+        Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+            UrlImage(
+                gameTvBannerImageUrl(LocalContext.current, game),
+                Modifier.width(220.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)),
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                game?.title ?: stringResource(R.string.queue_starting_stream),
+                color = TextPrimary,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            AnimatedQueueStatusText(queueCopy, queuePosition, compact = false)
+            waitCopy?.let { QueueWaitLabel(it) }
+            Spacer(Modifier.height(18.dp))
+            Column(Modifier.fillMaxWidth(.7f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                QueueProgressIndicator(connectingProgress, Modifier.fillMaxWidth())
+                QueueActions(false, onMinimize, onCancel)
+            }
+            error?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = Color(0xffff9f9f), textAlign = TextAlign.Center)
+            }
+        }
+        return
+    }
+    val artwork: @Composable (Modifier) -> Unit = { layout ->
         UrlImage(
-            gameTvBannerImageUrl(context, game),
-            Modifier
-                .width(imageWidth)
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(14.dp)),
+            gameTvBannerImageUrl(LocalContext.current, game),
+            layout.aspectRatio(16f / 9f).clip(
+                if (horizontal) RoundedCornerShape(28.dp) else groupedRowShape(0, 1)
+            ),
         )
-        Spacer(Modifier.height(if (compact) 12.dp else 16.dp))
-        Text(
-            game?.title ?: stringResource(R.string.queue_starting_stream),
-            color = TextPrimary,
-            style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-        AnimatedQueueStatusText(
-            queueCopy = queueCopy,
-            queuePosition = queuePosition,
-            compact = compact,
-        )
-        waitCopy?.let { QueueWaitLabel(it) }
-        Spacer(Modifier.height(if (compact) 14.dp else 18.dp))
-        QueueProgressIndicator(
-            connectingProgress = connectingProgress,
-            modifier = Modifier.fillMaxWidth(if (compact) 0.9f else 0.7f),
-        )
-        Spacer(Modifier.height(12.dp))
-        Row(
-            Modifier.fillMaxWidth(if (compact) 0.92f else 0.7f),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedButton(onClick = onMinimize, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    val status: @Composable (Modifier) -> Unit = { layout ->
+        Column(layout, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val shape = if (horizontal || LocalInterfaceStyle.current != InterfaceStyle.Material3)
+                panelShape(28) else groupedRowShape(1, 1)
+            Surface(
+                modifier = Modifier.fillMaxWidth().glassEdge(shape),
+                shape = shape,
+                color = if (glassEnabled) MaterialTheme.colorScheme.surface else Panel.copy(alpha = .96f),
+                contentColor = TextPrimary,
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 20.dp, vertical = if (horizontal) 14.dp else 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        game?.title ?: stringResource(R.string.queue_starting_stream),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (queuePosition != null) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(accentSurface())
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .clearAndSetSemantics { contentDescription = queueCopy },
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(stringResource(R.string.queue_title), style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.queue_live_position), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            AnimatedQueueStatusText(
+                                queueCopy = queuePosition.toString(),
+                                queuePosition = queuePosition,
+                                compact = horizontal,
+                                style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                                contentColor = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    } else {
+                        Text(queueCopy, color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                    }
+                    QueueProgressIndicator(connectingProgress, Modifier.fillMaxWidth())
+                    waitCopy?.let { QueueWaitLabel(it) }
+                }
             }
-            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            QueueActions(stack = false, onMinimize = onMinimize, onCancel = onCancel)
+            error?.let {
+                Text(it, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
             }
-        }
-        if (compact && queuePosition != null) {
-            Spacer(Modifier.height(14.dp))
-            LandscapeQueuePositionDock(queuePosition = queuePosition)
-        }
-        error?.let {
-            Spacer(Modifier.height(12.dp))
-            Text(it, color = Color(0xffff9f9f), textAlign = TextAlign.Center)
         }
     }
-}
-
-@Composable
-private fun LandscapeQueuePositionDock(queuePosition: Int, modifier: Modifier = Modifier) {
-    val accent = queueUrgencyColor(queuePosition)
-    val heat = queueUrgency(queuePosition)
-    val shape = RoundedCornerShape(16.dp)
-    Box(
-        modifier
-            .fillMaxWidth(0.92f)
-            .clip(shape)
-            .background(
-                Brush.horizontalGradient(
-                    listOf(
-                        accent.copy(alpha = 0.18f + heat * 0.16f),
-                        PanelAlt.copy(alpha = 0.94f),
-                        Color.Black.copy(alpha = 0.36f),
-                    ),
-                ),
-            )
-            .border(1.dp, accent.copy(alpha = 0.32f + heat * 0.36f), shape)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    stringResource(R.string.queue_title),
-                    color = TextMuted,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    stringResource(R.string.queue_live_position),
-                    color = TextMuted.copy(alpha = 0.78f),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                queuePosition.toString(),
-                color = accent,
-                style = MaterialTheme.typography.displaySmall.copy(
-                    fontWeight = FontWeight.Black,
-                    shadow = Shadow(
-                        color = accent.copy(alpha = 0.24f + heat * 0.42f),
-                        offset = Offset(0f, 0f),
-                        blurRadius = 18f + heat * 14f,
-                    ),
-                ),
-                maxLines = 1,
-                textAlign = TextAlign.End,
-            )
+    if (horizontal) {
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            artwork(Modifier.weight(1f))
+            status(Modifier.weight(1f))
+        }
+    } else {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            artwork(Modifier.fillMaxWidth())
+            status(Modifier.fillMaxWidth())
         }
     }
 }
@@ -1019,7 +1014,7 @@ private fun QueueAdPanel(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(28.dp),
         color = Panel.copy(alpha = 0.95f),
         tonalElevation = 8.dp,
     ) {
@@ -1156,7 +1151,7 @@ private fun QueueStatusAndActions(
     onCancel: () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxWidth(if (compact) 1f else 0.7f),
+        Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
     ) {
@@ -1170,25 +1165,50 @@ private fun QueueStatusAndActions(
             connectingProgress = connectingProgress,
             modifier = Modifier.fillMaxWidth(),
         )
-        if (stackActions) {
-            OutlinedButton(onClick = onMinimize, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        QueueActions(stackActions, onMinimize, onCancel)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QueueActions(stack: Boolean, onMinimize: () -> Unit, onCancel: () -> Unit) {
+    val actions: @Composable (Modifier) -> Unit = { layout ->
+        val height = if (stack) 48.dp else 52.dp
+        val padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+        if (LocalInterfaceStyle.current == InterfaceStyle.Default) {
+            OutlinedButton(onClick = onMinimize, modifier = layout, contentPadding = padding) {
+                Text(stringResource(R.string.action_minimize), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            OutlinedButton(onClick = onCancel, modifier = layout, contentPadding = padding) {
+                Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         } else {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            FilledTonalButton(
+                onClick = onMinimize,
+                modifier = layout.heightIn(min = height),
+                shapes = ButtonDefaults.shapesFor(height),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = accentSurface(), contentColor = MaterialTheme.colorScheme.primary,
+                ),
+                contentPadding = padding,
             ) {
-                OutlinedButton(onClick = onMinimize, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                Text(stringResource(R.string.action_minimize), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+            OutlinedButton(
+                onClick = onCancel,
+                modifier = layout.heightIn(min = height),
+                shapes = ButtonDefaults.shapesFor(height),
+                contentPadding = padding,
+            ) {
+                Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    if (stack) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { actions(Modifier.fillMaxWidth()) }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            actions(Modifier.weight(1f))
         }
     }
 }

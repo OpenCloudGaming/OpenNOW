@@ -131,13 +131,13 @@ internal fun SettingsDetailHeader(
                             .size(48.dp)
                             .then(backClick),
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = if (space) MaterialTheme.colorScheme.surfaceVariant else accentSurface(),
                     ) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_arrow_back),
                                 contentDescription = stringResource(R.string.action_back),
-                                tint = rowStyle.labelColor,
+                                tint = if (space) rowStyle.labelColor else MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(21.dp),
                             )
                         }
@@ -150,6 +150,7 @@ internal fun SettingsDetailHeader(
                     modifier = Modifier.weight(1f).padding(start = 14.dp),
                     color = rowStyle.labelColor,
                     style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
                 )
             } else Spacer(Modifier.weight(1f))
             actions()

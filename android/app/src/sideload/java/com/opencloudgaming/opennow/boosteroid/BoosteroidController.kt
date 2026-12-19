@@ -8,8 +8,8 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.opencloudgaming.opennow.ActiveSessionInfo
 import com.opencloudgaming.opennow.BOOSTEROID_PROVIDER_CODE
-import com.opencloudgaming.opennow.BoosteroidIntegration
-import com.opencloudgaming.opennow.BoosteroidPresentation
+import com.opencloudgaming.opennow.PartnerIntegration
+import com.opencloudgaming.opennow.PartnerPresentation
 import com.opencloudgaming.opennow.OpenNowUiState
 import com.opencloudgaming.opennow.OpenNowViewModel
 import com.opencloudgaming.opennow.SavedAccount
@@ -67,7 +67,8 @@ internal data class BoosteroidLaunch(
 internal class BoosteroidController(
     application: Application,
     private val scope: CoroutineScope,
-) : BoosteroidIntegration {
+) : PartnerIntegration {
+    override val providerCode = BOOSTEROID_PROVIDER_CODE
     private lateinit var accountStore: BoosteroidAccountStore
     private lateinit var http: BoosteroidHttp
     private lateinit var catalog: BoosteroidCatalogRepository
@@ -78,7 +79,7 @@ internal class BoosteroidController(
     override val active: Boolean get() = state.value.active
     override val busy: Boolean get() = state.value.launch != null || state.value.stopping || state.value.signingIn
     override val presentation = state.map { screen ->
-        BoosteroidPresentation(
+        PartnerPresentation(
             active = screen.active,
             account = screen.user?.let { user ->
                 SavedAccount(

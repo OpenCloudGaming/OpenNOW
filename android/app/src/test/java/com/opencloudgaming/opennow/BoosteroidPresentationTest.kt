@@ -7,7 +7,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class BoosteroidPresentationTest {
+class PartnerPresentationTest {
     private val nvidia = SavedAccount(userId = "same-id", displayName = "NVIDIA user")
     private val boosteroid = SavedAccount(
         userId = nvidia.userId,
@@ -29,8 +29,8 @@ class BoosteroidPresentationTest {
 
     @Test
     fun boosteroidReusesTheCurrentPageWithAnIndependentCatalogAndAccount() {
-        val screen = base.withBoosteroidPresentation(
-            BoosteroidPresentation(
+        val screen = base.withPartnerPresentation(
+            PartnerPresentation(
                 active = true,
                 account = boosteroid,
                 store = listOf(boosteroidGame),
@@ -55,8 +55,8 @@ class BoosteroidPresentationTest {
 
     @Test
     fun inactiveBoosteroidOnlyContributesItsSavedAccount() {
-        val screen = base.withBoosteroidPresentation(
-            BoosteroidPresentation(account = boosteroid, store = listOf(boosteroidGame), streamStatus = "queue"),
+        val screen = base.withPartnerPresentation(
+            PartnerPresentation(account = boosteroid, store = listOf(boosteroidGame), streamStatus = "queue"),
         )
 
         assertSame(base.authSession, screen.authSession)
@@ -70,8 +70,8 @@ class BoosteroidPresentationTest {
 
     @Test
     fun boosteroidCanOpenTheSharedShellWithoutAnNvidiaAccount() {
-        val screen = OpenNowUiState(page = AppPage.Library).withBoosteroidPresentation(
-            BoosteroidPresentation(active = true, account = boosteroid, streamStatus = "connecting"),
+        val screen = OpenNowUiState(page = AppPage.Library).withPartnerPresentation(
+            PartnerPresentation(active = true, account = boosteroid, streamStatus = "connecting"),
         )
 
         assertTrue(screen.hasCloudAccount)

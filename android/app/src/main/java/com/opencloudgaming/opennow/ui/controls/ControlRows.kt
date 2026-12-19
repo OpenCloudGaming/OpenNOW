@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -102,7 +104,14 @@ internal fun ControlSwitchRow(
         if (showDescription != null) {
             ControlDescriptionButton(onClick = showDescription, modifier = Modifier.width(40.dp))
         }
-        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            thumbContent = if (style.grouped && checked) {
+                { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp)) }
+            } else null,
+        )
     }
 }
 
@@ -226,7 +235,11 @@ internal fun ControlSliderRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val readoutColor = if (enabled) style.supportingColor else style.supportingColor.copy(alpha = DISABLED_ALPHA)
+                val readoutColor = when {
+                    !enabled -> style.supportingColor.copy(alpha = DISABLED_ALPHA)
+                    style.grouped -> MaterialTheme.colorScheme.primary
+                    else -> style.supportingColor
+                }
                 // Only count through valid whole steps. FPS and other discrete choices jump by their own step.
                 if (step == 1f && valueFormatter == null) {
                     AnimatedCount(local.roundToInt(), readoutColor) { count ->

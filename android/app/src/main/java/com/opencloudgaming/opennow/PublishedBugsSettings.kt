@@ -1,7 +1,9 @@
 package com.opencloudgaming.opennow
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -20,13 +22,15 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.PrimaryTabRow
-import androidx.compose.material3.Tab
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -54,7 +58,6 @@ import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BugReportsSettings(
     publishedState: AndroidPublishedBugsState,
@@ -70,9 +73,23 @@ internal fun BugReportsSettings(
         if (requestedReportId != null) tab = 1
     }
     Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.lg)) {
-        PrimaryTabRow(selectedTabIndex = tab, containerColor = SettingsPanel) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(stringResource(R.string.published_bugs_title)) })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(stringResource(R.string.bug_report_inbox_title)) })
+        val colors = MaterialTheme.colorScheme
+        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(R.string.published_bugs_title, R.string.bug_report_inbox_title).forEachIndexed { index, label ->
+                val selected = tab == index
+                Box(
+                    Modifier.weight(1f)
+                        .clip(if (selected) RoundedCornerShape(50) else groupedRowShape(index, 1))
+                        .background(if (selected) colors.primary else SettingsPanelAlt)
+                        .selectable(selected, role = Role.Tab) { tab = index }
+                        .defaultMinSize(minHeight = 48.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(stringResource(label), color = if (selected) colors.onPrimary else SettingsText,
+                        textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                }
+            }
         }
         if (tab == 0) PublishedBugsSettings(publishedState, onRefreshPublished, onLoadMore, onVote, onUploadLogs)
         else yourReports()
@@ -92,15 +109,8 @@ internal fun PublishedBugsSettings(
     val selected = state.bugs.firstOrNull { it.id == selectedId }
     val working = state.actingBugId != null || state.loading
     BackHandler(enabled = selectedId != null) { selectedId = null }
-    val refresh by rememberUpdatedState(onRefresh)
-    val canAutoRefresh by rememberUpdatedState(selectedId == null && state.bugs.size <= 20)
-    LaunchedEffect(Unit) {
-        refresh()
-        while (isActive) {
-            delay(60_000)
-            if (canAutoRefresh) refresh()
-        }
-    }
+    ReportRefreshEffect(state.lastRefreshElapsedMs, selectedId == null && state.bugs.size <= 20, onRefresh)
+    val initialLoad = state.lastRefreshElapsedMs == null && state.bugs.isEmpty() && state.error == null
     uploadId?.let { id ->
         AlertDialog(
             onDismissRequest = { uploadId = null },
@@ -114,7 +124,7 @@ internal fun PublishedBugsSettings(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
             Text(stringResource(R.string.published_bugs_intro), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = SettingsTextMuted)
             IconButton(onClick = onRefresh, enabled = !working, modifier = Modifier.size(48.dp)) {
-                if (state.loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                if (state.loading) ExpressiveLoading(28.dp)
                 else Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.published_bugs_refresh), tint = SettingsTextMuted)
             }
         }
@@ -132,12 +142,12 @@ internal fun PublishedBugsSettings(
                 Text(stringResource(R.string.published_bugs_back), Modifier.padding(start = OpenNowSpacing.sm))
             }
             PublishedBugCard(selected, detail = true, onOpen = {}, busy = working, uploading = state.uploadingLogs && state.actingBugId == selected.id, uploaded = state.uploadedBugId == selected.id, onVote = { onVote(selected.id) }, onUpload = { uploadId = selected.id })
-        } else if (state.bugs.isEmpty()) {
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(OpenNowRadius.lg), color = SettingsPanelAlt) {
+        } else if (state.bugs.isEmpty() && state.error == null) {
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = SettingsPanelAlt) {
                 Column(Modifier.padding(OpenNowSpacing.xl), verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md), horizontalAlignment = Alignment.CenterHorizontally) {
-                    if (state.loading) CircularProgressIndicator(Modifier.size(28.dp)) else Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
-                    Text(stringResource(if (state.loading) R.string.published_bugs_loading else R.string.published_bugs_empty_title), style = MaterialTheme.typography.titleMedium, color = SettingsText)
-                    if (!state.loading) Text(stringResource(R.string.published_bugs_empty_body), style = MaterialTheme.typography.bodyMedium, color = SettingsTextMuted)
+                    if (initialLoad) ExpressiveLoading(64.dp) else ExpressiveBadge(Icons.Rounded.BugReport)
+                    Text(stringResource(if (initialLoad) R.string.published_bugs_loading else R.string.published_bugs_empty_title), style = MaterialTheme.typography.titleMedium, color = SettingsText)
+                    if (!initialLoad) Text(stringResource(R.string.published_bugs_empty_body), style = MaterialTheme.typography.bodyMedium, color = SettingsTextMuted)
                 }
             }
         } else {
@@ -157,7 +167,7 @@ private fun publishedBugStatus(bug: AndroidPublishedBug): String = when (bug.sta
     else -> stringResource(R.string.published_bugs_status_investigating)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PublishedBugCard(
     bug: AndroidPublishedBug,
@@ -169,7 +179,7 @@ private fun PublishedBugCard(
     onVote: () -> Unit,
     onUpload: () -> Unit,
 ) {
-    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(OpenNowRadius.lg), color = SettingsPanel, border = BorderStroke(1.dp, SettingsTextMuted.copy(alpha = 0.18f))) {
+    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = SettingsPanelAlt) {
         Column(Modifier.fillMaxWidth().padding(OpenNowSpacing.md), verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md)) {
             Surface(shape = RoundedCornerShape(OpenNowRadius.md), color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
                 Text(publishedBugStatus(bug), Modifier.padding(horizontal = OpenNowSpacing.md, vertical = OpenNowSpacing.sm), style = MaterialTheme.typography.labelMedium)
@@ -183,12 +193,12 @@ private fun PublishedBugCard(
             Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.published_bugs_progress), style = MaterialTheme.typography.labelMedium, color = SettingsTextMuted)
-                    Text(stringResource(R.string.published_bugs_percent, bug.progress), style = MaterialTheme.typography.labelMedium, color = SettingsText)
+                    Text(stringResource(R.string.published_bugs_percent, bug.progress), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                 }
-                LinearProgressIndicator(progress = { bug.progress / 100f }, modifier = Modifier.fillMaxWidth())
+                ExpressiveProgress(progress = { bug.progress / 100f }, modifier = Modifier.fillMaxWidth())
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm), verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
-                Button(onClick = onVote, enabled = !busy, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                Button(shapes = ButtonDefaults.shapes(), onClick = onVote, enabled = !busy, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
                     Icon(Icons.Rounded.ThumbUp, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(stringResource(if (bug.voted) R.string.published_bugs_voted else R.string.published_bugs_vote, bug.votes), Modifier.padding(start = OpenNowSpacing.sm))
                 }
@@ -210,4 +220,21 @@ private fun PublishedBugCard(
         }
     }
 
+}
+
+// Keep the original polling deadline when a tab leaves composition and comes back.
+@Composable
+internal fun ReportRefreshEffect(lastRefreshElapsedMs: Long?, enabled: Boolean, onRefresh: () -> Unit) {
+    val refresh by rememberUpdatedState(onRefresh)
+    LaunchedEffect(lastRefreshElapsedMs, enabled) {
+        if (!enabled) return@LaunchedEffect
+        val interval = 60_000L
+        if (lastRefreshElapsedMs != null) {
+            delay((interval - (android.os.SystemClock.elapsedRealtime() - lastRefreshElapsedMs)).coerceAtLeast(0L))
+        }
+        while (isActive) {
+            refresh()
+            delay(interval)
+        }
+    }
 }

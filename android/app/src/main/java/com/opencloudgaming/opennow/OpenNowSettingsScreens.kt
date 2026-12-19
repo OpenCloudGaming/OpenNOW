@@ -25,7 +25,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -247,6 +253,7 @@ internal fun SettingsScreen(
     onDetailRouteChange: (Boolean) -> Unit,
     onOpenSearch: () -> Unit,
     spacePresentation: Boolean = false,
+    bottomSearch: Boolean = false,
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val landscape = !tvProfile && !spacePresentation && maxWidth > maxHeight &&
         LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -277,9 +284,9 @@ internal fun SettingsScreen(
         gamingHandheld = gamingHandheld,
     )
     val showSearch = searchRequested || searchQuery.isNotBlank()
-    val categories = remember(state.settings.developerOptionsUnlocked, state.boosteroid.active) {
+    val categories = remember(state.settings.developerOptionsUnlocked, state.partner.active) {
         settingsCategories(state.settings.developerOptionsUnlocked).filterNot {
-            state.boosteroid.active && it in gfnSupportCategories
+            state.partner.active && it in gfnSupportCategories
         }
     }
     val reduceMotion = LocalReduceMotion.current
@@ -315,8 +322,8 @@ internal fun SettingsScreen(
         onSearchQueryChange("")
         selectedCategory = it
     }
-    LaunchedEffect(searchRequested) {
-        if (searchRequested) {
+    LaunchedEffect(searchRequested, bottomSearch) {
+        if (searchRequested && !bottomSearch) {
             delay(90)
             runCatching { searchFocusRequester.requestFocus() }
             keyboardController?.show()
@@ -433,7 +440,7 @@ internal fun SettingsScreen(
                     VerticalDivider(color = OpenNowPalette.PanelHairline)
                 }
                 Column(Modifier.weight(1f)) {
-                    if (showSearch) {
+                    if (showSearch && !bottomSearch) {
                         NativeSearchField(
                             query = searchQuery,
                             onQueryChange = onSearchQueryChange,
@@ -512,20 +519,24 @@ private fun SettingsScrollPane(
 
 /** Keep 48 dp targets on short landscape screens, trimming only the space around controls. */
 @Composable
-private fun SettingsControlStyle(compact: Boolean, grouped: Boolean, content: @Composable () -> Unit) {
+private fun SettingsControlStyle(compact: Boolean, grouped: Boolean, content: @Composable () -> Unit) = ExpressiveSection {
     val rows = controlRowStyle()
     val sections = controlSectionStyle()
     CompositionLocalProvider(
-        LocalControlRowStyle provides if (grouped) rows.copy(
+        LocalControlRowStyle provides rows.copy(
+            shape = RoundedCornerShape(22.dp),
             horizontalPadding = if (compact) 8.dp else rows.horizontalPadding,
-            verticalPadding = if (compact) 2.dp else 5.dp,
+            verticalPadding = if (compact) 3.dp else 7.dp,
             labelStyle = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium,
-            labelWeight = FontWeight.Medium,
-        ) else rows,
-        LocalControlSectionStyle provides if (grouped) sections.copy(
-            grouped = true,
+            labelWeight = FontWeight.SemiBold,
+            containerFocused = accentSurface(),
+        ),
+        LocalControlSectionStyle provides sections.copy(
+            grouped = grouped,
+            titleColor = MaterialTheme.colorScheme.primary,
+            titleStyle = MaterialTheme.typography.titleMedium,
             itemSpacing = if (compact) 4.dp else 8.dp,
-        ) else sections,
+        ),
         content = content,
     )
 }
@@ -599,6 +610,7 @@ private fun SettingsBody(
                             stringResource(selectedCategory.titleRes),
                             color = MaterialTheme.colorScheme.onSurface,
                             style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 4.dp),
                         )
                     }
@@ -640,7 +652,7 @@ private fun SettingsContent(
     onSelectCategory: (SettingsCategory) -> Unit,
     showSessionProxyWarning: () -> Unit,
 ) {
-    if (selectedCategory in gfnSupportCategories && !state.boosteroid.active) {
+    if (selectedCategory in gfnSupportCategories && !state.partner.active) {
         if (selectedCategory == SettingsCategory.RequestGame) {
             RequestGamePanel()
         } else {
@@ -665,7 +677,7 @@ private fun SettingsContent(
     }
     val deviceHasBattery = rememberDeviceHasBattery()
     val fallbackMembershipTier = state.activeCloudAccount?.membershipTier
-    val boosteroidActive = state.boosteroid.active
+    val partnerActive = state.partner.active
     var pendingMicrophoneMode by remember { mutableStateOf<MicrophoneMode?>(null) }
     var showStreamMenuShortcutDialog by remember { mutableStateOf(false) }
     var showBugReportDialog by rememberSaveable { mutableStateOf(false) }
@@ -768,8 +780,8 @@ private fun SettingsContent(
     }
     val updates = SettingsCategory.Updates
     if (selectedCategory == SettingsCategory.General && searchQuery.isBlank()) {
-        SettingsDonationBanner()
-        ControlSection("") {
+        GeneralSettingsStyle {
+            SettingsDonationBanner(expressive = !LocalSpaceUiPresentation.current)
             ControlNavigationRow(
                 label = stringResource(updates.titleRes),
                 leadingIcon = updates.icon,
@@ -792,7 +804,7 @@ private fun SettingsContent(
     CategorySettingsSection(
         selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_language),
         "language", "locale", "english", "system default", "app language", "game language",
-        "Portuguese", "Português", gameLanguageLabel,
+        "Portuguese", "Português", gameLanguageLabel, generalIcon = Icons.Rounded.Language,
     ) {
                 val appLocale = currentAndroidAppLocale(context)
                 val systemDefaultLabel = stringResource(R.string.app_language_system_default)
@@ -826,7 +838,7 @@ private fun SettingsContent(
                 ) { languageTag ->
                     setAndroidAppLanguage(context, languageTag)
                 }
-                if (!boosteroidActive) {
+                if (!partnerActive) {
                     ChoiceOptionRow(
                         label = gameLanguageLabel,
                         options = gameLanguageOptions,
@@ -875,8 +887,8 @@ private fun SettingsContent(
                 }
                 val resolutionChoices = streamResolutionChoicesForAspect(settings.stream.aspectRatio).ifEmpty {
                     streamResolutionChoicesForAspect("16:9")
-                }.filter { !boosteroidActive || it.value in BOOSTEROID_RESOLUTIONS }
-                val selectedResolution = if (boosteroidActive) settings.stream.resolution else normalizeStreamResolutionForAspectAndPlan(
+                }.filter { !partnerActive || it.value in (if (state.xboxActive) XBOX_RESOLUTIONS else BOOSTEROID_RESOLUTIONS) }
+                val selectedResolution = if (partnerActive) settings.stream.resolution else normalizeStreamResolutionForAspectAndPlan(
                     settings.stream.resolution,
                     settings.stream.aspectRatio,
                     state.subscriptionInfo,
@@ -885,7 +897,7 @@ private fun SettingsContent(
                 ChoiceMenuRow(
                     label = stringResource(R.string.settings_resolution),
                     options = resolutionChoices.map { choice ->
-                        val available = boosteroidActive || choice.isAvailableFor(state.subscriptionInfo, fallbackMembershipTier)
+                        val available = partnerActive || choice.isAvailableFor(state.subscriptionInfo, fallbackMembershipTier)
                         ChoiceMenuOption(
                             value = choice.value,
                             label = choice.label,
@@ -897,7 +909,7 @@ private fun SettingsContent(
                 ) {
                     viewModel.updateStreamSettings { s -> s.copy(resolution = it) }
                 }
-                if (!boosteroidActive) {
+                if (!partnerActive) {
                     ChoiceMenuRow(
                         label = stringResource(R.string.settings_aspect_ratio),
                         options = streamAspectRatioOptions().map { aspectRatio ->
@@ -930,9 +942,9 @@ private fun SettingsContent(
                     checked = settings.stretchStreamToFit,
                     onCheckedChange = viewModel::setStretchStreamToFit,
                 )
-                val maxFps = if (boosteroidActive) 120 else maxStreamFpsFor(state.subscriptionInfo, fallbackMembershipTier)
-                val minFps = if (boosteroidActive) 60 else 30
-                NumberSlider(
+                val maxFps = if (partnerActive) 120 else maxStreamFpsFor(state.subscriptionInfo, fallbackMembershipTier)
+                val minFps = if (partnerActive) 60 else 30
+                if (!state.xboxActive) NumberSlider(
                     label = stringResource(R.string.settings_fps),
                     value = settings.stream.fps.coerceAtMost(maxFps).toFloat(),
                     min = minFps.toFloat(),
@@ -955,7 +967,7 @@ private fun SettingsContent(
                     viewModel.updateStreamSettings { s -> s.copy(maxBitrateMbps = it.roundToInt()) }
                 }
             }
-    if (!boosteroidActive) {
+    if (!partnerActive) {
         CategorySettingsSection(
             selectedCategory, SettingsCategory.Stream, searchQuery, stringResource(R.string.settings_dlss_overrides),
             "stream", "dlss", "nvidia", "dlaa", "super resolution", "upscaling", "frame generation", "ray reconstruction",
@@ -969,7 +981,7 @@ private fun SettingsContent(
         }
     }
     CategorySettingsSection(selectedCategory, SettingsCategory.Stream, searchQuery, stringResource(R.string.settings_section_stream_video), "stream", "video", "codec", "color", "hdr", "sharpening", "native streamer", "low latency", "native decoder", "decoder", "video output", "surface", "webrtc", "texture") {
-                if (!boosteroidActive) {
+                if (!partnerActive) {
                     val defaultVideoOutputLabel = stringResource(when (defaultStreamVideoOutput(BuildConfig.PLAY_STORE_RELEASE)) {
                         StreamVideoOutput.MediaCodecSurface -> R.string.settings_video_output_default_surface
                         StreamVideoOutput.WebRtcTexture -> R.string.settings_video_output_default_texture
@@ -1002,10 +1014,10 @@ private fun SettingsContent(
                     comingSoonLabel = comingSoonLabel,
                     unavailableLabel = unavailableLabel,
                 )
-                ChoiceMenuRow(
+                if (!state.xboxActive) ChoiceMenuRow(
                     label = stringResource(R.string.settings_codec),
                     options = codecChoices.options.filter {
-                        !boosteroidActive || it.value in setOf(VideoCodec.H264.name, VideoCodec.AV1.name)
+                        !partnerActive || it.value in setOf(VideoCodec.H264.name, VideoCodec.AV1.name)
                     },
                     selectedLabel = codecChoices.selectedLabel,
                     description = stringResource(R.string.settings_stream_codec_help),
@@ -1024,7 +1036,7 @@ private fun SettingsContent(
                         ).show()
                     }
                 }
-                if (!boosteroidActive) {
+                if (!partnerActive) {
                     val effectiveColorQuality = settingsAvailableStream.withCodecColorCompatibility().colorQuality
                     ChoiceMenuRow(
                         label = stringResource(R.string.settings_color),
@@ -1127,7 +1139,7 @@ private fun SettingsContent(
                     }
                 }
             }
-    if (!boosteroidActive) {
+    if (!partnerActive) {
         CategorySettingsSection(selectedCategory, SettingsCategory.Stream, searchQuery, stringResource(R.string.settings_section_stream_connection), "stream", "connection", "network", "region", "session proxy", "proxy") {
                     SettingSwitch(
                         label = stringResource(R.string.settings_browser_client_mode),
@@ -1540,7 +1552,7 @@ private fun SettingsContent(
                     }
                 }
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_appearance), "interface", "ui", "appearance", "space", "experimental", "console", "controller", "force landscape", "orientation", "rotation", "dynamic color", "system colors", "accent", "expressive", "border", "effects", "bonanza", "cinema", "catalog", "background", "navigation", "sidebar", "opacity", "transparency", "wallpaper", "image", "custom", "tv", "safe area", "screen padding", "overscan", "useless mascot", "screensaver", "inactivity") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.Interface, searchQuery, stringResource(R.string.settings_section_appearance), "interface", "ui", "appearance", "space", "experimental", "console", "controller", "force landscape", "orientation", "rotation", "dynamic color", "system colors", "accent", "interface style", "material 3", "liquid glass", "expressive", "border", "effects", "bonanza", "cinema", "catalog", "background", "navigation", "sidebar", "opacity", "transparency", "wallpaper", "image", "custom", "tv", "safe area", "screen padding", "overscan", "useless mascot", "screensaver", "inactivity") {
                 SpaceUiSettingsToggle(
                     checked = settings.experimentalSpaceUi,
                     onCheckedChange = viewModel::setSpaceUiEnabled,
@@ -1556,6 +1568,7 @@ private fun SettingsContent(
                         isCurrentDestination = { viewModel.screenState.value.page == AppPage.Settings },
                     )
                 }
+                InterfaceStylePicker(settings, state.canCustomizeAppearance, viewModel::updateSettings)
                 val accentOptions = selectableUiAccents().map { it to uiAccentLabel(it) }
                 SettingSwitch(
                     label = stringResource(R.string.settings_dynamic_color),
@@ -1641,12 +1654,6 @@ private fun SettingsContent(
                     ) { seconds ->
                         viewModel.updateSettings(settings.copy(uselessMascotDelaySeconds = seconds.toInt()))
                     }
-                }
-                SettingSwitch(
-                    label = stringResource(R.string.settings_expressive_ui),
-                    checked = settings.expressiveUi,
-                ) {
-                    viewModel.updateSettings(settings.copy(expressiveUi = it))
                 }
                 if (BuildConfig.LOCAL_APP_LAUNCHER_SUPPORTED) {
                     SettingSwitch(
@@ -1767,7 +1774,7 @@ private fun SettingsContent(
                     viewModel.updateSettings(settings.copy(queueReadyMusic = enabled))
                 }
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_setup), "setup", "intro", "onboarding", "welcome", "first run", "walkthrough", "tour", "getting started") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, stringResource(R.string.settings_section_setup), "setup", "intro", "onboarding", "welcome", "first run", "walkthrough", "tour", "getting started", generalIcon = Icons.Rounded.Tune) {
                 ControlActionRow(
                     label = stringResource(R.string.settings_run_setup_again),
                     actionLabel = stringResource(R.string.action_open),
@@ -1775,7 +1782,7 @@ private fun SettingsContent(
                     onClick = { viewModel.updateSettings(settings.restartingSetupFlow()) },
                 )
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, "App Data", "app data", "data", "cache", "clear", "reset", "settings", "backup", "restore", "controller layout", "tutorial", "guide", "wipe", "relaunch", "fresh install") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.General, searchQuery, "App Data", "app data", "data", "cache", "clear", "reset", "settings", "backup", "restore", "controller layout", "tutorial", "guide", "wipe", "relaunch", "fresh install", generalIcon = Icons.Rounded.Storage) {
                 AppDataSettingsPanel(viewModel = viewModel)
             }
     CategorySettingsSection(selectedCategory, SettingsCategory.Account, searchQuery, stringResource(R.string.settings_category_account), "account", "login", "logout", "sign in", "saved", "provider", "membership", "subscription", "tv", "pair", "phone", "qr") {
@@ -1786,7 +1793,7 @@ private fun SettingsContent(
                     searchMode = searchQuery.isNotBlank(),
                 )
             }
-    if (searchQuery.isNotBlank() && !boosteroidActive) {
+    if (searchQuery.isNotBlank() && !partnerActive) {
         for (category in gfnSupportCategories) {
             val title = stringResource(category.titleRes)
             val keywords = if (category == SettingsCategory.TestNetwork) "ping latency wifi region" else "games catalog NVIDIA"
@@ -2045,17 +2052,64 @@ private fun appLaunchPageLabel(page: AppLaunchPage): String =
     }
 
 @Composable
+private fun GeneralSettingsStyle(content: @Composable () -> Unit) {
+    if (LocalSpaceUiPresentation.current) {
+        content()
+        return
+    }
+    CompositionLocalProvider(
+        LocalControlSectionStyle provides controlSectionStyle().copy(grouped = false, usesCard = false, itemSpacing = 6.dp),
+        LocalControlRowStyle provides controlRowStyle().copy(
+            shape = RoundedCornerShape(22.dp),
+            containerRest = SettingsPanelAlt,
+            containerFocused = accentSurface(),
+            borderRestWidth = 0.dp,
+            horizontalPadding = 18.dp,
+            verticalPadding = 14.dp,
+            labelStyle = MaterialTheme.typography.titleMedium,
+        ),
+        content = content,
+    )
+}
+
+@Composable
 private fun CategorySettingsSection(
     selectedCategory: SettingsCategory?,
     category: SettingsCategory,
     searchQuery: String,
     title: String,
     vararg keywords: String,
+    generalIcon: ImageVector? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     if (searchQuery.isNotBlank() || selectedCategory == null || selectedCategory == category) {
         // Keep headings in search results, but avoid repeating the page title on the first card.
         val heading = if (searchQuery.isBlank() && !LocalSpaceUiPresentation.current && title == stringResource(category.titleRes)) "" else title
-        SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
+        when (category) {
+            SettingsCategory.General -> GeneralSettingsStyle {
+                if (generalIcon == null || LocalSpaceUiPresentation.current) {
+                    SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
+                } else {
+                    SearchableSettingsSection(searchQuery, "", title, *keywords) {
+                        Row(Modifier.padding(top = 8.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ExpressiveBadge(generalIcon, 36.dp)
+                            Text(title, style = MaterialTheme.typography.titleLarge, color = SettingsText, fontWeight = FontWeight.Bold)
+                        }
+                        content()
+                    }
+                }
+            }
+            SettingsCategory.About, SettingsCategory.Account, SettingsCategory.BugReports -> {
+                val style = controlSectionStyle()
+                CompositionLocalProvider(
+                    LocalControlSectionStyle provides if (LocalSpaceUiPresentation.current) style else
+                        style.copy(grouped = false, usesCard = false, itemSpacing = 8.dp),
+                ) {
+                    SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
+                }
+            }
+            else -> SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
+        }
     }
 }

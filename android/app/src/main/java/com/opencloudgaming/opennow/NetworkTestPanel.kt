@@ -36,7 +36,7 @@ internal fun NetworkTestPanel(
     var failed by remember { mutableStateOf(false) }
     val full = includeSpeed
     val report = result
-    MaterialExpressiveTheme(colorScheme = MaterialTheme.colorScheme, typography = MaterialTheme.typography) {
+    ExpressiveSection {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (report != null) {
                 NetworkTestSummary(report, stream, onOpenStream) {
@@ -74,15 +74,6 @@ private val NetworkTestStep.icon: ImageVector
     }
 
 @Composable
-private fun NetworkBadge(icon: ImageVector) {
-    val colors = MaterialTheme.colorScheme
-    val shape = MaterialShapes.Cookie9Sided.toShape()
-    Box(Modifier.size(64.dp).background(colors.primary, shape), contentAlignment = Alignment.Center) {
-        Icon(icon, null, tint = colors.onPrimary, modifier = Modifier.size(32.dp))
-    }
-}
-
-@Composable
 private fun NetworkTestSteps(
     full: Boolean?,
     step: NetworkTestStep,
@@ -95,12 +86,12 @@ private fun NetworkTestSteps(
     val running = full != null
     val reduced = LocalReduceMotion.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Column(Modifier.fillMaxWidth().background(lerp(colors.surfaceVariant, colors.primary, .11f),
+        Column(Modifier.fillMaxWidth().background(accentSurface(),
             RoundedCornerShape(30.dp, 30.dp, 8.dp, 8.dp)).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (running && !reduced) LoadingIndicator(Modifier.size(64.dp))
-                else NetworkBadge(if (running) step.icon else Icons.Outlined.Speed)
+                else ExpressiveBadge(if (running) step.icon else Icons.Outlined.Speed)
                 Column(Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }) {
                     if (running) Text(stringResource(R.string.network_test_progress, step.ordinal + 1, steps.size),
                         style = type.labelLarge, color = colors.primary)
@@ -110,9 +101,7 @@ private fun NetworkTestSteps(
             }
             if (running) {
                 val progress = { (step.ordinal + .5f) / steps.size }
-                if (reduced) LinearProgressIndicator(progress, Modifier.fillMaxWidth())
-                else LinearWavyProgressIndicator(progress, Modifier.fillMaxWidth(),
-                    trackColor = colors.primary.copy(alpha = .2f))
+                ExpressiveProgress(progress, Modifier.fillMaxWidth())
             } else {
                 Text(stringResource(R.string.network_test_compare), style = type.bodyMedium, color = colors.onSurface)
             }
@@ -175,7 +164,7 @@ private fun NetworkTestSummary(
                     Text(best.region.name, style = type.headlineSmall, color = colors.onSurface)
                     Text(stringResource(R.string.network_test_ping, best.ping), style = type.displayMedium, color = colors.onSurface)
                 }
-                NetworkBadge(Icons.Outlined.Public)
+                ExpressiveBadge(Icons.Outlined.Public)
             }
         }
         if (result.speedRequested) {

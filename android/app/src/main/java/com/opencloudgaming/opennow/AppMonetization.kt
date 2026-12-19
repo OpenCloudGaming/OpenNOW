@@ -43,6 +43,8 @@ internal class AppMonetizationPreferences(context: Context) {
 
 /** Keep the user's existing appearance when an unrelated settings edit is applied while locked. */
 internal fun AppSettings.withAppearanceFrom(saved: AppSettings): AppSettings = copy(
+    expressiveUi = saved.expressiveUi,
+    liquidGlass = saved.liquidGlass,
     uiAccent = saved.uiAccent,
     dynamicColor = saved.dynamicColor,
     selectionEffectColors = saved.selectionEffectColors,
@@ -56,6 +58,10 @@ internal fun AppSettings.withAppearanceFrom(saved: AppSettings): AppSettings = c
 
 internal val OpenNowUiState.canCustomizeAppearance: Boolean
     get() = androidTvProfile || appearanceCustomizationUnlocked || adPolicy?.personalization == false
+
+/** Never erase an existing choice while the policy is pending or an exemption is offline. */
+internal fun AppSettings.forAppearanceAccess(unlocked: Boolean): AppSettings =
+    if (unlocked || interfaceStyle == InterfaceStyle.Default) this else withInterfaceStyle(InterfaceStyle.Default)
 
 @Composable
 internal fun SupportNoticeDialog(onDismiss: () -> Unit) {

@@ -38,7 +38,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun StreamTouchLayoutOverlay(
     client: TouchOverlayInput,
-    mouseOutput: TouchMouseOutput,
+    mouseOutput: TouchMouseOutput?,
     touch: AndroidTouchSettings,
     gameKey: String?,
     layoutId: String?,

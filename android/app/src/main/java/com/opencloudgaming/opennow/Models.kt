@@ -670,6 +670,7 @@ data class AppSettings(
     /** Shows a catalog marker when NVIDIA names a paid minimum streaming membership. */
     val showPremiumMarker: Boolean = true,
     val expressiveUi: Boolean = true,
+    val liquidGlass: Boolean = false,
     val uselessMascotEnabled: Boolean = false,
     val uselessMascotDelaySeconds: Int = 5,
     /** Static outlines around game artwork, independent from optional animated border effects. */

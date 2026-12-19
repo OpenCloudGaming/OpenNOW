@@ -23,6 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -137,25 +140,10 @@ internal fun AppDataSettingsPanel(viewModel: OpenNowViewModel) {
             color = SettingsTextMuted,
             style = MaterialTheme.typography.bodySmall,
         )
-        if (LocalSpaceUiPresentation.current) {
-            SettingsActionButton(stringResource(R.string.settings_clear_cache), { clearCacheConfirmOpen = true }, Modifier.fillMaxWidth())
-            SettingsActionButton(stringResource(R.string.settings_reset_tutorial), viewModel::resetStreamTutorial, Modifier.fillMaxWidth())
-            SettingsActionButton(stringResource(R.string.settings_reset_settings), { resetSettingsConfirmOpen = true }, Modifier.fillMaxWidth())
-        } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onClick = { clearCacheConfirmOpen = true }, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_clear_cache), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(onClick = viewModel::resetStreamTutorial, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_reset_tutorial), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            OutlinedButton(onClick = { resetSettingsConfirmOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.settings_reset_settings), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        }
+        SettingsActionButton(stringResource(R.string.settings_clear_cache), { clearCacheConfirmOpen = true }, Modifier.fillMaxWidth())
+        SettingsActionButton(stringResource(R.string.settings_reset_tutorial), viewModel::resetStreamTutorial, Modifier.fillMaxWidth())
+        SettingsActionButton(stringResource(R.string.settings_reset_settings), { resetSettingsConfirmOpen = true },
+            Modifier.fillMaxWidth(), destructive = true)
     }
 }
 
@@ -739,7 +727,7 @@ internal fun AccountSettingsPanel(
     searchMode: Boolean = false,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!searchMode && !state.boosteroid.active) {
+        if (!searchMode && !state.partner.active) {
             ControlNavigationRow(
                 label = stringResource(R.string.tv_pair_settings_title),
                 value = state.localTvConnector.connectedTvName?.let {
@@ -756,12 +744,12 @@ internal fun AccountSettingsPanel(
 private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     val currentAccount = state.activeCloudAccount
     val accountActionsEnabled = !state.isAndroidUpdateCheckBlockedByStream() &&
-        !state.boosteroid.signingIn && state.deviceLoginPrompt == null && state.launchPhase.isBlank()
+        !state.partner.signingIn && state.deviceLoginPrompt == null && state.launchPhase.isBlank()
     val context = LocalContext.current
     var addAccountPromptOpen by remember { mutableStateOf(false) }
     val addAccountProviders = remember(state.providers, state.selectedProvider) {
         accountProviderOptions(state.providers, state.selectedProvider) +
-            if (BOOSTEROID_AVAILABLE) listOf(boosteroidLoginProvider) else emptyList()
+            if (BOOSTEROID_AVAILABLE) listOf(boosteroidLoginProvider, xboxLoginProvider) else emptyList()
     }
     if (addAccountPromptOpen) {
         AddAccountProviderDialog(
@@ -775,9 +763,8 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
         )
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        state.savedAccounts.ifEmpty {
-            listOfNotNull(currentAccount)
-        }.forEach { account ->
+        val accounts = state.savedAccounts.ifEmpty { listOfNotNull(currentAccount) }
+        accounts.forEachIndexed { index, account ->
             val selected = account.userId == currentAccount?.userId && account.providerCode == currentAccount.providerCode
             val membershipTier = if (selected) {
                 state.subscriptionInfo?.membershipTier?.takeIf { it.isNotBlank() }
@@ -788,16 +775,17 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
             }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+                shape = groupedRowShape(index, accounts.lastIndex),
+                color = if (selected) accentSurface() else SettingsPanelAlt,
             ) {
                 Row(
                     Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (selected) ExpressiveBadge(Icons.Rounded.Person, 40.dp, profile = true)
                     Column(Modifier.weight(1f)) {
-                        Text(account.displayName.ifBlank { "NVIDIA Account" }, color = SettingsText, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(account.displayName.ifBlank { "NVIDIA Account" }, style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             listOfNotNull(account.email?.takeIf { it.isNotBlank() }, account.providerCode, membershipTier).joinToString(" - "),
                             color = SettingsTextMuted,
@@ -808,7 +796,7 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                     }
                     if (selected) {
                         ActiveAccountBadge(
-                            boosteroidActive = state.boosteroid.active,
+                            boosteroidActive = state.partner.active,
                             enabled = accountActionsEnabled,
                             onSwitch = viewModel::signInToBoosteroid,
                         )
@@ -840,12 +828,15 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
             OutlinedButton(onClick = viewModel::signOutCloudAccount, enabled = accountActionsEnabled, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.account_sign_out)) }
         }
         OutlinedButton(onClick = viewModel::signOutAllCloudAccounts, enabled = accountActionsEnabled, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.account_sign_out_all)) }
-        if (state.boosteroid.active) {
+        if (state.xboxActive) {
+            ControlActionRow(xboxLoginProvider.displayName, actionLabel = stringResource(R.string.boosteroid_library_sync),
+                onClick = { viewModel.syncPartnerLibrary("xbox") })
+        } else if (state.partner.active) {
             listOf("steam" to "Steam", "epic" to "Epic Games", "battle-net" to "Battle.net").forEach { (platform, label) ->
                 ControlActionRow(
                     label = label,
                     actionLabel = stringResource(R.string.boosteroid_library_sync),
-                    onClick = { viewModel.syncBoosteroidLibrary(platform) },
+                    onClick = { viewModel.syncPartnerLibrary(platform) },
                 )
             }
         } else {
@@ -1019,11 +1010,11 @@ private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, authS
     val freePlan = sessionLimit.mode == SessionTimerMode.Countdown
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.account_play_time_stats), color = SettingsText, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(R.string.account_play_time_stats), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 UsageMetricTile(
                     label = "Session",
@@ -1100,12 +1091,12 @@ private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, authS
 private fun UsageMetricTile(label: String, value: String, detail: String, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.52f),
+        shape = RoundedCornerShape(18.dp),
+        color = accentSurface(),
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, color = SettingsTextMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(value, color = SettingsText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(detail, color = SettingsTextMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -1181,11 +1172,11 @@ private fun accountUpdateSubtitle(update: AndroidUpdateState): String =
 private fun StorageAddonPanel(storageAddon: StorageAddon?, openExternal: (String) -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.account_cloud_storage), color = SettingsText, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.account_cloud_storage), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold)
             if (storageAddon == null) {
                 Text(stringResource(R.string.settings_no_storage_addon), color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick = { openExternal(GFN_ADD_STORAGE_URL) }, modifier = Modifier.fillMaxWidth()) {
@@ -1301,12 +1292,12 @@ private fun AccountConnectorsPanel(
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.settings_store_connections), color = SettingsText, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.settings_store_connections), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 if (!controllerNavigationEnabled) {
                     TextButton(onClick = onRefresh, enabled = !loading) {
                         Text(if (loading) "Refreshing..." else "Refresh")
@@ -1644,8 +1635,8 @@ internal fun AppVersionPanel(settings: AppSettings, onSettingsChange: (AppSettin
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(SettingsPanelAlt)
+            .clip(RoundedCornerShape(30.dp))
+            .background(accentSurface())
             .clickable {
                 tapCount += 1
                 when (val result = developerOptionsTapResult(tapCount, settings.developerOptionsUnlocked)) {
@@ -1670,11 +1661,12 @@ internal fun AppVersionPanel(settings: AppSettings, onSettingsChange: (AppSettin
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("OpenNOW Android", color = SettingsText, fontWeight = FontWeight.SemiBold)
-            Text("Version ${BuildConfig.VERSION_NAME}", color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
+        OpenNowAppIcon(size = 64.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("OpenNOW Android", color = SettingsText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("Version ${BuildConfig.VERSION_NAME}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
+            Text("Build ${BuildConfig.VERSION_CODE}", color = SettingsTextMuted, style = MaterialTheme.typography.labelMedium)
         }
-        Text("Build ${BuildConfig.VERSION_CODE}", color = SettingsTextMuted, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -1686,7 +1678,7 @@ internal fun OpenNowGitHubPanel() {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(SettingsPanelAlt)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1709,12 +1701,12 @@ internal fun DeveloperPanel() {
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        DEVELOPER_CREDITS.forEach { developer ->
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        DEVELOPER_CREDITS.forEachIndexed { index, developer ->
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(groupedRowShape(index, DEVELOPER_CREDITS.lastIndex))
                     .background(SettingsPanelAlt)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1751,12 +1743,13 @@ internal fun ThanksPanel() {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(SettingsPanelAlt)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        ExpressiveBadge(Icons.Rounded.Favorite, 40.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(R.string.settings_thanks_darkevilpt), color = SettingsText, fontWeight = FontWeight.SemiBold)
             Text(stringResource(R.string.settings_thanks_darkevilpt_note), color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
@@ -1769,21 +1762,22 @@ internal fun ThanksPanel() {
 }
 
 @Composable
-internal fun SettingsDonationBanner() {
+internal fun SettingsDonationBanner(expressive: Boolean = false) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(if (expressive) 28.dp else 16.dp),
+        color = if (expressive) accentSurface() else MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+            modifier = if (expressive) Modifier.padding(16.dp) else Modifier.padding(start = 14.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.settings_donation_banner),
                 modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
+                style = if (expressive) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodySmall,
             )
             DonateButton(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp))
         }
