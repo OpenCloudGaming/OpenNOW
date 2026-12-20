@@ -1800,6 +1800,30 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertEqual(QueueActivityProgress.barFraction(nil, phase: .ready), 1)
     }
 
+    @MainActor
+    func testLegacyQueueLayoutAtCompactWidths() throws {
+        for phase in [QueueActivityAttributes.ContentState.Phase.queued, .waiting, .ready] {
+            let state = QueueActivityAttributes.ContentState(
+                phase: phase, headline: "Session status", detail: "Cloud session",
+                queueLabel: "Queue", queuePosition: 1234, progress: phase == .queued ? 0.25 : nil,
+                waitStartedAt: Date().addingTimeInterval(-60)
+            )
+            for size in [DynamicTypeSize.large, .accessibility1] {
+                let card = LegacyQueueActivityView(
+                    attributes: QueueActivityAttributes(sessionId: "test", gameTitle: "Long game title for a small screen", storeName: "Steam"),
+                    presentation: .init(state: state, isStale: false)
+                )
+                .environment(\.dynamicTypeSize, size)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
+                .frame(width: 320)
+                let image = try XCTUnwrap(ImageRenderer(content: card).uiImage)
+                XCTAssertEqual(image.size.width, 320)
+                XCTAssertGreaterThan(image.size.height, 30)
+            }
+        }
+    }
+
     func testStaleLiveActivitiesNeverOfferResumeOrOldQueueProgress() {
         for phase in [QueueActivityAttributes.ContentState.Phase.queued, .waiting, .ready] {
             let state = QueueActivityAttributes.ContentState(phase: phase, headline: "Ready to play",

@@ -123,23 +123,17 @@ struct LockScreenQueueLiveActivityView: View {
     private var palette: QueueActivityPalette { QueueActivityPalette(presentation: presentation) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 8) {
-                    identity
-                    QueueActivityTrailingReadout(presentation: presentation)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+        Group {
+            if #available(iOSApplicationExtension 17.0, *) {
+                VStack(alignment: .leading, spacing: 10) {
+                    header
+                    QueueProgressStatus(presentation: presentation)
+                    QueueActivityFooter(presentation: presentation, expandedIsland: false)
                 }
             } else {
-                HStack(spacing: 12) {
-                    identity
-                    Spacer(minLength: 0)
-                    QueueActivityTrailingReadout(presentation: presentation)
-                }
+                // Avoid iOS 16 StackLayout traps when WidgetKit measures the padded root.
+                LegacyQueueActivityView(attributes: attributes, presentation: presentation)
             }
-
-            QueueProgressStatus(presentation: presentation)
-            QueueActivityFooter(presentation: presentation, expandedIsland: false)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 15)
@@ -149,6 +143,22 @@ struct LockScreenQueueLiveActivityView: View {
         .accessibilityLabel("OpenNOW")
         .accessibilityValue(Text(verbatim: presentation.accessibilityValue))
         .accessibilityHint(presentation.isStale ? "Opens OpenNOW to check the session" : "Opens your session in OpenNOW")
+    }
+
+    @ViewBuilder private var header: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                identity
+                QueueActivityTrailingReadout(presentation: presentation)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        } else {
+            HStack(spacing: 12) {
+                identity
+                Spacer(minLength: 0)
+                QueueActivityTrailingReadout(presentation: presentation)
+            }
+        }
     }
 
     private var identity: some View {
@@ -168,6 +178,37 @@ struct LockScreenQueueLiveActivityView: View {
             }
         }
         .layoutPriority(1)
+    }
+}
+
+struct LegacyQueueActivityView: View {
+    let attributes: QueueActivityAttributes
+    let presentation: QueueActivityPresentation
+
+    var body: some View {
+        Grid(alignment: .leading, verticalSpacing: 5) {
+            QueueActivityTitle(gameTitle: attributes.gameTitle)
+                .font(.headline)
+                .lineLimit(1)
+            GridRow {
+                Text(verbatim: presentation.headline)
+                    .lineLimit(1)
+                if let position = presentation.queuePosition {
+                    Text(position, format: .number.grouping(.never))
+                        .monospacedDigit()
+                        .gridColumnAlignment(.trailing)
+                }
+                if let since = presentation.elapsedWaitStart {
+                    QueueActivityElapsedTime(since: since, showsIcon: false)
+                }
+            }
+            .foregroundStyle(QueueActivityPalette(presentation: presentation).accent)
+            .unredacted()
+            QueueProgressStatus(presentation: presentation)
+                .gridCellUnsizedAxes(.horizontal)
+            QueueActivityFooter(presentation: presentation, expandedIsland: false)
+        }
+        .foregroundStyle(.white)
     }
 }
 

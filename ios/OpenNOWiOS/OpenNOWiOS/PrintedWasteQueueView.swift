@@ -809,6 +809,7 @@ extension View {
 private struct PrintedWasteLaunchSheetModifier: ViewModifier {
     @EnvironmentObject private var store: OpenNOWStore
     @Binding var pendingLaunchRequest: GameLaunchRequest?
+    @State private var confirmedLaunch: PendingLaunchRequest?
 
     func body(content: Content) -> some View {
         let sheetBinding = Binding<GameLaunchRequest?>(
@@ -825,9 +826,16 @@ private struct PrintedWasteLaunchSheetModifier: ViewModifier {
                 store.scheduleLaunch(game: request.game, zoneUrl: nil, launchOption: request.launchOption)
                 pendingLaunchRequest = nil
             }
-            .sheet(item: sheetBinding) { request in
+            .sheet(item: sheetBinding, onDismiss: {
+                guard let request = confirmedLaunch else { return }
+                confirmedLaunch = nil
+                store.scheduleLaunch(game: request.game, zoneUrl: request.zoneUrl, launchOption: request.launchOption)
+            }) { request in
                 PrintedWasteQueueView(game: request.game) { selectedZoneUrl in
-                    store.scheduleLaunch(game: request.game, zoneUrl: selectedZoneUrl, launchOption: request.launchOption)
+                    // A nil zone is an explicit provider-default choice, distinct from cancelling.
+                    confirmedLaunch = PendingLaunchRequest(
+                        game: request.game, zoneUrl: selectedZoneUrl, launchOption: request.launchOption
+                    )
                 }
                 .environmentObject(store)
             }

@@ -3754,12 +3754,25 @@ extension View {
         store: OpenNOWStore,
         onLaunch: @escaping (CloudGame, GameLaunchOption) -> Void
     ) -> some View {
-        sheet(item: selectedGame) { game in
+        modifier(LauncherSelectionModifier(selectedGame: selectedGame, store: store, onLaunch: onLaunch))
+    }
+}
+
+private struct LauncherSelectionModifier: ViewModifier {
+    @Binding var selectedGame: CloudGame?
+    let store: OpenNOWStore
+    let onLaunch: (CloudGame, GameLaunchOption) -> Void
+    @State private var selection: (game: CloudGame, option: GameLaunchOption)?
+
+    func body(content: Content) -> some View {
+        // A main-queue hop can still land inside UIKit's dismissal animation.
+        content.sheet(item: $selectedGame, onDismiss: {
+            guard let selection else { return }
+            self.selection = nil
+            onLaunch(selection.game, selection.option)
+        }) { game in
             GameLauncherSelectionSheet(game: game) { option in
-                selectedGame.wrappedValue = nil
-                DispatchQueue.main.async {
-                    onLaunch(game, option)
-                }
+                selection = (game, option)
             }
             .environmentObject(store)
         }
