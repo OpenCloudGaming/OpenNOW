@@ -121,14 +121,21 @@ final class NativeStreamHostingController: UIHostingController<AnyView> {
         didSet {
             guard oldValue != pointerCaptureRequested else { return }
             setNeedsUpdateOfPrefersPointerLocked()
+            pointerHider.invalidate()
             guard pointerCaptureRequested else { return }
             // iOS answers asynchronously and posts nothing when it refuses.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.recordPointerLock() }
         }
     }
 
+    /// iPhone ignores `prefersPointerLocked`, so with a mouse through AssistiveTouch its pointer
+    /// stayed on screen over the game's own cursor. A hidden pointer style over the stream asks
+    /// iOS to hide it under the same rule as the lock.
+    private lazy var pointerHider = UIPointerInteraction(delegate: self)
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.addInteraction(pointerHider)
         NotificationCenter.default.addObserver(self, selector: #selector(recordPointerLock),
             name: UIPointerLockState.didChangeNotification, object: nil)
     }
@@ -167,6 +174,12 @@ final class NativeStreamHostingController: UIHostingController<AnyView> {
 
     // The full-screen container owns this preference, independent of SwiftUI children.
     override var childForStatusBarHidden: UIViewController? { nil }
+}
+
+extension NativeStreamHostingController: UIPointerInteractionDelegate {
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        pointerCaptureRequested ? .hidden() : nil
+    }
 }
 
 struct NativeStreamPresentationPreferences: UIViewControllerRepresentable {

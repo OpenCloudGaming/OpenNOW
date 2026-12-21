@@ -2550,6 +2550,12 @@ final class OpenNOWiOSParityTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertTrue(presenter.presentedViewController === presenter.host)
         XCTAssertTrue(presenter.host.prefersPointerLocked)
+        // iPhone ignores the lock, so the stream also hides the pointer through its style.
+        let pointer = try XCTUnwrap(presenter.host.view.interactions.compactMap { $0 as? UIPointerInteraction }.first)
+        func pointerStyle() -> UIPointerStyle? {
+            pointer.delegate?.pointerInteraction?(pointer, styleFor: UIPointerRegion(rect: presenter.host.view.bounds))
+        }
+        XCTAssertNotNil(pointerStyle())
         XCTAssertTrue(presenter.host.prefersStatusBarHidden)
         try await waitForStatusBar(hidden: true)
 
@@ -2559,6 +2565,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertTrue(presenter.presentedViewController === presenter.host)
         XCTAssertFalse(presenter.host.prefersPointerLocked)
+        XCTAssertNil(pointerStyle())
         XCTAssertTrue(presenter.host.prefersStatusBarHidden)
         try await waitForStatusBar(hidden: true)
 
