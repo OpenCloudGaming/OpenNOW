@@ -2517,6 +2517,16 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertFalse(capture(guidance: true))
     }
 
+    func testQuickStillTwoFingerTapIsRightClickButAPinchIsNot() {
+        func tap(_ travel: [CGFloat], after duration: TimeInterval = 0.12) -> Bool {
+            NativeStreamTouchView.isTwoFingerTap(travel: travel, duration: duration)
+        }
+        XCTAssertTrue(tap([4, 3]))
+        XCTAssertFalse(tap([20, 3]), "a pinch, even one that came back to where it started")
+        XCTAssertFalse(tap([2, 2], after: 0.6), "a held two-finger touch")
+        XCTAssertFalse(tap([2]), "not two fingers")
+    }
+
     @MainActor
     func testStreamPresentationOwnsPointerLockAndStatusBarAndReleasesOnTeardown() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)

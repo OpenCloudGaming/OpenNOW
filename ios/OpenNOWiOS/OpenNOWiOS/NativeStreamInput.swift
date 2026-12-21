@@ -792,6 +792,9 @@ final class NativeStreamInputBridge {
         guard hardwareMouseForwarding != enabled else { return }
         hardwareMouseForwarding = enabled
         guard !enabled else { return }
+        if !hardwareHeldMouseButtons.isEmpty {
+            sink?.logInputEvent("Stream menu opened: releasing mouse buttons \(hardwareHeldMouseButtons.sorted())")
+        }
         // Let go of anything held, or the host keeps the button down behind the menu.
         for button in hardwareHeldMouseButtons.sorted() {
             sendMouseButton(button, pressed: false)
@@ -800,6 +803,10 @@ final class NativeStreamInputBridge {
     }
 
     private func forwardHardwareMouseButton(_ button: Int, pressed: Bool) {
+        // A held button that ends on its own (reported on iPhone with AssistiveTouch) shows here
+        // as an `up` from iOS, telling it apart from a release the app or the host makes.
+        sink?.logInputEvent("Mouse button \(button) \(pressed ? "down" : "up") from iOS"
+            + (hardwareMouseForwarding ? "" : ", withheld while the stream menu is open"))
         if pressed {
             guard hardwareMouseForwarding else { return }
             hardwareHeldMouseButtons.insert(button)
@@ -1136,6 +1143,22 @@ final class NativeStreamInputBridge {
 
     func sendMouseButton(_ button: Int, pressed: Bool) {
         sink?.sendReliableInput(encoder.encodeMouseButton(button: button, pressed: pressed))
+    }
+
+    /// With AssistiveTouch a mouse click also arrives as a touch on the stream surface. Logged only
+    /// while a mouse is connected, to see whether iOS ends or cancels that touch during a hold.
+    func noteStreamSurfaceTouches(_ phase: String, _ touches: Set<UITouch>) {
+        guard !mice.isEmpty else { return }
+        let types = touches.map { touch in
+            switch touch.type {
+            case .direct: "direct"
+            case .indirect: "indirect"
+            case .pencil: "pencil"
+            case .indirectPointer: "pointer"
+            @unknown default: "other"
+            }
+        }
+        sink?.logInputEvent("Stream surface touch \(phase): \(types.sorted().joined(separator: ","))")
     }
 
     func sendKey(mapping: NativeStreamKeyboardMapping, pressed: Bool, modifiers: UInt16) {
@@ -2265,6 +2288,7 @@ final class NativeStreamInputBridge {
     @discardableResult
     func sendNativeTouch(_ records: [NativeTouchRecord]) -> Bool { false }
     func sendMouseButton(_ button: Int, pressed: Bool) {}
+    func noteStreamSurfaceTouches(_ phase: String, _ touches: Set<UITouch>) {}
     func sendKey(mapping: NativeStreamKeyboardMapping, pressed: Bool, modifiers: UInt16) {}
     func notePastePillPaste() {}
     func notePastePillShown() {}
