@@ -14,6 +14,7 @@ data class TouchButtonAppearance(
     val sizeScale: Float = 1f,
     val aimOnDrag: Boolean? = null,
     val customIcon: String? = null,
+    val opacity: Float = 1f,
 )
 
 internal fun TouchButtonAppearance?.aimsOnDrag(defaultEnabled: Boolean): Boolean =
@@ -27,14 +28,16 @@ internal fun AndroidTouchSettings.touchButtonAppearanceKeys(): List<String> =
 
 internal const val TOUCH_BUTTON_LABEL_LIMIT = 12
 
+internal const val WHEEL_MIN_SIZE_SCALE = 0.1f
 internal const val TOUCH_BUTTON_MIN_SIZE_SCALE = 0.5f
 internal const val TOUCH_BUTTON_MAX_SIZE_SCALE = 2f
 
-internal fun TouchButtonAppearance.effectiveSizeScale(): Float =
-    if (sizeScale.isFinite()) sizeScale.coerceIn(TOUCH_BUTTON_MIN_SIZE_SCALE, TOUCH_BUTTON_MAX_SIZE_SCALE) else 1f
+internal fun TouchButtonAppearance.effectiveSizeScale(wheel: Boolean = false): Float =
+    if (sizeScale.isFinite()) sizeScale.coerceIn(if (wheel) WHEEL_MIN_SIZE_SCALE else TOUCH_BUTTON_MIN_SIZE_SCALE, TOUCH_BUTTON_MAX_SIZE_SCALE) else 1f
 
-internal fun TouchButtonAppearance.normalized(): TouchButtonAppearance = copy(
-    sizeScale = effectiveSizeScale(),
+internal fun TouchButtonAppearance.normalized(wheel: Boolean = false): TouchButtonAppearance = copy(
+    sizeScale = effectiveSizeScale(wheel),
+    opacity = if (opacity.isFinite()) opacity.coerceIn(0f, 1f) else 1f,
     label = label.filterNot { it.isISOControl() }.trim().take(TOUCH_BUTTON_LABEL_LIMIT),
     icon = icon?.takeIf { id -> TouchButtonIcon.entries.any { it.name == id } },
     customIcon = customIcon?.normalizedTouchButtonImage(),
@@ -42,7 +45,10 @@ internal fun TouchButtonAppearance.normalized(): TouchButtonAppearance = copy(
 
 internal fun AndroidTouchSettings.withButtonAppearance(key: String, appearance: TouchButtonAppearance): AndroidTouchSettings {
     if (key !in touchButtonAppearanceKeys()) return this
-    val value = appearance.normalized()
+    val value = appearance.normalized(keyboardButtons.isWheelKey(key))
     return copy(buttonAppearances = if (value == TouchButtonAppearance()) buttonAppearances - key
         else buttonAppearances + (key to value))
 }
+
+internal fun List<KeyboardOverlayButton>.isWheelKey(key: String): Boolean =
+    firstOrNull { it.appearanceKey() == key }?.actionId?.startsWith("wheel:") == true

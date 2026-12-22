@@ -912,6 +912,22 @@
                 "processExitHistory": {
                     "$ref": "#/$defs/DiagnosticProcessExitHistory"
                 },
+                "lastPartnerFailure": {
+                    "type": "object",
+                    "properties": {
+                        "timestamp": {
+                            "type": "string"
+                        },
+                        "summary": {
+                            "type": "string"
+                        }
+                    },
+                    "required": [
+                        "timestamp",
+                        "summary"
+                    ],
+                    "additionalProperties": true
+                },
                 "previousJavaCrash": {
                     "type": "object",
                     "properties": {
@@ -2942,6 +2958,13 @@
                     "enum": [
                         "LockJoystick",
                         "LockZone"
+                    ]
+                },
+                "aimZoneBehaviour": {
+                    "type": "string",
+                    "enum": [
+                        "Continuous",
+                        "Swipe"
                     ]
                 },
                 "aimZoneScale": {

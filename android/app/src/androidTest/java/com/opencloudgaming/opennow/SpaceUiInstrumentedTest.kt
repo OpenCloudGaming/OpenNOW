@@ -194,7 +194,49 @@ class SpaceUiInstrumentedTest {
         compose.runOnIdle { assertEquals(1, launches); assertEquals(1, dismisses) }
     }
 
-    @Test fun collectionGridKeepsControllerNavigationAndSelection() {
+    @Test fun firstLandscapeTabHasRoomForItsFocusFrame() {
+        if (isPortrait()) return
+        compose.setContent {
+            val manager = LocalInputModeManager.current
+            SideEffect { inputModeManager = manager }
+            SpaceUiTheme {
+                SpaceUiScreen(OpenNowUiState(games = games),
+                    onNavigate = {}, onSelectGame = {}, onRefresh = {}, onSearchChange = {}, onResumeSession = {},
+                    inputEnabled = true, settingsContent = {})
+            }
+        }
+        compose.runOnIdle { inputModeManager.requestInputMode(InputMode.Keyboard) }
+        awaitFocused("space-game-1")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val discover = compose.onNodeWithContentDescription(context.getString(R.string.space_ui_discover))
+        discover.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        discover.assertIsFocused()
+        val profile = compose.onNodeWithContentDescription(context.getString(R.string.profile_menu_description))
+        assertTrue(discover.getUnclippedBoundsInRoot().left - profile.getUnclippedBoundsInRoot().right >= 12.dp)
+        capture("space-tab-focus")
+    }
+
+    @Test fun landscapeLibraryPlacesMyAppsAboveTheGameRail() {
+        if (isPortrait()) return
+        compose.setContent {
+            SpaceUiTheme {
+                SpaceUiScreen(OpenNowUiState(page = AppPage.Library, libraryGames = games),
+                    onNavigate = {}, onSelectGame = {}, onRefresh = {}, onSearchChange = {}, onResumeSession = {},
+                    inputEnabled = true, settingsContent = {}, libraryContent = {
+                        Box(Modifier.testTag("my-apps")) {
+                            LocalAppsShelf(emptyList(), false, {}, {}, {}, 0.dp)
+                        }
+                    })
+            }
+        }
+        val apps = compose.onNodeWithTag("my-apps").getUnclippedBoundsInRoot()
+        val rail = compose.onNodeWithTag("space-game-rail").getUnclippedBoundsInRoot()
+        assertTrue(apps.bottom <= rail.top)
+        compose.onNodeWithTag("space-game-1").assertIsDisplayed()
+        capture("space-library-apps")
+    }
+
+    @Test fun collectionKeepsControllerNavigationAndSelection() {
         compose.setContent {
             val manager = LocalInputModeManager.current
             SideEffect { inputModeManager = manager }
@@ -206,6 +248,20 @@ class SpaceUiInstrumentedTest {
                 }
             }
         }
+        if (!isPortrait()) {
+            compose.onNodeWithTag("space-game-rail").assertIsDisplayed()
+            focusFirstGame()
+            compose.onNodeWithTag("space-game-1").performKeyInput { pressKey(Key.DirectionRight) }
+            awaitFocused("space-game-2")
+            capture("space-collection")
+            compose.onNodeWithTag("space-game-2").performKeyInput { pressKey(Key.DirectionDown) }
+            compose.onNodeWithTag("space-library-grid").assertIsDisplayed()
+            awaitFocused("space-game-2")
+            compose.onNodeWithTag("space-catalog-back").performClick()
+            awaitFocused("space-game-2")
+            compose.onNodeWithTag("space-game-rail").assertIsDisplayed()
+            return
+        }
         compose.onNodeWithTag("space-library-grid").assertIsDisplayed()
         focusFirstGame()
         val first = compose.onNodeWithTag("space-game-art-1", useUnmergedTree = true).getUnclippedBoundsInRoot()
@@ -213,8 +269,7 @@ class SpaceUiInstrumentedTest {
         val fourth = compose.onNodeWithTag("space-game-art-4", useUnmergedTree = true).getUnclippedBoundsInRoot()
         val fifth = compose.onNodeWithTag("space-game-art-5", useUnmergedTree = true).getUnclippedBoundsInRoot()
         assertEquals("Library keeps the square Discover artwork", (first.right - first.left).value, (first.bottom - first.top).value, 1f)
-        if (isPortrait()) assertTrue("Phone library cards need room for readable artwork", fourth.top > first.top)
-        else assertEquals(first.top.value, fourth.top.value, 1f)
+        assertTrue("Phone library cards need room for readable artwork", fourth.top > first.top)
         assertTrue("The fifth game starts the next row", fifth.top > first.top)
         assertEquals("Only the focus gutters separate adjacent cards", 24f, (second.left - first.right).value, 1f)
         val target = compose.onNodeWithTag("space-game-1").getUnclippedBoundsInRoot()
@@ -254,6 +309,7 @@ class SpaceUiInstrumentedTest {
         compose.onNodeWithTag("space-discover-catalog").assertIsDisplayed()
         assertMarkerToggle()
         compose.runOnIdle { state = state.copy(page = AppPage.Library) }
+        if (!isPortrait()) compose.onNodeWithTag("space-browse-all").performClick()
         compose.onNodeWithTag("space-library-grid").assertIsDisplayed()
         assertMarkerToggle()
     }

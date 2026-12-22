@@ -334,6 +334,7 @@ private fun BugReportThreadDetail(
     var reply by rememberSaveable(report.id) { mutableStateOf("") }
     var attachments by remember(report.id) { mutableStateOf<List<AndroidBugReportAttachment>>(emptyList()) }
     var includeLogs by rememberSaveable(report.id) { mutableStateOf(false) }
+    var acceptedTerms by rememberSaveable(report.id) { mutableStateOf(false) }
     var waitingForReplyResult by rememberSaveable(report.id) { mutableStateOf(false) }
     var confirmingAction by rememberSaveable(report.id) { mutableStateOf<String?>(null) }
     val status = bugReportStatusPresentation(report.status)
@@ -345,6 +346,7 @@ private fun BugReportThreadDetail(
                 reply = ""
                 attachments = emptyList()
                 includeLogs = false
+                acceptedTerms = false
             }
             waitingForReplyResult = false
         }
@@ -506,6 +508,8 @@ private fun BugReportThreadDetail(
                 attachments = attachments,
                 includeLogs = includeLogs,
                 onAttachmentsChange = { attachments = it },
+                acceptedTerms = acceptedTerms,
+                onTermsChange = { acceptedTerms = it },
                 onIncludeLogsChange = { includeLogs = it },
                 onReplyChange = { if (it.length <= 3_000) reply = it },
                 onSend = {
@@ -584,6 +588,8 @@ private fun ReplyComposer(
     attachments: List<AndroidBugReportAttachment>,
     includeLogs: Boolean,
     onAttachmentsChange: (List<AndroidBugReportAttachment>) -> Unit,
+    acceptedTerms: Boolean,
+    onTermsChange: (Boolean) -> Unit,
     onIncludeLogsChange: (Boolean) -> Unit,
     onSend: () -> Unit,
 ) {
@@ -681,6 +687,14 @@ private fun ReplyComposer(
                 Checkbox(checked = includeLogs, onCheckedChange = null, enabled = !busy)
                 Text(stringResource(R.string.bug_report_reply_include_logs), color = SettingsText, style = MaterialTheme.typography.bodyMedium)
             }
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                    .toggleable(value = acceptedTerms, enabled = !busy, role = Role.Checkbox, onValueChange = onTermsChange),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = acceptedTerms, onCheckedChange = null, enabled = !busy)
+                Text(stringResource(R.string.bug_report_terms_consent), color = SettingsText, style = MaterialTheme.typography.bodyMedium)
+            }
             attachmentError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             error?.let { message ->
                 Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -688,7 +702,7 @@ private fun ReplyComposer(
             Button(
                 onClick = onSend,
                 modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                enabled = !busy && (reply.isNotBlank() || attachments.isNotEmpty() || includeLogs),
+                enabled = !busy && acceptedTerms && (reply.isNotBlank() || attachments.isNotEmpty() || includeLogs),
             ) {
                 if (posting) {
                     CircularProgressIndicator(

@@ -32,6 +32,7 @@ internal enum class TouchButtonIcon(val vector: ImageVector, @StringRes val labe
     SteerLeft(Icons.Filled.ArrowBack, R.string.touch_icon_steer_left),
     @Suppress("DEPRECATION")
     SteerRight(Icons.Filled.ArrowForward, R.string.touch_icon_steer_right),
+    Wheel(TouchActionIcons.Wheel, R.string.keyboard_wheel),
     Aim(TouchActionIcons.Aim, R.string.touch_icon_aim),
     Shoot(Icons.Default.GpsFixed, R.string.touch_icon_shoot),
     Jump(TouchActionIcons.Jump, R.string.touch_icon_jump),
@@ -132,16 +133,29 @@ internal fun TouchButtonAppearanceDialog(
     wideLayout: Boolean = false,
     onRemove: (() -> Unit)? = null,
 ) {
-    val saved = (touch.buttonAppearances[button] ?: TouchButtonAppearance()).normalized()
+    val saved = (touch.buttonAppearances[button] ?: TouchButtonAppearance()).normalized(touch.keyboardButtons.isWheelKey(button))
     var label by rememberSaveable(button) { mutableStateOf(saved.label) }
     var icon by rememberSaveable(button) { mutableStateOf(saved.icon) }
     var customIcon by rememberSaveable(button) { mutableStateOf(saved.customIcon) }
     var shape by rememberSaveable(button) { mutableStateOf(saved.shape) }
     var sizeScale by rememberSaveable(button) { mutableStateOf(saved.sizeScale) }
+    var opacity by rememberSaveable(button) { mutableStateOf(saved.opacity) }
     var toggle by rememberSaveable(button) { mutableStateOf(saved.toggle) }
     var aimOnDrag by rememberSaveable(button) { mutableStateOf(saved.aimOnDrag) }
     val keyboardOption = touch.keyboardButtons.firstOrNull { it.appearanceKey() == button }
         ?.let { keyboardButtonOption(it.actionId) }
+    var binding by rememberSaveable(button) { mutableStateOf(keyboardOption?.id) }
+    var editingBinding by rememberSaveable(button) { mutableStateOf(false) }
+    val program = binding?.let(::keyboardButtonOption)?.takeIf { it.parts.isNotEmpty() }
+    if (program != null && editingBinding) {
+        KeyboardProgramEditor(program.wheel, program.parts, { editingBinding = false }) {
+            binding = it
+            editingBinding = false
+        }
+        return
+    }
+    val wheel = program?.wheel == true
+    val minScale = if (wheel) WHEEL_MIN_SIZE_SCALE else TOUCH_BUTTON_MIN_SIZE_SCALE
     val defaultAimOnDrag = keyboardOption?.mouseButton != null && touch.mouseButtonDragEnabled
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
@@ -190,6 +204,7 @@ internal fun TouchButtonAppearanceDialog(
         shape = shape,
         toggle = toggle,
         sizeScale = sizeScale,
+        opacity = opacity,
         aimOnDrag = aimOnDrag,
         customIcon = customIcon,
     )
@@ -201,8 +216,12 @@ internal fun TouchButtonAppearanceDialog(
             LocalTouchButtonAppearances provides mapOf(button to draft),
         ) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                TouchCapFace(touchButtonName(button, touch), false, 72.dp, appearanceKey = button)
+                TouchCapFace(if (wheel) "✥" else touchButtonName(button, touch), false, 72.dp, appearanceKey = button,
+                    sizeScale = sizeScale)
             }
+        }
+        if (program != null) TextButton(onClick = { editingBinding = true }) {
+            Text(stringResource(R.string.keyboard_reassign) + " · " + program.label)
         }
         OutlinedTextField(
             value = label,
@@ -218,11 +237,15 @@ internal fun TouchButtonAppearanceDialog(
         Slider(
             value = sizeScale,
             onValueChange = { sizeScale = (it * 20).roundToInt() / 20f },
-            valueRange = TOUCH_BUTTON_MIN_SIZE_SCALE..TOUCH_BUTTON_MAX_SIZE_SCALE,
-            steps = 29,
+            valueRange = minScale..TOUCH_BUTTON_MAX_SIZE_SCALE,
+            steps = if (wheel) 37 else 29,
             modifier = Modifier.semantics { contentDescription = sizeLabel },
         )
         Text(stringResource(R.string.touch_button_size_hint), style = MaterialTheme.typography.bodySmall)
+        val opacityLabel = stringResource(R.string.touch_button_opacity, (opacity * 100).roundToInt())
+        SliderReadout(opacity, opacityLabel, style = MaterialTheme.typography.titleSmall)
+        Slider(value = opacity, onValueChange = { opacity = it },
+            modifier = Modifier.semantics { contentDescription = opacityLabel })
         onRemove?.let { remove ->
             TextButton(onClick = remove) { Text(stringResource(R.string.keyboard_overlay_remove_button)) }
         }
@@ -237,29 +260,31 @@ internal fun TouchButtonAppearanceDialog(
                     label = { Text(touchButtonShapeLabel(choice)) })
             }
         }
-        val toggleLabel = stringResource(R.string.touch_button_toggle)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(toggleLabel, modifier = Modifier.weight(1f))
-            Switch(
-                checked = toggle,
-                onCheckedChange = { toggle = it },
-                modifier = Modifier.semantics { contentDescription = toggleLabel },
-            )
-        }
-        Text(stringResource(R.string.touch_button_toggle_hint), style = MaterialTheme.typography.bodySmall)
-        val aimLabel = stringResource(R.string.touch_button_aim_on_drag)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(aimLabel, modifier = Modifier.weight(1f))
-            Switch(
-                checked = draft.aimsOnDrag(defaultAimOnDrag),
-                onCheckedChange = { aimOnDrag = if (keyboardOption?.mouseButton != null || it) it else null },
-                modifier = Modifier.semantics { contentDescription = aimLabel },
-            )
-        }
-        Text(stringResource(R.string.touch_button_aim_on_drag_hint), style = MaterialTheme.typography.bodySmall)
-        if (aimOnDrag != null && keyboardOption?.mouseButton != null) {
-            TextButton(onClick = { aimOnDrag = null }) {
-                Text(stringResource(R.string.touch_button_aim_on_drag_default))
+        if (!wheel) {
+            val toggleLabel = stringResource(R.string.touch_button_toggle)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(toggleLabel, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = toggle,
+                    onCheckedChange = { toggle = it },
+                    modifier = Modifier.semantics { contentDescription = toggleLabel },
+                )
+            }
+            Text(stringResource(R.string.touch_button_toggle_hint), style = MaterialTheme.typography.bodySmall)
+            val aimLabel = stringResource(R.string.touch_button_aim_on_drag)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(aimLabel, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = draft.aimsOnDrag(defaultAimOnDrag),
+                    onCheckedChange = { aimOnDrag = if (keyboardOption?.mouseButton != null || it) it else null },
+                    modifier = Modifier.semantics { contentDescription = aimLabel },
+                )
+            }
+            Text(stringResource(R.string.touch_button_aim_on_drag_hint), style = MaterialTheme.typography.bodySmall)
+            if (aimOnDrag != null && keyboardOption?.mouseButton != null) {
+                TextButton(onClick = { aimOnDrag = null }) {
+                    Text(stringResource(R.string.touch_button_aim_on_drag_default))
+                }
             }
         }
     }
@@ -327,6 +352,7 @@ internal fun TouchButtonAppearanceDialog(
             shape = TouchButtonShape.Theme
             toggle = false
             sizeScale = 1f
+            opacity = 1f
             aimOnDrag = null
         }) {
             Text(stringResource(R.string.touch_editor_reset))
@@ -339,7 +365,7 @@ internal fun TouchButtonAppearanceDialog(
         actions = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_cancel)) }
             TextButton(enabled = !importingIcon, onClick = {
-                onChange(touch.withButtonAppearance(button, draft))
+                onChange(touch.withKeyboardProgram(button, program?.id).withButtonAppearance(button, draft))
                 onDismiss()
             }) { Text(stringResource(R.string.touch_editor_save)) }
         },
@@ -385,3 +411,9 @@ private fun touchButtonShapeLabel(shape: TouchButtonShape): String = stringResou
     TouchButtonShape.Octagon -> R.string.touch_shape_octagon
     TouchButtonShape.Trigger -> R.string.touch_shape_trigger
 })
+
+
+private fun AndroidTouchSettings.withKeyboardProgram(button: String, action: String?): AndroidTouchSettings =
+    if (action == null) this else copy(keyboardButtons = keyboardButtons.map {
+        if (it.appearanceKey() == button) it.copy(actionId = action) else it
+    })

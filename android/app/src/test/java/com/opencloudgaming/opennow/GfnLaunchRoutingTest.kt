@@ -22,6 +22,22 @@ class GfnLaunchRoutingTest {
     private val india = StreamRegion("India", "https://ap-india.cloudmatchbeta.nvidiagrid.net")
 
     @Test
+    fun switchingAccountsKeepsRegionAndLaunchOverridesExclusiveToNvidia() {
+        val abyaBase = "https://prod.aby.geforcenow.nvidiagrid.net/"
+        val abya = LoginProvider("aby", "ABY", "ABYA", abyaBase)
+        val nvidia = LoginProvider("nv", "nvidia", "NVIDIA", defaultBase)
+        val saved = "https://ca-ontario.cloudmatchbeta.nvidiagrid.net/"
+
+        assertEquals(saved, nvidia.streamingBaseForLaunch(saved))
+        assertEquals(abyaBase, abya.streamingBaseForLaunch(saved))
+        assertEquals(abyaBase, abya.streamingBaseForLaunch(saved, india.url))
+        assertEquals(abyaBase, abya.streamingBaseForLaunch("", india.url))
+        assertEquals(saved, nvidia.streamingBaseForLaunch(saved))
+        assertEquals(india.url, nvidia.streamingBaseForLaunch(saved, india.url))
+        assertEquals(defaultBase, nvidia.streamingBaseForLaunch(""))
+    }
+
+    @Test
     fun persistentStorageOverridesBothAutomaticAndManuallySelectedIndia() = runBlocking {
         for (base in listOf(defaultBase, india.url)) {
             val route = resolveGfnLaunchRoute(trove, "NVIDIA", subscription, base, listOf(india, bulgaria)) {

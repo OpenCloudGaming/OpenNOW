@@ -257,8 +257,6 @@ data class StreamSettings(
     val recordingSharpeningAmount: Float = 0.25f,
     val recordingMicrophoneEnabled: Boolean = false,
     val recordingCameraEnabled: Boolean = false,
-    /** Recompute for the signed-in account at launch. Never store this in settings or backups. */
-    @kotlinx.serialization.Transient val canPersistInGameSettings: Boolean = false,
 )
 
 internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): StreamSettings =
@@ -457,6 +455,7 @@ data class AndroidTouchSettings(
     val mouseWithTouchController: Boolean = true,
     /** Replaces the virtual gamepad with a WASD stick and independently configurable keyboard/mouse buttons. */
     val keyboardModeEnabled: Boolean = false,
+    val keyboardSprintLock: Boolean = false,
     /** Individually movable keyboard/mouse buttons; not limited by the gamepad's extra-button count. */
     val keyboardButtons: List<KeyboardOverlayButton> = defaultKeyboardOverlayButtons(),
     val opacity: Float = 0.82f,
@@ -709,6 +708,8 @@ data class AppSettings(
     val libraryFilterIds: List<String> = emptyList(),
     val launchPage: AppLaunchPage = AppLaunchPage.Store,
     val nerdMode: Boolean = false,
+    // Legacy stream profiles could contain hdrEnabled before there was a warning.
+    val hdrWarningConfirmed: Boolean = false,
     /** Opt-in experimental console shell. */
     val experimentalSpaceUi: Boolean = false,
     val forceLandscape: Boolean = false,
@@ -765,6 +766,9 @@ data class AppSettings(
      */
     @SerialName("stretchStreamToZoom")
     val stretchStreamToFit: Boolean = false,
+    val xboxScreenFit: XboxScreenFit = if (stretchStreamToFit) XboxScreenFit.Stretch else XboxScreenFit.Fit,
+    /** Null follows the connected controller until the player explicitly shows or hides the Xbox pad. */
+    val xboxTouchControls: Boolean? = null,
     val streamPresentationProfileVersion: Int = 0,
     val favoriteGameIds: List<String> = emptyList(),
     val defaultGameVariantIds: Map<String, String> = emptyMap(),
@@ -1221,13 +1225,26 @@ internal fun monthlyHoursRemainingFor(subscriptionInfo: SubscriptionInfo?, fallb
     return (limit - (subscriptionInfo?.usedHours ?: 0.0)).coerceAtLeast(0.0)
 }
 
-/** Temporary Android-wide kill switch. Keep the HDR implementation dormant until it is safe to
- * re-enable after device validation. */
-internal const val ANDROID_HDR_STREAMING_ENABLED = false
+internal fun AppSettings.selectingHdr(enabled: Boolean): AppSettings {
+    if (enabled && !nerdMode) return this
+    return copy(
+        stream = stream.selectingHdr(enabled),
+        streamPreset = StreamPreset.Custom,
+        hdrWarningConfirmed = enabled,
+    )
+}
+
+internal fun StreamSettings.selectingHdr(enabled: Boolean): StreamSettings =
+    if (enabled) copy(codec = VideoCodec.H265, colorQuality = ColorQuality.TenBit420, hdrEnabled = true)
+    else copy(hdrEnabled = false, hdrDisplay = null)
+
+/** Drop the HDR transport without carrying its ten-bit requirement into SDR recovery. */
+internal fun StreamSettings.withoutHdrTransport(): StreamSettings =
+    if (hdrEnabled) copy(hdrEnabled = false, hdrDisplay = null, colorQuality = ColorQuality.EightBit420) else this
 
 internal fun StreamSettings.withHdrAllowed(subscriptionInfo: SubscriptionInfo?, fallbackMembershipTier: String?): StreamSettings =
-    if (hdrEnabled && (!ANDROID_HDR_STREAMING_ENABLED || !hasHdrStreamingPlan(subscriptionInfo, fallbackMembershipTier))) {
-        copy(hdrEnabled = false, hdrDisplay = null).withCodecColorCompatibility()
+    if (hdrEnabled && !hasHdrStreamingPlan(subscriptionInfo, fallbackMembershipTier)) {
+        withoutHdrTransport()
     } else {
         withCodecColorCompatibility()
     }
@@ -1235,14 +1252,14 @@ internal fun StreamSettings.withHdrAllowed(subscriptionInfo: SubscriptionInfo?, 
 /** Transport envelope; the actual HDR10 display and decoder are checked at launch. */
 @Suppress("UNUSED_PARAMETER")
 internal fun StreamSettings.hdrAvailableForAndroid(androidTvProfile: Boolean): Boolean {
-    if (!ANDROID_HDR_STREAMING_ENABLED) return false
+    if (browserClientMode || codec != VideoCodec.H265 || fps !in 30..60) return false
     val (width, height) = streamResolutionPixels(this)
-    return codec == VideoCodec.H265 && fps <= 60 && width <= 3840 && height <= 2160
+    return width in 1..3840 && height in 1..2160
 }
 
 internal fun StreamSettings.withAndroidHdrCompatibility(androidTvProfile: Boolean): StreamSettings =
     if (hdrEnabled && !hdrAvailableForAndroid(androidTvProfile)) {
-        copy(hdrEnabled = false).withCodecColorCompatibility()
+        withoutHdrTransport()
     } else {
         withCodecColorCompatibility()
     }
@@ -1265,11 +1282,11 @@ internal fun StreamSettings.withAndroidSettingsAvailability(): StreamSettings {
 }
 
 internal fun StreamSettings.withCodecColorCompatibility(): StreamSettings {
-    val compatibleHdr = ANDROID_HDR_STREAMING_ENABLED && hdrEnabled && codec != VideoCodec.AV1
+    val compatibleHdr = hdrEnabled && codec == VideoCodec.H265 && !browserClientMode
     val compatibleHdrDisplay = hdrDisplay.takeIf { compatibleHdr }
     val compatibleColor = when {
         codec == VideoCodec.AV1 -> ColorQuality.EightBit420
-        compatibleHdr -> ColorQuality.EightBit420
+        compatibleHdr -> ColorQuality.TenBit420
         colorQuality.isChroma444() -> colorQuality.asChroma420()
         else -> colorQuality
     }
@@ -1280,11 +1297,8 @@ internal fun StreamSettings.withCodecColorCompatibility(): StreamSettings {
     }
 }
 
-/** When the HDR kill switch is enabled again, HDR must use a ten-bit HEVC profile. The separate
- * color-quality selector remains available for ten-bit SDR while HDR is disabled. */
 internal fun StreamSettings.usesTenBitStreamProfile(): Boolean =
-    (ANDROID_HDR_STREAMING_ENABLED && hdrEnabled && codec == VideoCodec.H265) ||
-        ((!ANDROID_HDR_STREAMING_ENABLED || !hdrEnabled) && colorQuality.isTenBit())
+    if (hdrEnabled) codec == VideoCodec.H265 else colorQuality.isTenBit()
 
 internal fun StreamSettings.applyingStreamPreset(preset: StreamPreset): StreamSettings {
     if (preset == StreamPreset.Custom) return this
@@ -1330,7 +1344,6 @@ internal fun StreamSettings.eligibleForAndroidLaunch(
         .withAndroidSettingsAvailability()
         .withAndroidHdrCompatibility(androidTvProfile)
         .withCodecColorCompatibility()
-        .copy(canPersistInGameSettings = effectiveStreamingPlan(subscriptionInfo, fallbackMembershipTier) != StreamResolutionPlan.Free)
 
 private fun isKnownStreamResolution(resolution: String): Boolean =
     STREAM_RESOLUTION_OPTIONS.any { it.value == resolution }
@@ -1510,7 +1523,8 @@ internal fun gameMembershipRequirement(
 internal fun GameInfo.hasPremiumMembershipMarker(): Boolean =
     membershipTierLabel?.let { label ->
         val normalized = normalizeMembershipTier(label)
-        normalized.contains("PREMIUM") ||
+        // GFN localizes minimumMembershipTierLabel in the Arabic catalog.
+        label.trim() == "مميز" || normalized.contains("PREMIUM") ||
             streamResolutionPlanRank(planForMembershipTier(label)) > streamResolutionPlanRank(StreamResolutionPlan.Free)
     } == true
 
@@ -1593,6 +1607,7 @@ data class DeviceLoginPrompt(
     val verificationUri: String,
     val verificationUriComplete: String? = null,
     val expiresAt: Long,
+    val copyCodeOnOpen: Boolean = false,
 )
 
 @Serializable
@@ -2126,6 +2141,7 @@ data class SessionInfo(
     val finalizedStreamingFeatures: StreamingFeatures? = null,
     val clientId: String? = null,
     val deviceId: String? = null,
+    @kotlinx.serialization.Transient val signalingReconnect: Boolean = false,
 )
 
 /**
@@ -2329,7 +2345,7 @@ private fun RuntimeCodecReport.bestStreamingFallbackCodec(): VideoCodec =
         ?: VideoCodec.H264
 
 internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?): StreamSettings {
-    val availableSettings = withAndroidSettingsAvailability()
+    val availableSettings = withAndroidSettingsAvailability().withAndroidHdrCompatibility(report?.androidTvProfile == true)
     if (availableSettings != this) return availableSettings.adjustedForDevice(report)
 
     if (
@@ -2355,6 +2371,7 @@ internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?): Stre
             colorQuality = ColorQuality.EightBit420,
             fps = minOf(fps, LOW_POWER_TV_FPS_CAP),
             hdrEnabled = false,
+            hdrDisplay = null,
         ).withStableAndroidCloudMatchProfile()
             .withoutAndroidTvSharpening(report)
         // A codec probe may be incomplete or conservative, especially on Android TV. It can
@@ -2445,6 +2462,7 @@ internal fun StreamSettings.androidSafeVideoFallback(): StreamSettings =
         codec = VideoCodec.H264,
         colorQuality = ColorQuality.EightBit420,
         hdrEnabled = false,
+        hdrDisplay = null,
         streamSharpeningEnabled = false,
     )
 
@@ -2466,7 +2484,7 @@ internal fun StreamSettings.loweredSessionLaunchProfile(): StreamSettings =
 
 private fun StreamSettings.androidWebRtcColorQuality(): ColorQuality {
     val compatible = withCodecColorCompatibility()
-    if (compatible.hdrEnabled) return ColorQuality.EightBit420
+    if (compatible.hdrEnabled) return ColorQuality.TenBit420
     return when (compatible.colorQuality) {
         ColorQuality.EightBit420,
         ColorQuality.EightBit444,

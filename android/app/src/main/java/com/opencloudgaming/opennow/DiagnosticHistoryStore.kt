@@ -29,6 +29,7 @@ internal class DiagnosticHistoryStore(
     private val historyDirectory = File(directory, DIRECTORY_NAME)
     private val currentFile = File(historyDirectory, CURRENT_FILE_NAME)
     private val previousFile = File(historyDirectory, PREVIOUS_FILE_NAME)
+    private val partnerFailureFile = File(historyDirectory, "partner-failure.txt.gz")
     private val lastStreamFile = File(historyDirectory, LAST_STREAM_FILE_NAME)
 
     private var lastStreamHistory: Pair<Long, JsonObject>? = null
@@ -40,6 +41,7 @@ internal class DiagnosticHistoryStore(
         historyDirectory.mkdirs()
         prepareHistoryFile(currentFile, DIAGNOSTIC_HISTORY_FILE_BYTES)
         prepareHistoryFile(previousFile, DIAGNOSTIC_HISTORY_FILE_BYTES)
+        prepareHistoryFile(partnerFailureFile, DIAGNOSTIC_PARTNER_FAILURE_BYTES)
         prepareHistoryFile(lastStreamFile, DIAGNOSTIC_LAST_STREAM_BYTES)
         if (readSnapshot(currentFile, DIAGNOSTIC_HISTORY_FILE_BYTES) == null) {
             currentFile.delete()
@@ -61,6 +63,17 @@ internal class DiagnosticHistoryStore(
     @Synchronized
     fun previousSnapshot(): PreviousDiagnosticSnapshot? =
         readSnapshot(previousFile, DIAGNOSTIC_HISTORY_FILE_BYTES)
+
+    // Authentication can fail and the process can close between idle history snapshots.
+    // Persist just the latest short failure, without rebuilding or compressing a full report.
+    @Synchronized
+    fun savePartnerFailure(at: Long, summary: String) {
+        writeSnapshot(partnerFailureFile, at, summary.take(220), DIAGNOSTIC_PARTNER_FAILURE_BYTES)
+    }
+
+    @Synchronized
+    fun lastPartnerFailure(): PreviousDiagnosticSnapshot? =
+        readSnapshot(partnerFailureFile, DIAGNOSTIC_PARTNER_FAILURE_BYTES)
 
     /** Keep the last measured stream independently of the rolling current-app snapshot. */
     @Synchronized

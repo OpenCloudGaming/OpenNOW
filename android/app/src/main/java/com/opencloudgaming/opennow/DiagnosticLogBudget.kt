@@ -12,12 +12,14 @@ internal const val DIAGNOSTIC_HISTORY_FILE_BYTES = 2_500_000
 internal const val DIAGNOSTIC_HISTORY_TEXT_BYTES = 2_480_000
 internal const val DIAGNOSTIC_LAST_STREAM_BYTES = 900_000
 internal const val DIAGNOSTIC_CHECKPOINT_BYTES = 32_000
+internal const val DIAGNOSTIC_PARTNER_FAILURE_BYTES = 1024
 internal const val DIAGNOSTIC_CRASH_BYTES = 225_000
 
 // At most one history stage is live under the history lock. Checkpoints and crash writes can
 // run independently. Budget for all their stages as well as the committed files.
 internal const val DIAGNOSTIC_DISK_MAX_BYTES = 3 * DIAGNOSTIC_HISTORY_FILE_BYTES +
-    2 * DIAGNOSTIC_LAST_STREAM_BYTES + 3 * DIAGNOSTIC_CHECKPOINT_BYTES + 2 * DIAGNOSTIC_CRASH_BYTES
+    2 * DIAGNOSTIC_LAST_STREAM_BYTES + 3 * DIAGNOSTIC_CHECKPOINT_BYTES + 2 * DIAGNOSTIC_CRASH_BYTES +
+    2 * DIAGNOSTIC_PARTNER_FAILURE_BYTES
 
 private val diagnosticApiPayloadKeys = setOf("request", "response", "requestQuery", "requestHeaders", "responseHeaders")
 

@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow.xbox.api
 
 import android.util.Log
+import com.opencloudgaming.opennow.xbox.XboxHttpFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
@@ -23,6 +24,8 @@ data class CloudTitle(
     val isRecent: Boolean = false,
     val publisher: String = "",
     val entitled: Boolean = false,
+    val genres: List<String> = emptyList(),
+    val banner: String? = null,
 )
 
 data class CloudCatalog(val host: String, val titles: List<CloudTitle>)
@@ -63,21 +66,20 @@ class XCloudApiClient {
         host: String,
         gsToken: String,
     ): CloudCatalog = withContext(Dispatchers.IO) {
-        var lastFailure = ""
+        var lastFailure: Exception? = null
         for (candidate in libraryHostCandidates(host)) {
             try {
                 val titles = fetchTitlesFrom(candidate, gsToken)
                 if (titles.isNotEmpty()) {
                     return@withContext CloudCatalog(candidate, titles)
                 }
-                lastFailure = "no titles from $candidate"
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                lastFailure = "$candidate: ${e.message?.take(80)}"
+                lastFailure = e
             }
         }
-        throw IOException(lastFailure.ifBlank { "The account title list was empty." })
+        throw lastFailure ?: IOException("The account title list was empty.")
     }
 
     private suspend fun fetchTitlesFrom(
@@ -105,6 +107,8 @@ class XCloudApiClient {
                 name = meta?.title ?: entry.titleId,
                 imageUrl = meta?.imageUrl.orEmpty(),
                 publisher = meta?.publisher.orEmpty(),
+                genres = meta?.genres.orEmpty(),
+                banner = meta?.banner,
                 isRecent = entry.productId in recentIds,
                 entitled = entry.productId in entitled,
             )
@@ -119,11 +123,22 @@ class XCloudApiClient {
         val entitled: Boolean,
     )
 
-    private data class ProductMeta(
+    internal data class ProductMeta(
         val title: String,
-        val imageUrl: String,
-        val publisher: String = "",
+        val imageUrl: String?,
+        val publisher: String,
+        val genres: List<String>,
+        val banner: String?,
+        val description: String?,
+        val longDescription: String?,
+        val screenshots: List<String>,
+        val rating: String?,
     )
+
+    // Load the larger response only when the player opens a title.
+    internal suspend fun details(productId: String): ProductMeta? =
+        resolveProductMetaBatch(listOf(productId), "US", "en-US", "RemoteHighSapphire0")[productId]
+
 
     private fun extractTitleEntries(raw: JSONObject?): List<RawTitleEntry> {
         val arr = raw?.optJSONArray("results") ?: return emptyList()
@@ -166,11 +181,12 @@ class XCloudApiClient {
         chunk: List<String>,
         market: String,
         language: String,
+        hydration: String = "RemoteLowJade0",
     ): Map<String, ProductMeta> = withContext(Dispatchers.IO) {
         val meta = mutableMapOf<String, ProductMeta>()
         val payload = JSONObject().put("Products", JSONArray(chunk))
         val req = Request.Builder()
-            .url("https://catalog.gamepass.com/products?market=$market&language=$language&hydration=RemoteLowJade0")
+            .url("https://catalog.gamepass.com/products?market=$market&language=$language&hydration=$hydration")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         runCatching {
@@ -182,23 +198,27 @@ class XCloudApiClient {
                     while (keys.hasNext()) {
                         val pid = keys.next()
                         val p = products.optJSONObject(pid) ?: continue
-                        val title = p.optString("ProductTitle", "").ifBlank { pid }
-                        val rawUrl = p.optJSONObject("Image_Tile")?.optString("URL", "").orEmpty()
-                            .ifBlank { p.optJSONObject("Image_Poster")?.optString("URL", "").orEmpty() }
-                        val imgUrl = when {
-                            rawUrl.startsWith("//") -> "https:$rawUrl?w=360&h=240&q=80&mode=crop"
-                            rawUrl.startsWith("http") -> "$rawUrl?w=360&h=240&q=80&mode=crop"
-                            else -> ""
-                        }
+                        fun artwork(key: String) = p.optJSONObject(key)?.optString("URL")
+                        val screenshots = p.optJSONArray("Screenshots")
+                        val genres = p.optJSONArray("LocalizedCategories")
                         meta[pid] = ProductMeta(
-                            title = title,
-                            imageUrl = imgUrl,
+                            title = p.optString("ProductTitle", "").ifBlank { pid },
+                            imageUrl = xboxPoster(artwork("Image_Poster"), artwork("Image_Tile")),
                             publisher = p.optString("PublisherName", ""),
+                            genres = List(genres?.length() ?: 0) { genres?.optString(it).orEmpty() }.filter { it.isNotBlank() },
+                            banner = xboxArtwork(artwork("Image_Hero"), 1920)
+                                ?: xboxArtwork(artwork("Image_TitledHero"), 1920),
+                            description = p.optString("ProductDescriptionShort", "").trim().ifBlank { null },
+                            longDescription = p.optString("ProductDescription", "").trim().ifBlank { null },
+                            screenshots = List(minOf(10, screenshots?.length() ?: 0)) {
+                                xboxArtwork(screenshots?.optJSONObject(it)?.optString("URL"), 1920)
+                            }.filterNotNull(),
+                            rating = p.optJSONObject("ContentRating")?.optString("LongName")?.takeIf { it.isNotBlank() },
                         )
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "GamePass catalog batch failed: ${it.message}") }
+        }.onFailure { Log.w(TAG, "GamePass catalog batch failed") }
         meta
     }
 
@@ -272,7 +292,7 @@ class XCloudApiClient {
 
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("startCloudSession failed (${resp.code}): $txt")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             val json = JSONObject(txt)
             PlaySessionInfo(
                 sessionPath = json.getString("sessionPath").trimStart('/'),
@@ -281,18 +301,29 @@ class XCloudApiClient {
         }
     }
 
-    suspend fun waitForProvisioned(
+    internal suspend fun waitForProvisioned(
         host: String,
         gsToken: String,
         sessionPath: String,
         fetchMsalTransferToken: suspend () -> String,
-        onQueue: (Int) -> Unit,
+        onQueue: (XboxQueue?) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        var previousState: String? = null
+        var previousQueue: XboxQueue? = null
         var msalSent = false
         while (true) {
             val json = getJson("https://$host/$sessionPath/state", gsToken)
             val state = json.optString("state", "")
-            Log.d(TAG, "Session state: $state")
+            val queue = if (state == "WaitingForResources") {
+                val details = json.optJSONObject("waitingDetails")
+                xboxQueue({ json.optInt(it, 0) }, { details?.optInt(it, 0) })
+            } else null
+            if (previousState != state) Log.d(TAG, "Session state: $state")
+            if (previousState != state || previousQueue != queue) {
+                if (state == "ReadyToConnect" || state == "Provisioning" || queue != null) onQueue(queue)
+                previousState = state
+                previousQueue = queue
+            }
             when (state) {
                 "Provisioned" -> return@withContext
                 "ReadyToConnect" -> {
@@ -309,10 +340,6 @@ class XCloudApiClient {
                 "Failed" -> {
                     val err = json.optJSONObject("errorDetails")?.optString("message", txtOrEmpty(json))
                     throw IOException("Cloud session failed: $err")
-                }
-                "WaitingForResources" -> {
-                    val waitSec = json.optInt("waitingTimes", 0)
-                    onQueue(waitSec)
                 }
                 "Ended", "Terminated", "Cancelled" -> throw IOException("Session ended")
             }
@@ -352,7 +379,7 @@ class XCloudApiClient {
         val result = pollUntil200("https://$host/$sessionPath/sdp", gsToken)
         val exchangeResp = JSONObject(result.getString("exchangeResponse"))
         val sdpAnswer = exchangeResp.optString("sdp", "")
-        if (sdpAnswer.isBlank()) throw IOException("Empty SDP answer: $result")
+        if (sdpAnswer.isBlank()) throw IOException("Empty SDP answer")
         sdpAnswer
     }
 
@@ -423,7 +450,7 @@ class XCloudApiClient {
             .build()
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("GET $url failed (${resp.code}): $txt")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             return if (txt.isBlank()) JSONObject() else JSONObject(txt)
         }
     }
@@ -436,7 +463,7 @@ class XCloudApiClient {
             .build()
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("POST $url failed (${resp.code}): $txt")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
         }
     }
 
@@ -455,13 +482,23 @@ class XCloudApiClient {
                     if (txt.isNotBlank()) return JSONObject(txt)
                 } else {
                     val txt = resp.body.string()
-                    throw IOException("Poll $url failed (${resp.code}): $txt")
+                    throw XboxHttpFailure(resp.code, txt)
                 }
             }
             delay(500L)
         }
-        throw IOException("Timed out polling $url")
+        throw java.net.SocketTimeoutException("Xbox polling timed out")
     }
 
     private fun txtOrEmpty(json: JSONObject): String = json.toString()
+}
+
+// Let Microsoft's CDN preserve the source aspect ratio. The card and hero have separate artwork.
+internal fun xboxPoster(poster: String?, tile: String?) = xboxArtwork(poster, 640) ?: xboxArtwork(tile, 640)
+
+private fun xboxArtwork(raw: String?, width: Int): String? {
+    val url = raw?.trim()?.removePrefix("https:")?.removePrefix("http:") ?: return null
+    if (!url.startsWith("//")) return null
+    val separator = if ('?' in url) '&' else '?'
+    return "https:$url${separator}w=$width&q=90"
 }

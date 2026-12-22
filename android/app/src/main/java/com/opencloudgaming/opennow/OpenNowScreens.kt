@@ -206,6 +206,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.zIndex
@@ -730,11 +731,12 @@ private fun OpenNowAppContent(
         state.streamStatus,
         state.launchPhase,
         state.queuePosition,
-        state.streamSession?.sessionId,
+        state.queueLaunchId,
+        state.partner.launch?.stage,
         state.streamSession?.queuePosition,
         state.streamSession?.seatSetupStep,
     ) {
-        val sessionId = state.streamSession?.sessionId
+        val sessionId = state.queueLaunchId
         val queueReadyForStream =
             previousStreamStatus == "queue" &&
                 state.streamStatus == "connecting" &&
@@ -742,9 +744,7 @@ private fun OpenNowAppContent(
                 sessionId != lastStartCueSessionId
         previousStreamStatus = state.streamStatus
         if (state.streamStatus == "queue") {
-            queuedForStartCue = queuedForStartCue ||
-                queueDisplayPosition(state) != null ||
-                state.launchPhase.equals("Queue", ignoreCase = true)
+            queuedForStartCue = queuedForStartCue || isActivelyQueued(state)
         }
 
         if (!musicControlsEnabled) {
@@ -878,9 +878,6 @@ private fun OpenNowAppContent(
                         }
                     }
                     state.partner.loginPrompt?.let { prompt ->
-                        LaunchedEffect(prompt.verificationUri, state.androidTvProfile) {
-                            if (!state.androidTvProfile) openExternalUrl(context, prompt.verificationUri)
-                        }
                         AlertDialog(
                             onDismissRequest = viewModel::cancelPartnerSignIn,
                             title = { Text(stringResource(R.string.action_sign_in)) },
@@ -888,6 +885,7 @@ private fun OpenNowAppContent(
                                 DeviceLoginPanel(
                                     prompt = prompt,
                                     phase = stringResource(R.string.boosteroid_waiting_for_sign_in),
+                                    autoOpen = !state.androidTvProfile,
                                     onCancel = viewModel::cancelPartnerSignIn,
                                     modifier = Modifier.fillMaxWidth(),
                                     qrMaxSize = 175.dp,
@@ -896,8 +894,22 @@ private fun OpenNowAppContent(
                             confirmButton = {},
                         )
                     }
-                    state.partner.error?.let { message ->
+                    state.partner.signInProgress?.let { message ->
                         AlertDialog(
+                            onDismissRequest = viewModel::cancelPartnerSignIn,
+                            icon = { CircularProgressIndicator() },
+                            text = { Text(stringResource(message)) },
+                            confirmButton = {
+                                TextButton(onClick = viewModel::cancelPartnerSignIn) {
+                                    Text(stringResource(R.string.action_cancel))
+                                }
+                            },
+                        )
+                    }
+                    state.partner.error?.let { message ->
+                        if (message == R.string.xbox_invalid_country || message == R.string.xbox_region_failed) {
+                            XboxRegionDialog(message, state.partner.xboxRouting, viewModel::selectXboxRouting, viewModel::dismissPartnerError)
+                        } else AlertDialog(
                             onDismissRequest = viewModel::dismissPartnerError,
                             title = { Text(stringResource(R.string.app_name)) },
                             text = { Text(stringResource(message)) },
@@ -1067,7 +1079,7 @@ private fun OpenNowAppContent(
 }
 
 @Composable
-private fun MainShell(
+internal fun MainShell(
     state: OpenNowUiState,
     viewModel: OpenNowViewModel,
     musicControl: TopBarMusicControl,
@@ -1085,6 +1097,8 @@ private fun MainShell(
     val tvProfile = state.androidTvProfile
     val physicalControllerConnected = rememberPhysicalControllerConnected(enabled = !inStream)
     val spaceUi = shouldUseSpaceUi(state.settings.experimentalSpaceUi, state.page)
+    val detailsGame = state.selectedGame?.takeIf { !inStream && !modalPickerOpen }
+    val sheetOwnsBottomEdge = detailsGame != null && !spaceUi && !tvProfile
     val spaceUiStateHolder = rememberSaveableStateHolder()
     var visibleSearchTarget by remember { mutableStateOf<SearchTarget?>(null) }
     val topAdPage = when (state.page) {
@@ -1216,7 +1230,17 @@ private fun MainShell(
         // A chosen app wallpaper stays visible through Settings as well as Store and Library.
         // Stream surfaces remain opaque so custom art can never compete with video or overlays.
         val wallpaperVisible = !spaceUi && shouldShowAppWallpaper(state.page, inStream, state.settings)
-        val tabBackdrop = rememberTabBackdrop(wallpaperVisible && !showNavigationRail)
+        val hideCatalogBehindGlass = sheetOwnsBottomEdge && glassEnabled
+        val showBottomBar = !inStream && !showNavigationRail && !spaceUi && detailsGame == null
+        val showTopBar = shouldShowTopStatusBar(
+            inStream = inStream,
+            portraitChrome = portraitChrome,
+            phoneLandscapeChrome = phoneLandscapeChrome,
+            phoneLandscapeScrollChromeHidden = phoneLandscapeScrollChromeHidden,
+            tvProfile = tvProfile,
+        )
+        // Keep the wallpaper layer alive through the sheet transition.
+        val tabBackdrop = rememberTabBackdrop(wallpaperVisible && (showTopBar || showBottomBar))
         if (wallpaperVisible) {
             CatalogWallpaperBackdrop(
                 modifier = Modifier.tabBackdropSource(tabBackdrop),
@@ -1236,9 +1260,12 @@ private fun MainShell(
                 Modifier.clearAndSetSemantics {}.focusProperties { canFocus = false }
             } else Modifier,
             containerColor = Color.Transparent,
-            contentWindowInsets = if (streamingActive || tvProfile || (spaceUi && horizontalChrome)) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
+            contentWindowInsets = when {
+                streamingActive || tvProfile || (spaceUi && horizontalChrome) -> WindowInsets(0, 0, 0, 0)
+                else -> ScaffoldDefaults.contentWindowInsets
+            },
             bottomBar = {
-                if (!inStream && !showNavigationRail && !spaceUi) {
+                if (showBottomBar) {
                     Column {
                         if (showMinimizedQueueDock) {
                             MinimizedQueueDock(
@@ -1288,7 +1315,7 @@ private fun MainShell(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(padding)
+                    .then(if (sheetOwnsBottomEdge) Modifier else Modifier.padding(padding))
                     .onPreviewKeyEvent { event ->
                         if (isNavigationToneKey(event)) {
                             navAudioController.playButtonTone(navigationToneEnabled)
@@ -1309,6 +1336,7 @@ private fun MainShell(
                                     onResumeSession = viewModel::resumeActiveSession,
                                     onOpenLocalApps = viewModel::openInterfaceSettings,
                                     onSpaceUiChange = viewModel::setSpaceUiEnabled,
+                                    onSwitchAccount = viewModel::switchCloudAccount,
                                     onSearchChange = { query ->
                                         if (state.page == AppPage.Library) viewModel.setLibrarySearch(query)
                                         else viewModel.setCatalogSearch(query)
@@ -1388,6 +1416,10 @@ private fun MainShell(
                 } else Row(
                     Modifier
                         .fillMaxSize()
+                        // Keep the catalog laid out for focus and scroll restoration, but let
+                        // glass sample only the wallpaper, never text or game tiles.
+                        .drawWithContent { if (!hideCatalogBehindGlass) drawContent() }
+                        .then(if (sheetOwnsBottomEdge) Modifier.padding(padding) else Modifier)
                         .padding(screenEdgePadding),
                 ) {
                     if (showNavigationRail) {
@@ -1417,16 +1449,11 @@ private fun MainShell(
                             .fillMaxHeight(),
                     ) {
                         AnimatedVisibility(
-                            visible = shouldShowTopStatusBar(
-                                inStream = inStream,
-                                portraitChrome = portraitChrome,
-                                phoneLandscapeChrome = phoneLandscapeChrome,
-                                phoneLandscapeScrollChromeHidden = phoneLandscapeScrollChromeHidden,
-                                tvProfile = tvProfile,
-                            ),
+                            visible = showTopBar,
                         ) {
                             if (!inStream) {
                                 TopStatusBar(
+                                    backdrop = tabBackdrop,
                                     state = state,
                                     profileFocusRequester = topBarProfileFocusRequester,
                                     catalogControlFocusRequester = catalogFilterFocusRequester.takeIf {
@@ -1439,6 +1466,7 @@ private fun MainShell(
                                         viewModel.openInterfaceSettings()
                                     },
                                     onSpaceUiChange = viewModel::setSpaceUiEnabled,
+                                    onSwitchAccount = viewModel::switchCloudAccount,
                                     onOpenStreamSettings = viewModel::openStreamSettings,
                                     musicControl = musicControl,
                                     showRefreshAction = shouldShowTvRefreshAction(tvProfile, inStream),
@@ -1591,7 +1619,7 @@ private fun MainShell(
                         }
                     }
                 }
-                state.selectedGame?.takeIf { !inStream && !modalPickerOpen }?.let { game ->
+                detailsGame?.let { game ->
                     val libraryVariants = game.variants.filter(::isOwnedGameVariant)
                     val libraryRemoval = !state.settings.demoMode && state.page == AppPage.Library &&
                         state.libraryGames.any { gameTrackingKey(it) == gameTrackingKey(game) } &&
@@ -2117,7 +2145,7 @@ private fun AppNavigationRailItem(
     }
 }
 
-private data class TopBarMusicControl(
+internal data class TopBarMusicControl(
     val visible: Boolean,
     val playing: Boolean,
     val muted: Boolean,
@@ -2203,6 +2231,7 @@ internal fun NavigationNotificationDot(modifier: Modifier = Modifier) {
 
 @Composable
 private fun TopStatusBar(
+    backdrop: TabBackdrop?,
     state: OpenNowUiState,
     profileFocusRequester: FocusRequester,
     catalogControlFocusRequester: FocusRequester?,
@@ -2211,6 +2240,7 @@ private fun TopStatusBar(
     onOpenLocalApps: () -> Unit,
     onOpenStreamSettings: () -> Unit,
     onSpaceUiChange: (Boolean) -> Unit,
+    onSwitchAccount: (SavedAccount) -> Unit,
     musicControl: TopBarMusicControl,
     showRefreshAction: Boolean = false,
     refreshing: Boolean = false,
@@ -2218,8 +2248,9 @@ private fun TopStatusBar(
     showChromeScrim: Boolean = true,
     content: @Composable RowScope.() -> Unit = {},
 ) {
+    val glass = glassEnabled
     val barScrim = when {
-        glassEnabled -> MaterialTheme.colorScheme.surfaceVariant
+        glass -> Color.Transparent
         showChromeScrim -> ChromeScrim
         else -> Color.Transparent
     }
@@ -2227,10 +2258,10 @@ private fun TopStatusBar(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 5.dp)
-            .glassEdge(panelShape()),
-        shape = panelShape(),
+            .then(if (glass) Modifier.navigationCapsule(backdrop) else Modifier),
+        shape = if (glass) CircleShape else panelShape(),
         color = barScrim,
-        border = if (LocalGameCardBordersEnabled.current) {
+        border = if (!glass && LocalGameCardBordersEnabled.current) {
             BorderStroke(0.5.dp, Color.White)
         } else {
             null
@@ -2249,6 +2280,7 @@ private fun TopStatusBar(
                 onOpenSettings = onOpenSettings,
                 onOpenLocalApps = onOpenLocalApps,
                 onSpaceUiChange = onSpaceUiChange,
+                onSwitchAccount = onSwitchAccount,
             )
             Spacer(Modifier.width(8.dp))
             Row(
@@ -2337,9 +2369,14 @@ internal fun TopBarProfileMenu(
     onOpenSettings: () -> Unit,
     onOpenLocalApps: () -> Unit,
     onSpaceUiChange: (Boolean) -> Unit,
+    spacePresentation: Boolean = false,
+    onSwitchAccount: (SavedAccount) -> Unit = {},
 ) {
     val activity = LocalContext.current as? Activity
     var expanded by remember { mutableStateOf(false) }
+    val canPick = state.accountActionsEnabled && state.cloudAccounts.isNotEmpty()
+    var picking by remember(canPick) { mutableStateOf(false) }
+    if (picking) CloudAccountPicker(state, onDismiss = { picking = false }, onSwitch = onSwitchAccount)
     BackHandler(enabled = expanded) { expanded = false }
     var focused by remember { mutableStateOf(false) }
     val account = state.activeCloudAccount ?: state.savedAccounts.firstOrNull()
@@ -2358,6 +2395,7 @@ internal fun TopBarProfileMenu(
         Box(
             modifier = Modifier
                 .size(40.dp)
+                .then(if (spacePresentation) Modifier.spaceFocusFrame(focused, 20.dp).clip(CircleShape) else Modifier)
                 .focusRequester(focusRequester)
                 .then(
                     nextFocusRequester?.let { next ->
@@ -2370,24 +2408,31 @@ internal fun TopBarProfileMenu(
                     contentDescription = profileDescription
                     role = Role.Button
                 }
-                .clickable {
-                    haptics?.play(HapticCue.Activate)
-                    expanded = true
-                },
+                .combinedClickable(
+                    onLongClickLabel = stringResource(R.string.account_switch_title),
+                    onLongClick = if (canPick) ({ picking = true }) else null,
+                    onClick = {
+                        haptics?.play(HapticCue.Activate)
+                        expanded = true
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            OpenNowAppIcon(
+            CloudAccountIcon(
+                account = account,
                 size = 32.dp,
-                boosteroid = state.partner.active && !state.xboxActive,
-                animate = shouldAnimateOpenNowAppIcon(
-                    codecReport = state.codecReport,
-                    reduceMotion = LocalReduceMotion.current,
-                    absoluteCinemaEnabled = LocalAbsoluteCinemaEffects.current,
-                    androidTvProfile = state.androidTvProfile,
-                ),
+                animate = state.settings.nerdMode && !LocalLightweightUi.current && (
+                    spacePresentation || state.partner.active ||
+                        shouldAnimateOpenNowAppIcon(
+                            codecReport = state.codecReport,
+                            reduceMotion = LocalReduceMotion.current,
+                            absoluteCinemaEnabled = LocalAbsoluteCinemaEffects.current,
+                            androidTvProfile = state.androidTvProfile,
+                        )
+                    ),
             )
             ControllerFocusFrame(
-                visible = focused,
+                visible = focused && !spacePresentation,
                 cornerRadius = 14.dp,
                 tint = if (LocalAbsoluteCinemaEffects.current) LocalActiveSelectionColor.current else Color.White,
                 secondaryTint = if (LocalAbsoluteCinemaEffects.current) LocalActiveSelectionSecondaryColor.current else Color.White,
@@ -2407,7 +2452,7 @@ internal fun TopBarProfileMenu(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
-                    stringResource(R.string.profile_identity, displayName, tier),
+                    if (state.xboxActive) displayName else stringResource(R.string.profile_identity, displayName, tier),
                     color = TextPrimary,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.ExtraBold,
@@ -2415,7 +2460,7 @@ internal fun TopBarProfileMenu(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    email,
+                    if (state.xboxActive) xboxLoginProvider.displayName else email,
                     color = TextMuted,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,

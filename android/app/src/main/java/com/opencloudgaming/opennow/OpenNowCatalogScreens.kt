@@ -59,6 +59,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -67,8 +72,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -149,6 +155,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
@@ -166,7 +174,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -207,7 +214,6 @@ import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
 import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
 import com.opencloudgaming.opennow.ui.theme.tint
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -593,7 +599,8 @@ private fun compactErrorBody(error: String): String =
 private fun StoreScrollActionButton(iconRes: Int, contentDescription: String, onClick: () -> Unit) {
     Surface(
         shape = CircleShape,
-        color = PanelAlt.copy(alpha = 0.96f),
+        modifier = Modifier.glassEdge(CircleShape),
+        color = PanelAlt.copy(alpha = if (glassEnabled) 0.78f else 0.96f),
         tonalElevation = 4.dp,
         shadowElevation = 4.dp,
     ) {
@@ -975,10 +982,11 @@ private fun ActiveSessionResumeCard(
 ) {
     val active = state.activeSession ?: return
     val game = activeSessionGame(state, active)
+    val shape = RoundedCornerShape(if (glassEnabled) 24.dp else 18.dp)
     Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = PanelAlt.copy(alpha = 0.92f),
+        modifier = modifier.fillMaxWidth().glassSurface(shape),
+        shape = shape,
+        color = if (glassEnabled) Color.Transparent else PanelAlt.copy(alpha = 0.92f),
         tonalElevation = 3.dp,
     ) {
         Row(
@@ -1047,7 +1055,9 @@ private fun SearchEmptyState(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 28.dp),
+            .padding(horizontal = 28.dp)
+            .glassSurface(RoundedCornerShape(24.dp))
+            .then(if (glassEnabled) Modifier.padding(16.dp) else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -2372,7 +2382,11 @@ private fun StoreComingNextCarousel(
                     shadowElevation = if (focused) 9.dp else 1.dp,
                 ) {
                     Box(Modifier.fillMaxSize()) {
-                        UrlImage(gameHeroImageUrl(context, featured), Modifier.fillMaxSize())
+                        val heroBackdrop = rememberTabBackdrop(visible = true)
+                        UrlImage(
+                            gameHeroImageUrl(context, featured),
+                            Modifier.fillMaxSize().catalogReflection(shape).tabBackdropSource(heroBackdrop),
+                        )
                         // Horizontal scrim carries the title block; the vertical one settles the art
                         // into the surface below so the hero reads as part of the page, not a sticker.
                         Box(
@@ -2435,9 +2449,10 @@ private fun StoreComingNextCarousel(
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(14.dp),
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color.Black.copy(alpha = 0.58f),
+                                .padding(14.dp)
+                                .glassSurface(CircleShape, heroBackdrop, prominent = true),
+                            shape = CircleShape,
+                            color = if (glassEnabled) Color.Transparent else Color.Black.copy(alpha = 0.58f),
                             contentColor = Color.White,
                             tonalElevation = 0.dp,
                         ) {
@@ -2718,6 +2733,7 @@ private fun StoreRailGameCard(
                             else -> handleDpadFocusMove(event, focusManager)
                         }
                     }
+                    .glassEdge(shape, (focused || hovered || pressed) && glassEnabled && !LocalLightweightUi.current)
                     .focusable(interactionSource = interaction)
                     .combinedClickable(
                         interactionSource = interaction,
@@ -2740,7 +2756,7 @@ private fun StoreRailGameCard(
                 Box(Modifier.fillMaxSize().clip(shape)) {
                     UrlImage(
                         posterUrl,
-                        Modifier.fillMaxSize(),
+                        Modifier.fillMaxSize().catalogReflection(shape),
                         // Crop everywhere — see the note in GameCard.
                         contentScale = ContentScale.Crop,
                     )
@@ -3295,7 +3311,8 @@ private fun GameCard(
                             else -> handleDpadFocusMove(event, focusManager)
                         }
                     }
-                    .glassEdge(cardShape, glassEnabled && !LocalLightweightUi.current)
+                    // Keep the full reflective treatment off idle tiles while scrolling.
+                    .glassEdge(cardShape, (focused || hovered || pressed) && glassEnabled && !LocalLightweightUi.current)
                     .focusable(interactionSource = interaction),
                 colors = CardDefaults.cardColors(
                     containerColor = if (expressiveUi) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f) else Panel,
@@ -3322,7 +3339,7 @@ private fun GameCard(
                 ) {
                     UrlImage(
                         posterUrl,
-                        Modifier.fillMaxSize(),
+                        Modifier.fillMaxSize().catalogReflection(cardShape),
                         // Always Crop. The card is already locked to NVIDIA's box-art ratio, so for
                         // correctly-cut art this is identical to Fit; when the CDN returns something
                         // off-ratio, Fit pillarboxed it against a flat swatch and Crop simply trims.
@@ -3355,6 +3372,37 @@ private fun GameCard(
         }
         if (showCaption) {
             CatalogCardCaption(title = game.title)
+        }
+    }
+}
+
+// The parent already clips the artwork. Keep idle posters to one cached highlight pass,
+// below badges and text, without recording a graphics layer for each scrolling item.
+@Composable
+private fun Modifier.catalogReflection(shape: RoundedCornerShape): Modifier {
+    if (!glassEnabled || LocalLightweightUi.current) return this
+    return drawWithCache {
+        val reflection = Brush.linearGradient(
+            0f to Color(0x42ffffff),
+            .16f to Color(0x15ffffff),
+            .34f to Color(0x08ffffff),
+            .36f to Color.Transparent,
+            .84f to Color.Transparent,
+            1f to Color(0x24ffffff),
+            end = Offset(size.width * .48f, size.height),
+        )
+        // The artwork already clips the outside half of this stroke. Cache the
+        // contour and both glints with the sheen rather than layering a second card.
+        val rim = Brush.linearGradient(
+            0f to Color(0x78ffffff), .28f to Color(0x21ffffff),
+            .58f to Color(0x0cffffff), 1f to Color(0x58ffffff),
+        )
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val stroke = Stroke(2.dp.toPx())
+        onDrawWithContent {
+            drawContent()
+            drawRect(reflection)
+            drawOutline(outline, rim, style = stroke)
         }
     }
 }
@@ -3635,11 +3683,15 @@ internal fun GameDetailsSheet(
             dragOffset = 0f
         }
     }
-    LaunchedEffect(dragOffset, fullScreen) {
+    // Observe only the threshold crossing. Pixel updates stay in the render layer.
+    val pastDismissThreshold by remember(game.id, dismissThresholdPx) {
+        derivedStateOf { dragOffset > dismissThresholdPx }
+    }
+    LaunchedEffect(pastDismissThreshold, fullScreen) {
         // Nested scrolling does not guarantee a fling callback on every OEM/input path. Closing as
         // soon as the sheet crosses the threshold prevents an off-screen sheet from leaving only
         // its modal scrim behind waiting for a second tap.
-        if (!fullScreen && dragOffset > dismissThresholdPx) requestDismissOnce()
+        if (!fullScreen && pastDismissThreshold) requestDismissOnce()
     }
     val dragState = rememberDraggableState { delta ->
         dragOffset = (dragOffset + delta).coerceAtLeast(0f)
@@ -3678,11 +3730,26 @@ internal fun GameDetailsSheet(
             }
         }
     }
+    val glass = glassEnabled && !fullScreen
+    val lightweight = LocalLightweightUi.current
+    val glassFill = remember(glass, lightweight) {
+        if (!glass) null else Brush.verticalGradient(
+            if (lightweight) listOf(Color(0xee34373b), Color(0xf21c1e22))
+            else listOf(Color(0x913b3e44), Color(0xa31c2027), Color(0xbc14171e))
+        )
+    }
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .lockedFocusGroup()
-            .clickable(onClick = onDismiss),
+            .clickable(onClick = onDismiss)
+            // Dim the whole window, including the area behind the status icons.
+            .drawBehind {
+                drawRect(Color.Black, alpha = if (glass) 0.22f else 0.28f + 0.44f * containerProgress.value)
+            }
+            .then(if (fullScreen) Modifier else Modifier.windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+            )),
         contentAlignment = Alignment.BottomCenter,
     ) {
         val targetHeightPx = constraints.maxHeight.toFloat() * if (fullScreen) 1f else 0.92f
@@ -3699,18 +3766,6 @@ internal fun GameDetailsSheet(
         }
         // Reading Animatable state inside graphicsLayer invalidates only the render layer. Reading
         // it in composition used to rebuild the complete details tree on every 120 Hz frame.
-        Box(
-            Modifier
-                .matchParentSize()
-                .graphicsLayer {
-                    alpha = if (cardTransitionOrigin == null) {
-                        0.72f
-                    } else {
-                        0.28f + (0.44f * containerProgress.value)
-                    }
-                }
-                .background(Color.Black),
-        )
         Surface(
             modifier = Modifier
                 .then(
@@ -3720,7 +3775,6 @@ internal fun GameDetailsSheet(
                         Modifier
                             .fillMaxWidth()
                             .fillMaxHeight(0.92f)
-                            .offset { IntOffset(0, dragOffset.roundToInt()) }
                             .nestedScroll(sheetNestedScroll)
                             .draggable(
                                 state = dragState,
@@ -3730,6 +3784,7 @@ internal fun GameDetailsSheet(
                     },
                 )
                 .graphicsLayer {
+                    translationY = if (fullScreen) 0f else dragOffset
                     if (cardTransitionOrigin != null) {
                         val transform = gameDetailsContainerTransform(
                             source = cardTransitionOrigin,
@@ -3740,18 +3795,22 @@ internal fun GameDetailsSheet(
                         scaleX = transform.scaleX
                         scaleY = transform.scaleY
                         translationX = transform.translationX
-                        translationY = transform.translationY
+                        translationY += transform.translationY
                         clip = true
                         shape = surfaceShape
                     }
                 }
-                .glassEdge(surfaceShape)
+                .then(if (glassFill == null) Modifier else Modifier
+                    .clip(surfaceShape)
+                    .background(glassFill))
                 .clickable(onClick = {}),
             shape = surfaceShape,
-            color = if (glassEnabled) MaterialTheme.colorScheme.surface else Panel,
-            tonalElevation = 8.dp,
+            color = if (glass) Color.Transparent else Panel,
+            tonalElevation = 0.dp,
         ) {
-            Column(Modifier.fillMaxSize()) {
+            val bottomInset = if (fullScreen) Modifier else
+                Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            Column(Modifier.fillMaxSize().then(bottomInset)) {
                 if (!fullScreen) {
                     Box(
                         Modifier
@@ -3792,6 +3851,7 @@ internal fun GameDetailsSheet(
                 } else {
                     GameDetailsScrollableContent(
                         game = game,
+                        glassFooter = glass,
                         actionsMenu = actionsMenu,
                         defaultVariantId = defaultVariantId,
                         onLaunch = requestLaunch,
@@ -4051,6 +4111,7 @@ private fun GameDetailsCompactInfoContent(
 @Composable
 private fun GameDetailsScrollableContent(
     game: GameInfo,
+    glassFooter: Boolean,
     actionsMenu: @Composable (Modifier) -> Unit,
     defaultVariantId: String?,
     onLaunch: (GameDetailsLaunchAction) -> Unit,
@@ -4068,8 +4129,8 @@ private fun GameDetailsScrollableContent(
     val gameImageHovered by gameImageInteraction.collectIsHoveredAsState()
     Column(Modifier.fillMaxSize()) {
         LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(bottom = 18.dp),
+            modifier = Modifier.weight(1f).padding(bottom = 10.dp),
+            contentPadding = PaddingValues(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
@@ -4151,14 +4212,18 @@ private fun GameDetailsScrollableContent(
                 }
             }
         }
-        Surface(color = PanelAlt, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Surface(
+            modifier = if (glassFooter) Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                .navigationCapsule(null) else Modifier,
+            color = if (glassFooter) Color.Transparent else Panel,
+        ) {
             // Play is the point of the screen, so it takes the width. Dismiss and the secondary
             // actions become fixed-size icons rather than equal-weight buttons that squeezed Play
             // down to a third of the bar whenever a TV was connected.
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = if (glassFooter) 8.dp else 14.dp, vertical = if (glassFooter) 6.dp else 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -4432,6 +4497,7 @@ private fun FavoriteIconButton(favorite: Boolean, onClick: () -> Unit, modifier:
         modifier = modifier
             .minimumInteractiveComponentSize()
             .size(size)
+            .glassEdge(CircleShape)
             .onFocusChanged { focused = it.isFocused }
             .semantics {
                 contentDescription = label
@@ -4443,7 +4509,7 @@ private fun FavoriteIconButton(favorite: Boolean, onClick: () -> Unit, modifier:
                 if (focused) Modifier.border(2.dp, accent, CircleShape) else Modifier
             ),
         shape = CircleShape,
-        color = Color.Black.copy(alpha = 0.35f),
+        color = Color.Black.copy(alpha = if (glassEnabled) 0.56f else 0.35f),
         tonalElevation = 0.dp,
         border = if (LocalAbsoluteCinemaEffects.current) BorderStroke(1.dp, accent) else null,
     ) {
@@ -4615,6 +4681,23 @@ internal fun OwnershipStatusRow(game: GameInfo, compact: Boolean) {
     val ownedStores = presentedOwnedStores(game, demoMode)
     val availableStores = (availableStoreLabels(game) + ownedStores).distinctBy(::normalizeGameStore)
     val shape = RoundedCornerShape(if (space) 4.dp else if (compact) 12.dp else 14.dp)
+    // Xbox library membership includes recent plays and local pins, not proof of purchase.
+    if (game.partnerCode == XBOX_PROVIDER_CODE) {
+        Surface(shape = shape, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)) {
+            Row(
+                Modifier.padding(horizontal = 10.dp, vertical = if (compact) 6.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ConnectorStoreIcon(launcherBadgeForStoreKey("XBOX"))
+                Text(
+                    if (gameOwned) stringResource(R.string.xbox_in_library) else xboxLoginProvider.displayName,
+                    color = TextPrimary, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        return
+    }
     if (ownedStores.isNotEmpty() && availableStores.size > 1) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             availableStores.forEach { store ->

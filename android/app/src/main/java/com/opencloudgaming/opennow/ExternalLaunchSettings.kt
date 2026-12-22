@@ -52,7 +52,8 @@ internal object ExternalLaunchSettings {
             else -> null
         }?.let { settings = settings.copy(codec = it); changed = true }
         when (hdr?.trim()?.lowercase()) {
-            "true", "1", "on" -> true
+            // A launcher may opt out for this session, never accept the warning for the user.
+            "true", "1", "on" -> base.hdrEnabled
             "false", "0", "off" -> false
             else -> null
         }?.let { settings = settings.copy(hdrEnabled = it); changed = true }

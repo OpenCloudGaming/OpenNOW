@@ -227,8 +227,8 @@ class StreamSettingsDeviceAdjustmentTest {
     }
 
     @Test
-    fun forcesEightBitWhenHdrIsEnabled() {
-        val adjusted = StreamSettings(codec = VideoCodec.H265, colorQuality = ColorQuality.TenBit420, hdrEnabled = true)
+    fun promotesEightBitToMain10WhenHdrIsEnabled() {
+        val adjusted = StreamSettings(codec = VideoCodec.H265, colorQuality = ColorQuality.EightBit420, hdrEnabled = true)
             .adjustedForDevice(
                 codecReport(
                     VideoCodec.H265,
@@ -240,8 +240,9 @@ class StreamSettingsDeviceAdjustmentTest {
             )
 
         assertEquals(VideoCodec.H265, adjusted.codec)
-        assertEquals(ColorQuality.EightBit420, adjusted.colorQuality)
-        assertFalse(adjusted.usesTenBitStreamProfile())
+        assertEquals(ColorQuality.TenBit420, adjusted.colorQuality)
+        assertTrue(adjusted.hdrEnabled)
+        assertTrue(adjusted.usesTenBitStreamProfile())
     }
 
     @Test
@@ -649,8 +650,8 @@ class StreamSettingsDeviceAdjustmentTest {
         assertEquals(60, adjusted.fps)
         assertEquals(75, adjusted.maxBitrateMbps)
         assertEquals(VideoCodec.H265, adjusted.codec)
-        assertEquals(ColorQuality.EightBit420, adjusted.colorQuality)
-        assertEquals(false, adjusted.hdrEnabled)
+        assertEquals(ColorQuality.TenBit420, adjusted.colorQuality)
+        assertEquals(true, adjusted.hdrEnabled)
         assertEquals(false, adjusted.streamSharpeningEnabled)
     }
 

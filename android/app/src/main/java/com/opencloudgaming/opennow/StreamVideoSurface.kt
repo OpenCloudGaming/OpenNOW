@@ -61,6 +61,8 @@ internal fun aspectFitStreamSurfaceSize(
         (frameHeight * scale).toInt().coerceIn(1, containerHeight)
 }
 
+internal enum class StreamVideoScale { Fit, Stretch, Crop }
+
 /** Owns separate surface producers so MediaCodec and EGL never connect to the same Surface. */
 class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirectSdr: Boolean = false) : FrameLayout(context), VideoSink {
     private val sdr = if (hdr) null else object : SurfaceViewRenderer(context) {
@@ -88,8 +90,8 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         private set
     private var events: RendererCommon.RendererEvents? = null
     @Volatile private var decodedSize: Pair<Int, Int>? = null
-    internal var stretchToFit = false
-        private set
+    private var videoScale = StreamVideoScale.Fit
+    internal val stretchToFit get() = videoScale == StreamVideoScale.Stretch
     private var hardwareScalerRequested = false
     private var firstFrame = true
     @Volatile private var recordingSink: VideoSink? = null
@@ -211,7 +213,9 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         val frame = decodedSize
         // Direct MediaCodec uses SCALE_TO_FIT. Size the actual output plane so OEM
         // compositors do not have to honor a separate View transform for stretch.
-        val (videoWidth, videoHeight) = if (stretchToFit) {
+        // Crop also uses the full viewport, but lets WebRTC use the viewport aspect
+        // in onLayout so it center-crops the texture instead of stretching it.
+        val (videoWidth, videoHeight) = if (videoScale != StreamVideoScale.Fit) {
             width to height
         } else {
             aspectFitStreamSurfaceSize(frame?.first ?: 0, frame?.second ?: 0, width, height)
@@ -234,9 +238,13 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     fun setScalingType(type: RendererCommon.ScalingType) { sdr?.setScalingType(type) }
 
     fun updateStretchToFit(enabled: Boolean) {
-        if (stretchToFit == enabled) return
-        stretchToFit = enabled
-        if (hardwareScalerRequested) sdr?.setEnableHardwareScaler(!enabled)
+        updateVideoScale(if (enabled) StreamVideoScale.Stretch else StreamVideoScale.Fit)
+    }
+
+    internal fun updateVideoScale(scale: StreamVideoScale) {
+        if (videoScale == scale) return
+        videoScale = scale
+        if (hardwareScalerRequested) sdr?.setEnableHardwareScaler(!stretchToFit)
         sdr?.requestLayout()
         requestLayout()
     }

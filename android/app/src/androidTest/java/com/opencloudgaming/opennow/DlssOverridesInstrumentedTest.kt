@@ -36,6 +36,7 @@ class DlssOverridesInstrumentedTest {
     fun customControlsRespectEntitlementsAndResetToGameDefaults() {
         val overrides = mutableStateOf(DlssOverrides().withSuperResolutionMode(DlssSuperResolutionMode.Custom))
         val subscription = SubscriptionInfo(
+            membershipTier = "ULTIMATE",
             dlssOverrideEntitlements = DlssOverrideEntitlements(
                 superResolution = true,
                 frameGeneration = false,
@@ -46,7 +47,7 @@ class DlssOverridesInstrumentedTest {
         compose.setContent {
             MaterialTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    DlssOverrideSettings(overrides.value, subscription, signedIn = true) { change ->
+                    DlssOverrideSettings(overrides.value, subscription, fallbackMembershipTier = "ULTIMATE") { change ->
                         overrides.value = change(overrides.value).normalized()
                     }
                 }

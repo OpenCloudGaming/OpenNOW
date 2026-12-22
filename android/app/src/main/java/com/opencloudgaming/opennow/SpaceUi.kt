@@ -9,9 +9,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,7 +26,6 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -45,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -121,6 +119,7 @@ internal fun SpaceUiScreen(
     queueContent: @Composable (compact: Boolean) -> Unit = {},
     onOpenLocalApps: () -> Unit = { onNavigate(AppPage.Settings) },
     onSpaceUiChange: (Boolean) -> Unit = {},
+    onSwitchAccount: (SavedAccount) -> Unit = {},
     safeAreaPadding: Dp = 0.dp,
 ) {
     val games = when (state.page) {
@@ -142,15 +141,29 @@ internal fun SpaceUiScreen(
     val game = games.getOrNull(selectedIndex)
     var searchOpen by rememberSaveable(state.page) { mutableStateOf(false) }
     val query = if (state.page == AppPage.Library) state.librarySearch else state.catalogSearch
-    val listState = rememberLazyListState()
+    val library = state.page == AppPage.Library
+    val portraitLayout = LocalConfiguration.current.screenWidthDp < LocalConfiguration.current.screenHeightDp
+    val portraitLibrary = library && portraitLayout
+    val storeRail = rememberLazyListState()
+    val libraryRail = rememberLazyListState()
+    val listState = if (library) libraryRail else storeRail
     val discoveryScroll = rememberScrollState()
-    var discoverCatalog by rememberSaveable { mutableStateOf(false) }
-    BackHandler(enabled = inputEnabled && state.page == AppPage.Home && discoverCatalog) { discoverCatalog = false }
-    LaunchedEffect(discoverCatalog) { if (!discoverCatalog) discoveryScroll.scrollTo(0) }
+    var storeExpanded by rememberSaveable { mutableStateOf(false) }
+    var libraryExpanded by rememberSaveable { mutableStateOf(false) }
+    val expanded = when (state.page) {
+        AppPage.Home -> storeExpanded
+        AppPage.Library -> libraryExpanded && !portraitLayout
+        else -> false
+    }
+    fun setExpanded(value: Boolean) {
+        if (library) libraryExpanded = value else storeExpanded = value
+    }
+    val gridVisible = portraitLibrary || expanded
+    BackHandler(enabled = inputEnabled && expanded) { setExpanded(false) }
+    LaunchedEffect(state.page, expanded) { if (!expanded) discoveryScroll.scrollTo(0) }
     val storeGridState = rememberLazyGridState()
     val libraryGridState = rememberLazyGridState()
     val gridState = if (state.page == AppPage.Library) libraryGridState else storeGridState
-    val portraitLayout = LocalConfiguration.current.screenWidthDp < LocalConfiguration.current.screenHeightDp
     val profileRequester = remember { FocusRequester() }
     val selectedRequester = remember { FocusRequester() }
     val navigationRequester = remember { FocusRequester() }
@@ -159,8 +172,8 @@ internal fun SpaceUiScreen(
     val reduceMotion = LocalReduceForegroundMotion.current
     val context = LocalContext.current
     var backdropUrl by remember { mutableStateOf(game?.let { gameTvBannerImageUrl(context, it) }) }
-    LaunchedEffect(game?.id, reduceMotion, discoverCatalog) {
-        if (discoverCatalog && state.page == AppPage.Home) { backdropUrl = null; return@LaunchedEffect }
+    LaunchedEffect(game?.id, reduceMotion, expanded) {
+        if (expanded) { backdropUrl = null; return@LaunchedEffect }
         // Let fast D-pad traversal settle before starting another full-width artwork request.
         if (!reduceMotion) delay(100)
         backdropUrl = game?.let { gameTvBannerImageUrl(context, it) }
@@ -176,17 +189,17 @@ internal fun SpaceUiScreen(
     }
     val adsAccess = catalogAdAccess.takeIf { showCatalogAds }
     val ads = rememberCatalogNativeAds(
-        adsAccess.takeIf { state.page == AppPage.Library || discoverCatalog }, games.size, gridState,
+        adsAccess.takeIf { gridVisible }, games.size, gridState,
     )
     val adInterval by rememberUpdatedState(ads?.interval)
     val hasLibraryTopAdSlot by rememberUpdatedState(state.page == AppPage.Library && adsAccess?.canShowTopAd(AppPage.Library) == true)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(state.page, games.isNotEmpty(), inputEnabled, windowFocused, portraitLayout, keyboardNavigation, discoverCatalog) {
+    LaunchedEffect(state.page, games.isNotEmpty(), inputEnabled, windowFocused, portraitLayout, keyboardNavigation, expanded) {
         if (inputEnabled && windowFocused && (!portraitLayout || keyboardNavigation)) {
-            if (searchVisible && state.page != AppPage.Settings && !(discoverCatalog && state.page == AppPage.Home)) {
+            if (searchVisible && state.page != AppPage.Settings && !expanded) {
                 requestFocusWithRetry(searchRequester, initialDelayMs = 0L)
             } else if (games.isNotEmpty() && state.page != AppPage.Settings) {
-                if (state.page == AppPage.Library || discoverCatalog) {
+                if (gridVisible) {
                     val keepLibraryStart = state.page == AppPage.Library && selectedIndex == 0 && !gridState.canScrollBackward
                     if (keepLibraryStart) gridState.scrollToItem(0)
                     if (!keepLibraryStart || gridState.layoutInfo.visibleItemsInfo.none { it.key == game?.id }) {
@@ -211,21 +224,23 @@ internal fun SpaceUiScreen(
         }
     }
     val fastNavigation = rememberSpaceFastNavigation(listState, game?.id,
-        enabled = inputEnabled && state.page == AppPage.Home && !discoverCatalog && !reduceMotion)
-    val catalogScrolling by remember(state.page, discoverCatalog, gridState, listState, discoveryScroll) {
+        enabled = inputEnabled && state.page != AppPage.Settings && !gridVisible && !reduceMotion)
+    val catalogScrolling by remember(state.page, gridVisible, gridState, listState, discoveryScroll) {
         derivedStateOf {
             when (state.page) {
-                AppPage.Home -> if (discoverCatalog) gridState.isScrollInProgress
+                AppPage.Home, AppPage.Library -> if (gridVisible) gridState.isScrollInProgress
                     else listState.isScrollInProgress || discoveryScroll.isScrollInProgress
-                AppPage.Library -> gridState.isScrollInProgress
                 else -> false
             }
         }
     }
     CompositionLocalProvider(LocalSpaceFastNavigation provides fastNavigation) {
     CatalogImageLoadingAnimationProvider(tvProfile = state.androidTvProfile, catalogScrolling = catalogScrolling) {
+    Box(Modifier.fillMaxSize().testTag("space-ui")) {
+    // Only interactive content needs the cutout inset. Let the backdrop fill both edges.
+    SpaceSceneBackdrop(backdropUrl.takeUnless { portraitLayout || state.page == AppPage.Settings })
     BoxWithConstraints(
-        Modifier.fillMaxSize().testTag("space-ui").spaceSafeViewport()
+        Modifier.fillMaxSize().spaceSafeContent()
             .onPreviewKeyEvent { event ->
                 if (!inputEnabled || event.key !in listOf(Key.ButtonL1, Key.ButtonR1)) false
                 else {
@@ -238,12 +253,18 @@ internal fun SpaceUiScreen(
             },
     ) {
         val compact = maxHeight < 560.dp
-        val portrait = maxWidth < maxHeight
-        val portraitRail = shouldUseSpacePortraitArtwork(state.androidTvProfile, LocalConfiguration.current.smallestScreenWidthDp)
+        val portrait = portraitLayout
+        val largeDevice = shouldUseSpacePortraitArtwork(state.androidTvProfile, LocalConfiguration.current.smallestScreenWidthDp)
+        val landscapePhone = !portrait && !largeDevice
+        val portraitRail = landscapePhone || largeDevice
         val iconNavigation = maxWidth < 600.dp && !portrait
         val compactQueue = portrait || maxWidth < 700.dp
-        val inset = if (compact) 22.dp else if (portrait) 20.dp else 36.dp
-        SpaceSceneBackdrop(backdropUrl.takeUnless { portrait || state.page == AppPage.Settings })
+        val inset = when {
+            iconNavigation -> ((maxWidth - 344.dp) / 2).coerceIn(4.dp, 22.dp)
+            compact -> 22.dp
+            portrait -> 20.dp
+            else -> 36.dp
+        }
         Column(Modifier.fillMaxSize().padding(safeAreaPadding).testTag("space-scene-content")
             .padding(horizontal = inset, vertical = if (compact) 10.dp else 20.dp)) {
             Row(Modifier.fillMaxWidth().focusGroup().testTag("space-top-rail"), verticalAlignment = Alignment.CenterVertically,
@@ -251,7 +272,7 @@ internal fun SpaceUiScreen(
                 TopBarProfileMenu(
                     state = state, focusRequester = profileRequester, nextFocusRequester = navigationRequester,
                     onOpenSettings = { onNavigate(AppPage.Settings) }, onOpenLocalApps = onOpenLocalApps,
-                    onSpaceUiChange = onSpaceUiChange,
+                    onSpaceUiChange = onSpaceUiChange, spacePresentation = true, onSwitchAccount = onSwitchAccount,
                 )
                 if (portrait) Spacer(Modifier.weight(1f))
                 else SpaceNavigationTabs(state.page, pages, false, navigationRequester, onNavigate, Modifier.weight(1f), settingsEntryRequester,
@@ -275,7 +296,7 @@ internal fun SpaceUiScreen(
                 Box(Modifier.weight(1f).spaceArrival(state.page).padding(top = 12.dp).clip(RoundedCornerShape(24.dp)).background(SpaceInk.copy(alpha = .85f))) {
                     CompositionLocalProvider(LocalSpaceSettingsEntry provides settingsEntryRequester) { settingsContent() }
                 }
-            } else if (portrait && state.page == AppPage.Library) {
+            } else if (portraitLibrary) {
                 if (searchVisible) {
                     NativeSearchField(query, onSearchChange, stringResource(R.string.nav_search),
                         searching = state.loadingGames, focusRequester = searchRequester, gamepadImeMode = family != null,
@@ -288,27 +309,14 @@ internal fun SpaceUiScreen(
                     }, onSelectGame = onSelectGame, onRefresh = onRefresh,
                     catalogControls = catalogControls, libraryContent = libraryContent,
                     onResumeSession = onResumeSession, ads = ads, catalogAdAccess = adsAccess)
-            } else if (state.page == AppPage.Library) {
-                if (searchVisible) {
-                    NativeSearchField(query, onSearchChange, stringResource(R.string.nav_search),
-                        focusRequester = searchRequester, gamepadImeMode = true,
-                        modifier = Modifier.padding(top = 10.dp).fillMaxWidth())
-                }
-                Box(Modifier.weight(1f).spaceArrival(state.page)) {
-                    SpaceLibraryBody(state, games, game, gridState, selectedRequester,
-                        compact = compact, portrait = portrait,
-                        onFocused = { librarySelectedId = it }, onSelectGame = onSelectGame,
-                        onRefresh = onRefresh, catalogControls = catalogControls, libraryContent = libraryContent,
-                        ads = ads, catalogAdAccess = adsAccess)
-                }
-            } else if (discoverCatalog) {
+            } else if (expanded) {
                 if (searchVisible) NativeSearchField(query, onSearchChange, stringResource(R.string.nav_search),
                     searching = state.loadingGames, focusRequester = searchRequester, gamepadImeMode = family != null,
                     modifier = Modifier.padding(top = 10.dp).fillMaxWidth())
-                SpaceDiscoverCatalog(games, game?.id, storeGridState, selectedRequester, compact, state.settings.showPremiumMarker,
-                    Modifier.weight(1f), onFocused = { storeSelectedId = it }, onSelectGame = onSelectGame,
-                    onBack = { discoverCatalog = false }, catalogControls = catalogControls,
-                    ads = ads)
+                SpaceGameCatalog(games, game?.id, gridState, selectedRequester, compact, state.settings.showPremiumMarker,
+                    Modifier.weight(1f), onFocused = { if (library) librarySelectedId = it else storeSelectedId = it }, onSelectGame = onSelectGame,
+                    onBack = { setExpanded(false) }, catalogControls = catalogControls,
+                    ads = ads, library = library, catalogAdAccess = adsAccess)
             } else {
                 if (searchVisible) {
                     NativeSearchField(query = query, onQueryChange = onSearchChange,
@@ -321,16 +329,31 @@ internal fun SpaceUiScreen(
                         overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()
-                    .expandSpaceCatalogOnSwipe(inputEnabled && games.isNotEmpty()) { discoverCatalog = true }) {
+                    .expandSpaceCatalogOnSwipe(inputEnabled && games.isNotEmpty() && (!library || !discoveryScroll.canScrollForward)) { setExpanded(true) }) {
+                    var headerPixels by remember { mutableIntStateOf(0) }
+                    val availableHeight = maxHeight - with(LocalDensity.current) { if (library) headerPixels.toDp() else 0.dp }
                     // Budget the full rail, its focus gutters and a touch-sized catalog action first.
-                    val railArtworkSize = if (portraitRail) (maxHeight * .32f).coerceIn(86.dp, 164.dp)
-                        else if (compact) (maxHeight * .30f).coerceIn(72.dp, 98.dp) else 134.dp
-                    val heroHeight = (maxHeight - railArtworkSize - 116.dp).coerceAtLeast(if (compact) 68.dp else 150.dp)
-                    val showHero = maxHeight >= 260.dp
-                    val showHeroDescription = maxHeight >= 340.dp
+                    val showHero = availableHeight >= if (landscapePhone) 336.dp else 260.dp
+                    val showHeroDescription = availableHeight >= if (landscapePhone) 440.dp else 340.dp
+                    val railArtworkSize = if (landscapePhone) {
+                        val reserved = when {
+                            showHeroDescription -> 264.dp
+                            showHero -> 200.dp
+                            else -> 116.dp
+                        }
+                        (availableHeight - reserved).coerceIn(72.dp, 164.dp)
+                    } else if (portraitRail) (availableHeight * .32f).coerceIn(86.dp, 164.dp)
+                        else if (compact) (availableHeight * .30f).coerceIn(72.dp, 98.dp) else 134.dp
+                    val heroHeight = (availableHeight - railArtworkSize - 116.dp).coerceAtLeast(if (compact) 68.dp else 150.dp)
                     val showCatalogPosition = maxWidth >= 480.dp
-                    Column(Modifier.fillMaxSize().testTag("space-discover-scroll")
-                        .spaceArrival("discover-rail").verticalScroll(discoveryScroll).padding(bottom = 16.dp)) {
+                    Column(Modifier.fillMaxSize().testTag(if (library) "space-library-scroll" else "space-discover-scroll")
+                        .spaceArrival(state.page).verticalScroll(discoveryScroll).padding(bottom = 16.dp)) {
+                        if (library) {
+                            Column(Modifier.fillMaxWidth().onSizeChanged { headerPixels = it.height }) {
+                                libraryContent()
+                                CatalogTopAdRow(adsAccess, AppPage.Library)
+                            }
+                        }
                         Column(Modifier.heightIn(min = if (showHero || games.isEmpty()) heroHeight else 0.dp)
                             .padding(top = if (!showHero) 0.dp else if (compact) 14.dp else if (portrait) 20.dp else 32.dp)) {
                             if (state.activeSession != null) SpaceControl(stringResource(R.string.action_resume), onClick = onResumeSession)
@@ -347,12 +370,12 @@ internal fun SpaceUiScreen(
                                 if (games.isNotEmpty()) {
                                     val browseLabel = stringResource(R.string.space_ui_browse_all)
                                     SpaceControl(browseLabel, modifier = Modifier.testTag("space-browse-all"), minHeight = 48.dp,
-                                        enabled = inputEnabled, onClick = { discoverCatalog = true }) {
+                                        enabled = inputEnabled, onClick = { setExpanded(true) }) {
                                         Icon(Icons.Outlined.GridView, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(8.dp))
                                         Text(browseLabel, fontSize = 13.sp)
                                     }
-                                } else Text(stringResource(R.string.nav_store), color = SpaceMuted, fontSize = 11.sp, letterSpacing = 2.sp)
+                                } else Text(stringResource(if (library) R.string.nav_library else R.string.nav_store), color = SpaceMuted, fontSize = 11.sp, letterSpacing = 2.sp)
                                 Spacer(Modifier.weight(1f))
                                 if (showCatalogPosition) Text("${if (game == null) 0 else selectedIndex + 1} / ${games.size}", color = SpaceMuted, fontSize = 11.sp)
                                 Spacer(Modifier.width(12.dp))
@@ -362,7 +385,7 @@ internal fun SpaceUiScreen(
                             LazyRow(state = listState, modifier = Modifier.fillMaxWidth().focusGroup().testTag("space-game-rail")
                                 .onPreviewKeyEvent { event ->
                                     if (inputEnabled && event.key == Key.DirectionDown) {
-                                        if (event.type == KeyEventType.KeyDown) discoverCatalog = true
+                                        if (event.type == KeyEventType.KeyDown) setExpanded(true)
                                         true
                                     } else false
                                 },
@@ -388,12 +411,13 @@ internal fun SpaceUiScreen(
     }
     }
     }
+    }
 }
 
 @Composable
 private fun SpaceNavigationTabs(page: AppPage, pages: List<AppPage>, portrait: Boolean, requester: FocusRequester,
     onNavigate: (AppPage) -> Unit, modifier: Modifier = Modifier, settingsEntryRequester: FocusRequester, iconsOnly: Boolean = false) {
-    Row(modifier.then(if (portrait) Modifier else Modifier.horizontalScroll(rememberScrollState())),
+    Row(modifier.then(if (portrait) Modifier else Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)),
         horizontalArrangement = Arrangement.spacedBy(if (portrait || iconsOnly) 4.dp else 14.dp)) {
         pages.forEach { destination ->
             SpaceControl(stringResource(when (destination) {
@@ -443,74 +467,6 @@ private fun SpaceDiscoveryHero(game: GameInfo, compact: Boolean, portrait: Boole
 }
 
 @Composable
-private fun SpaceLibraryBody(
-    state: OpenNowUiState,
-    games: List<GameInfo>,
-    selectedGame: GameInfo?,
-    gridState: LazyGridState,
-    selectedRequester: FocusRequester,
-    compact: Boolean,
-    portrait: Boolean,
-    onFocused: (String) -> Unit,
-    onSelectGame: (GameInfo) -> Unit,
-    onRefresh: () -> Unit,
-    catalogControls: @Composable () -> Unit,
-    libraryContent: @Composable () -> Unit,
-    ads: CatalogAdSlots?,
-    catalogAdAccess: CatalogAdAccess?,
-) {
-    val reduceMotion = LocalReduceForegroundMotion.current
-    val overview: @Composable () -> Unit = {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(end = if (portrait) 0.dp else 24.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 20.dp)) {
-            Text(stringResource(R.string.space_ui_collection), color = SpaceIce, fontSize = 11.sp, letterSpacing = 3.sp)
-            Text(selectedGame?.title ?: stringResource(R.string.nav_library), color = SpaceWhite,
-                fontWeight = FontWeight.Light, fontSize = if (portrait || compact) 26.sp else 40.sp,
-                lineHeight = if (portrait || compact) 32.sp else 46.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (!portrait && !compact) selectedGame?.let(::gameDescriptionForDetails)?.let { description ->
-                Text(description, color = SpaceMuted, fontSize = 14.sp, lineHeight = 23.sp,
-                    maxLines = 4, overflow = TextOverflow.Ellipsis)
-            }
-            libraryContent()
-        }
-    }
-    val collection: @Composable () -> Unit = {
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.library_count, games.size), color = SpaceMuted, fontSize = 12.sp)
-                Spacer(Modifier.weight(1f))
-                catalogControls()
-            }
-            state.error?.let { Text(it, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            if (games.isEmpty()) {
-                CatalogTopAdRow(catalogAdAccess, AppPage.Library)
-                Text(stringResource(R.string.no_games_loaded), color = SpaceWhite, fontSize = 20.sp)
-                Text(stringResource(R.string.space_ui_empty), color = SpaceMuted, fontSize = 13.sp)
-                SpaceControl(stringResource(R.string.space_ui_refresh), onClick = onRefresh)
-            } else LazyVerticalGrid(columns = GridCells.Fixed(4), state = gridState,
-                contentPadding = PaddingValues(6.dp), verticalArrangement = Arrangement.spacedBy(0.dp),
-                horizontalArrangement = Arrangement.spacedBy(0.dp), modifier = Modifier.weight(1f).testTag("space-library-grid")) {
-                catalogTopAdItem(catalogAdAccess, AppPage.Library)
-                catalogGameItems(games, ads, "space-library-game") { game ->
-                    SpaceGameTile(game, selectedGame?.id == game.id, compact, reduceMotion,
-                        showPremiumMarker = state.settings.showPremiumMarker,
-                        modifier = Modifier.fillMaxWidth().then(
-                            if (selectedGame?.id == game.id) Modifier.focusRequester(selectedRequester) else Modifier),
-                        onFocused = { onFocused(game.id) }, onClick = { onSelectGame(game) }, fillWidth = true)
-                }
-            }
-        }
-    }
-    if (portrait) Column(Modifier.fillMaxSize().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        overview()
-        Box(Modifier.weight(1f)) { collection() }
-    } else Row(Modifier.fillMaxSize().padding(top = if (compact) 16.dp else 40.dp)) {
-        Box(Modifier.weight(.34f)) { overview() }
-        Box(Modifier.weight(.66f)) { collection() }
-    }
-}
-
-@Composable
 internal fun SpaceGameTile(game: GameInfo, selected: Boolean, compact: Boolean, reduceMotion: Boolean,
     showPremiumMarker: Boolean, modifier: Modifier, onFocused: () -> Unit, onClick: () -> Unit,
     portraitArtwork: Boolean = false, fillWidth: Boolean = false,
@@ -523,6 +479,7 @@ internal fun SpaceGameTile(game: GameInfo, selected: Boolean, compact: Boolean, 
     LaunchedEffect(interaction.hovered) { if (interaction.hovered) latestOnFocused() }
     val shape = RoundedCornerShape(14.dp)
     val verticalArtwork = portraitArtwork || artworkAspectRatio < 1f
+    val smallCover = verticalArtwork && !portraitArtwork && artworkSize < 136.dp
     val focusManager = LocalFocusManager.current
     // The focus target includes the frame's gutter, so scroll-to-focus cannot crop its glow at a list edge.
     Box(modifier.onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocused() }
@@ -547,11 +504,13 @@ internal fun SpaceGameTile(game: GameInfo, selected: Boolean, compact: Boolean, 
                 UrlImage(catalogCardImageUrl(game, tvProfile = !verticalArtwork, requestWidth = if (verticalArtwork) 512 else 272), Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, SpaceInk.copy(alpha = .92f)))))
                 Box(Modifier.fillMaxSize().spaceTileHighlight(interaction.emphasis))
-                Text(game.title, color = SpaceWhite, fontSize = if (verticalArtwork) 14.sp else if (compact) 10.sp else 12.sp,
-                    lineHeight = if (verticalArtwork) 19.sp else 15.sp, fontWeight = FontWeight.Medium,
-                    maxLines = if (compact && artworkSize < 80.dp && !verticalArtwork) 1 else 2, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.BottomStart).padding(if (compact && artworkSize < 80.dp && !verticalArtwork) 8.dp else 10.dp))
-                if (premiumMarker) PremiumMembershipMarker(Modifier.align(Alignment.TopEnd).padding(6.dp))
+                Text(game.title, color = SpaceWhite, fontSize = if (smallCover) 10.sp else if (verticalArtwork) 14.sp else if (compact) 10.sp else 12.sp,
+                    lineHeight = if (verticalArtwork && !smallCover) 19.sp else 15.sp, fontWeight = FontWeight.Medium,
+                    maxLines = if (!portraitArtwork && compact && artworkSize < 100.dp) 1 else 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(if (smallCover) 6.dp else if (compact && artworkSize < 80.dp && !verticalArtwork) 8.dp else 10.dp))
+                if (premiumMarker) PremiumMembershipMarker(
+                    Modifier.align(Alignment.TopEnd).padding(6.dp), compact = true, iconOnly = smallCover,
+                )
             }
         }
     }

@@ -118,8 +118,12 @@ class SpaceUiPolishInstrumentedTest {
         showDiscovery {}
         compose.onNodeWithTag("space-browse-all").assertIsDisplayed()
         val artwork = compose.onNodeWithTag("space-game-art-1", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertEquals("Landscape phones keep square discovery cards", 1f,
+        assertEquals("Landscape phones use portrait covers", 628f / 888f,
             (artwork.right - artwork.left).value / (artwork.bottom - artwork.top).value, .02f)
+        val tile = compose.onNodeWithTag("space-game-1").getUnclippedBoundsInRoot()
+        val browse = compose.onNodeWithTag("space-browse-all").getUnclippedBoundsInRoot()
+        val scene = compose.onNodeWithTag("space-scene-content").getUnclippedBoundsInRoot()
+        assertTrue("Cover and focus gutter fit below Browse", tile.top >= browse.bottom && tile.bottom <= scene.bottom)
         capture("space-ui-polish-landscape")
     }
 
@@ -203,7 +207,7 @@ class SpaceUiPolishInstrumentedTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val art = "android.resource://${context.packageName}/${R.drawable.catalog_colorful_abstract_background}"
         val games = listOf(
-            GameInfo(id = "1", title = "Beyond the horizon", imageUrl = art, tvBannerUrl = art,
+            GameInfo(id = "1", title = "Beyond the horizon", membershipTierLabel = "PREMIUM", imageUrl = art, tvBannerUrl = art,
                 publisherName = "Horizon Studio", description = "Find your next adventure in a world beyond the horizon."),
             GameInfo(id = "2", title = "Nightfall", imageUrl = art, tvBannerUrl = art),
         )

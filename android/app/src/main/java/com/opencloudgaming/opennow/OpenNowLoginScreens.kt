@@ -554,6 +554,7 @@ internal fun DeviceLoginPanel(
     qrMaxSize: androidx.compose.ui.unit.Dp = 360.dp,
     preferLandscapeLayout: Boolean = false,
     focusCancelOnPrompt: Boolean = true,
+    autoOpen: Boolean = false,
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -568,7 +569,26 @@ internal fun DeviceLoginPanel(
         prompt.verificationUriComplete ?: prompt.verificationUri
     }
     val qrContent = launchUrl
-    var urlActionMessage by remember(launchUrl) { mutableStateOf<String?>(null) }
+    var urlActionMessage by remember(prompt) { mutableStateOf<String?>(null) }
+    fun openSignIn() {
+        if (prompt.copyCodeOnOpen && autoOpen) {
+            val copied = context.copySignInCode(prompt.userCode)
+            val message = context.getString(
+                if (copied) R.string.xbox_code_copied else R.string.xbox_code_manual,
+            )
+            urlActionMessage = message
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            openExternalUrl(context, launchUrl)
+        } else if (openExternalUrl(context, launchUrl)) {
+            urlActionMessage = "Opening sign-in URL"
+        } else {
+            clipboardManager.setText(AnnotatedString(launchUrl))
+            urlActionMessage = "URL copied"
+        }
+    }
+    LaunchedEffect(prompt, autoOpen) {
+        if (autoOpen) openSignIn()
+    }
     val qrCode = remember(qrContent, prompt.verificationUri) {
         QrCode.encodeText(qrContent) ?: QrCode.encodeText(prompt.verificationUri)
     }
@@ -603,12 +623,10 @@ internal fun DeviceLoginPanel(
                     phase = phase,
                     remainingSeconds = remainingSeconds,
                     urlActionMessage = urlActionMessage,
-                    onUrlActionMessage = { urlActionMessage = it },
+                    onOpenSignIn = ::openSignIn,
                     onCancel = onCancel,
                     focusRequester = initialFocusRequester,
                     focusCancel = focusCancelOnPrompt,
-                    context = context,
-                    clipboardManager = clipboardManager,
                     modifier = Modifier.weight(1.1f),
                     showTitle = true,
                 )
@@ -627,12 +645,10 @@ internal fun DeviceLoginPanel(
                     phase = phase,
                     remainingSeconds = remainingSeconds,
                     urlActionMessage = urlActionMessage,
-                    onUrlActionMessage = { urlActionMessage = it },
+                    onOpenSignIn = ::openSignIn,
                     onCancel = onCancel,
                     focusRequester = initialFocusRequester,
                     focusCancel = focusCancelOnPrompt,
-                    context = context,
-                    clipboardManager = clipboardManager,
                     showTitle = false,
                 )
             }
@@ -668,12 +684,10 @@ private fun DeviceLoginControls(
     phase: String,
     remainingSeconds: Int,
     urlActionMessage: String?,
-    onUrlActionMessage: (String) -> Unit,
+    onOpenSignIn: () -> Unit,
     onCancel: () -> Unit,
     focusRequester: FocusRequester,
     focusCancel: Boolean,
-    context: android.content.Context,
-    clipboardManager: androidx.compose.ui.platform.ClipboardManager,
     modifier: Modifier = Modifier,
     showTitle: Boolean = true,
 ) {
@@ -686,15 +700,7 @@ private fun DeviceLoginControls(
             Text(stringResource(R.string.login_tv_title), color = TextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
         TextButton(
-            onClick = {
-                val opened = openExternalUrl(context, launchUrl)
-                if (opened) {
-                    onUrlActionMessage("Opening sign-in URL")
-                } else {
-                    clipboardManager.setText(AnnotatedString(launchUrl))
-                    onUrlActionMessage("URL copied")
-                }
-            },
+            onClick = onOpenSignIn,
             modifier = if (focusCancel) Modifier else Modifier.focusRequester(focusRequester),
         ) {
             Text(

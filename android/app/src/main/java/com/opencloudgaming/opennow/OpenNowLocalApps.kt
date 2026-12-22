@@ -477,8 +477,8 @@ private fun AddLocalAppTile(
                     )
                     .onFocusChanged { focused = it.isFocused }
                     .focusMoveHaptics()
-                    .clip(shape)
-                    .background(PanelAlt.copy(alpha = 0.86f))
+                    .then(if (glassEnabled) Modifier.glassSurface(shape) else
+                        Modifier.clip(shape).background(PanelAlt.copy(alpha = 0.86f)))
                     .semantics { role = Role.Button }
                     .clickable(onClick = activate)
                     .onPreviewKeyEvent { event ->
@@ -537,8 +537,8 @@ private fun LocalAppTile(
                     )
                     .onFocusChanged { focused = it.isFocused }
                     .focusMoveHaptics()
-                    .clip(shape)
-                    .background(PanelAlt.copy(alpha = 0.72f))
+                    .then(if (glassEnabled) Modifier.glassSurface(shape) else
+                        Modifier.clip(shape).background(PanelAlt.copy(alpha = 0.72f)))
                     .semantics { role = Role.Button }
                     // Long-press removes, matching how a launcher un-pins an icon, and keeps the
                     // tile free of a delete affordance that would crowd an icon this size.

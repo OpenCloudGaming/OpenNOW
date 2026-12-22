@@ -49,12 +49,12 @@ internal class XboxInput(openMenu: () -> Unit) : TouchOverlayInput {
     override fun setVirtualLeftStickFromSource(sourceId: String, x: Float, y: Float) {
         val position = stick.update(sourceId, x, y)
         frame = frame.copy(leftThumbX = position.x, leftThumbY = position.y)
-        pad.setVirtualState(frame)
+        pad.setVirtualState(frame, immediate = false)
     }
 
     override fun setVirtualRightStick(x: Float, y: Float) {
         frame = frame.copy(rightThumbX = x, rightThumbY = y)
-        pad.setVirtualState(frame)
+        pad.setVirtualState(frame, immediate = false)
     }
 
     // Xbox's gamepad channel has no keyboard or mouse reports.

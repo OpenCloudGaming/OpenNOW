@@ -1,5 +1,14 @@
 package com.opencloudgaming.opennow
 
+internal val LoginProvider.supportsRegionSelection: Boolean
+    get() = code.equals("NVIDIA", ignoreCase = true)
+
+// Region preferences are shared across accounts. Alliance providers own their routing.
+internal fun LoginProvider.streamingBaseForLaunch(configuredRegion: String, overrideUrl: String? = null): String {
+    if (!supportsRegionSelection) return streamingServiceUrl
+    return overrideUrl?.takeIf { it.isNotBlank() } ?: configuredRegion.trim().ifBlank { streamingServiceUrl }
+}
+
 internal data class GfnLaunchRoute(
     val baseUrl: String,
     val storageRegion: String? = null,

@@ -28,11 +28,11 @@ class GameDetailsActionsInstrumentedTest {
     private var removeEnabled by mutableStateOf(true)
     private var removals = 0
 
-    private fun showDetails(allowHomeShortcut: Boolean = false) {
+    private fun showDetails(allowHomeShortcut: Boolean = false, title: GameInfo = game) {
         compose.setContent {
             OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
                 GameDetailsSheet(
-                    game = game,
+                    game = title,
                     favorite = favorite,
                     defaultVariantId = null,
                     fullScreen = false,
@@ -58,6 +58,16 @@ class GameDetailsActionsInstrumentedTest {
     private fun openMenu() {
         compose.onNodeWithContentDescription(compose.activity.getString(R.string.game_more_actions))
             .assertIsDisplayed().performClick()
+    }
+
+    @Test fun arabicPremiumTierShowsMembershipWarningAndUpgradeButton() {
+        showDetails(title = game.copy(
+            membershipTierLabel = "مميز",
+            playabilityState = "UNPLAYABLE_DUE_TO_UPGRADE",
+        ))
+        text(R.string.catalog_membership_upgrade_required).assertIsDisplayed()
+        text(R.string.catalog_upgrade_to_play).assertIsDisplayed()
+        text(R.string.action_play).assertDoesNotExist()
     }
 
     @Test fun bookmarkTogglesAndDeleteRequiresConfirmation() {

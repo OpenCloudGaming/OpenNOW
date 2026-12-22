@@ -11,6 +11,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
@@ -65,6 +68,28 @@ class BugReportReplyInstrumentedTest {
         } finally {
             notifier.removed(id)
         }
+    }
+
+    @Test fun replyRequiresVisibleConsentEvenForLogsOnly() {
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    BugReportThreadsSettings(
+                        state = AndroidBugReportThreadsState(reports = listOf(report.copy(status = "open")), requestedReportId = id),
+                        onReplyOpened = {}, onRefresh = {}, onNewReport = {}, onComment = { _, _, _, _ -> },
+                        onClose = {}, onDelete = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(context.getString(R.string.bug_report_reply_include_logs)).performScrollTo().performClick()
+        val send = compose.onNodeWithText(context.getString(R.string.bug_report_inbox_send))
+        send.performScrollTo().assertIsNotEnabled()
+        val terms = compose.onNodeWithText(context.getString(R.string.bug_report_terms_consent))
+        terms.performScrollTo().assertIsDisplayed().performClick()
+        send.performScrollTo().assertIsEnabled()
+        terms.performScrollTo().performClick()
+        send.assertIsNotEnabled()
     }
 
     @Test fun notificationOpensPrivateConversationEvenWhenReportsArriveLater() {

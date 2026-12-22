@@ -26,6 +26,15 @@ internal fun queueLaunchStatus(
     state: OpenNowUiState,
     queuePosition: Int? = queueDisplayPosition(state),
 ): QueueLaunchStatus {
+    state.partner.launch?.let { launch ->
+        return when (launch.stage) {
+            PartnerLaunchStage.Starting -> QueueLaunchStatus(QueueLaunchStatusKind.StartingSession)
+            PartnerLaunchStage.Preparing -> QueueLaunchStatus(QueueLaunchStatusKind.SettingUpRig)
+            PartnerLaunchStage.Waiting -> if (queuePosition == null) QueueLaunchStatus(QueueLaunchStatusKind.WaitingForRig)
+                else QueueLaunchStatus(QueueLaunchStatusKind.QueuePosition, queuePosition)
+            PartnerLaunchStage.Connecting -> QueueLaunchStatus(QueueLaunchStatusKind.ConnectingStream)
+        }
+    }
     val session = state.streamSession
     return when {
         state.launchPhase.equals("Resuming session", ignoreCase = true) -> QueueLaunchStatus(QueueLaunchStatusKind.ResumingSession)
@@ -57,18 +66,24 @@ internal fun queueLaunchStatusText(state: OpenNowUiState): String {
     }
 }
 
+internal fun QueueLaunchStatus.labelResource(xbox: Boolean): Int = when (kind) {
+    QueueLaunchStatusKind.QueuePosition -> R.string.queue_position
+    QueueLaunchStatusKind.WaitingForRig -> if (xbox) R.string.xbox_queue_waiting else R.string.queue_waiting_for_rig
+    QueueLaunchStatusKind.ConnectingStream -> R.string.queue_connecting_stream
+    QueueLaunchStatusKind.ResumingSession -> R.string.queue_resuming_session
+    QueueLaunchStatusKind.SettingUpRig -> if (xbox) R.string.xbox_queue_preparing else R.string.queue_setting_up_rig
+    QueueLaunchStatusKind.StartingSession -> R.string.queue_starting_session
+}
+
 internal fun localizedQueueLaunchStatusText(context: Context, state: OpenNowUiState): String {
     val localizedContext = localizedAndroidContext(context)
     val status = queueLaunchStatus(state)
-    return when (status.kind) {
-        QueueLaunchStatusKind.QueuePosition -> localizedContext.getString(R.string.queue_position, status.queuePosition)
-        QueueLaunchStatusKind.WaitingForRig -> localizedContext.getString(R.string.queue_waiting_for_rig)
-        QueueLaunchStatusKind.ConnectingStream -> localizedContext.getString(R.string.queue_connecting_stream)
-        QueueLaunchStatusKind.ResumingSession -> localizedContext.getString(R.string.queue_resuming_session)
-        QueueLaunchStatusKind.SettingUpRig -> localizedContext.getString(R.string.queue_setting_up_rig)
-        QueueLaunchStatusKind.StartingSession -> localizedContext.getString(R.string.queue_starting_session)
-    }
+    val label = status.labelResource(state.xboxActive)
+    return status.queuePosition?.let { localizedContext.getString(label, it) } ?: localizedContext.getString(label)
 }
+
+internal val OpenNowUiState.queueLaunchId: String?
+    get() = partner.launch?.launchId ?: streamSession?.sessionId
 
 internal fun queueDisplayPosition(state: OpenNowUiState): Int? {
     val session = state.streamSession
@@ -91,13 +106,19 @@ internal fun stableQueueDisplayPosition(state: OpenNowUiState, session: SessionI
 }
 
 internal fun shouldShowQueueLaunchStatus(state: OpenNowUiState): Boolean {
+    if (state.partner.active) return state.streamStatus == "queue" || state.streamStatus == "connecting"
     if (state.streamStatus == "idle") return false
     val sessionStatus = state.streamSession?.status
     return sessionStatus == null || sessionStatus !in setOf(2, 3)
 }
 
+internal fun OpenNowUiState.canMinimizeLaunch(): Boolean =
+    if (xboxActive) streamStatus == "queue"
+    else canMinimizeStreamLaunch(streamStatus, streamSession?.isReadyForStream() == true)
+
 internal fun isActivelyQueued(state: OpenNowUiState): Boolean =
-    queueDisplayPosition(state) != null ||
+    state.partner.launch?.stage == PartnerLaunchStage.Waiting ||
+        queueDisplayPosition(state) != null ||
         (state.streamStatus == "queue" && state.launchPhase.equals("Queue", ignoreCase = true))
 
 internal class QueueReadyNotificationTracker {
@@ -105,7 +126,7 @@ internal class QueueReadyNotificationTracker {
 
     fun update(state: OpenNowUiState): Boolean {
         if (isActivelyQueued(state)) {
-            state.streamSession?.sessionId?.let { queuedSessionId = it }
+            state.queueLaunchId?.let { queuedSessionId = it }
             return false
         }
 
@@ -115,7 +136,7 @@ internal class QueueReadyNotificationTracker {
         }
         if (state.streamStatus != "connecting") return false
 
-        val currentSessionId = state.streamSession?.sessionId
+        val currentSessionId = state.queueLaunchId
         val completedObservedQueue = currentSessionId != null && currentSessionId == queuedSessionId
         reset()
         return completedObservedQueue

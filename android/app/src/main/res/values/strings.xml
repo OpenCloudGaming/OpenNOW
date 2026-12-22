@@ -260,6 +260,7 @@
     <string name="settings_reset_tutorial">Reset tutorial</string>
     <string name="settings_reset_settings">Reset settings</string>
     <string name="settings_reset_and_relaunch">Reset and relaunch</string>
+    <string name="account_switch_title">Switch account</string>
     <string name="account_switch">Switch</string>
     <string name="account_add">Add account</string>
     <string name="account_sign_out">Sign out</string>
@@ -1110,4 +1111,15 @@
     <string name="settings_recording_sharpness_desc">Apply the stream sharpness filter to the saved video only; this does not increase its resolution.</string>
     <string name="settings_recording_sharpness_amount">Sharpness amount</string>
     <string name="settings_recording_sharpness_amount_desc">Use a subtle value to avoid halos around edges.</string>
+    <string name="keyboard_combo">Key combo</string>
+    <string name="keyboard_sprint_lock">Lock sprint</string>
+    <string name="keyboard_sprint_hint">Drag the WASD stick up to Shift and lift to keep sprinting. Move sideways or back to stop.</string>
+    <string name="touch_button_opacity">Button opacity · %1$d%%</string>
+    <string name="keyboard_wheel_order">Choose 4–12 keys, clockwise from the top.</string>
+    <string name="keyboard_wheel">Key wheel</string>
+    <string name="keyboard_choose">Choose input</string>
+    <string name="keyboard_combo_hint">Hold one button to press all inputs together. Scrolling fires once per press.</string>
+    <string name="keyboard_combo_invalid">Choose distinct inputs and only one scroll direction.</string>
+    <string name="keyboard_wheel_hint">Drag toward a key and lift to tap it. Return to the center to cancel.</string>
+    <string name="keyboard_reassign">Edit bindings</string>
 </resources>

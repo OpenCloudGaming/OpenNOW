@@ -691,18 +691,19 @@ internal fun TouchCapFace(
     diameter: Dp,
     modifier: Modifier = Modifier,
     appearanceKey: String = label,
+    sizeScale: Float = LocalTouchButtonAppearances.current[appearanceKey]?.effectiveSizeScale() ?: 1f,
 ) {
     val colors = LocalTouchSkin.current
     val form = LocalTouchSkinForm.current
     val appearance = LocalTouchButtonAppearances.current[appearanceKey]
     val bitmap = rememberTouchIcon(appearance)
     val shape = appearance?.shape ?: TouchButtonShape.Theme
-    val sizeScale = appearance?.effectiveSizeScale() ?: 1f
     val scale = if (pressed) form.pressScale else 1f
     Box(
         modifier
             .size(diameter * sizeScale)
             .graphicsLayer {
+                alpha = appearance?.opacity ?: 1f
                 scaleX = scale
                 scaleY = scale
             }
@@ -747,6 +748,7 @@ internal fun TouchShoulderFace(
             .width(faceWidth)
             .height(faceHeight)
             .graphicsLayer {
+                alpha = appearance?.opacity ?: 1f
                 scaleX = scale
                 scaleY = scale
             }

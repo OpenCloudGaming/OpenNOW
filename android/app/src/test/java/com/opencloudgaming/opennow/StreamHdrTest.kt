@@ -4,6 +4,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StreamHdrTest {
+    @Test fun confirmedHdrRequiresAdvancedOptionsAndDoesNotTransferInBackups() {
+        val legacy = """{"nerdMode":true,"stream":{"codec":"H265","hdrEnabled":true}}"""
+        assertFalse(loadAndroidSettings(legacy, false).stream.hdrEnabled)
+        assertFalse(AppSettings().selectingHdr(true).stream.hdrEnabled)
+        val confirmed = AppSettings(nerdMode = true).selectingHdr(true)
+        assertEquals(StreamPreset.Custom, confirmed.streamPreset)
+        val saved = OpenNowJson.encodeToString(AppSettings.serializer(), confirmed)
+        val restored = loadAndroidSettings(saved, false)
+        assertTrue(restored.stream.hdrEnabled)
+        assertEquals(VideoCodec.H265, restored.stream.codec)
+        assertEquals(ColorQuality.TenBit420, restored.stream.colorQuality)
+        assertFalse(restored.copy(nerdMode = false).normalizedForAndroid().stream.hdrEnabled)
+        assertFalse(decodeSettingsBackup(encodeSettingsBackup(confirmed).inputStream()).stream.hdrEnabled)
+    }
+
+    @Test fun hdrDowngradesDoNotKeepPqOutputOrStaleDisplayMetadata() {
+        val hdr = StreamSettings().selectingHdr(true).copy(hdrDisplay = HdrDisplayProfile(650f, 0.005f, 280f))
+        val session = SessionInfo("id", 2, serverIp = "", signalingServer = "", signalingUrl = "")
+        val noAi = session.copy(finalizedStreamingFeatures = StreamingFeatures(bitDepth = 10, trueHdr = false))
+        assertTrue(hdr.forNegotiatedHdr(session).hdrEnabled)
+        assertTrue(hdr.copy(experimentalNvst = true).forNegotiatedHdr(noAi).hdrEnabled)
+        for (sdr in listOf(
+            hdr.forNegotiatedHdr(noAi),
+            hdr.forNegotiatedHdr(session.copy(finalizedStreamingFeatures = StreamingFeatures(bitDepth = 8))),
+            hdr.forStreamInputMode(StreamInputMode.NativeTouch),
+            hdr.eligibleForAndroidLaunch(null, "FREE", false),
+            hdr.androidSafeVideoFallback(),
+        )) {
+            assertFalse(sdr.hdrEnabled)
+            assertNull(sdr.hdrDisplay)
+            assertFalse(sdr.usesTenBitStreamProfile())
+        }
+    }
+
     @Test fun luminanceComesFromTheDisplayWithoutAWhitePointMultiplier() {
         assertEquals(HdrDisplayProfile(650f, 0.005f, 280f), hdrDisplayProfile(650f, 0.005f, 280f))
     }

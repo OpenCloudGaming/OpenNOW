@@ -32,18 +32,13 @@ internal object StreamHdr {
 
     fun decoderName(width: Int, height: Int, fps: Int): String? {
         if (Build.VERSION.SDK_INT < 26) return null
-        // Match the negotiated Android HDR compatibility profile; Main10 requires changing the
-        // CloudMatch, SDP, and decoder contracts together rather than only the local decoder.
         return runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
                 !info.isEncoder && CodecProbe.isOpenNowHardwareDecoderAllowed(info) &&
                     runCatching {
                         val caps = info.getCapabilitiesForType("video/hevc")
                         caps.profileLevels.any { it.profile in hdrHevcProfiles } &&
-                            (caps.videoCapabilities?.let {
-                                it.areSizeAndRateSupported(width, height, fps.toDouble()) ||
-                                    it.isSizeSupported(width, height)
-                            } ?: true)
+                            caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
                     }.getOrDefault(false)
             }?.name
         }.getOrNull()
@@ -69,14 +64,24 @@ private val hdrHevcProfiles = setOf(
 
 internal fun StreamSettings.withHdrDeviceSupport(context: Context): StreamSettings {
     if (!hdrEnabled) return this
-    if (!ANDROID_HDR_STREAMING_ENABLED) {
-        return copy(hdrEnabled = false, hdrDisplay = null).withCodecColorCompatibility()
-    }
-    val display = StreamHdr.displayProfile(context)
+    if (!hdrAvailableForAndroid(isAndroidTvProfile(context))) return withoutHdrTransport()
+    val display = StreamHdr.displayProfile(context) ?: return withoutHdrTransport()
     val (width, height) = streamResolutionPixels(this)
-    val supported = hdrAvailableForAndroid(isAndroidTvProfile(context)) && display != null &&
-        StreamHdr.decoderName(width, height, fps) != null
-    return copy(hdrEnabled = supported, hdrDisplay = if (supported) display else null)
+    if (StreamHdr.decoderName(width, height, fps) == null) return withoutHdrTransport()
+    return copy(hdrDisplay = display, colorQuality = ColorQuality.TenBit420, streamSharpeningEnabled = false)
+}
+
+/** A server downgrade must not route SDR frames into the PQ-only decoder. */
+internal fun StreamSettings.forNegotiatedHdr(session: SessionInfo): StreamSettings {
+    if (!hdrEnabled) return this
+    val profile = session.negotiatedStreamProfile
+    val features = session.finalizedStreamingFeatures
+    // NVST uses trueHdr for AI conversion, independently of the display's native HDR mode.
+    if (features?.bitDepth?.let { it != 10 } == true ||
+        (!experimentalNvst && features?.trueHdr == false) ||
+        profile?.codec?.let { it != VideoCodec.H265 } == true ||
+        profile?.colorQuality?.isTenBit() == false) return withoutHdrTransport()
+    return this
 }
 
 /** Missing keys retain the configured PQ/BT.2020 values; explicit SDR output is rejected. */

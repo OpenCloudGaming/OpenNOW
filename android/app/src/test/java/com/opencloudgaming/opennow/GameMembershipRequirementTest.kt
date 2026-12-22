@@ -32,6 +32,17 @@ class GameMembershipRequirementTest {
     }
 
     @Test
+    fun arabicAndEnglishPremiumLabelsUseTheSameBadgeAndUpgradeAction() {
+        for (label in listOf("مميز", "Premium")) {
+            val title = game(label)
+            assertTrue(title.hasPremiumMembershipMarker())
+            assertFalse(title.requiresMembershipUpgrade())
+            assertTrue(title.copy(playabilityState = "UNPLAYABLE_DUE_TO_UPGRADE").requiresMembershipUpgrade())
+        }
+        assertFalse(game("مجاني").copy(playabilityState = "UNPLAYABLE_DUE_TO_UPGRADE").requiresMembershipUpgrade())
+    }
+
+    @Test
     fun aFreeTierGameNeverWarns() {
         assertNull(gameMembershipRequirement(game("Free"), subscription("FREE"), null))
     }

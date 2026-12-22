@@ -156,10 +156,7 @@ internal fun Alignment.centerAboveQueueFooter(footerHeight: Int): Alignment {
 @Composable
 private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel, footerHeight: Int) {
     BackHandler(
-        enabled = canMinimizeStreamLaunch(
-            streamStatus = state.streamStatus,
-            sessionReady = state.streamSession?.isReadyForStream() == true,
-        ),
+        enabled = state.canMinimizeLaunch(),
         onBack = viewModel::minimizeStreamLaunch,
     )
     val session = state.streamSession
@@ -177,11 +174,13 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         }
     }
     val queuePosition = activeQueuePosition(state)
-    val visibleQueuePosition = rememberStableQueuePosition(session?.sessionId, queuePosition)
+    val visibleQueuePosition = rememberStableQueuePosition(state.queueLaunchId, queuePosition)
     val launchStatus = queueLaunchStatus(state, visibleQueuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
     val queueWait by viewModel.queueWait.collectAsStateWithLifecycle()
-    val waitCopy = if (state.streamStatus == "queue" && queuePosition != null &&
+    val waitCopy = if (state.xboxActive) {
+        xboxWaitText(state.partner.launch)
+    } else if (state.streamStatus == "queue" && queuePosition != null &&
         launchStatus.kind == QueueLaunchStatusKind.QueuePosition && session?.adState?.isQueuePaused != true
     ) {
         queueWaitText(queueWait?.takeIf { it.sessionId == session?.sessionId })
@@ -304,7 +303,7 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
                         horizontal = horizontal,
-                        onMinimize = viewModel::minimizeStreamLaunch,
+                        onMinimize = if (state.canMinimizeLaunch()) viewModel::minimizeStreamLaunch else null,
                         onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
                         modifier = (if (classic) Modifier else Modifier.widthIn(max = if (horizontal) 780.dp else 396.dp))
                             .fillMaxWidth()
@@ -513,11 +512,12 @@ internal fun AnimatedQueueStatusText(
         return
     }
 
+    val parts = remember(queueCopy, queuePosition) { queueStatusParts(queueCopy, queuePosition) }
     var previousQueuePosition by remember { mutableStateOf<Int?>(null) }
     val numberProgress = remember { Animatable(1f) }
     var numberTrigger by remember { mutableStateOf(0) }
-    var numberFrom by remember { mutableStateOf(queuePosition.toString()) }
-    var numberTo by remember { mutableStateOf(queuePosition.toString()) }
+    var numberFrom by remember { mutableStateOf(parts.number) }
+    var numberTo by remember { mutableStateOf(parts.number) }
     val heat = queueUrgency(queuePosition)
     val hotQueue = queuePosition < 10
     val glow: State<Float>
@@ -555,16 +555,16 @@ internal fun AnimatedQueueStatusText(
         label = "queue-status-color",
     )
 
-    LaunchedEffect(queuePosition) {
+    LaunchedEffect(queuePosition, parts.number) {
         val current = queuePosition
         val previous = previousQueuePosition
         if (previous != null && current < previous) {
-            numberFrom = previous.toString()
-            numberTo = current.toString()
+            numberFrom = numberTo
+            numberTo = parts.number
             numberTrigger += 1
         } else {
-            numberFrom = current.toString()
-            numberTo = current.toString()
+            numberFrom = parts.number
+            numberTo = parts.number
         }
         previousQueuePosition = current
     }
@@ -585,7 +585,6 @@ internal fun AnimatedQueueStatusText(
     val moleculeCagePx = with(LocalDensity.current) {
         (if (hotQueue) (0.45f + heat * 1.45f).dp else 0.dp).toPx()
     }
-    val parts = queueStatusParts(queueCopy, queuePosition)
     val numberAnimating = numberTrigger > 0 && numberFrom != numberTo
     val numberTravelPx = with(LocalDensity.current) { (if (compact) 18.dp else 22.dp).toPx() }
 
@@ -667,6 +666,8 @@ private fun AnimatedQueueNumber(
                 scaleX = pulse
                 scaleY = pulse
             },
+        // The sentence follows the locale, but digit slots always run left to right.
+        horizontalArrangement = Arrangement.Absolute.Left,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(slotCount) { slotIndex ->
@@ -772,13 +773,18 @@ private data class QueueStatusParts(
 
 private fun queueStatusParts(queueCopy: String, queuePosition: Int): QueueStatusParts {
     val number = queuePosition.toString()
-    val index = queueCopy.indexOf(number)
+    // Android can format %d with Arabic-Indic digits. Keep the original glyphs.
+    val index = queueCopy.indexOf(number).takeIf { it >= 0 } ?: queueCopy.indices.firstOrNull { start ->
+        number.indices.all { offset ->
+            queueCopy.getOrNull(start + offset)?.digitToIntOrNull() == number[offset].digitToInt()
+        }
+    } ?: -1
     if (index < 0) {
         return QueueStatusParts(prefix = "$queueCopy ", number = number, suffix = "")
     }
     return QueueStatusParts(
         prefix = queueCopy.substring(0, index),
-        number = number,
+        number = queueCopy.substring(index, index + number.length),
         suffix = queueCopy.substring(index + number.length),
     )
 }
@@ -810,14 +816,22 @@ private fun rememberStableQueuePosition(sessionId: String?, queuePosition: Int?)
 @Composable
 private fun queueLaunchStatusText(state: OpenNowUiState, queuePosition: Int?): String {
     val status = queueLaunchStatus(state, queuePosition)
-    return when (status.kind) {
-        QueueLaunchStatusKind.QueuePosition -> stringResource(R.string.queue_position, requireNotNull(status.queuePosition))
-        QueueLaunchStatusKind.WaitingForRig -> stringResource(R.string.queue_waiting_for_rig)
-        QueueLaunchStatusKind.ConnectingStream -> stringResource(R.string.queue_connecting_stream)
-        QueueLaunchStatusKind.ResumingSession -> stringResource(R.string.queue_resuming_session)
-        QueueLaunchStatusKind.SettingUpRig -> stringResource(R.string.queue_setting_up_rig)
-        QueueLaunchStatusKind.StartingSession -> stringResource(R.string.queue_starting_session)
+    val label = status.labelResource(state.xboxActive)
+    return if (status.queuePosition != null) stringResource(label, status.queuePosition) else stringResource(label)
+}
+
+@Composable
+private fun xboxWaitText(launch: PartnerLaunch?): String? {
+    val since = launch?.waitingSinceMs ?: return null
+    launch.estimatedWaitSeconds?.let { return stringResource(R.string.xbox_queue_estimate, it) }
+    var elapsed by remember(since) { mutableStateOf(0L) }
+    LaunchedEffect(since) {
+        while (true) {
+            elapsed = (SystemClock.elapsedRealtime() - since).coerceAtLeast(0L) / 1000L
+            delay(1000L)
+        }
     }
+    return stringResource(R.string.xbox_queue_elapsed, elapsed / 60, elapsed % 60)
 }
 
 @Composable
@@ -881,7 +895,7 @@ private fun QueueStatusPanel(
     connectingProgress: (() -> Float)?,
     error: String?,
     horizontal: Boolean,
-    onMinimize: () -> Unit,
+    onMinimize: (() -> Unit)?,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1171,19 +1185,19 @@ private fun QueueStatusAndActions(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun QueueActions(stack: Boolean, onMinimize: () -> Unit, onCancel: () -> Unit) {
+private fun QueueActions(stack: Boolean, onMinimize: (() -> Unit)?, onCancel: () -> Unit) {
     val actions: @Composable (Modifier) -> Unit = { layout ->
         val height = if (stack) 48.dp else 52.dp
         val padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
         if (LocalInterfaceStyle.current == InterfaceStyle.Default) {
-            OutlinedButton(onClick = onMinimize, modifier = layout, contentPadding = padding) {
+            if (onMinimize != null) OutlinedButton(onClick = onMinimize, modifier = layout, contentPadding = padding) {
                 Text(stringResource(R.string.action_minimize), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(onClick = onCancel, modifier = layout, contentPadding = padding) {
                 Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         } else {
-            FilledTonalButton(
+            if (onMinimize != null) FilledTonalButton(
                 onClick = onMinimize,
                 modifier = layout.heightIn(min = height),
                 shapes = ButtonDefaults.shapesFor(height),
@@ -1220,7 +1234,7 @@ internal fun SpaceMinimizedQueueControl(
     onRestore: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val position = rememberStableQueuePosition(state.streamSession?.sessionId, activeQueuePosition(state))
+    val position = rememberStableQueuePosition(state.queueLaunchId, activeQueuePosition(state))
     val status = queueLaunchStatusText(state, position)
     val title = state.streamGame?.title ?: stringResource(R.string.queue_starting_stream)
     val showOutline = state.page != AppPage.Settings
@@ -1249,7 +1263,7 @@ internal fun MinimizedQueueDock(
     modifier: Modifier = Modifier,
 ) {
     val queuePosition = activeQueuePosition(state)
-    val visibleQueuePosition = rememberStableQueuePosition(state.streamSession?.sessionId, queuePosition)
+    val visibleQueuePosition = rememberStableQueuePosition(state.queueLaunchId, queuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
     Surface(
         modifier = modifier

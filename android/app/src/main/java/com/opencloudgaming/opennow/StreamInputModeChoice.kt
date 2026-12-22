@@ -10,8 +10,9 @@ internal data class LaunchInputModeChoice(
     val rememberForGame: Boolean,
 )
 
-/** Clear website-only input restrictions; CloudMatch media identity follows the NVST choice. */
-internal fun StreamSettings.forStreamInputMode(mode: StreamInputMode): StreamSettings = this
+/** Touch allocations use the mobile profile, which cannot negotiate desktop HDR. */
+internal fun StreamSettings.forStreamInputMode(mode: StreamInputMode): StreamSettings =
+    if (mode == StreamInputMode.NativeTouch) withoutHdrTransport() else this
 
 /** A saved keyboard overlay preference must not override the host's selected touch mode. */
 internal fun keyboardOverlayEnabledForStream(

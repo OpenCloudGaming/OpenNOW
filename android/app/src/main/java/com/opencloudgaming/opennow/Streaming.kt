@@ -664,8 +664,10 @@ class NativeStreamClient(
             .createPeerConnectionFactory()
     }
 
-    fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface =
-        StreamVideoSurface(context, settings.hdrEnabled, shouldPreferDirectSdrSurface(settings)).also { rendererView ->
+    fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface {
+        val vivoTextureOverride = !settings.hdrEnabled && needsVivoY56TextureOutput(settings)
+        val directSdr = shouldPreferDirectSdrSurface(settings, needsTextureOutput = vivoTextureOverride)
+        return StreamVideoSurface(context, settings.hdrEnabled, directSdr).also { rendererView ->
             renderer?.let { oldRenderer ->
                 releaseRendererInternal(oldRenderer)
             }
@@ -758,7 +760,7 @@ class NativeStreamClient(
             NativeInputDiagnostics.add(
                 "video renderer surface fixed=$fixedSizeSurface requested=${settings.resolution} " +
                     "output=${settings.videoOutput} directSdr=${rendererView.prefersDirectSdr} " +
-                    "display=${displayMetrics.widthPixels}x${displayMetrics.heightPixels}",
+                    "vivoTextureOverride=$vivoTextureOverride display=${displayMetrics.widthPixels}x${displayMetrics.heightPixels}",
             )
             rendererView.setMirror(false)
             // Do not give StreamVideoSurface an opaque View background. Its decoded
@@ -787,6 +789,7 @@ class NativeStreamClient(
             }.also(rendererView::addSurfaceCallback)
             attachRendererSinkIfAvailable(rendererView)
         }
+    }
 
     fun releaseRenderer(candidate: StreamVideoSurface) {
         if (renderer !== candidate) return
@@ -2691,7 +2694,7 @@ class NativeStreamClient(
         signaling = GfnSignalingClient(
             session = session,
             settings = settings,
-            reconnect = reconnectAttempts > 0 || transientSignalingFailures > 0,
+            reconnect = session.signalingReconnect || reconnectAttempts > 0 || transientSignalingFailures > 0,
             peerName = signalingPeerName,
         ) { event ->
             // OkHttp invokes WebSocket callbacks on its own threads. Keep transport state on the
@@ -3170,7 +3173,7 @@ class NativeStreamClient(
         val target = codec.webRtcCodecName()
         val preferred = receiverCaps
             .filter { it.openNowCodecName() == target }
-            .let { caps -> if (codec == VideoCodec.H265) caps.sortedBy { it.h265ProfilePriority(settings.prefersTenBitVideo()) } else caps }
+            .let { caps -> if (codec == VideoCodec.H265) caps.sortedBy { it.h265ProfilePriority(settings.usesTenBitStreamProfile()) } else caps }
         if (preferred.isEmpty()) return emptyList()
         val auxiliary = receiverCaps.filter { it.openNowCodecName() in WEBRTC_AUXILIARY_VIDEO_CODECS }
         return (preferred + auxiliary).distinctBy { it.preferenceKey() }
@@ -3361,7 +3364,11 @@ class NativeStreamClient(
             if (delayMs > 0) delay(delayMs)
             if (generation != transportGeneration) return@launch
             if (reason == "ICE disconnected" && lastIceState != PeerConnection.IceConnectionState.DISCONNECTED) return@launch
-            restartTransport(reason)
+            if (shouldResumeWebRtcAttachment(transportHasStableMedia, lastIceState)) {
+                requestSessionRecovery(reason, StreamSessionRecoveryMode.ResumeWebRtcAttachment)
+            } else {
+                restartTransport(reason)
+            }
         }
     }
 

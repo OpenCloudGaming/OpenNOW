@@ -8,11 +8,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Surface
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.graphics.asAndroidBitmap
+import com.opencloudgaming.opennow.xbox.XboxGamepad
+import com.opencloudgaming.opennow.xbox.XboxInput
 import org.junit.Rule
 import org.junit.Test
 
@@ -163,6 +166,85 @@ class ExpressiveSectionsInstrumentedTest {
         val pixels = title.captureToImage().toPixelMap()
         check((0 until pixels.width).any { x -> (0 until pixels.height).any { y -> pixels[x, y].luminance() > .6f } })
         capture("community")
+    }
+
+    @Test fun glassCatalogKeepsFavoritesAccessibleAcrossPages() {
+        val model = compose.runOnIdle {
+            compose.activity.enableEdgeToEdge()
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val page = androidx.compose.runtime.mutableStateOf(AppPage.Home)
+        val settings = AppSettings(
+            nerdCatalogBackground = true, showFavoriteIconOnGameCards = true,
+            favoriteGameIds = listOf("0"), localAppsEnabled = true,
+            localAppPackageNames = listOf(compose.activity.packageName),
+        ).withInterfaceStyle(InterfaceStyle.LiquidGlass)
+        val games = List(12) { index ->
+            val res = if (index % 2 == 0) R.drawable.catalog_colorful_abstract_background else R.drawable.catalog_default_background
+            val art = "android.resource://${compose.activity.packageName}/$res"
+            GameInfo(id = "$index", title = "Game $index", imageUrl = art, tvBannerUrl = art)
+        }
+        compose.setContent {
+            val state = OpenNowUiState(
+                settings = settings, page = page.value, games = games, newlyAddedGames = games.subList(1, 5),
+                libraryGames = games, adPolicy = null, appearanceCustomizationUnlocked = true,
+            )
+            OpenNowTheme(settings, false) {
+                MainShell(state, model, TopBarMusicControl(false, false, false, {}), {})
+            }
+        }
+        val save = compose.activity.getString(R.string.action_save)
+        val saved = compose.activity.getString(R.string.action_saved)
+        compose.onAllNodesWithContentDescription(save).onFirst().assertIsDisplayed().assertHasClickAction()
+        capture("glass-store")
+        compose.runOnIdle { page.value = AppPage.Library }
+        compose.onNodeWithContentDescription(saved).assertIsDisplayed().assertHasClickAction()
+        capture("glass-library")
+        val filter = compose.activity.getString(R.string.catalog_sort_filter)
+        compose.onNodeWithContentDescription(filter).performClick()
+        compose.onNodeWithText(filter).assertIsDisplayed()
+        capture("glass-filters", compose.onNode(isDialog()))
+        compose.onNodeWithText(compose.activity.getString(R.string.stream_panel_done)).performClick()
+        compose.onNodeWithContentDescription(saved).assertIsDisplayed()
+    }
+
+    @Test fun gameDetailsReplacesTabsUntilDismissed() {
+        val model = compose.runOnIdle {
+            compose.activity.enableEdgeToEdge()
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val base = "android.resource://${compose.activity.packageName}/"
+        val artwork = base + R.drawable.catalog_colorful_abstract_background
+        val game = GameInfo(
+            id = "sample", title = "Example Game", publisherName = "Test Studio",
+            genres = listOf("Simulation", "Strategy"), tvBannerUrl = artwork, imageUrl = artwork,
+            screenshotUrls = listOf(base + R.drawable.catalog_default_background, artwork),
+            description = "Build a city and manage your growing kingdom. ".repeat(12),
+            variants = listOf(GameVariant("steam", "STEAM"), GameVariant("xbox", "XBOX")),
+        )
+        val opened = androidx.compose.runtime.mutableStateOf(true)
+        val settings = AppSettings(nerdCatalogBackground = true).withInterfaceStyle(InterfaceStyle.LiquidGlass)
+        compose.setContent {
+            val state = OpenNowUiState(
+                settings = settings, page = AppPage.Home, games = listOf(game),
+                selectedGame = if (opened.value) game else null,
+                adPolicy = null, appearanceCustomizationUnlocked = true,
+            )
+            OpenNowTheme(settings, false) {
+                MainShell(state, model, TopBarMusicControl(false, false, false, {}), {})
+            }
+        }
+        fun label(id: Int) = compose.activity.getString(id)
+        val settingsTab = compose.onNode(hasText(label(R.string.nav_settings)) and SemanticsMatcher.expectValue(
+            androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab))
+        settingsTab.assertDoesNotExist()
+        val actions = compose.onNodeWithContentDescription(label(R.string.game_more_actions)).assertIsDisplayed()
+        capture("details-edge")
+        val description = compose.onNodeWithText(label(R.string.catalog_description)).performScrollTo().assertIsDisplayed()
+        check(description.fetchSemanticsNode().boundsInRoot.bottom < actions.fetchSemanticsNode().boundsInRoot.top)
+        compose.runOnIdle { opened.value = false }
+        settingsTab.assertIsDisplayed()
+        capture("glass-chrome")
     }
 
     @Test fun gameGenreLabels() {
@@ -366,6 +448,143 @@ class ExpressiveSectionsInstrumentedTest {
         compose.onNodeWithContentDescription(compose.activity.getString(R.string.action_close)).performClick()
         field.assertDoesNotExist()
         tab(R.string.nav_settings).assertIsSelected()
+    }
+
+    @Test fun xboxQueueUsesSharedLoaderUntilVideoConnects() {
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val launch = PartnerLaunch(
+            GameInfo(id = "xbox:test", title = "Test Game",
+                tvBannerUrl = "android.resource://${compose.activity.packageName}/${R.drawable.catalog_colorful_abstract_background}"),
+            PartnerLaunchStage.Waiting, waitingSinceMs = android.os.SystemClock.elapsedRealtime() - 41000,
+        )
+        val partner = PartnerPresentation(active = true,
+            account = SavedAccount("player", "Player", providerCode = XBOX_PROVIDER_CODE),
+            streamStatus = "queue", launch = launch)
+        val screen = androidx.compose.runtime.mutableStateOf(partner)
+        compose.setContent {
+            val state = OpenNowUiState().withPartnerPresentation(screen.value)
+            OpenNowTheme(state.settings, false) { QueueLoadingScreen(state, model) }
+        }
+        fun label(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
+        label(R.string.xbox_queue_waiting).assertIsDisplayed()
+        label(R.string.action_minimize).assertIsDisplayed()
+        label(R.string.action_cancel).assertIsDisplayed()
+        capture("xbox-wait")
+        compose.runOnIdle {
+            screen.value = partner.copy(streamStatus = "connecting",
+                launch = PartnerLaunch(launch.game, PartnerLaunchStage.Connecting))
+        }
+        label(R.string.queue_connecting_stream).assertIsDisplayed()
+        label(R.string.action_minimize).assertDoesNotExist()
+        label(R.string.action_cancel).assertIsDisplayed()
+    }
+
+    @Test fun xboxGamepadSendsSimultaneousTouchButtonsEvenWithDesktopInputSettings() {
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val settings = AppSettings(androidTouch = AndroidTouchSettings(enabled = false, keyboardModeEnabled = true))
+        val input = XboxInput {}
+        compose.setContent {
+            OpenNowTheme(settings, false) {
+                XboxGamepad(input, settings, "xbox:test", model, editing = false, allowInput = true)
+            }
+        }
+        compose.onNodeWithText("WASD").assertDoesNotExist()
+        for (label in listOf("A", "B", "X", "Y", "LT", "RT")) compose.onNodeWithText(label).assertIsDisplayed()
+        capture("xbox-gamepad")
+        val a = compose.onNodeWithText("A").fetchSemanticsNode().boundsInRoot.center
+        val lt = compose.onNodeWithText("LT").fetchSemanticsNode().boundsInRoot.center
+        val left = compose.onNodeWithTag("gamepad-stick-L").fetchSemanticsNode().boundsInRoot
+        val right = compose.onNodeWithTag("gamepad-stick-R").fetchSemanticsNode().boundsInRoot
+        compose.onRoot().performTouchInput {
+            down(0, left.center)
+            moveTo(0, left.center - Offset(0f, left.height / 4))
+            down(1, right.center)
+            moveTo(1, right.center + Offset(right.width / 4, 0f))
+            down(2, a)
+            down(3, lt)
+        }
+        compose.runOnIdle {
+            val frame = input.pad.snapshot()
+            check(frame.a && frame.leftTrigger == 1f && frame.leftThumbY < 0f && frame.rightThumbX > 0f) { frame }
+        }
+        compose.onRoot().performTouchInput {
+            up(3)
+            up(2)
+            up(1)
+            up(0)
+        }
+        compose.runOnIdle {
+            val frame = input.pad.snapshot()
+            check(!frame.a && frame.leftTrigger == 0f && frame.leftThumbY == 0f && frame.rightThumbX == 0f) { frame }
+        }
+    }
+
+    @Test fun partnerMenuSupportsSharedActionsAndFiltersProviderControls() {
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val settings = AppSettings()
+        val overlay = androidx.compose.runtime.mutableStateOf<PartnerOverlay?>(null)
+        val xbox = androidx.compose.runtime.mutableStateOf(true)
+        var exited = false
+        compose.setContent {
+            OpenNowTheme(settings, false) {
+                Box(Modifier.fillMaxSize()) {
+                    PartnerStreamOverlay(
+                        if (xbox.value) "xbox:test" else "boosteroid:test", "Test Game", settings, settings.stream,
+                        false, StreamRuntimeStats(fps = 60, pingMs = 28, resolution = "1920x1080"), model,
+                        overlay.value, show = { overlay.value = it }, touchVisible = true, setTouchVisible = {},
+                        setMuted = {}, openProviderMenu = {}, onExit = { exited = true },
+                    )
+                }
+            }
+        }
+        fun label(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
+        compose.runOnIdle {
+            val event = android.view.KeyEvent(0, 0, android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_G, 0,
+                android.view.KeyEvent.META_CTRL_ON or android.view.KeyEvent.META_SHIFT_ON)
+            check(NativeStreamInputRouter.dispatchKey(event))
+        }
+        label(R.string.xbox_guide).assertIsDisplayed()
+        label(R.string.stream_panel_keyboard).assertDoesNotExist()
+        capture("xbox-menu")
+        label(R.string.xbox_screen_fit).performScrollTo()
+        label(R.string.xbox_fit_bars).performClick()
+        label(R.string.xbox_fit_stretch).assertIsDisplayed()
+        label(R.string.xbox_fit_fill).assertIsDisplayed()
+        label(R.string.xbox_fit_no_margins).performScrollTo().performClick()
+        label(R.string.stream_panel_status_bar).performScrollTo().performClick()
+        label(R.string.stream_statusbar_title).assertIsDisplayed()
+        label(R.string.action_back).performClick()
+        label(R.string.controls_title).performClick()
+        label(R.string.controls_edit_layout).assertIsDisplayed()
+        label(R.string.action_back).performClick()
+        label(R.string.stream_panel_exit).performClick()
+        label(R.string.stream_exit_keep_playing).performClick()
+        compose.runOnIdle {
+            check(!exited && overlay.value == null)
+        }
+        capture("xbox-hud")
+        compose.runOnIdle {
+            xbox.value = false
+            overlay.value = PartnerOverlay.Menu
+        }
+        label(R.string.stream_panel_keyboard).assertIsDisplayed()
+        label(R.string.xbox_guide).assertDoesNotExist()
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText(compose.activity.getString(R.string.stream_panel_steam_menu)))
+        label(R.string.stream_panel_steam_menu).assertIsDisplayed()
+        label(R.string.stream_panel_stretch_to_fit).assertExists()
+        label(R.string.xbox_screen_fit).assertDoesNotExist()
+        list.performScrollToIndex(0)
+        label(R.string.stream_panel_exit).performClick()
+        label(R.string.stream_exit_confirm).performClick()
+        compose.runOnIdle { check(exited) }
     }
 
     @Test fun defaultQueueKeepsClassicLayout() {

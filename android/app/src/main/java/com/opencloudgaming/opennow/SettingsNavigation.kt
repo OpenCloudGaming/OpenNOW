@@ -118,20 +118,17 @@ private fun SettingsAccountCard(
         ?: account?.membershipTier?.takeIf { it.isNotBlank() }
     val subtitle = when {
         account == null -> if (rail) null else stringResource(R.string.settings_category_account_summary)
+        account.providerCode == XBOX_PROVIDER_CODE -> xboxLoginProvider.displayName
         rail -> tier
         else -> listOfNotNull(email?.takeUnless { it == name }, tier).joinToString(" · ").ifBlank { null }
     }
     val colors = MaterialTheme.colorScheme
     NavigationRow(rail, active, onClick, background = if (rail) colors.surfaceVariant else accentSurface()) {
-        ExpressiveBadge(if (rail) 34.dp else 56.dp, profile = true) {
-            if (account == null) {
-                Icon(SettingsCategory.Account.icon, null, modifier = Modifier.size(if (rail) 20.dp else 28.dp))
-            } else {
-                Text(
-                    name.substring(0, name.offsetByCodePoints(0, 1)).uppercase(), color = colors.onPrimary,
-                    style = if (rail) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                )
-            }
+        val badgeSize = if (rail) 34.dp else 56.dp
+        if (account != null) {
+            AccountProfileBadge(account, badgeSize)
+        } else ExpressiveBadge(badgeSize, profile = true) {
+            Icon(SettingsCategory.Account.icon, null, modifier = Modifier.size(if (rail) 20.dp else 28.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(

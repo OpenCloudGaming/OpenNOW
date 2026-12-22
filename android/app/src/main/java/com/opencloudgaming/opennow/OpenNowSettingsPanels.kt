@@ -743,8 +743,7 @@ internal fun AccountSettingsPanel(
 @Composable
 private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     val currentAccount = state.activeCloudAccount
-    val accountActionsEnabled = !state.isAndroidUpdateCheckBlockedByStream() &&
-        !state.partner.signingIn && state.deviceLoginPrompt == null && state.launchPhase.isBlank()
+    val accountActionsEnabled = state.accountActionsEnabled
     val context = LocalContext.current
     var addAccountPromptOpen by remember { mutableStateOf(false) }
     val addAccountProviders = remember(state.providers, state.selectedProvider) {
@@ -763,9 +762,9 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
         )
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        val accounts = state.savedAccounts.ifEmpty { listOfNotNull(currentAccount) }
+        val accounts = state.cloudAccounts
         accounts.forEachIndexed { index, account ->
-            val selected = account.userId == currentAccount?.userId && account.providerCode == currentAccount.providerCode
+            val selected = account.matchesAccount(currentAccount)
             val membershipTier = if (selected) {
                 state.subscriptionInfo?.membershipTier?.takeIf { it.isNotBlank() }
                     ?: currentAccount?.membershipTier?.takeIf { it.isNotBlank() }
@@ -783,11 +782,12 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (selected) ExpressiveBadge(Icons.Rounded.Person, 40.dp, profile = true)
+                    CloudAccountIcon(account, 40.dp, animate = false)
                     Column(Modifier.weight(1f)) {
                         Text(account.displayName.ifBlank { "NVIDIA Account" }, style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            listOfNotNull(account.email?.takeIf { it.isNotBlank() }, account.providerCode, membershipTier).joinToString(" - "),
+                            if (account.providerCode == XBOX_PROVIDER_CODE) xboxLoginProvider.displayName
+                            else listOfNotNull(account.email?.takeIf { it.isNotBlank() }, account.providerCode, membershipTier).joinToString(" - "),
                             color = SettingsTextMuted,
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -829,6 +829,7 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
         }
         OutlinedButton(onClick = viewModel::signOutAllCloudAccounts, enabled = accountActionsEnabled, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.account_sign_out_all)) }
         if (state.xboxActive) {
+            XboxRegionRows(state.partner.xboxRouting, accountActionsEnabled && !state.partner.loading, viewModel::selectXboxRouting)
             ControlActionRow(xboxLoginProvider.displayName, actionLabel = stringResource(R.string.boosteroid_library_sync),
                 onClick = { viewModel.syncPartnerLibrary("xbox") })
         } else if (state.partner.active) {

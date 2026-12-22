@@ -49,6 +49,50 @@ class XboxIntegrationTest {
         assertEquals(prompt, screen.partner.loginPrompt)
         assertTrue(screen.partner.signingIn)
         assertFalse(screen.xboxActive)
+
+        val checking = screen.withPartners(arrayOf(
+            PartnerPresentation(signingIn = true, signInProgress = R.string.xbox_checking_access),
+        ))
+        assertNull(checking.partner.loginPrompt)
+        assertEquals(R.string.xbox_checking_access, checking.partner.signInProgress)
+        val denied = checking.withPartners(arrayOf(PartnerPresentation(error = R.string.xbox_access_denied)))
+        assertNull(denied.partner.loginPrompt)
+        assertNull(denied.partner.signInProgress)
+        assertFalse(denied.partner.signingIn)
+        assertEquals(R.string.xbox_access_denied, denied.partner.error)
+    }
+
+    @Test fun xboxScreenFitMigratesAndPersistsIndependently() {
+        val old = OpenNowJson.decodeFromString<AppSettings>("""{"stretchStreamToZoom":true}""")
+        assertEquals(XboxScreenFit.Stretch, old.xboxScreenFit)
+        assertEquals(XboxScreenFit.Fit, OpenNowJson.decodeFromString<AppSettings>("{}").xboxScreenFit)
+        for (fit in XboxScreenFit.entries) {
+            val saved = OpenNowJson.encodeToString(old.copy(xboxScreenFit = fit, xboxTouchControls = true))
+            val restored = OpenNowJson.decodeFromString<AppSettings>(saved).normalizedForAndroid()
+            assertEquals(fit, restored.xboxScreenFit)
+            assertTrue(restored.stretchStreamToFit)
+            assertTrue(restored.showXboxGamepad(tv = false, padConnected = true))
+        }
+    }
+
+    @Test fun xboxGamepadDefaultsToTouchOnlyPhonesAndHonorsOverrides() {
+        val settings = AppSettings(androidTouch = AndroidTouchSettings(enabled = false, keyboardModeEnabled = true))
+        assertTrue(settings.showXboxGamepad(tv = false, padConnected = false))
+        assertFalse(settings.showXboxGamepad(tv = false, padConnected = true))
+        assertFalse(settings.copy(xboxTouchControls = false).showXboxGamepad(tv = false, padConnected = false))
+        assertFalse(settings.copy(xboxTouchControls = true).showXboxGamepad(tv = true, padConnected = false))
+    }
+
+    @Test fun xboxSticksUseAnalogDispatchAndButtonsRemainImmediate() {
+        val input = XboxInput {}
+        val dispatch = mutableListOf<Boolean>()
+        input.pad.setStateChangeListener { _, immediate -> dispatch += immediate }
+        input.setVirtualLeftStick(0.5f, 0f)
+        input.setVirtualRightStick(0f, 0.2f)
+        input.setVirtualRightStick(0f, 0.2f)
+        input.setVirtualButton(GamepadButtonMapping.A, true)
+        input.setVirtualButton(GamepadButtonMapping.A, false)
+        assertEquals(listOf(false, false, true, true), dispatch)
     }
 
     @Test fun overlappingTouchSourcesAndRelease() {

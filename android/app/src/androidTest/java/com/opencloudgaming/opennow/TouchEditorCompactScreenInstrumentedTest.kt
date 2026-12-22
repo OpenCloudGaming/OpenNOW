@@ -78,7 +78,7 @@ class TouchEditorCompactScreenInstrumentedTest {
         compose.setContent {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, 1.5f)) {
-                MaterialTheme { TouchStickSizeDialog(1f, {}, { removed = true }, {}) }
+                MaterialTheme { TouchStickSizeDialog(1f, { _, _ -> }, { removed = true }, {}) }
             }
         }
         assertFullyOnScreen(compose.onNodeWithText("Save"))

@@ -301,7 +301,9 @@ private fun Float.finiteIn(minimum: Float, maximum: Float, fallback: Float): Flo
 
 internal fun AppSettings.normalizedForAndroid(): AppSettings {
     val streamDefaults = StreamSettings()
-    val compatibleStream = stream.withAndroidSettingsAvailability()
+    val confirmedHdr = nerdMode && hdrWarningConfirmed && stream.hdrEnabled
+    val compatibleStream = (if (stream.hdrEnabled && !confirmedHdr) stream.selectingHdr(false) else stream)
+        .withAndroidSettingsAvailability()
     val lowPowerSafe = compatibleStream.copy(
         codec = compatibleStream.codec,
         sessionProxyUrl = stream.sessionProxyUrl.trim(),
@@ -343,6 +345,7 @@ internal fun AppSettings.normalizedForAndroid(): AppSettings {
         uiAccent = if (uiAccent == UiAccent.LegacyOrange) UiAccent.Violet else uiAccent,
         selectionEffectColors = selectionEffectColors?.normalized(),
         stream = lowPowerSafe,
+        hdrWarningConfirmed = lowPowerSafe.hdrEnabled,
         dlssOverrides = dlssOverrides.normalized(),
         posterSizeScale = posterSizeScale.finiteIn(MIN_GAME_CARD_SCALE, MAX_GAME_CARD_SCALE, 1f),
         navigationRailBackgroundOpacity = navigationRailBackgroundOpacity?.finiteIn(0f, 1f, 0.75f),
@@ -996,7 +999,7 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
         keyboardButtons = normalizedKeyboardButtons,
         buttonAppearances = buttonAppearances
             .filterKeys { it in fixedAppearanceKeys || it in keyboardAppearanceKeys }
-            .mapValues { (_, appearance) -> appearance.normalized() }
+            .mapValues { (key, appearance) -> appearance.normalized(normalizedKeyboardButtons.isWheelKey(key)) }
             .filterValues { it != TouchButtonAppearance() },
         opacity = opacity.finiteIn(0f, 1f, touchDefaults.opacity),
         buttonBackgroundOpacity = buttonBackgroundOpacity.finiteIn(0f, 1f, touchDefaults.buttonBackgroundOpacity),

@@ -10,6 +10,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 
+// MES can advertise DLSS features even on Free. Prefer its tier over cached login data.
+internal fun SubscriptionInfo.availableDlssOverrides(fallbackMembershipTier: String): DlssOverrideEntitlements? {
+    val tier = membershipTier.trim().ifEmpty { fallbackMembershipTier.trim() }
+    if (tier.isEmpty() || tier.equals("FREE", ignoreCase = true)) return null
+    return dlssOverrideEntitlements?.takeIf { it.hasAnyOverride }
+}
+
 @Serializable
 data class DlssOverrideEntitlements(
     val superResolution: Boolean,

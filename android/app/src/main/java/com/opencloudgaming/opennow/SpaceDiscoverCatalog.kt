@@ -24,10 +24,10 @@ import kotlin.math.ceil
 import kotlin.math.abs
 
 @Composable
-internal fun SpaceDiscoverCatalog(games: List<GameInfo>, selectedId: String?, gridState: LazyGridState,
+internal fun SpaceGameCatalog(games: List<GameInfo>, selectedId: String?, gridState: LazyGridState,
     selectedRequester: FocusRequester, compact: Boolean, showPremiumMarker: Boolean, modifier: Modifier, onFocused: (String) -> Unit,
     onSelectGame: (GameInfo) -> Unit, onBack: () -> Unit, catalogControls: @Composable () -> Unit,
-    ads: CatalogAdSlots? = null) {
+    ads: CatalogAdSlots?, library: Boolean, catalogAdAccess: CatalogAdAccess?) {
     val reduced = LocalReduceForegroundMotion.current
     Column(modifier.fillMaxWidth().spaceArrival("discover-catalog")) {
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -43,8 +43,9 @@ internal fun SpaceDiscoverCatalog(games: List<GameInfo>, selectedId: String?, gr
                 ((maxHeight - 40.dp).coerceAtLeast(80.dp) * (628f / 888f)) + 24.dp)
             val columns = ceil(maxWidth / slotWidth).toInt().coerceAtLeast(1)
             LazyVerticalGrid(columns = GridCells.Fixed(columns), state = gridState,
-                modifier = Modifier.fillMaxSize().testTag("space-discover-catalog"), contentPadding = PaddingValues(4.dp)) {
-                catalogGameItems(games, ads, "space-discover-game") { game ->
+                modifier = Modifier.fillMaxSize().testTag(if (library) "space-library-grid" else "space-discover-catalog"), contentPadding = PaddingValues(4.dp)) {
+                if (library) catalogTopAdItem(catalogAdAccess, AppPage.Library)
+                catalogGameItems(games, ads, if (library) "space-library-game" else "space-discover-game") { game ->
                     SpaceGameTile(game, selectedId == game.id, compact, reduced, showPremiumMarker,
                         modifier = Modifier.fillMaxWidth().then(if (selectedId == game.id) Modifier.focusRequester(selectedRequester) else Modifier),
                         onFocused = { onFocused(game.id) }, onClick = { onSelectGame(game) }, portraitArtwork = true)

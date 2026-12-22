@@ -221,10 +221,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (startupDataReady) updateSpaceUiSystemBars(viewModel.screenState.value, newConfig)
+        if (startupDataReady) updateSpaceUiSystemBars(viewModel.screenState.value, newConfig, reapply = true)
     }
 
-    private fun updateSpaceUiSystemBars(state: OpenNowUiState, config: Configuration = resources.configuration) {
+    private fun updateSpaceUiSystemBars(state: OpenNowUiState, config: Configuration = resources.configuration, reapply: Boolean = false) {
         val enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount
         if (spaceUiAppearanceActive != enabled) {
             spaceUiAppearanceActive = enabled
@@ -238,7 +238,7 @@ class MainActivity : ComponentActivity() {
             landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE,
             page = state.page,
         )
-        if (spaceUiSystemBarsHidden == hidden) return
+        if (spaceUiSystemBarsHidden == hidden && !(hidden && reapply)) return
         spaceUiSystemBarsHidden = hidden
         applyStreamSystemBars(streamSystemUiActive)
     }
@@ -277,7 +277,8 @@ class MainActivity : ComponentActivity() {
         if (streamSystemUiActive && event.isAndroidVolumeKey()) {
             return super.dispatchKeyEvent(event)
         }
-        if ((startupDataReady && viewModel.dispatchPartnerKey(event)) || NativeStreamInputRouter.dispatchKey(event)) {
+        // Offer shortcuts (including Hold Start) to the common menu before a provider consumes the key.
+        if (NativeStreamInputRouter.dispatchKey(event) || (startupDataReady && viewModel.dispatchPartnerKey(event))) {
             return true
         }
         val normalizedStreamUiKeyCode = NativeStreamInputRouter.normalizedStreamUiKeyCode(event)
@@ -817,7 +818,7 @@ class MainActivity : ComponentActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 4210 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            queueStatusNotifier.update(viewModel.state.value)
+            queueStatusNotifier.update(viewModel.screenState.value)
         }
     }
 

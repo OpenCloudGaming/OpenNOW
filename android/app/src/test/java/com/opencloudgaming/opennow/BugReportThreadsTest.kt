@@ -87,6 +87,7 @@ class BugReportThreadsTest {
         val multipart = output.readUtf8()
         assertTrue(multipart.contains("name=\"comment\"\r\n\r\nNew reproduction"))
         assertTrue(multipart.contains("name=\"termsAccepted\"\r\n\r\ntrue"))
+        assertTrue(multipart.contains("name=\"termsVersion\"\r\n\r\n$ANDROID_BUG_REPORT_TERMS_VERSION"))
         assertTrue(multipart.contains("name=\"reporterId\"\r\n\r\n$reporter"))
         assertTrue(multipart.contains("name=\"files\"; filename=\"new.log\""))
         assertTrue(multipart.contains("sanitized log"))
@@ -102,7 +103,10 @@ class BugReportThreadsTest {
         assertEquals("application/json; charset=utf-8", textRequest.body?.contentType().toString())
         val output = Buffer()
         textRequest.body!!.writeTo(output)
-        assertTrue(output.readUtf8().contains("\"comment\":\"More detail\""))
+        val json = output.readUtf8()
+        assertTrue(json.contains("\"comment\":\"More detail\""))
+        assertTrue(json.contains("\"termsAccepted\":true"))
+        assertTrue(json.contains("\"termsVersion\":\"$ANDROID_BUG_REPORT_TERMS_VERSION\""))
         assertTrue(runCatching { buildAndroidBugReportCommentRequest(reporter, "report", "  ") }.exceptionOrNull() is IllegalArgumentException)
     }
 

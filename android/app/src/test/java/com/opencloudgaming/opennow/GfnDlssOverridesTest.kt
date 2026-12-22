@@ -9,6 +9,20 @@ import org.junit.Test
 
 class GfnDlssOverridesTest {
     @Test
+    fun freeTierBlocksSavedOverridesEvenWithAllFeaturesAdvertised() {
+        val features = DlssOverrideEntitlements(true, true, true, listOf(3, 4))
+        val subscription = SubscriptionInfo(membershipTier = " free ", dlssOverrideEntitlements = features)
+        val saved = DlssOverrides(srModel = 1, rrModel = 1, fgModel = 1)
+        val missingTier = subscription.copy(membershipTier = "")
+
+        assertNull(subscription.availableDlssOverrides("ULTIMATE"))
+        assertNull(saved.sessionRequest(subscription.availableDlssOverrides("FREE")))
+        assertNull(missingTier.availableDlssOverrides("FREE"))
+        assertEquals(features, missingTier.availableDlssOverrides("PERFORMANCE"))
+        assertEquals(features, subscription.copy(membershipTier = "ULTIMATE").availableDlssOverrides("FREE"))
+    }
+
+    @Test
     fun persistedOverridesSurviveBackupAndOlderSettingsUseGameDefaults() {
         val overrides = DlssOverrides()
             .withSuperResolutionMode(DlssSuperResolutionMode.Custom)

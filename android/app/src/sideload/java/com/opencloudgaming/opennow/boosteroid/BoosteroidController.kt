@@ -9,6 +9,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.opencloudgaming.opennow.ActiveSessionInfo
 import com.opencloudgaming.opennow.BOOSTEROID_PROVIDER_CODE
 import com.opencloudgaming.opennow.PartnerIntegration
+import com.opencloudgaming.opennow.PartnerDiagnostics
 import com.opencloudgaming.opennow.PartnerPresentation
 import com.opencloudgaming.opennow.OpenNowUiState
 import com.opencloudgaming.opennow.OpenNowViewModel
@@ -67,6 +68,7 @@ internal data class BoosteroidLaunch(
 internal class BoosteroidController(
     application: Application,
     private val scope: CoroutineScope,
+    private val diagnostics: PartnerDiagnostics,
 ) : PartnerIntegration {
     override val providerCode = BOOSTEROID_PROVIDER_CODE
     private lateinit var accountStore: BoosteroidAccountStore
@@ -160,12 +162,15 @@ internal class BoosteroidController(
         }
         _state.update { it.copy(signingIn = true, error = null) }
         loginJob = scope.launch {
+            diagnostics.event("login started")
             boosteroidResult { http.login { prompt -> _state.update { it.copy(loginPrompt = prompt) } } }
                 .onSuccess { account ->
+                    diagnostics.event("login succeeded")
                     _state.update { it.copy(user = account.user, signingIn = false, loginPrompt = null) }
                     activate()
                 }
-                .onFailure {
+                .onFailure { error ->
+                    diagnostics.failure("login", error)
                     _state.update {
                         it.copy(signingIn = false, loginPrompt = null, error = R.string.boosteroid_sign_in_failed)
                     }
@@ -181,6 +186,7 @@ internal class BoosteroidController(
 
     override fun cancelSignIn() {
         pendingActivation = false
+        if (state.value.signingIn) diagnostics.event("login cancelled")
         loginJob?.cancel()
         _state.update { it.copy(signingIn = false, loginPrompt = null) }
     }
@@ -263,6 +269,7 @@ internal class BoosteroidController(
             val results = boosteroidResult {
                 withContext(Dispatchers.IO) { catalog.games(token, query, page, library) }
             }.getOrElse { error ->
+                diagnostics.failure(if (library) "library" else "catalog", error)
                 if (error is BoosteroidApiException && error.statusCode == 401) expireAccount()
                 else _state.update {
                     it.copy(
@@ -356,6 +363,7 @@ internal class BoosteroidController(
             }.onSuccess { session ->
                 _state.update { it.copy(launch = session?.let { launch.copy(session = it) }) }
             }.onFailure { error ->
+                diagnostics.failure("launch", error)
                 sessions.closePendingLaunches()
                 if (error is BoosteroidApiException && error.statusCode == 401) {
                     expireAccount()
@@ -386,6 +394,7 @@ internal class BoosteroidController(
 
     fun streamError(session: BoosteroidSession) {
         if (state.value.launch?.session !== session || state.value.stopping) return
+        diagnostics.failure("stream")
         _state.update { it.copy(launch = null, connected = false, error = R.string.boosteroid_session_failed) }
         token()?.let { token -> scope.launch { refreshActiveSession(token) } }
     }
@@ -398,7 +407,10 @@ internal class BoosteroidController(
             launchJob?.cancelAndJoin()
             boosteroidResult { sessions.stopSession(token) }
                 .onSuccess { _state.update { it.copy(activeSession = null) } }
-                .onFailure { _state.update { it.copy(error = R.string.boosteroid_stop_failed) } }
+                .onFailure { error ->
+                    diagnostics.failure("stop_session", error)
+                    _state.update { it.copy(error = R.string.boosteroid_stop_failed) }
+                }
             refreshActiveSession(token)
             _state.update { it.copy(stopping = false) }
         }

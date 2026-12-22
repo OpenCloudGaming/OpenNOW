@@ -31,7 +31,7 @@ internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize
     val context = LocalContext.current
     val requester = remember { FocusRequester() }
     val focused = LocalWindowInfo.current.isWindowFocused
-    val minimizeEnabled = canMinimizeStreamLaunch(state.streamStatus, state.streamSession?.isReadyForStream() == true)
+    val minimizeEnabled = state.canMinimizeLaunch()
     LaunchedEffect(focused) { if (focused) requestFocusWithRetry(requester) }
     SpaceUiTheme {
         BoxWithConstraints(Modifier.fillMaxSize().testTag("space-launch").spaceSafeViewport()) {

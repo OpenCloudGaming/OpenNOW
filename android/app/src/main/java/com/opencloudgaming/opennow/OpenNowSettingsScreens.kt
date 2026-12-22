@@ -402,14 +402,26 @@ internal fun SettingsScreen(
         }
         val touchControls: @Composable () -> Unit = {
             OnScreenControlsSettings(
-                touch = state.settings.androidTouch,
+                touch = if (state.xboxActive) state.settings.androidTouch.copy(keyboardModeEnabled = false)
+                    else state.settings.androidTouch,
+                gamepadOnly = state.xboxActive,
+                controlsVisible = if (state.xboxActive) state.settings.showXboxGamepad(tvProfile, controllerFamily != null)
+                    else state.settings.androidTouch.enabled,
+                onVisibilityChange = { visible ->
+                    if (state.xboxActive) viewModel.setXboxTouchControls(visible)
+                    else viewModel.updateTouchLayout(null, null) { it.copy(enabled = visible) }
+                },
                 stream = state.settings.stream,
                 onTouchMouseSensitivityChange = { value ->
                     viewModel.updateStreamSettings { it.copy(touchMouseSensitivity = value) }
                 },
                 presets = state.settings.touchControlPresets,
                 gyroscopeAvailable = remember { hasMobileGyroscope(touchSettingsContext) },
-                onChange = { updated -> viewModel.updateTouchLayout(null, null) { updated } },
+                onChange = { updated ->
+                    viewModel.updateTouchLayout(null, null) { current ->
+                        if (state.xboxActive) updated.withInputPreferencesFrom(current) else updated
+                    }
+                },
                 onPresetsChange = viewModel::updateTouchPresets,
                 onBack = { selectedCategory = null },
                 modifier = Modifier.fillMaxSize(),
@@ -780,8 +792,8 @@ private fun SettingsContent(
     }
     val updates = SettingsCategory.Updates
     if (selectedCategory == SettingsCategory.General && searchQuery.isBlank()) {
-        GeneralSettingsStyle {
-            SettingsDonationBanner(expressive = !LocalSpaceUiPresentation.current)
+        GeneralSettingsStyle { expressive ->
+            SettingsDonationBanner(expressive = expressive)
             ControlNavigationRow(
                 label = stringResource(updates.titleRes),
                 leadingIcon = updates.icon,
@@ -937,7 +949,9 @@ private fun SettingsContent(
                         }
                     }
                 }
-                SettingSwitch(
+                if (state.xboxActive) {
+                    XboxScreenFitRow(settings.xboxScreenFit, viewModel::setXboxScreenFit)
+                } else SettingSwitch(
                     label = stringResource(R.string.settings_stretch_stream_to_fit),
                     checked = settings.stretchStreamToFit,
                     onCheckedChange = viewModel::setStretchStreamToFit,
@@ -975,7 +989,7 @@ private fun SettingsContent(
             DlssOverrideSettings(
                 overrides = settings.dlssOverrides,
                 subscription = state.subscriptionInfo,
-                signedIn = state.authSession != null,
+                fallbackMembershipTier = state.authSession?.user?.membershipTier,
                 onChange = viewModel::updateDlssOverrides,
             )
         }
@@ -1041,15 +1055,13 @@ private fun SettingsContent(
                     ChoiceMenuRow(
                         label = stringResource(R.string.settings_color),
                         options = ColorQuality.entries.map { quality ->
-                            val available = quality.availableForCodec(settingsAvailableStream.codec) &&
-                                !(settingsAvailableStream.hdrEnabled && quality.isTenBit())
+                            val available = quality.availableForCodec(settingsAvailableStream.codec)
                             ChoiceMenuOption(
                                 value = quality.name,
                                 label = quality.label,
                                 enabled = available,
                                 badge = when {
                                     available -> null
-                                    settingsAvailableStream.hdrEnabled && quality.isTenBit() -> stringResource(R.string.settings_hdr_ten_bit_badge)
                                     settingsAvailableStream.codec == VideoCodec.AV1 && quality == ColorQuality.TenBit420 -> h264H265OnlyLabel
                                     else -> comingSoonLabel
                                 },
@@ -1063,7 +1075,9 @@ private fun SettingsContent(
                         description = stringResource(R.string.settings_stream_color_help),
                     ) { value ->
                         viewModel.updateStreamSettings { s ->
-                            s.copy(colorQuality = ColorQuality.valueOf(value)).withCodecColorCompatibility()
+                            val color = ColorQuality.valueOf(value)
+                            s.copy(colorQuality = color, hdrEnabled = s.hdrEnabled && color.isTenBit())
+                                .withCodecColorCompatibility()
                         }
                     }
                     if (settingsAvailableStream.codec == VideoCodec.AV1) {
@@ -1073,52 +1087,21 @@ private fun SettingsContent(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    val hdrDeviceAvailable by produceState(false, settingsAvailableStream.codec,
-                        settingsAvailableStream.resolution, settingsAvailableStream.fps) {
-                        value = withContext(Dispatchers.Default) {
-                            settingsAvailableStream.copy(hdrEnabled = true).withHdrDeviceSupport(context).hdrEnabled
-                        }
-                    }
-                    val hdrAvailable = hasHdrStreamingPlan(state.subscriptionInfo, fallbackMembershipTier) && hdrDeviceAvailable
-                    SettingSwitch(
-                        label = stringResource(R.string.settings_hdr),
-                        checked = settings.stream.hdrEnabled && hdrAvailable,
-                        enabled = hdrAvailable,
-                        description = stringResource(R.string.settings_hdr_desc),
-                    ) { enabled ->
-                        viewModel.updateStreamSettings { s ->
-                            s.copy(
-                                hdrEnabled = enabled,
-                                colorQuality = if (enabled) ColorQuality.EightBit420 else s.colorQuality,
-                            ).withCodecColorCompatibility()
-                        }
-                    }
-                    if (settingsAvailableStream.hdrEnabled) {
-                        Text(
-                            stringResource(R.string.settings_hdr_ten_bit_warning),
-                            color = Color(0xffffb74d),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    if (!hdrDeviceAvailable) {
-                        Text(
-                            if (state.androidTvProfile) {
-                                stringResource(R.string.settings_hdr_android_tv_compatibility_hint)
-                            } else {
-                                stringResource(R.string.settings_hdr_android_handheld_hint)
-                            },
-                            color = SettingsTextMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
+                    HdrStreamSetting(
+                        settings = settings,
+                        planAllowed = settings.nerdMode && hasHdrStreamingPlan(state.subscriptionInfo, fallbackMembershipTier),
+                        codecReport = state.codecReport,
+                        onChange = viewModel::setHdrEnabled,
+                    )
                     SettingSwitch(
                         label = stringResource(R.string.stream_panel_sharpening),
-                        checked = settings.stream.streamSharpeningEnabled,
+                        checked = settings.stream.streamSharpeningEnabled && !settingsAvailableStream.hdrEnabled,
+                        enabled = !settingsAvailableStream.hdrEnabled,
                         description = stringResource(R.string.settings_stream_sharpening_desc),
                     ) {
                         viewModel.updateStreamSettings { s -> s.copy(streamSharpeningEnabled = it) }
                     }
-                    if (settings.stream.streamSharpeningEnabled) {
+                    if (settings.stream.streamSharpeningEnabled && !settingsAvailableStream.hdrEnabled) {
                         NumberSlider(
                             label = stringResource(R.string.stream_panel_sharpening_amount),
                             value = settings.stream.streamSharpeningAmount,
@@ -1148,9 +1131,11 @@ private fun SettingsContent(
                     ) { enabled ->
                         viewModel.updateStreamSettings { s -> s.copy(browserClientMode = enabled) }
                     }
-                    ChoiceRow(stringResource(R.string.settings_region), listOf(stringResource(R.string.option_auto)) + state.regions.map { it.name }, state.regions.firstOrNull { it.url == settings.stream.region }?.name ?: stringResource(R.string.option_auto)) { label ->
-                        val url = state.regions.firstOrNull { it.name == label }?.url.orEmpty()
-                        viewModel.updateStreamSettings { s -> s.copy(region = url) }
+                    if ((state.authSession?.provider ?: state.selectedProvider).supportsRegionSelection) {
+                        ChoiceRow(stringResource(R.string.settings_region), listOf(stringResource(R.string.option_auto)) + state.regions.map { it.name }, state.regions.firstOrNull { it.url == settings.stream.region }?.name ?: stringResource(R.string.option_auto)) { label ->
+                            val url = state.regions.firstOrNull { it.name == label }?.url.orEmpty()
+                            viewModel.updateStreamSettings { s -> s.copy(region = url) }
+                        }
                     }
                     SettingSwitch(stringResource(R.string.settings_session_proxy), settings.stream.sessionProxyEnabled) { enabled ->
                         if (enabled) {
@@ -2052,9 +2037,9 @@ private fun appLaunchPageLabel(page: AppLaunchPage): String =
     }
 
 @Composable
-private fun GeneralSettingsStyle(content: @Composable () -> Unit) {
-    if (LocalSpaceUiPresentation.current) {
-        content()
+private fun GeneralSettingsStyle(content: @Composable (expressive: Boolean) -> Unit) {
+    if (LocalSpaceUiPresentation.current || LocalInterfaceStyle.current != InterfaceStyle.Material3) {
+        content(false)
         return
     }
     CompositionLocalProvider(
@@ -2068,8 +2053,7 @@ private fun GeneralSettingsStyle(content: @Composable () -> Unit) {
             verticalPadding = 14.dp,
             labelStyle = MaterialTheme.typography.titleMedium,
         ),
-        content = content,
-    )
+    ) { content(true) }
 }
 
 @Composable
@@ -2086,8 +2070,8 @@ private fun CategorySettingsSection(
         // Keep headings in search results, but avoid repeating the page title on the first card.
         val heading = if (searchQuery.isBlank() && !LocalSpaceUiPresentation.current && title == stringResource(category.titleRes)) "" else title
         when (category) {
-            SettingsCategory.General -> GeneralSettingsStyle {
-                if (generalIcon == null || LocalSpaceUiPresentation.current) {
+            SettingsCategory.General -> GeneralSettingsStyle { expressive ->
+                if (generalIcon == null || !expressive) {
                     SearchableSettingsSection(searchQuery, heading, *keywords, content = content)
                 } else {
                     SearchableSettingsSection(searchQuery, "", title, *keywords) {

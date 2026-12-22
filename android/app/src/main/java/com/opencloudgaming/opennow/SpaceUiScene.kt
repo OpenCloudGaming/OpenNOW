@@ -29,7 +29,7 @@ import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 
 internal val LocalSpaceUiPresentation = staticCompositionLocalOf { false }
 
-/** Classify the device/window independently of landscape width so phones retain square artwork. */
+/** Classify the device/window independently of landscape width for details and portrait layouts. */
 internal fun shouldUseSpacePortraitArtwork(tvProfile: Boolean, smallestScreenWidthDp: Int): Boolean =
     tvProfile || smallestScreenWidthDp >= 600
 
@@ -89,7 +89,11 @@ internal fun SpaceUiTheme(enabled: Boolean = true,
 /** Clip after applying insets: zooming artwork and entrance layers stay inside the camera-safe scene. */
 @Composable
 internal fun Modifier.spaceSafeViewport(insets: WindowInsets = WindowInsets.displayCutout): Modifier =
-    background(SpaceInk).windowInsetsPadding(insets).clipToBounds()
+    background(SpaceInk).spaceSafeContent(insets)
+
+@Composable
+internal fun Modifier.spaceSafeContent(insets: WindowInsets = WindowInsets.displayCutout): Modifier =
+    windowInsetsPadding(insets).clipToBounds()
 
 @Composable
 internal fun SpaceSceneBackdrop(url: String?) {

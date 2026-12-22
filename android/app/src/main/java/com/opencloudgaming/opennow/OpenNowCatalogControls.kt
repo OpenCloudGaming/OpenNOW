@@ -46,6 +46,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AlertDialogDefaults
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -141,6 +143,7 @@ internal fun SortPicker(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(if (compact) TopBarCompactControlHeight else 40.dp)
+                .glassEdge(controlShape)
                 .onFocusChanged { focused = it.isFocused || it.hasFocus },
             shape = controlShape,
             border = null,
@@ -191,7 +194,9 @@ internal fun SelectedFilterChips(options: List<CatalogFilterOption>, selectedIds
             AssistChip(
                 onClick = { onToggle(option.id) },
                 label = { Text(option.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.92f)),
+                modifier = Modifier.glassSurface(RoundedCornerShape(50)),
+                shape = if (glassEnabled) RoundedCornerShape(50) else AssistChipDefaults.shape,
+                border = if (glassEnabled) null else BorderStroke(2.dp, Color.White.copy(alpha = 0.92f)),
             )
         }
         if (selectedOptions.size > 4) {
@@ -262,6 +267,7 @@ internal fun FilterMenu(
             onClick = { expanded = true },
             modifier = Modifier
                 .height(if (compact) TopBarCompactControlHeight else 36.dp)
+                .glassEdge(filterControlShape)
                 .onFocusChanged { focused = it.isFocused || it.hasFocus },
             shape = filterControlShape,
             border = null,
@@ -279,7 +285,10 @@ internal fun FilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
+            val dialogShape = RoundedCornerShape(28.dp)
             AlertDialog(
+                modifier = Modifier.glassSurface(dialogShape),
+                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -291,7 +300,7 @@ internal fun FilterMenu(
                 },
                 text = {
                     LazyColumn(
-                        modifier = Modifier.fillMaxHeight(0.6f),
+                        modifier = if (glassEnabled) Modifier else Modifier.fillMaxHeight(0.6f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(options) { option ->
@@ -359,9 +368,11 @@ internal fun CatalogSortFilterMenu(
         stringResource(R.string.catalog_sort_filter_active, selectedFilterIds.size)
     }
     var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(if (glassEnabled) 20.dp else 14.dp)
     Box(modifier) {
         Surface(
-            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.glassEdge(shape),
+            shape = shape,
             color = Color.White.copy(alpha = 0.1f),
             border = null,
         ) {
@@ -394,7 +405,10 @@ internal fun CatalogSortFilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
+            val dialogShape = RoundedCornerShape(28.dp)
             AlertDialog(
+                modifier = Modifier.glassSurface(dialogShape),
+                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -406,7 +420,7 @@ internal fun CatalogSortFilterMenu(
                 },
                 text = {
                     LazyColumn(
-                        modifier = Modifier.fillMaxHeight(0.68f),
+                        modifier = if (glassEnabled) Modifier else Modifier.fillMaxHeight(0.68f),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         item {
@@ -466,7 +480,8 @@ private fun CatalogMenuChoiceRow(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(9.dp)
+    val radius = if (glassEnabled) 18.dp else 9.dp
+    val shape = RoundedCornerShape(radius)
     Box(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -499,7 +514,7 @@ private fun CatalogMenuChoiceRow(
         }
         InteractionFocusFrame(
             visible = focused,
-            cornerRadius = 9.dp,
+            cornerRadius = radius,
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
     }

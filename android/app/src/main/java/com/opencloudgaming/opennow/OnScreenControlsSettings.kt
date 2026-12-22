@@ -70,6 +70,7 @@ internal fun OnScreenControlsSettings(
     livePreview: Boolean = false,
     controlsVisible: Boolean = touch.enabled,
     gamepadLayoutActive: Boolean = !touch.keyboardModeEnabled,
+    gamepadOnly: Boolean = false,
     onVisibilityChange: (Boolean) -> Unit = { onChange(touch.copy(enabled = it)) },
     onModeChange: (Boolean) -> Unit = { onChange(touch.copy(keyboardModeEnabled = it)) },
     onEditLayout: (() -> Unit)? = null,
@@ -216,7 +217,7 @@ internal fun OnScreenControlsSettings(
                                             leadingIcon = Icons.Outlined.SportsEsports,
                                             onClick = { openPage(TouchSettingsPage.Gamepad) },
                                         )
-                                        ControlNavigationRow(
+                                        if (!gamepadOnly) ControlNavigationRow(
                                             stringResource(R.string.controls_keyboard),
                                             value = stringResource(if (touch.keyboardModeEnabled) R.string.controls_selected else R.string.controls_keyboard_hint),
                                             leadingIcon = Icons.Outlined.Keyboard,
@@ -260,6 +261,11 @@ internal fun OnScreenControlsSettings(
                                         { onChange(touch.withControlVisible(TouchControlGroup.LeftStick, it)) },
                                     )
                                 }
+                                item {
+                                    ControlSwitchRow(stringResource(R.string.keyboard_sprint_lock), touch.keyboardSprintLock,
+                                        { onChange(touch.copy(keyboardSprintLock = it)) },
+                                        description = stringResource(R.string.keyboard_sprint_hint))
+                                }
                                 items(touch.keyboardButtons, key = { it.id }) { button ->
                                     ControlNavigationRow(
                                         label = keyboardButtonOption(button.actionId)?.label ?: button.actionId,
@@ -269,7 +275,7 @@ internal fun OnScreenControlsSettings(
                                 }
                             }
                             TouchSettingsPage.Gamepad -> {
-                                item { TouchLayoutSelection(gamepadLayoutActive) { onModeChange(false) } }
+                                if (!gamepadOnly) item { TouchLayoutSelection(gamepadLayoutActive) { onModeChange(false) } }
                                 item { notice() }
                                 item { editLayout() }
                                 item {

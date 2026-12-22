@@ -118,7 +118,6 @@ internal const val GFN_APP_METADATA_QUERY_HASH = "cf8b620dfd03617017ba7c858cee65
 
 private data class CloudMatchClientIdentity(
     val platformName: String,
-    val persistGameSettings: Boolean,
     val streamer: String,
     val clientType: String,
     val clientVersion: String,
@@ -130,7 +129,6 @@ private data class CloudMatchClientIdentity(
 
 private val NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "browser",
-    persistGameSettings = false,
     streamer = "WEBRTC",
     clientType = "BROWSER",
     clientVersion = GFN_BROWSER_CLIENT_VERSION,
@@ -152,7 +150,6 @@ private val NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY = NVIDIA_BROWSER_CLOUD_M
 
 private val NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "windows",
-    persistGameSettings = true,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -170,7 +167,6 @@ private val NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
 // descriptor (monitorId/positionX/Y/dpi=100).
 private val NVIDIA_NATIVE_TOUCH_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "browser",
-    persistGameSettings = false,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -199,7 +195,6 @@ private val NVIDIA_NATIVE_ANDROID_CLOUD_MATCH_IDENTITY = NVIDIA_NATIVE_TOUCH_CLO
 // Default high-quality allocation for Android TVs other than an explicitly detected SHIELD.
 private val NVIDIA_NATIVE_TV_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "android",
-    persistGameSettings = false,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -211,7 +206,6 @@ private val NVIDIA_NATIVE_TV_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
 
 private val ALLIANCE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "windows",
-    persistGameSettings = true,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -277,10 +271,11 @@ private fun cloudMatchClientIdentity(
     return requestedNativeIdentity ?: NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY
 }
 
-// NVIDIA's paid plans can persist graphics settings even on browser and touch allocations.
-// Keep the existing identity defaults for partner sessions and unverified memberships.
-private fun CloudMatchClientIdentity.shouldPersistGameSettings(settings: StreamSettings?, streamingBaseUrl: String?): Boolean =
-    persistGameSettings || (settings?.canPersistInGameSettings == true && !isAllianceCloudMatchBase(streamingBaseUrl))
+private fun JsonObjectBuilder.putGameGraphicsSettings() {
+    put("useOps", true)
+    // Request persistence on create and resume. The provider decides eligibility.
+    put("enablePersistingInGameSettings", true)
+}
 
 private fun cloudMatchPlatformName(identity: CloudMatchClientIdentity, appLaunchMode: Int): String =
     if (appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY && identity != NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY) {
@@ -756,11 +751,10 @@ internal fun buildMinimalClaimRequestBody(
             put("parentSessionId", JsonNull)
             put("appId", appId.toIntOrNull() ?: 0)
             put("appLaunchMode", appLaunchMode)
-            put("useOps", true)
+            putGameGraphicsSettings()
             put("clientDisplayHdrCapabilities", if (profile?.hdrEnabled == true) hdrCapabilitiesJson() else JsonNull)
             put("accountLinked", true)
             put("partnerCustomData", "")
-            put("enablePersistingInGameSettings", identity.shouldPersistGameSettings(settings, streamingBaseUrl))
             put("userAge", 26)
             if (settings != null && profile != null) {
                 put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile))
@@ -3594,7 +3588,7 @@ class GfnSessionRepository(
                 putJsonArray("clientRequestMonitorSettings") {
                     add(monitorSettings(profile, settings.fps, identity))
                 }
-                put("useOps", true)
+                putGameGraphicsSettings()
                 put("audioMode", 2)
                 put("metaData", streamSessionMetadata(settings, profile, physicalDisplayResolution, streamingBaseUrl))
                 put("sdrHdrMode", if (profile.hdrEnabled) 1 else 0)
@@ -3605,7 +3599,6 @@ class GfnSessionRepository(
                 put("appLaunchMode", appLaunchMode)
                 put("partnerCustomData", "")
                 put("accountLinked", accountLinked)
-                put("enablePersistingInGameSettings", identity.shouldPersistGameSettings(settings, streamingBaseUrl))
                 put("userAge", 26)
                 put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile, dlssOverrides))
             }

@@ -16,6 +16,24 @@ import org.junit.Test
 
 class DiagnosticHistoryStoreTest {
     @Test
+    fun latestPartnerFailureSurvivesAnImmediateRestartWithinItsByteBudget() {
+        val directory = Files.createTempDirectory("partner-history").toFile()
+        try {
+            val writer = DiagnosticHistoryStore(directory)
+            writer.beginAppRun()
+            writer.savePartnerFailure(100L, "obsolete")
+            writer.savePartnerFailure(200L, "[XBOX] failed step=xsts http=401")
+            val next = DiagnosticHistoryStore(directory)
+            next.beginAppRun()
+            assertEquals(PreviousDiagnosticSnapshot(200L, "[XBOX] failed step=xsts http=401"), next.lastPartnerFailure())
+            assertTrue(directory.walk().filter { it.isFile }.sumOf { it.length() } <= DIAGNOSTIC_PARTNER_FAILURE_BYTES)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+
+    @Test
     fun nextProcessRetainsLatestCompleteStreamCheckpointAfterInterruptedWrite() {
         val directory = Files.createTempDirectory("stream-checkpoint").toFile()
         try {

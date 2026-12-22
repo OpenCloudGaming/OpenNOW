@@ -1,9 +1,15 @@
 package com.opencloudgaming.opennow.xbox.auth
 
 import android.content.Context
+import com.opencloudgaming.opennow.XboxRegion
+import com.opencloudgaming.opennow.XboxRouting
+import com.opencloudgaming.opennow.PartnerDiagnostics
+import com.opencloudgaming.opennow.xbox.XboxHttpFailure
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -29,15 +35,39 @@ data class CloudRegion(
     val isDefault: Boolean,
 )
 
-data class XCloudSessionAuth(
+internal val XboxRegion.serverHost: String?
+    get() = if (directLogin) "$code.core.gssv-play-prod.xboxlive.com" else null
+
+internal fun XboxRegion.loginHost(offering: String) = serverHost ?: "$offering.gssv-play-prod.xboxlive.com"
+
+// Preserve existing direct routes. For other regions use the validated endpoint from Xbox,
+// since the display name is not necessarily the hostname prefix.
+internal fun XboxRegion.streamingHost(regions: List<CloudRegion>, offering: String): String {
+    serverHost?.let { return it }
+    if (this == XboxRegion.Auto) {
+        return regions.firstOrNull { it.isDefault }?.baseUri ?: regions.firstOrNull()?.baseUri ?: loginHost(offering)
+    }
+    return regions.firstOrNull { it.name.filter(Char::isLetterOrDigit).equals(code, ignoreCase = true) }
+        ?.baseUri ?: throw XboxRegionUnavailable()
+}
+
+// Only the cloud token exchange uses the sign-in country, including the free-to-play fallback.
+internal fun XboxRouting.cloudLoginRequest(offering: String) = Request.Builder()
+    .url("https://${region.loginHost(offering)}/v2/login/user")
+    .header("x-gssv-client", "XboxComBrowser")
+    .apply { country.address?.let { header("X-Forwarded-For", it) } }
+
+internal data class XCloudSessionAuth(
+    val routing: XboxRouting,
     val gsToken: String,
     val host: String,
     val regions: List<CloudRegion>,
     val expiresAtMs: Long,
 )
 
-class AuthRepository(context: Context) {
+internal class AuthRepository(context: Context, private val diagnostics: PartnerDiagnostics) {
     companion object {
+        private const val XBOX_LIVE = "http://xboxlive.com"
         private const val CLIENT_ID = "1f907974-e22b-4810-a9de-d9647380c97e"
         private const val SCOPE = "xboxlive.signin openid profile offline_access"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -53,14 +83,15 @@ class AuthRepository(context: Context) {
         set(value) { prefs.edit().putBoolean("active", value).apply() }
 
     fun hasSavedRefreshToken() = prefs.contains("refresh")
-    fun gamertag() = prefs.getString("tag", null)
+    fun gamertag() = prefs.getString("tag", null)?.takeIf { it.isNotBlank() }
+    fun gamerpic() = prefs.getString("gamerpic", null)
     private fun refreshToken(): String? {
         val saved = prefs.getString("refresh", null) ?: return null
         return try {
             cipher.decrypt(saved)
-        } catch (_: java.security.GeneralSecurityException) {
+        } catch (error: java.security.GeneralSecurityException) {
             prefs.edit().clear().apply()
-            null
+            throw error
         }
     }
     private fun saveToken(token: String) {
@@ -72,13 +103,18 @@ class AuthRepository(context: Context) {
         prefs.edit().clear().apply()
     }
 
-    suspend fun credentials() = lock.withLock {
-        session?.takeIf { it.expiresAtMs > System.currentTimeMillis() + 60_000 }
-            ?: refreshAndLogin().also { session = it }
+    suspend fun credentials(routing: XboxRouting) = lock.withLock {
+        session?.takeIf { it.routing == routing && it.expiresAtMs > System.currentTimeMillis() + 60_000 }
+            ?: XboxAuthAttempt(diagnostics, "refresh", routing).run { refreshAndLogin().also { session = it } }
     }
 
-    suspend fun login(code: DeviceCodeResponse) = lock.withLock {
-        pollDeviceCodeAndLogin(code).also { session = it }
+    suspend fun login(attempt: XboxAuthAttempt, onApproved: () -> Unit, onPrompt: (DeviceCodeResponse) -> Unit) = with(attempt) {
+        step = "device_code"
+        val code = startDeviceCodeAuth()
+        onPrompt(code)
+        step = "oauth_poll"
+        diagnostics.event("login waiting_for_approval")
+        lock.withLock { pollDeviceCodeAndLogin(code, onApproved).also { session = it } }
     }
 
     /**
@@ -100,12 +136,12 @@ class AuthRepository(context: Context) {
             .build()
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("MSAL transfer token failed (${resp.code})")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             JSONObject(txt).getString("access_token")
         }
     }
 
-    suspend fun startDeviceCodeAuth(): DeviceCodeResponse = withContext(Dispatchers.IO) {
+    private suspend fun startDeviceCodeAuth(): DeviceCodeResponse = withContext(Dispatchers.IO) {
         val body = FormBody.Builder()
             .add("client_id", CLIENT_ID)
             .add("scope", SCOPE)
@@ -116,7 +152,7 @@ class AuthRepository(context: Context) {
             .build()
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("Device code failed (${resp.code})")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             val json = JSONObject(txt)
             DeviceCodeResponse(
                 userCode = json.getString("user_code"),
@@ -129,7 +165,7 @@ class AuthRepository(context: Context) {
         }
     }
 
-    private suspend fun pollDeviceCodeAndLogin(deviceCode: DeviceCodeResponse): XCloudSessionAuth = withContext(Dispatchers.IO) {
+    private suspend fun XboxAuthAttempt.pollDeviceCodeAndLogin(deviceCode: DeviceCodeResponse, onApproved: () -> Unit): XCloudSessionAuth = withContext(Dispatchers.IO) {
         val deadline = System.currentTimeMillis() + deviceCode.expiresIn * 1000L
         var intervalMs = (deviceCode.interval.coerceAtLeast(1)) * 1000L
         while (System.currentTimeMillis() < deadline) {
@@ -147,6 +183,7 @@ class AuthRepository(context: Context) {
                 http.newCall(req).execute()
             } catch (e: IOException) {
                 // A DNS blip or a Wi-Fi/mobile handover must not end the sign-in.
+                pollFailed(e)
                 continue
             }
             resp.use { answer ->
@@ -157,8 +194,10 @@ class AuthRepository(context: Context) {
                     val accessToken = json.getString("access_token")
                     val refreshToken = json.optString("refresh_token", "")
                     require(refreshToken.isNotBlank())
+                    withContext(Dispatchers.Main.immediate) { onApproved() }
                     val result = retrying { exchangeAccessTokenForXCloud(accessToken) }
                     coroutineContext.ensureActive()
+                    step = "save_credentials"
                     saveToken(refreshToken)
                     return@withContext result
                 }
@@ -166,28 +205,30 @@ class AuthRepository(context: Context) {
                 when (err) {
                     "authorization_pending" -> Unit
                     "slow_down" -> intervalMs += 2000L
-                    else -> throw IOException("OAuth polling failed ($err)")
+                    else -> throw XboxHttpFailure(answer.code, txt)
                 }
             }
         }
-        throw IOException("Device code expired before sign-in completed.")
+        step = "device_code_expired"
+        throw java.net.SocketTimeoutException("Device code expired before sign-in completed.")
     }
 
     /** Retries transient network failures; DNS blips are common on mobile. */
-    private suspend fun <T> retrying(times: Int = 3, block: () -> T): T {
+    private suspend fun <T> XboxAuthAttempt.retrying(times: Int = 3, block: suspend () -> T): T {
         var attempt = 0
         while (true) {
             try {
                 return block()
             } catch (e: IOException) {
                 attempt++
-                if (attempt >= times) throw e
+                if (attempt >= times || !shouldRetry(e)) throw e
+                retries++
                 delay(500L * attempt)
             }
         }
     }
 
-    private suspend fun refreshAndLogin(): XCloudSessionAuth = withContext(Dispatchers.IO) {
+    private suspend fun XboxAuthAttempt.refreshAndLogin(): XCloudSessionAuth = withContext(Dispatchers.IO) {
         val refreshToken = refreshToken()
             ?: throw IOException("No saved refresh token.")
         val body = FormBody.Builder()
@@ -204,22 +245,24 @@ class AuthRepository(context: Context) {
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
             if (!resp.isSuccessful) {
-                if (resp.code == 400 && JSONObject(txt).optString("error") == "invalid_grant") {
+                if (resp.code == 400 && runCatching { JSONObject(txt).optString("error") }.getOrNull() == "invalid_grant") {
                     prefs.edit().clear().apply()
                 }
-                throw IOException("Token refresh failed (${resp.code})")
+                throw XboxHttpFailure(resp.code, txt)
             }
             val json = JSONObject(txt)
             val newRefresh = json.optString("refresh_token", "")
             if (newRefresh.isNotBlank()) {
+                step = "save_credentials"
                 saveToken(newRefresh)
             }
+            step = "refresh"
             retrying { exchangeAccessTokenForXCloud(json.getString("access_token")) }
         }
     }
 
     /** Xbox Live user authenticate: the token and its user hash (uhs). */
-    private fun xblUserToken(msaAccessToken: String): Pair<String, String> {
+    private fun xblUserToken(msaAccessToken: String): String {
         val payload = JSONObject().apply {
             put("Properties", JSONObject().apply {
                 put("AuthMethod", "RPS")
@@ -238,31 +281,47 @@ class AuthRepository(context: Context) {
             .build()
         return http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("XBL auth failed (${resp.code})")
-            val json = JSONObject(txt)
-            val token = json.getString("Token")
-            val hash = json.optJSONObject("DisplayClaims")
-                ?.optJSONArray("xui")
-                ?.optJSONObject(0)
-                ?.optString("uhs", "")
-                .orEmpty()
-            token to hash
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
+            JSONObject(txt).getString("Token")
         }
     }
 
-    private fun exchangeAccessTokenForXCloud(msaAccessToken: String): XCloudSessionAuth {
-        val (userToken, userHash) = xblUserToken(msaAccessToken)
-        if (userHash.isNotBlank()) fetchGamertag(userToken, userHash)?.let {
-            prefs.edit().putString("tag", it).apply()
+    // Profile and game streaming use different XSTS audiences. An unavailable profile must
+    // never prevent a player from connecting to the streaming service.
+    private suspend fun XboxAuthAttempt.exchangeAccessTokenForXCloud(msaAccessToken: String): XCloudSessionAuth = coroutineScope {
+        step = "xbox_live"
+        val userToken = xblUserToken(msaAccessToken)
+        val profile = async {
+            runCatching { fetchProfile(userToken) }.getOrNull()
         }
+        step = "xsts"
+        val streamingToken = authorize(userToken, "http://gssv.xboxlive.com/")
+        val token = streamingToken.getString("Token")
+        val result = try {
+            step = "xgpuweb"
+            requestGsToken(token, "xgpuweb", routing)
+        } catch (error: IOException) {
+            fallback(error)
+            step = "xgpuwebf2p"
+            requestGsToken(token, "xgpuwebf2p", routing)
+        }
+        val identity = profile.await()
+        coroutineContext.ensureActive()
+        val tag = identity?.tag ?: streamingToken.userClaims()?.gamertag()
+        prefs.edit().apply {
+            if (tag != null) putString("tag", tag)
+            identity?.picture?.let { putString("gamerpic", it) }
+        }.apply()
+        result
+    }
 
-        // 2. XSTS Authorize for GSSV
+    private fun authorize(userToken: String, audience: String): JSONObject {
         val xstsPayload = JSONObject().apply {
             put("Properties", JSONObject().apply {
                 put("SandboxId", "RETAIL")
                 put("UserTokens", JSONArray().put(userToken))
             })
-            put("RelyingParty", "http://gssv.xboxlive.com/")
+            put("RelyingParty", audience)
             put("TokenType", "JWT")
         }
         val xstsReq = Request.Builder()
@@ -272,65 +331,53 @@ class AuthRepository(context: Context) {
             .header("Referer", "https://www.xbox.com/")
             .post(xstsPayload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        val gssvXstsToken = http.newCall(xstsReq).execute().use { resp ->
-            val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("XSTS GSSV auth failed (${resp.code})")
-            JSONObject(txt).getString("Token")
-        }
-
-        // 3. Exchange for xCloud GSSV token (try xgpuweb first, fallback to xgpuwebf2p)
-        return try {
-            requestGsToken(gssvXstsToken, "xgpuweb")
-        } catch (e: IOException) {
-            requestGsToken(gssvXstsToken, "xgpuwebf2p")
+        return http.newCall(xstsReq).apply {
+            if (audience == XBOX_LIVE) timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS)
+        }.execute().use { resp ->
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, resp.peekBody(16_384L).string())
+            JSONObject(resp.body.string())
         }
     }
 
-    /**
-     * The gamertag is the one account fact the GSSV token does not carry, and the profile endpoint
-     * accepts the same Xbox Live user token we just minted.
-     */
-    private fun fetchGamertag(userToken: String, userHash: String): String? {
+    private fun fetchProfile(userToken: String): XboxProfile {
+        val web = authorize(userToken, XBOX_LIVE)
+        val claims = web.userClaims()
+        val fallback = XboxProfile(claims?.gamertag(), null)
+        val hash = claims?.optString("uhs")?.takeIf { it.isNotBlank() } ?: return fallback
         val req = Request.Builder()
-            .url("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
-            .header("Authorization", "XBL3.0 x=$userHash;$userToken")
-            .header("x-xbl-contract-version", "2")
+            .url("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayName,GameDisplayPicRaw")
+            .header("Authorization", "XBL3.0 x=$hash;${web.getString("Token")}")
+            .header("x-xbl-contract-version", "3")
             .header("Accept", "application/json")
-            .get()
             .build()
         return runCatching {
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val settings = JSONObject(resp.body.string())
-                    .optJSONArray("profileUsers")
-                    ?.optJSONObject(0)
-                    ?.optJSONArray("settings")
-                if (settings == null) return null
-                for (i in 0 until settings.length()) {
-                    val entry = settings.optJSONObject(i)
-                    if (entry != null && entry.optString("id") == "Gamertag") {
-                        return entry.optString("value")
+            http.newCall(req).apply { timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS) }.execute().use { resp ->
+                if (!resp.isSuccessful) return fallback
+                val settings = JSONObject(resp.body.string()).optJSONArray("profileUsers")
+                    ?.optJSONObject(0)?.optJSONArray("settings") ?: return fallback
+                val fields = buildMap {
+                    for (i in 0 until settings.length()) {
+                        val entry = settings.optJSONObject(i) ?: continue
+                        put(entry.optString("id"), entry.optString("value"))
                     }
                 }
-                return null
+                xboxProfile(fields, fallback.tag)
             }
-        }.getOrNull()
+        }.getOrDefault(fallback)
     }
 
-    private fun requestGsToken(xstsToken: String, offering: String): XCloudSessionAuth {
+    private fun requestGsToken(xstsToken: String, offering: String, routing: XboxRouting): XCloudSessionAuth {
         val payload = JSONObject().apply {
             put("token", xstsToken)
             put("offeringId", offering)
         }
-        val req = Request.Builder()
-            .url("https://$offering.gssv-play-prod.xboxlive.com/v2/login/user")
-            .header("x-gssv-client", "XboxComBrowser")
+        val req = routing.cloudLoginRequest(offering)
             .header("Cache-Control", "no-store, must-revalidate, no-cache")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         http.newCall(req).execute().use { resp ->
             val txt = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("GSSV $offering login failed (${resp.code})")
+            if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             val json = JSONObject(txt)
             val gsToken = json.getString("gsToken")
             val durationSec = json.optLong("durationInSeconds", 3600L)
@@ -351,11 +398,10 @@ class AuthRepository(context: Context) {
                     }
                 }
             }
-            val chosenHost = regions.firstOrNull { it.isDefault }?.baseUri
-                ?: regions.firstOrNull()?.baseUri
-                ?: "$offering.gssv-play-prod.xboxlive.com"
+            val chosenHost = routing.region.streamingHost(regions, offering)
 
             return XCloudSessionAuth(
+                routing = routing,
                 gsToken = gsToken,
                 host = chosenHost,
                 regions = regions,
@@ -363,4 +409,17 @@ class AuthRepository(context: Context) {
             )
         }
     }
+}
+
+private fun JSONObject.userClaims() = optJSONObject("DisplayClaims")?.optJSONArray("xui")?.optJSONObject(0)
+private fun JSONObject.gamertag() = optString("gtg").takeIf { it.isNotBlank() && it != "null" }
+
+internal data class XboxProfile(val tag: String?, val picture: String?)
+
+internal fun xboxProfile(fields: Map<String, String>, claim: String?): XboxProfile {
+    fun field(key: String) = fields[key]?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+    return XboxProfile(
+        tag = field("Gamertag") ?: claim ?: field("GameDisplayName"),
+        picture = field("GameDisplayPicRaw")?.takeIf { it.startsWith("https://") },
+    )
 }

@@ -135,6 +135,7 @@ class DiagnosticSchemaTest {
             "events" to array(obj(mapOf("timestamp" to str, "category" to str, "message" to str))),
             "api" to array(api), "sessionScore" to score,
             "processExitHistory" to descriptor(DiagnosticProcessExitHistory.serializer().descriptor),
+            "lastPartnerFailure" to obj(mapOf("timestamp" to str, "summary" to str)),
             "previousJavaCrash" to obj(mapOf(
                 "scope" to constant("previous_process_uncaught_java_exception"),
                 "timestampEpochMs" to int, "timestamp" to str,
@@ -148,7 +149,7 @@ class DiagnosticSchemaTest {
             put("\$schema", "https://json-schema.org/draft/2020-12/schema")
             put("title", "OpenNOW Android diagnostic parser format 2")
             put("anyOf", JsonArray(listOf(
-                obj(properties, properties.keys.filter { it !in setOf("codecs", "lastCompletedStream", "streamConnections", "previousJavaCrash") }),
+                obj(properties, properties.keys.filter { it !in setOf("codecs", "lastCompletedStream", "streamConnections", "previousJavaCrash", "lastPartnerFailure") }),
                 obj(mapOf("schemaVersion" to buildJsonObject { put("const", 2) },
                     "incomplete" to buildJsonObject { put("const", true) },
                     "persistence" to JsonObject(obj(mapOf("truncated" to buildJsonObject { put("const", true) },

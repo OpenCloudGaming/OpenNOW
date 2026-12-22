@@ -97,8 +97,8 @@ internal fun ConfigurableTouchOverlay(
             onSaveAllOffsets = { offsets ->
                 update { it.copy(offsets = it.offsets + offsets) }
             },
-            onButtonAppearanceChange = { button, appearance ->
-                update { it.withButtonAppearance(button, appearance) }
+            onButtonEdit = { edited ->
+                update { it.copy(buttonAppearances = edited.buttonAppearances, keyboardButtons = edited.keyboardButtons) }
             },
             onKeyboardButtonAdd = { actionId ->
                 newKeyboardOverlayButton(actionId)?.let { button ->
@@ -111,8 +111,8 @@ internal fun ConfigurableTouchOverlay(
             onKeyboardStickVisibleChange = { visible ->
                 update { it.withControlVisible(TouchControlGroup.LeftStick, visible) }
             },
-            onKeyboardStickScaleChange = { scale ->
-                update { it.copy(leftStickScale = scale) }
+            onKeyboardStickChange = { scale, sprint ->
+                update { it.copy(leftStickScale = scale, keyboardSprintLock = sprint) }
             },
             inputEnabled = inputEnabled,
             inputResetKey = inputResetKey,
@@ -125,7 +125,7 @@ internal fun ConfigurableTouchOverlay(
         TouchStickSizeDialog(
             title = stringResource(group.title),
             scale = group.value(touch),
-            onSave = { value -> update { group.resize(it, value) } },
+            onSave = { value, _ -> update { group.resize(it, value) } },
             onRemove = null,
             onDismiss = { resizing = null },
         )

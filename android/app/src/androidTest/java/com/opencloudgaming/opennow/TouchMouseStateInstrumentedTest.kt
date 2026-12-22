@@ -41,7 +41,7 @@ class TouchMouseStateInstrumentedTest {
             try {
                 router.setTouchMouseEnabled(true)
                 router.setTouchMouseButtonsEnabled(false)
-                router.setMouseDirectClick(false)
+                router.setMouseDirectClick(DirectClickMode.Off)
                 router.setTouchControllerVisible(true)
                 router.setTouchControllerPassthroughBound("fire", 440, 80, 620, 150)
                 router.setCaptureAllTouch(true)

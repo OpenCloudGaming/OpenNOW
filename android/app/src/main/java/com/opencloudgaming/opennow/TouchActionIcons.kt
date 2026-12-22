@@ -10,6 +10,13 @@ import androidx.compose.ui.unit.dp
 
 /** Shared, cached artwork for the icon picker, button preview, and streaming controls. */
 internal object TouchActionIcons {
+    val Wheel: ImageVector = actionIcon(
+        name = "TouchWheel",
+        outline = "M16 12 A4 4 0 1 1 8 12 A4 4 0 1 1 16 12 Z " +
+            "M3 8 Q4.5 4.5 8 3 M16 3 Q19.5 4.5 21 8 M21 16 Q19.5 19.5 16 21 M8 21 Q4.5 19.5 3 16",
+        solid = "M12 1 L15 5 H9 Z M23 12 L19 15 V9 Z M12 23 L9 19 H15 Z M1 12 L5 9 V15 Z",
+    )
+
     val Aim: ImageVector = actionIcon(
         name = "TouchAim",
         outline = "M9 5.7 A7 7 0 0 0 5.7 9 M5.7 15 A7 7 0 0 0 9 18.3 " +

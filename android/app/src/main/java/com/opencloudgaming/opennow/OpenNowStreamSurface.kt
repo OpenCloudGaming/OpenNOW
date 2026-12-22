@@ -333,11 +333,12 @@ internal fun StreamScreen(
         physicalControllerPromptOpen || inputModePromptOpen != null || touchLayoutEditing || statusBarDragging
     val streamKeyboardImeVisible = keyboardOpen && WindowInsets.ime.getBottom(density) > 0
     val directClickEnabled = state.settings.androidTouch.mouseDirectClick && touchInputEnabled
+    val lockExternalMouse = state.settings.externalMousePointerLock && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+    val directClickMode = directClickModeForStream(directClickEnabled, lockExternalMouse)
     val externalMousePointerCaptureActive = shouldEnableExternalMousePointerCapture(
         streamReady = streamReady,
         streamOverlayOpen = streamOverlayOpen,
-        pointerLockEnabled = state.settings.externalMousePointerLock,
-        directClickEnabled = directClickEnabled,
+        pointerLockEnabled = lockExternalMouse,
     )
     DisposableEffect(activity, externalMousePointerCaptureActive) {
         val host = activity as? MainActivity
@@ -736,11 +737,11 @@ internal fun StreamScreen(
     // setTouchMouseEnabled during PiP, but external mouse and touchpad events reach direct click
     // through their own path and would otherwise be mapped against the tiny PiP window.
     LaunchedEffect(
-        directClickEnabled,
+        directClickMode,
         state.settings.androidTouch.experimentalSlideDirectClick,
     ) {
         NativeStreamInputRouter.setMouseDirectClick(
-            directClickEnabled,
+            directClickMode,
             experimentalSlideDirectClick = state.settings.androidTouch.experimentalSlideDirectClick,
         )
     }
@@ -1128,12 +1129,7 @@ internal fun StreamScreen(
             // Keep the decoded frame untouched when the Quick Menu is open. A full-screen
             // translucent wash over SurfaceViewRenderer looked like a stuck grey compositor
             // layer on physical devices; the panel has its own opaque fill and border.
-            AnimatedVisibility(
-                visible = controlsOpen,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 4 }) + scaleIn(initialScale = 0.96f),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 4 }) + scaleOut(targetScale = 0.96f),
-                modifier = Modifier.align(Alignment.BottomEnd),
-            ) {
+            AnimatedStreamMenu(controlsOpen, Modifier.align(Alignment.BottomEnd)) {
                 StreamControlsPanel(
                     gameTitle = game?.title ?: stringResource(R.string.settings_section_stream),
                     status = (state.queuePosition?.let { "Queue $it" } ?: streamState).takeUnless(::shouldHideStreamStatusText),
@@ -1519,6 +1515,18 @@ internal fun StreamScreen(
     }
 }
 
+@Composable
+internal fun AnimatedStreamMenu(controlsOpen: Boolean, modifier: Modifier, content: @Composable () -> Unit) {
+    AnimatedVisibility(
+        visible = controlsOpen,
+        enter = fadeIn() + slideInVertically(initialOffsetY = { it / 4 }) + scaleIn(initialScale = 0.96f),
+        exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 4 }) + scaleOut(targetScale = 0.96f),
+        modifier = modifier,
+    ) {
+        content()
+    }
+}
+
 internal fun shouldShowAndroidTouchControls(
     tvProfile: Boolean,
     touchInputEnabled: Boolean,
@@ -1864,9 +1872,7 @@ internal fun shouldEnableExternalMousePointerCapture(
     streamReady: Boolean,
     streamOverlayOpen: Boolean,
     pointerLockEnabled: Boolean,
-    directClickEnabled: Boolean,
-): Boolean = shouldHideExternalMousePointer(streamReady, streamOverlayOpen) &&
-    pointerLockEnabled && !directClickEnabled // Captured mouse events carry relative deltas.
+): Boolean = shouldHideExternalMousePointer(streamReady, streamOverlayOpen) && pointerLockEnabled
 
 internal fun shouldHideExternalMousePointer(
     streamReady: Boolean,

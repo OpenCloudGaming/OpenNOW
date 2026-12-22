@@ -45,17 +45,18 @@ class GfnApiTest {
         }
     }
 
-    @Test fun graphicsPersistenceKeepsFreeAndAllianceTouchDefaults() {
+    @Test fun freeAndAllianceTouchSessionsRequestGraphicsPersistence() {
         val paid = StreamSettings().eligibleForAndroidLaunch(null, "PERFORMANCE", false)
         val free = paid.eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "FREE"), null, false)
         for ((settings, base) in listOf(
             free to "https://prod.cloudmatchbeta.nvidiagrid.net",
+            StreamSettings() to "https://prod.cloudmatchbeta.nvidiagrid.net",
             paid to "https://my-yes.yes.geforcenow.nvidiagrid.net",
         )) {
             val request = buildMinimalClaimRequestBody(
                 "123", "device", settings, streamingBaseUrl = base, appLaunchMode = GfnAppLaunchMode.TOUCH_FRIENDLY,
             ).getValue("sessionRequestData").jsonObject
-            assertFalse(request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+            assertTrue(request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         }
     }
 
@@ -615,7 +616,7 @@ class GfnApiTest {
         assertEquals(JsonNull, monitor.getValue("hdr10PlusGamingData"))
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
         assertEquals(2, sessionRequestData.getValue("appLaunchMode").jsonPrimitive.int)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(1920, physicalResolution.getValue("horizontalPixels").jsonPrimitive.int)
         assertEquals(1080, physicalResolution.getValue("verticalPixels").jsonPrimitive.int)
     }
@@ -1190,7 +1191,7 @@ class GfnApiTest {
         assertEquals("PHONE", headers["nv-device-type"])
         assertEquals("browser", requestData.getValue("clientPlatformName").jsonPrimitive.content)
         assertEquals(GfnAppLaunchMode.GAMEPAD_FRIENDLY, requestData.getValue("appLaunchMode").jsonPrimitive.int)
-        assertFalse(requestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertTrue(requestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
 
         val allianceHeaders = cloudMatchHeaders(
             token = "token",
@@ -1379,7 +1380,7 @@ class GfnApiTest {
     }
 
     @Test
-    fun claimRequestSuppressesHdrColorMetadataWhileKillSwitchIsActive() {
+    fun claimRequestAdvertisesHdrAndActualDisplayLuminance() {
         val settings = StreamSettings(
             resolution = "1920x1080",
             codec = VideoCodec.H265,
@@ -1394,14 +1395,18 @@ class GfnApiTest {
             .getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
         val features = sessionRequestData.getValue("requestedStreamingFeatures").jsonObject
 
-        assertEquals(0, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
-        assertEquals(JsonNull, monitor.getValue("displayData"))
-        assertEquals(false, features.getValue("trueHdr").jsonPrimitive.boolean)
+        assertEquals(1, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
+        val display = monitor.getValue("displayData").jsonObject
+        assertEquals(650f, display.getValue("desiredContentMaxLuminance").jsonPrimitive.float)
+        assertEquals(0.005f, display.getValue("desiredContentMinLuminance").jsonPrimitive.float)
+        assertEquals(280f, display.getValue("desiredContentMaxFrameAverageLuminance").jsonPrimitive.float)
+        assertEquals(true, features.getValue("trueHdr").jsonPrimitive.boolean)
         assertEquals(10, features.getValue("bitDepth").jsonPrimitive.int)
         assertEquals(2, features.getValue("sdrColorSpace").jsonPrimitive.int)
-        assertEquals(0, features.getValue("hdrColorSpace").jsonPrimitive.int)
-        assertEquals(0, sessionRequestData.getValue("sdrHdrMode").jsonPrimitive.int)
-        assertEquals(JsonNull, sessionRequestData.getValue("clientDisplayHdrCapabilities"))
+        assertEquals(4, features.getValue("hdrColorSpace").jsonPrimitive.int)
+        assertEquals(1, sessionRequestData.getValue("sdrHdrMode").jsonPrimitive.int)
+        val capabilities = sessionRequestData.getValue("clientDisplayHdrCapabilities").jsonObject
+        assertEquals(1, capabilities.getValue("hdrEdrSupportedFlagsInUint32").jsonPrimitive.int)
     }
 
     @Test
@@ -1717,12 +1722,12 @@ class GfnApiTest {
         val sessionRequestData = body.getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(100, sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject.getValue("dpi").jsonPrimitive.int)
     }
 
     @Test
-    fun shieldFourKHdrClaimUsesDesktopAllocationButSuppressesHdr() {
+    fun shieldFourKHdrClaimUsesDesktopAllocationAndMain10() {
         val settings = StreamSettings(
             resolution = "3840x2160",
             aspectRatio = "16:9",
@@ -1730,6 +1735,7 @@ class GfnApiTest {
             codec = VideoCodec.H265,
             colorQuality = ColorQuality.TenBit420,
             hdrEnabled = true,
+            hdrDisplay = HdrDisplayProfile(650f, 0.005f, 280f),
         )
         val body = buildMinimalClaimRequestBody(
             appId = "123",
@@ -1750,12 +1756,12 @@ class GfnApiTest {
         assertEquals(3840, monitor.getValue("widthInPixels").jsonPrimitive.int)
         assertEquals(2160, monitor.getValue("heightInPixels").jsonPrimitive.int)
         assertEquals(60, monitor.getValue("framesPerSecond").jsonPrimitive.int)
-        assertEquals(0, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
+        assertEquals(1, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
         assertEquals(0, monitor.getValue("monitorId").jsonPrimitive.int)
         assertEquals(100, monitor.getValue("dpi").jsonPrimitive.int)
         assertEquals(10, features.getValue("bitDepth").jsonPrimitive.int)
-        assertEquals(false, features.getValue("trueHdr").jsonPrimitive.boolean)
-        assertEquals(0, features.getValue("hdrColorSpace").jsonPrimitive.int)
+        assertEquals(true, features.getValue("trueHdr").jsonPrimitive.boolean)
+        assertEquals(4, features.getValue("hdrColorSpace").jsonPrimitive.int)
     }
 
     @Test
@@ -1779,7 +1785,7 @@ class GfnApiTest {
         val monitor = sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(2560, monitor.getValue("widthInPixels").jsonPrimitive.int)
         assertEquals(1440, monitor.getValue("heightInPixels").jsonPrimitive.int)
         assertEquals(60, monitor.getValue("framesPerSecond").jsonPrimitive.int)
@@ -1799,7 +1805,7 @@ class GfnApiTest {
         ).getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
     }
 
     @Test
@@ -1837,7 +1843,7 @@ class GfnApiTest {
         val sessionRequestData = body.getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         val monitor = sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
         assertEquals(0, monitor.getValue("dpi").jsonPrimitive.int)
         assertEquals(2560, monitor.getValue("widthInPixels").jsonPrimitive.int)

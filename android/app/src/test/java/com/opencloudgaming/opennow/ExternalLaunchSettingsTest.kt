@@ -20,6 +20,12 @@ class ExternalLaunchSettingsTest {
         assertNull(ExternalLaunchSettings.apply(saved, "huge", "999", "1", "vp9", "maybe"))
         assertNull(ExternalLaunchSettings.apply(saved, null, null, null, null, null))
         assertEquals(VideoCodec.H265, ExternalLaunchSettings.apply(saved, null, null, null, "HEVC", null)!!.codec)
-        assertEquals(true, ExternalLaunchSettings.apply(saved, null, null, null, null, "on")!!.hdrEnabled)
+    }
+
+    @Test fun launcherCannotBypassHdrWarningButCanRequestSdr() {
+        assertEquals(false, ExternalLaunchSettings.apply(saved, null, null, null, "hevc", "on")!!.hdrEnabled)
+        val confirmed = saved.selectingHdr(true)
+        assertEquals(false, ExternalLaunchSettings.apply(confirmed, null, null, null, null, "off")!!.hdrEnabled)
+        assertEquals(true, confirmed.hdrEnabled)
     }
 }

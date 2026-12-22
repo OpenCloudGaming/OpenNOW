@@ -220,9 +220,12 @@ class TouchButtonCustomizationInstrumentedTest {
         compose.onNodeWithContentDescription("Button size").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetProgress) { it(1.5f) }
         compose.onNodeWithText("Button size: 150%").assertExists()
+        compose.onNodeWithContentDescription("Button opacity · 100%").performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(0.25f) }
         compose.onNodeWithText("Save").performClick()
         compose.runOnIdle {
             assertEquals(1.5f, touch.buttonAppearances.getValue("A").sizeScale, 0f)
+            assertEquals(0.25f, touch.buttonAppearances.getValue("A").opacity, 0.001f)
             assertFalse(touch.buttonAppearances.containsKey("B"))
         }
         compose.onNodeWithText("A").performClick()
@@ -309,7 +312,7 @@ class TouchButtonCustomizationInstrumentedTest {
                         Box(Modifier.size(100.dp * scale).testTag("stick")) { Text("WASD") }
                     }
                 }
-                if (editing) TouchStickSizeDialog(scale, { scale = it },
+                if (editing) TouchStickSizeDialog(scale, { value, _ -> scale = value },
                     onRemove = { visible = false; editing = false }, onDismiss = { editing = false })
             }
         }

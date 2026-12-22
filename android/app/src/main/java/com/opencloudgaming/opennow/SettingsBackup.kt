@@ -41,7 +41,9 @@ internal fun decodeSettingsBackup(input: InputStream): AppSettings {
     val backup = OpenNowJson.decodeFromString<SettingsBackup>(bytes.toString(Charsets.UTF_8))
     require(backup.format == SETTINGS_BACKUP_FORMAT) { "This is not an OpenNOW settings backup" }
     require(backup.version == SETTINGS_BACKUP_VERSION) { "Unsupported settings backup version" }
-    return backup.settings.withCurrentStreamPresentationDefaults()
+    // Restoring settings on another device must not bypass its HDR warning.
+    return backup.settings.copy(hdrWarningConfirmed = false)
+        .withCurrentStreamPresentationDefaults()
         .normalizedForAndroid()
         .normalizingGameTouchLayouts()
 }

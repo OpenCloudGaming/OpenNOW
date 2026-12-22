@@ -13,13 +13,13 @@ import kotlin.math.roundToInt
 internal fun DlssOverrideSettings(
     overrides: DlssOverrides,
     subscription: SubscriptionInfo?,
-    signedIn: Boolean,
+    fallbackMembershipTier: String?,
     onChange: ((DlssOverrides) -> DlssOverrides) -> Unit,
 ) {
-    val entitlements = subscription?.dlssOverrideEntitlements?.takeIf { signedIn && it.hasAnyOverride }
+    val entitlements = fallbackMembershipTier?.let { subscription?.availableDlssOverrides(it) }
     if (entitlements == null) {
         val status = when {
-            !signedIn -> R.string.settings_dlss_sign_in
+            fallbackMembershipTier == null -> R.string.settings_dlss_sign_in
             subscription == null -> R.string.settings_dlss_waiting
             subscription.dlssOverrideEntitlements == null -> R.string.settings_dlss_membership_unknown
             else -> R.string.settings_dlss_unavailable

@@ -35,9 +35,9 @@ class GamepadInputHandler(
 
     fun snapshot(): GamepadFrame = merge(stateRef.get(), virtualRef.get())
 
-    fun setVirtualState(frame: GamepadFrame) {
-        virtualRef.set(frame)
-        onStateChanged?.invoke(snapshot(), true)
+    fun setVirtualState(frame: GamepadFrame, immediate: Boolean = true) {
+        if (virtualRef.getAndSet(frame) == frame) return
+        onStateChanged?.invoke(snapshot(), immediate)
     }
 
     fun clearVirtualState() {

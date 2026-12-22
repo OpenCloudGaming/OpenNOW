@@ -67,7 +67,7 @@ object SdpTools {
     }
 
     fun preferCodec(sdp: String, settings: StreamSettings): String =
-        preferCodec(sdp, settings.codec, settings.prefersTenBitVideo())
+        preferCodec(sdp, settings.codec, settings.usesTenBitStreamProfile())
 
     fun preferCodec(sdp: String, codec: VideoCodec): String =
         preferCodec(sdp, codec, preferTenBit = codec != VideoCodec.H265)
@@ -251,9 +251,6 @@ object SdpTools {
         }
     }
 
-    private fun StreamSettings.prefersTenBitVideo(): Boolean =
-        usesTenBitStreamProfile()
-
     fun mungeAnswerSdp(sdp: String, maxBitrateKbps: Int): String {
         val lineEnding = if (sdp.contains("\r\n")) "\r\n" else "\n"
         val out = mutableListOf<String>()
@@ -343,6 +340,7 @@ object SdpTools {
         val threshold = Regex("a=ri\\.partialReliableThresholdMs:(\\d+)").find(offerSdp)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 30
         val hidDeviceMask = parseHidDeviceMask(offerSdp)
         val partiallyReliableHidMask = parsePartiallyReliableHidMask(offerSdp)
+        val hdr = settings.hdrEnabled && settings.codec == VideoCodec.H265
         val bitDepth = if (settings.usesTenBitStreamProfile()) 10 else 8
         val bitrate = StreamNetworkAdaptation.bitrateRange(settings)
         val maxBitrate = bitrate.maximumKbps
@@ -377,7 +375,7 @@ object SdpTools {
             add("a=vqos.dfc.adjustResAndFps:0")
             add("a=vqos.calculateAvgVideoStreamingBitrate:1")
             add("a=video.dx9EnableNv12:1")
-            add("a=video.dx9EnableHdr:${if (ANDROID_HDR_STREAMING_ENABLED && settings.hdrEnabled) 1 else 0}")
+            add("a=video.dx9EnableHdr:${if (hdr) 1 else 0}")
             add("a=vqos.qpg.enable:1")
             add("a=vqos.resControl.qp.qpg.featureSetting:7")
             add("a=video.adaptiveQuantization.spatialAQSetting:7")
@@ -494,8 +492,8 @@ object SdpTools {
             add("a=vqos.grc.enable:0")
             add("a=video.maxNumReferenceFrames:4")
             add("a=video.mapRtpTimestampsToFrames:1")
-            add("a=video.encoderCscMode:3")
-            add("a=video.dynamicRangeMode:0")
+            add("a=video.encoderCscMode:${if (hdr) 5 else 3}")
+            add("a=video.dynamicRangeMode:${if (hdr) 1 else 0}")
             add("a=video.bitDepth:$bitDepth")
             // Keep codec-specific horizontal scaling disabled. Network resolution
             // adaptation is owned by DRC above, with the requested viewport retained.

@@ -592,10 +592,6 @@ internal fun RtpCapabilities.CodecCapability.h265ProfilePriority(preferTenBit: B
 internal fun RtpCapabilities.CodecCapability.preferenceKey(): String =
     "${openNowCodecName().orEmpty()}:${parameters.orEmpty().toSortedMap()}"
 
-internal fun StreamSettings.prefersTenBitVideo(): Boolean =
-    !hdrEnabled &&
-        (colorQuality == ColorQuality.TenBit420 || colorQuality == ColorQuality.TenBit444)
-
 internal val WEBRTC_AUXILIARY_VIDEO_CODECS = setOf("RTX", "RED", "ULPFEC", "FLEXFEC-03")
 
 internal fun streamDiagnosticId(value: String?): String {
@@ -606,6 +602,10 @@ internal fun streamDiagnosticId(value: String?): String {
 
 internal fun signalingUrlForDiagnostics(url: String, sessionId: String): String =
     redactDiagnosticUrl(url).replace(sessionId, streamDiagnosticId(sessionId))
+
+/** Only reclaim after established media has actually lost ICE. Startup uses local retries. */
+internal fun shouldResumeWebRtcAttachment(stableMedia: Boolean, ice: PeerConnection.IceConnectionState?): Boolean =
+    stableMedia && (ice == PeerConnection.IceConnectionState.DISCONNECTED || ice == PeerConnection.IceConnectionState.FAILED)
 
 internal enum class SignalingFailureDisposition {
     RetryTransport,

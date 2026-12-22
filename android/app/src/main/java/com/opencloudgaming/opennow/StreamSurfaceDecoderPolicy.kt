@@ -5,7 +5,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 
-/** Reported direct 1080p offset on Vivo Y56 running Android 15. Keep the user's output choice saved. */
+/** Reported direct 1080p and HEVC 720p offsets on Vivo Y56 running Android 15. Keep the user's output choice saved. */
 internal fun needsVivoY56TextureOutput(
     settings: StreamSettings,
     manufacturer: String = Build.MANUFACTURER.orEmpty(),
@@ -15,7 +15,11 @@ internal fun needsVivoY56TextureOutput(
 ): Boolean = sdk == 35 && manufacturer.equals("vivo", ignoreCase = true) &&
     (model.equals("V2311", ignoreCase = true) || device.equals("V2225", ignoreCase = true)) &&
     (settings.codec == VideoCodec.H264 || settings.codec == VideoCodec.H265) &&
-    streamResolutionPixels(settings) == (1920 to 1080)
+    when (streamResolutionPixels(settings)) {
+        1920 to 1080 -> true
+        1280 to 720 -> settings.codec == VideoCodec.H265
+        else -> false
+    }
 
 /** Shader processing and ten-bit SDR keep the established texture/color path. */
 internal fun shouldPreferDirectSdrSurface(

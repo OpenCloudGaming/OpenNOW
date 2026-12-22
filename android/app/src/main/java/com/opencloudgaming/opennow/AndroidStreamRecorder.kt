@@ -64,13 +64,12 @@ internal class AndroidStreamRecorder(
     private companion object {
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
-        private const val DEFAULT_SAMPLE_RATE = 48_000
+        private const val DEFAULT_SAMPLE_RATE = RecordingAudioMixer.SAMPLE_RATE
         private const val DEFAULT_CHANNELS = 2
         private const val DEFAULT_BITS_PER_SAMPLE = 16
         private const val VIDEO_QUEUE_CAPACITY = 4
         private const val AUDIO_QUEUE_CAPACITY = 64
         private const val AUDIO_INPUTS_PER_TICK = 8
-        private const val AUDIO_GAP_REANCHOR_THRESHOLD_NS = 50_000_000L
         private const val PENDING_SAMPLE_CAPACITY = 128
         private const val FINALIZE_TIMEOUT_NS = 15_000_000_000L
     }
@@ -95,8 +94,7 @@ internal class AndroidStreamRecorder(
         val bytesPerFrame: Int
             get() = (bitsPerSample / 8).coerceAtLeast(1) * channels.coerceAtLeast(1)
 
-        val durationNs: Long
-            get() = (bytes.size / bytesPerFrame).toLong() * 1_000_000_000L / sampleRate.coerceAtLeast(1)
+        fun currentPtsNs() = firstPtsNs + RecordingAudioCadence.durationNs((offset / bytesPerFrame).toLong())
     }
 
     private data class PendingSample(
@@ -121,7 +119,6 @@ internal class AndroidStreamRecorder(
     private var cameraDrawer: GlRectDrawer? = null
     private var audioMixer: RecordingAudioMixer? = null
     private var stopTimeNs = 0L
-    private val audioDiscontinuityAtNs = AtomicLong(-1L)
     private val reportedAudioQueueOverflow = AtomicBoolean(false)
     @Volatile private var acceptingInput = false
     @Volatile private var workerThread: Thread? = null
@@ -154,6 +151,7 @@ internal class AndroidStreamRecorder(
 
     private var videoInputPtsUs = 0L
     private var audioInputPtsUs = 0L
+    private lateinit var audioCadence: RecordingAudioCadence
     private var audioCadenceNextPtsNs: Long? = null
     private var videoWrittenPtsUs = 0L
     private var audioWrittenPtsUs = 0L
@@ -300,19 +298,24 @@ internal class AndroidStreamRecorder(
                         reportedMonoExpansion = true
                         deferNotice("Duplicating mono PCM to stereo for AAC")
                     }
+                    val frames = stereoCopy.size / (DEFAULT_BITS_PER_SAMPLE / 8 * DEFAULT_CHANNELS)
+                    val firstPtsNs = audioCadence.presentationTimeNs(ptsNs, frames)
+                    if (firstPtsNs == null) {
+                        audioDroppedBlocks.incrementAndGet()
+                        return
+                    }
                     val queued = QueuedAudio(
                         stereoCopy,
                         bitsPerSample,
                         sampleRate,
                         DEFAULT_CHANNELS,
-                        ptsNs,
+                        firstPtsNs,
                     )
                     if (!audioQueue.offer(queued)) {
                         if (!audioQueue.offer(queued)) {
                             val dropped = audioQueue.poll()
                             if (dropped != null) {
                                 audioDroppedBlocks.incrementAndGet()
-                                audioDiscontinuityAtNs.set(dropped.firstPtsNs + dropped.durationNs)
                                 if (reportedAudioQueueOverflow.compareAndSet(false, true)) {
                                     deferNotice(
                                         "Audio input fell behind the encoder; dropping old PCM blocks to preserve sync",
@@ -321,7 +324,6 @@ internal class AndroidStreamRecorder(
                             }
                             if (!audioQueue.offer(queued)) {
                                 audioDroppedBlocks.incrementAndGet()
-                                audioDiscontinuityAtNs.set(queued.firstPtsNs + queued.durationNs)
                             }
                         }
                     }
@@ -342,6 +344,7 @@ internal class AndroidStreamRecorder(
         if (!started.compareAndSet(false, true)) return false
         timelineOriginNs = SystemClock.elapsedRealtimeNanos()
         if (includeMicrophone) audioMixer = RecordingAudioMixer(timelineOriginNs)
+        else audioCadence = RecordingAudioCadence(timelineOriginNs)
         synchronized(inputGate) { acceptingInput = true }
         report(StreamRecorderPhase.Starting, null)
         val thread = Thread(::runWorker, "OpenNOW-stream-recorder")
@@ -673,32 +676,11 @@ internal class AndroidStreamRecorder(
         val amount = min(remaining, alignedCapacity)
         if (amount <= 0) throw IOException("AAC encoder input buffer has no capacity")
         input.put(packet.bytes, packet.offset, amount)
-        // Derive normal cadence from PCM frame count; re-anchor only when a long arrival gap
-        // signals that old PCM blocks were dropped from an overloaded bounded queue.
-        val expectedPtsNs = audioCadenceNextPtsNs
-        val discontinuityAtNs = audioDiscontinuityAtNs.get()
-        val droppedAudioGap = if (discontinuityAtNs >= 0L && packet.firstPtsNs >= discontinuityAtNs) {
-            audioDiscontinuityAtNs.compareAndSet(discontinuityAtNs, -1L)
-        } else {
-            false
-        }
-        val chunkPtsNs = if (
-            droppedAudioGap || expectedPtsNs == null ||
-                packet.firstPtsNs - expectedPtsNs > AUDIO_GAP_REANCHOR_THRESHOLD_NS
-        ) {
-            packet.firstPtsNs
-        } else {
-            expectedPtsNs
-        }
-        val ptsUs = normalizedInputPts(chunkPtsNs, audioInputPtsUs)
+        val ptsUs = normalizedInputPts(packet.currentPtsNs(), audioInputPtsUs)
         audioInputPtsUs = ptsUs
         codec.queueInputBuffer(inputIndex, 0, amount, ptsUs, 0)
         packet.offset += amount
-        val completeFrames = amount / frameSize
-        if (completeFrames > 0) {
-            audioCadenceNextPtsNs =
-                chunkPtsNs + (completeFrames.toLong() * 1_000_000_000L) / packet.sampleRate
-        }
+        audioCadenceNextPtsNs = packet.currentPtsNs()
         return true
     }
 

@@ -3,6 +3,7 @@ package com.opencloudgaming.opennow.xbox.webrtc
 import android.content.Context
 import android.media.AudioAttributes
 import android.util.Log
+import com.opencloudgaming.opennow.StreamVideoSurface
 import com.opencloudgaming.opennow.xbox.api.RemoteIceCandidate
 import com.opencloudgaming.opennow.xbox.api.XCloudApiClient
 import com.opencloudgaming.opennow.xbox.input.ControlAndMessageChannels
@@ -27,7 +28,7 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
+import org.webrtc.GlRectDrawer
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.atomic.AtomicBoolean
@@ -54,7 +55,7 @@ class XCloudWebRtcClient(
     private val context: Context,
     private val api: XCloudApiClient,
     private val scope: CoroutineScope,
-    private val renderer: SurfaceViewRenderer,
+    private val renderer: StreamVideoSurface,
     private val inputHandler: GamepadInputHandler,
     private val width: Int,
     private val height: Int,
@@ -62,7 +63,7 @@ class XCloudWebRtcClient(
     private val rumbleEnabled: Boolean = true,
     private val isHudEnabled: () -> Boolean,
     private val onStats: (StreamStats) -> Unit,
-    private val onSessionEnded: (String, Boolean) -> Unit,
+    private val onSessionEnded: (String, Boolean, Throwable?) -> Unit,
 ) {
     companion object {
         private const val TAG = "XCloudWebRTC"
@@ -98,24 +99,15 @@ class XCloudWebRtcClient(
     private var prevBytesReceived = 0L
     private var prevStatsTsMs = 0L
 
-    fun initRenderer(fillScreen: Boolean, onFirstFrame: () -> Unit) {
+    fun initRenderer(onFirstFrame: () -> Unit) {
         renderer.init(eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() = onFirstFrame()
             override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
-        })
-        // Hardware scaling sizes the surface to the video and letterboxes it whatever the scaling
-        // type says, which is exactly what "stretch to fill" must not do. Let the GPU scale.
+        }, EglBase.CONFIG_PLAIN, GlRectDrawer())
+        // StreamVideoSurface controls the video bounds and the EGL crop for each layout.
         renderer.setEnableHardwareScaler(false)
         renderer.setMirror(false)
-        // The stream is 16:9; a phone is taller. Fit keeps the whole frame with bars, fill stretches
-        // it over the display instead of leaving the black bands.
-        renderer.setScalingType(
-            if (fillScreen) {
-                RendererCommon.ScalingType.SCALE_ASPECT_FILL
-            } else {
-                RendererCommon.ScalingType.SCALE_ASPECT_FIT
-            },
-        )
+        renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
     }
 
     suspend fun connect(host: String, gsToken: String, sessionPath: String) {
@@ -216,21 +208,12 @@ class XCloudWebRtcClient(
         startKeepaliveLoop()
     }
 
-    /** Fit keeps the whole 16:9 frame with bars; fill crawls to the panel's edges and crops. */
-    fun setScalingType(fill: Boolean) {
-        renderer.setScalingType(
-            if (fill) {
-                RendererCommon.ScalingType.SCALE_ASPECT_FILL
-            } else {
-                RendererCommon.ScalingType.SCALE_ASPECT_FIT
-            },
-        )
-    }
-
-
-
     fun requestKeyframe() {
         channels?.requestKeyframe()
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        if (!closed.get()) audioDeviceModule?.setSpeakerMute(muted)
     }
 
     fun sendXboxGuideTap() {
@@ -277,13 +260,10 @@ class XCloudWebRtcClient(
                 PeerConnection.PeerConnectionState.DISCONNECTED,
                 -> if (!closed.get()) {
                     val graceful = wasConnected.get()
-                    onSessionEnded(
-                        if (graceful) "Game session ended" else "Stream disconnected ($newState)",
-                        graceful,
-                    )
+                    onSessionEnded("webrtc_${newState.name.lowercase()}", graceful, null)
                 }
                 PeerConnection.PeerConnectionState.FAILED -> if (!closed.get()) {
-                    onSessionEnded("Connection lost ($newState)", false)
+                    onSessionEnded("webrtc_failed", false, null)
                 }
                 else -> Unit
             }
@@ -333,7 +313,7 @@ class XCloudWebRtcClient(
                 addRemoteCandidates(remotes)
             }.onFailure { err ->
                 if (closed.get()) return@onFailure
-                onSessionEnded("ICE exchange failed: ${err.message}", false)
+                onSessionEnded("ice_exchange", false, err)
             }
         }
     }

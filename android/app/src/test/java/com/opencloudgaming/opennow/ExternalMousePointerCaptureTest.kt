@@ -15,7 +15,6 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = false,
-                directClickEnabled = false,
             ),
         )
     }
@@ -34,7 +33,6 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = true,
-                directClickEnabled = false,
             ),
         )
         assertFalse(
@@ -42,7 +40,6 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = true,
                 pointerLockEnabled = true,
-                directClickEnabled = false,
             ),
         )
         assertFalse(
@@ -50,21 +47,22 @@ class ExternalMousePointerCaptureTest {
                 streamReady = true,
                 streamOverlayOpen = false,
                 pointerLockEnabled = false,
-                directClickEnabled = false,
             ),
         )
     }
 
     @Test
-    fun directClickKeepsAbsoluteMouseCoordinatesEvenWhenMouseLockIsOn() {
-        assertFalse(
-            shouldEnableExternalMousePointerCapture(
-                streamReady = true,
-                streamOverlayOpen = false,
-                pointerLockEnabled = true,
-                directClickEnabled = true,
-            ),
-        )
+    fun lockedMouseStaysCapturedWhileFingersUseDirectClick() {
+        assertTrue(shouldEnableExternalMousePointerCapture(true, false, pointerLockEnabled = true))
+        assertEquals(DirectClickMode.FingersOnly, directClickModeForStream(enabled = true, lockExternalMouse = true))
+    }
+
+    @Test
+    fun unlockedOrUnsupportedCaptureKeepsAbsoluteClicks() {
+        assertEquals(DirectClickMode.FingersAndMouse, directClickModeForStream(enabled = true, lockExternalMouse = false))
+        for (locked in listOf(true, false)) {
+            assertEquals(DirectClickMode.Off, directClickModeForStream(enabled = false, lockExternalMouse = locked))
+        }
     }
 
     @Test

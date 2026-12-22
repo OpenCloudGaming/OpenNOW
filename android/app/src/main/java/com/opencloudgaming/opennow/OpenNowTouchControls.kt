@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.opencloudgaming.opennow.ui.controls.ControlSwitchRow
 import com.opencloudgaming.opennow.ui.controls.SliderReadout
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.TextButton
@@ -129,11 +130,11 @@ internal fun TouchOverlay(
     onButtonTone: () -> Unit,
     layoutEditing: Boolean,
     onSaveAllOffsets: (Map<String, TouchOffset>) -> Unit,
-    onButtonAppearanceChange: (String, TouchButtonAppearance) -> Unit,
+    onButtonEdit: (AndroidTouchSettings) -> Unit,
     onKeyboardButtonAdd: (String) -> Unit = {},
     onKeyboardButtonRemove: (String) -> Unit = {},
     onKeyboardStickVisibleChange: (Boolean) -> Unit = {},
-    onKeyboardStickScaleChange: (Float) -> Unit = {},
+    onKeyboardStickChange: (Float, Boolean) -> Unit = { _, _ -> },
     inputEnabled: Boolean = true,
     inputResetKey: Any = Unit,
     controlsHidden: Boolean = false,
@@ -263,7 +264,8 @@ internal fun TouchOverlay(
                             buttons = touch.keyboardButtons,
                             stickVisible = touch.isControlVisible(TouchControlGroup.LeftStick),
                             onStickVisibleChange = onKeyboardStickVisibleChange,
-                            onStickScaleChange = onKeyboardStickScaleChange,
+                            sprintLock = touch.keyboardSprintLock,
+                            onStickChange = onKeyboardStickChange,
                             getLocalOffset = getOrientationLocalOffset,
                             getStoredOffset = { key -> getStoredOffset(key + suffix)?.forViewport(viewport) },
                             onLocalOffsetChange = onOrientationLocalOffsetChange,
@@ -334,9 +336,7 @@ internal fun TouchOverlay(
     }
     if (layoutEditing) editingButton?.let { button ->
         TouchButtonAppearanceDialog(button, touch,
-            onChange = { updated ->
-                onButtonAppearanceChange(button, updated.buttonAppearances[button] ?: TouchButtonAppearance())
-            },
+            onChange = onButtonEdit,
             onDismiss = { editingButton = null },
             onRemove = touch.keyboardButtons.firstOrNull { it.appearanceKey() == button }?.let { keyboardButton ->
                 { onKeyboardButtonRemove(keyboardButton.id); editingButton = null }
@@ -377,7 +377,8 @@ private fun BoxScope.KeyboardTouchControls(
     buttons: List<KeyboardOverlayButton>,
     stickVisible: Boolean,
     onStickVisibleChange: (Boolean) -> Unit,
-    onStickScaleChange: (Float) -> Unit,
+    sprintLock: Boolean,
+    onStickChange: (Float, Boolean) -> Unit,
     getLocalOffset: (String) -> TouchOffset,
     getStoredOffset: (String) -> TouchOffset?,
     onLocalOffsetChange: (String, Float, Float) -> Unit,
@@ -408,15 +409,17 @@ private fun BoxScope.KeyboardTouchControls(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(bottom = 4.dp),
             )
-            KeyboardWASDStick(client, stickDiameter, joystickMode, joystickDeadZone)
+            KeyboardWASDStick(client, stickDiameter, joystickMode, joystickDeadZone, sprintLock)
         }
     }
     buttons.forEachIndexed { index, button ->
-        val option = keyboardButtonOption(button.actionId)
+        val option = remember(button.actionId) { keyboardButtonOption(button.actionId) }
         if (option != null) key(button.id) {
             val positionKey = button.positionKey()
             val layoutIndex = button.layoutIndex.takeIf { it >= 0 } ?: index
-            val footprint = buttonSize * (LocalTouchButtonAppearances.current[button.appearanceKey()]?.effectiveSizeScale() ?: 1f)
+            val scale = LocalTouchButtonAppearances.current[button.appearanceKey()]?.effectiveSizeScale(option.wheel) ?: 1f
+            val footprint = if (option.wheel) minOf((buttonSize * (3f * scale)).coerceAtLeast(16.dp), viewportHeight, viewportWidth)
+                else buttonSize * scale
             val offset = keyboardButtonViewportOffset(
                 index = layoutIndex,
                 storedOffset = getStoredOffset(positionKey),
@@ -436,7 +439,9 @@ private fun BoxScope.KeyboardTouchControls(
                 onEdit = { editButton?.invoke(button.appearanceKey()) },
                 modifier = Modifier.align(Alignment.BottomEnd),
             ) {
-                KeyboardCatalogButton(button, option, client, mouseButtonDragEnabled, buttonSize, onButtonTone)
+                if (option.wheel) {
+                    KeyboardWheel(button, option, client, footprint, LocalTouchInputEnabled.current, onButtonTone)
+                } else KeyboardCatalogButton(button, option, client, mouseButtonDragEnabled, buttonSize, onButtonTone)
             }
         }
     }
@@ -458,7 +463,8 @@ private fun BoxScope.KeyboardTouchControls(
     }
     CompositionLocalProvider(LocalLayoutDirection provides editorLayoutDirection) {
         if (editingStick && layoutEditing) {
-            TouchStickSizeDialog(leftStickScale, onStickScaleChange,
+            TouchStickSizeDialog(leftStickScale, onSave = { scale, sprint -> onStickChange(scale, sprint) },
+                sprintLock = sprintLock,
                 onRemove = { onStickVisibleChange(false); editingStick = false },
                 onDismiss = { editingStick = false })
         }
@@ -477,21 +483,29 @@ private fun BoxScope.KeyboardTouchControls(
 @Composable
 internal fun TouchStickSizeDialog(
     scale: Float,
-    onSave: (Float) -> Unit,
+    onSave: (Float, Boolean) -> Unit,
     onRemove: (() -> Unit)?,
     onDismiss: () -> Unit,
     title: String = stringResource(R.string.settings_touch_left_stick_size),
+    sprintLock: Boolean? = null,
 ) {
     var draft by rememberSaveable { mutableStateOf(scale) }
+    var sprint by rememberSaveable { mutableStateOf(sprintLock == true) }
     TouchEditorDialog(
         title = title,
         onDismiss = onDismiss,
         actions = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_cancel)) }
-            TextButton(onClick = { onSave(draft); onDismiss() }) { Text(stringResource(R.string.touch_editor_save)) }
+            TextButton(onClick = { onSave(draft, sprint); onDismiss() }) { Text(stringResource(R.string.touch_editor_save)) }
         },
     ) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (sprintLock != null) {
+                ControlSwitchRow(
+                    stringResource(R.string.keyboard_sprint_lock), sprint, { sprint = it },
+                    description = stringResource(R.string.keyboard_sprint_hint),
+                )
+            }
             SliderReadout(draft, "${(draft * 100).roundToInt()}%")
             Slider(value = draft, onValueChange = { draft = it }, valueRange = 0.6f..1.5f)
             if (onRemove != null) TextButton(onClick = onRemove) { Text(stringResource(R.string.keyboard_overlay_remove_button)) }
@@ -513,12 +527,9 @@ private fun KeyboardCatalogButton(
     val wheelOutput = LocalTouchButtonDragOutput.current
     val currentOnPressTone by rememberUpdatedState(onPressTone)
     var pressed by remember(sourceId, button.actionId) { mutableStateOf(false) }
+    val press = remember(option) { KeyboardPress(option) }
     fun dispatch(down: Boolean) {
-        if (option.shift && down) client.setVirtualKeyboardKeyFromSource(KeyEvent.KEYCODE_SHIFT_LEFT, sourceId, true)
-        option.keyCode?.let { client.setVirtualKeyboardKeyFromSource(it, sourceId, down) }
-        if (option.shift && !down) client.setVirtualKeyboardKeyFromSource(KeyEvent.KEYCODE_SHIFT_LEFT, sourceId, false)
-        option.mouseButton?.let { client.setVirtualMouseButtonFromSource(it, sourceId, down) }
-        if (down) option.wheelDelta?.let { wheelOutput?.sendTouchMouseWheel(it) }
+        press.send(client, sourceId, down) { wheelOutput?.sendTouchMouseWheel(it) }
     }
     val currentOnPressedChange = rememberUpdatedState<(Boolean) -> Unit> { down ->
         if (down != pressed) {
@@ -549,13 +560,20 @@ private fun KeyboardCatalogButton(
 internal fun KeyboardButtonPickerDialog(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
+    leafOnly: Boolean = false,
+    keysOnly: Boolean = false,
 ) {
+    var program by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    program?.let { wheel ->
+        KeyboardProgramEditor(wheel, emptyList(), { program = null }, onSelect)
+        return
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf<KeyboardButtonCategory?>(null) }
-    val filteredOptions = remember(query, selectedCategory) {
+    val filteredOptions = remember(query, selectedCategory, keysOnly) {
         val normalizedQuery = query.trim().lowercase()
         keyboardButtonCatalog.filter { option ->
-            (selectedCategory == null || option.category == selectedCategory) &&
+            (!keysOnly || option.keyCode != null) && (selectedCategory == null || option.category == selectedCategory) &&
                 (normalizedQuery.isBlank() || option.label.lowercase().contains(normalizedQuery) ||
                     option.capLabel.lowercase().contains(normalizedQuery) || option.id.contains(normalizedQuery))
         }
@@ -564,9 +582,15 @@ internal fun KeyboardButtonPickerDialog(
         onDismiss = onDismiss,
         wideLayout = true,
         title = stringResource(R.string.keyboard_overlay_picker_title),
-        actions = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_close)) } },
+        actions = {
+            if (!leafOnly) {
+                TextButton(onClick = { program = false }) { Text(stringResource(R.string.keyboard_combo)) }
+                TextButton(onClick = { program = true }) { Text(stringResource(R.string.keyboard_wheel)) }
+            }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.touch_editor_close)) }
+        },
         content = {
-            val categoryChoices: List<KeyboardButtonCategory?> = listOf(null) + KeyboardButtonCategory.entries
+            val categoryChoices: List<KeyboardButtonCategory?> = listOf(null) + KeyboardButtonCategory.entries.filterNot { keysOnly && it == KeyboardButtonCategory.Mouse }
             val categoryLabel: @Composable (KeyboardButtonCategory?) -> String = { category ->
                 stringResource(category?.let(::keyboardButtonCategoryLabelRes) ?: R.string.keyboard_overlay_category_all)
             }
@@ -658,17 +682,27 @@ private fun KeyboardPickerOptions(
     }
 }
 
+private val sprintKeys = setOf(KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_W)
+
+// Coordinates in stick radii. Only a deliberate drag past the top can latch Shift.
+internal fun updateSprintLock(locked: Boolean, x: Float, y: Float): Boolean =
+    if (locked) kotlin.math.abs(x) < 0.45f && y < 0.35f
+    else kotlin.math.abs(x) < 0.35f && y <= -1.12f
+
 @Composable
 private fun KeyboardWASDStick(
     client: TouchOverlayInput,
     diameter: Dp,
     mode: TouchJoystickMode,
     deadZone: Float,
+    sprintLock: Boolean,
 ) {
+    val enabled = LocalTouchInputEnabled.current
+    var locked by remember(client, enabled, sprintLock) { mutableStateOf(false) }
     val sourceId = "touch-keyboard-wasd"
     var pressedKeyCodes by remember(client, sourceId) { mutableStateOf(emptySet<Int>()) }
     val updateKeys: (Float, Float) -> Unit = { x, y ->
-        val nextKeys = keyboardStickKeyCodes(x, y)
+        val nextKeys = if (locked) sprintKeys else keyboardStickKeyCodes(x, y)
         val previousKeys = pressedKeyCodes
         (previousKeys - nextKeys).forEach { client.setVirtualKeyboardKeyFromSource(it, sourceId, false) }
         (nextKeys - previousKeys).forEach { client.setVirtualKeyboardKeyFromSource(it, sourceId, true) }
@@ -680,10 +714,21 @@ private fun KeyboardWASDStick(
         diameter = diameter,
         mode = mode,
         deadZone = deadZone,
+        onSprintGesture = if (!sprintLock) null else { x, y ->
+            val next = updateSprintLock(locked, x, y)
+            val changed = locked != next
+            locked = next
+            changed
+        },
+        onGestureCancelled = { locked = false },
+        sprintLocked = locked,
         onChange = updateKeys,
     )
-    DisposableEffect(client, sourceId) {
-        onDispose { pressedKeyCodes.forEach { client.setVirtualKeyboardKeyFromSource(it, sourceId, false) } }
+    DisposableEffect(client, sourceId, enabled, sprintLock) {
+        onDispose {
+            locked = false
+            updateKeys(0f, 0f)
+        }
     }
 }
 
@@ -1678,8 +1723,13 @@ private fun VirtualStick(
     diameter: androidx.compose.ui.unit.Dp,
     mode: TouchJoystickMode,
     deadZone: Float,
+    onSprintGesture: ((Float, Float) -> Boolean)? = null,
+    onGestureCancelled: (() -> Unit)? = null,
+    sprintLocked: Boolean = false,
     onChange: (Float, Float) -> Unit,
 ) {
+    val cancelGesture by rememberUpdatedState(onGestureCancelled)
+    val sprintGesture by rememberUpdatedState(onSprintGesture)
     val inputEnabled = LocalTouchInputEnabled.current
     val currentOnChange by rememberUpdatedState(onChange)
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
@@ -1712,23 +1762,28 @@ private fun VirtualStick(
                     baseOffset = gestureCenter - fixedCenter
                     var lastValue = Offset.Zero
 
-                    fun updateStick(position: Offset) {
-                        val clamped = clampStickOffset(position - gestureCenter, maxRadius)
+                    fun updateStick(position: Offset, dragging: Boolean = true) {
+                        val travel = position - gestureCenter
+                        val lockChanged = dragging && maxRadius > 0f &&
+                            sprintGesture?.invoke(travel.x / maxRadius, travel.y / maxRadius) == true
+                        val clamped = clampStickOffset(travel, maxRadius)
                         val value = touchStickValue(clamped.x, clamped.y, maxRadius, deadZone)
-                        if (value != lastValue) {
+                        if (value != lastValue || lockChanged) {
                             currentOnChange(value.x, value.y)
                             lastValue = value
                         }
                         knobOffset = clamped
                     }
 
+                    var released = false
                     try {
-                        updateStick(down.position)
+                        updateStick(down.position, dragging = false)
                         down.consume()
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
+                                released = !change.isConsumed
                                 change.consume()
                                 break
                             }
@@ -1736,6 +1791,7 @@ private fun VirtualStick(
                             change.consume()
                         }
                     } finally {
+                        if (!released) cancelGesture?.invoke()
                         currentOnChange(0f, 0f)
                         knobOffset = Offset.Zero
                         baseOffset = Offset.Zero
@@ -1746,6 +1802,16 @@ private fun VirtualStick(
         contentAlignment = Alignment.Center,
     ) {
         TouchStickFace(diameter = diameter, base = { displayedBaseOffset.value }, knob = { knobOffset })
+        if (onSprintGesture != null) {
+            val skin = LocalTouchSkin.current
+            Text(if (sprintLocked) "⇧ ✓" else "⇧ Shift",
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .offset { androidx.compose.ui.unit.IntOffset(baseOffset.x.roundToInt(), baseOffset.y.roundToInt()) }
+                    .background(if (sprintLocked) skin.pressedFill else skin.stickTrack, RoundedCornerShape(50))
+                    .padding(horizontal = 6.dp),
+                color = if (sprintLocked) skin.pressedGlyph else skin.glyph,
+                style = MaterialTheme.typography.labelSmall)
+        }
     }
 }
 

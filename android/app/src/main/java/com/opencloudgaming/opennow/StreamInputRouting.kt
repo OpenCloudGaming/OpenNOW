@@ -17,6 +17,15 @@ import kotlin.math.sqrt
 
 private const val LINUX_ESCAPE_SCAN_CODE = 1
 
+internal enum class DirectClickMode { Off, FingersOnly, FingersAndMouse }
+
+// A locked mouse sends relative deltas. Only fingers still have absolute screen positions.
+internal fun directClickModeForStream(enabled: Boolean, lockExternalMouse: Boolean): DirectClickMode = when {
+    !enabled -> DirectClickMode.Off
+    lockExternalMouse -> DirectClickMode.FingersOnly
+    else -> DirectClickMode.FingersAndMouse
+}
+
 internal fun touchMouseEnabledForStream(
     touch: AndroidTouchSettings,
     streamReady: Boolean,
@@ -248,7 +257,8 @@ object NativeStreamInputRouter {
     @Volatile
     private var touchMouseEnabled = false
     @Volatile
-    private var mouseDirectClick = false
+    private var directClickMode = DirectClickMode.Off
+    private val externalMouseDirectClick get() = directClickMode == DirectClickMode.FingersAndMouse
     @Volatile
     private var experimentalSlideDirectClick = false
     @Volatile
@@ -339,8 +349,8 @@ object NativeStreamInputRouter {
         }
     }
 
-    fun setMouseDirectClick(enabled: Boolean, experimentalSlideDirectClick: Boolean = false) {
-        mouseDirectClick = enabled
+    internal fun setMouseDirectClick(mode: DirectClickMode, experimentalSlideDirectClick: Boolean = false) {
+        directClickMode = mode
         this.experimentalSlideDirectClick = experimentalSlideDirectClick
         touchMouseState.reset(touchMouseOutput)
     }
@@ -378,6 +388,10 @@ object NativeStreamInputRouter {
     }
 
     fun setSystemMenuHandler(handler: (() -> Unit)?) {
+        if (handler == null) {
+            cancelControllerMenuHold(releaseForwardedStart = true)
+            consumedControllerMenuHoldDeviceId = null
+        }
         systemMenuHandler = handler
     }
 
@@ -507,7 +521,7 @@ object NativeStreamInputRouter {
             )
 
     fun shouldForwardTouchBeforeViews(event: MotionEvent, width: Int, height: Int): Boolean {
-        val isDirectClick = mouseDirectClick && event.isExternalMousePointerEvent()
+        val isDirectClick = externalMouseDirectClick && event.isExternalMousePointerEvent()
         val isNativeTouch = nativeTouchEnabled && event.isFingerTouchEvent()
         if (
             client == null ||
@@ -543,10 +557,9 @@ object NativeStreamInputRouter {
     fun dispatchTouch(event: MotionEvent, width: Int, height: Int, eventOriginInRoot: Offset? = null): Boolean {
         val current = client ?: return false
         if (streamUiActive) return false
-        // Direct click supports both external mouse/touchpad events AND finger touch events,
-        // as long as the user has enabled mouseDirectClick in settings.
-        val isDirectClick = mouseDirectClick && (event.isExternalMousePointerEvent() || event.isFingerTouchEvent())
         val isFinger = event.isFingerTouchEvent()
+        val isDirectClick = if (isFinger) directClickMode != DirectClickMode.Off
+            else externalMouseDirectClick && event.isExternalMousePointerEvent()
         if (!isFinger && !isDirectClick) return false
         if (eventOriginInRoot != null && sendsFingerMouseAlongsideViews(event)) return false
         updateNativeUiTouchPointers(event, width, height, eventOriginInRoot)
@@ -571,7 +584,7 @@ object NativeStreamInputRouter {
             enabled = if (isDirectClick) videoBounds != null else touchMouseEnabled && width > 0 && height > 0,
             client = touchMouseOutput ?: return false,
             ignoredPointerIds = nativeUiTouchRouting.ownedPointers(),
-            directClick = mouseDirectClick,
+            directClick = isDirectClick,
             experimentalSlideDirectClick = experimentalSlideDirectClick && isFinger,
             buttonsEnabled = touchMouseButtonsEnabled || !isFinger,
             width = width,
@@ -677,7 +690,7 @@ object NativeStreamInputRouter {
     fun dispatchExternalMouseTouch(event: MotionEvent, width: Int, height: Int): Boolean {
         if (streamUiActive) return false
         if (!event.isExternalMousePointerEvent()) return false
-        if (mouseDirectClick) return false // Handled in dispatchTouch instead
+        if (externalMouseDirectClick) return false // Handled in dispatchTouch instead
         if (shouldPassTouchToNativeUi(event, width, height)) return false
         return client?.dispatchMotion(event) == true
     }

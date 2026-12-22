@@ -15,12 +15,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class GfnGameSettingsInstrumentedTest {
-    @Test fun performanceTouchCreateAndResumeBothRequestGraphicsPersistence() = runBlocking {
+    @Test fun performanceTouchCreateAndResumeBothRequestGraphicsPersistence() = checkGraphicsPersistence("PERFORMANCE")
+
+    @Test fun freeTouchCreateAndResumeBothRequestGraphicsPersistence() = checkGraphicsPersistence("FREE")
+
+    private fun checkGraphicsPersistence(tier: String) = runBlocking {
         val base = "https://np-sjc6-04.cloudmatchbeta.nvidiagrid.net"
         val settings = StreamSettings(
             resolution = "1680x720", aspectRatio = "21:9", fps = 60,
             codec = VideoCodec.H265, colorQuality = ColorQuality.TenBit420, maxBitrateMbps = 35,
-        ).eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "PERFORMANCE"), null, false)
+        ).eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = tier), null, false)
         val writes = mutableListOf<Pair<String, JsonObject>>()
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()

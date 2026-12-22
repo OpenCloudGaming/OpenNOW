@@ -31,6 +31,8 @@ class NvstTransportTest {
         val settings = StreamSettings(experimentalNvst = true, codec = VideoCodec.H265,
             colorQuality = ColorQuality.TenBit420, hdrEnabled = true)
         val request = buildMinimalClaimRequestBody("123", "device", settings)["sessionRequestData"]!!.jsonObject
+        assertEquals(1, request.getValue("sdrHdrMode").jsonPrimitive.int)
+        assertEquals(10, request.getValue("requestedStreamingFeatures").jsonObject.getValue("bitDepth").jsonPrimitive.int)
         assertFalse(request["requestedStreamingFeatures"]!!.jsonObject["trueHdr"]!!.jsonPrimitive.boolean)
     }
 

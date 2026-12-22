@@ -10,6 +10,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -48,20 +50,43 @@ internal fun PresetImportPreview(
     var confirming by remember(preset.id) { mutableStateOf(false) }
     val screen = IntSize(maxOf(window.width, window.height).coerceAtLeast(1),
         minOf(window.width, window.height).coerceAtLeast(1))
-    val controls = remember(preset) { preset.controls.copy(enabled = true) }
+    // Switching the preview must leave the original preset and active input mode intact.
+    var keyboard by remember(preset.id) { mutableStateOf(preset.controls.keyboardModeEnabled) }
+    val controls = remember(preset, keyboard) {
+        preset.controls.copy(enabled = true, keyboardModeEnabled = keyboard)
+    }
     val actions: @Composable () -> Unit = {
-        if (expanded) {
-            IconButton(onClick = { expanded = false }) {
-                Icon(Icons.Outlined.FullscreenExit, stringResource(R.string.touch_preset_collapse))
+        FlowRow(
+            modifier = if (expanded) Modifier else Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalIconToggleButton(checked = !keyboard, onCheckedChange = { keyboard = false }) {
+                    Icon(Icons.Outlined.SportsEsports, stringResource(R.string.controls_gamepad))
+                }
+                FilledTonalIconToggleButton(checked = keyboard, onCheckedChange = { keyboard = true }) {
+                    Icon(Icons.Outlined.Keyboard, stringResource(R.string.controls_keyboard))
+                }
+                IconButton(onClick = { expanded = !expanded }) {
+                    Icon(
+                        if (expanded) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                        stringResource(if (expanded) R.string.touch_preset_collapse else R.string.touch_preset_expand),
+                    )
+                }
             }
-        } else {
-            IconButton(onClick = { expanded = true }) {
-                Icon(Icons.Outlined.Fullscreen, stringResource(R.string.touch_preset_expand))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+                if (!expanded) {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.stream_panel_exit)) }
+                }
+                Button(
+                    onClick = { confirming = true },
+                    enabled = canImport,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(stringResource(R.string.touch_preset_import))
+                }
             }
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.stream_panel_exit)) }
-        }
-        Button(onClick = { confirming = true }, enabled = canImport) {
-            Text(stringResource(R.string.touch_preset_import))
         }
     }
     if (expanded) {
@@ -83,8 +108,7 @@ internal fun PresetImportPreview(
                     shape = MaterialTheme.shapes.extraLarge,
                     tonalElevation = 6.dp,
                 ) {
-                    Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+                    Box(Modifier.padding(horizontal = 6.dp)) { actions() }
                 }
             }
         }

@@ -98,6 +98,7 @@ internal fun AndroidTouchSettings.applyingTouchPreset(preset: TouchControlPreset
 internal fun AndroidTouchSettings.applyingGamepadStarter(preset: TouchControlPreset): AndroidTouchSettings =
     applyingTouchPreset(preset.copy(controls = preset.controls.copy(
         keyboardButtons = keyboardButtons,
+        keyboardSprintLock = keyboardSprintLock,
         offsets = preset.controls.offsets + offsets.filterKeys { it.startsWith("keyboard_") },
         buttonAppearances = preset.controls.buttonAppearances + buttonAppearances.filterKeys { it.startsWith("keyboard_") },
     )))

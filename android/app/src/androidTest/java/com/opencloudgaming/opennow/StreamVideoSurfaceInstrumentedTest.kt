@@ -6,6 +6,7 @@ import android.opengl.EGL14
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
+import com.opencloudgaming.opennow.xbox.XboxVideoSurface
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -228,6 +230,63 @@ class StreamVideoSurfaceInstrumentedTest {
         } finally {
             withContext(Dispatchers.IO) {
                 createdSurface?.release()
+                egl.release()
+            }
+        }
+    }
+
+    @Test fun xboxFitModesKeepTheWholeBorderExceptForExplicitCrop() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
+        val egl = EglBase.create()
+        val fit = mutableStateOf(XboxScreenFit.Fit)
+        val surface = compose.runOnIdle {
+            StreamVideoSurface(context, hdr = false).apply {
+                init(egl.eglBaseContext, object : RendererCommon.RendererEvents {
+                    override fun onFirstFrameRendered() = Unit
+                    override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
+                }, EglBase.CONFIG_PLAIN, GlRectDrawer())
+                setEnableHardwareScaler(false)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+            }
+        }
+        try {
+            val inset = 24
+            compose.setContent {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(200.dp, 90.dp).background(androidx.compose.ui.graphics.Color.Black)) {
+                        XboxVideoSurface(surface, fit.value, WindowInsets(left = inset))
+                    }
+                }
+            }
+            compose.waitUntil(5_000) { surface.holder.surface.isValid && surface.width > 0 }
+            val safeWidth = surface.width
+            val origin = IntArray(2)
+            compose.runOnIdle { surface.getLocationOnScreen(origin) }
+            val left = origin[0]
+            val top = origin[1]
+            val centerX = left + safeWidth / 2
+            val centerY = top + surface.height / 2
+            fun checkEdges(mode: XboxScreenFit, sides: Boolean, ends: Boolean) {
+                compose.runOnIdle { fit.value = mode }
+                val edge = if (mode == XboxScreenFit.NoMargins) left - inset else left
+                compose.waitUntil(5_000) { surface.width == safeWidth + left - edge }
+                awaitVideoPixels(surface, 160, 90, borderOnly = true) { image ->
+                    fun white(x: Int, y: Int) = Color.red(image.getPixel(x, y)) > 200
+                    !white(centerX, centerY) && white(edge + 3, centerY) == sides &&
+                        white(left + safeWidth - 4, centerY) == sides &&
+                        white(centerX, top + 3) == ends && white(centerX, top + surface.height - 4) == ends
+                }
+            }
+            checkEdges(XboxScreenFit.Fit, sides = false, ends = true)
+            checkEdges(XboxScreenFit.Stretch, sides = true, ends = true)
+            checkEdges(XboxScreenFit.Fill, sides = true, ends = false)
+            checkEdges(XboxScreenFit.NoMargins, sides = true, ends = true)
+            checkEdges(XboxScreenFit.Fit, sides = false, ends = true)
+        } finally {
+            compose.runOnIdle { surface.prepareForRelease() }
+            withContext(Dispatchers.IO) {
+                surface.release()
                 egl.release()
             }
         }

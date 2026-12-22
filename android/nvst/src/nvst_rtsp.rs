@@ -1076,7 +1076,13 @@ fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> Strin
     } else {
         0
     };
-    let (bit_depth, chroma_format) = negotiated_color_format(context, &codec);
+    let hdr =
+        format == 1 && context.settings.get("hdrEnabled").and_then(Value::as_bool) == Some(true);
+    let (bit_depth, chroma_format) = if hdr {
+        (10, 0)
+    } else {
+        negotiated_color_format(context, &codec)
+    };
     let lines = vec![
         "v=0".to_owned(),
         "o=unknown 0 14 IN IPv4 127.0.0.1".to_owned(),
@@ -1094,14 +1100,15 @@ fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> Strin
         // Match the native Geronimo/NVST profile. CloudMatch wire values are
         // 0/1, while ANNOUNCE carries the real 8/10-bit depth and 0/1 chroma.
         "a=x-nv-video[0].maxNumReferenceFrames:0".to_owned(),
-        "a=x-nv-video[0].dynamicRangeMode:0".to_owned(),
+        format!("a=x-nv-video[0].dynamicRangeMode:{}", u8::from(hdr)),
+        format!("a=x-nv-video[0].dx9EnableHdr:{}", u8::from(hdr)),
         format!("a=x-nv-video[0].bitDepth:{bit_depth}"),
         format!("a=x-nv-video[0].chromaFormat:{chroma_format}"),
         "a=x-nv-video[0].prefilterParams.prefilterMode:0".to_owned(),
         "a=x-nv-video[0].prefilterParams.prefilterModel:4".to_owned(),
         "a=x-nv-video[0].prefilterParams.denoiseLevel:0".to_owned(),
         "a=x-nv-video[0].prefilterParams.sharpnessLevel:0".to_owned(),
-        "a=x-nv-video[0].encoderCscMode:2".to_owned(),
+        format!("a=x-nv-video[0].encoderCscMode:{}", if hdr { 5 } else { 2 }),
         "a=x-nv-video[0].encoderHdrCscMode:4".to_owned(),
         "a=x-nv-video[0].mapRtpTimestampsToFrames:0".to_owned(),
         format!("a=x-nv-video[0].maxFPS:{fps}"),
@@ -1915,11 +1922,9 @@ mod tests {
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
-    #[test]
-    fn owned_announce_matches_current_official_bundle_baseline() {
-        let value = context();
-        let sdp = build_announce(
-            &value,
+    fn test_announce(value: &SessionContext) -> String {
+        build_announce(
+            value,
             AnnounceParams {
                 key: &"01".repeat(32),
                 key_id: 7,
@@ -1932,7 +1937,31 @@ mod tests {
                 rtcp_on_sctp: true,
                 unified_socket: false,
             },
-        );
+        )
+    }
+
+    #[test]
+    fn hdr_announce_requires_hevc_and_requests_ten_bit_bt2020() {
+        let mut value = context();
+        value.settings["hdrEnabled"] = json!(true);
+        for codec in ["H264", "AV1", "H265", "HEVC"] {
+            value.session.extra["negotiatedStreamProfile"]["codec"] = json!(codec);
+            let sdp = test_announce(&value);
+            let hdr = matches!(codec, "H265" | "HEVC");
+            for name in ["dynamicRangeMode", "dx9EnableHdr"] {
+                assert!(sdp.contains(&format!("a=x-nv-video[0].{name}:{}", u8::from(hdr))));
+            }
+            if hdr {
+                assert!(sdp.contains("a=x-nv-video[0].encoderCscMode:5"));
+                assert!(sdp.contains("a=x-nv-video[0].bitDepth:10"));
+                assert!(sdp.contains("a=x-nv-video[0].chromaFormat:0"));
+            }
+        }
+    }
+
+    #[test]
+    fn owned_announce_matches_current_official_bundle_baseline() {
+        let sdp = test_announce(&context());
         assert!(sdp.contains("a=x-nv-video[0].maxFPS:120"));
         assert!(sdp.contains("a=x-nv-video[0].bitDepth:10"));
         assert!(sdp.contains("a=x-nv-video[0].chromaFormat:0"));

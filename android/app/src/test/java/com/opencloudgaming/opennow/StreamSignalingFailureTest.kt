@@ -11,6 +11,30 @@ import org.webrtc.PeerConnection
 
 class StreamSignalingFailureTest {
     @Test
+    fun onlyEstablishedMediaWithPersistentIceLossNeedsResume() {
+        for (ice in PeerConnection.IceConnectionState.values()) {
+            assertFalse(shouldResumeWebRtcAttachment(false, ice))
+            assertEquals(
+                ice == PeerConnection.IceConnectionState.DISCONNECTED || ice == PeerConnection.IceConnectionState.FAILED,
+                shouldResumeWebRtcAttachment(true, ice),
+            )
+        }
+        assertFalse(shouldResumeWebRtcAttachment(true, null))
+    }
+
+    @Test
+    fun deadAttachmentsResumeEvenWhenCloudMatchStillReportsReady() {
+        for (status in listOf(2, 3)) {
+            for (mode in StreamSessionRecoveryMode.entries) {
+                assertEquals(
+                    mode == StreamSessionRecoveryMode.ResumeWebRtcAttachment || mode == StreamSessionRecoveryMode.ResumeNvstAttachment,
+                    shouldResumeClaimedSession(status, recoveryMode = !mode.requiresResume),
+                )
+            }
+        }
+    }
+
+    @Test
     fun freshSignalingUsesTheExistingProtocolWithoutReconnectMarker() {
         assertEquals(
             "wss://stream.example.test/nvst/sign_in?" +

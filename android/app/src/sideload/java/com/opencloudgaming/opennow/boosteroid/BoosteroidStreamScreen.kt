@@ -5,20 +5,12 @@ import android.view.MotionEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -44,7 +37,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.opencloudgaming.opennow.AppSettings
 import com.opencloudgaming.opennow.BOOSTEROID_GAME_PREFIX
-import com.opencloudgaming.opennow.GameTouchLayoutPicker
+import com.opencloudgaming.opennow.PartnerOverlay
+import com.opencloudgaming.opennow.PartnerStreamOverlay
 import com.opencloudgaming.opennow.OpenNowViewModel
 import com.opencloudgaming.opennow.R
 import com.opencloudgaming.opennow.StreamKeyboardBar
@@ -78,14 +72,13 @@ internal fun BoosteroidStreamScreen(
     val touchSettings = remember(settings.androidTouch, activeTouchLayout) {
         settings.touchSettingsFor(activeTouchLayout)
     }
-    var menuOpen by remember(session) { mutableStateOf(false) }
-    var keyboardOpen by remember(session) { mutableStateOf(false) }
+    var overlay by remember(session) { mutableStateOf<PartnerOverlay?>(null) }
+    val keyboardOpen = overlay == PartnerOverlay.Keyboard
     var keyboardText by remember(session) { mutableStateOf(TextFieldValue()) }
     var touchControls by remember(session, controllerConnected) {
         mutableStateOf(!tv && !controllerConnected && settings.androidTouch.enabled)
     }
-    var touchLayoutEditing by remember(session, activeTouchLayout?.id) { mutableStateOf(false) }
-    var muted by remember(session) { mutableStateOf(false) }
+    val touchLayoutEditing = overlay == PartnerOverlay.EditTouch
     var firstFrame by remember(session) { mutableStateOf(false) }
     var cursor by remember(session) { mutableStateOf<StreamRemoteCursorState?>(null) }
     var stats by remember(session) { mutableStateOf(StreamRuntimeStats()) }
@@ -105,14 +98,10 @@ internal fun BoosteroidStreamScreen(
     }
     val touchMouse = remember(client) { TouchMouseState() }
     LaunchedEffect(stretchToFit) { touchMouse.reset(client) }
-    val menuVisible = menuOpen || keyboardOpen || touchLayoutEditing
+    val menuVisible = overlay != null
     BackHandler {
-        when {
-            keyboardOpen -> keyboardOpen = false
-            touchLayoutEditing -> touchLayoutEditing = false
-            menuOpen -> menuOpen = false
-            else -> menuOpen = true
-        }
+        if (!firstFrame) model.stop()
+        else overlay = if (menuVisible) null else PartnerOverlay.Menu
     }
     LaunchedEffect(client, session) {
         if (client == null) model.streamError(session)
@@ -170,7 +159,7 @@ internal fun BoosteroidStreamScreen(
             cursor?.takeIf { firstFrame && it.absolute && it.visible && !menuVisible }?.let {
                 BoosteroidCursor(it, aspect, stretchToFit)
             }
-            if (firstFrame && (touchControls || touchLayoutEditing) && !menuOpen && !keyboardOpen) {
+            if (firstFrame && ((touchControls && !menuVisible) || touchLayoutEditing)) {
                 StreamTouchLayoutOverlay(
                     client = client,
                     mouseOutput = client,
@@ -185,7 +174,7 @@ internal fun BoosteroidStreamScreen(
             }
             if (touchLayoutEditing) {
                 TouchLayoutEditorPanel(
-                    onDone = { touchLayoutEditing = false },
+                    onDone = { overlay = null },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -201,7 +190,7 @@ internal fun BoosteroidStreamScreen(
                         keyboardText = TextFieldValue()
                     },
                     onEsc = { client.sendKeyCode(KeyEvent.KEYCODE_ESCAPE) },
-                    onDone = { keyboardOpen = false },
+                    onDone = { overlay = null },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -217,55 +206,14 @@ internal fun BoosteroidStreamScreen(
                 TextButton(onClick = model::stop) { Text(stringResource(R.string.action_cancel)) }
             }
         }
-        if (firstFrame && !menuVisible && !tv) {
-            TextButton(
-                onClick = { menuOpen = true },
-                modifier = Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.safeDrawing),
-            ) {
-                Text(stringResource(R.string.stream_panel_title), color = Color.White)
-            }
-        }
-        if (menuOpen && !keyboardOpen) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    launch.title?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                    val summary = listOfNotNull(stats.resolution, stats.fps?.let { stringResource(R.string.boosteroid_fps, it) }, stats.codec)
-                    if (summary.isNotEmpty()) Text(summary.joinToString(" · "))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(onClick = { menuOpen = false }) { Text(stringResource(R.string.action_resume)) }
-                        TextButton(onClick = { menuOpen = false; keyboardOpen = true }) {
-                            Text(stringResource(R.string.stream_panel_keyboard))
-                        }
-                        TextButton(onClick = { touchControls = !touchControls }) {
-                            Text(stringResource(if (touchControls) R.string.boosteroid_hide_controls else R.string.boosteroid_controls))
-                        }
-                        if (!tv && firstFrame && touchControls) {
-                            TextButton(onClick = { menuOpen = false; touchLayoutEditing = true }) {
-                                Text(stringResource(R.string.controls_edit_layout))
-                            }
-                        }
-                        TextButton(onClick = {
-                            muted = !muted
-                            client?.setAudioMuted(muted)
-                        }) { Text(stringResource(if (muted) R.string.boosteroid_unmute else R.string.boosteroid_mute)) }
-                        if (controllerConnected) {
-                            TextButton(onClick = { client?.setControllerMouseAssist(true); menuOpen = false }) {
-                                Text(stringResource(R.string.stream_panel_controller_mouse))
-                            }
-                        }
-                        TextButton(onClick = { client?.openSteamMenu(); menuOpen = false }) {
-                            Text(stringResource(R.string.stream_panel_steam_menu))
-                        }
-                        TextButton(onClick = model::stop) { Text(stringResource(R.string.boosteroid_end_session)) }
-                    }
-                    if (!tv) GameTouchLayoutPicker(gameKey, launch.title, gameLayouts, touchSettings,
-                        touchSettings.keyboardModeEnabled, viewModel)
-                }
-            }
+        if (firstFrame && client != null) key(session) {
+            PartnerStreamOverlay(
+                gameKey, launch.title ?: stringResource(R.string.settings_section_stream),
+                settings, launch.settings, tv, stats, viewModel, overlay,
+                show = { overlay = it }, touchVisible = touchControls, setTouchVisible = { touchControls = it },
+                setMuted = client::setAudioMuted, openProviderMenu = client::openSteamMenu, onExit = model::stop,
+                controllerMouse = if (controllerConnected) ({ client.setControllerMouseAssist(true) }) else null,
+            )
         }
     }
 }

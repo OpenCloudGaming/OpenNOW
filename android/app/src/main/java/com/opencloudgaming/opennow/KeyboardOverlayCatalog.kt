@@ -23,6 +23,8 @@ internal data class KeyboardButtonOption(
     val mouseButton: Int? = null,
     val wheelDelta: Int? = null,
     val shift: Boolean = false,
+    val parts: List<KeyboardButtonOption> = emptyList(),
+    val wheel: Boolean = false,
 )
 
 private fun keyOption(
@@ -131,11 +133,11 @@ internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
     }
 }
 
-private val keyboardButtonCatalogById: Map<String, KeyboardButtonOption> by lazy {
+internal val keyboardButtonCatalogById: Map<String, KeyboardButtonOption> by lazy {
     keyboardButtonCatalog.associateBy(KeyboardButtonOption::id)
 }
 
-internal fun keyboardButtonOption(actionId: String): KeyboardButtonOption? = keyboardButtonCatalogById[actionId]
+internal fun keyboardButtonOption(actionId: String): KeyboardButtonOption? = keyboardButtonCatalogById[actionId] ?: keyboardProgram(actionId)
 
 internal fun keyboardButtonCategoryLabelRes(category: KeyboardButtonCategory): Int = when (category) {
     KeyboardButtonCategory.Mouse -> R.string.keyboard_overlay_category_mouse

@@ -29,11 +29,26 @@ internal val boosteroidLoginProvider = LoginProvider(
     streamingServiceUrl = "",
 )
 
+enum class PartnerLaunchStage { Starting, Preparing, Waiting, Connecting }
+
+data class PartnerLaunch(
+    val game: GameInfo,
+    val stage: PartnerLaunchStage = PartnerLaunchStage.Starting,
+    val position: Int? = null,
+    val estimatedWaitSeconds: Int? = null,
+    val waitingSinceMs: Long? = null,
+    val minimized: Boolean = false,
+    // A local launch key lets the shared queue track retries without exposing provider session paths.
+    val launchId: String = java.util.UUID.randomUUID().toString(),
+)
+
 data class PartnerPresentation(
     val active: Boolean = false,
     val account: SavedAccount? = null,
     val loginPrompt: DeviceLoginPrompt? = null,
     val signingIn: Boolean = false,
+    val signInProgress: Int? = null,
+    val xboxRouting: XboxRouting = XboxRouting(),
     val error: Int? = null,
     val store: List<GameInfo> = emptyList(),
     val library: List<GameInfo> = emptyList(),
@@ -42,9 +57,12 @@ data class PartnerPresentation(
     val selectedGame: GameInfo? = null,
     val resumable: ActiveSessionInfo? = null,
     val streamStatus: String = "idle",
+    val launch: PartnerLaunch? = null,
     val streamSettings: StreamSettings? = null,
     val configuredStreamSettings: StreamSettings? = null,
 )
+
+internal typealias PartnerDiagnosticSink = (provider: String, message: String, failed: Boolean) -> Unit
 
 internal interface PartnerIntegration {
     val providerCode: String
@@ -52,6 +70,7 @@ internal interface PartnerIntegration {
     val active: Boolean
     val busy: Boolean
 
+    fun selectXboxRouting(routing: XboxRouting) = Unit
     fun signInOrSwitch()
     fun cancelSignIn()
     fun switchAway()
@@ -64,6 +83,7 @@ internal interface PartnerIntegration {
     fun syncLibrary(platform: String)
     fun play(game: GameInfo, settings: StreamSettings)
     fun resume(settings: StreamSettings)
+    fun setLaunchMinimized(minimized: Boolean) = Unit
     fun stop()
     fun dismissError()
     fun dispatchKey(event: KeyEvent): Boolean
@@ -84,11 +104,12 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
     }
 
     val streaming = partner.streamStatus != "idle"
+    val minimized = partner.streamStatus == "queue" && partner.launch?.minimized == true
     return copy(
         partner = partner,
         authSession = null,
         savedAccounts = savedAccounts + listOfNotNull(partner.account),
-        page = if (streaming) AppPage.Stream else page,
+        page = if (streaming && !minimized) AppPage.Stream else page,
         settings = partner.configuredStreamSettings?.let {
             settings.copy(stream = it, streamPreset = StreamPreset.Custom)
         } ?: settings,
@@ -114,6 +135,7 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         activeSession = partner.resumable,
         activeSessionDecision = null,
         streamSession = null,
+        streamGame = partner.launch?.game,
         activeStreamSettings = partner.streamSettings,
         streamStatus = partner.streamStatus,
         launchPhase = "",
@@ -125,9 +147,9 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         pendingLaunchRecovery = null,
         pendingPrintedWasteGame = null,
         deviceLoginPrompt = null,
-        queuePosition = null,
+        queuePosition = partner.launch?.position,
         localTvConnector = LocalTvConnectorState(),
-        streamLaunchMinimized = false,
+        streamLaunchMinimized = minimized,
         sessionReport = null,
     )
 }
@@ -156,6 +178,8 @@ internal fun OpenNowUiState.withPartners(services: Array<PartnerPresentation>): 
     return withPartnerPresentation(current.copy(
         signingIn = signingIn != null,
         loginPrompt = signingIn?.loginPrompt,
+        signInProgress = signingIn?.signInProgress,
+        xboxRouting = services.firstOrNull { it.error != null }?.xboxRouting ?: current.xboxRouting,
         error = services.firstNotNullOfOrNull { it.error },
     )).copy(savedAccounts = savedAccounts + services.mapNotNull { it.account })
 }

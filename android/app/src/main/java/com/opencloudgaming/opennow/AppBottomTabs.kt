@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -110,7 +111,7 @@ private fun FloatingBottomTabs(
         Row(Modifier.widthIn(max = 520.dp).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f).tabSurface(backdrop).padding(if (glass) 5.dp else 8.dp)) {
+            Box(Modifier.weight(1f).navigationCapsule(backdrop).padding(if (glass) 5.dp else 8.dp)) {
                 val select: (AppPage) -> Unit = {
                     haptics?.play(HapticCue.Activate)
                     onNavigate(it)
@@ -118,7 +119,7 @@ private fun FloatingBottomTabs(
                 if (glass) GlassTabs(page, hasMessage, select)
                 else MaterialTabs(page, hasMessage, select)
             }
-            Box(Modifier.size(64.dp).tabSurface(backdrop).tabFocus().clickable(role = Role.Button) {
+            Box(Modifier.size(64.dp).navigationCapsule(backdrop).tabFocus().clickable(role = Role.Button) {
                 haptics?.play(HapticCue.Activate)
                 onSearch()
             }, contentAlignment = Alignment.Center) {
@@ -308,11 +309,11 @@ internal fun GlassSearchBar(
                         SearchTarget.Settings -> R.string.search_settings
                     }),
                     searching = searching,
-                    modifier = Modifier.weight(1f).tabSurface(null),
+                    modifier = Modifier.weight(1f).navigationCapsule(null),
                     focusRequester = focus,
                     embedded = true,
                 )
-                IconButton(onClick = dismiss, modifier = Modifier.size(56.dp).tabSurface(null)) {
+                IconButton(onClick = dismiss, modifier = Modifier.size(56.dp).navigationCapsule(null)) {
                     Icon(painterResource(R.drawable.ic_clear), stringResource(R.string.action_close), tint = Color.White)
                 }
             }
@@ -329,8 +330,20 @@ private fun Modifier.tabFocus(): Modifier {
 }
 
 @Composable
-private fun Modifier.tabSurface(backdrop: TabBackdrop?): Modifier {
+internal fun Modifier.navigationCapsule(backdrop: TabBackdrop?): Modifier {
     if (!glassEnabled) return clip(CircleShape).background(Color(0xff1d1b20))
+    val base = if (LocalLightweightUi.current) this else shadow(9.dp, CircleShape, clip = false)
+    return base.glassSurface(CircleShape, backdrop, prominent = true)
+}
+
+/** Shared tint for navigation and catalog controls. Only stationary controls sample artwork. */
+@Composable
+internal fun Modifier.glassSurface(
+    shape: Shape,
+    backdrop: TabBackdrop? = null,
+    prominent: Boolean = false,
+): Modifier {
+    if (!glassEnabled) return this
     val light = LocalLightweightUi.current
     val fill = remember(light) {
         Brush.verticalGradient(listOf(
@@ -338,21 +351,19 @@ private fun Modifier.tabSurface(backdrop: TabBackdrop?): Modifier {
             if (light) Color(0xec202022) else Color(0xc01e1e20),
         ))
     }
-    return then(if (light) Modifier else Modifier.shadow(9.dp, CircleShape, clip = false))
-        .glassEdge(CircleShape, prominent = true)
+    return glassEdge(shape, prominent = prominent)
         .magnifyBackdrop(backdrop)
         .background(fill)
 }
 
-// Reuse the wallpaper display list. Only the two clipped capsules sample it, never a
-// screenshot of the app, a scrolling list or the video surface.
+// Reuse a wallpaper or hero image display list, never a scrolling list or the video surface.
 internal class TabBackdrop(val layer: GraphicsLayer) {
     var origin by mutableStateOf(Offset.Zero)
 }
 
 @Composable
 internal fun rememberTabBackdrop(visible: Boolean): TabBackdrop? {
-    if (!visible || !glassEnabled || LocalReduceMotion.current || android.os.Build.VERSION.SDK_INT < 31) return null
+    if (!visible || !glassEnabled || LocalLightweightUi.current || LocalReduceMotion.current || android.os.Build.VERSION.SDK_INT < 31) return null
     val layer = rememberGraphicsLayer()
     return remember(layer) { TabBackdrop(layer) }
 }
