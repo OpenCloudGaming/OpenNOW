@@ -18,6 +18,7 @@ class SettingsBackupTest {
             touchControlPresets = listOf(TouchControlPreset("custom", "My layout", touch)),
             favoriteGameIds = listOf("game-1"),
             controllerMouseEmulation = true,
+            holdSelectForMouseMode = true,
         ).normalizedForAndroid()
 
         val restored = decodeSettingsBackup(ByteArrayInputStream(encodeSettingsBackup(settings)))

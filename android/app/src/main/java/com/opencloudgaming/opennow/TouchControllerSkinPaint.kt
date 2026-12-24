@@ -200,9 +200,10 @@ private fun DrawScope.drawTouchSurface(
     pressed: Boolean,
     fill: Color = colors.fillFor(pressed),
     rim: Boolean = form.capRim,
+    outlineOpacity: Float = 1f,
     pathFor: (Float) -> Path,
 ) {
-    val border = colors.borderFor(pressed)
+    val border = colors.borderFor(pressed).let { it.copy(alpha = it.alpha * outlineOpacity) }
     val borderWidth = colors.borderWidthFor(pressed).toPx()
     val outline = pathFor(borderWidth / 2f)
 
@@ -237,10 +238,10 @@ private fun DrawScope.drawTouchSurface(
         drawPath(outline, border, style = Stroke(width = borderWidth))
     }
 
-    if (rim) {
+    if (rim && outlineOpacity > 0f) {
         drawPath(
             path = pathFor(borderWidth + size.minDimension * 0.10f),
-            color = colors.sheen(0.28f),
+            color = colors.sheen(0.28f * outlineOpacity),
             style = Stroke(width = (borderWidth * 0.7f).coerceAtLeast(1f)),
         )
     }
@@ -642,11 +643,12 @@ private fun BoxScope.TouchButtonLabel(
     val colors = LocalTouchSkin.current
     val form = LocalTouchSkinForm.current
     val appearance = LocalTouchButtonAppearances.current[appearanceKey]
+    val iconSize = Modifier.size((sizeSp * 1.5f).dp)
     if (bitmap != null && appearance != null) {
         Image(
             bitmap = bitmap,
             contentDescription = appearance.label.ifBlank { label },
-            modifier = Modifier.matchParentSize().drawWithCache {
+            modifier = if (!appearance.fullSizeIcon) iconSize else Modifier.matchParentSize().drawWithCache {
                 val mask = if (bitmap.width == bitmap.height) {
                     iconMask(size, form, appearance.shape)
                 } else {
@@ -665,7 +667,7 @@ private fun BoxScope.TouchButtonLabel(
     val icon = TouchButtonIcon.entries.firstOrNull { it.name == appearance?.icon }
     if (icon != null) {
         Icon(icon.vector, contentDescription = appearance?.label?.takeIf { it.isNotBlank() } ?: stringResource(icon.labelRes),
-            tint = colors.glyphFor(pressed), modifier = Modifier.size((sizeSp * 1.5f).dp))
+            tint = colors.glyphFor(pressed), modifier = iconSize)
         return
     }
     val text = appearance?.label?.takeIf { it.isNotBlank() } ?: label
@@ -708,7 +710,11 @@ internal fun TouchCapFace(
                 scaleY = scale
             }
             .drawBehind {
-                if (bitmap == null) drawTouchSurface(colors, form, pressed) { inset -> buttonPath(size, form, inset, shape, shoulder = false) }
+                if (bitmap == null || appearance?.fullSizeIcon != true) {
+                    drawTouchSurface(colors, form, pressed, outlineOpacity = appearance?.outlineOpacity ?: 1f) { inset ->
+                        buttonPath(size, form, inset, shape, shoulder = false)
+                    }
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -753,8 +759,10 @@ internal fun TouchShoulderFace(
                 scaleY = scale
             }
             .drawBehind {
-                if (bitmap == null) drawTouchSurface(colors, form, pressed, rim = false) { inset ->
-                    buttonPath(size, form, inset, shape, shoulder = true)
+                if (bitmap == null || appearance?.fullSizeIcon != true) {
+                    drawTouchSurface(colors, form, pressed, rim = false, outlineOpacity = appearance?.outlineOpacity ?: 1f) { inset ->
+                        buttonPath(size, form, inset, shape, shoulder = true)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,

@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -761,22 +762,34 @@ class AndroidTvUiBehaviorTest {
     }
 
     @Test
+    fun landscapeNavigationSurvivesDisplayScalingAcrossTabletBoundary() {
+        for (height in listOf(540, 599, 600, 601, 720)) {
+            val landscape = shouldShowNavigationRail(1067.dp, height.dp, tvProfile = false, inStream = false)
+            assertTrue(landscape)
+            assertTrue(shouldShowTopStatusBar(false, landscape, false, false))
+            assertFalse(shouldShowTopStatusBar(false, landscape, true, false))
+        }
+        assertFalse(shouldShowNavigationRail(600.dp, 1067.dp, tvProfile = false, inStream = false))
+        assertFalse(shouldShowNavigationRail(600.dp, 600.dp, tvProfile = false, inStream = false))
+        assertFalse(shouldShowNavigationRail(1067.dp, 600.dp, tvProfile = false, inStream = true))
+        assertTrue(shouldShowNavigationRail(600.dp, 1067.dp, tvProfile = true, inStream = false))
+    }
+
+    @Test
     fun tvKeepsTopChromeAndRefreshAvailableOutsideTheStream() {
         assertTrue(
             shouldShowTopStatusBar(
                 inStream = false,
-                portraitChrome = false,
-                phoneLandscapeChrome = false,
-                phoneLandscapeScrollChromeHidden = false,
+                mobileLandscapeChrome = false,
+                landscapeScrollChromeHidden = false,
                 tvProfile = true,
             ),
         )
         assertFalse(
             shouldShowTopStatusBar(
                 inStream = true,
-                portraitChrome = false,
-                phoneLandscapeChrome = false,
-                phoneLandscapeScrollChromeHidden = false,
+                mobileLandscapeChrome = false,
+                landscapeScrollChromeHidden = false,
                 tvProfile = true,
             ),
         )

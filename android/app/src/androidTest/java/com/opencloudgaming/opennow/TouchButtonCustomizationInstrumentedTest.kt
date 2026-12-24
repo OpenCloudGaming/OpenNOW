@@ -72,6 +72,7 @@ class TouchButtonCustomizationInstrumentedTest {
             compose.onNodeWithText("RT").performScrollTo().performClick()
             compose.onNodeWithText("Import icon").performScrollTo().performClick()
             compose.waitUntil(5_000) { compose.onAllNodesWithText("Apply crop").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText("Zoom 50%").assertExists()
             compose.onNodeWithContentDescription("Zoom").performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
             compose.onNodeWithText("Zoom 200%").assertExists()
             compose.onNodeWithContentDescription("Icon crop preview").performTouchInput {
@@ -79,13 +80,18 @@ class TouchButtonCustomizationInstrumentedTest {
             }
             compose.onNodeWithText("Apply crop").performClick()
             compose.waitUntil(5_000) { compose.onAllNodesWithText("Replace icon").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithContentDescription("Outline opacity · 100%").performScrollTo()
+                .performSemanticsAction(SemanticsActions.SetProgress) { it(0.4f) }
             compose.onNodeWithText("Save").performClick()
             assertTrue(file.delete())
             compose.runOnIdle {
                 val layout = newTouchPreset("Custom", touch)
                 val imported = importTouchPreset(exportTouchPreset(layout))!!
                 val backup = decodeSettingsBackup(encodeSettingsBackup(AppSettings(androidTouch = imported.controls)).inputStream())
-                val icon = backup.androidTouch.buttonAppearances.getValue("RT").customIcon!!
+                val saved = backup.androidTouch.buttonAppearances.getValue("RT")
+                assertEquals(0.4f, saved.outlineOpacity, 0.001f)
+                assertFalse(saved.fullSizeIcon)
+                val icon = saved.customIcon!!
                 val decoded = decodeTouchButtonImage(icon)!!
                 try {
                     assertEquals(384, decoded.width)
@@ -114,6 +120,10 @@ class TouchButtonCustomizationInstrumentedTest {
             androidx.test.espresso.Espresso.pressBack()
             compose.onNodeWithText("Apply crop").assertDoesNotExist()
             compose.onNodeWithText("Use text").performScrollTo().performClick()
+            compose.onNodeWithText("Save").performClick()
+            compose.runOnIdle { assertEquals(TouchButtonAppearance(outlineOpacity = 0.4f), touch.buttonAppearances["RT"]) }
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Reset this button").performScrollTo().performClick()
             compose.onNodeWithText("Save").performClick()
             compose.runOnIdle { assertFalse(touch.buttonAppearances.containsKey("RT")) }
         } finally {
@@ -170,22 +180,37 @@ class TouchButtonCustomizationInstrumentedTest {
         decoded.recycle()
     }
 
-    @Test fun importedIconFillsEnlargedFaceAndRespectsRoundCorners() {
+    @Test fun importedIconMatchesGlyphSizeUnlessFullSizeIsSelected() {
         val source = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         source.eraseColor(Color.RED)
         val icon = encodeTouchButtonImage(source, IconCrop(64, 64))!!
         source.recycle()
-        val appearance = TouchButtonAppearance(customIcon = icon, sizeScale = 1.55f, shape = TouchButtonShape.Circle)
+        var appearance by mutableStateOf(
+            TouchButtonAppearance(customIcon = icon, sizeScale = 1.55f, shape = TouchButtonShape.Circle)
+        )
         compose.setContent {
             CompositionLocalProvider(LocalTouchButtonAppearances provides mapOf("A" to appearance)) {
                 TouchCapFace("A", false, 72.dp, Modifier.testTag("face"))
             }
         }
-        val face = compose.onNodeWithTag("face").captureToImage().asAndroidBitmap()
+        fun capture() = compose.onNodeWithTag("face").captureToImage().asAndroidBitmap()
+        var face = capture()
         fun isRed(x: Int, y: Int): Boolean {
             val pixel = face.getPixel(x, y)
             return Color.red(pixel) - Color.green(pixel) > 100
         }
+        val redWidth = (0 until face.width).count { isRed(it, face.height / 2) }
+        // The same 20sp cap and 1.5 multiplier used by the built-in glyphs.
+        assertEquals(30f / (72f * 1.55f), redWidth.toFloat() / face.width, 0.02f)
+        val outlined = face
+        compose.runOnIdle { appearance = appearance.copy(outlineOpacity = 0f) }
+        face = capture()
+        assertTrue(isRed(face.width / 2, face.height / 2))
+        assertTrue((0 until face.width / 8).any {
+            face.getPixel(it, face.height / 2) != outlined.getPixel(it, face.height / 2)
+        })
+        compose.runOnIdle { appearance = appearance.copy(fullSizeIcon = true) }
+        face = capture()
         assertTrue(isRed(2, face.height / 2))
         assertFalse(isRed(face.width / 10, face.height / 10))
     }

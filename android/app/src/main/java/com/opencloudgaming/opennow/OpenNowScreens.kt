@@ -27,6 +27,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -670,7 +671,7 @@ private fun OpenNowAppContent(
         !showCompletedSessionBugReport &&
         !diagnosticDialogVisible &&
         state.androidUpdate.status in setOf(AndroidUpdateStatus.Available, AndroidUpdateStatus.Downloaded)
-    val showChangelogPrompt = pendingChangelogs.isNotEmpty() &&
+    val canShowChangelog = pendingChangelogs.isNotEmpty() &&
         !streamActive &&
         !state.initializing &&
         !showSetupFlow &&
@@ -1022,13 +1023,19 @@ private fun OpenNowAppContent(
                             onDismiss = viewModel::dismissAndroidUpdateNotice,
                         )
                     }
-                    if (showChangelogPrompt) {
-                        ChangelogDialog(pendingChangelogs) {
-                            changelogRepository.markSeen()
-                            pendingChangelogs = emptyList()
+                    if (canShowChangelog) {
+                        var claimed by remember(changelogRepository) { mutableStateOf(false) }
+                        LaunchedEffect(changelogRepository, lifecycleOwner) {
+                            lifecycleOwner.lifecycle.withResumed {
+                                claimed = changelogRepository.markSeenIfNew()
+                                if (!claimed) pendingChangelogs = emptyList()
+                            }
+                        }
+                        if (claimed) {
+                            ChangelogDialog(pendingChangelogs) { pendingChangelogs = emptyList() }
                         }
                     }
-                    if (!messageCheckBlocked && !showUpdatePrompt && !showChangelogPrompt && !showSessionReport &&
+                    if (!messageCheckBlocked && !showUpdatePrompt && !canShowChangelog && !showSessionReport &&
                         !showCompletedSessionBugReport && !diagnosticDialogVisible &&
                         state.deviceLoginPrompt == null && state.pendingStoreChoiceGame == null &&
                         state.pendingMembershipNotice == null && state.pendingPrintedWasteGame == null &&
@@ -1191,11 +1198,11 @@ internal fun MainShell(
         viewModel.setPage(AppPage.Home)
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        var phoneLandscapeScrollChromeHidden by remember { mutableStateOf(false) }
+        var landscapeScrollChromeHidden by remember { mutableStateOf(false) }
         val horizontalChrome = maxWidth > maxHeight
-        val phoneLandscapeChrome = !tvProfile && !inStream && isPhoneLandscape(maxWidth, maxHeight)
-        val portraitChrome = !inStream && maxHeight >= maxWidth
-        val showNavigationRail = !inStream && (tvProfile || phoneLandscapeChrome)
+        val showNavigationRail = shouldShowNavigationRail(maxWidth, maxHeight, tvProfile, inStream)
+        val mobileLandscapeChrome = showNavigationRail && !tvProfile
+        val portraitChrome = !inStream && !horizontalChrome
         val currentTarget = when (state.page) {
             AppPage.Home -> SearchTarget.Store
             AppPage.Library -> SearchTarget.Library
@@ -1206,18 +1213,16 @@ internal fun MainShell(
             currentTarget != null && visibleSearchTarget == currentTarget
         val scrollChromePage = state.page == AppPage.Home || state.page == AppPage.Library
         val wallpaperPage = scrollChromePage || state.page == AppPage.Settings
-        val tvCatalogChrome = tvProfile && scrollChromePage
-        val mobileCatalogControlsInTopBar = !tvProfile && portraitChrome
-        val storeControlsInTopBar = (mobileCatalogControlsInTopBar || phoneLandscapeChrome || tvCatalogChrome) && state.page == AppPage.Home
-        val libraryControlsInTopBar = (mobileCatalogControlsInTopBar || phoneLandscapeChrome || tvCatalogChrome) && state.page == AppPage.Library
+        val storeControlsInTopBar = state.page == AppPage.Home
+        val libraryControlsInTopBar = state.page == AppPage.Library
         val screenEdgePadding = appContentEdgePaddingDp(
             settings = state.settings,
             inStream = inStream,
             tvProfile = tvProfile,
         ).dp
-        LaunchedEffect(phoneLandscapeChrome, scrollChromePage) {
-            if (!phoneLandscapeChrome || !scrollChromePage) {
-                phoneLandscapeScrollChromeHidden = false
+        LaunchedEffect(mobileLandscapeChrome, scrollChromePage) {
+            if (!mobileLandscapeChrome || !scrollChromePage) {
+                landscapeScrollChromeHidden = false
             }
         }
         val systemWallpaperVisible = shouldShowSystemWallpaperBackground(state.settings, inStream)
@@ -1234,9 +1239,8 @@ internal fun MainShell(
         val showBottomBar = !inStream && !showNavigationRail && !spaceUi && detailsGame == null
         val showTopBar = shouldShowTopStatusBar(
             inStream = inStream,
-            portraitChrome = portraitChrome,
-            phoneLandscapeChrome = phoneLandscapeChrome,
-            phoneLandscapeScrollChromeHidden = phoneLandscapeScrollChromeHidden,
+            mobileLandscapeChrome = mobileLandscapeChrome,
+            landscapeScrollChromeHidden = landscapeScrollChromeHidden,
             tvProfile = tvProfile,
         )
         // Keep the wallpaper layer alive through the sheet transition.
@@ -1426,7 +1430,7 @@ internal fun MainShell(
                         AppNavigationRail(
                             state = state,
                             activeSearchTarget = visibleSearchTarget,
-                            largeIcons = phoneLandscapeChrome,
+                            largeIcons = mobileLandscapeChrome,
                             darkenForCatalogBackground =
                                 (state.settings.nerdCatalogBackground || systemWallpaperVisible) && wallpaperPage,
                             showSettingsBack = shouldShowSettingsBackRail(
@@ -1546,7 +1550,7 @@ internal fun MainShell(
                                             state = state,
                                             viewModel = viewModel,
                                             tvProfile = tvProfile,
-                                            hideChromeWhenScrolled = phoneLandscapeChrome,
+                                            hideChromeWhenScrolled = mobileLandscapeChrome,
                                             controlsInTopBar = storeControlsInTopBar,
                                             topBarFocusRequester = catalogFilterFocusRequester.takeIf {
                                                 storeControlsInTopBar
@@ -1559,13 +1563,13 @@ internal fun MainShell(
                                                     visibleSearchTarget = null
                                                 }
                                             },
-                                            onScrollChromeHiddenChange = { phoneLandscapeScrollChromeHidden = it },
+                                            onScrollChromeHiddenChange = { landscapeScrollChromeHidden = it },
                                         )
                                         AppPage.Library -> LibraryScreen(
                                             state = state,
                                             viewModel = viewModel,
                                             tvProfile = tvProfile,
-                                            hideChromeWhenScrolled = phoneLandscapeChrome,
+                                            hideChromeWhenScrolled = mobileLandscapeChrome,
                                             controlsInTopBar = libraryControlsInTopBar,
                                             topBarFocusRequester = catalogFilterFocusRequester.takeIf {
                                                 libraryControlsInTopBar
@@ -1578,7 +1582,7 @@ internal fun MainShell(
                                                     visibleSearchTarget = null
                                                 }
                                             },
-                                            onScrollChromeHiddenChange = { phoneLandscapeScrollChromeHidden = it },
+                                            onScrollChromeHiddenChange = { landscapeScrollChromeHidden = it },
                                         )
                                         AppPage.Settings -> SettingsScreen(
                                             state = state,
@@ -1995,18 +1999,17 @@ internal fun shouldAnimateOpenNowAppIcon(
         codecReport?.let { !it.lowPowerGpuProfile && !it.constrainedRuntimeProfile } == true
 }
 
+// Display scaling can move the same handheld across Android's 600 dp tablet boundary.
+internal fun shouldShowNavigationRail(width: Dp, height: Dp, tvProfile: Boolean, inStream: Boolean): Boolean =
+    !inStream && (tvProfile || width > height)
+
 internal fun shouldShowTopStatusBar(
     inStream: Boolean,
-    portraitChrome: Boolean,
-    phoneLandscapeChrome: Boolean,
-    phoneLandscapeScrollChromeHidden: Boolean,
+    mobileLandscapeChrome: Boolean,
+    landscapeScrollChromeHidden: Boolean,
     tvProfile: Boolean,
 ): Boolean =
-    !inStream && (
-        tvProfile ||
-            portraitChrome ||
-            (phoneLandscapeChrome && !phoneLandscapeScrollChromeHidden)
-        )
+    !inStream && (tvProfile || !mobileLandscapeChrome || !landscapeScrollChromeHidden)
 
 internal fun shouldShowTvRefreshAction(tvProfile: Boolean, inStream: Boolean): Boolean =
     tvProfile && !inStream

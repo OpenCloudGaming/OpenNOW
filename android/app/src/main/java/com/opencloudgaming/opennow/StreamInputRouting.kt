@@ -273,6 +273,17 @@ object NativeStreamInputRouter {
     private var controllerKeyboardHandler: (() -> Unit)? = null
     private val controllerKeyboardShortcut = ControllerKeyboardShortcut()
     private val controllerMenuHoldHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var toggleControllerMouse: (() -> Unit)? = null
+    private val controllerMouseShortcut = ControllerMouseShortcut(
+        schedule = { controllerMenuHoldHandler.postDelayed(it, ViewConfiguration.getLongPressTimeout().toLong()) },
+        cancel = { controllerMenuHoldHandler.removeCallbacks(it) },
+    )
+
+    fun setControllerMouseShortcut(toggle: (() -> Unit)?) {
+        controllerMouseShortcut.reset()
+        toggleControllerMouse = toggle
+    }
+
     private var controllerMenuHold: Runnable? = null
     private var controllerMenuHoldDownEvent: KeyEvent? = null
     private var controllerMenuHoldDeviceId: Int? = null
@@ -314,7 +325,10 @@ object NativeStreamInputRouter {
         layout: StreamInputLayout,
         mouseOutput: TouchMouseOutput = NativeTouchMouseOutput(next),
     ) {
-        if (client !== next) touchMouseState.reset(touchMouseOutput)
+        if (client !== next) {
+            controllerMouseShortcut.reset()
+            touchMouseState.reset(touchMouseOutput)
+        }
         client = next
         inputLayout = layout
         touchMouseOutput = mouseOutput
@@ -336,6 +350,7 @@ object NativeStreamInputRouter {
     /** Releases held touch, mouse, and keyboard input when focus or lifecycle changes. */
     fun releaseInputForLifecycle(reason: String) {
         cancelControllerMenuHold(releaseForwardedStart = true)
+        controllerMouseShortcut.reset()
         client?.releasePhysicalInputForLifecycle(reason)
         touchMouseState.reset(touchMouseOutput)
         releaseAllNativeTouches()
@@ -413,6 +428,7 @@ object NativeStreamInputRouter {
     fun setStreamUiActive(active: Boolean) {
         if (active && !streamUiActive) {
             cancelControllerMenuHold(releaseForwardedStart = true)
+            controllerMouseShortcut.reset()
             // A system/menu action can open app UI while a native game touch is still held. The
             // host will not receive that finger's eventual UP once UI routing takes over, so cancel
             // it at the transition instead of leaving a stuck press in the game.
@@ -697,6 +713,19 @@ object NativeStreamInputRouter {
 
     fun dispatchKey(event: KeyEvent): Boolean {
         val controllerInputDevice = event.isControllerInputDevice()
+        val toggleMouse = toggleControllerMouse
+        if (controllerInputDevice && !streamUiActive && client != null && toggleMouse != null &&
+            (event.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT || event.keyCode == KeyEvent.KEYCODE_BUTTON_START)
+        ) {
+            val deviceId = event.deviceId
+            val down = KeyEvent(event)
+            val consumed = controllerMouseShortcut.route(
+                event.keyCode, deviceId, event.action, event.repeatCount, event.isCanceled,
+                toggle = { if (InputDevice.getDevice(deviceId) != null) toggleMouse() },
+                forwardDown = { client?.dispatchKey(down) },
+            )
+            if (consumed) return true
+        }
         val keyboardHandler = controllerKeyboardHandler
         when (controllerKeyboardShortcut.route(
             keyCode = event.keyCode,

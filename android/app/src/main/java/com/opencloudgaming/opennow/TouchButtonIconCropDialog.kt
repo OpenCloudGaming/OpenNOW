@@ -31,9 +31,11 @@ import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+private fun Bitmap.fittedIconCrop() = IconCrop(width, height, zoom = minOf(width, height).toFloat() / maxOf(width, height))
+
 internal data class IconCropDraft(
     val source: Bitmap,
-    val crop: IconCrop = IconCrop(source.width, source.height),
+    val crop: IconCrop = source.fittedIconCrop(),
 )
 
 @Composable
@@ -78,7 +80,7 @@ internal fun TouchButtonIconCropDialog(
         val percent = "${(crop.zoom * 100).roundToInt()}%"
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("$zoomLabel $percent", Modifier.weight(1f))
-            TextButton(enabled = !saving, onClick = { crop = IconCrop(draft.source.width, draft.source.height) }) {
+            TextButton(enabled = !saving, onClick = { crop = draft.source.fittedIconCrop() }) {
                 Text(stringResource(R.string.touch_icon_crop_reset))
             }
         }

@@ -601,7 +601,10 @@ internal fun KeyboardButtonPickerDialog(
                     modifier = Modifier.fillMaxWidth().height(pickerHeight),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Column(Modifier.width(filterWidth).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                    // Keep search visible unless the keyboard leaves too little room for a category.
+                    val pinSearch = pickerHeight >= 144.dp
+                    val filters = Modifier.width(filterWidth).fillMaxHeight()
+                    Column(if (pinSearch) filters else filters.verticalScroll(rememberScrollState())) {
                         OutlinedTextField(
                             value = query,
                             onValueChange = { query = it },
@@ -609,7 +612,7 @@ internal fun KeyboardButtonPickerDialog(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Column {
+                        Column(if (pinSearch) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier) {
                             categoryChoices.forEach { category ->
                                 FilterChip(
                                     selected = selectedCategory == category,

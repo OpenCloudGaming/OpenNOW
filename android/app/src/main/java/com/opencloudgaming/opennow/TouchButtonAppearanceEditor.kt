@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -140,6 +141,8 @@ internal fun TouchButtonAppearanceDialog(
     var shape by rememberSaveable(button) { mutableStateOf(saved.shape) }
     var sizeScale by rememberSaveable(button) { mutableStateOf(saved.sizeScale) }
     var opacity by rememberSaveable(button) { mutableStateOf(saved.opacity) }
+    var outlineOpacity by rememberSaveable(button) { mutableStateOf(saved.outlineOpacity) }
+    var fullSizeIcon by rememberSaveable(button) { mutableStateOf(saved.fullSizeIcon) }
     var toggle by rememberSaveable(button) { mutableStateOf(saved.toggle) }
     var aimOnDrag by rememberSaveable(button) { mutableStateOf(saved.aimOnDrag) }
     val keyboardOption = touch.keyboardButtons.firstOrNull { it.appearanceKey() == button }
@@ -167,6 +170,7 @@ internal fun TouchButtonAppearanceDialog(
     fun selectBuiltInIcon(choice: TouchButtonIcon?) {
         icon = choice?.name
         customIcon = null
+        fullSizeIcon = false
         appliedCrop = null
         iconImportFailed = false
     }
@@ -188,7 +192,7 @@ internal fun TouchButtonAppearanceDialog(
         TouchButtonIconCropDialog(
             draft = pending,
             form = touchSkinForm(touch.touchControllerStyle),
-            shape = shape,
+            shape = if (fullSizeIcon) shape else TouchButtonShape.Square,
             onDismiss = { pendingCrop = null },
             onApply = { selection, image ->
                 appliedCrop = selection
@@ -205,12 +209,14 @@ internal fun TouchButtonAppearanceDialog(
         toggle = toggle,
         sizeScale = sizeScale,
         opacity = opacity,
+        outlineOpacity = outlineOpacity,
+        fullSizeIcon = fullSizeIcon,
         aimOnDrag = aimOnDrag,
         customIcon = customIcon,
     )
     val appearanceOptions: @Composable () -> Unit = {
         CompositionLocalProvider(
-            LocalTouchSkin provides touchSkinColors(touch.touchControllerStyle, 1f, touchSkinAccent(touch)),
+            LocalTouchSkin provides touchSkinColors(touch.touchControllerStyle, 1f, touchSkinAccent(touch), touch.buttonBackgroundOpacity),
             LocalTouchSkinForm provides touchSkinForm(touch.touchControllerStyle),
             LocalTouchButtonLabels provides true,
             LocalTouchButtonAppearances provides mapOf(button to draft),
@@ -246,6 +252,12 @@ internal fun TouchButtonAppearanceDialog(
         SliderReadout(opacity, opacityLabel, style = MaterialTheme.typography.titleSmall)
         Slider(value = opacity, onValueChange = { opacity = it },
             modifier = Modifier.semantics { contentDescription = opacityLabel })
+        if (!fullSizeIcon || customIcon == null) {
+            val outlineLabel = stringResource(R.string.touch_outline_opacity, (outlineOpacity * 100).roundToInt())
+            SliderReadout(outlineOpacity, outlineLabel, style = MaterialTheme.typography.titleSmall)
+            Slider(value = outlineOpacity, onValueChange = { outlineOpacity = it },
+                modifier = Modifier.semantics { contentDescription = outlineLabel })
+        }
         onRemove?.let { remove ->
             TextButton(onClick = remove) { Text(stringResource(R.string.keyboard_overlay_remove_button)) }
         }
@@ -320,11 +332,20 @@ internal fun TouchButtonAppearanceDialog(
                 }) { Text(stringResource(R.string.touch_icon_crop)) }
             }
         }
+        if (customIcon != null) {
+            val fullSizeLabel = stringResource(R.string.touch_icon_full_size)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(fullSizeLabel, modifier = Modifier.weight(1f))
+                Switch(checked = fullSizeIcon, onCheckedChange = { fullSizeIcon = it },
+                    modifier = Modifier.semantics { contentDescription = fullSizeLabel })
+            }
+        }
         if (iconImportFailed) {
             Text(stringResource(R.string.touch_icon_import_error), color = MaterialTheme.colorScheme.error)
         }
         TouchButtonIcon.entries.chunked(iconColumns).forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 row.forEach { choice ->
                     val name = stringResource(choice.labelRes)
                     OutlinedButton(
@@ -339,7 +360,7 @@ internal fun TouchButtonAppearanceDialog(
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(choice.vector, contentDescription = name, modifier = Modifier.size(24.dp))
-                            Text(name, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            Text(name, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                         }
                     }
                 }
@@ -353,6 +374,7 @@ internal fun TouchButtonAppearanceDialog(
             toggle = false
             sizeScale = 1f
             opacity = 1f
+            outlineOpacity = 1f
             aimOnDrag = null
         }) {
             Text(stringResource(R.string.touch_editor_reset))

@@ -846,13 +846,25 @@ internal fun StreamScreen(
             client.setControllerMouseEmulationActive(controllerMouseEmulationEnabled)
         }
     }
-    fun setControllerMouseEmulation(enabled: Boolean) {
+    fun setControllerMouseEmulation(enabled: Boolean, updateTvPreference: Boolean = true) {
         controllerMouseEmulationEnabled = enabled
-        if (enabled && controllerMouseAssistEnabled) {
+        if (enabled && controllerMouseAssistEnabled && updateTvPreference) {
             client.setControllerMouseAssistEnabled(false)
             viewModel.updateSettings(state.settings.copy(controllerMouseAutoArmOnTv = false))
         }
         client.setControllerMouseEmulationActive(enabled)
+    }
+    val toggleControllerMouse by rememberUpdatedState<() -> Unit> {
+        val enabled = !controllerMouseEmulationEnabled
+        setControllerMouseEmulation(enabled, updateTvPreference = false)
+        val message = if (enabled) R.string.stream_controller_mouse_on else R.string.stream_controller_mouse_off
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+    DisposableEffect(client, streamReady, state.settings.holdSelectForMouseMode) {
+        if (streamReady && state.settings.holdSelectForMouseMode) {
+            NativeStreamInputRouter.setControllerMouseShortcut { toggleControllerMouse() }
+        }
+        onDispose { NativeStreamInputRouter.setControllerMouseShortcut(null) }
     }
     LaunchedEffect(client, state.settings.physicalInput) {
         client.updatePhysicalInputSettings(state.settings.physicalInput)

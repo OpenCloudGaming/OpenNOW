@@ -1389,7 +1389,7 @@ private fun SettingsContent(
                     onClick = { viewModel.updateSettings(settings.copy(physicalInput = PhysicalInputSettings())) },
                 )
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_pointer_input), "input", "pointer", "mouse", "lock", "grab", "capture", "fullscreen", "sensitivity", "acceleration", "scroll", "controller mouse", "mode", "native touch", "tap", "stability", "finger", "direct click") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_pointer_input), "input", "pointer", "mouse", "lock", "grab", "capture", "fullscreen", "sensitivity", "acceleration", "scroll", "controller mouse", "mode", "select", "cursor", "joystick", "gamepad", "native touch", "tap", "stability", "finger", "direct click") {
                 SettingSwitch(
                     label = stringResource(R.string.settings_mouse_lock),
                     checked = settings.externalMousePointerLock,
@@ -1437,6 +1437,13 @@ private fun SettingsContent(
                     description = "Toggle in Stream Controls per session. Left stick moves the cursor, right stick scrolls, A button clicks, B button right-clicks.",
                 ) { enabled ->
                     viewModel.updateSettings(settings.copy(controllerMouseEmulation = enabled))
+                }
+                SettingSwitch(
+                    label = stringResource(R.string.settings_hold_select_mouse),
+                    checked = settings.holdSelectForMouseMode,
+                    description = stringResource(R.string.settings_hold_select_mouse_description),
+                ) { enabled ->
+                    viewModel.updateSettings(settings.copy(holdSelectForMouseMode = enabled))
                 }
                 if (!state.androidTvProfile) {
                     // Sends fingers to the PC as a real touchscreen, so games with a touch mode switch

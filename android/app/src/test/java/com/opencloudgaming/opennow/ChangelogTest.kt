@@ -10,6 +10,15 @@ import org.junit.Test
 
 class ChangelogTest {
     @Test
+    fun playBuildIncludesReleaseNotesForThisUpdate() {
+        if (!BuildConfig.PLAY_STORE_RELEASE) return
+        val code = BuildConfig.VERSION_CODE
+        val entries = parseChangelogs(java.io.File("../changelogs.json").readText(), code)
+        val update = changelogsForPlayUpdate(entries, code - 1, code, true, true)
+        assertEquals(listOf(code), update.map { it.versionCode })
+    }
+
+    @Test
     fun versionCodesSelectOnlyPublishedBuilds() {
         val entries = parseChangelogs(
             """{"159":{"version":"2.0.3","notes":["Old"]},"160":{"version":"2.0.4","notes":["New"]},"161":{"version":"2.0.5","notes":["Future"]},"oops":{"version":"bad","notes":["Bad"]}}""",
@@ -21,6 +30,21 @@ class ChangelogTest {
         assertTrue(changelogsForPlayUpdate(entries, null, 160, true, false).isEmpty())
         assertTrue(changelogsForPlayUpdate(entries, 159, 160, false, true).isEmpty())
         assertTrue(changelogsForPlayUpdate(entries, 160, 160, true, true).isEmpty())
+    }
+
+    @Test
+    fun skippedUpdatesKeepEachBulletOnceAndPreserveSettingsHistory() {
+        val entries = listOf(
+            ChangelogEntry(163, "new", listOf("Fix", "Fix", "New")),
+            ChangelogEntry(162, "middle", listOf("fix")),
+            ChangelogEntry(161, "old", listOf(" Fix ", "Older")),
+        )
+        val pending = changelogsForPlayUpdate(entries, 160, 163, true, true)
+        assertEquals(listOf(163, 161), pending.map { it.versionCode })
+        assertEquals(listOf("Fix", "New", "Older"), pending.flatMap { it.notes })
+        assertEquals(3, entries.first().notes.size)
+        assertTrue(changelogsForPlayUpdate(entries, 164, 163, true, true).isEmpty())
+        assertEquals(listOf("Fix", "New"), changelogsForPlayUpdate(entries, 162, 163, true, true).single().notes)
     }
 
     @Test

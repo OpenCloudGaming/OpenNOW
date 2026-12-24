@@ -67,7 +67,6 @@ internal class AndroidStreamRecorder(
         private const val DEFAULT_SAMPLE_RATE = RecordingAudioMixer.SAMPLE_RATE
         private const val DEFAULT_CHANNELS = 2
         private const val DEFAULT_BITS_PER_SAMPLE = 16
-        private const val VIDEO_QUEUE_CAPACITY = 4
         private const val AUDIO_QUEUE_CAPACITY = 64
         private const val AUDIO_INPUTS_PER_TICK = 8
         private const val PENDING_SAMPLE_CAPACITY = 128
@@ -105,7 +104,7 @@ internal class AndroidStreamRecorder(
 
     private val inputGate = Any()
     private val videoCadence = RecordingVideoCadence(fps)
-    private val frameQueue = ArrayBlockingQueue<QueuedVideo>(VIDEO_QUEUE_CAPACITY)
+    private val videoSlot = RecordingVideoSlot<QueuedVideo>()
     private val audioQueue = ArrayBlockingQueue<QueuedAudio>(AUDIO_QUEUE_CAPACITY)
     private val started = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
@@ -171,19 +170,13 @@ internal class AndroidStreamRecorder(
         synchronized(inputGate) {
             if (!acceptingInput) return
             val ptsNs = videoCadence.presentationTimeNs(receivedPtsNs) ?: return
-            frame.retain()
-            val queued = QueuedVideo(frame, ptsNs)
-            if (!frameQueue.offer(queued)) {
-                if (!frameQueue.offer(queued)) {
-                    frameQueue.poll()?.let { dropped ->
-                        videoDroppedFrames.incrementAndGet()
-                        dropped.frame.release()
-                    }
-                    if (!frameQueue.offer(queued)) {
-                        videoDroppedFrames.incrementAndGet()
-                        queued.frame.release()
-                    }
-                }
+            val accepted = videoSlot.offer {
+                frame.retain()
+                QueuedVideo(frame, ptsNs)
+            }
+            if (!accepted) {
+                videoDroppedFrames.incrementAndGet()
+                return
             }
         }
         workerThread?.let(LockSupport::unpark)
@@ -537,6 +530,7 @@ internal class AndroidStreamRecorder(
         var pendingAudio: QueuedAudio? = null
         var mixedAudioDrained = false
         var finalizeDeadlineNs = Long.MAX_VALUE
+        videoSlot.requestFrame()
 
         while (true) {
             if (inputFailure.get() != null && !stopRequested.get()) stop()
@@ -546,6 +540,21 @@ internal class AndroidStreamRecorder(
                 stopOptionalInputs()
                 finalizeDeadlineNs = System.nanoTime() + FINALIZE_TIMEOUT_NS
                 report(StreamRecorderPhase.Finalizing, null)
+            }
+
+            val queuedFrame = videoSlot.poll()
+            if (queuedFrame != null) {
+                val drawn = try {
+                    drawFrame(queuedFrame.frame)
+                } finally {
+                    queuedFrame.frame.release()
+                }
+                if (drawn) {
+                    val ptsUs = normalizedInputPts(queuedFrame.ptsNs, videoInputPtsUs)
+                    eglBase!!.swapBuffers(ptsUs * 1_000L)
+                    videoInputPtsUs = ptsUs
+                }
+                progress = true
             }
 
             var audioInputsFed = 0
@@ -567,17 +576,7 @@ internal class AndroidStreamRecorder(
                 progress = true
             }
 
-            val queuedFrame = frameQueue.poll()
-            if (queuedFrame != null) {
-                try {
-                    renderFrame(queuedFrame.frame, queuedFrame.ptsNs)
-                } finally {
-                    queuedFrame.frame.release()
-                }
-                progress = true
-            }
-
-            if (finalizing && frameQueue.isEmpty() && !videoInputEos) {
+            if (finalizing && videoSlot.isEmpty() && !videoInputEos) {
                 videoEncoder!!.signalEndOfInputStream()
                 videoInputEos = true
                 progress = true
@@ -601,15 +600,15 @@ internal class AndroidStreamRecorder(
             if (finalizing && System.nanoTime() >= finalizeDeadlineNs) {
                 throw IOException("Timed out waiting for codec EOS")
             }
+            if (queuedFrame != null && !finalizing) videoSlot.requestFrame()
             if (!progress) LockSupport.parkNanos(1_000_000L)
         }
     }
 
-    private fun renderFrame(frame: VideoFrame, framePtsNs: Long) {
+    private fun drawFrame(frame: VideoFrame): Boolean {
         val egl = eglBase ?: throw IllegalStateException("EGL recorder surface is unavailable")
         val drawer = videoDrawer ?: throw IllegalStateException("Video drawer is unavailable")
         val gl = glDrawer ?: throw IllegalStateException("GL drawer is unavailable")
-        val ptsUs = normalizedInputPts(framePtsNs, videoInputPtsUs)
 
         val sourceWidth = frame.rotatedWidth.coerceAtLeast(1)
         val sourceHeight = frame.rotatedHeight.coerceAtLeast(1)
@@ -646,11 +645,13 @@ internal class AndroidStreamRecorder(
                 if (SystemClock.elapsedRealtimeNanos() - timelineOriginNs > 8_000_000_000L) {
                     throw IOException("Camera did not provide a frame")
                 }
-                return // Do not save frames without the camera the user asked to include.
+                return false // Do not save frames without the camera the user asked to include.
             }
         }
-        egl.swapBuffers(ptsUs * 1_000L)
-        videoInputPtsUs = ptsUs
+        // Submit texture reads before returning the frame to WebRTC. The encoder
+        // surface swap can block, so it runs after the release.
+        GLES20.glFlush()
+        return true
     }
 
     /** Returns true when an input buffer accepted all or part of [packet]. */
@@ -833,10 +834,7 @@ internal class AndroidStreamRecorder(
         stopOptionalInputs()
         cameraCapture?.close()
         cameraCapture = null
-        while (true) {
-            val queued = frameQueue.poll() ?: break
-            queued.frame.release()
-        }
+        videoSlot.poll()?.frame?.release()
         audioQueue.clear()
         pendingVideoSamples.clear()
         pendingAudioSamples.clear()

@@ -15,6 +15,8 @@ data class TouchButtonAppearance(
     val aimOnDrag: Boolean? = null,
     val customIcon: String? = null,
     val opacity: Float = 1f,
+    val outlineOpacity: Float = 1f,
+    val fullSizeIcon: Boolean = false,
 )
 
 internal fun TouchButtonAppearance?.aimsOnDrag(defaultEnabled: Boolean): Boolean =
@@ -38,6 +40,7 @@ internal fun TouchButtonAppearance.effectiveSizeScale(wheel: Boolean = false): F
 internal fun TouchButtonAppearance.normalized(wheel: Boolean = false): TouchButtonAppearance = copy(
     sizeScale = effectiveSizeScale(wheel),
     opacity = if (opacity.isFinite()) opacity.coerceIn(0f, 1f) else 1f,
+    outlineOpacity = if (outlineOpacity.isFinite()) outlineOpacity.coerceIn(0f, 1f) else 1f,
     label = label.filterNot { it.isISOControl() }.trim().take(TOUCH_BUTTON_LABEL_LIMIT),
     icon = icon?.takeIf { id -> TouchButtonIcon.entries.any { it.name == id } },
     customIcon = customIcon?.normalizedTouchButtonImage(),

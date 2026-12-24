@@ -372,6 +372,10 @@
     <string name="settings_haptics_output_device">Phone</string>
     <!-- Kept as the source-language fallback until generated translations drop the old key. -->
     <string name="stream_panel_phone_rumble">Phone rumble fallback</string>
+    <string name="settings_hold_select_mouse">Hold Select to toggle mouse mode</string>
+    <string name="settings_hold_select_mouse_description">Hold Select on your controller to move the cursor with the left stick and scroll with the right. Hold again to return to game controls. A short press sends Select on release.</string>
+    <string name="stream_controller_mouse_on">Mouse mode on · Left stick moves the cursor</string>
+    <string name="stream_controller_mouse_off">Mouse mode off · Game controls restored</string>
     <string name="stream_panel_mouse_mode">Full gamepad mouse mode</string>
     <string name="stream_panel_mouse_mode_summary">Left stick moves · right stick scrolls · A/B click</string>
     <string name="stream_mouse_mode_title">Full gamepad mouse mode</string>
@@ -1114,6 +1118,8 @@
     <string name="keyboard_combo">Key combo</string>
     <string name="keyboard_sprint_lock">Lock sprint</string>
     <string name="keyboard_sprint_hint">Drag the WASD stick up to Shift and lift to keep sprinting. Move sideways or back to stop.</string>
+    <string name="touch_outline_opacity">Outline opacity · %1$d%%</string>
+    <string name="touch_icon_full_size">Use image as entire button</string>
     <string name="touch_button_opacity">Button opacity · %1$d%%</string>
     <string name="keyboard_wheel_order">Choose 4–12 keys, clockwise from the top.</string>
     <string name="keyboard_wheel">Key wheel</string>

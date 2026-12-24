@@ -14,4 +14,4 @@ Edit `android/changelogs.json` for each release. Gradle packages it into the app
 }
 ```
 
-Settings > Changelogs shows all bundled entries, newest first. Tap any version to expand or collapse it. After a Google Play update, the app shows notes newer than the last seen build once in the same full-screen layout. A fresh install does not get an update prompt. Formatting is limited to the markers above; release notes are bundled with the app and available offline.
+Settings > Changelogs shows all bundled entries, newest first. Tap any version to expand or collapse it. After a Google Play update, the app shows notes newer than the last seen build once in the same full-screen layout. Opening the dialog marks the build as seen, even if the app closes before dismissal. Repeated bullets appear only under the newest matching release in the prompt. A fresh install does not get an update prompt. Formatting is limited to the markers above; release notes are bundled with the app and available offline.

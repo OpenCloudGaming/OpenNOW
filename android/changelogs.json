@@ -1,4 +1,16 @@
 {
+  "247": {
+    "version": "2.9.1",
+    "notes": [
+      "Material 3 and Liquid Glass Support",
+      "Updated controller sharing to share more preset options",
+      "Fixed controller layout manager",
+      "Fixed free tier game settings not being saved",
+      "Stream recovery improvements",
+      "Better Overlay settings",
+      "Recording optimizations"
+    ]
+  },
   "232": {
     "version": "2.7.6",
     "notes": [
