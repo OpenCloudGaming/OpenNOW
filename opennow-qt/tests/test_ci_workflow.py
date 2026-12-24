@@ -82,7 +82,7 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("      fail-fast: false\n", checks)
         self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
         self.assertIn("os: blacksmith-16vcpu-windows-2025", checks)
-        self.assertIn("os: macos-15\n", checks)
+        self.assertIn("os: blacksmith-6vcpu-macos-15", checks)
         self.assertNotIn("continue-on-error", checks)
 
     def test_linux_and_windows_checks_use_sixteen_core_runners(self):
@@ -287,20 +287,12 @@ class CIWorkflowTest(unittest.TestCase):
         packages = (WORKFLOWS / "qt-build.yml").read_text()
         self.assertEqual(packages.count("--no-tests=error -LE interactive-desktop"), 2)
 
-    def test_general_purpose_runners_use_expected_providers(self):
-        github_arm64_jobs = {
-            "qt-ci.yml": "- label: macos-arm64\n            os: macos-15\n",
-            "qt-release-candidate.yml": "- arch: arm64\n            os: macos-15\n            macos-arch: arm64\n",
-        }
+    def test_general_purpose_runners_are_blacksmith(self):
         for workflow in WORKFLOWS.glob("*.yml"):
             source = workflow.read_text()
             runners = re.findall(r"^\s+(?:runs-on|os|runner): (.+)$", source, re.MULTILINE)
             for runner in runners:
                 with self.subTest(workflow=workflow.name, runner=runner):
-                    if runner == "macos-15":
-                        self.assertIn(workflow.name, github_arm64_jobs)
-                        self.assertIn(github_arm64_jobs[workflow.name], source)
-                        continue
                     if runner == "macos-15-intel":
                         if workflow.name == "qt-sdk-macos-qualification.yml":
                             self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
