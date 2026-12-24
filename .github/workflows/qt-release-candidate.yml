@@ -247,7 +247,7 @@ jobs:
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
 
-  # Built on the fork's own Mac; see docs/mac-runner.md.
+  # Built in a virtual Mac on the fork owner's Mac; see docs/mac-runner.md.
   macos:
     name: macos-${{ matrix.arch }}
     needs: preflight
@@ -292,8 +292,6 @@ jobs:
           RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust/${{ matrix.arch }}
           RUST_CACHE_SHARED_KEY: macos-release-${{ matrix.arch }}
           RUST_CACHE_WORKSPACES: |
-            native/opennow-core -> target
-            native/opennow-streamer -> target
             native/opennow-core -> ../../build/opennow-qt-release/rust-target
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
         run: |
@@ -306,34 +304,14 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
         run: |
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
           cmake -S opennow-qt -B build/opennow-qt-release \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
           cmake --build build/opennow-qt-release --parallel 8
-
-      # Signing mostly waits for Apple, so the tests run at the same time, one after another. They
-      # start in their own step because that keeps the signing secrets out of their environment.
-      - name: Start macOS native, signing and Qt tests
-        id: macos-tests
-        shell: bash
-        run: |
-          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
-          cat > "$RUNNER_TEMP/macos-tests.sh" <<'TESTS'
-          set -euxo pipefail
-          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
-          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
-          cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target "${{ matrix.rust-target }}"
-          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target "${{ matrix.rust-target }}" \
-            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
-          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop \
-            -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
-          touch "$RUNNER_TEMP/macos-tests.passed"
-          TESTS
-          nohup bash "$RUNNER_TEMP/macos-tests.sh" > "$RUNNER_TEMP/macos-tests.log" 2>&1 < /dev/null &
-          echo $! > "$RUNNER_TEMP/macos-tests.pid"
 
       - name: Sign and notarize deployed macOS app and final packages
         shell: bash
@@ -349,16 +327,6 @@ jobs:
           python3 opennow-qt/packaging/macos_release.py \
             --build build/opennow-qt-release --output build/release-artifacts --version "$RELEASE_VERSION" \
             --arch "$OPENNOW_PACKAGE_ARCH"
-
-      # The next step moves the build and Qt away, so the tests must be done with them.
-      - name: Require the macOS tests to pass
-        if: ${{ !cancelled() && steps.macos-tests.outcome == 'success' }}
-        shell: bash
-        timeout-minutes: 20
-        run: |
-          while kill -0 "$(cat "$RUNNER_TEMP/macos-tests.pid")" 2>/dev/null; do sleep 1; done
-          cat "$RUNNER_TEMP/macos-tests.log"
-          test -f "$RUNNER_TEMP/macos-tests.passed"
 
       - name: Test relocated bundle without development libraries
         shell: bash

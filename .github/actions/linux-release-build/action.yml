@@ -1,7 +1,7 @@
 name: Build the Linux release
 description: >-
-  Compile the Linux x64 release in build/opennow-qt-release. Releases and the main build that
-  tests it and prepares its caches both use this, so their cache keys match.
+  Compile the Linux x64 release in build/opennow-qt-release. Pull requests test it, main prepares
+  its caches and releases package it. All three use this, so their cache keys match.
   The caller must set QT_VERSION and SDL_VERSION.
 inputs:
   version:
@@ -11,7 +11,7 @@ inputs:
     description: Base64 Ed25519 public key pinned into the build
     required: true
   test:
-    description: Also build and run the tests, true or false
+    description: Also build and run the tests, true, only build them, build, or neither, false
     default: "false"
 runs:
   using: composite
@@ -67,7 +67,7 @@ runs:
       env:
         RELEASE_VERSION: ${{ inputs.version }}
         UPDATE_PUBLIC_KEY: ${{ inputs.update-public-key }}
-        BUILD_TESTING: ${{ inputs.test == 'true' && 'ON' || 'OFF' }}
+        BUILD_TESTING: ${{ inputs.test != 'false' && 'ON' || 'OFF' }}
       run: |
         cmake -S opennow-qt -B build/opennow-qt-release -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING="$BUILD_TESTING" \
@@ -76,7 +76,22 @@ runs:
           -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
           -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
         cmake --build build/opennow-qt-release --config Release --parallel 4
-    # Pull requests run these on Windows only, so this is where the Linux code gets tested.
+    - name: Compile the Rust tests
+      if: inputs.test != 'false'
+      shell: bash
+      env:
+        CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      run: |
+        cargo test --no-run --locked --manifest-path native/opennow-core/Cargo.toml
+        cargo test --no-run --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace
+    # Only main may save, and a release can read what main saved. The nested cache action cannot save
+    # from its own post step; see qt-unit-tests.
+    - name: Save Rust build state
+      if: steps.rust-cache.outputs.save == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.rust-cache.outputs.paths }}
+        key: ${{ steps.rust-cache.outputs.archive-key }}
     - name: Test the Linux release
       if: inputs.test == 'true'
       shell: bash
@@ -89,11 +104,3 @@ runs:
         cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace
         ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 \
           --no-tests=error -LE interactive-desktop
-    # Only main may save, and a release can read what main saved. The nested cache action cannot save
-    # from its own post step; see qt-unit-tests.
-    - name: Save Rust build state
-      if: steps.rust-cache.outputs.save == 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: ${{ steps.rust-cache.outputs.paths }}
-        key: ${{ steps.rust-cache.outputs.archive-key }}

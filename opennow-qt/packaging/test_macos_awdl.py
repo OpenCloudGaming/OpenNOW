@@ -24,13 +24,17 @@ class MacOSAwdlPackagingTest(unittest.TestCase):
         for name in ("qt-build.yml", "qt-release-candidate.yml"):
             with self.subTest(workflow=name):
                 workflow = (QT_SOURCE.parent / ".github/workflows" / name).read_text()
-                self.assertIn("python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py",
-                              workflow)
                 self.assertIn('test -x "$app/Contents/Helpers/opennow-awdl-helper"', workflow)
                 self.assertIn('lipo "$app/Contents/Helpers/opennow-awdl-helper" -verify_arch "$OPENNOW_MACOS_ARCH"', workflow)
                 self.assertIn('/usr/bin/codesign --verify --strict "$app/Contents/Helpers/opennow-awdl-helper"', workflow)
                 self.assertIn('plutil -lint "$app/Contents/Resources/opennow-awdl.plist"', workflow)
                 self.assertIn('if name == "../Helpers/opennow-awdl-helper":', workflow)
+
+    def test_manual_packages_and_pull_requests_test_the_helper(self):
+        for name in ("qt-build.yml", "qt-ci.yml"):
+            with self.subTest(workflow=name):
+                workflow = (QT_SOURCE.parent / ".github/workflows" / name).read_text()
+                self.assertIn("python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py", workflow)
                 self.assertIn("-p opennow-awdl-helper", workflow)
 
     def test_launch_daemon_has_fixed_root_only_contract(self):
