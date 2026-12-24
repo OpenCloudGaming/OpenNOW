@@ -8,7 +8,7 @@ from nightly_release import expected_packages
 from update_signing import digest, verify_manifests
 
 
-def assemble(source, destination, version, commit, public_key):
+def assemble(source, destination, version, commit, public_key, omit_macos=False):
     assets = expected_packages(version, commit, "stable") | {
         f"OpenNOW-Qt-{version}-Darwin-{arch}.zip" for arch in ("x64", "arm64")
     }
@@ -60,10 +60,12 @@ def assemble(source, destination, version, commit, public_key):
         asset_info = [{"name": name, "size": (staged / name).stat().st_size,
                        "sha256": digest(staged / name)} for name in sorted(assets)]
         verify_manifests(staged, version, asset_info, public_key)
-        candidate_only = f"OpenNOW-Qt-{version}-Darwin-x64.zip"
-        for name in (candidate_only, candidate_only + ".manifest.json"):
-            (staged / name).unlink(missing_ok=True)
-        asset_info = [asset for asset in asset_info if asset["name"] != candidate_only]
+        candidate_only = {name for name in assets if name == f"OpenNOW-Qt-{version}-Darwin-x64.zip"
+                          or (omit_macos and "-Darwin-" in name)}
+        for name in candidate_only:
+            (staged / name).unlink()
+            (staged / (name + ".manifest.json")).unlink()
+        asset_info = [asset for asset in asset_info if asset["name"] not in candidate_only]
         metadata = {"version": version, "sourceCommit": commit,
                     "platformSigning": "macos-developer-id", "windowsSigningMode": lines[3].split("=", 1)[1],
                     "updates": "signed-manifest", "assets": asset_info}
@@ -81,9 +83,11 @@ def main():
     promote.add_argument("--destination", type=Path, required=True)
     promote.add_argument("--version", required=True)
     promote.add_argument("--commit", required=True)
+    promote.add_argument("--omit-macos", action="store_true",
+                         help="Verify macOS packages but leave them out, because their checks did not run")
     args = parser.parse_args()
     public_key = Path(__file__).with_name("update-public-key.base64").read_text().strip()
-    assemble(args.source, args.destination, args.version, args.commit, public_key)
+    assemble(args.source, args.destination, args.version, args.commit, public_key, args.omit_macos)
 
 
 if __name__ == "__main__":

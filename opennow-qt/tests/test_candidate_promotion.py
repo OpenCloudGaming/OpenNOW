@@ -143,6 +143,13 @@ class CandidatePromotionTest(unittest.TestCase):
             self.assertFalse((self.destination / (name + suffix)).exists())
             self.assertNotIn(name + suffix, (self.destination / "SHA256SUMS").read_text())
 
+    def test_macos_packages_without_checks_are_verified_but_not_published(self):
+        assemble(self.source, self.destination, self.version, self.commit, self.public, omit_macos=True)
+        info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
+        self.assertEqual(len(info["assets"]), 12)
+        self.assertFalse(any("Darwin" in path.name for path in self.destination.iterdir()))
+        self.assertNotIn("Darwin", (self.destination / "SHA256SUMS").read_text())
+
     def test_rejects_tampered_candidate_only_intel_zip_manifest(self):
         path = self.source / "packages" / f"OpenNOW-Qt-{self.version}-Darwin-x64.zip.manifest.json"
         manifest = json.loads(path.read_text())

@@ -88,7 +88,7 @@ jobs:
           parallel: ${{ matrix.parallel }}
 
   # GitHub cancels a macOS ARM64 job when it has no free machine for it. That must not hold back
-  # the other platforms, so publish accepts "cancelled" here, but never "failure".
+  # the other platforms, so publish accepts "cancelled" here if the job never started.
   checks-macos:
     needs: contracts
     runs-on: macos-15
@@ -128,6 +128,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: qt-production-release
     permissions:
+      actions: read
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
@@ -138,15 +139,30 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Require every cancelled job to have had no machine
+        run: |
+          set -euo pipefail
+          # A timed-out job is "cancelled" too, but unlike one GitHub had no machine for, it started.
+          started=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "cancelled" and (.runner_id // 0) != 0) | .name')
+          if [[ -n "$started" ]]; then
+            printf 'Cancelled after starting:\n%s\n' "$started" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: opennow-qt-${{ needs.preflight.outputs.version }}-complete-candidate
           path: candidate
       - name: Verify signatures and prepare complete release inventory
+        env:
+          MACOS_CHECKS: ${{ needs.checks-macos.result }}
         run: |
+          arguments=()
+          # Never publish macOS packages whose checks did not run.
+          if [[ "$MACOS_CHECKS" != success ]]; then arguments+=(--omit-macos); fi
           python3 opennow-qt/packaging/promote_candidate.py assemble \
             --source candidate --destination release \
-            --version "$RELEASE_VERSION" --commit "$SOURCE_SHA"
+            --version "$RELEASE_VERSION" --commit "$SOURCE_SHA" "${arguments[@]}"
           (cd release && sha256sum --check --strict SHA256SUMS)
       - name: Prepare public release notes
         run: |
@@ -157,7 +173,7 @@ jobs:
             if [[ -f "release/$package" ]]; then
               macos+="Use \`$package\` for $label; it requires macOS 13+ and is Developer ID-signed and notarized."$'\n'
             else
-              macos+="This release has no macOS package for $label: GitHub had no free Mac to build it. An installed Mac app stays on its version until a later release includes one."$'\n'
+              macos+="This release has no macOS package for $label: GitHub had no free Mac to build and test it. An installed Mac app stays on its version until a later release includes one."$'\n'
             fi
           done
           cat > release-notes.md <<EOF

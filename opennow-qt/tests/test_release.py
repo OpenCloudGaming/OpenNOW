@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,26 @@ class ReleaseTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
 
+    @unittest.skipUnless(shutil.which("jq"), "Requires jq")
+    def test_a_cancelled_job_that_had_started_stops_publication(self):
+        workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
+        step = workflow.split("      - name: Require every cancelled job to have had no machine\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("      - uses:", 1)[0])
+        no_machine = {"name": "macos-arm64", "conclusion": "cancelled", "runner_id": 0}
+        done = {"name": "windows", "conclusion": "success", "runner_id": 7}
+        for jobs, succeeds in (([done], True), ([done, no_machine], True),
+                               ([done, no_machine | {"runner_id": 9}], False)):
+            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as directory:
+                gh = Path(directory) / "gh"
+                gh.write_text('#!/bin/bash\n[[ "$*" == *actions/runs/5/jobs* ]] || exit 3\n'
+                              'printf %s "$JOBS" | jq -r "${@: -1}"\n')
+                gh.chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
+                    env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r",
+                         "GITHUB_RUN_ID": "5", "JOBS": json.dumps({"jobs": jobs})})
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+
     def test_only_version_tags_publish_after_checks_and_signed_packages(self):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         trigger = workflow.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
@@ -149,6 +170,7 @@ class ReleaseTest(unittest.TestCase):
                          "    secrets: inherit\n",
                          "needs: [preflight, contracts, checks, checks-macos, candidate]",
                          "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
+                         "MACOS_CHECKS: ${{ needs.checks-macos.result }}", "arguments+=(--omit-macos)",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
                          "  group: qt-release\n  cancel-in-progress: false\n"):
             self.assertIn(required, workflow)

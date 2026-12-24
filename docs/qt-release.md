@@ -85,8 +85,9 @@ release; delete the draft, and the tag if you want it gone, before moving on.
 
 GitHub often has no free macOS ARM64 machine and cancels the job after about 15 minutes without
 starting it. The release then goes out without that macOS architecture, and its notes say so.
-Installed Mac apps are not offered a release that has no package for them. A macOS job that runs
-and fails still stops the release. To ship macOS later, push a new patch tag; do not rerun a
+Installed Mac apps are not offered a release that has no package for them. If only the macOS checks
+got no machine, both macOS architectures are left out, so untested packages are never published. A
+macOS job that starts and then fails or times out still stops the release. To ship macOS later, push a new patch tag; do not rerun a
 published release's run.
 
 ## Package set
