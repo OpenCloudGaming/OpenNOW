@@ -32,6 +32,11 @@ pub enum Error {
         subsystem: Subsystem,
         reason: String,
     },
+    #[error("{subsystem:?} output stalled: {reason}")]
+    OutputStalled {
+        subsystem: Subsystem,
+        reason: &'static str,
+    },
     #[error("decoded frame import is unsupported by the render device: {0}")]
     ImportUnsupported(String),
     #[error("invalid media format: {0}")]

@@ -43,6 +43,8 @@ public:
     bool chromeRequired() const { return m_chromeRequired; }
     QString status() const;
     static State renderState();
+    // Set by the stream renderer while it presents HDR video.
+    static void setHdrContent(bool hdr) { s_hdrContent.store(hdr); }
 
     struct DisplayData {
         bool available = false;
@@ -72,9 +74,11 @@ private:
     std::unique_ptr<HdrOutputPass> m_outputPass;
     std::unique_ptr<WaylandHdrOutput> m_waylandOutput;
     bool m_supported = false;
+    bool m_hdrContent = false;
     int m_mode = 0;
     DisplayData m_display;
     static std::atomic<int> s_mode;
     static std::atomic<float> s_whiteNits;
     static std::atomic<bool> s_supported;
+    static std::atomic<bool> s_hdrContent;
 };

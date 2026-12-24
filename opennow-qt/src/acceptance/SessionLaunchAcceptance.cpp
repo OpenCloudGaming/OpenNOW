@@ -140,10 +140,11 @@ int AcceptanceSession::startSessionLaunchWorkload()
         };
         const int tick = ++state->tick;
         auto *cover = window->findChild<QQuickItem *>(u"desktopSessionStarting"_s);
+        auto *spinner = cover ? cover->findChild<QObject *>(u"sessionLaunchSpinner"_s) : nullptr;
         auto *motion = window->findChild<QObject *>(u"sessionLaunchMotion"_s);
         auto *surface = window->findChild<QQuickItem *>(u"streamSurfaceHost"_s);
         auto *pageLoader = window->findChild<QObject *>(u"desktopPageLoader"_s);
-        if (!require(!m_qmlWarningOccurred && cover && motion && surface && pageLoader,
+        if (!require(!m_qmlWarningOccurred && cover && spinner && motion && surface && pageLoader,
                      "missing launch fixture or QML warning")) return;
         if (!require((window->visibility() == QWindow::FullScreen) == fullscreen,
                      "launch changed the window mode")) return;
@@ -163,16 +164,23 @@ int AcceptanceSession::startSessionLaunchWorkload()
             if (!require(cover->isVisible() && progress == 1 && !surface->isEnabled()
                     && cover->property("statusText").toString() == u"Queue position 12"_s,
                     "queue did not show its actual position")) return;
+            if (!require(!spinner->property("running").toBool(),
+                    "waiting in the queue kept the spinner running")) return;
             const auto shot = m_arguments.indexOf(u"--screenshot"_s);
             if (shot >= 0 && !require(shot + 1 < m_arguments.size()
                     && window->grabWindow().save(m_arguments.at(shot + 1)),
                     "could not save launch screenshot")) return;
+            auto updatedQueue = session;
+            updatedQueue.insert(u"queuePosition"_s, 11);
+            store->setProperty("activeSession", updatedQueue);
             key(Qt::Key_Escape);
         }
         if (tick == 35) {
             if (!require(m_controller.overlay() == u"desktop-stream-exit-confirm"_s
                     && cover->isVisible() && m_controller.route() == u"inserting"_s,
                     "queue cancellation bypassed confirmation")) return;
+            if (!require(cover->property("statusText").toString() == u"Queue position 11"_s
+                    && !spinner->property("running").toBool(), "queue update restarted the spinner or hid its position")) return;
             key(Qt::Key_Escape);
             auto preparing = session;
             preparing.insert(u"queuePosition"_s, 0);
@@ -182,6 +190,8 @@ int AcceptanceSession::startSessionLaunchWorkload()
         if (tick == 45) {
             if (!require(cover->property("statusText").toString() == u"Preparing your game"_s
                     && m_controller.overlay().isEmpty(), "queue did not advance to preparation")) return;
+            if (!require(spinner->property("running").toBool() == !m_controller.reducedMotion(),
+                    "preparation did not respect the motion preference after leaving the queue")) return;
             store->setProperty("streamState", u"ready"_s);
             m_controller.navigate(u"stream"_s);
             if (!require(event({{u"type"_s, u"status"_s}, {u"status"_s, u"streaming"_s}}),

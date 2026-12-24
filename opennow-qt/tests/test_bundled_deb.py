@@ -115,6 +115,18 @@ include(CPack)
         self.assertIn("missing usr/plugins/imageformats/libqsvg.so", result.stdout + result.stderr)
         self.assertFalse((self.root / "packages/bundled.deb").exists())
 
+    def test_bundles_the_consolidated_wayland_platform_plugin(self):
+        platforms = self.appdir / "usr/plugins/platforms"
+        (platforms / "libqwayland-egl.so").unlink()
+        (platforms / "libqwayland-generic.so").unlink()
+        (platforms / "libqwayland.so").write_text("consolidated plugin fixture\n")
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        contents = self.run_command(["dpkg-deb", "-c", str(self.root / "packages/bundled.deb")]).stdout
+        self.assertIn("/platforms/libqwayland.so", contents)
+        self.assertNotIn("/platforms/libqwayland-generic.so", contents)
+        self.assertIn("/wayland-shell-integration/libxdg-shell.so", contents)
+
 
 class BundledDebWorkflowTest(unittest.TestCase):
     def test_every_release_deb_uses_and_tests_the_deployed_runtime(self):

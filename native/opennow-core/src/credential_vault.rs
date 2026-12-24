@@ -326,10 +326,10 @@ impl CredentialVault {
         if self.has_discovery_warning() {
             failures.push("Some legacy credential sources need recovery".into());
         }
-        if let Some(active) = metadata.active_user_id.as_deref() {
-            if !metadata.suppressed.iter().any(|id| id == active) {
-                self.set_active(active)?;
-            }
+        if let Some(active) = metadata.active_user_id.as_deref()
+            && !metadata.suppressed.iter().any(|id| id == active)
+        {
+            self.set_active(active)?;
         }
         let Some(parent) = self.metadata_path.parent() else {
             return Ok(0);
@@ -385,10 +385,10 @@ impl CredentialVault {
             );
             return Err(failures.join("; "));
         }
-        if let Some(active) = metadata.active_user_id.or(legacy.active_user_id) {
-            if !metadata.suppressed.contains(&active) {
-                self.set_active(&active)?;
-            }
+        if let Some(active) = metadata.active_user_id.or(legacy.active_user_id)
+            && !metadata.suppressed.contains(&active)
+        {
+            self.set_active(&active)?;
         }
         fs::remove_file(&legacy_path)
             .map_err(|_| "Legacy credential cleanup is pending".to_owned())?;
@@ -405,12 +405,10 @@ impl CredentialVault {
         for user_id in &candidates {
             match self.load(user_id) {
                 Ok(Some(session)) => {
-                    if metadata.active_user_id.as_deref() != Some(user_id.as_str()) {
-                        if let Err(error) = self.set_active(user_id) {
-                            eprintln!(
-                                "auth: recovered account could not be marked active: {error}"
-                            );
-                        }
+                    if metadata.active_user_id.as_deref() != Some(user_id.as_str())
+                        && let Err(error) = self.set_active(user_id)
+                    {
+                        eprintln!("auth: recovered account could not be marked active: {error}");
                     }
                     return Ok(Some(session));
                 }
@@ -463,13 +461,13 @@ impl CredentialVault {
                         return Ok(Some(session));
                     }
                 }
-                if self.session_file(user_id).exists() {
-                    if let Err(error) = self.save(&session) {
-                        self.warn(
-                            format!("cleanup:{user_id}"),
-                            format!("Legacy credential cleanup is pending: {error}"),
-                        );
-                    }
+                if self.session_file(user_id).exists()
+                    && let Err(error) = self.save(&session)
+                {
+                    self.warn(
+                        format!("cleanup:{user_id}"),
+                        format!("Legacy credential cleanup is pending: {error}"),
+                    );
                 }
                 self.clear_warning(&format!("migration:{user_id}"));
                 return Ok(Some(session));
@@ -493,13 +491,13 @@ impl CredentialVault {
             Ok(None) => {}
         }
         let session = self.load_legacy_session(user_id)?;
-        if let Some(session) = &session {
-            if let Err(error) = self.save(session) {
-                self.warn(
-                    format!("migration:{user_id}"),
-                    format!("Legacy credential migration is pending: {error}"),
-                );
-            }
+        if let Some(session) = &session
+            && let Err(error) = self.save(session)
+        {
+            self.warn(
+                format!("migration:{user_id}"),
+                format!("Legacy credential migration is pending: {error}"),
+            );
         }
         Ok(session)
     }

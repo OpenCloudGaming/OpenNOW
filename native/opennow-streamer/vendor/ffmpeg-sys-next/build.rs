@@ -128,18 +128,7 @@ impl ParseCallbacks for Callbacks {
     }
 }
 
-fn version() -> String {
-    let major: u8 = env::var("CARGO_PKG_VERSION_MAJOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let minor: u8 = env::var("CARGO_PKG_VERSION_MINOR")
-        .unwrap()
-        .parse()
-        .unwrap();
-
-    format!("{major}.{minor}")
-}
+const FFMPEG_RELEASE: &str = "9.0.3";
 
 fn output() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").unwrap())
@@ -150,10 +139,19 @@ fn use_v4l2_request() -> bool {
         && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
 }
 
+/// Patches for every target, applied before the V4L2 request set.
+fn common_patches() -> io::Result<Vec<PathBuf>> {
+    patches_in("common")
+}
+
 fn v4l2_request_patches() -> io::Result<Vec<PathBuf>> {
+    patches_in("v4l2-request")
+}
+
+fn patches_in(set: &str) -> io::Result<Vec<PathBuf>> {
     let directory = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("patches")
-        .join("v4l2-request");
+        .join(set);
     let mut patches = fs::read_dir(&directory)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
@@ -164,46 +162,48 @@ fn v4l2_request_patches() -> io::Result<Vec<PathBuf>> {
     patches.sort();
     if patches.is_empty() {
         return Err(io::Error::other(format!(
-            "no V4L2 request patches in {}",
+            "no {set} patches in {}",
             directory.display()
         )));
     }
     Ok(patches)
 }
 
-fn v4l2_request_patchset() -> String {
+fn patchset_hash(patches: io::Result<Vec<PathBuf>>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for patch in v4l2_request_patches().expect("V4L2 request patches must be readable") {
+    for patch in patches.expect("FFmpeg patches must be readable") {
         let name = patch.file_name().unwrap().as_encoded_bytes().to_vec();
         for byte in name.into_iter().chain(fs::read(&patch).unwrap()) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
     }
-    format!("v4l2-request-{hash:016x}")
+    hash
+}
+
+fn build_id() -> String {
+    let common = patchset_hash(common_patches());
+    if use_v4l2_request() {
+        let v4l2 = patchset_hash(v4l2_request_patches());
+        format!("{FFMPEG_RELEASE}-patched-{common:016x}-v4l2-request-{v4l2:016x}")
+    } else {
+        format!("{FFMPEG_RELEASE}-patched-{common:016x}")
+    }
 }
 
 fn source() -> PathBuf {
-    if use_v4l2_request() {
-        output().join(format!("ffmpeg-{}-{}", version(), v4l2_request_patchset()))
-    } else {
-        output().join(format!("ffmpeg-{}", version()))
-    }
+    output().join(format!("ffmpeg-{}", build_id()))
 }
 
 fn search() -> PathBuf {
     let mut absolute = env::current_dir().unwrap();
     absolute.push(output());
-    absolute.push(if use_v4l2_request() {
-        format!("dist-{}", v4l2_request_patchset())
-    } else {
-        "dist".to_string()
-    });
+    absolute.push(format!("dist-{}", build_id()));
 
     absolute
 }
 
-fn apply_v4l2_request_patches(source_dir: &Path) -> io::Result<()> {
-    for patch in v4l2_request_patches()? {
+fn apply_patches(source_dir: &Path, patches: Vec<PathBuf>) -> io::Result<()> {
+    for patch in patches {
         let status = Command::new("patch")
             .current_dir(source_dir)
             .args([
@@ -227,11 +227,11 @@ fn apply_v4l2_request_patches(source_dir: &Path) -> io::Result<()> {
 }
 
 fn fetch() -> io::Result<()> {
+    let source_dir = source();
+    if source_dir.exists() {
+        fs::remove_dir_all(&source_dir)?;
+    }
     if let Some(archive) = env::var_os("OPENNOW_FFMPEG_ARCHIVE") {
-        let source_dir = source();
-        if source_dir.exists() {
-            fs::remove_dir_all(&source_dir)?;
-        }
         fs::create_dir_all(&source_dir)?;
         let status = Command::new("tar")
             .arg("--extract")
@@ -244,52 +244,26 @@ fn fetch() -> io::Result<()> {
         if !status.success() || !source_dir.join("configure").is_file() {
             return Err(io::Error::other("offline FFmpeg source extraction failed"));
         }
-        if use_v4l2_request() {
-            apply_v4l2_request_patches(&source_dir)?;
+    } else {
+        let mut git = Command::new("git");
+        if cfg!(target_os = "windows") {
+            git.args(["-c", "core.autocrlf=false"]);
         }
-        return Ok(());
-    }
-    if use_v4l2_request() {
-        let source_dir = source();
-        if source_dir.exists() {
-            fs::remove_dir_all(&source_dir)?;
-        }
-        let status = Command::new("git")
-            .arg("clone")
-            .arg("--depth=1")
-            .arg("-b")
-            .arg(format!("n{}", version()))
+        let status = git
+            .args(["clone", "--depth=1", "-b"])
+            .arg(format!("n{FFMPEG_RELEASE}"))
             .arg("https://github.com/FFmpeg/FFmpeg")
             .arg(&source_dir)
             .status()?;
         if !status.success() {
             return Err(io::Error::other("FFmpeg release fetch failed"));
         }
-        return apply_v4l2_request_patches(&source_dir);
     }
-    let output_base_path = output();
-    let clone_dest_dir = format!("ffmpeg-{}", version());
-    let _ = std::fs::remove_dir_all(output_base_path.join(&clone_dest_dir));
-    let status = Command::new("git")
-        .current_dir(&output_base_path)
-        .args(if cfg!(target_os = "windows") {
-            vec!["-c", "core.autocrlf=false"]
-        } else {
-            vec![]
-        })
-        .arg("clone")
-        .arg("--depth=1")
-        .arg("-b")
-        .arg(format!("release/{}", version()))
-        .arg("https://github.com/FFmpeg/FFmpeg")
-        .arg(&clone_dest_dir)
-        .status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("fetch failed"))
+    apply_patches(&source_dir, common_patches()?)?;
+    if use_v4l2_request() {
+        apply_patches(&source_dir, v4l2_request_patches()?)?;
     }
+    Ok(())
 }
 
 fn switch(configure: &mut Command, feature: &str, name: &str) {
@@ -1281,6 +1255,7 @@ fn main() {
 
     let sysroot = find_sysroot();
     let include_paths: Vec<PathBuf> = if env::var("CARGO_FEATURE_BUILD").is_ok() {
+        println!("cargo:rerun-if-changed=patches/common");
         if use_v4l2_request() {
             println!("cargo:rerun-if-changed=patches/v4l2-request");
         }

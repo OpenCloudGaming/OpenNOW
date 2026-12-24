@@ -109,7 +109,7 @@ public:
                 context.device = reinterpret_cast<void *>(handles->dev);
                 context.queue = reinterpret_cast<void *>(handles->gfxQueue);
                 context.queue_family_index = handles->gfxQueueFamilyIdx;
-#if defined(Q_OS_LINUX)
+#if (defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD))
                 if (m_runtime && m_runtime->vulkanDevice()) {
                     OpenNowStreamerVulkanDeviceInfo info{};
                     info.version = OPENNOW_STREAMER_VULKAN_DEVICE_INFO_VERSION;
@@ -387,6 +387,10 @@ public:
             reportFailure(QStringLiteral("Could not import the decoded video texture into Qt. The decoder and graphics backend must use compatible GPU resources."));
             return;
         }
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+        m_presentingHdr = m_sourceColorSpace != OPENNOW_STREAMER_COLOR_SPACE_SDR709;
+        HdrOutput::setHdrContent(m_presentingHdr);
+#endif
         if (m_reportedColorFormat != recorded.texture_format
                 || m_reportedColorSpace != recorded.color_space
                 || m_reportedOutputBits != m_textures.outputBits()) {
@@ -617,6 +621,7 @@ public:
 
     void setSwapGated(bool gated, const QString &) override
     {
+        m_swapGated.store(gated, std::memory_order_release);
         m_swapTimings.setGated(gated);
         if (gated) {
             m_senderResetRequested.store(true);
@@ -627,6 +632,14 @@ public:
     void beforeFrameBegin(QQuickWindow *window) override
     {
         m_presentationWindow = window;
+        // A hidden video item can outlive the stream without another prepare().
+        if (m_presentingHdr && (!m_runtime || !m_runtime->presentationAllowed()
+                || m_presentationGeneration != m_runtime->presentationGeneration()
+                || m_swapGated.load(std::memory_order_acquire))) {
+            m_presentingHdr = false;
+            HdrOutput::setHdrContent(false);
+            if (window) QMetaObject::invokeMethod(window, &QQuickWindow::update, Qt::QueuedConnection);
+        }
         const auto config = m_runtime ? m_runtime->presentationConfig() : OpenNowStreamerPresentationConfig{};
         m_observationActive = config.active && config.feedback_mode == 1;
         if (m_observationActive) m_presentationObserver.beginFrame(window);
@@ -740,6 +753,7 @@ public:
 
     void releaseResources() override
     {
+        if (std::exchange(m_presentingHdr, false)) HdrOutput::setHdrContent(false);
         tearDownResources(false, false, false);
     }
 
@@ -847,6 +861,8 @@ private:
     std::uint64_t m_pendingSceneEpoch = 0;
     std::uint64_t m_pendingDeadline = 0;
     std::atomic_uint64_t m_nextFrameDeadline = 0;
+    std::atomic_bool m_swapGated = false;
+    bool m_presentingHdr = false;
     std::atomic_bool m_senderResetRequested = false;
     std::atomic_uint64_t m_senderFramesObserved = 0;
     std::atomic_uint64_t m_senderFramesPaced = 0;

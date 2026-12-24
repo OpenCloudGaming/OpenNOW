@@ -1,0 +1,120 @@
+--- a/src/multimedia/audio/qsamplecache_p.cpp
++++ b/src/multimedia/audio/qsamplecache_p.cpp
+@@ -10,6 +10,7 @@
+ #include <QtCore/qfile.h>
+ #include <QtCore/qfuturewatcher.h>
+ #include <QtCore/qloggingcategory.h>
++#include <QtCore/qscopeguard.h>
+ #include <QtConcurrent/qtconcurrentrun.h>
+ 
+ #if QT_CONFIG(network)
+@@ -20,6 +21,11 @@
+ 
+ #include "dr_wav.h"
+ 
++#include <algorithm>
++#include <cstdint>
++#include <new>
++#include <optional>
++#include <type_traits>
+ #include <utility>
+ 
+ Q_STATIC_LOGGING_CATEGORY(qLcSampleCache, "qt.multimedia.samplecache")
+@@ -98,6 +104,61 @@
+     }
+ }
+ 
++namespace {
++
++#ifdef __cpp_concepts
++template <typename Reader>
++concept FrameReader = std::is_invocable_v<Reader, uint64_t, char *>
++        && std::is_convertible_v<std::invoke_result_t<Reader, uint64_t, char *>, uint64_t>;
++#endif
++
++#ifdef __cpp_concepts
++template <FrameReader Reader>
++#else
++template <typename Reader>
++#endif
++std::optional<QByteArray> readFramesInChunks(uint64_t declaredFrameCount, size_t bytesPerFrame,
++                                             Reader &&readFrames)
++{
++    constexpr size_t chunkBytes = 10 * 1024 * 1024; // 10 MB
++    if (bytesPerFrame == 0)
++        return std::nullopt;
++
++    const uint64_t chunkFrames = std::max<uint64_t>(1, chunkBytes / bytesPerFrame);
++
++    QT_TRY
++    {
++        QByteArray result;
++        uint64_t totalFramesRead = 0;
++        while (totalFramesRead < declaredFrameCount) {
++            const uint64_t framesToRead =
++                    std::min(chunkFrames, declaredFrameCount - totalFramesRead);
++            const uint64_t bytesToRead = framesToRead * bytesPerFrame;
++            const qsizetype oldSize = result.size();
++            if (bytesToRead > uint64_t(QByteArray::maxSize() - oldSize))
++                return std::nullopt;
++
++            result.resizeForOverwrite(oldSize + qsizetype(bytesToRead));
++            const uint64_t framesRead = readFrames(framesToRead, result.data() + oldSize);
++            Q_ASSERT(framesRead <= framesToRead);
++            result.resize(oldSize + qsizetype(framesRead * bytesPerFrame));
++
++            totalFramesRead += framesRead;
++            if (framesRead < framesToRead)
++                break;
++        }
++        if (totalFramesRead != declaredFrameCount)
++            return std::nullopt;
++        return result;
++    }
++    QT_CATCH(const std::bad_alloc &)
++    {
++        return std::nullopt;
++    }
++}
++
++} // namespace
++
+ QSampleCache::SampleLoadResult QSampleCache::loadSample(QSpan<const char> data)
+ {
+     using namespace QtPrivate;
+@@ -107,6 +168,10 @@
+     if (!success)
+         return std::nullopt;
+ 
++    auto cleanup = qScopeGuard([&] {
++        drwav_uninit(&wavParser);
++    });
++
+     // using float as internal format. one could argue to use int16 and save half the ram at the
+     // cost of potential run-time conversions
+     QAudioFormat audioFormat;
+@@ -116,17 +181,16 @@
+     audioFormat.setChannelConfig(
+             QAudioFormat::defaultChannelConfigForChannelCount(wavParser.channels));
+ 
+-    QByteArray sampleData;
+-    sampleData.resizeForOverwrite(sizeof(float) * wavParser.channels
+-                                  * wavParser.totalPCMFrameCount);
+-    uint64_t framesRead = drwav_read_pcm_frames_f32(&wavParser, wavParser.totalPCMFrameCount,
+-                                                    reinterpret_cast<float *>(sampleData.data()));
+-
+-    if (framesRead != wavParser.totalPCMFrameCount)
++    std::optional<QByteArray> sampleData = readFramesInChunks(
++            wavParser.totalPCMFrameCount, sizeof(float) * wavParser.channels,
++            [&](uint64_t frameCount, char *out) -> uint64_t {
++        return drwav_read_pcm_frames_f32(&wavParser, frameCount, reinterpret_cast<float *>(out));
++    });
++    if (!sampleData)
+         return std::nullopt;
+ 
+     return std::pair{
+-        std::move(sampleData),
++        std::move(*sampleData),
+         audioFormat,
+     };
+ }

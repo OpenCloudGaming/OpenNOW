@@ -17,7 +17,8 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::collections::BTreeMap;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -311,8 +312,7 @@ fn rfc_input_key(keys: &EceKeyPair, server_public: &[u8]) -> [u8; 32] {
         p256::SecretKey::from_slice(&decode("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
             .unwrap();
     let user_public = p256::PublicKey::from_sec1_bytes(keys.public_key()).unwrap();
-    let shared =
-        p256::ecdh::diffie_hellman(server_secret.to_nonzero_scalar(), user_public.as_affine());
+    let shared = server_secret.diffie_hellman(&user_public);
     let mut key_info = Vec::new();
     key_info.extend_from_slice(b"WebPush: info\0");
     key_info.extend_from_slice(keys.public_key());
@@ -329,8 +329,7 @@ fn derive_test_input_key(keys: &EceKeyPair, server_public: &[u8]) -> [u8; 32] {
     server_scalar[31] = 9;
     let server_secret = p256::SecretKey::from_slice(&server_scalar).unwrap();
     let user_public = p256::PublicKey::from_sec1_bytes(keys.public_key()).unwrap();
-    let shared =
-        p256::ecdh::diffie_hellman(server_secret.to_nonzero_scalar(), user_public.as_affine());
+    let shared = server_secret.diffie_hellman(&user_public);
     let mut key_info = Vec::new();
     key_info.extend_from_slice(b"WebPush: info\0");
     key_info.extend_from_slice(keys.public_key());
@@ -420,16 +419,14 @@ fn legacy_encryption(keys: &EceKeyPair, plaintext: &[u8]) -> (Vec<u8>, Vec<u8>, 
     let mut server_scalar = [0_u8; 32];
     server_scalar[31] = 9;
     let server_secret = p256::SecretKey::from_slice(&server_scalar).unwrap();
-    let server_public = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
-        &server_secret.public_key(),
-        false,
-    )
-    .as_bytes()
-    .to_vec();
+    let server_public = server_secret
+        .public_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
     let salt = [3_u8; 16];
     let user_public = p256::PublicKey::from_sec1_bytes(keys.public_key()).unwrap();
-    let shared =
-        p256::ecdh::diffie_hellman(server_secret.to_nonzero_scalar(), user_public.as_affine());
+    let shared = server_secret.diffie_hellman(&user_public);
     let mut input_key = [0_u8; 32];
     hkdf::Hkdf::<sha2::Sha256>::new(Some(keys.auth_secret()), shared.raw_secret_bytes())
         .expand(b"Content-Encoding: auth\0", &mut input_key)
@@ -461,12 +458,11 @@ fn aes128gcm_encryption(keys: &EceKeyPair, plaintext: &[u8]) -> (Vec<u8>, Vec<u8
     let mut server_scalar = [0_u8; 32];
     server_scalar[31] = 9;
     let server_secret = p256::SecretKey::from_slice(&server_scalar).unwrap();
-    let server_public = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
-        &server_secret.public_key(),
-        false,
-    )
-    .as_bytes()
-    .to_vec();
+    let server_public = server_secret
+        .public_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
     let salt = [3_u8; 16];
     let input_key = derive_test_input_key(keys, &server_public);
     let (content_key, base_nonce) = derive_content_keys(&input_key, &salt).unwrap();
@@ -489,12 +485,11 @@ fn aes128gcm_data_frame(
     let mut server_scalar = [0_u8; 32];
     server_scalar[31] = 9;
     let server_secret = p256::SecretKey::from_slice(&server_scalar).unwrap();
-    let server_public = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
-        &server_secret.public_key(),
-        false,
-    )
-    .as_bytes()
-    .to_vec();
+    let server_public = server_secret
+        .public_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
     let salt = [5_u8; 16];
     let input_key = derive_test_input_key(keys, &server_public);
     let (content_key, base_nonce) = derive_content_keys(&input_key, &salt).unwrap();
@@ -842,6 +837,29 @@ fn decryption_honors_a_declared_aesgcm_content_encoding() {
 }
 
 #[test]
+fn decryption_restores_persisted_keys_for_a_fixed_legacy_aesgcm_vector() {
+    let private_key = decode("ABEiM0RVZneImaq7zN3u_wEjRWeJq83vASNFZ4mrzf8");
+    let public_key = decode(
+        "BLNo8mFD1M54OgvYcExJZ6P0ORT3FshHXeVVn9BKOr7KUM7nlQvkUPOrHa6Mh0wMBMol5NbfELQ7aMRvr4RxW0I",
+    );
+    let auth_secret = decode("AAECAwQFBgcICQoLDA0ODw");
+    let keys = EceKeyPair::from_parts(&private_key, &public_key, &auth_secret).unwrap();
+    assert_eq!(keys.private_key(), private_key);
+    assert_eq!(keys.public_key(), public_key);
+    assert_eq!(keys.auth_secret(), auth_secret);
+
+    let plaintext = decrypt_web_push(
+        &keys,
+        Some("aesgcm"),
+        Some("dh=BOpo17b-3wtxh4k41R1x-HKeCsuMLG34s9eeikuQlJ7gKidEyXLJ_OeHAUqWSo6gyE1xT-qk3oI_6FoiSk3QSPo"),
+        Some("salt=EBESExQVFhcYGRobHB0eHw"),
+        &decode("yJT72ojrRlEhOIdw2MiZTqJZvwZpXxVVj742R24"),
+    )
+    .unwrap();
+    assert_eq!(plaintext, b"{\"data\":{}}");
+}
+
+#[test]
 fn decryption_rejects_a_declared_unsupported_content_encoding() {
     let keys = EceKeyPair::generate().unwrap();
     let (ciphertext, server_public, salt) = aes128gcm_encryption(&keys, b"{\"data\":{}}");
@@ -951,7 +969,8 @@ fn a_continuous_stream_never_postpones_a_coalesced_event() {
     existing.public_key = keys.public_key().to_vec();
     existing.auth_secret = keys.auth_secret().to_vec();
     let mut frames: Vec<Vec<u8>> = session_chunks(Vec::new());
-    for index in 0..60 {
+    let message_count = 60;
+    for index in 0..message_count {
         frames.push(data_frame(
             &keys,
             &[
@@ -979,18 +998,39 @@ fn a_continuous_stream_never_postpones_a_coalesced_event() {
         ..harness.config()
     });
     harness.owner.start().unwrap();
-    let event = events_rx
-        .recv_timeout(Duration::from_millis(200))
-        .expect("a coalescing window must close while messages keep arriving");
-    match event {
-        PushEvent::LibraryChanged { changed_ids } => assert!(!changed_ids.is_empty()),
-        other => panic!("unexpected event {other:?}"),
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let expected_ids = (0..message_count)
+        .map(|index| format!("app-{index}"))
+        .collect::<BTreeSet<_>>();
+    let mut received_ids = BTreeSet::new();
+    let mut windows = 0;
+    while received_ids != expected_ids {
+        let event = events_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("every coalescing window must close while messages keep arriving");
+        let PushEvent::LibraryChanged { changed_ids } = event else {
+            panic!("unexpected event {event:?}");
+        };
+        assert!(!changed_ids.is_empty());
+        if windows == 0 {
+            assert!(
+                changed_ids.len() < message_count,
+                "the first window must close before the stream ends"
+            );
+        }
+        for id in changed_ids {
+            assert!(expected_ids.contains(&id), "unexpected changed ID {id}");
+            assert!(
+                received_ids.insert(id),
+                "changed IDs must not repeat across windows"
+            );
+        }
+        windows += 1;
     }
-    let mut events = 1;
-    while events_rx.recv_timeout(Duration::from_millis(80)).is_ok() {
-        events += 1;
-    }
-    assert!(events >= 2, "later windows must keep closing, saw {events}");
+    assert!(
+        windows >= 2,
+        "later windows must keep closing, saw {windows}"
+    );
     shutdown(&mut harness);
 }
 
@@ -1995,8 +2035,9 @@ fn owner_emits_coalesced_events_for_one_connection() {
     let sink = Arc::new(move |event: PushEvent, _generation: u64| {
         let _ = events_tx.send(event);
     });
+    let http = push_http(Vec::new());
     let mut harness = owner_harness(
-        push_http(Vec::new()),
+        http.clone(),
         connections,
         sink,
         Some(scope()),
@@ -2015,13 +2056,11 @@ fn owner_emits_coalesced_events_for_one_connection() {
     assert!(events_rx.recv_timeout(Duration::from_millis(80)).is_err());
     shutdown(&mut harness);
     assert_eq!(harness.factory.connects.load(Ordering::SeqCst), 1);
-    assert!(
-        harness
-            .store
-            .load(&scope().account_key())
-            .unwrap()
-            .is_some()
-    );
+    assert!(http.requests.lock().unwrap().is_empty());
+    let persisted = harness.store.load(&scope().account_key()).unwrap().unwrap();
+    assert_eq!(persisted.private_key, keys.private_key());
+    assert_eq!(persisted.public_key, keys.public_key());
+    assert_eq!(persisted.auth_secret, keys.auth_secret());
 }
 
 #[test]

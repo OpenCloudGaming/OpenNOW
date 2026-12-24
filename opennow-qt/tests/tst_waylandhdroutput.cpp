@@ -1,6 +1,8 @@
 #include "streaming/rendering/WaylandHdrOutput.h"
 
 #include <QGuiApplication>
+#include <QScreen>
+#include <QSignalSpy>
 #include <QTest>
 #include <QWindow>
 #include <limits>
@@ -27,7 +29,7 @@ private slots:
     void configuredPqWithHeadroom()
     {
         auto value = hdrDescription();
-        for (double white : {80.0, 203.0, 500.0}) {
+        for (double white : {80.0, 203.0, 500.0, 501.0, 600.0, 999.0}) {
             value.white = white;
             const auto state = WaylandHdrOutput::stateForDescription(value);
             QVERIFY(state.supported);
@@ -39,8 +41,7 @@ private slots:
     {
         QVERIFY(!WaylandHdrOutput::stateForDescription({}).supported);
         for (bool Description::*field : {&Description::ready, &Description::complete,
-                 &Description::primaries, &Description::pq, &Description::luminances,
-                 &Description::targetLuminance}) {
+                 &Description::primaries, &Description::pq, &Description::luminances}) {
             auto value = hdrDescription();
             value.*field = false;
             const auto state = WaylandHdrOutput::stateForDescription(value);
@@ -49,12 +50,58 @@ private slots:
         }
     }
 
-    void sdrAndIccAreNotHdrEvidence()
+    void omittedTargetLuminanceUsesEncodingHeadroomWithoutPublishingTarget()
+    {
+        auto value = hdrDescription();
+        value.targetLuminance = false;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        value.targetMinimum = value.targetMaximum = nan;
+        const auto state = WaylandHdrOutput::stateForDescription(value);
+        QVERIFY(state.supported);
+        QVERIFY(!state.targetLuminanceProvided);
+        QCOMPARE(state.whiteNits, 203.0f);
+        QCOMPARE(state.minimumNits, 0.005f);
+        QCOMPARE(state.maximumNits, 10000.0f);
+        QCOMPARE(state.targetMinimumNits, 0.0f);
+        QCOMPARE(state.targetMaximumNits, 0.0f);
+
+        for (double peak : {80.0, 203.0, 10001.0, nan}) {
+            value.maximum = peak;
+            QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
+        }
+    }
+
+    void kwinGammaDescriptionWithHeadroom()
     {
         auto value = hdrDescription();
         value.pq = false;
-        QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
-        value = hdrDescription();
+        value.gamma22 = true;
+        value.minimum = value.targetMinimum = 0;
+        value.maximum = value.targetMaximum = 700;
+        value.white = 600;
+        const auto state = WaylandHdrOutput::stateForDescription(value);
+        QVERIFY(state.supported);
+        QVERIFY(state.targetLuminanceProvided);
+        QCOMPARE(state.whiteNits, 600.0f);
+        QCOMPARE(state.targetMaximumNits, 700.0f);
+
+        auto sdrWithTarget = value;
+        sdrWithTarget.maximum = value.white;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = sdrWithTarget.targetMaximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = 700;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+
+        auto sdrWithoutTarget = value;
+        sdrWithoutTarget.targetLuminance = false;
+        sdrWithoutTarget.maximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithoutTarget).supported);
+    }
+
+    void powerAndIccAreNotHdrEvidence()
+    {
+        auto value = hdrDescription();
         value.power = true;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         value = hdrDescription();
@@ -83,11 +130,14 @@ private slots:
                 QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
             }
         }
-        for (double white : {0.0, 79.0, 501.0}) {
+        for (double white : {0.0, 79.0, 1000.0, 1001.0}) {
             auto value = hdrDescription();
             value.white = white;
             QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         }
+        auto atPqLimit = hdrDescription();
+        atPqLimit.white = atPqLimit.maximum = atPqLimit.targetMaximum = 10000.0;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(atPqLimit).supported);
         auto value = hdrDescription();
         value.targetMaximum = 10001;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
@@ -103,6 +153,7 @@ private slots:
         value.targetMaximum = 620;
         const auto state = WaylandHdrOutput::stateForDescription(value);
         QVERIFY(state.supported);
+        QVERIFY(state.targetLuminanceProvided);
         QCOMPARE(state.whiteNits, 203.0f);
         QCOMPARE(state.minimumNits, 0.005f);
         QCOMPARE(state.maximumNits, 10000.0f);
@@ -152,6 +203,36 @@ private slots:
         QCOMPARE(state.targetMinimumNits, 0.0f);
         QCOMPARE(state.targetMaximumNits, 0.0f);
         for (double coordinate : state.targetPrimaries) QCOMPARE(coordinate, 0.0);
+    }
+
+    void containedGeometryChangesKeepHdrUntilWindowLeavesOutput()
+    {
+        QWindow window;
+        const QRect screenGeometry = window.screen()->geometry();
+        const QPoint inside = screenGeometry.topLeft() + QPoint(48, 48);
+        window.setGeometry(QRect(inside, QSize(128, 128)));
+        window.show();
+        WaylandHdrOutput observer;
+        observer.attach(&window);
+        QCoreApplication::processEvents();
+        QVERIFY(screenGeometry.contains(window.frameGeometry()));
+
+        observer.publish(WaylandHdrOutput::stateForDescription(hdrDescription()));
+        QSignalSpy changes(&observer, &WaylandHdrOutput::changed);
+        window.setPosition(inside + QPoint(24, 24));
+        window.resize(160, 160);
+        QCoreApplication::processEvents();
+        QVERIFY(observer.state().supported);
+        QCOMPARE(changes.count(), 0);
+
+        window.setX(screenGeometry.right() - 32);
+        QTRY_VERIFY(!observer.state().supported);
+        QCOMPARE(changes.count(), 1);
+
+        window.setPosition(inside);
+        QCoreApplication::processEvents();
+        QVERIFY(!observer.state().supported);
+        QCOMPARE(changes.count(), 1);
     }
 
     void nonWaylandAndWindowLifecycleFailClosed()

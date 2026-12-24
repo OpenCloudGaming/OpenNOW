@@ -33,13 +33,12 @@ class CIWorkflowTest(unittest.TestCase):
                     workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
                 self.assertIn("qtwaylandcompositor", workflow)
                 self.assertIn("EXTRA_QT_MODULES: waylandcompositor", workflow)
-                self.assertIn(
-                    "EXTRA_PLATFORM_PLUGINS: libqoffscreen.so;libqwayland-egl.so;libqwayland-generic.so",
-                    workflow,
-                )
-                for plugin in ("platforms/libqwayland-egl.so", "platforms/libqwayland-generic.so",
-                               "wayland-shell-integration/libxdg-shell.so"):
-                    self.assertIn(f"test -f build/AppDir/usr/plugins/{plugin}", workflow)
+                deploy = workflow.index("--plugin qt")
+                self.assertIn('"$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS', workflow[:deploy])
+                self.assertIn("SelectLinuxWaylandPlugins.cmake", workflow[:deploy])
+                self.assertIn('EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")', workflow[:deploy])
+                self.assertIn('-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins', workflow[deploy:])
+                self.assertIn("SelectLinuxWaylandPlugins.cmake", workflow[deploy:])
 
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
@@ -83,7 +82,7 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("      fail-fast: false\n", checks)
         self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
         self.assertIn("os: blacksmith-16vcpu-windows-2025", checks)
-        self.assertIn("os: blacksmith-6vcpu-macos-15", checks)
+        self.assertIn("os: macos-15\n", checks)
         self.assertNotIn("continue-on-error", checks)
 
     def test_linux_and_windows_checks_use_sixteen_core_runners(self):
@@ -288,18 +287,46 @@ class CIWorkflowTest(unittest.TestCase):
         packages = (WORKFLOWS / "qt-build.yml").read_text()
         self.assertEqual(packages.count("--no-tests=error -LE interactive-desktop"), 2)
 
-    def test_general_purpose_runners_are_blacksmith(self):
+    def test_general_purpose_runners_use_expected_providers(self):
+        github_arm64_jobs = {
+            "qt-ci.yml": "- label: macos-arm64\n            os: macos-15\n",
+            "qt-release-candidate.yml": "- arch: arm64\n            os: macos-15\n            macos-arch: arm64\n",
+        }
         for workflow in WORKFLOWS.glob("*.yml"):
-            runners = re.findall(r"^\s+(?:runs-on|os|runner): (.+)$", workflow.read_text(), re.MULTILINE)
+            source = workflow.read_text()
+            runners = re.findall(r"^\s+(?:runs-on|os|runner): (.+)$", source, re.MULTILINE)
             for runner in runners:
                 with self.subTest(workflow=workflow.name, runner=runner):
+                    if runner == "macos-15":
+                        self.assertIn(workflow.name, github_arm64_jobs)
+                        self.assertIn(github_arm64_jobs[workflow.name], source)
+                        continue
                     if runner == "macos-15-intel":
-                        self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
-                        self.assertIn("            macos-arch: x86_64\n", workflow.read_text())
+                        if workflow.name == "qt-sdk-macos-qualification.yml":
+                            self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
+                                          source)
+                        else:
+                            self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
+                            self.assertIn("            macos-arch: x86_64\n", source)
                         continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),
                     )
+
+    def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
+        for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):
+            with self.subTest(platform=platform):
+                text = (WORKFLOWS / f"qt-sdk-{platform}-qualification.yml").read_text()
+                self.assertIn("  workflow_dispatch:", text)
+                self.assertIn("  pull_request:\n    types: [labeled]\n", text)
+                self.assertIn("github.event.label.name == 'Testing'", text)
+                self.assertIn(f"github.event.label.name == '{label}'", text)
+                self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+                self.assertIn("      cancel-in-progress: true\n", text)
+                self.assertIn(f"qt-sdk-{platform}-qualification-${{{{ github.event.pull_request.number || github.ref }}}}", text)
+                self.assertIn("permissions:\n  contents: read\n", text)
+                for forbidden in ("  push:", "pull_request_target:", "environment:", "secrets.", "contents: write"):
+                    self.assertNotIn(forbidden, text)
 
     def test_rust_caches_survive_job_renames_and_later_test_failures(self):
         for path in (ROOT / ".github/actions/qt-unit-tests/action.yml", WORKFLOWS / "qt-build.yml"):

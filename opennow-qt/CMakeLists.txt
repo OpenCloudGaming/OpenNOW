@@ -7,7 +7,7 @@ if(POLICY CMP0207)
     cmake_policy(SET CMP0207 NEW)
 endif()
 
-project(OpenNOWQt VERSION 1.0.6 LANGUAGES CXX)
+project(OpenNOWQt VERSION 1.0.8 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(cmake/BuildMetadata.cmake)
@@ -41,7 +41,7 @@ if(NOT TARGET Qt6::QuickPrivate)
 endif()
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
     find_package(Vulkan REQUIRED)
 endif()
 if(TARGET SDL3::SDL3-shared)
@@ -97,7 +97,7 @@ target_link_libraries(opennow-qt PRIVATE
     Qt6::Multimedia
     SDL3::SDL3
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
     target_link_libraries(opennow-qt PRIVATE Vulkan::Vulkan)
 elseif(APPLE)
     target_link_libraries(opennow-qt PRIVATE Qt6::Svg)
@@ -106,7 +106,8 @@ endif()
 include(cmake/WindowsRuntime.cmake)
 
 target_compile_definitions(opennow-qt PRIVATE
-    QT_NO_CAST_FROM_ASCII
+    # qmlcachegen AOT output from Qt 6.8.0 passes const char* to QString.
+    $<$<VERSION_GREATER_EQUAL:${Qt6_VERSION},6.9>:QT_NO_CAST_FROM_ASCII>
     QT_NO_CAST_TO_ASCII
     OPENNOW_EMBEDDED_STREAMER
 )

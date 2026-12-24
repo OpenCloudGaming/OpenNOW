@@ -12,11 +12,11 @@ Credentials are set up once; see [Set up signed Qt releases](qt-release-signing-
 2. Tag a commit on `main` and push the tag:
 
    ```sh
-   git tag v1.0.7 && git push fork v1.0.7
+   git tag v1.1.0 && git push fork v1.1.0
    ```
 
    `fork` is the remote for volturine/OpenNOW. The tag is the version: every package is built as
-   `1.0.7`. It must be newer than every release the fork has published; the run stops otherwise.
+   `1.1.0`. It must be newer than every release the fork has published; the run stops otherwise.
    Do not bump `opennow-qt/CMakeLists.txt`; its version only names local and manual test builds.
 3. The run publishes the release when every job passes. No approval is needed unless you turn on
    required reviewers (see [Environments and secrets](#environments-and-secrets)).
