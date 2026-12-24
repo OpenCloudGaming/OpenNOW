@@ -217,20 +217,31 @@ impl AudioJitterBuffer {
             self.recent_least_slack.pop_front();
         }
         self.recent_least_slack.push_back(least);
-        let unneeded = self
+        let least_remembered = *self
             .recent_least_slack
             .iter()
             .min()
-            .expect("a window was just remembered")
-            .saturating_sub(SLACK_MARGIN);
-        let decrease = (unneeded.as_millis() as u64)
-            .min(MAX_DECREASE_PER_WINDOW_MS)
-            .min(self.target_ms.saturating_sub(INITIAL_TARGET_MS));
+            .expect("a window was just remembered");
+        let unneeded = least_remembered.saturating_sub(SLACK_MARGIN);
+        let unneeded = (unneeded.as_millis() as u64).min(MAX_DECREASE_PER_WINDOW_MS);
+        let mut decrease = unneeded.min(self.target_ms.saturating_sub(INITIAL_TARGET_MS));
+        if decrease > 0 {
+            self.target_ms -= decrease;
+            self.stats.target_decreases += 1;
+        } else if let Some((_, _, anchored_at)) = &mut self.anchor {
+            // Re-anchoring after a pause delays playout without raising the target. Slack beyond
+            // the whole initial target is that delay, so take it back from the anchor.
+            let surplus = (least_remembered.as_millis() as u64)
+                .saturating_sub(INITIAL_TARGET_MS)
+                .min(MAX_DECREASE_PER_WINDOW_MS);
+            if let Some(earlier) = anchored_at.checked_sub(Duration::from_millis(surplus)) {
+                *anchored_at = earlier;
+                decrease = surplus;
+            }
+        }
         if decrease == 0 {
             return;
         }
-        self.target_ms -= decrease;
-        self.stats.target_decreases += 1;
         let decrease = Duration::from_millis(decrease);
         for least in &mut self.recent_least_slack {
             *least = least.saturating_sub(decrease);
@@ -424,6 +435,22 @@ mod tests {
     }
 
     #[test]
+    fn one_long_pause_does_not_delay_the_rest_of_the_stream() {
+        for pause_ms in [100, 300] {
+            let mut buffer = AudioJitterBuffer::new(48_000);
+            let delivered = play_with_pauses(&mut buffer, 40_000, &[(1_000, pause_ms)], |_, _| {});
+            assert!(buffer.stats.playout_resyncs > 0);
+            for &(sequence, arrival, delivery) in delivered.iter().rev().take(200) {
+                assert!(
+                    delivery - arrival <= INITIAL_TARGET_MS + 5,
+                    "pause={pause_ms} sequence {sequence} waited {} ms",
+                    delivery - arrival
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_large_surplus_drains_in_steps_rather_than_all_at_once() {
         let mut buffer = AudioJitterBuffer::new(48_000);
         // Eight pauses push the target to the 200 ms ceiling.
@@ -452,7 +479,7 @@ mod tests {
                 .map(|n| (n * period_ms, pause_ms))
                 .collect();
             let mut settled_underflows = None;
-            play_with_pauses(&mut buffer, 60_000, &pauses, |tick, buffer| {
+            let delivered = play_with_pauses(&mut buffer, 60_000, &pauses, |tick, buffer| {
                 if tick == 30_000 {
                     settled_underflows = Some(buffer.stats.underflows);
                 }
@@ -467,10 +494,15 @@ mod tests {
                 Some(stats.underflows),
                 "period={period_ms} pause={pause_ms} stats={stats:?}"
             );
+            let cushion = delivered
+                .iter()
+                .rev()
+                .take(1_000)
+                .map(|&(_, arrival, delivery)| delivery - arrival)
+                .max();
             assert!(
-                buffer.target_ms() >= pause_ms,
-                "period={period_ms} pause={pause_ms} target={}",
-                buffer.target_ms()
+                cushion >= Some(pause_ms),
+                "period={period_ms} pause={pause_ms} cushion={cushion:?}"
             );
         }
     }
