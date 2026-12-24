@@ -31,10 +31,12 @@ public:
         }
         const auto outputStatus = output->GetDesc(&description);
         output->Release();
-        const auto hwnd = reinterpret_cast<HWND>(window->winId());
+        DXGI_SWAP_CHAIN_DESC swapChainDescription{};
         RECT client{};
         POINT origin{};
-        if (FAILED(outputStatus) || !GetClientRect(hwnd, &client) || !ClientToScreen(hwnd, &origin)
+        if (FAILED(outputStatus) || FAILED(sc->swapChain->GetDesc(&swapChainDescription))
+                || !GetClientRect(swapChainDescription.OutputWindow, &client)
+                || !ClientToScreen(swapChainDescription.OutputWindow, &origin)
                 || origin.x < description.DesktopCoordinates.left
                 || origin.y < description.DesktopCoordinates.top
                 || origin.x + client.right > description.DesktopCoordinates.right

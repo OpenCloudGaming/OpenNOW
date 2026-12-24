@@ -166,11 +166,15 @@ CoreClient::CoreClient(QObject *parent)
     });
     connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
             [this](int exitCode, QProcess::ExitStatus status) {
+                processStderr();
+                if (!m_stderrBuffer.isEmpty())
+                    appendCoreDiagnostics({std::exchange(m_stderrBuffer, {}).left(2'048)});
                 if (m_state == u"stopping"_s) {
                     setState(u"stopped"_s);
                 } else {
                     const auto message = u"Core exited (code %1, %2)"_s.arg(exitCode).arg(
                         status == QProcess::CrashExit ? u"crashed"_s : u"normal"_s);
+                    appendSingleLineDiagnostic("process-exit ", message);
                     setLastError(message);
                     setState(u"failed"_s);
                     failAll(u"core_exited"_s, message);

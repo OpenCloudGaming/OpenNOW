@@ -251,7 +251,8 @@ void StreamPresentation::attach(QQuickWindow *window)
     connect(window, &QWindow::yChanged, this, changed);
     connect(window, &QWindow::widthChanged, this, changed);
     connect(window, &QWindow::heightChanged, this, changed);
-    connect(window, &QQuickWindow::beforeFrameBegin, this,
+    // Recreate between frames so Qt can retry before its next beginFrame.
+    connect(window, &QQuickWindow::afterFrameEnd, this,
         &StreamPresentation::updateOutput, Qt::DirectConnection);
     connect(window, &QQuickWindow::sceneGraphInvalidated, this, [this] {
 #ifdef OPENNOW_WINDOWS_PRESENTATION
@@ -372,7 +373,10 @@ void StreamPresentation::updateOutput()
             qInfo("Stream presentation: %s, hardware timed pacing=unavailable.",
                 noVsync ? "VSync off with tearing; VRR scanout unverified" : "VSync on");
         }
-        if (!result.created) return;
+        if (!result.created) {
+            QMetaObject::invokeMethod(d->window, &QQuickWindow::update, Qt::QueuedConnection);
+            return;
+        }
     }
     if (!streaming) {
         d->restoreSwapChainLimit(native);

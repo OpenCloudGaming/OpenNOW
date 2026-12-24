@@ -934,6 +934,14 @@ private slots:
 
     void restartsAfterUnexpectedExit()
     {
+        QTemporaryDir diagnostics;
+        QVERIFY(diagnostics.isValid());
+        const auto previousDataDir = qgetenv("OPENNOW_DATA_DIR");
+        const auto restoreDataDir = qScopeGuard([&] {
+            if (previousDataDir.isNull()) qunsetenv("OPENNOW_DATA_DIR");
+            else qputenv("OPENNOW_DATA_DIR", previousDataDir);
+        });
+        QVERIFY(qputenv("OPENNOW_DATA_DIR", QFile::encodeName(diagnostics.path())));
         CoreClient client;
         QSignalSpy failures(&client, &CoreClient::requestFailed);
         const auto helper = fakeCorePath();
@@ -945,6 +953,11 @@ private slots:
         QCOMPARE(failures.last().at(0).toString(), requestId);
         QCOMPARE(failures.last().at(1).toString(), QStringLiteral("core_exited"));
         QTRY_COMPARE_WITH_TIMEOUT(client.state(), QStringLiteral("failed"), 2'000);
+        QFile log(QDir(diagnostics.path()).filePath(QStringLiteral("diagnostics/core-process.log")));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const auto contents = log.readAll();
+        QVERIFY(contents.contains("core final diagnostic without newline"));
+        QVERIFY(contents.contains("process-exit Core exited (code 23, normal)"));
         QTRY_COMPARE_WITH_TIMEOUT(client.state(), QStringLiteral("ready"), 3'000);
     }
 

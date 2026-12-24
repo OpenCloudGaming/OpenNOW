@@ -2298,8 +2298,7 @@ impl EmbeddedD3d11State {
         frame: &crate::D3d11Frame,
         context: crate::GraphicsContext,
         command: crate::GraphicsRecordCommand,
-    ) -> Result<(crate::GraphicsRecordedFrame, Option<MediaFeedback>), crate::GraphicsFrameError>
-    {
+    ) -> Result<(crate::D3d11RecordedFrame, Option<MediaFeedback>), crate::GraphicsFrameError> {
         use opennow_streamer_platform_windows::AdoptedD3d11Context;
 
         let actual_format = frame.format();
@@ -2329,27 +2328,7 @@ impl EmbeddedD3d11State {
         } else {
             None
         };
-        Ok((
-            crate::GraphicsRecordedFrame {
-                resource: recorded.texture as usize as u64,
-                resource_view: 0,
-                color_space: recorded.color_space.into(),
-                texture_format: match recorded.texture_format {
-                    opennow_streamer_platform_windows::D3d11TextureFormat::Rgba8 => {
-                        crate::GraphicsTextureFormat::Rgba8
-                    }
-                    opennow_streamer_platform_windows::D3d11TextureFormat::Rgb10A2 => {
-                        crate::GraphicsTextureFormat::Rgb10A2
-                    }
-                },
-                width: recorded.width,
-                height: recorded.height,
-                frame_slot: recorded.frame_slot,
-                generation: recorded.generation,
-                presentation_time_ns: recorded.presentation_time_ns,
-            },
-            color_change,
-        ))
+        Ok((recorded, color_change))
     }
 }
 
@@ -2600,6 +2579,7 @@ struct PendingD3d11Frame {
 struct SelectedD3d11Frame {
     pending: PendingD3d11Frame,
     frame: Arc<Mutex<Option<crate::D3d11Frame>>>,
+    recorded: std::sync::OnceLock<crate::D3d11RecordedFrame>,
     info: crate::GraphicsFrameInfo,
 }
 
@@ -2659,6 +2639,7 @@ impl crate::GraphicsFrame for PendingD3d11Frame {
             Some(Arc::new(SelectedD3d11Frame {
                 pending: self.clone(),
                 frame,
+                recorded: std::sync::OnceLock::new(),
                 info,
             }) as Arc<dyn crate::GraphicsFrame>)
         });
@@ -2705,13 +2686,7 @@ impl crate::GraphicsFrame for SelectedD3d11Frame {
             .ok_or(crate::GraphicsFrameError::NotReady)?;
         let selected = Arc::downgrade(&self.frame);
         state.selected.retain(|frame| !frame.ptr_eq(&selected));
-        let mut color_change = None;
-        let result = state
-            .record(&frame, context, command)
-            .map(|(frame, change)| {
-                color_change = change;
-                frame
-            });
+        let result = state.record(&frame, context, command);
         drop(frame);
         let first_frame = state.take_first_recorded_frame(result.is_ok());
         let keyframe_required = state.take_keyframe_required();
@@ -2725,11 +2700,18 @@ impl crate::GraphicsFrame for SelectedD3d11Frame {
                     backend: "D3D11/Qt",
                 });
         }
+        self.pending.report_keyframe_required(keyframe_required);
+        let (recorded, color_change) = result?;
         if let Some(change) = color_change {
             let _ = self.pending.shared.feedback.send(change);
         }
-        self.pending.report_keyframe_required(keyframe_required);
-        result
+        let output = (&recorded).into();
+        // Pause can retire the producer as soon as the state lock is released.
+        // Keep the output texture alive until Qt imports it and releases this token.
+        self.recorded.set(recorded).map_err(|_| {
+            crate::GraphicsFrameError::from("D3D11 frame was already recorded".to_owned())
+        })?;
+        Ok(output)
     }
 }
 

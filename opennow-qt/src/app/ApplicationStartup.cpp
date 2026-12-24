@@ -52,6 +52,7 @@
 #include <thread>
 
 #ifdef Q_OS_WIN
+#include "diagnostics/WindowsCrashDiagnostics.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -199,6 +200,10 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
         if (acquisition == SingleInstance::Acquisition::Forwarded) return EXIT_SUCCESS;
         if (acquisition == SingleInstance::Acquisition::Failed) return EXIT_FAILURE;
     }
+#ifdef Q_OS_WIN
+    installWindowsCrashDiagnostics();
+    qInfo("OpenNOW %s started (PID %lu)", OPENNOW_VERSION, GetCurrentProcessId());
+#endif
     AppController controller;
     QObject::connect(&controller, &AppController::restartRequested, &application, [&] {
         restartExecutable = QCoreApplication::applicationFilePath();
@@ -524,6 +529,9 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     if (acceptance->startWorkload() != EXIT_SUCCESS) return EXIT_FAILURE;
 
     const auto exitCode = application.exec();
+#ifdef Q_OS_WIN
+    qInfo("OpenNOW event loop exited with code %d (PID %lu)", exitCode, GetCurrentProcessId());
+#endif
     auto *qmlCoreClient = engine.rootContext()->contextProperty(u"CoreClient"_s).value<QObject *>();
     const auto requestedQuitCompleted = rootWindow && rootWindow->property("sessionQuitStopping").toBool()
         && rootWindow->property("applicationCloseConfirmed").toBool()

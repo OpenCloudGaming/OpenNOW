@@ -184,8 +184,17 @@ class SdlHidBackend final : public GenericHidBackend
     };
 
 public:
-    bool initialize() override { return SDL_hid_init() == 0; }
-    void shutdown() override { SDL_hid_exit(); }
+    // SDL's HIDAPI reference count is process-wide. The owner constructs
+    // this backend before starting the worker and destroys it after joining
+    // the worker, on the same thread that owns SDL gamepad polling.
+    SdlHidBackend() : m_initialized(SDL_hid_init() == 0) {}
+    ~SdlHidBackend() override
+    {
+        if (m_initialized) SDL_hid_exit();
+    }
+
+    bool initialize() override { return m_initialized; }
+    void shutdown() override {}
     QList<Device> enumerate() override
     {
         QList<Device> devices;
@@ -313,6 +322,9 @@ public:
         default: return -1;
         }
     }
+
+private:
+    const bool m_initialized;
 };
 
 struct Collection {
@@ -590,7 +602,7 @@ void GenericHidInput::run()
             forwarding = m_forwardingEnabled;
             forwardingEpoch = m_forwardingEpoch;
         }
-        if (workerEpoch != forwardingEpoch || !forwarding) {
+        if (workerEpoch != forwardingEpoch) {
             for (const auto &key : sources.keys()) closeSource(key, false);
             suppressed.clear();
             noAccess.clear();

@@ -59,6 +59,9 @@ use super::decoder::{DecodedVideoFrame, Decoder, DecoderDevice};
 // stopped delivering compressed access units temporarily.
 const DECODER_POLL_INTERVAL: Duration = Duration::from_millis(1);
 pub(super) const MAX_FRAME_SLOTS: usize = 8;
+// Views hold COM references to decoder surfaces. A decoder can replace its
+// surface pool without replacing the video processor.
+const MAX_CACHED_INPUT_VIEWS: usize = 32;
 // A broken driver may never return from codec work. Never join it on Qt's render
 // thread, but also never accumulate unbounded abandoned workers across retries.
 static LIVE_DECODER_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -135,9 +138,9 @@ pub enum D3d11ColorSpace {
     Hlg2020,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct D3d11RecordedFrame {
-    pub texture: *mut c_void,
+    texture: ID3D11Texture2D,
     pub texture_format: D3d11TextureFormat,
     pub color_space: D3d11ColorSpace,
     pub width: u32,
@@ -145,6 +148,13 @@ pub struct D3d11RecordedFrame {
     pub frame_slot: u32,
     pub generation: u64,
     pub presentation_time_ns: u64,
+}
+
+impl D3d11RecordedFrame {
+    /// The caller must keep this frame alive until it has imported the texture.
+    pub fn texture(&self) -> *mut c_void {
+        self.texture.as_raw()
+    }
 }
 
 #[derive(Clone)]
@@ -411,7 +421,7 @@ impl AdoptedResources {
                 .record(slot, frame)?;
             self.generation = self.generation.wrapping_add(1).max(1);
             return Ok(D3d11RecordedFrame {
-                texture: texture.as_raw(),
+                texture: texture.clone(),
                 texture_format: D3d11TextureFormat::Rgb10A2,
                 color_space: if frame.format.transfer_function == VideoTransferFunction::Pq {
                     D3d11ColorSpace::Pq2020
@@ -464,6 +474,9 @@ impl AdoptedResources {
                     .map_err(|error| format!("CreateVideoProcessorInputView: {error}"))?;
             }
             let view = view.ok_or("D3D11 returned no video processor input view")?;
+            if processor.input_views.len() >= MAX_CACHED_INPUT_VIEWS {
+                processor.input_views.clear();
+            }
             processor.input_views.insert(input_key, view.clone());
             view
         };
@@ -537,7 +550,7 @@ impl AdoptedResources {
         }
         self.generation = self.generation.wrapping_add(1).max(1);
         Ok(D3d11RecordedFrame {
-            texture: active_slot.texture.as_raw(),
+            texture: active_slot.texture.clone(),
             texture_format: d3d11_texture_format(processor.output_format),
             color_space: recorded_color_space(self.format.transfer_function),
             width: processor.output_width,
@@ -857,9 +870,8 @@ impl D3d11Frame {
     ///
     /// # Safety
     ///
-    /// `target.texture` must identify a live `ID3D11Texture2D` from the adopted
-    /// Qt device. Recording must run on the render thread that created the
-    /// producer.
+    /// The adopted pointers must identify the live device and immediate context
+    /// used to create the producer. Call from the producer's render thread.
     pub unsafe fn record(
         &self,
         adopted: AdoptedD3d11Context,
@@ -1910,7 +1922,7 @@ mod tests {
                 .expect("convert actual P010/PQ decoder surface");
             assert_eq!(recorded.texture_format, D3d11TextureFormat::Rgb10A2);
             assert_eq!(recorded.color_space, D3d11ColorSpace::Pq2020);
-            let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture) }.unwrap();
+            let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture()) }.unwrap();
             let (output_format, bytes) = read_row(&output, 0);
             assert_eq!(output_format, DXGI_FORMAT_R10G10B10A2_UNORM);
             let mut levels = std::collections::HashSet::new();
@@ -2028,7 +2040,10 @@ mod tests {
             .expect("convert validated P010 output into the adopted RGB10A2 frame slot");
         assert_eq!(recorded.texture_format, D3d11TextureFormat::Rgb10A2);
         assert_eq!(recorded.color_space, D3d11ColorSpace::Sdr709);
-        let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture) }.unwrap();
+        // The FFI frame token can outlive a decoder reset between record and import.
+        drop(frame);
+        drop(producer);
+        let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture()) }.unwrap();
         let mut description = D3D11_TEXTURE2D_DESC::default();
         unsafe {
             output.GetDesc(&mut description);
@@ -2174,7 +2189,7 @@ mod tests {
                     D3d11ColorSpace::Sdr709
                 }
             );
-            let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture) }.unwrap();
+            let output = unsafe { clone_interface::<ID3D11Texture2D>(recorded.texture()) }.unwrap();
             let mut output_description = D3D11_TEXTURE2D_DESC::default();
             unsafe {
                 output.GetDesc(&mut output_description);
