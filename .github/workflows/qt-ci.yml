@@ -17,24 +17,6 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - ".github/workflows/qt-ci.yml"
-      - ".github/workflows/qt-build.yml"
-      - ".github/workflows/qt-checks.yml"
-      - ".github/workflows/qt-flatpak.yml"
-      - ".github/workflows/qt-linux-arm64-cross.yml"
-      - ".github/workflows/qt-release-candidate.yml"
-      - ".github/workflows/qt-release.yml"
-      - ".github/actionlint.yaml"
-      - ".github/actions/**"
-      - ".github/cmake/**"
-      - ".github/scripts/**"
-      - "opennow-qt/**"
-      - "native/opennow-core/**"
-      - "native/opennow-streamer/**"
-      - "locales/**"
-      - "scripts/**"
-      - "package.json"
   push:
     branches:
       - main
@@ -79,14 +61,42 @@ jobs:
           OPENNOW_UPDATE_PUBLIC_KEY: ${{ inputs.public_key }}
         run: python3 opennow-qt/packaging/update_signing.py preflight
 
+  # Tests run on pull requests. main accepts only up-to-date pull requests that passed them, so what
+  # is merged is exactly what was tested; pushes to main and releases compile without testing again.
+  changes:
+    name: Look for desktop changes
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.changes.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Skip the platform checks when only documentation or the iOS app changed
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          desktop=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            if ! grep -Evq '^(docs|ios)/|^[^/]+\.md$' <<< "$files"; then desktop=false; fi
+          fi
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+
   contracts:
     name: Shared checks
+    if: github.event_name != 'push'
     uses: ./.github/workflows/qt-checks.yml
 
+  # On main this only compiles, because pull requests can read only the caches that main saved.
   checks:
     name: ${{ matrix.label }}
-    needs: contracts
-    if: ${{ !cancelled() && needs.contracts.result != 'cancelled' }}
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.changes.outputs.desktop == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -103,11 +113,6 @@ jobs:
       CARGO_TERM_COLOR: always
       OPENNOW_CHECKOUT: O:/
     steps:
-      - name: Require shared checks to pass
-        shell: bash
-        env:
-          CONTRACTS_RESULT: ${{ needs.contracts.result }}
-        run: test "$CONTRACTS_RESULT" = success
       - uses: actions/checkout@v4
       - uses: ./.github/actions/qt-unit-tests
         with:
@@ -116,48 +121,114 @@ jobs:
           qt-arch: ${{ matrix.qt-arch }}
           target-arch: ${{ matrix.target-arch }}
           parallel: ${{ matrix.parallel }}
+          test: ${{ github.event_name != 'push' }}
 
-  # Paused unless the repository variable OPENNOW_ALL_PLATFORMS is "true"; see docs/ci.md.
-  checks-paused-platforms:
-    name: ${{ matrix.label }}
-    needs: contracts
-    if: ${{ !cancelled() && vars.OPENNOW_ALL_PLATFORMS == 'true' && needs.contracts.result != 'cancelled' }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: linux-x64
-            os: ubuntu-24.04
-            qt-host: linux
-            qt-arch: linux_gcc_64
-            target-arch: x64
-            parallel: "4"
-          - label: macos-arm64
-            os: macos-15
-            qt-host: mac
-            qt-arch: clang_64
-            target-arch: arm64
-            parallel: "3"
+  # Tests the release build itself, so main needs no separate job for the release's Linux cache.
+  checks-linux:
+    name: linux-x64
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.changes.outputs.desktop == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
-      OPENNOW_CHECKOUT: ${{ github.workspace }}
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.label == 'macos-arm64' && '13.0' || '' }}
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
     steps:
-      - name: Require shared checks to pass
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-release-build
+        with:
+          version: 0.0.0
+          update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
+          test: ${{ github.event_name == 'push' && 'build' || 'true' }}
+
+  # GitHub rarely has a free Mac, so this runs in a virtual Mac on the fork owner's. It is deleted after
+  # the job and refuses pull requests from other repositories; see docs/mac-runner.md. What the job
+  # compiles stays on a disk that releases do not use, so main has nothing to prepare for it.
+  checks-macos:
+    name: macos-arm64
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: opennow-mac-checks
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: aarch64-apple-darwin
+      - name: Install Qt
+        shell: bash
+        run: bash .github/scripts/prepare-mac-runner.sh
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: arm64
+          parallel: 8
+          local-directory: ${{ runner.tool_cache }}/opennow-sdl/arm64-checks
+      - name: Reuse compiled Rust code from earlier checks
         shell: bash
         env:
-          CONTRACTS_RESULT: ${{ needs.contracts.result }}
-        run: test "$CONTRACTS_RESULT" = success
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/qt-unit-tests
-        with:
-          label: ${{ matrix.label }}
-          qt-host: ${{ matrix.qt-host }}
-          qt-arch: ${{ matrix.qt-arch }}
-          target-arch: ${{ matrix.target-arch }}
-          parallel: ${{ matrix.parallel }}
+          RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust/arm64-checks
+          RUST_CACHE_SHARED_KEY: macos-checks-arm64
+          RUST_CACHE_WORKSPACES: |
+            native/opennow-core -> target
+            native/opennow-streamer -> target
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
+        run: |
+          python .github/scripts/rust-build-cache.py prepare
+          python .github/scripts/rust-build-cache.py link
+      - name: Build the release with its tests
+        shell: bash
+        run: |
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
+          cmake --build build/opennow-qt-release --parallel 8
+      - name: Test macOS packaging and native code
+        shell: bash
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target aarch64-apple-darwin
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target aarch64-apple-darwin \
+            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
+      - name: Test the app
+        shell: bash
+        run: |
+          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop \
+            -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
+
+  # The only check that main requires. It always reports, also when the platform checks are skipped.
+  required:
+    name: Pull request checks
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, contracts, checks, checks-linux, checks-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every check to pass
+        env:
+          DESKTOP: ${{ needs.changes.outputs.desktop }}
+          SHARED: ${{ needs.changes.result }} ${{ needs.contracts.result }}
+          PLATFORMS: ${{ needs.checks.result }} ${{ needs.checks-linux.result }} ${{ needs.checks-macos.result }}
+        run: |
+          echo "Shared: $SHARED. Desktop changes: $DESKTOP. Platforms: $PLATFORMS."
+          case "$SHARED/$DESKTOP/$PLATFORMS" in
+            "success success/true/success success success" | "success success/false/skipped skipped skipped") ;;
+            *) exit 1 ;;
+          esac
 
   # A release runs on a tag and can only read what main saved, so main compiles the release too.
   release-cache:
@@ -179,24 +250,6 @@ jobs:
         with:
           version: 0.0.0
           update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
-
-  # Releases include a Linux AppImage. Pull requests do not wait for this; only main runs it.
-  release-cache-linux:
-    name: Linux release tests and cache
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_TERM_COLOR: always
-      QT_VERSION: 6.8.3
-      SDL_VERSION: release-3.4.22
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/linux-release-build
-        with:
-          version: 0.0.0
-          update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
-          test: "true"
 
   build:
     name: Manual test packages

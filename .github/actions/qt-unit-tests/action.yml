@@ -1,5 +1,5 @@
 name: Qt and Rust unit tests
-description: Run native platform checks without compiling or packaging the desktop application
+description: Lint, compile and run the native platform checks without packaging the desktop application
 inputs:
   label:
     description: Platform cache identity
@@ -16,6 +16,9 @@ inputs:
   parallel:
     description: Maximum concurrent build jobs
     required: true
+  test:
+    description: Run the tests, true, or only compile them to prepare the caches, false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -28,7 +31,7 @@ runs:
       shell: pwsh
       run: |
         .github/scripts/map-windows-workspace.ps1
-        .github/scripts/windows-media-foundation-background.ps1 Start
+        if ("${{ inputs.test }}" -eq "true") { .github/scripts/windows-media-foundation-background.ps1 Start }
     - name: Setup Windows build tools
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@v1
@@ -155,12 +158,13 @@ runs:
         path: ${{ steps.rust-cache.outputs.paths }}
         key: ${{ steps.rust-cache.outputs.archive-key }}
     - name: Finish Windows Media Foundation installation
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && inputs.test == 'true'
       shell: pwsh
       run: |
         .github/scripts/windows-media-foundation-background.ps1 Wait
         .github/scripts/ensure-windows-media-foundation.ps1
     - name: Test Rust
+      if: inputs.test == 'true'
       shell: bash
       working-directory: ${{ env.OPENNOW_CHECKOUT }}
       env:

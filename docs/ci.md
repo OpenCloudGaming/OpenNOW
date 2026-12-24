@@ -1,8 +1,8 @@
 # Qt/native CI
 
 This fork's CI runs in GitHub Actions on [volturine/OpenNOW](https://github.com/volturine/OpenNOW)
-on standard GitHub-hosted runners, which are free for public repositories, except for macOS and iOS
-packages, which are built on [the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
+on standard GitHub-hosted runners, which are free for public repositories, except for the macOS checks and the
+macOS and iOS packages, which use [virtual Macs on the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
 
 ## Triggers
 
@@ -14,18 +14,24 @@ manual runs remain independent. `qt-ci` never publishes a release.
 Releases come from `qt-release`, which runs when a `vX.Y.Z` tag is pushed; see
 [`qt-release.md`](qt-release.md).
 
-On pull requests `qt-ci` checks Windows x64. To keep runs short, its Linux and macOS checks
-are paused. They run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
-
-```sh
-gh variable set OPENNOW_ALL_PLATFORMS --body true -R volturine/OpenNOW  # resume
-gh variable delete OPENNOW_ALL_PLATFORMS -R volturine/OpenNOW           # pause again
-```
-
-The variable does not affect releases. Every push to `main` builds and tests the Linux release. The
-release build (`qt-release-candidate.yml`, called by `qt-release`) builds Windows x64, macOS ARM64,
+The release build (`qt-release-candidate.yml`, called by `qt-release`) builds Windows x64, macOS ARM64,
 and the Linux x64 AppImage. Manual package builds also cover Linux ARM64, DEB, and Flatpak. There are no
 Windows ARM64 or Intel Mac packages.
+
+## Merging into main
+
+Tests run on pull requests: the shared checks, Windows x64, macOS ARM64, and Linux x64, all at the same time. The platform
+checks are skipped when only `docs/`, `ios/`, or Markdown files in the repository root changed. CI does not run
+the iOS app's tests.
+
+`main` is protected, also for administrators. It accepts only commits for which the
+**Pull request checks** job passed, on a branch that is up to date with `main`. What gets merged is therefore
+exactly what was tested, and neither `main` nor a release tests it again. When `main` moves on, choose
+**Update branch** on the pull request; its checks then run again. Direct pushes to `main` are refused,
+so upstream merges need a pull request too.
+
+A push to `main` compiles the Windows and Linux code without running tests, because pull requests and
+releases can read only the caches that `main` saved. The Mac jobs keep their own on the Mac.
 
 ## Runners
 
@@ -34,8 +40,9 @@ Windows ARM64 or Intel Mac packages.
 | Shared checks, Linux x64 checks and packages | `ubuntu-24.04` |
 | Linux ARM64 packages | `ubuntu-24.04-arm` |
 | Windows x64 checks and packages | `windows-2022` |
-| `qt-ci` macOS checks and unsigned test packages | `macos-15` |
-| Release macOS packages, iOS TestFlight builds | `opennow-mac`, [the fork owner's Mac](mac-runner.md) |
+| Unsigned macOS test packages | `macos-15` |
+| Release macOS packages, iOS TestFlight builds | `opennow-mac`, a new [virtual Mac](mac-runner.md) per job |
+| macOS checks | `opennow-mac-checks`, a new [virtual Mac](mac-runner.md) per job |
 | Update-signing jobs | `ubuntu-24.04`, separate job, no workspace cache |
 
 Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3. Windows
@@ -81,13 +88,13 @@ packaging, smoke, and signing steps are unchanged.
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.
 
-The self-hosted Mac uses none of these caches for releases. It keeps the Qt SDK, SDL3, Rust, and the
-Cargo targets of earlier releases on its own disk; see [`mac-runner.md`](mac-runner.md).
+The virtual Macs use none of these caches. They keep the Qt SDK, SDL3, Rust, and the Cargo targets on two disks,
+one for releases and one for pull requests; see [`mac-runner.md`](mac-runner.md).
 
 Manual package jobs and Linux and Windows release builds share one cache namespace per platform;
 `opennow-qt/tests/test_ci_workflow.py` pins that alignment. A release runs on a tag and can read only
 what `main` saved, so every push to `main` also compiles the Windows and Linux releases (the `release-cache` and
-`release-cache-linux` jobs in `qt-ci`) and saves them. The Linux job also runs the Linux tests. All compiler and dependency
+`checks-linux` jobs in `qt-ci`) and saves them. All compiler and dependency
 caches distinguish the target architecture, including cross-builds on the same host.
 
 Rust caches are written only by push or manual runs on `main` that have the triggering

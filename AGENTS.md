@@ -26,7 +26,8 @@ If a tradeoff is required, choose correctness and robustness over short-term con
 ## Repository Layout
 
 - This is the `volturine/OpenNOW` fork of `OpenCloudGaming/OpenNOW`. `main` is the only long-lived
-  branch. Upstream is merged in (`git merge upstream/main`); never push or open pull requests
+  branch. It changes only through up-to-date pull requests that passed their checks. Upstream is
+  merged in (`git merge upstream/main`) the same way; never push or open pull requests
   to upstream unless explicitly asked.
 - `opennow-qt/` is the current OpenNOW desktop application. C++ shell/runtime integration lives
   in `src/`, Qt Quick UI lives in `qml/`, packaging assets live in `packaging/`, and Qt tests live

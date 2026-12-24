@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   testflight:
-    # The app uses iOS 27 APIs, so the fork's own Mac needs Xcode 27; see docs/mac-runner.md.
+    # The app uses iOS 27 APIs, so the virtual Mac needs Xcode 27; see docs/mac-runner.md.
     runs-on: opennow-mac
     environment: ios-testflight
     timeout-minutes: 60

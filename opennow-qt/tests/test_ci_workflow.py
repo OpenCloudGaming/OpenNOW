@@ -1,4 +1,5 @@
 from pathlib import Path
+import importlib.util
 import os
 import re
 import shutil
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +22,13 @@ def jobs(workflow):
     return dict(zip(sections[1::2], sections[2::2]))
 
 
+def mac_service():
+    specification = importlib.util.spec_from_file_location("serve", ROOT / ".github/mac-runner/serve.py")
+    service = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(service)
+    return service
+
+
 def release_steps(action):
     # The release builds are shared actions; indent them like the steps of a job.
     return action.read_text().replace("\n", "\n  ").replace("inputs.arch", "matrix.arch")
@@ -30,9 +39,9 @@ class CIWorkflowTest(unittest.TestCase):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         pull = ci.split("  pull_request:\n", 1)[1].split("  push:\n", 1)[0]
         push = ci.split("  push:\n", 1)[1].split("\nconcurrency:", 1)[0]
-        for trigger in (pull, push):
-            self.assertIn("    branches:\n      - main\n    paths:\n", trigger)
-            self.assertNotIn("decky", trigger)
+        # main requires these checks, so every pull request has to start them.
+        self.assertEqual(pull, "    branches:\n      - main\n")
+        self.assertIn("    branches:\n      - main\n    paths:\n", push)
         self.assertNotIn("pull_request_target:", ci)
 
     def test_linux_appimages_deploy_wayland_platform_and_shell_plugins(self):
@@ -55,19 +64,17 @@ class CIWorkflowTest(unittest.TestCase):
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         entries = jobs(ci)
-        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "release-cache",
-                                        "release-cache-linux", "build"})
+        self.assertEqual(set(entries), {"preflight", "changes", "contracts", "checks", "checks-linux",
+                                        "checks-macos", "required", "release-cache", "build"})
         self.assertIn("uses: ./.github/workflows/qt-checks.yml", entries["contracts"])
-        self.assertNotIn("    if:", entries["contracts"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", entries["build"])
         self.assertIn("    needs: [contracts, preflight]\n", entries["build"])
         self.assertIn("uses: ./.github/workflows/qt-build.yml", entries["build"])
-        for name in ("release-cache", "release-cache-linux"):
-            self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", entries[name])
-            self.assertNotIn("upload-artifact", entries[name])
+        self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", entries["release-cache"])
+        self.assertNotIn("upload-artifact", entries["release-cache"])
         self.assertIn("  pull_request:\n", ci)
         self.assertIn("  push:\n", ci)
-        self.assertEqual(ci.count('      - ".github/workflows/qt-checks.yml"'), 2)
+        self.assertEqual(ci.count('      - ".github/workflows/qt-checks.yml"'), 1)
 
     def test_manual_packages_cannot_bypass_dispatch_gate(self):
         entries = jobs((WORKFLOWS / "qt-build.yml").read_text())
@@ -89,30 +96,38 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("Create Linux AppImage", entries["packages"])
         self.assertIn("Test relocated bundle without development libraries", entries["packages"])
 
-    def test_all_native_platform_checks_keep_required_status_names(self):
+    def test_pull_requests_test_every_released_platform_and_main_only_compiles(self):
         entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
-        for name, expected in (("checks", ["windows-x64"]), ("checks-paused-platforms", ["linux-x64", "macos-arm64"])):
-            with self.subTest(name=name):
-                checks = entries[name]
-                labels = re.findall(r"^          - label: (.+)$", checks, re.MULTILINE)
-                self.assertCountEqual(labels, expected)
-                self.assertIn("    name: ${{ matrix.label }}\n", checks)
-                self.assertIn("    runs-on: ${{ matrix.os }}\n", checks)
-                self.assertIn("      fail-fast: false\n", checks)
-                self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
-                self.assertNotIn("continue-on-error", checks)
-        self.assertIn("os: windows-2022", entries["checks"])
-        self.assertIn("os: macos-15\n", entries["checks-paused-platforms"])
+        checks, linux = entries["checks"], entries["checks-linux"]
+        self.assertCountEqual(re.findall(r"^          - label: (.+)$", checks, re.MULTILINE), ["windows-x64"])
+        self.assertIn("      fail-fast: false\n", checks)
+        self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
+        self.assertIn("          test: ${{ github.event_name != 'push' }}\n", checks)
+        self.assertIn("    name: linux-x64\n", linux)
+        self.assertIn("uses: ./.github/actions/linux-release-build", linux)
+        self.assertIn("          test: ${{ github.event_name == 'push' && 'build' || 'true' }}\n", linux)
+        for job in (checks, linux):
+            self.assertIn("    if: ${{ !cancelled() && (github.event_name == 'push' || needs.changes.outputs.desktop == 'true') }}\n", job)
+            self.assertNotIn("continue-on-error", job)
+        for name in ("changes", "contracts"):
+            self.assertIn("    if: github.event_name != 'push'\n", entries[name])
+
+    def test_releases_do_not_repeat_tests(self):
+        release = (WORKFLOWS / "qt-release.yml").read_text()
+        candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
+        self.assertEqual(set(jobs(release)), {"preflight", "candidate", "publish"})
+        for source in (release, candidate):
+            for test in ("cargo test", "ctest", "unittest", "qt-unit-tests", 'test: "'):
+                self.assertNotIn(test, source)
+        self.assertIn("-DBUILD_TESTING=OFF", jobs(candidate)["macos"])
 
     def test_linux_and_windows_checks_match_four_core_hosted_runners(self):
         entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
-        checks = entries["checks"] + entries["checks-paused-platforms"]
-        for label, runner in (("linux-x64", "ubuntu-24.04"),
-                              ("windows-x64", "windows-2022")):
-            with self.subTest(label=label):
-                entry = checks.split(f"          - label: {label}\n", 1)[1].split("          - label:", 1)[0]
-                self.assertIn(f"            os: {runner}\n", entry)
-                self.assertIn('            parallel: "4"\n', entry)
+        checks = entries["checks"]
+        entry = checks.split("          - label: windows-x64\n", 1)[1].split("          - label:", 1)[0]
+        self.assertIn("            os: windows-2022\n", entry)
+        self.assertIn('            parallel: "4"\n', entry)
+        self.assertIn("    runs-on: ubuntu-24.04\n", entries["checks-linux"])
         self.assertNotIn("CARGO_BUILD_JOBS:", checks)
         action = (ROOT / ".github/actions/qt-unit-tests/action.yml").read_text()
         self.assertNotIn("CARGO_BUILD_JOBS:", action.split("    - name: Lint Rust", 1)[0])
@@ -138,19 +153,55 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", entries["checks"])
         self.assertNotIn("continue-on-error", entries["build"])
 
-    def test_required_platform_checks_fail_when_shared_checks_do_not_succeed(self):
-        entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
-        checks = entries["checks"]
-        self.assertIn("    needs: contracts\n    if: ${{ !cancelled() && needs.contracts.result != 'cancelled' }}\n", checks)
-        self.assertIn("    if: ${{ !cancelled() && vars.OPENNOW_ALL_PLATFORMS == 'true' && "
-                      "needs.contracts.result != 'cancelled' }}\n", entries["checks-paused-platforms"])
-        for name in ("checks", "checks-paused-platforms"):
-            self.assertIn("CONTRACTS_RESULT: ${{ needs.contracts.result }}", entries[name])
-        script = re.search(r"        run: (test .+)\n", checks)[1]
-        for result in ("success", "failure", "skipped", ""):
-            with self.subTest(result=result):
-                process = subprocess.run(["bash", "-c", script], env={**os.environ, "CONTRACTS_RESULT": result})
-                self.assertEqual(process.returncode == 0, result == "success")
+    def test_the_required_check_passes_only_when_every_needed_check_passed(self):
+        required = jobs((WORKFLOWS / "qt-ci.yml").read_text())["required"]
+        self.assertIn("    name: Pull request checks\n", required)
+        # A skipped required check counts as passed on GitHub, so this one must always run.
+        self.assertIn("    if: always() && github.event_name == 'pull_request'\n", required)
+        self.assertIn("    needs: [changes, contracts, checks, checks-linux, checks-macos]\n", required)
+        script = textwrap.dedent(required.split("        run: |\n", 1)[1])
+        for shared, desktop, platforms, passes in (
+                ("success success", "true", "success success success", True),
+                ("success success", "false", "skipped skipped skipped", True),
+                ("success success", "true", "success success skipped", False),
+                ("success success", "true", "success success failure", False),
+                ("success success", "true", "cancelled success success", False),
+                ("success failure", "true", "success success success", False),
+                ("failure success", "", "skipped skipped skipped", False),
+                ("success success", "", "skipped skipped skipped", False)):
+            with self.subTest(shared=shared, desktop=desktop, platforms=platforms):
+                process = subprocess.run(["bash", "-e", "-c", script], capture_output=True, env={
+                    **os.environ, "SHARED": shared, "DESKTOP": desktop, "PLATFORMS": platforms})
+                self.assertEqual(process.returncode == 0, passes)
+
+    def test_only_documentation_and_ios_changes_skip_the_platform_checks(self):
+        changes = jobs((WORKFLOWS / "qt-ci.yml").read_text())["changes"]
+        self.assertIn("          fetch-depth: 2\n", changes)
+        script = textwrap.dedent(changes.split("        run: |\n", 1)[1])
+        for files, event, desktop in (
+                (["docs/ci.md", "README.md", "ios/App/View.swift"], "pull_request", "false"),
+                (["docs/ci.md", "native/opennow-core/src/main.rs"], "pull_request", "true"),
+                (["opennow-qt/README.md"], "pull_request", "true"),
+                ([".github/workflows/qt-ci.yml"], "pull_request", "true"),
+                (["docs/ci.md"], "workflow_dispatch", "true")):
+            with self.subTest(files=files, event=event), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def git(*args):
+                    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                   cwd=root, check=True, capture_output=True)
+
+                git("init", "-q")
+                git("commit", "-q", "--allow-empty", "-m", "base")
+                for name in files:
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text("changed")
+                git("add", ".")
+                git("commit", "-q", "-m", "change")
+                output = root / "output"
+                subprocess.run(["bash", "-e", "-c", script], cwd=root, check=True, env={
+                    **os.environ, "EVENT_NAME": event, "GITHUB_OUTPUT": str(output)})
+                self.assertEqual(output.read_text(), f"desktop={desktop}\n")
 
     def test_checks_compile_tests_without_packaging_or_runtime_targets(self):
         contracts = (WORKFLOWS / "qt-checks.yml").read_text()
@@ -263,7 +314,7 @@ class CIWorkflowTest(unittest.TestCase):
         for setup in ("uses: ilammy/msvc-dev-cmd@v1", "uses: dtolnay/rust-toolchain@1.101.0",
                       "name: Install Linux test dependencies", "name: Build Rust and Qt tests concurrently"):
             self.assertIn(setup, before)
-        self.assertNotIn("      if:", step)
+        self.assertIn("      if: inputs.test == 'true'\n", step)
         self.assertNotIn("continue-on-error", step)
         self.assertIn("working-directory: ${{ env.OPENNOW_CHECKOUT }}", step)
         self.assertIn("CARGO_BUILD_JOBS: ${{ inputs.parallel }}", step)
@@ -273,8 +324,6 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn('env["OPENNOW_UPDATE_TEST_TARGET_DIR"] = str(Path(environment["OPENNOW_CHECKOUT"]) / "native/opennow-core/target")', runner)
         self.assertNotIn("secrets.", step)
         ci = jobs((WORKFLOWS / "qt-ci.yml").read_text())
-        for label in ("linux-x64", "windows-x64", "macos-arm64"):
-            self.assertIn(f"label: {label}", ci["checks"] + ci["checks-paused-platforms"])
         self.assertIn("uses: ./.github/actions/qt-unit-tests", ci["checks"])
         candidate = jobs((WORKFLOWS / "qt-release-candidate.yml").read_text())
         self.assertNotIn("run_update_helper_integration.py", candidate["inventory"])
@@ -327,6 +376,9 @@ class CIWorkflowTest(unittest.TestCase):
                     if runner == "opennow-mac":
                         self.assertIn(workflow.name, ("ios-testflight.yml", "qt-release-candidate.yml"))
                         continue
+                    if runner == "opennow-mac-checks":
+                        self.assertEqual(workflow.name, "qt-ci.yml")
+                        continue
                     if runner.startswith("${{"):
                         labels = set(re.findall(r"'((?:ubuntu|windows|macos|xcode|blacksmith)[a-z0-9.-]*)'", runner))
                         self.assertLessEqual(labels, hosted)
@@ -346,7 +398,7 @@ class CIWorkflowTest(unittest.TestCase):
         candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
         for action, prepare, release, runner in (
                 (WINDOWS_RELEASE, ci["release-cache"], jobs(candidate)["windows"], "windows-2022"),
-                (LINUX_RELEASE, ci["release-cache-linux"], jobs(candidate)["linux"], "ubuntu-24.04")):
+                (LINUX_RELEASE, ci["checks-linux"], jobs(candidate)["linux"], "ubuntu-24.04")):
             with self.subTest(runner=runner):
                 source = action.read_text()
                 self.assertIn("if: steps.rust-cache.outputs.save == 'true'\n      uses: actions/cache/save@v4", source)
@@ -396,20 +448,39 @@ class CIWorkflowTest(unittest.TestCase):
             self.assertIn("hit=true", run(reuse))
             self.assertEqual((installed / "library").read_text(), "built")
 
-    def test_linux_is_tested_before_a_release_can_skip_its_checks(self):
+    def test_linux_pull_requests_run_every_test_and_main_saves_them_compiled(self):
         action = LINUX_RELEASE.read_text()
-        step = action.split("    - name: Test the Linux release\n", 1)[1].split("    - name:", 1)[0]
-        self.assertIn("if: inputs.test == 'true'", step)
-        # Pull requests test only Windows, so every Linux-only Rust test has to run here.
-        self.assertIn("cargo test --locked --manifest-path native/opennow-core/Cargo.toml\n", step)
-        self.assertIn("python3 opennow-qt/tests/run_update_helper_integration.py\n", step)
-        self.assertIn("cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace\n", step)
-        self.assertIn("--no-tests=error -LE interactive-desktop", step)
-        self.assertLess(action.index("Test the Linux release"), action.index("Save Rust build state"))
-        for job in (jobs((WORKFLOWS / "qt-ci.yml").read_text())["release-cache-linux"],
-                    jobs((WORKFLOWS / "qt-release.yml").read_text())["checks-linux"]):
-            self.assertIn('          test: "true"\n', job)
-            self.assertNotIn("continue-on-error", job)
+        steps = {step.split("\n", 1)[0]: step for step in action.split("    - name: ")[1:]}
+        test = steps["Test the Linux release"]
+        self.assertIn("if: inputs.test == 'true'", test)
+        for command in ("cargo test --locked --manifest-path native/opennow-core/Cargo.toml\n",
+                        "python3 opennow-qt/tests/run_update_helper_integration.py\n",
+                        "cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace\n",
+                        "--no-tests=error -LE interactive-desktop"):
+            self.assertIn(command, test)
+        self.assertIn("if: inputs.test != 'false'", steps["Compile the Rust tests"])
+        self.assertIn("inputs.test != 'false' && 'ON' || 'OFF'", steps["Configure and build release"])
+        order = [action.index(name) for name in ("Compile the Rust tests", "Save Rust build state", "Test the Linux release")]
+        self.assertEqual(order, sorted(order))
+
+    def test_mac_pull_requests_run_on_the_owners_mac_apart_from_release_builds(self):
+        ci = jobs((WORKFLOWS / "qt-ci.yml").read_text())["checks-macos"]
+        candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
+        release = jobs(candidate)["macos"]
+        self.assertIn("    runs-on: opennow-mac-checks\n", ci)
+        self.assertIn("github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' &&\n"
+                      "      github.event.pull_request.head.repo.full_name == github.repository\n", ci)
+        for forbidden in ("secrets.", "environment:", "sudo", "continue-on-error"):
+            self.assertNotIn(forbidden, ci)
+        # What a pull request compiled must never end up in a signed release.
+        self.assertEqual(ci.count("/arm64-checks\n"), 2)
+        self.assertNotIn("arm64-checks", release)
+        for command in ("-p 'test_macos_*.py'", "-p test_macos_awdl.py", "opennow-core/Cargo.toml --locked",
+                        "-p opennow-streamer-platform-macos", "--no-tests=error -LE interactive-desktop"):
+            self.assertIn(command, ci)
+        packages = (WORKFLOWS / "qt-build.yml").read_text()
+        pattern = r"-R '(\^opennow-.+)'"
+        self.assertEqual(re.search(pattern, ci)[1], re.search(pattern, packages)[1])
 
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
@@ -423,41 +494,89 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertEqual(len(set(versions)), 1, versions)
         self.assertRegex(versions[0], r"^\d+\.\d+\.\d+$")
 
-    def test_the_self_hosted_mac_only_runs_releases_and_testflight_uploads(self):
-        # The repository is public: a pull request must never reach this machine.
+    def test_the_self_hosted_mac_takes_no_pull_requests_from_forks(self):
+        # The repository is public: only its own branches may reach this machine.
         for workflow in WORKFLOWS.glob("*.yml"):
             source = workflow.read_text()
             if "opennow-mac" not in source:
                 continue
             with self.subTest(workflow=workflow.name):
                 triggers = source.split("\non:\n", 1)[1].split("\njobs:", 1)[0]
-                self.assertNotIn("pull_request", triggers)
-                self.assertNotIn("sudo", jobs(source)["macos" if "macos" in jobs(source) else "testflight"])
+                self.assertNotIn("pull_request_target", triggers)
+                for job in jobs(source).values():
+                    if "runs-on: opennow-mac" not in job:
+                        continue
+                    self.assertNotIn("sudo", job)
+                    if "pull_request" in triggers:
+                        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job)
         callers = [workflow.name for workflow in WORKFLOWS.glob("*.yml")
                    if "uses: ./.github/workflows/qt-release-candidate.yml" in workflow.read_text()]
         self.assertEqual(callers, ["qt-release.yml"])
 
-    @unittest.skipUnless(sys.platform == "darwin" and "GITHUB_ACTIONS" not in os.environ,
-                         "A refusing hook kills the runner that started it")
-    def test_the_self_hosted_mac_refuses_every_other_job(self):
-        hook = ROOT / ".github/mac-runner/job-started.sh"
-        ios, release = "ios-testflight.yml", "qt-release.yml"
-        for event, ref, workflow, accepted in (
-                ("push", "refs/heads/main", ios, True),
-                ("workflow_dispatch", "refs/heads/main", ios, True),
-                ("push", "refs/tags/v1.2.3", release, True),
-                ("push", "refs/heads/feature", ios, False),
-                ("pull_request", "refs/pull/1/merge", ios, False),
-                ("pull_request", "refs/heads/main", ios, False),
-                ("push", "refs/heads/main", "other.yml", False),
-                ("push", "refs/tags/v1.2.3-rc.1", release, False),
-                ("push", "refs/heads/v1.2.3", release, False)):
-            for repository in ("volturine/OpenNOW", "someone/OpenNOW"):
-                with self.subTest(event=event, ref=ref, workflow=workflow, repository=repository):
-                    result = subprocess.run(["/bin/bash", str(hook)], capture_output=True, text=True, env={
-                        "PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": repository, "GITHUB_EVENT_NAME": event,
-                        "GITHUB_REF": ref, "GITHUB_WORKFLOW_REF": f"{repository}/.github/workflows/{workflow}@{ref}"})
-                    self.assertEqual(result.returncode == 0, accepted and repository == "volturine/OpenNOW", result.stderr)
+    def test_the_self_hosted_mac_refuses_every_other_run(self):
+        service, own = mac_service(), "volturine/OpenNOW"
+        ios, release, checks = "ios-testflight.yml", "qt-release.yml", "qt-ci.yml"
+        for event, branch, workflow, label in (
+                ("push", "main", ios, "opennow-mac"),
+                ("workflow_dispatch", "main", ios, "opennow-mac"),
+                ("push", "v1.2.3", release, "opennow-mac"),
+                ("pull_request", "feature", checks, "opennow-mac-checks"),
+                ("push", "feature", ios, None),
+                ("pull_request", "main", ios, None),
+                ("push", "main", "other.yml", None),
+                ("push", "main", checks, None),
+                ("workflow_dispatch", "main", checks, None),
+                ("push", "v1.2.3-rc.1", release, None),
+                ("push", "main", release, None),
+                ("pull_request", "v1.2.3", release, None)):
+            for repository in (own, "someone/OpenNOW", None):
+                for on_main in (True, False):
+                    with self.subTest(event=event, branch=branch, workflow=workflow, repository=repository, on_main=on_main):
+                        run = {"path": f".github/workflows/{workflow}", "event": event, "head_branch": branch,
+                               "head_sha": "a" * 40, "head_repository": repository and {"full_name": repository}}
+                        with mock.patch.object(service, "on_main", return_value=on_main):
+                            accepted = service.accepted_label(run)
+                        # A release or TestFlight build must also be code that main contains.
+                        reachable = repository == own and (on_main or label == "opennow-mac-checks")
+                        self.assertEqual(accepted, label if reachable else None)
+
+    def test_the_self_hosted_mac_builds_releases_first_and_ignores_borrowed_labels(self):
+        service = mac_service()
+        def run(number, workflow, event, branch):
+            return {"id": number, "path": f".github/workflows/{workflow}", "event": event, "head_branch": branch,
+                    "head_sha": "a" * 40, "head_repository": {"full_name": "volturine/OpenNOW"}}
+        def job(number, label, status="queued"):
+            return {"id": number, "status": status, "labels": [label], "created_at": f"2026-01-01T00:00:{number:02}Z"}
+        jobs = {1: [job(10, "opennow-mac-checks", "completed"), job(11, "ubuntu-24.04"), job(12, "opennow-mac")],
+                2: [job(20, "opennow-mac-checks")], 3: [job(30, "opennow-mac-checks")], 4: [job(40, "opennow-mac")]}
+        runs = [run(1, "qt-ci.yml", "pull_request", "a"), run(3, "qt-ci.yml", "pull_request", "b"),
+                run(2, "qt-ci.yml", "pull_request", "c"), run(4, "qt-release.yml", "push", "v1.2.3")]
+        for available, expected in ((runs, ("opennow-mac", 40)), (runs[:3], ("opennow-mac-checks", 20)), (runs[:1], None)):
+            answers = [{"workflow_runs": available}, {"workflow_runs": []}]
+            with mock.patch.object(service, "github", side_effect=answers), \
+                    mock.patch.object(service, "on_main", return_value=True), \
+                    mock.patch.object(service, "jobs_of", side_effect=lambda run: jobs[run["id"]]):
+                found = service.next_job()
+            self.assertEqual(found and (found[0], found[1]["id"]), expected)
+
+    def test_the_self_hosted_mac_ends_a_job_that_took_another_jobs_virtual_mac(self):
+        service = mac_service()
+        run = {"id": 1, "path": ".github/workflows/qt-ci.yml", "event": "pull_request", "head_branch": "a",
+               "head_sha": "a" * 40, "head_repository": {"full_name": "volturine/OpenNOW"}}
+        job = {"id": 10, "runner_name": "opennow-vm-1", "html_url": "job"}
+        with mock.patch.object(service, "github", return_value={"workflow_runs": [run]}), \
+                mock.patch.object(service, "jobs_of", return_value=[job]):
+            self.assertEqual(service.job_on("opennow-vm-1", "opennow-mac-checks"), job)
+            self.assertIsNone(service.job_on("opennow-vm-2", "opennow-mac-checks"))
+            with self.assertRaisesRegex(PermissionError, "may not run here"):
+                service.job_on("opennow-vm-1", "opennow-mac")
+
+    def test_virtual_macs_cannot_reach_the_mac_or_its_network(self):
+        source = (ROOT / ".github/mac-runner/serve.py").read_text()
+        for required in ('"--net-softnet", f"--net-softnet-block={BLOCKED}"', 'BLOCKED = "@host,100.64.0.0/10"',
+                         '"--no-clipboard"', '"--no-audio"'):
+            self.assertIn(required, source)
+        self.assertNotIn('"--dir', source)
 
     def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
         for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):

@@ -2,7 +2,8 @@ self-hosted-runner:
   labels:
     # GitHub-hosted, but newer than the labels actionlint knows.
     - xcode-27
-    # The fork's own Mac; see docs/mac-runner.md.
+    # Virtual Macs on the fork owner's Mac; see docs/mac-runner.md.
     - opennow-mac
+    - opennow-mac-checks
 
 config-variables: null
