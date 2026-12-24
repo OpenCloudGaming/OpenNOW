@@ -1244,7 +1244,8 @@ if(BUILD_TESTING)
                 -o "${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary/native-frame-generation-results.xml,junitxml")
             set_tests_properties(opennow-nativeframegeneration-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         endif()
-        set_tests_properties(opennow-nativeframegeneration-tests PROPERTIES TIMEOUT 60)
+        # Feeds frames at a real-time cadence; a stall from parallel tests reads as an arrival gap.
+        set_tests_properties(opennow-nativeframegeneration-tests PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         qt_add_executable(opennow-linuxvulkangraphics-tests
