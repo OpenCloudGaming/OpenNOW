@@ -55,17 +55,12 @@ class FlatpakTests(unittest.TestCase):
                 core.kill.assert_called_once_with()
                 core.communicate.assert_called_once_with(timeout=5)
 
-    def test_sticky_state_keeps_sdk_build_cache_and_app_on_one_filesystem(self):
+    def test_sdk_build_state_and_app_share_one_hosted_workspace(self):
         workflow = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
-        mount = workflow.split("      - name: Mount Flatpak SDK and build state\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26", mount)
-        self.assertIn("key: opennow-flatpak-v1-${{ inputs.arch }}-", mount)
-        self.assertIn("          path: build/flatpak\n", mount)
-        self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", mount)
-        self.assertIn("github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'", mount)
+        self.assertNotIn("stickydisk", workflow)
+        self.assertIn("runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}", workflow)
         self.assertIn("FLATPAK_USER_DIR: ${{ github.workspace }}/build/flatpak/user", workflow)
         self.assertIn("CARGO_HOME: ${{ github.workspace }}/build/flatpak/cargo-home", workflow)
-        self.assertLess(workflow.index("Mount Flatpak SDK and build state"), workflow.index("Install Flatpak tools and SDK"))
         self.assertIn("flatpak update --user --noninteractive -y", workflow)
         self.assertIn("--state-dir=build/flatpak/state --repo=build/flatpak/repo", workflow)
         self.assertIn("build/flatpak/app opennow-qt/packaging/flatpak/", workflow)
@@ -127,11 +122,13 @@ class FlatpakTests(unittest.TestCase):
                 self.assertIn(", flatpak]", inventory)
                 self.assertNotIn("continue-on-error", flatpak + inventory)
                 if workflow == "qt-release-candidate.yml":
-                    self.assertIn("if: inputs.version != '1.0.7'", flatpak)
-                    self.assertIn("inputs.version == '1.0.7' && needs.flatpak.result == 'skipped'", inventory)
-                    self.assertIn("inputs.version != '1.0.7' && needs.flatpak.result == 'success'", inventory)
-                    for job in ("preflight", "linux", "windows", "macos"):
+                    self.assertIn("if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'", flatpak)
+                    for job in ("linux", "flatpak"):
+                        self.assertIn(f"""contains(fromJSON('["success", "skipped"]'), needs.{job}.result)""", inventory)
+                    self.assertIn("ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}", inventory)
+                    for job in ("preflight", "windows"):
                         self.assertIn(f"needs.{job}.result == 'success'", inventory)
+                    self.assertIn("""contains(fromJSON('["success", "cancelled", "skipped"]'), needs.macos.result)""", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)

@@ -105,7 +105,7 @@ runs:
         modules: qtmultimedia qtshadertools
         cache: true
         cache-key-prefix: qt-target-${{ inputs.label }}
-    - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+    - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
       with:
         key: qt-checks-${{ inputs.label }}
         restore-keys: qt-checks-${{ inputs.label }}

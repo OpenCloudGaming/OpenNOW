@@ -19,8 +19,8 @@ permissions:
 jobs:
   compile:
     name: Compile ARM64 on x64
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
       SDL_VERSION: release-3.4.22
@@ -84,7 +84,7 @@ jobs:
         with:
           version: ${{ env.SDL_VERSION }}
           target-arch: arm64
-          parallel: "8"
+          parallel: "4"
           cmake-toolchain-file: ${{ github.workspace }}/.github/cmake/linux-arm64-cross.cmake
           sdk-identity: ${{ env.OPENNOW_ARM64_SDK_ID }}
       - name: Configure complete ARM64 release and test build
@@ -100,7 +100,7 @@ jobs:
             -DOPENNOW_BUILD_VERSION="$OPENNOW_BUILD_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$OPENNOW_UPDATE_PUBLIC_KEY"
       - name: Cross-compile release and all Qt tests
-        run: cmake --build build/opennow-qt-release --config Release --parallel 8
+        run: cmake --build build/opennow-qt-release --config Release --parallel 4
       - name: Verify ARM binaries and pack native validation handoff
         run: |
           python3 .github/scripts/linux-arm64-handoff.py pack \
@@ -119,8 +119,8 @@ jobs:
   validate:
     name: Validate and package cross-build on ARM64
     needs: compile
-    runs-on: blacksmith-8vcpu-ubuntu-2404-arm
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
     env:
       OPENNOW_BUILD_VERSION: ${{ inputs.version }}
     steps:
@@ -157,7 +157,7 @@ jobs:
             "$RUNNER_TEMP/linux-arm64-handoff/linux-arm64-handoff.tar.gz" \
             --version "$OPENNOW_BUILD_VERSION"
       - name: Test Qt shell natively on ARM64
-        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 8 --no-tests=error -LE interactive-desktop
+        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop
       - name: Create Linux AppImage and bundled DEB and smoke-test
         uses: ./.github/actions/linux-package
         with:

@@ -18,7 +18,8 @@ Credentials are set up once; see [Set up signed Qt releases](qt-release-signing-
    `fork` is the remote for volturine/OpenNOW. The tag is the version: every package is built as
    `1.1.0`. It must be newer than every release the fork has published; the run stops otherwise.
    Do not bump `opennow-qt/CMakeLists.txt`; its version only names local and manual test builds.
-3. The run publishes the release when every job passes. No approval is needed unless you turn on
+3. The run publishes the release when every job passes, or when only macOS jobs were cancelled
+   (see [Releases without macOS](#releases-without-macos)). No approval is needed unless you turn on
    required reviewers (see [Environments and secrets](#environments-and-secrets)).
 4. Check the published release and install it on each platform you can reach. The hardware
    rows in [`qt-acceptance.md`](qt-acceptance.md) are not run by CI.
@@ -31,9 +32,10 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
 1. **Preflight** requires a `vX.Y.Z` tag without leading zeros on a commit that is on `main`,
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
-2. **Checks:** the shared checks (`qt-checks.yml`) and the Linux, Windows, and macOS unit-test jobs.
+2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
+   and macOS jobs when they are resumed (see [Windows-only releases](#windows-only-releases)).
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
-   reusable workflow with no manual trigger. It builds every package on x64 and ARM64 with
+   reusable workflow with no manual trigger. It builds every released platform on x64 and ARM64 with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version, Developer ID-signs and notarizes macOS,
    leaves Windows unsigned (`windows_signing_mode: unsigned`), and Ed25519-signs the update
    manifests in the isolated `qt-update-signing` job.
@@ -42,8 +44,7 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    existing tag (`gh release create --verify-tag`), checks the tag again, and publishes the
    release as the latest one.
 
-CI runs on [Blacksmith](https://www.blacksmith.sh) runners except the Intel macOS build, which
-uses GitHub-hosted `macos-15-intel`; see [`ci.md`](ci.md).
+CI runs on GitHub-hosted runners; see [`ci.md`](ci.md).
 
 ## Environments and secrets
 
@@ -71,7 +72,7 @@ The matching public key is in `opennow-qt/packaging/update-public-key.base64`
 (`GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=`). Preflight rejects a different key to keep
 deployed fork clients working. The workflow embeds it in every core. Platform build workers never
 receive the seed; the signing job derives the public key from it, compares it with the embedded
-key, signs with OpenSSL, and verifies every signature. It runs on `blacksmith-2vcpu-ubuntu-2404`
+key, signs with OpenSSL, and verifies every signature. It runs on `ubuntu-24.04`
 without a workspace cache, treats packages as data, and never executes them. Missing or
 mismatched credentials fail the run; nothing falls back to unsigned updates.
 
@@ -81,9 +82,25 @@ A failed run publishes nothing. Fix the problem on `main`, push it, and push a n
 (for example `v1.0.8`). Do not move or reuse the old tag. The failed run can leave a draft
 release; delete the draft, and the tag if you want it gone, before moving on.
 
+## Windows-only releases
+
+Linux and macOS are paused: releases contain only the Windows packages unless the repository
+variable `OPENNOW_ALL_PLATFORMS` is `true` (commands in [`ci.md`](ci.md#triggers)). Installed Linux
+and Mac apps are not offered a release that has no package for them. When the variable is set, every
+Linux package is required again, and macOS follows the rules below.
+
+## Releases without macOS
+
+GitHub often has no free macOS ARM64 machine and cancels the job after about 15 minutes without
+starting it. The release then goes out without that macOS architecture, and its notes say so.
+Installed Mac apps are not offered a release that has no package for them. If only the macOS checks
+got no machine, both macOS architectures are left out, so untested packages are never published. A
+macOS job that starts and then fails or times out still stops the release. To ship macOS later, push a new patch tag; do not rerun a
+published release's run.
+
 ## Package set
 
-Each release has fourteen packages, two AppImage `.zsync` sidecars, a sibling
+A complete release has fourteen packages, two AppImage `.zsync` sidecars, a sibling
 `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
 built and verified, but left out of the release because older Windows updaters can mistake
 `Darwin-x64.zip` for a Windows package; Intel Macs update from the DMG. File counts are in
@@ -109,7 +126,8 @@ Checksums only detect corruption; they do not say who published a package.
 
 ## What CI verifies
 
-- The inventory step fails unless every platform, architecture, sidecar, and manifest is present
+- Apart from paused platforms and a whole macOS architecture GitHub had no machine for, the inventory step fails
+  unless every platform, architecture, sidecar, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
 - Windows packages must contain every binary in

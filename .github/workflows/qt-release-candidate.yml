@@ -33,7 +33,7 @@ env:
 jobs:
   preflight:
     name: release-preflight
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
@@ -80,9 +80,12 @@ jobs:
           [[ "$actual" == "$SOURCE_COMMIT" ]]
           echo "source_sha=$actual" >> "$GITHUB_OUTPUT"
 
+  # Linux, macOS and Flatpak are built only while the repository variable OPENNOW_ALL_PLATFORMS
+  # is "true"; see docs/qt-release.md.
   linux:
     name: linux-${{ matrix.arch }}
     needs: preflight
+    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
     runs-on: ${{ matrix.runner }}
     environment: qt-production-release
     strategy:
@@ -90,16 +93,16 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: blacksmith-8vcpu-ubuntu-2404
-            build-parallel: 8
+            runner: ubuntu-24.04
+            build-parallel: 4
             qt_host: linux
             qt_arch: linux_gcc_64
             linuxdeploy_arch: x86_64
             linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
             qt_plugin_sha256: 15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724
           - arch: arm64
-            runner: blacksmith-8vcpu-ubuntu-2404-arm
-            build-parallel: 8
+            runner: ubuntu-24.04-arm
+            build-parallel: 4
             qt_host: linux_arm64
             qt_arch: linux_gcc_arm64
             linuxdeploy_arch: aarch64
@@ -155,7 +158,7 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
           key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
           restore-keys: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
@@ -168,7 +171,7 @@ jobs:
         with:
           version: ${{ env.SDL_VERSION }}
           target-arch: ${{ matrix.arch }}
-          parallel: 6
+          parallel: 4
 
       - name: Configure, build, and test release
         shell: bash
@@ -182,7 +185,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
-          cmake --build build/opennow-qt-release --config Release --parallel 6
+          cmake --build build/opennow-qt-release --config Release --parallel 4
           ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel ${{ matrix.build-parallel }}
 
       - name: Build DEB and AppImage
@@ -289,7 +292,7 @@ jobs:
   windows:
     name: windows-${{ matrix.arch }}
     needs: preflight
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: windows-2022
     environment: qt-production-release
     env:
       CARGO_BUILD_JOBS: 4
@@ -407,7 +410,7 @@ jobs:
       - name: Cache Rust dependencies and build artifacts
         uses: ./.github/actions/rust-build-cache
         with:
-          shared-key: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
+          shared-key: qt-ci-windows-2022-windows-${{ matrix.arch }}
           workspaces: |
             native/opennow-core -> target
             native/opennow-streamer -> target
@@ -417,10 +420,10 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
-          key: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
-          restore-keys: qt-ci-blacksmith-8vcpu-windows-2025-windows-${{ matrix.arch }}
+          key: qt-ci-windows-2022-windows-${{ matrix.arch }}
+          restore-keys: qt-ci-windows-2022-windows-${{ matrix.arch }}
           max-size: 1G
           evict-old-files: job
           verbose: 1
@@ -430,7 +433,7 @@ jobs:
         with:
           version: ${{ env.SDL_VERSION }}
           target-arch: ${{ matrix.arch }}
-          parallel: 8
+          parallel: 4
 
       - name: Finish Windows Media Foundation installation
         shell: pwsh
@@ -456,7 +459,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" "${args[@]}"
-          cmake --build build/opennow-qt-release --config Release --parallel 8
+          cmake --build build/opennow-qt-release --config Release --parallel 4
 
       - name: Authenticode-sign application binaries
         if: inputs.windows_signing_mode == 'authenticode'
@@ -560,13 +563,14 @@ jobs:
   macos:
     name: macos-${{ matrix.arch }}
     needs: preflight
+    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
           - arch: x64
@@ -620,7 +624,7 @@ jobs:
 
       - name: Cache Qt C++ compilation
         if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
           key: qt-ci-macos-${{ matrix.arch }}
           restore-keys: qt-ci-macos-${{ matrix.arch }}
@@ -817,7 +821,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: preflight
-    if: inputs.version != '1.0.7'
+    if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -830,15 +834,15 @@ jobs:
 
   inventory:
     name: isolated-update-signing-and-inventory
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: qt-update-signing
     needs: [preflight, linux, windows, macos, flatpak]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
-      needs.linux.result == 'success' && needs.windows.result == 'success' &&
-      needs.macos.result == 'success' &&
-      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
-       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
+      needs.windows.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.linux.result) &&
+      contains(fromJSON('["success", "cancelled", "skipped"]'), needs.macos.result) &&
+      contains(fromJSON('["success", "skipped"]'), needs.flatpak.result)
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -858,6 +862,7 @@ jobs:
           WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
           UPDATE_PRIVATE_KEY: ${{ secrets.OPENNOW_UPDATE_ED25519_PRIVATE_KEY }}
+          ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}
         run: |
           set -euo pipefail
           if find candidate -type l -print -quit | grep -q .; then
@@ -865,16 +870,22 @@ jobs:
             exit 1
           fi
           expected=$(for arch in x64 arm64; do
-            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
-              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
-              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$ALL_PLATFORMS" == true ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
+                "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
+              if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+                printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+              fi
             fi
             printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
-              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+            # GitHub cancels a macOS job it has no machine for. Such an architecture is left out
+            # whole; one that has any file must have all of them.
+            if [[ -n $(find candidate -type f -name "OpenNOW-Qt-$RELEASE_VERSION-Darwin-$arch.*") ]]; then
+              printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
+                "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+            fi
           done)
           actual=$(find candidate -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)
           [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]

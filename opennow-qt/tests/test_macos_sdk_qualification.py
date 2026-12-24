@@ -207,7 +207,7 @@ class BuildContractTest(unittest.TestCase):
 
     def test_workflow_uses_distinct_native_runners_without_release_credentials(self):
         workflow = (ROOT / ".github/workflows/qt-sdk-macos-qualification.yml").read_text()
-        self.assertIn("arch: arm64\n            runner: blacksmith-6vcpu-macos-15", workflow)
+        self.assertIn("arch: arm64\n            runner: macos-15", workflow)
         self.assertIn("arch: x86_64\n            runner: macos-15-intel", workflow)
         self.assertIn("contents: read", workflow)
         self.assertNotIn("secrets.", workflow)

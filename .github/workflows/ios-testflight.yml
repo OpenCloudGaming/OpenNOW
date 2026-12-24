@@ -22,8 +22,8 @@ permissions:
 
 jobs:
   testflight:
-    # The app uses iOS 27 APIs, so it needs Xcode 27, the default on Blacksmith's macOS 27 image.
-    runs-on: blacksmith-6vcpu-macos-27
+    # The app uses iOS 27 APIs, so it needs Xcode 27, the default on GitHub's xcode-27 image.
+    runs-on: xcode-27
     environment: ios-testflight
     timeout-minutes: 60
     steps:

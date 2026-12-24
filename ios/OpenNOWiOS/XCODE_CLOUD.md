@@ -4,7 +4,7 @@ This fork ships its TestFlight builds with [`BuildScripts/testflight.sh`](BuildS
 
 ## On every push to main
 
-[`.github/workflows/ios-testflight.yml`](../../.github/workflows/ios-testflight.yml) runs the same script on Blacksmith's macOS 27 runner (Xcode 27) whenever a push to `main` changes `ios/`, and can be started by hand from `main`. One upload runs at a time. Its secrets live in the `ios-testflight` environment, which only deploys from `main`: the App Store Connect API key (`OPENNOW_APPLE_API_KEY_BASE64`, `_ID`, `_ISSUER_ID`), an Apple Development certificate made for CI (`OPENNOW_IOS_DEVELOPMENT_P12_BASE64`, `_PASSWORD`; it expires 2027-12-18) and `OPENNOW_IOS_REPORTS_TOKEN`. The upload re-signs the archive with Apple's cloud-managed distribution certificate, so no distribution certificate is stored.
+[`.github/workflows/ios-testflight.yml`](../../.github/workflows/ios-testflight.yml) runs the same script on GitHub's `xcode-27` runner whenever a push to `main` changes `ios/`, and can be started by hand from `main`. One upload runs at a time. Its secrets live in the `ios-testflight` environment, which only deploys from `main`: the App Store Connect API key (`OPENNOW_APPLE_API_KEY_BASE64`, `_ID`, `_ISSUER_ID`), an Apple Development certificate made for CI (`OPENNOW_IOS_DEVELOPMENT_P12_BASE64`, `_PASSWORD`; it expires 2027-12-18) and `OPENNOW_IOS_REPORTS_TOKEN`. The upload re-signs the archive with Apple's cloud-managed distribution certificate, so no distribution certificate is stored.
 
 ## Xcode Cloud
 

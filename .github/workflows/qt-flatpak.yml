@@ -31,8 +31,8 @@ permissions:
 jobs:
   flatpak:
     name: Flatpak ${{ inputs.arch }}
-    runs-on: ${{ inputs.arch == 'aarch64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
     env:
       FLATPAK_USER_DIR: ${{ github.workspace }}/build/flatpak/user
     steps:
@@ -63,12 +63,6 @@ jobs:
             echo "bundle=build/flatpak/OpenNOW-Qt-$version-Linux-$package_arch.flatpak"
           } >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Mount Flatpak SDK and build state
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26
-        with:
-          key: opennow-flatpak-v1-${{ inputs.arch }}-${{ hashFiles('.github/workflows/qt-flatpak.yml', 'opennow-qt/packaging/flatpak/io.github.opencloudgaming.OpenNOW.json') }}
-          path: build/flatpak
-          commit: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}
       - name: Install Flatpak tools and SDK
         run: |
           sudo bash .github/scripts/update-ubuntu-apt.sh

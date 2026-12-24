@@ -998,7 +998,7 @@ fn a_continuous_stream_never_postpones_a_coalesced_event() {
         ..harness.config()
     });
     harness.owner.start().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let expected_ids = (0..message_count)
         .map(|index| format!("app-{index}"))
         .collect::<BTreeSet<_>>();

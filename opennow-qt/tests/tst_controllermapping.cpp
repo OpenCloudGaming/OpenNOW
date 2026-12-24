@@ -3,6 +3,7 @@
 
 #include <QSignalSpy>
 #include <QTest>
+#include <QTimer>
 
 #include <array>
 #include <numbers>
@@ -84,6 +85,17 @@ void assign(ControllerInput &input, SDL_JoystickID id, const QVariantMap &profil
 int lastArgument(const QSignalSpy &spy, int argument)
 {
     return spy.isEmpty() ? -1 : spy.last().at(argument).toInt();
+}
+
+// Waits at least this long and until the controllers were read twice since: on a slow machine a fixed
+// wait can end before the input is seen, and it then merges with the next one.
+void settle(const ControllerInput &input, int milliseconds)
+{
+    const auto *timer = input.findChild<QTimer *>(QStringLiteral("controllerPollTimer"));
+    QVERIFY(timer);
+    QSignalSpy polls(timer, &QTimer::timeout);
+    QTest::qWait(milliseconds);
+    QTRY_VERIFY_WITH_TIMEOUT(polls.size() >= 2, 20'000);
 }
 
 QPoint totalMotion(const QSignalSpy &spy)
@@ -177,7 +189,7 @@ private slots:
 
         // An unbound paddle stays silent.
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, true));
-        QTest::qWait(40);
+        settle(input, 40);
         QCOMPARE(lastArgument(snapshots, buttonsArgument), 0);
     }
 
@@ -211,7 +223,7 @@ private slots:
 
         // The shell owns the pad: nothing reaches the stream.
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, true));
-        QTest::qWait(60);
+        settle(input, 60);
         QVERIFY(keys.isEmpty());
 
         // Handing the pad to the stream sends what is already held.
@@ -270,11 +282,11 @@ private slots:
 
         // One radian per second to the left and tilting back, without the grip held.
         for (int sample = 0; sample < 6; ++sample) QVERIFY2(pad.gyro(1.0f, 1.0f), SDL_GetError());
-        QTest::qWait(60);
+        settle(input, 60);
         QVERIFY(motion.isEmpty());
 
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_MISC5, true));
-        QTest::qWait(40);
+        settle(input, 40);
         // The first reading only starts the clock; ten more are 100 ms of rotation, 5.73 degrees.
         for (int sample = 0; sample < 11; ++sample) QVERIFY2(pad.gyro(1.0f, 1.0f), SDL_GetError());
         const auto expected = -qRound(0.1 * (180.0 / std::numbers::pi) * ControllerMapping::gyroMouseCountsPerDegree);
@@ -282,10 +294,10 @@ private slots:
         QVERIFY(qAbs(totalMotion(motion).y() - expected) <= 1);
 
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_MISC5, false));
-        QTest::qWait(40);
+        settle(input, 40);
         const auto settled = motion.size();
         for (int sample = 0; sample < 6; ++sample) QVERIFY2(pad.gyro(1.0f, 1.0f), SDL_GetError());
-        QTest::qWait(60);
+        settle(input, 60);
         QCOMPARE(motion.size(), settled);
     }
 
@@ -324,7 +336,7 @@ private slots:
 
         // Landing a finger does not move the pointer; sliding it does.
         QVERIFY(pad.touch(1, true, 0.5f, 0.5f));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(motion.isEmpty());
         QVERIFY(pad.touch(1, true, 0.7f, 0.4f));
         // Half sensitivity: a fifth of the pad is 120 counts, a tenth is 60. Whole counts are sent
@@ -382,7 +394,7 @@ private slots:
         QTRY_VERIFY(qAbs(lastArgument(snapshots, leftTriggerArgument) - 191) <= 1);
 
         QVERIFY(pad.touch(1, true, 0.5f, 0.5f));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(motion.isEmpty());
         QVERIFY(pad.touch(1, true, 0.6f, 0.5f));
         // A tenth of the pad's width is a fifth of its -1...1 span: 120 counts.
@@ -394,12 +406,12 @@ private slots:
         QCOMPARE(keys.last().at(1).toBool(), false);
         // What is still held when play resumes stays ignored until it is let go.
         input.setShellCaptureEnabled(false);
-        QTest::qWait(60);
+        settle(input, 60);
         QCOMPARE(keys.size(), 2);
         QCOMPARE(lastArgument(snapshots, buttonsArgument), 0);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, false));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true));
         QTRY_COMPARE(keys.size(), 3);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
@@ -454,23 +466,23 @@ private slots:
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true));
         QTRY_COMPARE(shortcuts.size(), 1);
         QCOMPARE(shortcuts.last().at(0).toString(), QStringLiteral("toggle-stats"));
-        QTest::qWait(60);
+        settle(input, 60);
         QCOMPARE(shortcuts.size(), 1);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true));
         QTRY_COMPARE(shortcuts.size(), 2);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(keys.isEmpty());
         QVERIFY(local.isEmpty());
 
         // While the shell has the pad, the layout sends nothing.
         input.setShellCaptureEnabled(true);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true));
-        QTest::qWait(60);
+        settle(input, 60);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
-        QTest::qWait(40);
+        settle(input, 40);
         QCOMPARE(shortcuts.size(), 2);
     }
 
@@ -516,23 +528,23 @@ private slots:
 
         // A tenth of the pad's width is 120 counts as published, and twice that at 200%.
         QVERIFY(pad.touch(1, true, 0.5f, 0.5f));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(pad.touch(1, true, 0.6f, 0.5f));
         QTRY_VERIFY(qAbs(totalMotion(motion).x() - 120) <= 1);
         QVERIFY(pad.touch(1, false, 0.6f, 0.5f));
-        QTest::qWait(40);
+        settle(input, 40);
         // The change reaches the running layout without restarting it.
         input.setSteamInputTuning({{QStringLiteral("trackpadMouse"), 200}});
         motion.clear();
         QVERIFY(pad.touch(1, true, 0.5f, 0.5f));
-        QTest::qWait(40);
+        settle(input, 40);
         QVERIFY(pad.touch(1, true, 0.6f, 0.5f));
         QTRY_VERIFY(qAbs(totalMotion(motion).x() - 240) <= 1);
         QVERIFY(pad.touch(1, false, 0.6f, 0.5f));
 
         // The pad's own 20% dead zone keeps a drifting stick still and rescales the rest.
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(0.15 * 32767)));
-        QTest::qWait(60);
+        settle(input, 60);
         QVERIFY(lastArgument(snapshots, leftStickXArgument) <= 0);
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(0.6 * 32767)));
         QTRY_VERIFY(qAbs(lastArgument(snapshots, leftStickXArgument) - 16384) <= 60);
@@ -593,7 +605,7 @@ private slots:
         QCOMPARE(metadata.value(QStringLiteral("layout")).toString(), QStringLiteral("general"));
         QVERIFY(!metadata.contains(QStringLiteral("gameLayout")));
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, false));
-        QTest::qWait(40);
+        settle(input, 40);
         keys.clear();
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true));
         QTRY_COMPARE(keys.size(), 1);
@@ -654,14 +666,14 @@ private slots:
         assign(input, pad.id, {{QStringLiteral("layout"), QStringLiteral("sets")}});
         input.setShellCaptureEnabled(false);
         // The set a layout starts in is not a change.
-        QTest::qWait(60);
+        settle(input, 60);
         QVERIFY(sets.isEmpty());
 
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_START, true));
         QTRY_COMPARE(sets.size(), 1);
         QCOMPARE(sets.last().at(0).toString(), QStringLiteral("Flying"));
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_START, false));
-        QTest::qWait(60);
+        settle(input, 60);
         QCOMPARE(sets.size(), 1);
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_START, true));
         QTRY_COMPARE(sets.size(), 2);
@@ -671,7 +683,7 @@ private slots:
         // Choosing the layout again starts it afresh, which is not announced either.
         assign(input, pad.id, {});
         assign(input, pad.id, {{QStringLiteral("layout"), QStringLiteral("sets")}});
-        QTest::qWait(60);
+        settle(input, 60);
         QCOMPARE(sets.size(), 2);
     }
 
@@ -695,7 +707,7 @@ private slots:
         input.setShellInputBlocked(true);
         // A resting hand closes the grip sensor.
         QVERIFY(pad.button(SDL_GAMEPAD_BUTTON_MISC5, true));
-        QTest::qWait(80);
+        settle(input, 80);
         QCOMPARE(input.shellInputDraining(), draining);
         QCOMPARE(!skips.isEmpty(), draining);
     }

@@ -2,7 +2,7 @@
 
 The [Windows SDK qualification workflow](qt-sdk-qualification.md#run-the-native-qualification-lanes)
 is independent of the production
-Windows jobs. It uses the Blacksmith Windows Server 2025 x64 runner, the Visual Studio 2022
+Windows jobs. It uses the GitHub-hosted `windows-2022` x64 runner, the Visual Studio 2022
 14.44 toolset and Windows SDK 10.0.26100.0. The default job builds patched Qt
 and OpenNOW natively for x64, inspects a local CMake installation, and runs two
 x64 offscreen QML smoke tests from the build tree. The optional `arm64` input

@@ -46,7 +46,7 @@ that a new release immediately avoids SmartScreen reputation warnings.
    release then waits for approval before it can read their secrets. "Prevent self-review" blocks
    every deployment when you are the only reviewer; turn it on only once a second reviewer
    exists. Disable administrator bypass where the repository plan permits it.
-5. Retain the separate Blacksmith signing jobs as described in
+5. Retain the separate signing jobs as described in
    [Activate update signing](update-signing-setup.md#configure-the-protected-signer).
    They must never execute downloaded packages, share build caches, or run pull-request builds.
    No manually registered signing runner is required.

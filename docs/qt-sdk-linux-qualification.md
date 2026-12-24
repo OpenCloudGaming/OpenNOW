@@ -2,7 +2,7 @@
 
 `.github/workflows/qt-sdk-linux-qualification.yml` is a standalone, opt-in
 [qualification workflow](qt-sdk-qualification.md#run-the-native-qualification-lanes).
-It builds the selected checkout natively on `blacksmith-8vcpu-ubuntu-2404-arm`,
+It builds the selected checkout natively on `ubuntu-24.04-arm`,
 the Linux ARM64 release runner, and requires Ubuntu 24.04 (Noble), AArch64,
 and glibc 2.39. It does not use the prebuilt release SDK or a cross-build.
 To run the same checks locally on a native Noble ARM64 machine, install the

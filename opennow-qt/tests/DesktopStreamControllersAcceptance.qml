@@ -126,6 +126,7 @@ QtObject {
         generation.visible = true
         pointer.visible = true
         generation.parent.forceLayout()
+        pointer.parent.forceLayout()
         need("streamFullscreenControl").forceActiveFocus()
         menu.moveMain(1)
         check(generation.activeFocus, "Down reaches frame generation after the fullscreen tile")
@@ -147,6 +148,7 @@ QtObject {
         generation.visible = false
         pointer.visible = false
         generation.parent.forceLayout()
+        pointer.parent.forceLayout()
         need("streamFullscreenControl").forceActiveFocus()
         menu.moveMain(1)
         check(need("streamSoundControl").activeFocus, "Down reaches the last tile without frame generation")
