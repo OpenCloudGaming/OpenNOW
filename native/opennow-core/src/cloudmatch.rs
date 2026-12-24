@@ -2028,6 +2028,10 @@ impl VideoRequest {
 /// format stays the one the session was allocated with.
 fn request_resume_video(body: &mut Value, session: &Value, settings: &Value, video: &VideoRequest) {
     let hdr = accepted_hdr_mode(session).unwrap_or(0) == 1;
+    // The remote interface scale follows the DPI, so a new size must keep the session's own.
+    let dpi = value_i64(&session["sessionRequestData"]["clientRequestMonitorSettings"][0]["dpi"])
+        .filter(|dpi| (72..=480).contains(dpi))
+        .unwrap_or_else(|| monitor_request_dpi(&Value::Null, settings));
     let request = &mut body["sessionRequestData"];
     request["clientRequestMonitorSettings"] = json!([{
         "monitorId":0,"positionX":0,"positionY":0,
@@ -2035,7 +2039,7 @@ fn request_resume_video(body: &mut Value, session: &Value, settings: &Value, vid
         "sdrHdrMode":i64::from(hdr),
         "displayData":monitor_display_data(hdr, settings),
         "hdr10PlusGamingData":null,
-        "dpi":monitor_request_dpi(&Value::Null, settings)
+        "dpi":dpi
     }]);
     let features = &session["sessionRequestData"]["requestedStreamingFeatures"];
     if features.is_object() {
@@ -5833,6 +5837,7 @@ mod tests {
     fn in_stream_video_request_changes_only_size_and_frame_rate() {
         let session = json!({"sdrHdrMode":1,"sessionRequestData":{
             "secureRTSPSupported":true,
+            "clientRequestMonitorSettings":[{"widthInPixels":2560,"heightInPixels":1440,"dpi":192}],
             "requestedStreamingFeatures":{"bitDepth":1,"chromaFormat":0,"reflex":true}
         }});
         let settings = json!({"resolution":"3840x2160","fps":120,"colorQuality":"8bit_420"});
@@ -5850,6 +5855,7 @@ mod tests {
         assert_eq!(monitor["heightInPixels"], 1080);
         assert_eq!(monitor["framesPerSecond"], 60);
         assert_eq!(monitor["sdrHdrMode"], 1);
+        assert_eq!(monitor["dpi"], 192);
         assert_eq!(
             request["requestedStreamingFeatures"],
             session["sessionRequestData"]["requestedStreamingFeatures"]
