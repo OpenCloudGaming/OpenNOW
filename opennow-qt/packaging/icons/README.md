@@ -54,7 +54,7 @@ malformed files, and external SVG image references fail. Checks never rewrite
 assets.
 
 `OpenNOW.ico` contains 16, 24, 32, 48, 64, 128, and 256-pixel RGBA images for the
-Windows executable resource and the setup.exe icon. `OpenNOW.icns` contains
+Windows executable and launcher resources. `OpenNOW.icns` contains
 standard images at 16, 32, 64, 128, 256, and 512 pixels plus Retina images through
 1024 pixels for the macOS bundle. `opennow-macos-*.png` supplies the matching Qt
 resources. `opennow-*.png` supplies Windows, Linux, and Linux hicolor entries.

@@ -94,7 +94,7 @@ build from source.
 
 | Platform | Qt package | How to run it |
 | --- | --- | --- |
-| Windows x64 | `-setup.exe`, portable `.zip` | Run setup.exe, or extract the entire ZIP and run `bin/OpenNOW.exe`. MSI installers are no longer published; if you installed OpenNOW from an `.msi`, run setup.exe once to replace it. |
+| Windows x64 | `.exe` | Run it. There is nothing to install or unpack; it keeps the app in `%LOCALAPPDATA%\OpenNOW App`. |
 | Linux x64 | `.AppImage` | Make the file executable, then launch it. |
 | macOS Apple Silicon, macOS 13+ | `.dmg` | Open the DMG and drag OpenNOW into Applications. |
 

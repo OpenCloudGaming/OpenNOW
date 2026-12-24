@@ -330,7 +330,7 @@ used to claim that this experimental path passed release acceptance.
 
 | Platform | Architecture | Window system | Required package |
 | --- | --- | --- | --- |
-| Windows 11 | x64 | Win32/DWM | Signed installer and signed portable ZIP |
+| Windows 11 | x64 | Win32/DWM | The single executable |
 | macOS | Apple Silicon | AppKit/Metal | Developer ID signed and notarized DMG/ZIP |
 | Linux | x64 | X11 | AppImage and DEB |
 | Linux | x64 | Wayland | AppImage and DEB |

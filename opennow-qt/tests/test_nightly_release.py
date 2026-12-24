@@ -21,12 +21,12 @@ class NightlyReleaseTest(unittest.TestCase):
         self.commit = "a" * 40
         self.packages = []
         for arch in ("x64", "arm64"):
-            for platform, extension in (("Linux", "AppImage"), ("Linux", "AppImage.zsync"), ("Linux", "deb"), ("Linux", "flatpak")):
+            for platform, extension in (("Linux", "AppImage"), ("Linux", "deb"), ("Linux", "flatpak")):
                 package = self.source / f"{platform}-{arch}" / f"OpenNOW-Qt-{self.version}-{platform}-{arch}.{extension}"
                 package.parent.mkdir(parents=True, exist_ok=True)
                 package.write_bytes(f"test fixture {platform} {arch}".encode())
                 self.packages.append(package)
-        for suffix in (".zip", "-setup.exe"):
+        for suffix in (".exe",):
             package = self.source / "Windows-x64" / f"OpenNOW-Qt-{self.version}-Windows-x64{suffix}"
             package.parent.mkdir(parents=True, exist_ok=True)
             package.write_bytes(f"test fixture Windows {suffix}".encode())
@@ -45,7 +45,7 @@ class NightlyReleaseTest(unittest.TestCase):
         self.assertEqual(metadata["sourceCommit"], self.commit)
         self.assertEqual(metadata["version"], self.version)
         self.assertEqual(metadata["updates"], "manual-download")
-        self.assertEqual(len(metadata["assets"]), 11)
+        self.assertEqual(len(metadata["assets"]), 8)
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith(".dmg")],
             [f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg"])
@@ -54,10 +54,10 @@ class NightlyReleaseTest(unittest.TestCase):
             [f"OpenNOW-Qt-{self.version}-Linux-arm64.flatpak",
              f"OpenNOW-Qt-{self.version}-Linux-x64.flatpak"])
         self.assertEqual(
-            [asset["name"] for asset in metadata["assets"] if asset["name"].endswith("-setup.exe")],
-            [f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe"])
+            [asset["name"] for asset in metadata["assets"] if asset["name"].endswith(".exe")],
+            [f"OpenNOW-Qt-{self.version}-Windows-x64.exe"])
         sums = (self.destination / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 12)
+        self.assertEqual(len(sums), 9)
         for line in sums:
             digest, name = line.split("  ")
             self.assertEqual(digest, hashlib.sha256((self.destination / name).read_bytes()).hexdigest())
@@ -65,10 +65,10 @@ class NightlyReleaseTest(unittest.TestCase):
     def test_signing_documentation_lists_every_nightly_package(self):
         documentation = (Path(__file__).resolve().parents[2] / "docs/update-signing.md").read_text()
         inventory = documentation.split("the public nightly inventory contains exactly these packages:", 1)[1]
-        inventory = inventory.split("Both AppImages", 1)[0]
+        inventory = inventory.split("These test packages", 1)[0]
         documented = set(re.findall(r"^- `(OpenNOW-Qt-[^`]+)`$", inventory, re.MULTILINE))
         expected = {name.replace(self.version, "<version>") for name in
-                    expected_packages(self.version, self.commit) if not name.endswith(".zsync")}
+                    expected_packages(self.version, self.commit)}
         self.assertEqual(documented, expected)
 
     def test_missing_architecture_is_rejected(self):

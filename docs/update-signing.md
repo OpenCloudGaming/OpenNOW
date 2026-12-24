@@ -28,8 +28,8 @@ manual upgrade from a build without this fork's key.
 
 ## Manifest format
 
-Each installable asset must have a sibling named
-`<exact-asset-name>.manifest.json`:
+Each installable asset has a manifest. The signing job writes it beside the package as
+`<exact-asset-name>.manifest.json`; publishing moves all of them into the release notes:
 
 ```json
 {
@@ -40,6 +40,14 @@ Each installable asset must have a sibling named
   "sha256": "64 lowercase hexadecimal characters",
   "signature": "base64 Ed25519 signature"
 }
+```
+
+In the release notes they are a JSON list in one comment, which the app reads and does not show:
+
+```text
+<!-- opennow-update-manifests
+[{"schemaVersion": 1, ...}, ...]
+-->
 ```
 
 The signature covers this exact UTF-8 payload, including the final newline:
@@ -78,8 +86,7 @@ A manual `qt-ci` run builds unsigned test packages and uploads them as workflow 
 retention). They carry versions such as `1.0.7-nightly.12.1` and are never published as a release.
 For version `<version>`, the public nightly inventory contains exactly these packages:
 
-- `OpenNOW-Qt-<version>-Windows-x64.zip`
-- `OpenNOW-Qt-<version>-Windows-x64-setup.exe`
+- `OpenNOW-Qt-<version>-Windows-x64.exe`
 - `OpenNOW-Qt-<version>-Linux-x64.AppImage`
 - `OpenNOW-Qt-<version>-Linux-x64.deb`
 - `OpenNOW-Qt-<version>-Linux-arm64.AppImage`
@@ -88,35 +95,31 @@ For version `<version>`, the public nightly inventory contains exactly these pac
 - `OpenNOW-Qt-<version>-Linux-arm64.flatpak`
 - `OpenNOW-Qt-<version>-Darwin-arm64.dmg`
 
-Both AppImages also have versioned `.AppImage.zsync` sidecars. These test packages have no
+These test packages have no
 update manifests, and `RELEASE-INFO.json` records `updates` as `manual-download`.
 `platformSigning` is `unsigned`, and the macOS validation ZIP is not included.
 
-The release uses `qt-release.yml` and `qt-release-candidate.yml` and signs five packages plus
-the AppImage sidecar: the two Windows packages, the Linux x64 AppImage, the macOS DMG, and
-`OpenNOW-Qt-<version>-Darwin-arm64.zip`. It uses optional Windows platform signing and
+The release uses `qt-release.yml` and `qt-release-candidate.yml` and signs three packages:
+the Windows executable, the Linux x64 AppImage, and the macOS DMG. It uses optional Windows platform signing and
 required macOS platform signing, isolated update signing, and a signed candidate inventory.
 See [Set up signed Qt releases](qt-release-signing-setup.md) for production credentials.
 The publish job assembles the release only from that run's inventory, with the exact tagged
 source SHA and the version from the tag. It verifies the production-key signatures before flattening
-and publishing the unchanged packages and manifests.
-A complete release has 14 files: six assets, six manifests, metadata
-and checksums. The macOS Developer ID identity and notarization are preserved; releases must
+and publishing the unchanged packages.
+A complete release has three files. The macOS Developer ID identity and notarization are preserved; releases must
 not replace these with ad-hoc packages because the update helper rejects a changed signing
-identity. Release notes use GitHub-generated changelogs. Installation guidance is in
+identity. Installation guidance is in
 [`qt-release.md`](qt-release.md).
-
-The inventory counts include AppImage sidecars as assets:
 
 | Inventory | Assets | Manifests | Other files | Total files |
 | --- | --- | --- | --- | --- |
-| Signed candidate | 6 | 6 | 4 | 16 |
-| Promoted stable | 6 | 6 | 2 | 14 |
+| Signed candidate | 3 | 3 | 4 | 10 |
+| Promoted stable | 3 | 0 | 0 | 3 |
 
-The promoted release includes `RELEASE-INFO.json` and `SHA256SUMS` as its other files. The nested candidate retains three platform
+The nested candidate retains three platform
 `SHA256SUMS` files, one each for Windows, macOS, and Linux, plus
-`RELEASE-CANDIDATE-INVENTORY.txt`. The candidate inventory covers all 15 other
-files; the final release checksum file covers 13 files.
+`RELEASE-CANDIDATE-INVENTORY.txt`. The candidate inventory covers all 9 other
+files.
 
 These counts follow the candidate workflow's inventory step and `promote_candidate.py`. Recheck the package list and generated inventories with
 fixture-only signing keys:
@@ -156,16 +159,14 @@ UpgradeCodes, shared by x64 and ARM64:
 
 The core treats an installation as MSI-registered only when a related product's registered
 root matches the running installation. It never updates such an installation in place and
-asks the user to replace it once with setup.exe. setup.exe
-(`opennow-qt/packaging/windows/setup.iss`) checks the same codes and offers to uninstall the
-registered product before it installs into `%LOCALAPPDATA%\OpenNOW`. Portable ZIPs and
-setup.exe do not create an MSI product registration. A product registered elsewhere does not
-make a portable copy an MSI installation.
+asks the user to uninstall it and download OpenNOW again. The single executable does not create an
+MSI product registration.
 
 The Windows update helper builds separately in `update-helper-rust-target` with
 `RUSTFLAGS=-C target-feature=+crt-static` and an explicit Rust target. That invocation
 clears inherited encoded Rust flags without changing core or streamer builds. The
-helper is deployed as the usual sibling `opennow-update-helper.exe`. Final Windows
+helper is deployed as the usual sibling `opennow-update-helper.exe`; the launcher at the front of the
+single executable is built the same way. Final Windows
 ZIP validation rejects helper imports outside an explicit Windows system-DLL
 list, so Qt libraries and a separately installed Visual C++ runtime cannot mask a
 dependency that would break the helper when it runs outside the installation.

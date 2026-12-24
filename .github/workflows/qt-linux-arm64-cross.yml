@@ -9,9 +9,6 @@ on:
       update_public_key:
         type: string
         default: ""
-      channel:
-        type: string
-        default: nightly
 
 permissions:
   contents: read
@@ -162,13 +159,11 @@ jobs:
         uses: ./.github/actions/linux-package
         with:
           arch: aarch64
-          channel: ${{ inputs.channel }}
       - uses: actions/upload-artifact@v4
         with:
           name: linux-arm64-cross-measurement-packages
           path: |
             build/qt-packages/*.AppImage
-            build/qt-packages/*.AppImage.zsync
             build/qt-packages/*.deb
           compression-level: 0
           retention-days: 7

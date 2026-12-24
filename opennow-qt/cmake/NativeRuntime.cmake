@@ -179,6 +179,9 @@ set(OPENNOW_UPDATE_HELPER_TARGET_DIR "${OPENNOW_CORE_TARGET_DIR}")
 set(OPENNOW_UPDATE_HELPER_ARTIFACT_ROOT "${OPENNOW_CORE_ARTIFACT_ROOT}")
 set(OPENNOW_UPDATE_HELPER_TARGET_ARGS ${OPENNOW_RUST_TARGET_ARGS})
 set(OPENNOW_UPDATE_HELPER_ENV)
+set(OPENNOW_LAUNCHER_ARGS)
+set(OPENNOW_LAUNCHER_COPY)
+set(OPENNOW_LAUNCHER_RESOURCE)
 if(WIN32)
     set(OPENNOW_UPDATE_HELPER_TARGET_DIR "${CMAKE_BINARY_DIR}/update-helper-rust-target")
     set(OPENNOW_UPDATE_HELPER_ARTIFACT_ROOT
@@ -186,6 +189,22 @@ if(WIN32)
     set(OPENNOW_UPDATE_HELPER_TARGET_ARGS --target "${OPENNOW_RUST_EFFECTIVE_TARGET}")
     set(OPENNOW_UPDATE_HELPER_ENV --unset=CARGO_ENCODED_RUSTFLAGS
         "RUSTFLAGS=-C target-feature=+crt-static")
+    # The launcher is the front of the single Windows executable, not part of the application ZIP.
+    set(OPENNOW_LAUNCHER_ARGS --bin opennow-launcher)
+    set(OPENNOW_LAUNCHER_COPY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${OPENNOW_UPDATE_HELPER_ARTIFACT_ROOT}/${OPENNOW_CORE_PROFILE}/opennow-launcher.exe"
+        "${CMAKE_BINARY_DIR}/opennow-launcher.exe")
+    if(MSVC)
+        set(OPENNOW_LAUNCHER_RESOURCE "${CMAKE_CURRENT_BINARY_DIR}/opennow-launcher.res")
+        add_custom_command(OUTPUT "${OPENNOW_LAUNCHER_RESOURCE}"
+            COMMAND "${CMAKE_RC_COMPILER}" /nologo /fo "${OPENNOW_LAUNCHER_RESOURCE}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/OpenNOW.rc"
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/OpenNOW.rc"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/icons/OpenNOW.ico"
+            VERBATIM)
+        list(APPEND OPENNOW_UPDATE_HELPER_ENV
+            "OPENNOW_LAUNCHER_RESOURCE=${OPENNOW_LAUNCHER_RESOURCE}")
+    endif()
 endif()
 add_custom_target(opennow-update-helper-build ALL
     COMMAND "${CMAKE_COMMAND}" -E env ${OPENNOW_UPDATE_HELPER_ENV}
@@ -194,12 +213,14 @@ add_custom_target(opennow-update-helper-build ALL
             "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
             --target-dir "${OPENNOW_UPDATE_HELPER_TARGET_DIR}"
-            --bin opennow-update-helper
+            --bin opennow-update-helper ${OPENNOW_LAUNCHER_ARGS}
             ${OPENNOW_UPDATE_HELPER_TARGET_ARGS}
             $<$<CONFIG:Release>:--release>
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${OPENNOW_UPDATE_HELPER_ARTIFACT_ROOT}/${OPENNOW_CORE_PROFILE}/opennow-update-helper${OPENNOW_CORE_SUFFIX}"
             "$<TARGET_FILE_DIR:opennow-qt>/opennow-update-helper${OPENNOW_CORE_SUFFIX}"
+    ${OPENNOW_LAUNCHER_COPY}
+    DEPENDS ${OPENNOW_LAUNCHER_RESOURCE}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core"
     COMMAND_EXPAND_LISTS
     VERBATIM

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/volturine/OpenNOW/releases";
 const RELEASES_PAGE: &str = "https://github.com/volturine/OpenNOW/releases";
+const MANIFESTS_START: &str = "<!-- opennow-update-manifests";
 const RELEASE_ASSET_PREFIX: &str = "https://github.com/volturine/OpenNOW/releases/download/";
 const MAXIMUM_RELEASE_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -24,7 +25,7 @@ const MAXIMUM_RELEASE_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 struct AvailableUpdate {
     version: String,
     asset: Asset,
-    manifest_url: String,
+    manifest: UpdateManifest,
 }
 
 #[derive(Clone)]
@@ -92,40 +93,37 @@ impl UpdaterService {
         let staging_dir = data_dir.join("updates");
         fs::create_dir_all(&staging_dir)
             .map_err(|error| format!("Could not create the update staging directory: {error}"))?;
-        let (transaction, status, message) = if let Some(message) =
-            update_apply::external_update_message()
-        {
-            (None, "unsupported", message.to_owned())
-        } else {
-            match update_apply::windows_installer_replacement_message() {
-                Ok(Some(message)) => (None, "not-available", message.to_owned()),
-                Err(error) => (
-                    None,
-                    "failed",
-                    format!(
-                        "Could not determine whether Windows Installer owns this installation: {error}"
+        let (transaction, status, message) =
+            if let Some(message) = update_apply::external_update_message() {
+                (None, "unsupported", message.to_owned())
+            } else {
+                match update_apply::manual_replacement_message() {
+                    Ok(Some(message)) => (None, "not-available", message.to_owned()),
+                    Err(error) => (
+                        None,
+                        "failed",
+                        format!("Could not determine how this installation is updated: {error}"),
                     ),
-                ),
-                Ok(None) => match read_prepared_update(&staging_dir) {
-                    Ok(transaction) => (
-                        transaction,
-                        "idle",
-                        "Ready to check GitHub Releases".to_owned(),
-                    ),
-                    Err(error) => {
-                        // A corrupt transaction must not block every future launch. Report it
-                        // once for this session, then drop the unreadable persistence so the
-                        // next startup begins clean. Diagnostics remain in the message.
-                        let _ = fs::remove_file(staging_dir.join("active-apply.json"));
-                        (
-                            None,
-                            "failed",
-                            format!("Could not recover update status: {error}"),
-                        )
-                    }
-                },
-            }
-        };
+                    Ok(None) => match read_prepared_update(&staging_dir) {
+                        Ok(transaction) => (
+                            transaction,
+                            "idle",
+                            "Ready to check GitHub Releases".to_owned(),
+                        ),
+                        Err(error) => {
+                            // A corrupt transaction must not block every future launch. Report it
+                            // once for this session, then drop the unreadable persistence so the
+                            // next startup begins clean. Diagnostics remain in the message.
+                            let _ = fs::remove_file(staging_dir.join("active-apply.json"));
+                            (
+                                None,
+                                "failed",
+                                format!("Could not recover update status: {error}"),
+                            )
+                        }
+                    },
+                }
+            };
         Ok(Self {
             client,
             staging_dir,
@@ -167,7 +165,7 @@ impl UpdaterService {
     }
 
     pub fn request_failed(&self, message: &str) {
-        if update_apply::windows_installer_replacement_message()
+        if update_apply::manual_replacement_message()
             .ok()
             .flatten()
             .is_some()
@@ -194,7 +192,7 @@ impl UpdaterService {
         if update_apply::external_update_message().is_some() {
             return Ok(self.state());
         }
-        if let Some(message) = update_apply::windows_installer_replacement_message()? {
+        if let Some(message) = update_apply::manual_replacement_message()? {
             let mut state = self.state.lock().expect("updater state poisoned");
             state.status = "not-available";
             state.available = None;
@@ -240,23 +238,21 @@ impl UpdaterService {
         if let Some(release) = release {
             let version = release.tag_name.trim_start_matches('v').to_owned();
             let compatible = compatible_asset(&release.assets).cloned();
-            let manifest_url = compatible
+            let manifest = compatible
                 .as_ref()
-                .and_then(|asset| manifest_asset(release, asset))
-                .map(|manifest| manifest.browser_download_url.clone());
+                .and_then(|asset| release_manifest(release, asset));
             state.status = "available";
             state.available_version = Some(version.clone());
             state.release_url = trusted_release_url(&release.html_url)
                 .then(|| release.html_url.clone())
                 .or_else(|| Some(RELEASES_PAGE.to_owned()));
-            state.available =
-                compatible
-                    .zip(manifest_url)
-                    .map(|(asset, manifest_url)| AvailableUpdate {
-                        version: version.clone(),
-                        asset,
-                        manifest_url,
-                    });
+            state.available = compatible
+                .zip(manifest)
+                .map(|(asset, manifest)| AvailableUpdate {
+                    version: version.clone(),
+                    asset,
+                    manifest,
+                });
             state.message = if state.available.is_none() {
                 format!(
                     "OpenNOW {version} is available; this release has no signed Qt update package for this platform."
@@ -464,7 +460,7 @@ impl UpdaterService {
         if let Some(message) = update_apply::external_update_message() {
             return Err(message.to_owned());
         }
-        if let Some(message) = update_apply::windows_installer_replacement_message()? {
+        if let Some(message) = update_apply::manual_replacement_message()? {
             return Err(message.to_owned());
         }
         let operation = self
@@ -486,18 +482,9 @@ impl UpdaterService {
         progress: &mut dyn FnMut(u64),
     ) -> Result<DownloadedUpdate, String> {
         let key = embedded_update_key()?;
-        let manifest_response = self
-            .client
-            .get(&available.manifest_url)
-            .header(USER_AGENT, "OpenNOW-Qt/0.5")
-            .send()
-            .map_err(|_| "Could not download signed update metadata".to_owned())?;
-        ensure_asset_response(&manifest_response, MAXIMUM_MANIFEST_BYTES)?;
-        let manifest_bytes = read_bounded(manifest_response, MAXIMUM_MANIFEST_BYTES)?;
-        let manifest = serde_json::from_slice::<UpdateManifest>(&manifest_bytes)
-            .map_err(|_| "Signed update metadata is invalid JSON".to_owned())?;
-        verify_manifest(&manifest, &key)?;
-        if !manifest_matches_release(&manifest, available) {
+        let manifest = &available.manifest;
+        verify_manifest(manifest, &key)?;
+        if !manifest_matches_release(manifest, available) {
             return Err(
                 "Signed update metadata does not match the selected release asset".to_owned(),
             );
@@ -516,7 +503,7 @@ impl UpdaterService {
         let final_path = self.staging_dir.join(&manifest.asset);
         let partial_path = self.staging_dir.join(format!(".{}.part", manifest.asset));
         let _ = fs::remove_file(&partial_path);
-        let result = write_verified_asset(response, &partial_path, &manifest, progress);
+        let result = write_verified_asset(response, &partial_path, manifest, progress);
         if let Err(error) = result {
             let _ = fs::remove_file(&partial_path);
             return Err(error);
@@ -530,12 +517,12 @@ impl UpdaterService {
         fs::write(
             self.staging_dir
                 .join(format!("{}.manifest.json", manifest.asset)),
-            manifest_bytes,
+            serde_json::to_vec(manifest).map_err(|error| error.to_string())?,
         )
         .map_err(|error| format!("Could not preserve signed update metadata: {error}"))?;
         Ok(DownloadedUpdate {
             version: available.version.clone(),
-            asset_name: manifest.asset,
+            asset_name: manifest.asset.clone(),
             path: final_path,
             size: manifest.size,
             sha256: manifest.sha256.to_ascii_lowercase(),
@@ -807,22 +794,31 @@ fn select_installable_release<'a>(
         })
         .filter(|(release, _)| {
             compatible_asset(&release.assets)
-                .and_then(|asset| manifest_asset(release, asset))
+                .and_then(|asset| release_manifest(release, asset))
                 .is_some()
         })
         .max_by(|(_, left), (_, right)| left.cmp_precedence(right))
         .map(|(release, _)| release)
 }
 
-fn manifest_asset<'a>(release: &'a Release, asset: &Asset) -> Option<&'a Asset> {
-    let expected_name = format!("{}.manifest.json", asset.name);
-    let expected_url = format!("{}.manifest.json", asset.browser_download_url);
-    release.assets.iter().find(|manifest| {
-        manifest.name == expected_name
-            && manifest.browser_download_url == expected_url
-            && manifest.size > 0
-            && manifest.size <= MAXIMUM_MANIFEST_BYTES
-    })
+/// Splits release notes into the text to show and the signed update metadata, which the release
+/// workflow puts in a comment at their end; see docs/update-signing.md.
+fn split_notes(body: &str) -> (String, Vec<UpdateManifest>) {
+    let Some((before, rest)) = body.split_once(MANIFESTS_START) else {
+        return (body.to_owned(), Vec::new());
+    };
+    let (manifests, after) = rest.split_once("-->").unwrap_or((rest, ""));
+    (
+        format!("{before}{after}"),
+        serde_json::from_str(manifests).unwrap_or_default(),
+    )
+}
+
+fn release_manifest(release: &Release, asset: &Asset) -> Option<UpdateManifest> {
+    split_notes(release.body.as_deref()?)
+        .1
+        .into_iter()
+        .find(|manifest| manifest.asset == asset.name)
 }
 
 fn update_highlights(state: &mut State, release: Option<&Release>) {
@@ -840,9 +836,8 @@ fn update_highlights(state: &mut State, release: Option<&Release>) {
         Some(release) => release
             .body
             .as_deref()
-            .map(str::trim)
+            .map(|body| bounded(split_notes(body).0.trim(), 20_000))
             .filter(|body| !body.is_empty())
-            .map(|body| bounded(body, 20_000))
             .unwrap_or_else(|| "No release notes were published for this release.".to_owned()),
         None => "No published releases were found for this update channel.".to_owned(),
     });
@@ -1587,6 +1582,22 @@ mod tests {
         }
     }
 
+    fn manifest(version: &str, asset: &str) -> UpdateManifest {
+        UpdateManifest {
+            schema_version: 1,
+            version: version.trim_start_matches('v').to_owned(),
+            asset: asset.to_owned(),
+            size: 128,
+            sha256: "ab".repeat(32),
+            signature: String::new(),
+        }
+    }
+
+    fn notes_with(manifest: &UpdateManifest) -> String {
+        let manifests = serde_json::to_string(&[manifest]).unwrap();
+        format!("# Changes\r\n\r\n{MANIFESTS_START}\r\n{manifests}\r\n-->\r\n")
+    }
+
     #[cfg(target_os = "linux")]
     fn linux_update(version: &str, prerelease: bool) -> Release {
         let mut release = release(version, prerelease);
@@ -1600,14 +1611,12 @@ mod tests {
             "OpenNOW-Qt-{}-Linux-{architecture}.{extension}",
             version.trim_start_matches('v')
         );
-        release.assets = [name.clone(), format!("{name}.manifest.json")]
-            .into_iter()
-            .map(|name| Asset {
-                browser_download_url: format!("{RELEASE_ASSET_PREFIX}{version}/{name}"),
-                name,
-                size: 128,
-            })
-            .collect();
+        release.body = Some(notes_with(&manifest(version, &name)));
+        release.assets = vec![Asset {
+            browser_download_url: format!("{RELEASE_ASSET_PREFIX}{version}/{name}"),
+            name,
+            size: 128,
+        }];
         release
     }
 
@@ -1615,7 +1624,7 @@ mod tests {
     #[test]
     fn incomplete_releases_do_not_hide_a_compatible_signed_update() {
         let mut releases = vec![linux_update("v1.1.0", false), linux_update("v1.2.0", false)];
-        releases[1].assets.pop();
+        releases[1].body = Some("# Changes".to_owned());
         assert_eq!(
             select_installable_release(&releases, "stable", &Version::new(1, 0, 0))
                 .unwrap()
@@ -1645,20 +1654,30 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn manifests_must_belong_to_the_selected_release_and_be_bounded() {
-        let mut release = linux_update("v1.1.0", false);
-        assert!(manifest_asset(&release, &release.assets[0]).is_some());
-        for size in [0, MAXIMUM_MANIFEST_BYTES + 1] {
-            release.assets[1].size = size;
-            assert!(manifest_asset(&release, &release.assets[0]).is_none());
+    fn signed_metadata_is_read_from_the_release_notes_and_hidden_from_players() {
+        let mut release = release("v1.1.0", false);
+        let asset = Asset {
+            name: "OpenNOW-Qt-1.1.0-Windows-x64.exe".to_owned(),
+            browser_download_url: String::new(),
+            size: 128,
+        };
+        assert!(release_manifest(&release, &asset).is_none());
+        release.body = Some(notes_with(&manifest("v1.1.0", &asset.name)));
+        assert_eq!(
+            release_manifest(&release, &asset).unwrap().asset,
+            asset.name
+        );
+        let mut state = notes_state();
+        update_highlights(&mut state, Some(&release));
+        assert_eq!(state.notes.as_deref(), Some("# Changes"));
+
+        release.body = Some(notes_with(&manifest("v1.1.0", "OpenNOW-Qt-other.exe")));
+        assert!(release_manifest(&release, &asset).is_none());
+        for damaged in ["{", "[{}]", "[] --> text"] {
+            release.body = Some(format!("Text {MANIFESTS_START}{damaged}"));
+            assert!(release_manifest(&release, &asset).is_none());
         }
-        release.assets[1].size = 128;
-        release.assets[1].browser_download_url = release.assets[1]
-            .browser_download_url
-            .replace("/v1.1.0/", "/v1.0.0/");
-        assert!(manifest_asset(&release, &release.assets[0]).is_none());
     }
 
     #[test]
@@ -1842,7 +1861,7 @@ mod tests {
                 browser_download_url: String::new(),
                 size: 123,
             },
-            manifest_url: String::new(),
+            manifest: manifest("1.0.0", "OpenNOW-Qt-test.zip"),
         };
         let mut manifest = UpdateManifest {
             schema_version: 1,
@@ -1920,7 +1939,7 @@ mod tests {
                 browser_download_url: String::new(),
                 size: 123,
             },
-            manifest_url: String::new(),
+            manifest: manifest("1.0.0", "OpenNOW-Qt-test.zip"),
         });
         updater.state.lock().unwrap().status = "available";
         assert_eq!(updater.state()["canDownload"], false);
@@ -2031,28 +2050,17 @@ mod tests {
         for (architecture, other) in [("x64", "arm64"), ("arm64", "x64")] {
             let name = format!("OpenNOW-Qt-1.0.0-Darwin-{architecture}.dmg");
             let mut release = release("v1.0.0", false);
-            release.assets = [name.clone(), format!("{name}.manifest.json")]
-                .into_iter()
-                .map(|name| Asset {
-                    browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
-                    name,
-                    size: 123,
-                })
-                .collect();
+            release.assets = vec![Asset {
+                browser_download_url: format!("{RELEASE_ASSET_PREFIX}v1.0.0/{name}"),
+                name: name.clone(),
+                size: 128,
+            }];
             let available = AvailableUpdate {
                 version: "1.0.0".to_owned(),
                 asset: release.assets[0].clone(),
-                manifest_url: release.assets[1].browser_download_url.clone(),
+                manifest: manifest("1.0.0", &name),
             };
-            assert!(manifest_asset(&release, &available.asset).is_some());
-            let mut manifest = UpdateManifest {
-                schema_version: 1,
-                version: available.version.clone(),
-                asset: name,
-                size: available.asset.size,
-                sha256: "ab".repeat(32),
-                signature: String::new(),
-            };
+            let mut manifest = available.manifest.clone();
             manifest.signature = BASE64.encode(
                 signing
                     .sign(signature_payload(&manifest).as_bytes())
@@ -2063,10 +2071,6 @@ mod tests {
             manifest.asset = format!("OpenNOW-Qt-1.0.0-Darwin-{other}.dmg");
             assert!(verify_manifest(&manifest, &signing.verifying_key()).is_err());
             assert!(!manifest_matches_release(&manifest, &available));
-            release.assets[1].name = format!("{}.manifest.json", manifest.asset);
-            release.assets[1].browser_download_url =
-                format!("{RELEASE_ASSET_PREFIX}v1.0.0/{}", release.assets[1].name);
-            assert!(manifest_asset(&release, &available.asset).is_none());
         }
     }
 

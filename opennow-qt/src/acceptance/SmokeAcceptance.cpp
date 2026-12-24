@@ -309,7 +309,7 @@ void presentUpdateSurface(QQmlApplicationEngine &engine, QQuickWindow *window, c
     auto *store = engine.singletonInstance<QObject *>(u"OpenNOW"_s, u"ShellStore"_s);
     if (!store)
         return;
-    const auto replacement = u"This OpenNOW installation is registered with Windows Installer. Replace it once with setup.exe. In-app updates do not run Windows Installer."_s;
+    const auto replacement = u"This OpenNOW installation is registered with Windows Installer. Uninstall it and download OpenNOW again. In-app updates do not run Windows Installer."_s;
     QVariantMap state{{u"currentVersion"_s, QGuiApplication::applicationVersion()},
                       {u"canCheck"_s, false}};
     const auto release = u"https://github.com/volturine/OpenNOW/releases/tag/v1.2.3"_s;

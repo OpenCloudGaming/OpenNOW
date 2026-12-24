@@ -110,31 +110,11 @@ include(CPack)
     Assert-OpenNowSignedPackage -Root "$root/unpacked" -SignedRoot $deployment
     Assert-OpenNowPackagePayload -Root "$root/unpacked" -DeploymentRoot $deployment
 
-    $wrappedRoot = (Get-ChildItem "$root/unpacked" -Directory).FullName
-    if ((Resolve-OpenNowSetupPayload -Root "$root/unpacked") -ne $wrappedRoot) {
-        throw "Setup did not resolve the CPack ZIP wrapper directory"
+    New-OpenNowExecutable -Launcher "$deployment/opennow-update-helper.exe" -Zip $zip.FullName -OutputFile "$root/single.exe"
+    $expected = [IO.File]::ReadAllBytes("$deployment/opennow-update-helper.exe") + [IO.File]::ReadAllBytes($zip.FullName)
+    if (Compare-Object $expected ([IO.File]::ReadAllBytes("$root/single.exe")) -SyncWindow 0) {
+        throw "The single executable is not the launcher followed by the ZIP"
     }
-    if ((Resolve-OpenNowSetupPayload -Root "$root/installed") -ne (Get-Item "$root/installed").FullName) {
-        throw "Setup rejected the direct installed payload"
-    }
-    foreach ($name in @("OpenNOW.exe", "opennow-core.exe", "opennow-update-helper.exe")) {
-        Remove-Item "$wrappedRoot/bin/$name"
-        Assert-Fails { Resolve-OpenNowSetupPayload -Root "$root/unpacked" } "found 0"
-        Copy-Item "$deployment/$name" "$wrappedRoot/bin"
-    }
-    Copy-Item $wrappedRoot "$root/unpacked/duplicate" -Recurse
-    Assert-Fails { Resolve-OpenNowSetupPayload -Root "$root/unpacked" } "found 2"
-    Remove-Item "$root/unpacked/duplicate" -Recurse -Force
-    Copy-Item $wrappedRoot "$root/unpacked/.hidden-duplicate" -Recurse
-    Assert-Fails { Resolve-OpenNowSetupPayload -Root "$root/unpacked" } "found 2"
-    Remove-Item "$root/unpacked/.hidden-duplicate" -Recurse -Force
-    Copy-Item "$wrappedRoot/bin" "$root/unpacked/bin" -Recurse
-    Assert-Fails { Resolve-OpenNowSetupPayload -Root "$root/unpacked" } "found 2"
-    Remove-Item "$root/unpacked/bin" -Recurse -Force
-    New-Item -ItemType Directory "$root/deep/outer" | Out-Null
-    Copy-Item $wrappedRoot "$root/deep/outer/payload" -Recurse
-    Assert-Fails { Resolve-OpenNowSetupPayload -Root "$root/deep" } "found 0"
-    Assert-Fails { Resolve-OpenNowSetupPayload -Root "$deployment/OpenNOW.exe" } "regular directory"
 
     $workflow = Get-Content "$PSScriptRoot/../../.github/workflows/qt-release-candidate.yml" -Raw
     function Get-CandidateStep {
@@ -145,7 +125,7 @@ include(CPack)
         [scriptblock]::Create(($body -replace '(?m)^          ', ''))
     }
     $workflow = $workflow.Replace("`r`n", "`n")
-    $verifyPackages = Get-CandidateStep "Verify portable ZIP payload"
+    $verifyPackages = Get-CandidateStep "Verify application ZIP payload"
     $signBinaries = Get-CandidateStep "Authenticode-sign application binaries"
     New-Item -ItemType Directory "$root/opennow-qt/packaging", "$root/build/release-artifacts", "$root/build/opennow-qt-release/Release" | Out-Null
     Copy-Item "$PSScriptRoot/../packaging/windows-release.ps1", "$PSScriptRoot/../packaging/windows-release-binaries.txt" "$root/opennow-qt/packaging"

@@ -1,5 +1,6 @@
 mod archive;
 mod bundle;
+pub mod launcher;
 mod managed;
 mod process;
 mod recovery;
@@ -36,6 +37,7 @@ impl Drop for TransactionLock {
 pub enum InstallKind {
     AppImage,
     WindowsPortable,
+    WindowsExecutable,
     MacBundle,
     WindowsMsi,
     DebianPackage,
@@ -125,9 +127,10 @@ struct Acknowledgement {
     application: ProcessIdentity,
 }
 
-pub const WINDOWS_INSTALLER_REPLACEMENT_MESSAGE: &str = "This OpenNOW installation is registered with Windows Installer. Replace it once with setup.exe. In-app updates do not run Windows Installer.";
+pub const WINDOWS_INSTALLER_REPLACEMENT_MESSAGE: &str = "This OpenNOW installation is registered with Windows Installer. Uninstall it and download OpenNOW again. In-app updates do not run Windows Installer.";
 
-pub fn windows_installer_replacement_message() -> Result<Option<&'static str>, String> {
+/// Why the user has to download OpenNOW by hand instead of updating in the app, if they do.
+pub fn manual_replacement_message() -> Result<Option<&'static str>, String> {
     #[cfg(windows)]
     {
         let Some(executable) = std::env::var_os("OPENNOW_APP_EXECUTABLE") else {
@@ -136,6 +139,9 @@ pub fn windows_installer_replacement_message() -> Result<Option<&'static str>, S
         let Ok(executable) = canonical_file(Path::new(&executable)) else {
             return Ok(None);
         };
+        if launcher::is_missing(&executable) {
+            return Ok(Some(launcher::MISSING_MESSAGE));
+        }
         let Ok(root) = installation_target(InstallKind::WindowsMsi, &executable) else {
             return Ok(None);
         };
@@ -200,6 +206,7 @@ pub fn detect_install_kind(application: &Path, package: &Path) -> Result<Install
         "appimage" if cfg!(target_os = "linux") => Ok(InstallKind::AppImage),
         "deb" if cfg!(target_os = "linux") => Ok(InstallKind::DebianPackage),
         "msi" if cfg!(windows) => Ok(InstallKind::WindowsMsi),
+        "exe" if cfg!(windows) => Ok(InstallKind::WindowsExecutable),
         "zip" if cfg!(windows) => Ok(InstallKind::WindowsPortable),
         "zip" | "dmg"
             if cfg!(target_os = "macos")
@@ -236,6 +243,9 @@ pub fn compatible_package_extension() -> Result<&'static str, String> {
         let executable = std::env::var_os("OPENNOW_APP_EXECUTABLE")
             .ok_or("Missing trusted application executable")?;
         let executable = canonical_file(Path::new(&executable))?;
+        if launcher::launcher_of(&executable).is_some() {
+            return Ok("exe");
+        }
         let root = installation_target(InstallKind::WindowsMsi, &executable)?;
         windows_update_package_extension(managed::windows_managed(&root)?)
     }
@@ -870,7 +880,10 @@ fn restart_previous(plan: &Plan) -> Result<Child, String> {
 }
 
 fn restart_executable(plan: &Plan) -> &Path {
-    if plan.kind == InstallKind::AppImage {
+    if matches!(
+        plan.kind,
+        InstallKind::AppImage | InstallKind::WindowsExecutable
+    ) {
         &plan.target
     } else {
         &plan.application_executable
@@ -1000,6 +1013,11 @@ fn prepare_payload(plan: &Plan, destination: &Path) -> Result<PathBuf, String> {
             validate_executable_architecture(&plan.package, plan.kind)?;
             copy_synced(&plan.package, destination)?;
             make_executable(destination)?;
+            Ok(destination.to_path_buf())
+        }
+        InstallKind::WindowsExecutable => {
+            launcher::validate(&plan.package)?;
+            copy_synced(&plan.package, destination)?;
             Ok(destination.to_path_buf())
         }
         InstallKind::WindowsPortable | InstallKind::MacBundle => {
@@ -1220,6 +1238,10 @@ fn installation_target(kind: InstallKind, executable: &Path) -> Result<PathBuf, 
                 .unwrap_or_else(|| executable.to_path_buf());
             canonical_file(&image)
         }
+        InstallKind::WindowsExecutable => canonical_file(
+            &launcher::launcher_of(executable)
+                .ok_or("Application was not started by the single OpenNOW executable")?,
+        ),
         InstallKind::MacBundle => {
             if parent.file_name().is_none_or(|name| name != "MacOS")
                 || parent

@@ -52,10 +52,6 @@ class ApplicationIconTests(unittest.TestCase):
                 with Image.open(ICONS / f"opennow-{size[0]}.png") as expected:
                     self.assertEqual(image.tobytes(), expected.tobytes())
 
-    def test_windows_installer_uses_the_application_icon(self):
-        installer = (QT_ROOT / "packaging/windows/setup.iss").read_text()
-        self.assertIn("SetupIconFile=..\\icons\\OpenNOW.ico", installer)
-
     def test_macos_icon_contains_standard_and_retina_images(self):
         with Image.open(ICONS / "OpenNOW.icns") as icon:
             sizes = icon.info["sizes"]

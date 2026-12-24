@@ -146,7 +146,7 @@ environment. No separate supporter-build workflow is needed.
 After a successful run, download
 `opennow-qt-<version>-complete-unsigned` from the run's **Artifacts** section.
 Versions use `<project-version>-nightly.<run-number>.<attempt>`. The complete archive contains
-the Windows x64 setup.exe installer and portable ZIP, Linux x64/ARM64 AppImages and DEBs, the Apple Silicon macOS DMG, `SHA256SUMS`,
+the single Windows x64 executable, Linux x64/ARM64 AppImages and DEBs, the Apple Silicon macOS DMG, `SHA256SUMS`,
 and source-commit metadata. The macOS validation ZIP is a separate artifact.
 Artifacts expire after 14 days.
 
@@ -315,8 +315,8 @@ stack, then checks both a relocated ZIP and an app copied from the mounted DMG w
 dependencies hidden. The DMG is part of the complete test-package artifact; the ZIP
 remains a separate CI validation artifact. These applications have no Developer ID signature or
 notarization and require manual updates. Releases are Developer ID-signed and notarized; see
-[`qt-release.md`](../docs/qt-release.md) for installation warnings and the Windows
-setup.exe/portable ZIP contract. Offscreen tests cover shell and FFI
+[`qt-release.md`](../docs/qt-release.md) for installation warnings and the
+single Windows executable. Offscreen tests cover shell and FFI
 contracts; real VideoToolbox/Metal presentation, audio, input capture, and login
 still require macOS hardware and a GFN account.
 

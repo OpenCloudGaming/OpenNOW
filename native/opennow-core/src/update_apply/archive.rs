@@ -11,17 +11,29 @@ pub(super) fn extract_zip(
     destination: &Path,
     allow_links: bool,
 ) -> Result<(), String> {
+    let archive = zip::ZipArchive::new(File::open(package).map_err(|error| error.to_string())?)
+        .map_err(|error| format!("Invalid update ZIP: {error}"))?;
+    extract_archive(archive, destination, allow_links)
+}
+
+pub(super) fn extract_archive(
+    archive: zip::ZipArchive<File>,
+    destination: &Path,
+    allow_links: bool,
+) -> Result<(), String> {
     fs::create_dir(destination).map_err(|error| error.to_string())?;
-    let result = extract(package, destination, allow_links);
+    let result = extract(archive, destination, allow_links);
     if result.is_err() {
         let _ = fs::remove_dir_all(destination);
     }
     result
 }
 
-fn extract(package: &Path, destination: &Path, allow_links: bool) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(File::open(package).map_err(|error| error.to_string())?)
-        .map_err(|error| format!("Invalid update ZIP: {error}"))?;
+fn extract(
+    mut archive: zip::ZipArchive<File>,
+    destination: &Path,
+    allow_links: bool,
+) -> Result<(), String> {
     if archive.len() > MAX_ENTRIES {
         return Err("Update archive has too many entries".to_owned());
     }

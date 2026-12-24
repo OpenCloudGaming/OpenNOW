@@ -76,11 +76,11 @@ actionlint -color=false .github/workflows/qt-ci.yml .github/workflows/qt-checks.
 
 The signing tests generate ephemeral test-only keys, exercise the update-key preflight and the
 manifest verification used at publish time, and the promotion tests run the production
-inventory with sixteen fixture assets. Both reject mismatched keys, incomplete inventories, changed
+inventory with fixture packages. Both reject mismatched keys, incomplete inventories, changed
 packages, changed manifests, and invalid public inputs. No production seed is needed.
 
 The platform-check action also runs `opennow-qt/tests/run_update_helper_integration.py`
 with `python` on Windows x64 and `python3` on Linux x64 and macOS ARM64. That driver
 builds the helper and candidate fixtures in a temporary Cargo target directory and
-runs all four signed-helper integration tests with an ephemeral key. It runs only
+runs the signed-helper integration tests with an ephemeral key. It runs only
 on platform test workers, never on the protected release signer.

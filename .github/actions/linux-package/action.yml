@@ -4,9 +4,6 @@ inputs:
   arch:
     description: Target architecture, x86_64 or aarch64
     required: true
-  channel:
-    description: Update channel
-    required: true
   deb:
     description: Also build the bundled DEB, true or false
     default: "true"
@@ -23,8 +20,6 @@ runs:
         LINUXDEPLOY_SHA256: ${{ inputs.arch == 'aarch64' && '620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff' || 'c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d' }}
         QT_PLUGIN_SHA256: ${{ inputs.arch == 'aarch64' && 'bf1c24aff6d749b5cf423afad6f15abd4440f81dec1aab95706b25f6667cdcf1' || '15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724' }}
         APPIMAGE_RUNTIME_SHA256: ${{ inputs.arch == 'aarch64' && '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444' || '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d' }}
-        BUILD_CHANNEL: ${{ inputs.channel }}
-        PACKAGE_ARCH: ${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
       run: |
         export LD_LIBRARY_PATH="$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         mkdir -p build/qt-packages
@@ -53,9 +48,6 @@ runs:
           install -Dm644 "/usr/share/doc/${library}2/copyright" \
             "build/AppDir/usr/share/doc/${library}2/copyright"
         done
-        export LDAI_UPDATE_INFORMATION
-        LDAI_UPDATE_INFORMATION=$(python3 opennow-qt/packaging/appimage_updates.py information \
-          --channel "$BUILD_CHANNEL" --arch "$PACKAGE_ARCH")
         qt_plugins=$("$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS)
         platform_plugins_file="$RUNNER_TEMP/opennow-platform-plugins.txt"
         cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLATFORM_PLUGINS_FILE=$platform_plugins_file" \
@@ -82,10 +74,7 @@ runs:
           -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
         LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
           python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib --appdir build/AppDir
-        python3 opennow-qt/packaging/appimage_updates.py verify \
-          --channel "$BUILD_CHANNEL" --arch "$PACKAGE_ARCH" \
-          --appimage "OpenNOW-Qt-${OPENNOW_BUILD_VERSION}-Linux-${PACKAGE_ARCH}.AppImage"
-        mv OpenNOW-Qt-*.AppImage OpenNOW-Qt-*.AppImage.zsync build/qt-packages/
+        mv OpenNOW-Qt-*.AppImage build/qt-packages/
 
     - name: Create bundled Linux DEB
       if: runner.os == 'Linux' && inputs.deb == 'true'

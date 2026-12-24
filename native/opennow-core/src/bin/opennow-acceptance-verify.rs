@@ -670,12 +670,10 @@ fn validate_packages(
         let has = |suffix: &str| lower.iter().any(|name| name.ends_with(suffix));
         match matrix.os {
             MatrixOs::Windows => {
-                require(has("-setup.exe"), "Windows setup.exe is missing", failures);
-                require(has(".zip"), "Windows portable ZIP is missing", failures);
+                require(has(".exe"), "Windows executable is missing", failures);
             }
             MatrixOs::Macos => {
                 require(has(".dmg"), "macOS DMG is missing", failures);
-                require(has(".zip"), "macOS ZIP is missing", failures);
             }
             MatrixOs::Linux => {
                 require(has(".appimage"), "Linux AppImage is missing", failures);
