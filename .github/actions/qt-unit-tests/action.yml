@@ -120,6 +120,7 @@ runs:
         target-arch: ${{ inputs.target-arch }}
         parallel: ${{ inputs.parallel }}
     - name: Cache complete Rust build state
+      id: rust-cache
       uses: ./.github/actions/rust-build-cache
       with:
         shared-key: qt-checks-${{ inputs.label }}
@@ -127,6 +128,7 @@ runs:
           native/opennow-core -> target
           native/opennow-streamer -> target
           native/opennow-core -> ../../build/opennow-qt-checks/rust-target
+          native/opennow-streamer -> ../../build/opennow-qt-checks/streamer-rust-target
     - name: Check QML syntax
       shell: bash
       working-directory: ${{ env.OPENNOW_CHECKOUT }}
@@ -144,6 +146,14 @@ runs:
         CARGO_BUILD_JOBS: ${{ inputs.parallel }}
         TARGET_ARCH: ${{ inputs.target-arch }}
       run: python .github/scripts/run-native-checks.py build --parallel "$CARGO_BUILD_JOBS"
+    # The nested cache action cannot save from its own post step: GitHub evaluates its paths there
+    # without the nested step outputs and skips the save.
+    - name: Save Rust build state
+      if: steps.rust-cache.outputs.save == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.rust-cache.outputs.paths }}
+        key: ${{ steps.rust-cache.outputs.archive-key }}
     - name: Finish Windows Media Foundation installation
       if: runner.os == 'Windows'
       shell: pwsh

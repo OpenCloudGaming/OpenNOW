@@ -281,7 +281,7 @@ def restore_source_mtimes(root, manifest, targets):
 
 def main():
     parser = argparse.ArgumentParser(description="Prepare persistent full-target Cargo caches")
-    parser.add_argument("command", choices=("prepare", "link", "diagnostics"))
+    parser.add_argument("command", choices=("prepare", "link", "timestamps", "diagnostics"))
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(os.environ)
@@ -295,6 +295,12 @@ def main():
             Path(os.environ["RUNNER_TEMP"]) / "opennow-rust-cache/source-mtimes.json",
             [Path(entry["source"]) for entry in plan["links"]],
         )
+    elif args.command == "timestamps":
+        # A checkout gives every source a new timestamp, which makes Cargo rebuild unchanged crates.
+        # The manifest lives in the first Cargo target, so it is archived with the builds it describes.
+        targets = [Path(entry["source"]) for entry in plan["links"][2:]]
+        restore_source_mtimes(Path(os.environ["GITHUB_WORKSPACE"]).resolve(),
+                              targets[0] / "opennow-source-mtimes.json", targets)
     else:
         print(f"Rust cache setup: {time.time() - plan['started']:.2f}s, "
               f"{len(plan['links'])} directories, writer={plan['save']}, key={plan['disk-key']}")

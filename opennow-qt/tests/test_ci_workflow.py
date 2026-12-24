@@ -347,6 +347,13 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("      if: steps.identity.outputs.save != 'true'\n      uses: actions/cache/restore@", action)
         self.assertIn("restore-keys: ${{ steps.identity.outputs.restore-keys }}", action)
         self.assertNotIn("Swatinem/rust-cache", action)
+        self.assertLess(action.index("actions/cache/restore@"), action.index('"timestamps"'))
+        checks = (ROOT / ".github/actions/qt-unit-tests/action.yml").read_text()
+        self.assertIn("native/opennow-streamer -> ../../build/opennow-qt-checks/streamer-rust-target", checks)
+        save = checks.split("    - name: Save Rust build state\n", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("if: steps.rust-cache.outputs.save == 'true'\n", save)
+        self.assertLess(checks.index("run-native-checks.py build"), checks.index("name: Save Rust build state"))
+        self.assertLess(checks.index("name: Save Rust build state"), checks.index("run-native-checks.py test"))
 
     def test_qt_compile_cache_restores_previous_timestamped_entries(self):
         action = (ROOT / ".github/actions/qt-unit-tests/action.yml").read_text()
