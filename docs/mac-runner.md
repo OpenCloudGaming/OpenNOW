@@ -1,0 +1,75 @@
+# The self-hosted Mac
+
+macOS packages and iOS TestFlight uploads are built on the fork owner's Mac mini, registered with
+GitHub as a self-hosted runner. Its only label is `opennow-mac`; jobs that use it are:
+
+| Workflow | Starts on |
+| --- | --- |
+| `ios-testflight.yml` | a push to `main` that changes the iOS app, or a manual run on `main` |
+| `qt-release-candidate.yml`, called by `qt-release.yml` | a pushed `vX.Y.Z` tag |
+
+It runs one job at a time. While the Mac is off or offline these jobs wait, for up to 24 hours, and
+a release is not published until its macOS packages are built.
+
+## What may run here
+
+The repository is public and jobs run as the owner's own user, so anything accepted here can read
+that user's files. Two things keep other code out:
+
+- GitHub needs an owner's approval before any workflow runs for a pull request from outside
+  (Settings → Actions → General).
+- [`job-started.sh`](../.github/mac-runner/job-started.sh) runs on the Mac before the first step of
+  every job. It accepts only the jobs in the table above and ends anything else at once. The Mac
+  uses its own copy, so changing the file in the repository does not change what the Mac accepts.
+
+Anyone who can push to `main` or push a release tag can still run code on the Mac. Never use
+`opennow-mac` in a workflow that pull requests start, and never use `sudo` in its jobs.
+
+## Setup
+
+Install Xcode 27, and with Homebrew `cmake`, `ninja`, `nasm`, `pkg-config`, `python` and `xcodegen`. On
+Apple Silicon also install Rosetta (`softwareupdate --install-rosetta`), which runs the Intel tests.
+Then, as the user that is logged in on the Mac:
+
+1. Create `~/actions-runner-opennow` with mode 700 and unpack the
+   [runner](https://github.com/actions/runner/releases) for `osx-arm64` in it, after checking its SHA-256.
+2. Copy `job-started.sh` from the repository into that folder and make it read-only (`chmod 500`).
+3. Create `.env` in that folder, with the folder's full path in place of `<runner>`:
+
+   ```sh
+   LANG=en_US.UTF-8
+   ACTIONS_RUNNER_HOOK_JOB_STARTED=<runner>/job-started.sh
+   RUNNER_TOOL_CACHE=<runner>/toolcache
+   AGENT_TOOLSDIRECTORY=<runner>/toolcache
+   CARGO_HOME=<runner>/cargo
+   RUSTUP_HOME=<runner>/rustup
+   RUSTUP_INIT_SKIP_PATH_CHECK=yes
+   HOMEBREW_NO_AUTO_UPDATE=1
+   ```
+
+   Install [rustup](https://rustup.rs) into those folders, without letting it edit your shell's
+   startup files. Otherwise the first job installs it and does edit them, which breaks a `cargo`
+   you already have:
+
+   ```sh
+   curl -fsSL https://sh.rustup.rs | CARGO_HOME=<runner>/cargo RUSTUP_HOME=<runner>/rustup \
+     sh -s -- -y --no-modify-path --default-toolchain none
+   ```
+
+4. Register it, with a token from Settings → Actions → Runners → New self-hosted runner:
+
+   ```sh
+   ./config.sh --url https://github.com/volturine/OpenNOW --token <token> \
+     --name <name> --labels opennow-mac --no-default-labels
+   ```
+
+5. Put `<runner>/cargo/bin:` at the start of the `.path` file that step 4 created, so that jobs find
+   rustup. Check that `/opt/homebrew/bin` is in it too.
+6. Start it, now and at every login: `./svc.sh install && ./svc.sh start`.
+
+`./svc.sh status` shows whether it runs. To remove it: `./svc.sh stop`, `./svc.sh uninstall`,
+`./config.sh remove`, then delete the folder.
+
+Rust and the Qt SDK stay in the runner's folder between jobs. `.github/scripts/prepare-mac-runner.sh`
+downloads Qt the first time; delete `toolcache/opennow-qt` to download it again. The packages
+themselves are always built from scratch.

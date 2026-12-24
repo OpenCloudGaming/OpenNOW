@@ -1,8 +1,8 @@
 # Qt/native CI
 
 This fork's CI runs in GitHub Actions on [volturine/OpenNOW](https://github.com/volturine/OpenNOW)
-on standard GitHub-hosted runners, which are free for public repositories. `main` is the only
-long-lived branch.
+on standard GitHub-hosted runners, which are free for public repositories, except for macOS and iOS
+packages, which are built on [the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
 
 ## Triggers
 
@@ -14,8 +14,8 @@ manual runs remain independent. `qt-ci` never publishes a release.
 Releases come from `qt-release`, which runs when a `vX.Y.Z` tag is pushed; see
 [`qt-release.md`](qt-release.md).
 
-`qt-ci` checks Windows x64. Linux and macOS are paused to keep runs short: their checks and
-release packages run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
+`qt-ci` checks Windows x64. To keep runs short, its Linux and macOS checks and the Linux
+release packages are paused. They run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
 
 ```sh
 gh variable set OPENNOW_ALL_PLATFORMS --body true -R volturine/OpenNOW  # resume
@@ -23,8 +23,9 @@ gh variable delete OPENNOW_ALL_PLATFORMS -R volturine/OpenNOW           # pause 
 ```
 
 With the variable set, `qt-ci` also checks Linux x64 and macOS ARM64. Manual package builds also cover
-Linux ARM64, Windows ARM64, and Intel macOS x64. The release build (`qt-release-candidate.yml`,
-called by `qt-release`) builds Windows on x64 and ARM64, plus Linux and macOS when resumed.
+Linux ARM64 and Intel macOS x64. The release build (`qt-release-candidate.yml`, called by
+`qt-release`) builds Windows x64 and macOS on ARM64 and x64, plus Linux when resumed. There are no
+Windows ARM64 packages.
 
 ## Runners
 
@@ -32,24 +33,22 @@ called by `qt-release`) builds Windows on x64 and ARM64, plus Linux and macOS wh
 | --- | --- |
 | Shared checks, Linux x64 checks and packages | `ubuntu-24.04` |
 | Linux ARM64 packages | `ubuntu-24.04-arm` |
-| Windows x64 checks, Windows x64 and ARM64 packages | `windows-2022` |
-| macOS ARM64 checks and packages, `qt-ci` Intel cross-builds | `macos-15` |
-| Release Intel macOS packages | `macos-15-intel` |
-| iOS TestFlight builds | `xcode-27` |
+| Windows x64 checks and packages | `windows-2022` |
+| `qt-ci` macOS checks and unsigned test packages | `macos-15` |
+| Release macOS packages, iOS TestFlight builds | `opennow-mac`, [the fork owner's Mac](mac-runner.md) |
 | Update-signing jobs | `ubuntu-24.04`, separate job, no workspace cache |
 
 Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3. Windows
 stays on `windows-2022` because it carries Visual Studio 2022, the compiler the Qt
 `msvc2022` packages are built for; `windows-2025` moves to newer Visual Studio releases.
 
-These machines are small (4 vCPUs, 3 on macOS), so a run with empty caches takes noticeably
-longer, especially on Windows and macOS. GitHub sometimes has no free macOS ARM64 machine and
+GitHub's machines are small (4 vCPUs, 3 on macOS), so a run with empty caches takes noticeably
+longer, especially on Windows. GitHub sometimes has no free macOS ARM64 machine and
 cancels the job after about 15 minutes without starting it ("not acquired by Runner"). That is
 not a build failure: rerun the failed jobs.
 
 Windows desktop-application tests are not run by GitHub Actions. Windows x64 checks run
-Cargo tests, `ctest -L ci-unit`, and the signed update-helper integration. Windows ARM64 is
-cross-built and packaged, not runtime-tested.
+Cargo tests, `ctest -L ci-unit`, and the signed update-helper integration.
 
 Build jobs check out the workflow's immutable `github.sha`, not an independently supplied
 ref, so a dispatch input cannot select code that writes into the caller's cache scope.
@@ -59,7 +58,7 @@ ref, so a dispatch input cannot select code that writes into the caller's cache 
 No cache is required for correctness: misses rebuild from source, and the test,
 packaging, smoke, and signing steps are unchanged.
 
-- **Qt SDK:** `install-qt-action` caches the downloaded SDK and Windows ARM64 host tools.
+- **Qt SDK:** `install-qt-action` caches the downloaded SDK.
 - **Rust:** `.github/actions/rust-build-cache` saves complete Cargo target directories,
   including vendored native libraries, build-script outputs, and Cargo fingerprints, as
   `actions/cache` archives. Keys separate operating systems, architectures, caller
@@ -77,7 +76,10 @@ packaging, smoke, and signing steps are unchanged.
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.
 
-Manual package jobs and release builds share one cache namespace per platform;
+The self-hosted Mac uses only the SDL3 cache. It keeps the Qt SDK and Rust on disk and builds
+packages from scratch.
+
+Manual package jobs and Linux and Windows release builds share one cache namespace per platform;
 `opennow-qt/tests/test_ci_workflow.py` pins that alignment. All compiler and dependency
 caches distinguish the target architecture, including cross-builds on the same host.
 

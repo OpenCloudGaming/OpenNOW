@@ -15,14 +15,12 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class ReleaseTest(unittest.TestCase):
-    def release_notes(self, version, macos=("arm64", "x64"), linux=True):
+    def release_notes(self, version, linux=True):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "release").mkdir()
-            for arch in macos:
-                (Path(directory) / f"release/OpenNOW-Qt-{version}-Darwin-{arch}.dmg").touch()
             if linux:
                 (Path(directory) / f"release/OpenNOW-Qt-{version}-Linux-x64.deb").touch()
             result = subprocess.run(
@@ -38,14 +36,6 @@ class ReleaseTest(unittest.TestCase):
                          "Intel (x64)", "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
                          "OpenNOW-Qt-1.2.3-Darwin-x64.dmg"):
             self.assertIn(required, notes)
-        self.assertNotIn("no macOS package", notes)
-
-    def test_release_notes_name_the_macos_packages_a_release_lacks(self):
-        notes = self.release_notes("1.2.3", macos=("x64",))
-        self.assertIn("no macOS package for Apple Silicon (arm64)", notes)
-        self.assertIn("OpenNOW-Qt-1.2.3-Darwin-x64.dmg", notes)
-        self.assertNotIn("Darwin-arm64.dmg", notes)
-        self.assertNotIn("Darwin", self.release_notes("1.2.3", macos=()))
 
     def test_release_notes_describe_linux_only_when_it_is_released(self):
         notes = self.release_notes("1.2.3")
@@ -53,9 +43,9 @@ class ReleaseTest(unittest.TestCase):
                          "`flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak`"):
             self.assertIn(required, notes)
         self.assertNotIn("\n ", notes)
-        windows_only = self.release_notes("1.2.3", macos=(), linux=False)
-        self.assertIn("This release has no Linux packages.", windows_only)
-        self.assertNotIn("Linux-x64", windows_only)
+        without_linux = self.release_notes("1.2.3", linux=False)
+        self.assertIn("This release has no Linux packages.", without_linux)
+        self.assertNotIn("Linux-x64", without_linux)
 
     def test_stable_version_uses_project_version_without_nightly_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,13 +68,13 @@ class ReleaseTest(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             names = expected_packages("1.0.0", "a" * 40, "stable")
-            self.assertEqual(len(names), 14)
+            self.assertEqual(len(names), 12)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-x64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-arm64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Darwin-arm64.dmg", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Darwin-x64.dmg", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Windows-x64-setup.exe", names)
-            self.assertIn("OpenNOW-Qt-1.0.0-Windows-arm64-setup.exe", names)
+            self.assertFalse(any("Windows-arm64" in name for name in names))
             for name in names:
                 (source / name).write_bytes(name.encode())
             destination = root / "release"
@@ -152,26 +142,6 @@ class ReleaseTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
 
-    @unittest.skipUnless(shutil.which("jq"), "Requires jq")
-    def test_a_cancelled_job_that_had_started_stops_publication(self):
-        workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
-        step = workflow.split("      - name: Require every cancelled job to have had no machine\n", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("      - uses:", 1)[0])
-        no_machine = {"name": "macos-arm64", "conclusion": "cancelled", "runner_id": 0}
-        done = {"name": "windows", "conclusion": "success", "runner_id": 7}
-        for jobs, succeeds in (([done], True), ([done, no_machine], True),
-                               ([done, no_machine | {"runner_id": 9}], False)):
-            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as directory:
-                gh = Path(directory) / "gh"
-                gh.write_text('#!/bin/bash\n[[ "$*" == *actions/runs/5/jobs* ]] || exit 3\n'
-                              'printf %s "$JOBS" | jq -r "${@: -1}"\n')
-                gh.chmod(0o755)
-                result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
-                    env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r",
-                         "GITHUB_RUN_ID": "5", "JOBS": json.dumps({"jobs": jobs})})
-                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
-
     def test_only_version_tags_publish_after_checks_and_signed_packages(self):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         trigger = workflow.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
@@ -180,26 +150,24 @@ class ReleaseTest(unittest.TestCase):
                          "      source_commit: ${{ github.sha }}\n",
                          "      update_public_key: " + (ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(),
                          "    secrets: inherit\n",
-                         "needs: [preflight, contracts, checks, checks-linux, checks-macos, candidate]",
+                         "needs: [preflight, contracts, checks, checks-linux, candidate]",
                          "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
-                         "MACOS_CHECKS: ${{ needs.checks-macos.result }}", "arguments+=(--omit-macos)",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
                          "  group: qt-release\n  cancel-in-progress: false\n"):
             self.assertIn(required, workflow)
         self.assertNotIn("continue-on-error", workflow)
         self.assertNotIn("workflow_dispatch", workflow)
         self.assertIn("uses: ./.github/actions/qt-unit-tests", workflow)
-        for label in ("linux-x64", "windows-x64", "macos-arm64"):
+        for label in ("linux-x64", "windows-x64"):
             self.assertIn(f"label: {label}", workflow)
-        for job, paused in (("checks", False), ("checks-linux", True), ("checks-macos", True)):
+        for job, paused in (("checks", False), ("checks-linux", True)):
             header = workflow.split(f"  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
             self.assertEqual("    if: vars.OPENNOW_ALL_PLATFORMS == 'true'\n" in header, paused, job)
         publisher = workflow.split("  publish:\n", 1)[1]
         for required in ("needs.preflight.result == 'success'", "needs.contracts.result == 'success'",
                          "needs.checks.result == 'success'",
                          """contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result)""",
-                         """contains(fromJSON('["success", "cancelled", "skipped"]'), needs.checks-macos.result)""",
-                         """contains(fromJSON('["success", "cancelled"]'), needs.candidate.result)"""):
+                         "needs.candidate.result == 'success'"):
             self.assertIn(required, publisher)
         self.assertIn("environment: qt-production-release", publisher)
         self.assertIn("persist-credentials: false", publisher)

@@ -30,9 +30,9 @@ def expected_packages(version, commit, channel="nightly"):
     expected = {
         f"OpenNOW-Qt-{version}-{platform}-{arch}.{extension}"
         for arch in ("x64", "arm64")
-        for platform, extension in (("Windows", "zip"), ("Linux", "AppImage"), ("Linux", "deb"), ("Linux", "flatpak"))
+        for platform, extension in (("Linux", "AppImage"), ("Linux", "deb"), ("Linux", "flatpak"))
     }
-    expected.update(f"OpenNOW-Qt-{version}-Windows-{arch}-setup.exe" for arch in ("x64", "arm64"))
+    expected.update(f"OpenNOW-Qt-{version}-Windows-x64{suffix}" for suffix in (".zip", "-setup.exe"))
     expected.update(f"OpenNOW-Qt-{version}-Darwin-{arch}.dmg" for arch in ("x64", "arm64"))
     expected.update(name + ".zsync" for name in tuple(expected) if name.endswith(".AppImage"))
     return expected

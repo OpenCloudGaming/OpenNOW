@@ -21,14 +21,15 @@ class NightlyReleaseTest(unittest.TestCase):
         self.commit = "a" * 40
         self.packages = []
         for arch in ("x64", "arm64"):
-            for platform, extension in (("Windows", "zip"), ("Linux", "AppImage"), ("Linux", "AppImage.zsync"), ("Linux", "deb"), ("Linux", "flatpak")):
+            for platform, extension in (("Linux", "AppImage"), ("Linux", "AppImage.zsync"), ("Linux", "deb"), ("Linux", "flatpak")):
                 package = self.source / f"{platform}-{arch}" / f"OpenNOW-Qt-{self.version}-{platform}-{arch}.{extension}"
                 package.parent.mkdir(parents=True, exist_ok=True)
                 package.write_bytes(f"test fixture {platform} {arch}".encode())
                 self.packages.append(package)
-        for arch in ("x64", "arm64"):
-            package = self.source / f"Windows-{arch}" / f"OpenNOW-Qt-{self.version}-Windows-{arch}-setup.exe"
-            package.write_bytes(f"test fixture setup {arch}".encode())
+        for suffix in (".zip", "-setup.exe"):
+            package = self.source / "Windows-x64" / f"OpenNOW-Qt-{self.version}-Windows-x64{suffix}"
+            package.parent.mkdir(parents=True, exist_ok=True)
+            package.write_bytes(f"test fixture Windows {suffix}".encode())
             self.packages.append(package)
         for arch in ("x64", "arm64"):
             package = self.source / f"Darwin-{arch}" / f"OpenNOW-Qt-{self.version}-Darwin-{arch}.dmg"
@@ -45,7 +46,7 @@ class NightlyReleaseTest(unittest.TestCase):
         self.assertEqual(metadata["sourceCommit"], self.commit)
         self.assertEqual(metadata["version"], self.version)
         self.assertEqual(metadata["updates"], "manual-download")
-        self.assertEqual(len(metadata["assets"]), 14)
+        self.assertEqual(len(metadata["assets"]), 12)
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith(".dmg")],
             [f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg",
@@ -56,10 +57,9 @@ class NightlyReleaseTest(unittest.TestCase):
              f"OpenNOW-Qt-{self.version}-Linux-x64.flatpak"])
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith("-setup.exe")],
-            [f"OpenNOW-Qt-{self.version}-Windows-arm64-setup.exe",
-             f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe"])
+            [f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe"])
         sums = (self.destination / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 15)
+        self.assertEqual(len(sums), 13)
         for line in sums:
             digest, name = line.split("  ")
             self.assertEqual(digest, hashlib.sha256((self.destination / name).read_bytes()).hexdigest())
