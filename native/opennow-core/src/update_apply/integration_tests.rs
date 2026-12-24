@@ -326,7 +326,7 @@ fn wait_for_status(fixture: &Fixture, helper: &mut OwnedChild, status: OutcomeSt
     }
 }
 
-fn apply_after_exit(fixture: &mut Fixture) -> std::process::ExitStatus {
+fn start_helper(fixture: &Fixture) -> OwnedChild {
     let mut command = Command::new(fixture_path("OPENNOW_TEST_UPDATE_HELPER"));
     #[cfg(target_os = "linux")]
     command
@@ -341,15 +341,24 @@ fn apply_after_exit(fixture: &mut Fixture) -> std::process::ExitStatus {
             .unwrap(),
     );
     wait_for_status(fixture, &mut helper, OutcomeStatus::WaitingForExit);
+    assert!(!fixture.directory.join("ack.json").exists());
+    helper
+}
+
+fn apply_after_exit(fixture: &mut Fixture) -> std::process::ExitStatus {
+    let helper = start_helper(fixture);
     assert_eq!(
         fs::read(&fixture.plan.application_executable).unwrap(),
         fixture.original
     );
-    assert!(!fixture.directory.join("ack.json").exists());
     fixture.application.0.kill().unwrap();
     fixture.application.0.wait().unwrap();
     fixture.core.0.kill().unwrap();
     fixture.core.0.wait().unwrap();
+    wait_for_exit(helper)
+}
+
+fn wait_for_exit(mut helper: OwnedChild) -> std::process::ExitStatus {
     let start = Instant::now();
     loop {
         if let Some(status) = helper.0.try_wait().unwrap() {
@@ -486,5 +495,183 @@ fn signed_wrong_package_or_bundle_identity_never_replaces() {
             .unwrap()
             .status,
         OutcomeStatus::Failed
+    );
+}
+
+/// The single executable as it is shipped: the launcher followed by the application ZIP.
+#[cfg(windows)]
+fn single_executable(root: &Path, application: &Path, output: &Path) {
+    let tree = root.join("single-tree");
+    for (name, source) in [
+        ("OpenNOW.exe", application),
+        (
+            "opennow-core.exe",
+            &fixture_path("OPENNOW_TEST_UPDATE_PREVIOUS"),
+        ),
+    ] {
+        stage_executable(source, &tree.join("bin").join(name));
+    }
+    let package = root.join("single.zip");
+    zip_tree(&tree, &package);
+    let mut bytes = fs::read(fixture_path("OPENNOW_TEST_LAUNCHER")).unwrap();
+    bytes.extend(fs::read(&package).unwrap());
+    fs::write(output, bytes).unwrap();
+    fs::remove_dir_all(tree).unwrap();
+    fs::remove_file(package).unwrap();
+}
+
+#[cfg(windows)]
+fn single_executable_fixture() -> Fixture {
+    let temporary = TempDir::new().unwrap();
+    let root = fs::canonicalize(temporary.path()).unwrap();
+    let directory = root.join(".opennow-update-integration");
+    fs::create_dir(&directory).unwrap();
+    let previous = fixture_path("OPENNOW_TEST_UPDATE_PREVIOUS");
+    let target = root.join("OpenNOW-Qt-1.0.0-Windows-x64.exe");
+    single_executable(&root, &previous, &target);
+    let package = directory.join("OpenNOW-Qt-1.2.3-Windows-x64.exe");
+    single_executable(
+        &root,
+        &fixture_path("OPENNOW_TEST_UPDATE_CANDIDATE"),
+        &package,
+    );
+    sign(&package);
+    let data_dir = root.join("settings");
+    fs::create_dir(&data_dir).unwrap();
+
+    // The helper inherits this folder, as it does from the running application.
+    unsafe { std::env::set_var("LOCALAPPDATA", &root) };
+    let pid_file = root.join("application.pid");
+    let launcher = OwnedChild(
+        Command::new(&target)
+            .arg("--hold")
+            .env("OPENNOW_TEST_PID_FILE", &pid_file)
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    while !pid_file.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "The launcher did not start the application"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let application = ProcessIdentity::capture(
+        fs::read_to_string(pid_file)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap(),
+    )
+    .unwrap();
+    let application_executable =
+        fs::canonicalize(root.join("OpenNOW App/app/bin/OpenNOW.exe")).unwrap();
+    assert_eq!(application.executable, application_executable);
+    let kind = detect_install_kind(&application_executable, &package).unwrap();
+    assert_eq!(kind, InstallKind::WindowsExecutable);
+    assert_eq!(
+        fs::canonicalize(installation_target(kind, &application_executable).unwrap()).unwrap(),
+        fs::canonicalize(&target).unwrap()
+    );
+    let core = OwnedChild(Command::new(&previous).arg("--hold").spawn().unwrap());
+    let plan = Plan {
+        schema_version: 1,
+        version: "1.2.3".to_owned(),
+        kind,
+        target: fs::canonicalize(&target).unwrap(),
+        application_executable,
+        data_dir: fs::canonicalize(data_dir).unwrap(),
+        processes: vec![application, ProcessIdentity::capture(core.0.id()).unwrap()],
+        nonce: "a".repeat(64),
+        managed_identity: None,
+        package: package.clone(),
+    };
+    atomic_json(&directory.join("plan.json"), &plan).unwrap();
+    write_outcome(
+        &directory,
+        &plan,
+        OutcomeStatus::Prepared,
+        "Integration transaction prepared",
+        None,
+        None,
+    )
+    .unwrap();
+    Fixture {
+        _temporary: temporary,
+        original: fs::read(&target).unwrap(),
+        candidate: fs::read(&package).unwrap(),
+        plan,
+        directory,
+        application: launcher,
+        core,
+    }
+}
+
+/// Only the application is stopped: the launcher must leave by itself.
+#[cfg(windows)]
+fn apply_after_application_exit(fixture: &mut Fixture) -> std::process::ExitStatus {
+    let helper = start_helper(fixture);
+    assert!(
+        Command::new("taskkill")
+            .args(["/F", "/PID", &fixture.plan.processes[0].pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fixture.application.0.wait().unwrap();
+    fixture.core.0.kill().unwrap();
+    fixture.core.0.wait().unwrap();
+    wait_for_exit(helper)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Run opennow-qt/tests/run_update_helper_integration.py with an ephemeral pinned test key"]
+fn signed_single_executable_replaces_itself_and_starts_the_new_application() {
+    let mut fixture = single_executable_fixture();
+    let status = apply_after_application_exit(&mut fixture);
+    let outcome = read_outcome(&fixture.directory.join("outcome.json"))
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{}", outcome.message);
+    assert_eq!(outcome.status, OutcomeStatus::Completed);
+    assert_eq!(fs::read(&fixture.plan.target).unwrap(), fixture.candidate);
+    let ack: Acknowledgement = read_json(&fixture.directory.join("ack.json"), 64 * 1024).unwrap();
+    assert_eq!(
+        ack.application.executable,
+        fixture.plan.application_executable
+    );
+    assert_eq!(
+        fs::read(&fixture.plan.application_executable).unwrap(),
+        fs::read(fixture_path("OPENNOW_TEST_UPDATE_CANDIDATE")).unwrap()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Run opennow-qt/tests/run_update_helper_integration.py with an ephemeral pinned test key"]
+fn signed_single_executable_with_failed_startup_restores_and_restarts_the_previous_one() {
+    let mut fixture = single_executable_fixture();
+    fs::write(fixture.directory.join("reject-startup"), b"reject").unwrap();
+    assert!(!apply_after_application_exit(&mut fixture).success());
+    assert_eq!(
+        read_outcome(&fixture.directory.join("outcome.json"))
+            .unwrap()
+            .unwrap()
+            .status,
+        OutcomeStatus::RolledBack
+    );
+    assert_eq!(fs::read(&fixture.plan.target).unwrap(), fixture.original);
+    let start = Instant::now();
+    while !fixture.plan.data_dir.join("previous-restarted").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "Previous application did not restart after rollback"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read(&fixture.plan.application_executable).unwrap(),
+        fs::read(fixture_path("OPENNOW_TEST_UPDATE_PREVIOUS")).unwrap()
     );
 }

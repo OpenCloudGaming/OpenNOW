@@ -1,27 +1,47 @@
 $ErrorActionPreference = "Stop"
 
-function Resolve-OpenNowSetupPayload {
-    param([Parameter(Mandatory)][string]$Root)
+# The single Windows executable is the launcher followed by the application ZIP.
+function New-OpenNowExecutable {
+    param(
+        [Parameter(Mandatory)][string]$Launcher,
+        [Parameter(Mandatory)][string]$Zip,
+        [Parameter(Mandatory)][string]$OutputFile
+    )
 
-    $rootItem = Get-Item -LiteralPath $Root
-    if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Portable payload must be a regular directory"
-    }
-    $candidates = @($rootItem) + @(Get-ChildItem -LiteralPath $Root -Directory -Force)
-    $roots = @($candidates | Where-Object {
-        $candidate = $_
-        if ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
-        foreach ($relative in @("bin\OpenNOW.exe", "bin\opennow-core.exe", "bin\opennow-update-helper.exe")) {
-            if (-not (Test-Path -LiteralPath (Join-Path $candidate.FullName $relative) -PathType Leaf)) {
-                return $false
-            }
+    Assert-OpenNowStandaloneUpdateHelper -Path $Launcher
+    $output = [IO.File]::Create([IO.Path]::GetFullPath($OutputFile, $PWD.Path))
+    try {
+        foreach ($part in @($Launcher, $Zip)) {
+            $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $part).Path)
+            try { $stream.CopyTo($output) } finally { $stream.Dispose() }
         }
-        return $true
-    })
-    if ($roots.Count -ne 1) {
-        throw "Expected exactly one portable application root, found $($roots.Count)"
+    } finally {
+        $output.Dispose()
     }
-    return $roots[0].FullName
+}
+
+# Starts the finished executable as a new user would, in an empty profile folder.
+function Test-OpenNowExecutable {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $savedProfile = $env:LOCALAPPDATA
+    $env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) "opennow-start-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
+    try {
+        $process = Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -PassThru -ArgumentList @(
+            "--smoke-test", "--allow-multiple-instances", "--desktop", "--route", "home", "--reduced-motion")
+        $null = $process.Handle
+        if (-not $process.WaitForExit(120000)) {
+            $process.Kill($true)
+            throw "OpenNOW did not finish its start test in two minutes"
+        }
+        if ($process.ExitCode -ne 0) { throw "OpenNOW failed to start with exit code $($process.ExitCode)" }
+        if (-not (Test-Path "$env:LOCALAPPDATA/OpenNOW App/app/bin/OpenNOW.exe")) {
+            throw "OpenNOW did not unpack itself"
+        }
+    } finally {
+        $env:LOCALAPPDATA = $savedProfile
+    }
 }
 
 function Invoke-OpenNowSignTool {

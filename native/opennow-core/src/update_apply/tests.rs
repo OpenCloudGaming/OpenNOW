@@ -39,7 +39,7 @@ fn windows_zip_is_selected_until_the_install_is_msi_registered() {
         windows_update_package_extension(true).unwrap_err(),
         WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
     );
-    assert!(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE.contains("setup.exe"));
+    assert!(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE.contains("download OpenNOW again"));
 }
 
 #[cfg(not(target_os = "freebsd"))]

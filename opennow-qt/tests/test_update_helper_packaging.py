@@ -27,6 +27,7 @@ target = args[args.index("--target") + 1]
 artifact = target_dir / target / "release/opennow-update-helper.exe"
 artifact.parent.mkdir(parents=True, exist_ok=True)
 artifact.write_bytes(b"helper deployment fixture")
+artifact.with_name("opennow-launcher.exe").write_bytes(b"launcher fixture")
 (target_dir / "environment.json").write_text(json.dumps({{
     "RUSTFLAGS": os.environ.get("RUSTFLAGS"),
     "CARGO_ENCODED_RUSTFLAGS": os.environ.get("CARGO_ENCODED_RUSTFLAGS"),
@@ -54,7 +55,7 @@ include("{(ROOT / 'opennow-qt/cmake/NativeRuntime.cmake').as_posix()}")
                 self.assertIn("target-feature=+crt-static", helper)
                 self.assertIn(f"--target {target}", helper)
                 self.assertIn(f"update-helper-rust-target/{target}/release/opennow-update-helper.exe", helper)
-                self.assertIn("--bin opennow-update-helper", helper)
+                self.assertIn("--bin opennow-update-helper --bin opennow-launcher", helper)
                 for name in ("opennow-core", "opennow-streamer-ffi-build", "opennow-streamer-bin-build"):
                     rule = (build / f"CMakeFiles/{name}.dir/build.make").read_text()
                     self.assertNotIn("crt-static", rule)
@@ -68,6 +69,7 @@ include("{(ROOT / 'opennow-qt/cmake/NativeRuntime.cmake').as_posix()}")
                     "RUSTFLAGS": "-C target-feature=+crt-static", "CARGO_ENCODED_RUSTFLAGS": None,
                 })
                 self.assertEqual((build / "opennow-update-helper.exe").read_bytes(), b"helper deployment fixture")
+                self.assertEqual((build / "opennow-launcher.exe").read_bytes(), b"launcher fixture")
 
     def test_windows_authoritative_list_drives_installation_and_package_checks(self):
         names = (PACKAGING / "windows-release-binaries.txt").read_text().splitlines()

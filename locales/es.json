@@ -3331,9 +3331,6 @@
     "session_resume_retry_unavailable": "Your previous game isn't available to reconnect yet. Wait a moment, then try again.",
     "s_qt_backend_software": "software (procesador)"
   },
-  "windowsSetup": {
-    "destinationConflict": "Esta carpeta contiene directorios que no le pertenecen a OpenNOW. Elige una carpeta diferente."
-  },
   "updatesPage": {
     "versionUpgrade": "%1  →  %2 · %3",
     "downloadAmount": "%1 de %2 MB",

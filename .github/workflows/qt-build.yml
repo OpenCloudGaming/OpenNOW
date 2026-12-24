@@ -53,7 +53,6 @@ jobs:
     with:
       version: ${{ needs.metadata.outputs.version }}
       update_public_key: ${{ inputs.update_public_key }}
-      channel: ${{ inputs.channel }}
 
   packages:
     name: Package ${{ matrix.label }}
@@ -292,7 +291,7 @@ jobs:
             -G "$PACKAGE_GENERATOR" \
             -B build/qt-packages
 
-      - name: Verify Windows portable ZIP payload
+      - name: Verify Windows application ZIP payload
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -304,28 +303,23 @@ jobs:
           Expand-Archive $zip[0].FullName $zipExpanded
           Assert-OpenNowPackagePayload -Root $zipExpanded -DeploymentRoot build/opennow-qt-release/Release
 
-      - name: Build setup.exe
+      - name: Build and start the single Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          SETUP_VERSION: ${{ needs.metadata.outputs.version }}
-          SETUP_ARCH: x64
         run: |
           $ErrorActionPreference = "Stop"
+          . ./opennow-qt/packaging/windows-release.ps1
           $zip = @(Get-ChildItem build/qt-packages -Filter *.zip)
-          if ($zip.Count -ne 1) { throw "Expected one portable ZIP" }
-          $payload = Join-Path $env:RUNNER_TEMP "setup-payload"
-          if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
-          Expand-Archive $zip[0].FullName $payload
-          $setup = Join-Path (Resolve-Path build/qt-packages) ([IO.Path]::GetFileNameWithoutExtension($zip[0].Name) + "-setup.exe")
-          ./opennow-qt/packaging/windows/build-setup.ps1 -Payload $payload -Version $env:SETUP_VERSION -Arch $env:SETUP_ARCH -OutputFile $setup
+          if ($zip.Count -ne 1) { throw "Expected one ZIP" }
+          $exe = [IO.Path]::ChangeExtension($zip[0].FullName, ".exe")
+          New-OpenNowExecutable -Launcher build/opennow-qt-release/opennow-launcher.exe -Zip $zip[0].FullName -OutputFile $exe
+          Test-OpenNowExecutable -Path $exe
 
       - name: Create Linux AppImage and bundled DEB and smoke-test
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-package
         with:
           arch: ${{ matrix.linuxdeploy-arch }}
-          channel: ${{ inputs.channel }}
 
       - name: Upload unsigned package
         if: runner.os != 'macOS'
@@ -334,11 +328,9 @@ jobs:
           name: opennow-qt-${{ matrix.label }}-unsigned
           path: |
             build/qt-packages/*.AppImage
-            build/qt-packages/*.AppImage.zsync
             build/qt-packages/*.deb
             build/qt-packages/*.dmg
-            build/qt-packages/*.zip
-            build/qt-packages/*-setup.exe
+            build/qt-packages/*.exe
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
@@ -540,7 +532,7 @@ jobs:
         with:
           pattern: opennow-qt-*-unsigned
           path: unsigned-artifacts
-      - name: Verify the complete package set, including setup.exe, and prepare release checksums
+      - name: Verify the complete package set and prepare release checksums
         shell: bash
         run: |
           python3 opennow-qt/packaging/nightly_release.py assemble \

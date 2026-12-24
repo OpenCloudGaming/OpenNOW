@@ -139,6 +139,8 @@ set(CPACK_PACKAGE_FILE_NAME "${OPENNOW_PACKAGE_FILE_NAME}")
 set(CPACK_STRIP_FILES TRUE)
 if(WIN32)
     set(CPACK_GENERATOR "ZIP")
+    # The launcher unpacks this ZIP and expects bin/OpenNOW.exe at its top.
+    set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
     set(CPACK_STRIP_FILES FALSE)
 elseif(APPLE)
     set(CPACK_GENERATOR "DragNDrop;ZIP")

@@ -86,33 +86,43 @@ release; delete the draft, and the tag if you want it gone, before moving on.
 
 ## Package set
 
-A release has five packages, an AppImage `.zsync` sidecar, a sibling
-`<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. File counts are in
-[`update-signing.md`](update-signing.md#manifest-format). Every package is
-required. There are no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages; installed
-apps of those kinds are not offered these releases. macOS packages are built on
-[the fork owner's Mac](mac-runner.md), so a release waits while that Mac is off.
+A release has exactly three files. All are required. There are no Windows ARM64, Intel Mac, Linux
+ARM64, DEB, or Flatpak packages; installed apps of those kinds are not offered these releases.
+macOS is built on [the fork owner's Mac](mac-runner.md), so a release waits while that Mac is off.
 
-- `OpenNOW-Qt-<version>-Windows-x64.zip` is an unsigned portable build. Extract the whole archive and run `bin/OpenNOW.exe`. Windows may show SmartScreen or
-  unknown-publisher warnings.
-- `...-Windows-x64-setup.exe` installs the same layout into
-  `%LOCALAPPDATA%\OpenNOW`. MSI installers are no longer published. Run setup.exe once to replace
-  an MSI installation; settings in `%APPDATA%\OpenNOW` are kept.
-- `...-Linux-x64.AppImage` is the only Linux package. Make the file executable before starting it.
-- `...-Darwin-arm64.dmg` and `...-Darwin-arm64.zip` are for Apple Silicon Macs with macOS 13+, both
-  Developer ID-signed and notarized.
+- `OpenNOW-Qt-<version>-Windows-x64.exe` is the whole app in one unsigned file. See
+  [the single Windows executable](#the-single-windows-executable).
+- `OpenNOW-Qt-<version>-Linux-x64.AppImage`. Make the file executable before starting it.
+- `OpenNOW-Qt-<version>-Darwin-arm64.dmg` is for Apple Silicon Macs with macOS 13+, Developer
+  ID-signed and notarized.
 
-Checksums only detect corruption; they do not say who published a package.
+The signed update manifests are in a hidden comment of the release notes, where the app reads them.
+Do not remove that comment when you edit the notes: without it no installed app can update to the
+release. GitHub adds its own source code links to every release, which cannot be turned off.
+
+### The single Windows executable
+
+The file is a small launcher (`native/opennow-core/src/update_apply/launcher.rs`) followed by the
+application ZIP. The first start unpacks the ZIP into `%LOCALAPPDATA%\OpenNOW App\app`; later
+starts reuse it and unpack again only when the content changed or a file is missing. The folder
+stays the same, so pinned icons and `opennow://` links survive updates. Settings remain in
+`%APPDATA%\OpenNOW`. An in-app update replaces the `.exe` where the user keeps it.
+
+Windows shows a SmartScreen warning the first time because the file is not code-signed. To remove
+OpenNOW, delete the `.exe` and `%LOCALAPPDATA%\OpenNOW App`.
+
+Versions up to 1.1.4 used another package set and separate manifest files, so they cannot update to
+these releases. Download the new file once by hand.
 
 ## What CI verifies
 
-- The inventory step fails unless every platform, architecture, sidecar, and manifest is present
+- The inventory step fails unless every platform, architecture, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
 - Windows packages must contain every binary in
   [`windows-release-binaries.txt`](../opennow-qt/packaging/windows-release-binaries.txt),
-  including the update helper, which may import only system DLLs. The extracted ZIP must match
-  the deployment copies byte for byte.
+  including the update helper, which may import only system DLLs. The application ZIP must match
+  the deployment copies byte for byte, and the finished `.exe` must start in an empty profile.
 - Linux AppImages are smoke-tested with host Qt paths removed. The DEBs of manual package builds are installed in a clean
   Ubuntu 24.04 container on each native architecture, with offscreen and X11 smoke tests and
   reinstall/removal. Run `bash opennow-qt/packaging/verify_bundled_deb.sh <package.deb>` to repeat
@@ -123,16 +133,6 @@ Checksums only detect corruption; they do not say who published a package.
   needs a usable GPU and host VAAPI driver.
 
 ## Updates
-
-### AppImage delta updates
-
-AppImages embed `gh-releases-zsync` update information that uses GitHub's `latest`
-selector. Packaging verifies the sidecar's filename, URL, length, and SHA-1 against the finished
-AppImage. Keep the `.zsync` and AppImage together on the release.
-
-AppImageUpdate and compatible tools can use the sidecars for delta downloads. OpenNOW's built-in
-updater still downloads the whole AppImage and verifies its Ed25519 manifest. External tools do
-not check those manifests; their integrity checks are a separate trust boundary.
 
 ### Built-in updates
 

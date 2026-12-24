@@ -20,6 +20,7 @@ class ReleaseTest(unittest.TestCase):
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "update-manifests.md").write_text("<!-- opennow-update-manifests\n[]\n-->\n")
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
                 env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40},
@@ -29,14 +30,15 @@ class ReleaseTest(unittest.TestCase):
 
     def test_generated_release_notes_describe_the_signed_macos_dmg(self):
         notes = self.release_notes("1.2.3")
-        for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon",
-                         "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg", "no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages"):
+        for required in ("macOS 13 or later", "Signed and notarized", "Apple silicon",
+                         "`OpenNOW-Qt-1.2.3-Darwin-arm64.dmg`", "`OpenNOW-Qt-1.2.3-Windows-x64.exe`"):
             self.assertIn(required, notes)
 
     def test_release_notes_describe_the_only_linux_package(self):
         notes = self.release_notes("1.2.3")
         self.assertIn("`OpenNOW-Qt-1.2.3-Linux-x64.AppImage`", notes)
         self.assertNotIn("\n ", notes)
+        self.assertTrue(notes.endswith("\n\n<!-- opennow-update-manifests\n[]\n-->\n"))
         for absent in (".deb`", ".flatpak`", "Linux-arm64"):
             self.assertNotIn(absent, notes)
 
@@ -61,12 +63,12 @@ class ReleaseTest(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             names = expected_packages("1.0.0", "a" * 40, "stable")
-            self.assertEqual(len(names), 11)
+            self.assertEqual(len(names), 8)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-x64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-arm64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Darwin-arm64.dmg", names)
             self.assertFalse(any("Darwin-x64" in name for name in names))
-            self.assertIn("OpenNOW-Qt-1.0.0-Windows-x64-setup.exe", names)
+            self.assertIn("OpenNOW-Qt-1.0.0-Windows-x64.exe", names)
             self.assertFalse(any("Windows-arm64" in name for name in names))
             for name in names:
                 (source / name).write_bytes(name.encode())
@@ -188,7 +190,7 @@ class ReleaseTest(unittest.TestCase):
                          "      update_public_key: " + (ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(),
                          "    secrets: inherit\n",
                          "    needs: [preflight, candidate]\n    runs-on",
-                         "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
+                         "promote_candidate.py assemble",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
                          "  group: qt-release\n  cancel-in-progress: false\n"):
             self.assertIn(required, workflow)

@@ -24,7 +24,7 @@ def target_directory_for(directory, environment):
 def build_update_helper(environment):
     if "OPENNOW_UPDATE_TEST_TARGET_DIR" in environment:
         run(["cargo", "clean", "--manifest-path", str(MANIFEST), "-p", "opennow-core"], environment)
-    run(["cargo", "build", "--locked", "--manifest-path", str(MANIFEST), "--lib", "--bin", "opennow-update-helper"], environment)
+    run(["cargo", "build", "--locked", "--manifest-path", str(MANIFEST), "--lib", "--bin", "opennow-update-helper", "--bin", "opennow-launcher"], environment)
 
 
 def build_fixtures(directory, environment):
@@ -86,6 +86,12 @@ def main():
         previous_source.write_text('''
 fn main() {
     if std::env::args().any(|argument| argument == "--hold") {
+        if let Some(path) = std::env::var_os("OPENNOW_TEST_PID_FILE") {
+            let path = std::path::PathBuf::from(path);
+            let temporary = path.with_extension("tmp");
+            std::fs::write(&temporary, std::process::id().to_string()).unwrap();
+            std::fs::rename(temporary, path).unwrap();
+        }
         std::thread::sleep(std::time::Duration::from_secs(180));
     } else if let Some(directory) = std::env::var_os("OPENNOW_DATA_DIR") {
         let path = std::path::Path::new(&directory).join("previous-restarted");
@@ -120,13 +126,14 @@ fn main() {
         environment["OPENNOW_TEST_UPDATE_PREVIOUS"] = str(previous)
         environment["OPENNOW_TEST_UPDATE_CANDIDATE"] = str(candidate)
         environment["OPENNOW_TEST_UPDATE_HELPER"] = str(debug / ("opennow-update-helper" + suffix))
+        environment["OPENNOW_TEST_LAUNCHER"] = str(debug / ("opennow-launcher" + suffix))
         listed = subprocess.run(
             ["cargo", "test", "--locked", "--manifest-path", str(MANIFEST), "--lib",
              "update_apply::integration_tests", "--", "--ignored", "--list"],
             cwd=ROOT, env=environment, check=True, capture_output=True, text=True, timeout=1200,
         )
-        if listed.stdout.count(": test") != 4:
-            raise RuntimeError("Expected all four signed helper integration tests to be registered")
+        if listed.stdout.count(": test") != (6 if os.name == "nt" else 4):
+            raise RuntimeError("Expected all signed helper integration tests to be registered")
         run(["cargo", "test", "--locked", "--manifest-path", str(MANIFEST), "--lib",
              "update_apply::integration_tests", "--", "--ignored", "--test-threads=1", "--nocapture"], environment)
 

@@ -111,26 +111,23 @@ jobs:
       - name: Verify signatures and prepare complete release inventory
         run: |
           python3 opennow-qt/packaging/promote_candidate.py assemble \
-            --source candidate --destination release \
+            --source candidate --destination release --manifests update-manifests.md \
             --version "$RELEASE_VERSION" --commit "$SOURCE_SHA"
-          (cd release && sha256sum --check --strict SHA256SUMS)
       - name: Prepare public release notes
         run: |
           cat > release-notes.md <<EOF
           OpenNOW $RELEASE_VERSION, built and released by the volturine fork of OpenNOW: https://github.com/volturine/OpenNOW
 
-          This build uses Qt Quick and a native Rust streaming engine. It keeps OpenNOW's app name and app IDs, so it installs over an existing OpenNOW and keeps its settings.
+          - **Windows:** \`OpenNOW-Qt-$RELEASE_VERSION-Windows-x64.exe\`. Run it; there is nothing to install or unpack. It is not code-signed, so Windows warns the first time: choose More info, then Run anyway.
+          - **Mac with Apple silicon, macOS 13 or later:** \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\`. Signed and notarized.
+          - **Linux x64:** \`OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.AppImage\`. Make it executable, then run it.
 
-          The fork signs its update manifests with its own Ed25519 key. Installs from upstream OpenNOW cannot verify fork updates, so the first install from this fork is manual on every platform; later fork releases update in the app.
-          On Apple Silicon Macs with macOS 13+, use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\`. It is Developer ID-signed and notarized.
-          Windows packages are not code-signed, so Windows SmartScreen warns before the first launch; choose More info, then Run anyway.
-          On 64-bit Intel or AMD Linux PCs, use \`OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.AppImage\`. Make it executable before launching. The .zsync file next to it is only for external delta-update tools.
-
-          There are no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages. Hardware-specific gameplay acceptance is not implied by CI passing.
-          SHA256SUMS detects corrupted downloads; update manifests authenticate the exact asset bytes.
+          The app updates itself from here on. Coming from upstream OpenNOW, or from 1.1.4 or earlier of this fork, download it once by hand; your settings are kept.
 
           Source commit: \`$SOURCE_SHA\`.
+
           EOF
+          cat update-manifests.md >> release-notes.md
       - name: Upload as draft before publishing the complete release
         run: |
           set -euo pipefail
