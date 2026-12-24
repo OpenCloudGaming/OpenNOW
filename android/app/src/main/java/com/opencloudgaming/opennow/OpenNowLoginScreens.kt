@@ -163,7 +163,8 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                 )
                 Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 24.dp))
                 // Additional cloud services are offered only through Settings → Add account.
-                if (state.providers.size > 1 && deviceLoginPrompt == null && !normalLoginBusy) {
+                val hasProviderChoice = state.providers.any { it.code != state.selectedProvider.code }
+                if (hasProviderChoice && deviceLoginPrompt == null && !normalLoginBusy) {
                     ProviderPicker(state.providers, state.selectedProvider, viewModel::selectProvider)
                     Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 }
