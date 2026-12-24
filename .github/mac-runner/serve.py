@@ -147,7 +147,8 @@ def run_job(label, job):
         configuration = github("actions/runners/generate-jitconfig", "-X", "POST", "-f", f"name={runner}",
                                "-F", "runner_group_id=1", "-f", f"labels[]={label}",
                                "-f", "work_folder=../../../Volumes/opennow-cache/work")["encoded_jit_config"]
-        guest('cd ~/actions-runner; configuration=$(cat); '
+        # Only the runner's service script reads .path by itself.
+        guest('cd ~/actions-runner; configuration=$(cat); export PATH="$(cat .path)"; '
               '(nohup ./run.sh --jitconfig "$configuration" > ~/runner.log 2>&1; touch ~/finished) '
               '< /dev/null > /dev/null 2>&1 &', input=configuration)
         started = time.monotonic()
