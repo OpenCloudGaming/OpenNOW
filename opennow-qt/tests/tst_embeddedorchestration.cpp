@@ -3542,7 +3542,8 @@ private slots:
             function streamBitrateMbps() {return settings.maxBitrateMbps;}
             function setStreamBitrateMbps(value) {settings.maxBitrateMbps = value;}
             function setSetting(key, value) {settings[key] = value;}
-            function recoverStreamingSession() {recoveries++;}
+            var streamState = 'streaming', recoveryStarts = true;
+            function recoverStreamingSession() {if (recoveryStarts) {recoveries++; streamState = 'reconnecting';}}
         )JS")).isError());
         for (const auto &name : {"acceptedStreamVideo", "applyStreamQuality", "confirmStreamQuality", "rejectStreamQuality"})
             QVERIFY(loadShellFunction(engine, QString::fromLatin1(name)));
@@ -3561,9 +3562,12 @@ private slots:
         check("rejectStreamQuality(); settings.maxBitrateMbps === 40 && streamQualityChange === null"
               " && streamVideoRequest.width === 2560 && streamVideoRequest.fps === 120 && notices.length === 1");
         check("confirmStreamQuality(); streamVideoRequest === null && settings.maxBitrateMbps === 40");
+        check("recoveryStarts = false; streamState = 'streaming'; !applyStreamQuality(20, 'h265', '1920x1080', 60)"
+              " && streamQualityChange === null && streamVideoRequest === null");
+        check("recoveryStarts = true");
         // Giving up on a reconnect drops the change too, so Retry asks for what worked.
         QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
-            var maximumSessionReconnectAttempts = 8, streamerRecoveryExhausted = false, streamState = '';
+            var maximumSessionReconnectAttempts = 8, streamerRecoveryExhausted = false;
             var sessionRecoveryPending = false, streamStopRequestId = '', sessionStopIntentId = '', lastError = '';
             var streamMessage = '', streamerRestartTimer = {stop:function() {}, restart:function() {}};
         )JS")).isError());

@@ -2741,6 +2741,9 @@ enum StreamSettingsResolver {
         guard let size = parseResolution(value) else { return nil }
         let resolution = "\(size.width)x\(size.height)"
         let known = resolutionChoices.first { $0.value == resolution }
+        // Any app or web page can open a link, so a custom size must be one a stream can use.
+        guard known != nil || (size.width >= 640 && size.height >= 360
+            && size.width.isMultiple(of: 2) && size.height.isMultiple(of: 2)) else { return nil }
         return (resolution, known?.aspectRatio)
     }
 
@@ -10031,7 +10034,8 @@ final class OpenNOWStore: ObservableObject {
             showStreamLoading = true
             queueOverlayVisible = true
         }
-        if !hasQueuePoll {
+        // Starting the poll resets the stream, so never do it while one is running.
+        if !hasQueuePoll && streamSession == nil {
             startSessionTasks()
         } else {
             syncTrackedSessionSurface()

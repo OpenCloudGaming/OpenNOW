@@ -1765,6 +1765,17 @@ final class OpenNOWiOSParityTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoringTheSessionSurfaceKeepsARunningStream() throws {
+        let store = OpenNOWStore()
+        store.installDebugQueuePreview(position: 1, isSettingUp: true)
+        store.streamSession = store.activeSession
+
+        store.jumpBackToSession()
+
+        XCTAssertEqual(try XCTUnwrap(store.streamSession).id, "debug-queue-preview")
+    }
+
+    @MainActor
     func testQueueSettingsAndLiveActivityPresentationsRender() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
@@ -7629,6 +7640,10 @@ final class OpenNOWiOSParityTests: XCTestCase {
             expected
         )
         XCTAssertNil(StreamSettingsResolver.externalResolutionChoice(invalid))
+        for unusable in ["1x1", "1921x1081", "638x360"] {
+            XCTAssertNil(StreamSettingsResolver.externalResolutionChoice(unusable), unusable)
+        }
+        XCTAssertEqual(StreamSettingsResolver.externalResolutionChoice("2000x1200")?.value, "2000x1200")
     }
 
     func testOpeningHUDReleasesVirtualInputWithoutDisconnectingTheController() throws {

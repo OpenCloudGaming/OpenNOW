@@ -1039,7 +1039,10 @@ claim, without substituting another game or silently creating a new session.
 `action: 2, data: "RESUME"` request for a ready, streaming, or paused seat, and returns a session
 with `resumePending: true` and `phase: "resuming"`. It preserves the stable device
 identity and existing launch mode; it does not renegotiate codec, resolution, FPS,
-or bitrate. An initializing (`1`) or resuming (`6`) seat is polled without repeating
+or bitrate unless the optional `videoRequest` object is present. That object asks for a new
+picture size and frame rate and must hold integer `width` (640–7680), `height` (480–4320)
+and `fps` (30–360); anything else fails with `invalid_params`. The session keeps its colour
+format and DPI. Qt sends it when the player changes the size or frame rate in the stream. An initializing (`1`) or resuming (`6`) seat is polled without repeating
 the mutation. Discovery includes paused (`4`/`5`) and resuming seats so they remain
 available to resume and reconnect. Finished or unknown states reject the claim.
 
@@ -1689,6 +1692,8 @@ resumed stream keeps that game's overrides. A session with no known game carries
 normalized like `maxBitrateMbps`, that replaces the bitrate for that preparation only and is
 never saved; Qt sends it while a game that overrides its bitrate is streaming and the player
 changed the bitrate in the stream. A non-numeric value fails with `invalid_params`. The
+optional `sessionCodec` string (`auto`, `h264`, `h265` or `av1`) replaces the codec in the same
+way, for a quality change that is not saved yet; any other value fails with `invalid_params`. The
 override map is not copied into the prepared stream context.
 
 `settings.reset` accepts an optional `keepGameStreamOverrides` boolean. `false` or absent

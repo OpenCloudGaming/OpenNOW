@@ -3981,6 +3981,12 @@ QtObject {
         streamVideoRequest = videoChanged ? Object.assign({sessionId: sessionId}, video) : null
         sessionReconnectAttempts = 0
         recoverStreamingSession(qsTr("Applying stream quality…"))
+        if (streamState !== "reconnecting") {
+            // No reconnect started, so the change must not wait for an unrelated one.
+            streamQualityChange = null
+            streamVideoRequest = null
+            return false
+        }
         return true
     }
 
