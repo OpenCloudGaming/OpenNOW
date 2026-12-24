@@ -135,22 +135,49 @@ class ReleaseTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
 
-    def test_checks_are_reused_only_when_main_passed_them_for_this_commit(self):
+    def test_release_needs_a_passed_pull_request_with_the_same_files(self):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
-        step = workflow.split("      - name: Look for checks that passed on main for this commit\n", 1)[1]
+        step = workflow.split("      - name: Require a pull request that passed its checks with these exact files\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
-        for reply, checked in (("echo 1", "true"), ("echo 2", "true"), ("echo 0", "false"), ("echo", "false"),
-                               ("echo null", "false"), ("echo 1; exit 1", "false"), ("exit 1", "false")):
-            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / "gh").write_text(f'#!/bin/bash\necho "$@" > "{root}/request"\n{reply}\n')
-                (root / "gh").chmod(0o755)
-                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, env={
-                    **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "owner/app",
-                    "GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": str(root / "output")})
-                self.assertEqual((root / "output").read_text(), f"checked={checked}\n")
-                self.assertIn("repos/owner/app/actions/workflows/qt-ci.yml/runs?head_sha=" + "a" * 40
-                              + "&event=push&branch=main&status=success", (root / "request").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                      cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            (root / "file").write_text("tested")
+            git("add", "file")
+            git("commit", "-q", "-m", "tested")
+            tested = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "merge")
+            same = git("rev-parse", "HEAD")
+            (root / "file").write_text("changed after the tests")
+            git("commit", "-q", "-a", "-m", "stale merge")
+            stale = git("rev-parse", "HEAD")
+            tools = root / "tools"
+            tools.mkdir()
+            # The fixture already has every commit, so only the download is replaced.
+            (tools / "git").write_text(f'#!/bin/bash\n[[ "$1" == fetch ]] && exit 0\nexec {shutil.which("git")} "$@"\n')
+            (tools / "gh").write_text('#!/bin/bash\ncase "$2" in\n  */pulls) echo "$PULL" ;;\n'
+                                      '  *"head_sha=$TESTED&event=pull_request&status=success") echo "$PASSED" ;;\n'
+                                      '  *) exit 1 ;;\nesac\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            for commit, pull, passed, error in (
+                    (same, f"7 {tested}", "1", None),
+                    (same, f"7 {tested}", "0", "did not pass"),
+                    (same, f"7 {tested}", "", "did not pass"),
+                    (same, "", "1", "merge of a pull request"),
+                    (stale, f"7 {tested}", "1", "not up to date")):
+                with self.subTest(pull=pull, passed=passed, error=error):
+                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root, capture_output=True,
+                                            text=True, env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
+                                                            "GITHUB_REPOSITORY": "owner/app", "GITHUB_SHA": commit,
+                                                            "PULL": pull, "PASSED": passed, "TESTED": tested})
+                    self.assertEqual(result.returncode == 0, error is None, result.stderr)
+                    self.assertIn(error or "", result.stderr)
 
     def test_only_version_tags_publish_after_checks_and_signed_packages(self):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
@@ -160,29 +187,14 @@ class ReleaseTest(unittest.TestCase):
                          "      source_commit: ${{ github.sha }}\n",
                          "      update_public_key: " + (ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(),
                          "    secrets: inherit\n",
-                         "needs: [preflight, contracts, checks, checks-linux, candidate]",
+                         "    needs: [preflight, candidate]\n    runs-on",
                          "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
                          "  group: qt-release\n  cancel-in-progress: false\n"):
             self.assertIn(required, workflow)
         self.assertNotIn("continue-on-error", workflow)
         self.assertNotIn("workflow_dispatch", workflow)
-        self.assertIn("uses: ./.github/actions/qt-unit-tests", workflow)
-        self.assertIn("label: windows-x64", workflow)
-        self.assertIn("uses: ./.github/actions/linux-release-build", workflow)
-        self.assertNotIn("OPENNOW_ALL_PLATFORMS", workflow)
         publisher = workflow.split("  publish:\n", 1)[1]
-        for required in ("needs.preflight.result == 'success'", "needs.contracts.result == 'success'",
-                         "needs.checks.result == 'success'",
-                         "needs.candidate.result == 'success'"):
-            self.assertIn(required, publisher)
-        self.assertIn("((needs.contracts.result == 'success' && needs.checks.result == 'success' &&\n"
-                      "      needs.checks-linux.result == 'success') ||\n"
-                      "      (needs.preflight.outputs.checked == 'true' && needs.contracts.result == 'skipped' &&\n"
-                      "      needs.checks.result == 'skipped' && needs.checks-linux.result == 'skipped')) &&\n", publisher)
-        for job in ("contracts", "checks", "checks-linux"):
-            header = workflow.split(f"  {job}:\n", 1)[1][:200]
-            self.assertIn("    needs: preflight\n    if: needs.preflight.outputs.checked != 'true'\n", header)
         self.assertIn("environment: qt-production-release", publisher)
         self.assertIn("persist-credentials: false", publisher)
         self.assertNotIn("secrets.", workflow)

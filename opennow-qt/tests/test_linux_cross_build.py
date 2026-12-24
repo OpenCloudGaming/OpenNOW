@@ -152,7 +152,7 @@ class LinuxCrossBuildTest(unittest.TestCase):
         self.assertIn("name: linux-arm64-cross-measurement-packages", validate)
         self.assertNotIn("BUILD_TESTING=OFF", cross)
         self.assertNotIn("qemu", cross.lower())
-        self.assertEqual((ROOT / ".github/workflows/qt-ci.yml").read_text().count('".github/cmake/**"'), 2)
+        self.assertEqual((ROOT / ".github/workflows/qt-ci.yml").read_text().count('".github/cmake/**"'), 1)
         self.assertIn(".github/workflows/qt-linux-arm64-cross.yml", (ROOT / ".github/workflows/qt-checks.yml").read_text())
 
 

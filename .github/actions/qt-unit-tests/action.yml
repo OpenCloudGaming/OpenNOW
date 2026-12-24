@@ -1,5 +1,5 @@
 name: Qt and Rust unit tests
-description: Run native platform checks without compiling or packaging the desktop application
+description: Lint, compile and run the native platform checks without packaging the desktop application
 inputs:
   label:
     description: Platform cache identity
@@ -16,6 +16,9 @@ inputs:
   parallel:
     description: Maximum concurrent build jobs
     required: true
+  test:
+    description: Run the tests, true, or only compile them to prepare the caches, false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -28,7 +31,7 @@ runs:
       shell: pwsh
       run: |
         .github/scripts/map-windows-workspace.ps1
-        .github/scripts/windows-media-foundation-background.ps1 Start
+        if ("${{ inputs.test }}" -eq "true") { .github/scripts/windows-media-foundation-background.ps1 Start }
     - name: Setup Windows build tools
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@v1
@@ -146,6 +149,12 @@ runs:
         CARGO_BUILD_JOBS: ${{ inputs.parallel }}
         TARGET_ARCH: ${{ inputs.target-arch }}
       run: python .github/scripts/run-native-checks.py build --parallel "$CARGO_BUILD_JOBS"
+    - name: Build the complete macOS app and its tests
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        CARGO_BUILD_JOBS: ${{ inputs.parallel }}
+      run: cmake --build build/opennow-qt-checks --parallel "$CARGO_BUILD_JOBS"
     # The nested cache action cannot save from its own post step: GitHub evaluates its paths there
     # without the nested step outputs and skips the save.
     - name: Save Rust build state
@@ -155,17 +164,30 @@ runs:
         path: ${{ steps.rust-cache.outputs.paths }}
         key: ${{ steps.rust-cache.outputs.archive-key }}
     - name: Finish Windows Media Foundation installation
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && inputs.test == 'true'
       shell: pwsh
       run: |
         .github/scripts/windows-media-foundation-background.ps1 Wait
         .github/scripts/ensure-windows-media-foundation.ps1
     - name: Test Rust
+      if: inputs.test == 'true'
       shell: bash
       working-directory: ${{ env.OPENNOW_CHECKOUT }}
       env:
         CARGO_BUILD_JOBS: ${{ inputs.parallel }}
       run: python .github/scripts/run-native-checks.py test --parallel "$CARGO_BUILD_JOBS"
+    # The unit tests above leave out the app itself. Linux runs these with its release build.
+    - name: Test the complete macOS app
+      if: runner.os == 'macOS' && inputs.test == 'true'
+      shell: bash
+      env:
+        TEST_JOBS: ${{ inputs.parallel }}
+      run: |
+        python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+        python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+        ctest --test-dir build/opennow-qt-checks --output-on-failure --parallel "$TEST_JOBS" --no-tests=error \
+          -LE 'interactive-desktop|ci-unit' \
+          -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
     - name: Upload native check diagnostics
       if: always()
       uses: actions/upload-artifact@v4
