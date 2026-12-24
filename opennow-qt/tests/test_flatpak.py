@@ -125,8 +125,9 @@ class FlatpakTests(unittest.TestCase):
                     self.assertIn("if: inputs.version != '1.0.7'", flatpak)
                     self.assertIn("inputs.version == '1.0.7' && needs.flatpak.result == 'skipped'", inventory)
                     self.assertIn("inputs.version != '1.0.7' && needs.flatpak.result == 'success'", inventory)
-                    for job in ("preflight", "linux", "windows", "macos"):
+                    for job in ("preflight", "linux", "windows"):
                         self.assertIn(f"needs.{job}.result == 'success'", inventory)
+                    self.assertIn("""contains(fromJSON('["success", "cancelled"]'), needs.macos.result)""", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)
