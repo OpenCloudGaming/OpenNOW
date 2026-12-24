@@ -22,7 +22,7 @@ target_link_libraries(opennow-generic-hid PUBLIC Qt6::Core SDL3::SDL3)
 if(APPLE)
     target_link_libraries(opennow-generic-hid PRIVATE "-framework IOKit" "-framework CoreFoundation")
 elseif(WIN32)
-    target_link_libraries(opennow-generic-hid PRIVATE setupapi hid)
+    target_link_libraries(opennow-generic-hid PRIVATE setupapi cfgmgr32 hid)
 endif()
 
 set(OPENNOW_STREAM_RUNTIME_SOURCES

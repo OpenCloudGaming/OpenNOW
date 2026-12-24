@@ -353,6 +353,17 @@ private slots:
     }
 #endif
 
+    void windowsPathsFindOnlyConnectedModels()
+    {
+        const auto paths = QStringLiteral("\\\\?\\HID#VID_046D&PID_C52B&MI_01&Col01#7&1&0&0000#{guid}") + QChar(0)
+            + QStringLiteral("\\\\?\\hid#vid_046d&pid_c262#7&2&0&0000#{guid}") + QChar(0) + QChar(0);
+        QVERIFY(GenericHidInput::windowsPathsContain(paths, 0x046d, 0xc262));
+        QVERIFY(GenericHidInput::windowsPathsContain(paths, 0x046d, 0xc52b));
+        QVERIFY(!GenericHidInput::windowsPathsContain(paths, 0x046d, 0xc24f));
+        QVERIFY(!GenericHidInput::windowsPathsContain(paths, 0x044f, 0x0402));
+        QVERIFY(!GenericHidInput::windowsPathsContain({}, 0x046d, 0xc262));
+    }
+
     void supportedDeviceMetadataMatchesAllowlist()
     {
         ControllerInput input;

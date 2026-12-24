@@ -5393,6 +5393,10 @@ fn handle_stun_datagram(
     }
 }
 
+#[path = "nvst_receive_wait.rs"]
+mod receive_wait;
+use receive_wait::ReceiveWait;
+
 #[path = "nvst_commands.rs"]
 mod commands;
 use commands::{COMMANDS_PER_ITERATION, CommandReceiver, CommandSender, command_queue};
@@ -7690,6 +7694,7 @@ fn run_nvst_webrtc_bundle(
         .map(|track| AudioJitterBuffer::new(track.clock_rate_hz));
     let mut last_audio_jitter_log = Instant::now();
     let mut liveness = BundleLiveness::default();
+    let mut receive_wait = ReceiveWait::new(&socket);
     'bundle: loop {
         let now = Instant::now();
         if let Some(ready) = upstream_ready.as_ref() {
@@ -8766,7 +8771,7 @@ fn run_nvst_webrtc_bundle(
                 );
                 break 'bundle;
             }
-            match socket.recv_from(&mut datagram) {
+            match commands.receive_datagram(&mut receive_wait, &socket, &mut datagram, wait) {
                 Ok((length, source)) => {
                     inbound_datagrams += 1;
                     liveness.last_inbound = Some(Instant::now());
