@@ -5,6 +5,7 @@ import com.opencloudgaming.opennow.XboxRegion
 import com.opencloudgaming.opennow.XboxRouting
 import com.opencloudgaming.opennow.partnerFailureSummary
 import com.opencloudgaming.opennow.xbox.XboxHttpFailure
+import com.opencloudgaming.opennow.xbox.isTransientXboxFailure
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 
@@ -17,8 +18,7 @@ internal class XboxAuthAttempt(private val diagnostics: PartnerDiagnostics, priv
     private var primaryFailure: IOException? = null
 
     fun shouldRetry(error: IOException): Boolean {
-        fun transient(e: IOException) = e !is XboxHttpFailure || e.status == 408 || e.status in 500..599
-        return transient(error) || (step == "xgpuwebf2p" && primaryFailure?.let(::transient) == true)
+        return isTransientXboxFailure(error) || (step == "xgpuwebf2p" && primaryFailure?.let(::isTransientXboxFailure) == true)
     }
 
     private var pollErrors = 0

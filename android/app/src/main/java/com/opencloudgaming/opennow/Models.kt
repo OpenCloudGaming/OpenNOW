@@ -1522,7 +1522,7 @@ internal fun gameMembershipRequirement(
 
 /** A catalog property, independent of whether this account already has the required plan. */
 internal fun GameInfo.hasPremiumMembershipMarker(): Boolean =
-    membershipTierLabel?.let { label ->
+    partnerPremiumMarker || membershipTierLabel?.let { label ->
         val normalized = normalizeMembershipTier(label)
         // GFN localizes minimumMembershipTierLabel in the Arabic catalog.
         label.trim() == "مميز" || normalized.contains("PREMIUM") ||
@@ -1738,6 +1738,7 @@ data class GameInfo(
     val isInLibrary: Boolean = false,
     val selectedVariantIndex: Int = 0,
     val variants: List<GameVariant> = emptyList(),
+    val partnerPremiumMarker: Boolean = false,
 )
 
 private val primaryCatalogStoreKeys = setOf(
@@ -1924,6 +1925,7 @@ internal fun mergeGameInfo(left: GameInfo, right: GameInfo): GameInfo {
         screenshotUrls = (left.screenshotUrls + right.screenshotUrls).distinct(),
         tvBannerUrl = left.tvBannerUrl ?: right.tvBannerUrl,
         playType = left.playType ?: right.playType,
+        partnerPremiumMarker = left.partnerPremiumMarker || right.partnerPremiumMarker,
         membershipTierLabel = left.membershipTierLabel ?: right.membershipTierLabel,
         publisherName = left.publisherName ?: right.publisherName,
         contentRatings = (left.contentRatings + right.contentRatings).distinct(),

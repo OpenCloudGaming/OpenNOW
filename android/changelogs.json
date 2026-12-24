@@ -3,12 +3,20 @@
     "version": "2.9.1",
     "notes": [
       "Material 3 and Liquid Glass Support",
+      "HDR10 support up to 4K 60 FPS on supported devices (Advanced options)",
+      "Long press your profile picture to switch accounts",
+      "New option to hold Select on your controller to toggle mouse mode",
+      "Key combos, Key wheel and Sprint lock for on screen keyboard controls",
+      "Button and outline opacity settings",
+      "You can now use an image as the entire button",
+      "Fullscreen game screenshots",
       "Updated controller sharing to share more preset options",
       "Fixed controller layout manager",
       "Fixed free tier game settings not being saved",
       "Stream recovery improvements",
       "Better Overlay settings",
-      "Recording optimizations"
+      "Recording optimizations",
+      "**XCloud** provider support (beta) | Settings > Account > Add Account > XCloud"
     ]
   },
   "232": {

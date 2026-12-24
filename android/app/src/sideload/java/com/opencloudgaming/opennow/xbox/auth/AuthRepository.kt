@@ -5,6 +5,7 @@ import com.opencloudgaming.opennow.XboxRegion
 import com.opencloudgaming.opennow.XboxRouting
 import com.opencloudgaming.opennow.PartnerDiagnostics
 import com.opencloudgaming.opennow.xbox.XboxHttpFailure
+import com.opencloudgaming.opennow.xbox.retryXboxRequest
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
@@ -213,20 +214,8 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
         throw java.net.SocketTimeoutException("Device code expired before sign-in completed.")
     }
 
-    /** Retries transient network failures; DNS blips are common on mobile. */
-    private suspend fun <T> XboxAuthAttempt.retrying(times: Int = 3, block: suspend () -> T): T {
-        var attempt = 0
-        while (true) {
-            try {
-                return block()
-            } catch (e: IOException) {
-                attempt++
-                if (attempt >= times || !shouldRetry(e)) throw e
-                retries++
-                delay(500L * attempt)
-            }
-        }
-    }
+    private suspend fun <T> XboxAuthAttempt.retrying(block: suspend () -> T): T =
+        retryXboxRequest(::shouldRetry, { retries++ }, block)
 
     private suspend fun XboxAuthAttempt.refreshAndLogin(): XCloudSessionAuth = withContext(Dispatchers.IO) {
         val refreshToken = refreshToken()

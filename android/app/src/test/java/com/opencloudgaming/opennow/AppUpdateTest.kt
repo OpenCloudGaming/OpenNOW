@@ -214,7 +214,11 @@ class AppUpdateTest {
     fun sideloadInstallSourceAllowsApkUpdaterWhenBuildSupportsIt() {
         val update = AndroidUpdateState(
             status = AndroidUpdateStatus.Available,
-            installSource = AndroidAppInstallSource(installerPackageNames = emptySet(), apkUpdatesSupportedByBuild = true),
+            installSource = AndroidAppInstallSource(
+                installerPackageNames = emptySet(),
+                apkUpdatesSupportedByBuild = true,
+                playStoreReleaseBuild = false,
+            ),
             availableVersionName = "0.6.7",
             availableVersionCode = 22,
         )

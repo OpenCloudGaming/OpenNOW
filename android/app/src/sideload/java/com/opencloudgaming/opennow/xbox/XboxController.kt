@@ -23,6 +23,7 @@ internal fun CloudTitle.asGame(inLibrary: Boolean): GameInfo {
         id = key, uuid = key, launchAppId = titleId, title = name,
         imageUrl = imageUrl.ifBlank { null }, genres = genres, tvBannerUrl = banner,
         publisherName = publisher, playType = "PLAY", playabilityState = "AVAILABLE",
+        partnerPremiumMarker = premium,
         searchText = "$name $publisher Xbox".lowercase(),
         availableStores = listOf("XBOX"), isInLibrary = inLibrary,
         variants = listOf(GameVariant(key, "XBOX", librarySelected = inLibrary,
