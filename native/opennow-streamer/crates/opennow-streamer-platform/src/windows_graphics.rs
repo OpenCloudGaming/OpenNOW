@@ -1,4 +1,6 @@
-use opennow_streamer_platform_windows::{AdoptedD3d11Context, D3d11Frame};
+use opennow_streamer_platform_windows::{
+    AdoptedD3d11Context, D3d11Frame, D3d11RecordedFrame, D3d11TextureFormat,
+};
 
 use crate::{
     GraphicsApi, GraphicsColorSpace, GraphicsContext, GraphicsFrame, GraphicsFrameInfo,
@@ -11,6 +13,25 @@ impl From<opennow_streamer_platform_windows::D3d11ColorSpace> for GraphicsColorS
             opennow_streamer_platform_windows::D3d11ColorSpace::Sdr709 => Self::Sdr709,
             opennow_streamer_platform_windows::D3d11ColorSpace::Pq2020 => Self::Pq2020,
             opennow_streamer_platform_windows::D3d11ColorSpace::Hlg2020 => Self::Hlg2020,
+        }
+    }
+}
+
+impl From<&D3d11RecordedFrame> for GraphicsRecordedFrame {
+    fn from(frame: &D3d11RecordedFrame) -> Self {
+        Self {
+            resource: frame.texture() as usize as u64,
+            resource_view: 0,
+            color_space: frame.color_space.into(),
+            texture_format: match frame.texture_format {
+                D3d11TextureFormat::Rgba8 => GraphicsTextureFormat::Rgba8,
+                D3d11TextureFormat::Rgb10A2 => GraphicsTextureFormat::Rgb10A2,
+            },
+            width: frame.width,
+            height: frame.height,
+            frame_slot: frame.frame_slot,
+            generation: frame.generation,
+            presentation_time_ns: frame.presentation_time_ns,
         }
     }
 }
@@ -52,23 +73,6 @@ impl GraphicsFrame for D3d11Frame {
             )
         }
         .map_err(|error| error.to_string())?;
-        Ok(GraphicsRecordedFrame {
-            resource: frame.texture as usize as u64,
-            resource_view: 0,
-            color_space: frame.color_space.into(),
-            texture_format: match frame.texture_format {
-                opennow_streamer_platform_windows::D3d11TextureFormat::Rgba8 => {
-                    GraphicsTextureFormat::Rgba8
-                }
-                opennow_streamer_platform_windows::D3d11TextureFormat::Rgb10A2 => {
-                    GraphicsTextureFormat::Rgb10A2
-                }
-            },
-            width: frame.width,
-            height: frame.height,
-            frame_slot: frame.frame_slot,
-            generation: frame.generation,
-            presentation_time_ns: frame.presentation_time_ns,
-        })
+        Ok((&frame).into())
     }
 }

@@ -52,7 +52,13 @@ void HdrOutput::attach(QQuickWindow *window)
             && api != QSGRendererInterface::Metal) return;
     m_window = window;
     m_waylandOutput->attach(window);
+#if defined(Q_OS_WIN)
+    // Qt calls D3D11 beginFrame immediately after beforeFrameBegin, even
+    // if a callback destroyed the swapchain and its replacement failed.
+    connect(window, &QQuickWindow::afterFrameEnd, this,
+#else
     connect(window, &QQuickWindow::beforeFrameBegin, this,
+#endif
             &HdrOutput::updateOutput, Qt::DirectConnection);
     connect(window, &QQuickWindow::sceneGraphInvalidated, this, [this] {
         m_probeRequested.store(true);
@@ -182,6 +188,16 @@ void HdrOutput::updateOutput()
         publish({});
         return;
     }
+#if defined(Q_OS_WIN)
+    // Let Qt finish its own resize/device-loss recovery before applying a
+    // format change. A successful transition is used by the next frame.
+    // Keep the published HDR state: Qt emits afterFrameEnd for the failed
+    // beginFrame too, and a brief loss must not withdraw HDR support.
+    if (!d->hasActiveSwapchain || !d->hasRenderableSwapchain) {
+        m_probeRequested.store(true);
+        return;
+    }
+#endif
     if (m_outputPass) {
         d->redirect.commandBuffer = sc->currentFrameCommandBuffer();
         auto target = m_window->renderTarget();
@@ -226,6 +242,14 @@ void HdrOutput::updateOutput()
             delete nextPass;
             nextPass = nullptr;
             sc->setFormat(attempt);
+#if defined(Q_OS_WIN)
+            // D3D11 render-pass descriptors are format-independent. Keep
+            // Qt's descriptor alive for existing graphics pipelines.
+            if (previousPass) {
+                sc->setRenderPassDescriptor(previousPass);
+                return sc->createOrResize();
+            }
+#endif
             nextPass = sc->newCompatibleRenderPassDescriptor();
             if (!nextPass) return false;
             sc->setRenderPassDescriptor(nextPass);
@@ -252,6 +276,10 @@ void HdrOutput::updateOutput()
         d->hasActiveSwapchain = result.created;
         d->hasRenderableSwapchain = result.created;
         d->swapchainJustBecameRenderable = !result.created;
+#if defined(Q_OS_WIN)
+        // Request the next frame so Qt can retry if both formats failed.
+        QMetaObject::invokeMethod(m_window, &QQuickWindow::update, Qt::QueuedConnection);
+#endif
     };
     if (desired != sc->format() || !d->hasActiveSwapchain || !d->hasRenderableSwapchain)
         changeFormat(desired);

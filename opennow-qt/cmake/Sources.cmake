@@ -122,3 +122,9 @@ qt_add_executable(opennow-qt
     ${OPENNOW_STREAM_PRESENTATION_SOURCES}
 )
 target_link_libraries(opennow-qt PRIVATE opennow-generic-hid opennow-steam-input)
+if(WIN32)
+    target_sources(opennow-qt PRIVATE
+        src/diagnostics/WindowsCrashDiagnostics.cpp
+        src/diagnostics/WindowsCrashDiagnostics.h
+    )
+endif()

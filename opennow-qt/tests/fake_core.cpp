@@ -189,6 +189,7 @@ int main(int argc, char **argv)
             std::cout << "{\"type\":\"response\",\"id\":\"" << id
                       << "\",\"ok\":true,\"result\":{}}\n" << std::flush;
         } else if (method == "test.exit") {
+            std::cerr << "core final diagnostic without newline" << std::flush;
             return 23;
         } else {
             std::cout << "{\"type\":\"response\",\"id\":\"" << id

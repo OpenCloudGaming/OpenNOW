@@ -500,6 +500,7 @@ pub struct OpenNowStreamer {
     max_command_bytes: usize,
     graphics: RenderThreadGraphics,
     frame_publisher: GraphicsFramePublisher,
+    frame_available: Arc<Mutex<Option<FrameAvailableCallback>>>,
     input: EmbeddedInputCapture,
     hid: Arc<HidRuntime>,
     #[cfg(target_os = "windows")]
@@ -521,16 +522,21 @@ impl OpenNowStreamer {
         exit_hook: impl FnOnce() + Send + 'static,
     ) -> Result<Self, OpenNowStreamerStatus> {
         validate_config(&config)?;
+        let frame_available = Arc::new(Mutex::new(Some(FrameAvailableCallback {
+            function: config.frame_available_callback,
+            user_data: config.user_data as usize,
+        })));
+        let callback = Arc::clone(&frame_available);
+        let (graphics, frame_publisher) = RenderThreadGraphics::new(move || {
+            let callback = callback.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(callback) = *callback {
+                callback.invoke();
+            }
+        });
         let callback = |function| Callback {
             function,
             user_data: config.user_data as usize,
         };
-        let frame_available = FrameAvailableCallback {
-            function: config.frame_available_callback,
-            user_data: config.user_data as usize,
-        };
-        let (graphics, frame_publisher) =
-            RenderThreadGraphics::new(move || frame_available.invoke());
         let engine_frame_publisher = frame_publisher.clone();
         let presentation = Arc::new(PresentationTimingState::default());
         let engine_presentation = Arc::clone(&presentation);
@@ -615,6 +621,7 @@ impl OpenNowStreamer {
             },
             graphics,
             frame_publisher,
+            frame_available,
             input: EmbeddedInputCapture::new(captured_input),
             hid,
             #[cfg(target_os = "windows")]
@@ -648,6 +655,12 @@ impl OpenNowStreamer {
     }
 
     fn shutdown(&mut self) {
+        // A Media Foundation worker can outlive the scene and the engine. Close
+        // its callback and wait for any active notification before freeing user_data.
+        self.frame_available
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         self.cancellation.cancel();
         if let Some(commands) = self.commands.take() {
             let _ = commands.send(WorkerCommand::Destroy);
@@ -980,6 +993,8 @@ pub unsafe extern "C" fn opennow_streamer_set_log_file(
         };
         match log::set_log_file(path) {
             Ok(()) => {
+                #[cfg(target_os = "windows")]
+                log::install_panic_logging();
                 log::log_line("INFO", "engine", "file log configured");
                 OpenNowStreamerStatus::Ok
             }
@@ -2433,6 +2448,7 @@ mod tests {
         changed: Condvar,
         frames_available: AtomicUsize,
         response_gate: Mutex<Option<CallbackGate>>,
+        frame_gate: Mutex<Option<CallbackGate>>,
         worker_exited: Option<std::sync::mpsc::Sender<()>>,
     }
 
@@ -2490,6 +2506,12 @@ mod tests {
 
     unsafe extern "C" fn collect_frame_available(user_data: *mut c_void) {
         let messages = unsafe { &*(user_data as *const CallbackMessages) };
+        let gate = messages.frame_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv_timeout(Duration::from_secs(5));
+            let _ = gate.completed.send(());
+        }
         messages.frames_available.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -4798,6 +4820,69 @@ mod tests {
             unsafe { opennow_streamer_destroy(handle) },
             OpenNowStreamerStatus::Ok
         );
+    }
+
+    #[test]
+    fn destroy_drains_frame_notifications_from_a_detached_publisher() {
+        use std::sync::mpsc;
+
+        let (entered, callback_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (completed, callback_completed) = mpsc::channel();
+        let messages = CallbackMessages {
+            frame_gate: Mutex::new(Some(CallbackGate {
+                id: "",
+                entered,
+                release: released,
+                completed,
+            })),
+            ..CallbackMessages::default()
+        };
+        let handle = Box::new(graphics_test_handle(&messages));
+        assert_eq!(
+            unsafe { opennow_streamer_set_graphics_context(&*handle, &ffi_graphics_context()) },
+            OpenNowStreamerStatus::Ok
+        );
+        let publisher = handle.frame_publisher();
+        let lease = publisher.context().unwrap();
+        let decoder = thread::spawn(move || {
+            publisher
+                .publish(
+                    lease,
+                    Arc::new(TestGraphicsFrame {
+                        sequence: 1,
+                        recorded: Arc::new(RecordedCommands::default()),
+                        panic_on_record: false,
+                        error: None,
+                    }),
+                )
+                .unwrap();
+        });
+        callback_entered
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        handle.graphics.shutdown().unwrap();
+        let (finished, completion) = mpsc::channel();
+        let destroy = thread::spawn(move || {
+            let status = unsafe { opennow_streamer_destroy(Box::into_raw(handle)) };
+            finished.send(status).unwrap();
+        });
+        let early = completion.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        callback_completed
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let returned_early = early.is_ok();
+        let status =
+            early.unwrap_or_else(|_| completion.recv_timeout(Duration::from_secs(5)).unwrap());
+        decoder.join().unwrap();
+        destroy.join().unwrap();
+        assert!(
+            !returned_early,
+            "destroy returned with a live frame callback"
+        );
+        assert_eq!(status, OpenNowStreamerStatus::Ok);
+        assert_eq!(messages.frames_available.load(Ordering::Relaxed), 1);
     }
 
     struct CancellationTestRuntime {

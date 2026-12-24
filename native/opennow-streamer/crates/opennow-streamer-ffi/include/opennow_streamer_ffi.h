@@ -449,6 +449,8 @@ OpenNowStreamerStatus opennow_streamer_acquire_latest_frame(
  * QQuickRhiItem begins its render pass. The conversion may open its own offscreen pass or encode
  * barriers, which is invalid inside the item's pass. After this returns, import/sample output's
  * GPU texture in the QQuickRhiItem pass on the same command stream.
+ * Keep the frame token live through texture import. The D3D11 token retains a COM reference
+ * even if the decoder is reset before the host has imported the resulting texture.
  */
 OpenNowStreamerStatus opennow_streamer_record_frame(
     const OpenNowStreamer *handle,

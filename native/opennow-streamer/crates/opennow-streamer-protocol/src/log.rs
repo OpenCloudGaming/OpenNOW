@@ -104,6 +104,10 @@ fn write_line(level: &str, area: &str, message: &str) {
     let Some(state) = guard.as_mut() else {
         return;
     };
+    write_to_file(state, level, area, message);
+}
+
+fn write_to_file(state: &mut LogState, level: &str, area: &str, message: &str) {
     // Single-line discipline: embedded newlines would break log parsers.
     let flat: String = message
         .chars()
@@ -124,6 +128,36 @@ fn write_line(level: &str, area: &str, message: &str) {
     if state.file.write_all(line.as_bytes()).is_ok() {
         state.bytes += line.len() as u64;
     }
+}
+
+/// Records panic locations for a GUI host with no visible stderr. A panic in
+/// the logger itself must never wait for or re-enter the file sink.
+#[cfg(target_os = "windows")]
+pub fn install_panic_logging() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(mut guard) = state().try_lock()
+                && let Some(state) = guard.as_mut()
+            {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed");
+                let location = info.location().map_or_else(
+                    || "unknown location".to_owned(),
+                    |location| location.to_string(),
+                );
+                // Panic payloads can contain protocol data, so log only the location.
+                write_to_file(
+                    state,
+                    "ERROR",
+                    "panic",
+                    &format!("thread={name} at {location}"),
+                );
+            }
+            previous_hook(info);
+        }));
+    });
 }
 
 /// Timed, payload-free connection stage. An early return is visible as incomplete.
