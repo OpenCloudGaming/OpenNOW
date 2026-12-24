@@ -1513,9 +1513,7 @@ struct GameDetailsFacts: Equatable {
     var isEmpty: Bool { lastPlayed == nil && !showsLocalHistory }
 
     static func displayDate(_ raw: String) -> String {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { return raw }
+        guard let date = CloudGame.parseLastPlayedInstant(raw) else { return raw }
         return date.formatted(date: .abbreviated, time: .omitted)
     }
 
@@ -3104,12 +3102,26 @@ extension View {
         store: OpenNOWStore,
         onLaunch: @escaping (CloudGame, GameLaunchOption) -> Void
     ) -> some View {
-        sheet(item: selectedGame) { game in
+        modifier(LauncherSelectionModifier(selectedGame: selectedGame, store: store, onLaunch: onLaunch))
+    }
+}
+
+private struct LauncherSelectionModifier: ViewModifier {
+    @Binding var selectedGame: CloudGame?
+    let store: OpenNOWStore
+    let onLaunch: (CloudGame, GameLaunchOption) -> Void
+    @State private var selection: (game: CloudGame, option: GameLaunchOption)?
+
+    func body(content: Content) -> some View {
+        // Launch after the dismissal: a main-queue hop can still land inside UIKit's animation.
+        content.sheet(item: $selectedGame, onDismiss: {
+            guard let selection else { return }
+            self.selection = nil
+            onLaunch(selection.game, selection.option)
+        }) { game in
             GameLauncherSelectionSheet(game: game) { option in
-                selectedGame.wrappedValue = nil
-                DispatchQueue.main.async {
-                    onLaunch(game, option)
-                }
+                selection = (game, option)
+                selectedGame = nil
             }
             .environmentObject(store)
         }
@@ -3121,9 +3133,10 @@ extension View {
         item: Binding<Item?>,
         heightFraction: CGFloat,
         maxHeight: CGFloat,
+        onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> Sheet
     ) -> some View {
-        fullScreenCover(item: item) { value in
+        fullScreenCover(item: item, onDismiss: onDismiss) { value in
             OpenNOWBottomSheetHost(heightFraction: heightFraction, maxHeight: maxHeight) {
                 content(value)
             }

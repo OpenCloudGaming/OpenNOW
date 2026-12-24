@@ -148,6 +148,10 @@ struct QueueActivityPresentation {
 
     var canResume: Bool { !isStale && state.phase == .ready }
 
+    var elapsedWaitStart: Date? {
+        state.phase == .ready ? nil : state.waitStartedAt
+    }
+
     /// The progress tint (§4d): the theme's `focus` as the app sent it, or Nocturne's.
     var progressTintHex: UInt32 {
         guard let hex = state.focusHex, hex <= 0xFFFFFF else { return Self.nocturneFocusHex }
@@ -202,7 +206,12 @@ struct QueueActivityPresentation {
         return "\(status). \(detail). \(progressLabel): \(progress.formatted(.percent.precision(.fractionLength(0))))"
     }
 
-    var destination: URL? {
-        URL(string: isStale ? "opennow://" : "opennow://resume")
+    func destination(sessionId: String) -> URL? {
+        guard !isStale else { return URL(string: "opennow://") }
+        var components = URLComponents()
+        components.scheme = "opennow"
+        components.host = "resume"
+        components.queryItems = [URLQueryItem(name: "session", value: sessionId)]
+        return components.url
     }
 }

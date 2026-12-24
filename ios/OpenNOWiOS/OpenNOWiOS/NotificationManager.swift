@@ -25,13 +25,18 @@ actor NotificationManager {
 
     private let readyNotificationId = "com.opencloudgaming.opennow.sessionReady"
     private let setupNotificationId = "com.opencloudgaming.opennow.seatSetup"
+    /// Changes when notifications are cancelled, so a send still waiting for permission is dropped.
+    private var generation = UUID()
 
     func requestPermission() async {
         _ = await ensureAuthorization()
     }
 
     func sendQueueReadyNotification(gameTitle: String) async {
-        guard await ensureAuthorization() else { return }
+        let requestGeneration = generation
+        guard await ensureAuthorization(), requestGeneration == generation else { return }
+        notificationCenter.removeDeliveredNotifications(withIdentifiers: [setupNotificationId])
+        notificationCenter.removePendingNotificationRequests(withIdentifiers: [setupNotificationId])
 
         let content = UNMutableNotificationContent()
         content.title = "Session Ready!"
@@ -47,7 +52,8 @@ actor NotificationManager {
     }
 
     func sendQueueSetupNotification(gameTitle: String) async {
-        guard await ensureAuthorization() else { return }
+        let requestGeneration = generation
+        guard await ensureAuthorization(), requestGeneration == generation else { return }
 
         let content = UNMutableNotificationContent()
         // "Seat allocated" is NVIDIA's internal vocabulary for its own allocator, not something a
@@ -65,6 +71,7 @@ actor NotificationManager {
     }
 
     func cancelSessionNotifications() {
+        generation = UUID()
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [readyNotificationId, setupNotificationId])
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [readyNotificationId, setupNotificationId])
     }
