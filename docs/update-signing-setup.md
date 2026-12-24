@@ -1,7 +1,7 @@
 # Activate update signing
 
 Publication requires a protected `qt-update-signing` environment and an installed
-production key. Each signing job runs separately on `blacksmith-2vcpu-ubuntu-2404`; no manually registered `opennow-release-signer` is needed. The workflow does not
+production key. Each signing job runs separately on `ubuntu-24.04`; no manually registered `opennow-release-signer` is needed. The workflow does not
 create the environment, configure its protections, or install a production key.
 
 ## Configure the protected signer
@@ -12,7 +12,7 @@ create the environment, configure its protections, or install a production key.
    signs and publishes without an approval step. "Prevent self-review" blocks every deployment
    when you are the only reviewer, so turn it on only once a second reviewer exists. Disable
    administrator bypass where the repository plan permits it.
-4. Retain the separate signing jobs on `blacksmith-2vcpu-ubuntu-2404`. Do not combine signing with
+4. Retain the separate signing jobs on `ubuntu-24.04`. Do not combine signing with
    platform build or test jobs.
 5. Keep signing workspaces uncached. Each signing job checks for Python 3.11 or newer,
    OpenSSL 3, `jq`, and GNU checksum tools before accessing the seed. Do not execute

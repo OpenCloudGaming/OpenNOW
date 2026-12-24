@@ -26,7 +26,7 @@ jobs:
       group: qt-sdk-windows-qualification-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
       cancel-in-progress: true
     name: ${{ matrix.arch == 'x64' && 'Native Windows x64' || 'Windows ARM64 cross-build on x64' }}
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: windows-2022
     timeout-minutes: 360
     strategy:
       fail-fast: false

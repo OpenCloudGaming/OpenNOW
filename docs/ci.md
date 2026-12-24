@@ -1,9 +1,8 @@
 # Qt/native CI
 
 This fork's CI runs in GitHub Actions on [volturine/OpenNOW](https://github.com/volturine/OpenNOW)
-on [Blacksmith](https://www.blacksmith.sh) runners. Blacksmith only serves GitHub organizations,
-which is why the fork lives under the `volturine` organization; its GitHub App must be installed on
-the repository or every job stays queued. `main` is the only long-lived branch.
+on standard GitHub-hosted runners, which are free for public repositories. `main` is the only
+long-lived branch.
 
 ## Triggers
 
@@ -23,21 +22,22 @@ called by `qt-release`) builds all three platforms on x64 and ARM64.
 
 | Work | Runner |
 | --- | --- |
-| Shared checks and small jobs | `blacksmith-2vcpu-ubuntu-2404` |
-| Linux x64 checks | `blacksmith-16vcpu-ubuntu-2404` |
-| Linux x64 packages | `blacksmith-8vcpu-ubuntu-2404` |
-| Linux ARM64 packages | `blacksmith-8vcpu-ubuntu-2404-arm` |
-| Windows x64 checks | `blacksmith-16vcpu-windows-2025` |
-| Windows x64 and ARM64 packages | `blacksmith-8vcpu-windows-2025` |
-| macOS ARM64 checks and packages, `qt-ci` Intel cross-builds | `blacksmith-6vcpu-macos-15` |
-| Release Intel macOS packages | GitHub-hosted `macos-15-intel` |
-| Update-signing jobs | `blacksmith-2vcpu-ubuntu-2404`, separate job, no workspace cache |
+| Shared checks, Linux x64 checks and packages | `ubuntu-24.04` |
+| Linux ARM64 packages | `ubuntu-24.04-arm` |
+| Windows x64 checks, Windows x64 and ARM64 packages | `windows-2022` |
+| macOS ARM64 checks and packages, `qt-ci` Intel cross-builds | `macos-15` |
+| Release Intel macOS packages | `macos-15-intel` |
+| iOS TestFlight builds | `xcode-27` |
+| Update-signing jobs | `ubuntu-24.04`, separate job, no workspace cache |
 
-Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3.
-Linux Rust targets are kept on Blacksmith sticky disks (`useblacksmith/stickydisk`); other
-platforms use `actions/cache`. Blacksmith bills larger machines as multiples of its 2-vCPU
-minute (16 vCPU counts 16x, the macOS machine 20x), so a full `qt-ci` run uses far more
-than the free monthly allowance.
+Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3. Windows
+stays on `windows-2022` because it carries Visual Studio 2022, the compiler the Qt
+`msvc2022` packages are built for; `windows-2025` moves to newer Visual Studio releases.
+
+These machines are small (4 vCPUs, 3 on macOS), so a run with empty caches takes noticeably
+longer, especially on Windows and macOS. GitHub sometimes has no free macOS ARM64 machine and
+cancels the job after about 15 minutes without starting it ("not acquired by Runner"). That is
+not a build failure: rerun the failed jobs.
 
 Windows desktop-application tests are not run by GitHub Actions. Windows x64 checks run
 Cargo tests, `ctest -L ci-unit`, and the signed update-helper integration. Windows ARM64 is
@@ -53,8 +53,8 @@ packaging, smoke, and signing steps are unchanged.
 
 - **Qt SDK:** `install-qt-action` caches the downloaded SDK and Windows ARM64 host tools.
 - **Rust:** `.github/actions/rust-build-cache` saves complete Cargo target directories,
-  including vendored native libraries, build-script outputs, and Cargo fingerprints, on a
-  Blacksmith sticky disk on Linux and as `actions/cache` archives elsewhere. Keys separate operating systems, architectures, caller
+  including vendored native libraries, build-script outputs, and Cargo fingerprints, as
+  `actions/cache` archives. Keys separate operating systems, architectures, caller
   namespaces, Rust and native toolchains, ABI settings, and the committed vendor tree,
   then the lockfiles and source commit, with compatible fallbacks. Cargo still checks
   source changes, features, profiles, and dependency versions; a cache hit is not
@@ -134,4 +134,4 @@ ordinary PR validation.
 
 References: [Cargo build timings](https://doc.rust-lang.org/cargo/reference/timings.html),
 [GitHub cache matching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching),
-[Blacksmith runners](https://docs.blacksmith.sh/blacksmith-runners/overview).
+[GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).

@@ -26,30 +26,15 @@ runs:
         import sys
         sys.argv = ["rust-build-cache.py", "prepare"]
         runpy.run_path(".github/scripts/rust-build-cache.py", run_name="__main__")
-    - name: Mount Linux Rust Sticky Disk
-      if: runner.os == 'Linux'
-      uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26
-      with:
-        key: ${{ steps.identity.outputs.disk-key }}
-        path: ${{ runner.temp }}/opennow-rust-cache
-        commit: ${{ steps.identity.outputs.save }}
-    - name: Hydrate Rust targets and verified source timestamps
-      if: runner.os == 'Linux'
-      shell: python
-      run: |
-        import runpy
-        import sys
-        sys.argv = ["rust-build-cache.py", "link"]
-        runpy.run_path(".github/scripts/rust-build-cache.py", run_name="__main__")
     - name: Restore and register post-job Rust archive save
-      if: runner.os != 'Linux' && steps.identity.outputs.save == 'true'
+      if: steps.identity.outputs.save == 'true'
       uses: actions/cache@v4
       with:
         path: ${{ steps.identity.outputs.paths }}
         key: ${{ steps.identity.outputs.archive-key }}
         restore-keys: ${{ steps.identity.outputs.restore-keys }}
     - name: Restore read-only Rust archive
-      if: runner.os != 'Linux' && steps.identity.outputs.save != 'true'
+      if: steps.identity.outputs.save != 'true'
       uses: actions/cache/restore@v4
       with:
         path: ${{ steps.identity.outputs.paths }}

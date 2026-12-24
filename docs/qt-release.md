@@ -42,8 +42,7 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    existing tag (`gh release create --verify-tag`), checks the tag again, and publishes the
    release as the latest one.
 
-CI runs on [Blacksmith](https://www.blacksmith.sh) runners except the Intel macOS build, which
-uses GitHub-hosted `macos-15-intel`; see [`ci.md`](ci.md).
+CI runs on GitHub-hosted runners; see [`ci.md`](ci.md).
 
 ## Environments and secrets
 
@@ -71,7 +70,7 @@ The matching public key is in `opennow-qt/packaging/update-public-key.base64`
 (`GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=`). Preflight rejects a different key to keep
 deployed fork clients working. The workflow embeds it in every core. Platform build workers never
 receive the seed; the signing job derives the public key from it, compares it with the embedded
-key, signs with OpenSSL, and verifies every signature. It runs on `blacksmith-2vcpu-ubuntu-2404`
+key, signs with OpenSSL, and verifies every signature. It runs on `ubuntu-24.04`
 without a workspace cache, treats packages as data, and never executes them. Missing or
 mismatched credentials fail the run; nothing falls back to unsigned updates.
 
