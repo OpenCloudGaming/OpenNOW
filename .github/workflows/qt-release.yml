@@ -74,16 +74,9 @@ jobs:
             qt-arch: win64_msvc2022_64
             target-arch: x64
             parallel: "4"
-          - label: macos-arm64
-            os: macos-15
-            qt-host: mac
-            qt-arch: clang_64
-            target-arch: arm64
-            parallel: "3"
     env:
       CARGO_TERM_COLOR: always
       OPENNOW_CHECKOUT: ${{ matrix.label == 'windows-x64' && 'O:/' || github.workspace }}
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.label == 'macos-arm64' && '13.0' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/qt-unit-tests
@@ -93,6 +86,26 @@ jobs:
           qt-arch: ${{ matrix.qt-arch }}
           target-arch: ${{ matrix.target-arch }}
           parallel: ${{ matrix.parallel }}
+
+  # GitHub cancels a macOS ARM64 job when it has no free machine for it. That must not hold back
+  # the other platforms, so publish accepts "cancelled" here, but never "failure".
+  checks-macos:
+    needs: contracts
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      OPENNOW_CHECKOUT: ${{ github.workspace }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/qt-unit-tests
+        with:
+          label: macos-arm64
+          qt-host: mac
+          qt-arch: clang_64
+          target-arch: arm64
+          parallel: "3"
 
   candidate:
     needs: preflight
@@ -105,7 +118,13 @@ jobs:
     secrets: inherit
 
   publish:
-    needs: [preflight, contracts, checks, candidate]
+    needs: [preflight, contracts, checks, checks-macos, candidate]
+    # A candidate without its signed inventory has no artifact, so the download below stops the run.
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      needs.contracts.result == 'success' && needs.checks.result == 'success' &&
+      contains(fromJSON('["success", "cancelled"]'), needs.checks-macos.result) &&
+      contains(fromJSON('["success", "cancelled"]'), needs.candidate.result)
     runs-on: ubuntu-24.04
     environment: qt-production-release
     permissions:
@@ -131,14 +150,23 @@ jobs:
           (cd release && sha256sum --check --strict SHA256SUMS)
       - name: Prepare public release notes
         run: |
+          macos=""
+          for arch in arm64 x64; do
+            package="OpenNOW-Qt-$RELEASE_VERSION-Darwin-$arch.dmg"
+            label=$([[ "$arch" == arm64 ]] && echo "Apple Silicon (arm64)" || echo "Intel (x64)")
+            if [[ -f "release/$package" ]]; then
+              macos+="Use \`$package\` for $label; it requires macOS 13+ and is Developer ID-signed and notarized."$'\n'
+            else
+              macos+="This release has no macOS package for $label: GitHub had no free Mac to build it. An installed Mac app stays on its version until a later release includes one."$'\n'
+            fi
+          done
           cat > release-notes.md <<EOF
           OpenNOW $RELEASE_VERSION, built and released by the volturine fork of OpenNOW: https://github.com/volturine/OpenNOW
 
           This build uses Qt Quick and a native Rust streaming engine. It keeps OpenNOW's app name and app IDs, so it installs over an existing OpenNOW and keeps its settings.
 
           The fork signs its update manifests with its own Ed25519 key. Installs from upstream OpenNOW cannot verify fork updates, so the first install from this fork is manual on every platform; later fork releases update in the app.
-          The macOS DMGs require macOS 13+ and are Developer ID-signed and notarized.
-          Use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\` for Apple Silicon (arm64) or \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-x64.dmg\` for Intel (x64).
+          ${macos%$'\n'}
           Windows packages are not code-signed, so Windows SmartScreen warns before the first launch; choose More info, then Run anyway.
           Linux AppImages include embedded update information and .zsync sidecars for external delta-update tools. Make the AppImage executable before launching.
           DEBs bundle Qt and SDL3; install with \`sudo apt install ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.deb\` (use arm64 on ARM systems) to install system dependencies, including pkexec for update authorization.

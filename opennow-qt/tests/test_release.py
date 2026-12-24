@@ -14,11 +14,14 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class ReleaseTest(unittest.TestCase):
-    def release_notes(self, version):
+    def release_notes(self, version, macos=("arm64", "x64")):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "release").mkdir()
+            for arch in macos:
+                (Path(directory) / f"release/OpenNOW-Qt-{version}-Darwin-{arch}.dmg").touch()
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
                 env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40},
@@ -32,7 +35,14 @@ class ReleaseTest(unittest.TestCase):
                          "Intel (x64)", "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
                          "OpenNOW-Qt-1.2.3-Darwin-x64.dmg"):
             self.assertIn(required, notes)
-        self.assertNotIn("Intel macOS is not included", notes)
+        self.assertNotIn("no macOS package", notes)
+
+    def test_release_notes_name_the_macos_packages_a_release_lacks(self):
+        notes = self.release_notes("1.2.3", macos=("x64",))
+        self.assertIn("no macOS package for Apple Silicon (arm64)", notes)
+        self.assertIn("OpenNOW-Qt-1.2.3-Darwin-x64.dmg", notes)
+        self.assertNotIn("Darwin-arm64.dmg", notes)
+        self.assertNotIn("Darwin", self.release_notes("1.2.3", macos=()))
 
     def test_stable_version_uses_project_version_without_nightly_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -137,7 +147,7 @@ class ReleaseTest(unittest.TestCase):
                          "      source_commit: ${{ github.sha }}\n",
                          "      update_public_key: " + (ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(),
                          "    secrets: inherit\n",
-                         "needs: [preflight, contracts, checks, candidate]",
+                         "needs: [preflight, contracts, checks, checks-macos, candidate]",
                          "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
                          "  group: qt-release\n  cancel-in-progress: false\n"):
@@ -148,6 +158,11 @@ class ReleaseTest(unittest.TestCase):
         for label in ("linux-x64", "windows-x64", "macos-arm64"):
             self.assertIn(f"label: {label}", workflow)
         publisher = workflow.split("  publish:\n", 1)[1]
+        for required in ("needs.preflight.result == 'success'", "needs.contracts.result == 'success'",
+                         "needs.checks.result == 'success'",
+                         """contains(fromJSON('["success", "cancelled"]'), needs.checks-macos.result)""",
+                         """contains(fromJSON('["success", "cancelled"]'), needs.candidate.result)"""):
+            self.assertIn(required, publisher)
         self.assertIn("environment: qt-production-release", publisher)
         self.assertIn("persist-credentials: false", publisher)
         self.assertNotIn("secrets.", workflow)

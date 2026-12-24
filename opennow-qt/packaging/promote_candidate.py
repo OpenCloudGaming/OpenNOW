@@ -14,6 +14,12 @@ def assemble(source, destination, version, commit, public_key):
     }
     if version == "1.0.7":
         assets = {name for name in assets if not name.endswith(".flatpak")}
+    # A macOS architecture GitHub had no machine for is absent as a whole, never in part.
+    present = {path.name for path in source.rglob("*")}
+    for arch in ("x64", "arm64"):
+        prefix = f"OpenNOW-Qt-{version}-Darwin-{arch}."
+        if not any(name.startswith(prefix) for name in present):
+            assets = {name for name in assets if not name.startswith(prefix)}
     expected = assets | {name + ".manifest.json" for name in assets}
     files = {}
     paths = {}
@@ -56,7 +62,7 @@ def assemble(source, destination, version, commit, public_key):
         verify_manifests(staged, version, asset_info, public_key)
         candidate_only = f"OpenNOW-Qt-{version}-Darwin-x64.zip"
         for name in (candidate_only, candidate_only + ".manifest.json"):
-            (staged / name).unlink()
+            (staged / name).unlink(missing_ok=True)
         asset_info = [asset for asset in asset_info if asset["name"] != candidate_only]
         metadata = {"version": version, "sourceCommit": commit,
                     "platformSigning": "macos-developer-id", "windowsSigningMode": lines[3].split("=", 1)[1],

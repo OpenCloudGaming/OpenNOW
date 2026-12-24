@@ -105,7 +105,7 @@ The publish job assembles the release only from that run's inventory, with the e
 source SHA and the version from the tag. It verifies the production-key signatures before flattening
 and publishing the unchanged packages and manifests, verifies the Intel macOS ZIP and its
 manifest, then excludes both from publication. The Apple Silicon ZIP remains public.
-The resulting 32-file release includes fifteen assets, fifteen manifests, metadata
+A complete release has 32 files: fifteen assets, fifteen manifests, metadata
 and checksums. The macOS Developer ID identity and notarization are preserved; releases must
 not replace these with ad-hoc packages because the update helper rejects a changed signing
 identity. Release notes use GitHub-generated changelogs. Installation guidance is in

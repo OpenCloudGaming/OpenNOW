@@ -20,6 +20,8 @@ from update_signing import digest, verify_manifests
 class CandidatePromotionTest(unittest.TestCase):
     version = "1.2.3"
 
+    macos = ("x64", "arm64")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -33,6 +35,8 @@ class CandidatePromotionTest(unittest.TestCase):
             f"OpenNOW-Qt-{self.version}-Darwin-{arch}.{extension}"
             for arch in ("x64", "arm64") for extension in ("dmg", "zip")
         }
+        names = {name for name in names if "-Darwin-" not in name
+                 or name.split("-Darwin-", 1)[1].split(".", 1)[0] in self.macos}
         if self.version == "1.0.7":
             names = {name for name in names if not name.endswith(".flatpak")}
         for name in names:
@@ -225,8 +229,42 @@ class CandidatePromotionTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
+class MissingMacosCandidatePromotionTest(unittest.TestCase):
+    version = "1.2.3"
+    macos = ()
+    setUp = CandidatePromotionTest.setUp
+    promote = CandidatePromotionTest.promote
+
+    def test_promotes_the_other_platforms_when_github_had_no_mac(self):
+        self.promote()
+        info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
+        self.assertEqual(len(info["assets"]), 12)
+        self.assertFalse(any("Darwin" in path.name for path in self.destination.iterdir()))
+        verify_manifests(self.destination, self.version, info["assets"], self.public)
+
+    def test_still_requires_every_windows_package(self):
+        next(self.source.rglob("*-Windows-x64-setup.exe")).unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.promote()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
+class IntelOnlyMacosCandidatePromotionTest(unittest.TestCase):
+    version = "1.2.3"
+    macos = ("x64",)
+    setUp = CandidatePromotionTest.setUp
+    promote = CandidatePromotionTest.promote
+
+    def test_promotes_the_architecture_that_was_built(self):
+        self.promote()
+        self.assertEqual([path.name for path in sorted(self.destination.glob("*Darwin*"))], [
+            "OpenNOW-Qt-1.2.3-Darwin-x64.dmg", "OpenNOW-Qt-1.2.3-Darwin-x64.dmg.manifest.json"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
 class NativeOnlyCandidatePromotionTest(unittest.TestCase):
     version = "1.0.7"
+    macos = CandidatePromotionTest.macos
     setUp = CandidatePromotionTest.setUp
     promote = CandidatePromotionTest.promote
     rehash = CandidatePromotionTest.rehash

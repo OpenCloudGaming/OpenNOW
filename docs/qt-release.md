@@ -18,7 +18,8 @@ Credentials are set up once; see [Set up signed Qt releases](qt-release-signing-
    `fork` is the remote for volturine/OpenNOW. The tag is the version: every package is built as
    `1.1.0`. It must be newer than every release the fork has published; the run stops otherwise.
    Do not bump `opennow-qt/CMakeLists.txt`; its version only names local and manual test builds.
-3. The run publishes the release when every job passes. No approval is needed unless you turn on
+3. The run publishes the release when every job passes, or when only macOS jobs were cancelled
+   (see [Releases without macOS](#releases-without-macos)). No approval is needed unless you turn on
    required reviewers (see [Environments and secrets](#environments-and-secrets)).
 4. Check the published release and install it on each platform you can reach. The hardware
    rows in [`qt-acceptance.md`](qt-acceptance.md) are not run by CI.
@@ -80,9 +81,17 @@ A failed run publishes nothing. Fix the problem on `main`, push it, and push a n
 (for example `v1.0.8`). Do not move or reuse the old tag. The failed run can leave a draft
 release; delete the draft, and the tag if you want it gone, before moving on.
 
+## Releases without macOS
+
+GitHub often has no free macOS ARM64 machine and cancels the job after about 15 minutes without
+starting it. The release then goes out without that macOS architecture, and its notes say so.
+Installed Mac apps are not offered a release that has no package for them. A macOS job that runs
+and fails still stops the release. To ship macOS later, push a new patch tag; do not rerun a
+published release's run.
+
 ## Package set
 
-Each release has fourteen packages, two AppImage `.zsync` sidecars, a sibling
+A complete release has fourteen packages, two AppImage `.zsync` sidecars, a sibling
 `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
 built and verified, but left out of the release because older Windows updaters can mistake
 `Darwin-x64.zip` for a Windows package; Intel Macs update from the DMG. File counts are in
@@ -108,7 +117,8 @@ Checksums only detect corruption; they do not say who published a package.
 
 ## What CI verifies
 
-- The inventory step fails unless every platform, architecture, sidecar, and manifest is present
+- Apart from a whole macOS architecture GitHub had no machine for, the inventory step fails
+  unless every platform, architecture, sidecar, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
 - Windows packages must contain every binary in
