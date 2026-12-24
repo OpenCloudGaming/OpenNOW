@@ -37,7 +37,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -78,36 +77,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.floor
-
-internal enum class LoginService { Nvidia, Boosteroid, Xbox }
-
-@Composable
-internal fun LoginServiceSelector(
-    selected: LoginService?,
-    onNvidia: () -> Unit,
-    onBoosteroid: () -> Unit,
-    onXbox: () -> Unit,
-    nvidiaChoice: (@Composable () -> Unit)? = null,
-) {
-    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (nvidiaChoice != null) nvidiaChoice()
-        else FilterChip(
-            selected = selected == LoginService.Nvidia,
-            onClick = onNvidia,
-            label = { Text(stringResource(R.string.login_service_nvidia)) },
-        )
-        FilterChip(
-            selected = selected == LoginService.Boosteroid,
-            onClick = onBoosteroid,
-            label = { Text(stringResource(R.string.boosteroid_name)) },
-        )
-        FilterChip(
-            selected = selected == LoginService.Xbox,
-            onClick = onXbox,
-            label = { Text(stringResource(R.string.xbox_name)) },
-        )
-    }
-}
 
 @Composable
 internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
@@ -193,31 +162,11 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 24.dp))
-                if (BOOSTEROID_AVAILABLE) {
-                    if (deviceLoginPrompt == null && !normalLoginBusy && !state.partner.signingIn) {
-                        val showAllianceOptions = state.providers.size > 1 ||
-                            !state.selectedProvider.code.equals("NVIDIA", ignoreCase = true)
-                        LoginServiceSelector(
-                            selected = LoginService.Nvidia,
-                            onNvidia = {},
-                            onBoosteroid = viewModel::signInToBoosteroid,
-                            onXbox = { viewModel.addCloudAccount(xboxLoginProvider) },
-                            nvidiaChoice = if (showAllianceOptions) {
-                                {
-                                    ProviderPicker(
-                                        state.providers,
-                                        state.selectedProvider,
-                                        viewModel::selectProvider,
-                                        serviceName = stringResource(R.string.login_service_nvidia),
-                                    )
-                                }
-                            } else null,
-                        )
-                    }
-                } else {
+                // Additional cloud services are offered only through Settings → Add account.
+                if (state.providers.size > 1 && deviceLoginPrompt == null && !normalLoginBusy) {
                     ProviderPicker(state.providers, state.selectedProvider, viewModel::selectProvider)
+                    Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 }
-                Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 deviceLoginPrompt?.let { prompt ->
                     DeviceLoginPanel(prompt = prompt, phase = state.launchPhase, onCancel = viewModel::cancelLogin)
                 } ?: Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -241,7 +190,6 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                         Text(
                             when {
                                 state.launchPhase.isNotBlank() -> state.launchPhase
-                                BOOSTEROID_AVAILABLE -> stringResource(R.string.action_sign_in)
                                 preferDeviceCodeLogin -> stringResource(R.string.login_tv_start, state.selectedProvider.displayName)
                                 else -> stringResource(R.string.login_with_provider, state.selectedProvider.displayName)
                             },

@@ -65,11 +65,7 @@ internal class ChangelogRepository(context: Context) {
             preferences.getInt("seen_version_code", 0)
         } else null
         if (previous != null && previous >= current) return emptyList()
-        val wasUpdatedInstall = previous == null && runCatching {
-            @Suppress("DEPRECATION")
-            val packageInfo = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
-            packageInfo.lastUpdateTime > packageInfo.firstInstallTime
-        }.getOrDefault(false)
+        val wasUpdatedInstall = previous == null && appContext.wasUpdatedInstall()
         val pending = changelogsForPlayUpdate(
             entries = if (installSource.usesGooglePlayUpdates) entries else emptyList(),
             previousVersionCode = previous,

@@ -746,9 +746,8 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
     val accountActionsEnabled = state.accountActionsEnabled
     val context = LocalContext.current
     var addAccountPromptOpen by remember { mutableStateOf(false) }
-    val addAccountProviders = remember(state.providers, state.selectedProvider) {
-        accountProviderOptions(state.providers, state.selectedProvider) +
-            if (BOOSTEROID_AVAILABLE) listOf(boosteroidLoginProvider, xboxLoginProvider) else emptyList()
+    val addAccountProviders = remember(state.providers, state.selectedProvider, state.savedAccounts, state.authSession) {
+        state.addAccountProviderOptions()
     }
     if (addAccountPromptOpen) {
         AddAccountProviderDialog(
@@ -1401,10 +1400,14 @@ private fun AuthSession.toSavedAccount(): SavedAccount =
         providerCode = provider.code,
     )
 
-private fun accountProviderOptions(providers: List<LoginProvider>, selectedProvider: LoginProvider): List<LoginProvider> =
-    (providers + selectedProvider)
-        .distinctBy { it.providerIdentityKey() }
-        .ifEmpty { listOf(selectedProvider) }
+internal fun OpenNowUiState.addAccountProviderOptions(): List<LoginProvider> {
+    val geforceProviders = (providers + selectedProvider).distinctBy { it.providerIdentityKey() }
+    if (!BOOSTEROID_AVAILABLE) return geforceProviders
+    // Partner presentations hide authSession, but retain the saved GeForce NOW accounts.
+    val hasGeForce = authSession != null || savedAccounts.any { it.brand == CloudBrand.GeForce }
+    return if (hasGeForce) geforceProviders + listOf(boosteroidLoginProvider, xboxLoginProvider)
+        else geforceProviders + boosteroidLoginProvider
+}
 
 private fun List<LoginProvider>.preferredProvider(provider: LoginProvider): LoginProvider =
     firstOrNull { it.sameProvider(provider) }

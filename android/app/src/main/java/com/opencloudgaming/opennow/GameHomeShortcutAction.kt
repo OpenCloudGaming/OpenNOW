@@ -22,7 +22,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 internal fun needsDesktopShortcutHint(sdk: Int, manufacturer: String, brand: String): Boolean =
@@ -36,8 +40,11 @@ internal class GameHomeShortcutAction(val enabled: Boolean, val onClick: () -> U
 internal fun gameHomeShortcutAction(game: GameInfo, defaultVariantId: String?): GameHomeShortcutAction? {
     val context = LocalContext.current
     var supported by remember(context) { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        supported = supportsGameHomeShortcutPinning(context)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(context, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            supported = withContext(Dispatchers.IO) { supportsGameHomeShortcutPinning(context) }
+        }
     }
     val variants = remember(game.variants) { launchableGameVariants(game.variants).filter { it.id.isNotBlank() } }
     if (!supported || variants.isEmpty()) return null

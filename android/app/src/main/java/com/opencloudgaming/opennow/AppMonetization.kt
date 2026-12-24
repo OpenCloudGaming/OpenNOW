@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 
 internal const val APP_MONETIZATION_PREFS_NAME = "opennow_monetization"
+private const val SUPPORT_NOTICE_KEY = "support_notice_dismissed"
 private const val CUSTOMIZATION_UNLOCKED_KEY = "customization_unlocked"
 
 /** Installation-level grants and acknowledgements stay outside editable settings and exports. */
@@ -21,7 +22,7 @@ internal class AppMonetizationPreferences(context: Context) {
         get() = prefs.getBoolean(CUSTOMIZATION_UNLOCKED_KEY, false)
 
     val supportNoticeDismissed: Boolean
-        get() = prefs.getBoolean("support_notice_dismissed", false)
+        get() = prefs.getBoolean(SUPPORT_NOTICE_KEY, false)
 
     fun unlockCustomization() {
         prefs.edit().putBoolean(CUSTOMIZATION_UNLOCKED_KEY, true).apply()
@@ -31,8 +32,16 @@ internal class AppMonetizationPreferences(context: Context) {
         prefs.edit().remove(CUSTOMIZATION_UNLOCKED_KEY).apply()
     }
 
+    // This announcement explains the transition to ads for existing users. Persist the
+    // first-install decision so a later update cannot bring it back for new users.
+    fun initializeSupportNotice(wasUpdatedInstall: () -> Boolean) {
+        if (!prefs.contains(SUPPORT_NOTICE_KEY)) {
+            prefs.edit().putBoolean(SUPPORT_NOTICE_KEY, !wasUpdatedInstall()).apply()
+        }
+    }
+
     fun dismissSupportNotice() {
-        prefs.edit().putBoolean("support_notice_dismissed", true).apply()
+        prefs.edit().putBoolean(SUPPORT_NOTICE_KEY, true).apply()
     }
 
     fun flushBeforeReset() {

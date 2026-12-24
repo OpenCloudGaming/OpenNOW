@@ -39,13 +39,13 @@ internal fun androidStreamForegroundServiceType(
             0
         }
 
-internal fun shouldPrepareAndroidStreamMicrophone(
+internal inline fun shouldPrepareAndroidStreamMicrophone(
     state: OpenNowUiState,
-    permissionGranted: Boolean,
+    permissionGranted: () -> Boolean,
 ): Boolean =
     shouldKeepAndroidStreamAlive(state) &&
         (state.activeStreamSettings ?: state.settings.stream).microphoneMode != MicrophoneMode.Disabled &&
-        permissionGranted
+        permissionGranted()
 
 class AndroidStreamKeepAliveNotifier(context: Context) {
     private val appContext = context.applicationContext
@@ -63,11 +63,9 @@ class AndroidStreamKeepAliveNotifier(context: Context) {
         cancellationApplied = false
 
         val title = state.streamGame?.title ?: "OpenNOW"
-        val microphoneCaptureActive = shouldPrepareAndroidStreamMicrophone(
-            state = state,
-            permissionGranted = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED,
-        )
+        val microphoneCaptureActive = shouldPrepareAndroidStreamMicrophone(state) {
+            appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        }
         requestStart(title, microphoneCaptureActive)
     }
 
@@ -111,6 +109,9 @@ class AndroidStreamKeepAliveNotifier(context: Context) {
                     putExtra(STREAM_SERVICE_EXTRA_MICROPHONE_CAPTURE, microphoneCaptureActive)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Do channel IPC on the command worker before Android starts the promotion timer.
+                    ensureStreamNotificationChannel(appContext)
+                    if (commandVersion.get() != version) return@dispatch
                     appContext.startForegroundService(intent)
                 } else {
                     appContext.startService(intent)
@@ -192,8 +193,11 @@ class AndroidStreamKeepAliveService : AndroidForegroundService() {
     }
 }
 
+// A service created directly or after process death still prepares its own channel.
+@Volatile private var streamChannelPrepared = false
+
 private fun ensureStreamNotificationChannel(context: Context) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || streamChannelPrepared) return
     val notificationManager = context.applicationContext.getSystemService(NotificationManager::class.java)
     val channel = NotificationChannel(
         STREAM_CHANNEL_ID,
@@ -205,6 +209,7 @@ private fun ensureStreamNotificationChannel(context: Context) {
         setShowBadge(false)
     }
     notificationManager.createNotificationChannel(channel)
+    streamChannelPrepared = true
 }
 
 private fun buildStreamNotification(context: Context, title: String, text: String): Notification {

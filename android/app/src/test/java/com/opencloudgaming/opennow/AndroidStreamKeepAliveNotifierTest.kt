@@ -43,20 +43,20 @@ class AndroidStreamKeepAliveNotifierTest {
             activeStreamSettings = StreamSettings(microphoneMode = MicrophoneMode.VoiceActivity),
         )
 
-        assertTrue(shouldPrepareAndroidStreamMicrophone(readyMicrophoneState, permissionGranted = true))
-        assertFalse(shouldPrepareAndroidStreamMicrophone(readyMicrophoneState, permissionGranted = false))
+        assertTrue(shouldPrepareAndroidStreamMicrophone(readyMicrophoneState) { true })
+        assertFalse(shouldPrepareAndroidStreamMicrophone(readyMicrophoneState) { false })
         assertFalse(
             shouldPrepareAndroidStreamMicrophone(
                 readyMicrophoneState.copy(
                     activeStreamSettings = StreamSettings(microphoneMode = MicrophoneMode.Disabled),
                 ),
-                permissionGranted = true,
+                permissionGranted = { error("Inactive microphone should skip the permission query") },
             ),
         )
         assertFalse(
             shouldPrepareAndroidStreamMicrophone(
                 readyMicrophoneState.copy(page = AppPage.Home),
-                permissionGranted = true,
+                permissionGranted = { error("Inactive microphone should skip the permission query") },
             ),
         )
     }

@@ -3,11 +3,7 @@ package com.opencloudgaming.opennow
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.SystemClock
 import androidx.annotation.StringRes
 import android.view.KeyEvent
 import android.widget.Toast
@@ -200,7 +196,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
-import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -457,25 +453,8 @@ internal fun HomeScreen(
 
 @Composable
 private fun StoreOfflineNotice() {
-    val context = LocalContext.current.applicationContext
-    val connectivity = remember(context) { context.getSystemService(ConnectivityManager::class.java) } ?: return
-    var offline by remember { mutableStateOf(false) }
-    LifecycleStartEffect(connectivity) {
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                offline = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            }
-
-            override fun onLost(network: Network) {
-                offline = true
-            }
-        }
-        connectivity.registerDefaultNetworkCallback(callback)
-        // No callback is sent when the screen opens without a default network.
-        offline = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true
-        onStopOrDispose { connectivity.unregisterNetworkCallback(callback) }
-    }
+    val application = LocalContext.current.applicationContext as? OpenNowApplication ?: return
+    val offline by application.catalogConnectivity.offline.collectAsStateWithLifecycle()
     if (!offline) return
     Text(
         text = stringResource(R.string.store_no_internet),
@@ -4545,53 +4524,12 @@ internal fun gameTvBannerImageUrl(context: Context, game: GameInfo?): String? {
     return optimizedNvidiaImageUrl(url, wideImageRequestWidth(context))
 }
 
-/**
- * Cached because the measurement below is a binder round trip to the system server, and the URL
- * builders that need it are called from composable bodies — once per artwork, per recomposition.
- * A carousel that re-runs on a timer turned that into a steady drip of IPC for a number that only
- * changes when the network does.
- */
-private object ImageRequestWidthCache {
-    private const val TTL_MS = 30_000L
-
-    @Volatile
-    private var cachedWidth = 0
-
-    @Volatile
-    private var cachedAtMs = 0L
-
-    @Volatile
-    private var cachedDisplayWidth = 0
-
-    fun width(context: Context): Int {
-        val now = SystemClock.elapsedRealtime()
-        val displayWidth = context.resources.displayMetrics.widthPixels
-        val cached = cachedWidth
-        if (cached != 0 && displayWidth == cachedDisplayWidth && now - cachedAtMs < TTL_MS) return cached
-        val measured = measureWideImageRequestWidth(context, displayWidth)
-        cachedWidth = measured
-        cachedDisplayWidth = displayWidth
-        cachedAtMs = now
-        return measured
-    }
-}
-
-private fun wideImageRequestWidth(context: Context): Int = ImageRequestWidthCache.width(context)
-
-private fun measureWideImageRequestWidth(context: Context, displayWidth: Int): Int {
-    val connectivity = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    val capabilities = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
-    val downstreamKbps = capabilities?.linkDownstreamBandwidthKbps ?: 0
-    val networkWidth = when {
-        downstreamKbps >= 25_000 -> 1920
-        downstreamKbps in 10_000 until 25_000 -> 1600
-        downstreamKbps in 3_000 until 10_000 -> 1280
-        downstreamKbps in 1 until 3_000 -> 960
-        capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true -> 1600
-        capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 960
-        else -> 1280
-    }
-    return boundedWideImageRequestWidth(networkWidth, displayWidth)
+private fun wideImageRequestWidth(context: Context): Int {
+    val connectivity = (context.applicationContext as? OpenNowApplication)?.catalogConnectivity
+    return boundedWideImageRequestWidth(
+        connectivity?.artworkWidth ?: CatalogConnectivity.DEFAULT_WIDTH,
+        context.resources.displayMetrics.widthPixels,
+    )
 }
 
 /**

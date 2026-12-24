@@ -27,6 +27,7 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     private val startupDataReady = CompletableDeferred<Unit>()
     private val diagnosticsReady = CompletableDeferred<Unit>()
     @Volatile private var artworkImageLoader: ImageLoader? = null
+    internal val catalogConnectivity = CatalogConnectivity()
     internal val httpClient by lazy(::defaultHttpClient)
     internal val serverInfoRepository by lazy { GfnServerInfoRepository(httpClient) }
     internal val bugReportReplies by lazy { BugReportReplyNotifications(this) }
@@ -72,6 +73,11 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
                     authStore.state.value
                 }
             }
+            runCatching {
+                AppMonetizationPreferences(this@OpenNowApplication).initializeSupportNotice {
+                    wasUpdatedInstall()
+                }
+            }.onFailure { Log.w(OPENNOW_DEBUG_LOG_TAG, "Cannot initialize support notice", it) }
             startupDataReady.complete(Unit)
             if (isTelevisionDevice()) {
                 delay(TV_BACKGROUND_SERVICE_START_DELAY_MS)

@@ -1094,25 +1094,21 @@ internal fun ProviderPicker(
     providers: List<LoginProvider>,
     selected: LoginProvider,
     onSelect: (LoginProvider) -> Unit,
-    serviceName: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     BackHandler(enabled = expanded) { expanded = false }
     Box {
-        if (serviceName == null) {
-            OutlinedButton(onClick = { expanded = true }) { Text(selected.displayName) }
-        } else {
-            val label = if (selected.code.equals("NVIDIA", ignoreCase = true)) serviceName
-                else "$serviceName · ${selected.displayName}"
-            FilterChip(
-                selected = true,
-                onClick = { expanded = true },
-                label = { Text(label) },
-                trailingIcon = {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-        }
+        val serviceName = stringResource(R.string.login_service_nvidia)
+        val label = if (selected.code.equals("NVIDIA", ignoreCase = true)) serviceName
+            else "$serviceName · ${selected.displayName}"
+        FilterChip(
+            selected = true,
+            onClick = { expanded = true },
+            label = { Text(label) },
+            trailingIcon = {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
+            },
+        )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             providers.forEach { provider ->
                 DropdownMenuItem(

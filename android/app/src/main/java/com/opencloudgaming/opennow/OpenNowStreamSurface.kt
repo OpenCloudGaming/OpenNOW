@@ -52,6 +52,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -142,7 +144,10 @@ internal fun StreamScreen(
     var keyboardSyncedText by remember(session?.sessionId) { mutableStateOf<String?>(null) }
     var audioMuted by remember { mutableStateOf(false) }
     var touchLayoutEditing by remember(gameLayoutKey, activeTouchLayout?.id) { mutableStateOf(false) }
-    var statusBarDragging by remember(session?.sessionId) { mutableStateOf(false) }
+    val streamReady = state.isNativeStreamReady()
+    var statusBarDragging by remember(session?.sessionId, streamReady, state.settings.overlay.locked) {
+        mutableStateOf(false)
+    }
     var streamGuideOpen by remember(session?.sessionId) { mutableStateOf(false) }
     var streamGuideStep by remember(session?.sessionId) { mutableStateOf(StreamGuideStep.OpenControls) }
     var statsVisible by remember(state.settings.showStatsOnLaunch) { mutableStateOf(state.settings.showStatsOnLaunch) }
@@ -155,7 +160,6 @@ internal fun StreamScreen(
     val videoTransportFallbackReason = state.streamVideoRecoveryReason
     var controllerMouseAssistEnabled by remember(session?.sessionId) { mutableStateOf(false) }
     var controllerMouseEmulationEnabled by remember(session?.sessionId) { mutableStateOf(state.settings.controllerMouseEmulation) }
-    val streamReady = state.isNativeStreamReady()
     val crashDiagnostics = (context.applicationContext as OpenNowApplication).javaCrashDiagnostics
     DisposableEffect(session?.sessionId, streamReady, streamState, streamGuideOpen, controlsOpen) {
         crashDiagnostics.streamContext = "streamReady=$streamReady state=$streamState guide=$streamGuideOpen controls=$controlsOpen"
@@ -282,9 +286,6 @@ internal fun StreamScreen(
         mouseScrollSensitivity = state.settings.stream.mouseScrollSensitivity,
     )
     val streamTransportIdentity = session?.nativeStreamTransportIdentity()
-    LaunchedEffect(streamReady, session?.sessionId, state.settings.overlay.locked) {
-        if (!streamReady || state.settings.overlay.locked) statusBarDragging = false
-    }
     val openStreamKeyboard = {
         NativeStreamInputRouter.setStreamUiActive(true)
         controlsOpen = false
@@ -872,7 +873,9 @@ internal fun StreamScreen(
     val serverNegotiatedResolution = session?.monitorSnapshot?.returnedResolution
         ?: session?.negotiatedStreamProfile?.resolution
     val serverFinalSelectedResolution = session?.monitorSnapshot?.finalSelectedResolution
-    val decodedResolution = streamStats.resolution
+    // Only a resolution change affects the video surface. Sample-level reads belong in
+    // the stats pill, controls panel and warning collector, outside this composition scope.
+    val decodedResolution by remember { derivedStateOf { streamStats.resolution } }
     val activeStreamMode = remember(
         requestedStreamSettings,
         launchStreamSettings,
@@ -897,15 +900,16 @@ internal fun StreamScreen(
             viewModel.recordActiveStreamMode(activeStreamMode, videoTransportFallbackReason)
         }
     }
-    LaunchedEffect(streamReady, streamStats) {
-        val candidate = if (streamReady) {
-            streamNetworkWarning(streamStats)
-        } else {
-            null
+    LaunchedEffect(streamReady, networkWarningGate) {
+        if (!streamReady) {
+            networkWarningGate.update(null)
+            return@LaunchedEffect
         }
-        networkWarningGate.update(candidate)?.let { warning ->
-            networkNotice = warning
-            networkNoticeSequence += 1
+        snapshotFlow { streamStats }.collect { sample ->
+            networkWarningGate.update(streamNetworkWarning(sample))?.let { warning ->
+                networkNotice = warning
+                networkNoticeSequence += 1
+            }
         }
     }
     LaunchedEffect(networkNoticeSequence) {
@@ -945,7 +949,7 @@ internal fun StreamScreen(
                 inputLayout = inputLayout,
                 settings = streamSettings,
                 viewportSettings = requestedStreamSettings,
-                decodedResolution = streamStats.resolution,
+                decodedResolution = decodedResolution,
                 serverNegotiatedResolution = session.monitorSnapshot?.returnedResolution
                     ?: session.negotiatedStreamProfile?.resolution,
                 serverFinalSelectedResolution = session.monitorSnapshot?.finalSelectedResolution,

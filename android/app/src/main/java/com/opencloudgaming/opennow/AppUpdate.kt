@@ -622,6 +622,12 @@ internal fun androidUpdateStorageDir(context: Context): File =
     File(context.applicationContext.filesDir, "updates")
 
 @Suppress("DEPRECATION")
+internal fun Context.wasUpdatedInstall(): Boolean = runCatching {
+    val info = packageManager.getPackageInfo(packageName, 0)
+    info.lastUpdateTime > info.firstInstallTime
+}.getOrDefault(false)
+
+@Suppress("DEPRECATION")
 internal fun detectAndroidAppInstallSource(context: Context): AndroidAppInstallSource {
     val appContext = context.applicationContext
     val packageManager = appContext.packageManager

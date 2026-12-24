@@ -15,7 +15,8 @@ Release and debug builds include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The `
 ## Cloud services in APK builds
 
 Direct APKs offer GeForce NOW, Boosteroid and Xbox Cloud Gaming in the same Store, Library
-and Settings screens. Choose a service at sign-in or use **Settings → Accounts**. Each service
+and Settings screens. Sign in to GeForce NOW first, then use **Settings → Accounts → Add account**
+to connect Boosteroid or Xbox Cloud Gaming. Each service
 keeps separate credentials, catalog and streaming sessions.
 
 Select **Xbox** and enter the displayed code on Microsoft's device sign-in page. OpenNOW
