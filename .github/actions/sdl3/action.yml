@@ -17,7 +17,7 @@ inputs:
     description: Target sysroot package identity for cross-compilation caches
     default: ""
   local-directory:
-    description: Keep the installation in this folder of a self-hosted runner instead of GitHub's cache
+    description: Keep the installation in this folder of a self-hosted runner instead of GitHub's cache. A rebuild empties the folder
     default: ""
 runs:
   using: composite

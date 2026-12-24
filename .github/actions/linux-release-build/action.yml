@@ -76,14 +76,17 @@ runs:
           -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
           -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
         cmake --build build/opennow-qt-release --config Release --parallel 4
-    # The Windows checks run the shared Rust tests; only the Linux code is left for this.
+    # Pull requests run these on Windows only, so this is where the Linux code gets tested.
     - name: Test the Linux release
       if: inputs.test == 'true'
       shell: bash
       env:
         CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        OPENNOW_UPDATE_TEST_TARGET_DIR: ${{ github.workspace }}/native/opennow-core/target
       run: |
-        cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml -p opennow-streamer-platform-linux
+        cargo test --locked --manifest-path native/opennow-core/Cargo.toml
+        python3 opennow-qt/tests/run_update_helper_integration.py
+        cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace
         ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 \
           --no-tests=error -LE interactive-desktop
     # Only main may save, and a release can read what main saved. The nested cache action cannot save

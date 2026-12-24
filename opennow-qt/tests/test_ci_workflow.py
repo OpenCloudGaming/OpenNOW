@@ -400,7 +400,10 @@ class CIWorkflowTest(unittest.TestCase):
         action = LINUX_RELEASE.read_text()
         step = action.split("    - name: Test the Linux release\n", 1)[1].split("    - name:", 1)[0]
         self.assertIn("if: inputs.test == 'true'", step)
-        self.assertIn("-p opennow-streamer-platform-linux", step)
+        # Pull requests test only Windows, so every Linux-only Rust test has to run here.
+        self.assertIn("cargo test --locked --manifest-path native/opennow-core/Cargo.toml\n", step)
+        self.assertIn("python3 opennow-qt/tests/run_update_helper_integration.py\n", step)
+        self.assertIn("cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml --workspace\n", step)
         self.assertIn("--no-tests=error -LE interactive-desktop", step)
         self.assertLess(action.index("Test the Linux release"), action.index("Save Rust build state"))
         for job in (jobs((WORKFLOWS / "qt-ci.yml").read_text())["release-cache-linux"],
