@@ -202,6 +202,11 @@ def link_directory(source, destination):
     source.symlink_to(destination, target_is_directory=True)
 
 
+def set_times(path, times):
+    # Callers pass regular files only. Windows cannot set times without following links.
+    os.utime(path, ns=times, follow_symlinks=os.utime not in os.supports_follow_symlinks)
+
+
 def restore_source_mtimes(root, manifest, targets):
     started = time.monotonic()
     hydrated = time.time_ns()
@@ -245,10 +250,10 @@ def restore_source_mtimes(root, manifest, targets):
         if (isinstance(cached, dict) and cached.get("sha256") == checksum
                 and cached.get("mode") == stat.S_IMODE(before.st_mode)
                 and type(cached.get("mtime_ns")) is int and 0 <= cached["mtime_ns"] < 2**63):
-            os.utime(path, ns=(before.st_atime_ns, cached["mtime_ns"]), follow_symlinks=False)
+            set_times(path, (before.st_atime_ns, cached["mtime_ns"]))
             restored += 1
         else:
-            os.utime(path, ns=(before.st_atime_ns, max(before.st_mtime_ns, hydrated)), follow_symlinks=False)
+            set_times(path, (before.st_atime_ns, max(before.st_mtime_ns, hydrated)))
         current[relative] = {"sha256": checksum, "mode": stat.S_IMODE(before.st_mode),
                              "mtime_ns": path.lstat().st_mtime_ns}
     for relative in previous.keys() - current.keys():
@@ -263,11 +268,11 @@ def restore_source_mtimes(root, manifest, targets):
             if not (parent / "Cargo.toml").is_file():
                 continue
             build_script = parent / "build.rs"
-            name = str(build_script.relative_to(root))
+            name = build_script.relative_to(root).as_posix()
             if name in current:
                 before = build_script.lstat()
                 fresh = max(before.st_mtime_ns, hydrated)
-                os.utime(build_script, ns=(before.st_atime_ns, fresh), follow_symlinks=False)
+                set_times(build_script, (before.st_atime_ns, fresh))
                 current[name]["mtime_ns"] = fresh
             break
     manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -281,7 +286,7 @@ def restore_source_mtimes(root, manifest, targets):
 
 def main():
     parser = argparse.ArgumentParser(description="Prepare persistent full-target Cargo caches")
-    parser.add_argument("command", choices=("prepare", "link", "diagnostics"))
+    parser.add_argument("command", choices=("prepare", "link", "timestamps", "diagnostics"))
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(os.environ)
@@ -295,6 +300,12 @@ def main():
             Path(os.environ["RUNNER_TEMP"]) / "opennow-rust-cache/source-mtimes.json",
             [Path(entry["source"]) for entry in plan["links"]],
         )
+    elif args.command == "timestamps":
+        # A checkout gives every source a new timestamp, which makes Cargo rebuild unchanged crates.
+        # The manifest lives in the first Cargo target, so it is archived with the builds it describes.
+        targets = [Path(entry["source"]) for entry in plan["links"][2:]]
+        restore_source_mtimes(Path(os.environ["GITHUB_WORKSPACE"]).resolve(),
+                              targets[0] / "opennow-source-mtimes.json", targets)
     else:
         print(f"Rust cache setup: {time.time() - plan['started']:.2f}s, "
               f"{len(plan['links'])} directories, writer={plan['save']}, key={plan['disk-key']}")

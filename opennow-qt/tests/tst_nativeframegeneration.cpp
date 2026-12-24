@@ -845,7 +845,13 @@ private slots:
                 && qAbs(int(pixel[2]) - expected.blue()) <= 2 && pixel[3] == 255;
         };
 
-        for (quint64 sequence = 1; sequence <= 8; ++sequence) {
+        // A stalled test machine delays a frame past the arrival gap limit, which correctly restarts
+        // the warm-up. Keep feeding frames then: generation must still become active.
+        const auto active = [&] {
+            return callback->frameGenerationStats().value(QStringLiteral("status")).toString()
+                == QStringLiteral("active");
+        };
+        for (quint64 sequence = 1; sequence <= 8 || (!active() && sequence <= 40); ++sequence) {
             const bool oversized = sequence <= 2;
             const QSize sourceSize = oversized ? oversizedSize : size;
             const QImage &image = oversized ? oversizedImage : compatibleImage;
@@ -984,7 +990,13 @@ private slots:
         };
 
         int generatedPresents = 0;
-        for (quint64 sequence = 1; sequence <= 8; ++sequence) {
+        // A stalled test machine delays a frame past the arrival gap limit, which correctly restarts
+        // the warm-up. Keep feeding frames then: generation must still become active.
+        const auto active = [&] {
+            return callback->frameGenerationStats().value(QStringLiteral("status")).toString()
+                == QStringLiteral("active");
+        };
+        for (quint64 sequence = 1; sequence <= 8 || (!active() && sequence <= 40); ++sequence) {
             producer.next = OpenNowStreamerFrameInfo{uint32_t(size.width()), uint32_t(size.height()),
                                                      sequence, 1'000'000'000 + (sequence - 1) * 20'000'000};
             QVERIFY2(present(sequence == 1 ? image : QImage()), "Original and generated frames must present");

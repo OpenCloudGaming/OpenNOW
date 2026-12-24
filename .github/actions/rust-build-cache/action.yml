@@ -11,6 +11,16 @@ inputs:
     description: Allow saving on push or workflow_dispatch from dev/main only; false disables saving
     required: false
     default: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}
+outputs:
+  save:
+    description: Whether this job may write the archive
+    value: ${{ steps.identity.outputs.save }}
+  archive-key:
+    description: Exact archive key for this commit
+    value: ${{ steps.identity.outputs.archive-key }}
+  paths:
+    description: Newline-separated archived paths
+    value: ${{ steps.identity.outputs.paths }}
 runs:
   using: composite
   steps:
@@ -40,6 +50,13 @@ runs:
         path: ${{ steps.identity.outputs.paths }}
         key: ${{ steps.identity.outputs.archive-key }}
         restore-keys: ${{ steps.identity.outputs.restore-keys }}
+    - name: Reuse source timestamps from the restored archive
+      shell: python
+      run: |
+        import runpy
+        import sys
+        sys.argv = ["rust-build-cache.py", "timestamps"]
+        runpy.run_path(".github/scripts/rust-build-cache.py", run_name="__main__")
     - name: Report Rust cache setup timing
       shell: python
       run: |

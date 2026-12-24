@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -280,6 +281,51 @@ class RustBuildCacheTest(unittest.TestCase):
             record = json.loads(manifest.read_text())[str(source.relative_to(root))]
             self.assertEqual(record["sha256"], CACHE.file_digest(source))
             self.assertEqual(record["mtime_ns"], recorded)
+
+    def test_timestamps_command_archives_its_manifest_in_the_first_cargo_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "native/opennow-core/src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            targets = [root / "build/rust-target", root / "native/opennow-core/target"]
+            downloads = [root / "cargo-home/registry", root / "cargo-home/git"]
+            (root / "temp").mkdir()
+            (root / "temp/opennow-rust-cache-plan.json").write_text(json.dumps(
+                {"links": [{"source": str(path)} for path in downloads + targets]}))
+            environment = {"GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(root / "temp")}
+            with patch.dict(os.environ, environment), \
+                    patch.object(sys, "argv", ["rust-build-cache.py", "timestamps"]), \
+                    patch.object(CACHE.subprocess, "check_output", return_value=b"native/opennow-core/src/main.rs\0"):
+                CACHE.main()
+                recorded = source.stat().st_mtime_ns
+                os.utime(source, ns=(recorded + 10**11, recorded + 10**11))
+                CACHE.main()
+            self.assertEqual(source.stat().st_mtime_ns, recorded)
+            self.assertEqual(list(root.rglob("opennow-source-mtimes.json")), [targets[0] / "opennow-source-mtimes.json"])
+
+    def test_timestamps_are_reused_where_utime_must_follow_symlinks(self):
+        utime = os.utime
+
+        def windows_utime(path, *, ns, follow_symlinks=True):
+            if not follow_symlinks:
+                raise NotImplementedError("utime: follow_symlinks unavailable on this platform")
+            utime(path, ns=ns)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(CACHE.os, "utime", windows_utime), \
+                patch.object(CACHE.os, "supports_follow_symlinks", set()):
+            root = Path(directory).resolve()
+            source = root / "native/opennow-core/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            manifest = root / "target/source-mtimes.json"
+            with patch.object(CACHE.subprocess, "check_output", return_value=b"native/opennow-core/main.rs\0"):
+                CACHE.restore_source_mtimes(root, manifest, [])
+                recorded = source.stat().st_mtime_ns
+                utime(source, ns=(recorded + 10**11, recorded + 10**11))
+                CACHE.restore_source_mtimes(root, manifest, [])
+            self.assertEqual(source.stat().st_mtime_ns, recorded)
 
     def test_changed_new_and_deleted_sources_update_manifest_without_reusing_mtime(self):
         with tempfile.TemporaryDirectory() as directory:
