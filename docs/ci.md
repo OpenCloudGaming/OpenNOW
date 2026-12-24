@@ -98,9 +98,9 @@ an occasional cold build.
 
 Qt and native dependencies are installed before Cargo compilation. The native check
 runner uses independent core, streamer, and Qt lanes with a bounded CPU budget and
-separate logs. The core tests are the exception: they mostly wait, so they use every
-thread. Core tests finish before the signed-helper integration test cleans and
-rebuilds their shared target. That integration test keeps its single-threaded execution
+separate logs. The core tests are the exception: a core test thread uses about half
+a CPU core, so that lane runs two threads per core of its share. Core tests finish before
+the signed-helper integration test cleans and rebuilds their shared target. That integration test keeps its single-threaded execution
 and ephemeral signing key.
 
 Each Qt build directory has one CTest scheduler. Full package performance acceptance does
