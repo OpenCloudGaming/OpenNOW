@@ -65,7 +65,9 @@ def make_lanes(phase, parallel, environment):
     if phase == "test" and (parallel >= 8 or parallel == 4):
         slots = [parallel // 4, parallel // 4, parallel - 2 * (parallel // 4)]
     for (name, tasks), jobs in zip(commands, slots):
-        env = {**environment, "CARGO_BUILD_JOBS": str(jobs), "RUST_TEST_THREADS": str(jobs)}
+        # The core tests mostly wait instead of computing, and there are hundreds of them.
+        threads = parallel if name == "core" and phase == "test" else jobs
+        env = {**environment, "CARGO_BUILD_JOBS": str(jobs), "RUST_TEST_THREADS": str(threads)}
         if name == "qt":
             tasks[-1].extend(["--parallel", str(jobs)])
         if name == "core" and phase == "test":

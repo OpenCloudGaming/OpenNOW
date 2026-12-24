@@ -323,4 +323,4 @@ The ignored `selected_pipewire_output` test requires an isolated PipeWire server
 and session manager with an `Audio/Sink` node named `opennow_test_output`. Point
 `XDG_RUNTIME_DIR` at that server's private runtime directory when running the test.
 
-Release validation must additionally run authorized live sessions on Windows, Linux/X11, Linux/Wayland, Intel macOS and Apple Silicon to validate NVST interoperability, native GPU import, audio, input, recovery and device-loss behavior.
+Release validation must additionally run authorized live sessions on Windows, Linux/X11, Linux/Wayland and Apple Silicon to validate NVST interoperability, native GPU import, audio, input, recovery and device-loss behavior.

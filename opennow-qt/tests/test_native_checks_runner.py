@@ -56,11 +56,12 @@ class NativeChecksRunnerTest(unittest.TestCase):
         self.assertIn("qt-unit-tests.xml", qt)
         self.assertNotIn("--ignored", lanes[0].commands[0])
 
-    def test_test_execution_shares_existing_cores_without_oversubscription(self):
+    def test_test_execution_shares_cores_but_core_tests_use_every_thread(self):
         for total, expected in ((16, [4, 4, 8]), (8, [2, 2, 4]), (6, [2, 2, 2]), (4, [1, 1, 2])):
             with self.subTest(cores=total):
                 lanes = RUNNER.make_lanes("test", total, {"OPENNOW_CHECKOUT": "/checkout"})
-                self.assertEqual([int(lane.environment["RUST_TEST_THREADS"]) for lane in lanes], expected)
+                self.assertEqual([int(lane.environment["CARGO_BUILD_JOBS"]) for lane in lanes], expected)
+                self.assertEqual([int(lane.environment["RUST_TEST_THREADS"]) for lane in lanes], [total, *expected[1:]])
                 self.assertEqual(sum(expected), total)
 
     @patch("builtins.print")
