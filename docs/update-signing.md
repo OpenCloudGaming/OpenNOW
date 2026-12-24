@@ -92,15 +92,15 @@ Both AppImages also have versioned `.AppImage.zsync` sidecars. These test packag
 update manifests, and `RELEASE-INFO.json` records `updates` as `manual-download`.
 `platformSigning` is `unsigned`, and the macOS validation ZIP is not included.
 
-The release uses `qt-release.yml` and `qt-release-candidate.yml` and signs ten Linux,
-Windows, and macOS packages plus two AppImage sidecars. It adds
-`OpenNOW-Qt-<version>-Darwin-arm64.zip` to that set. It uses optional Windows platform signing and
+The release uses `qt-release.yml` and `qt-release-candidate.yml` and signs five packages plus
+the AppImage sidecar: the two Windows packages, the Linux x64 AppImage, the macOS DMG, and
+`OpenNOW-Qt-<version>-Darwin-arm64.zip`. It uses optional Windows platform signing and
 required macOS platform signing, isolated update signing, and a signed candidate inventory.
 See [Set up signed Qt releases](qt-release-signing-setup.md) for production credentials.
 The publish job assembles the release only from that run's inventory, with the exact tagged
 source SHA and the version from the tag. It verifies the production-key signatures before flattening
 and publishing the unchanged packages and manifests.
-A complete release has 26 files: twelve assets, twelve manifests, metadata
+A complete release has 14 files: six assets, six manifests, metadata
 and checksums. The macOS Developer ID identity and notarization are preserved; releases must
 not replace these with ad-hoc packages because the update helper rejects a changed signing
 identity. Release notes use GitHub-generated changelogs. Installation guidance is in
@@ -110,13 +110,13 @@ The inventory counts include AppImage sidecars as assets:
 
 | Inventory | Assets | Manifests | Other files | Total files |
 | --- | --- | --- | --- | --- |
-| Signed candidate | 12 | 12 | 5 | 29 |
-| Promoted stable | 12 | 12 | 2 | 26 |
+| Signed candidate | 6 | 6 | 4 | 16 |
+| Promoted stable | 6 | 6 | 2 | 14 |
 
-The promoted release includes `RELEASE-INFO.json` and `SHA256SUMS` as its other files. The nested candidate retains four platform `SHA256SUMS` files, one each for Windows and macOS and one
-per Linux architecture, plus `RELEASE-CANDIDATE-INVENTORY.txt`. Flatpak
-artifacts do not add checksum files. The candidate inventory covers all 28 other
-files; the final release checksum file covers 25 files.
+The promoted release includes `RELEASE-INFO.json` and `SHA256SUMS` as its other files. The nested candidate retains three platform
+`SHA256SUMS` files, one each for Windows, macOS, and Linux, plus
+`RELEASE-CANDIDATE-INVENTORY.txt`. The candidate inventory covers all 15 other
+files; the final release checksum file covers 13 files.
 
 These counts follow the candidate workflow's inventory step and `promote_candidate.py`. Recheck the package list and generated inventories with
 fixture-only signing keys:

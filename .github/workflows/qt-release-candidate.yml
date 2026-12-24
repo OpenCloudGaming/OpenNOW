@@ -80,213 +80,42 @@ jobs:
           [[ "$actual" == "$SOURCE_COMMIT" ]]
           echo "source_sha=$actual" >> "$GITHUB_OUTPUT"
 
-  # Linux and Flatpak are built only while the repository variable OPENNOW_ALL_PLATFORMS is "true";
-  # see docs/qt-release.md.
   linux:
-    name: linux-${{ matrix.arch }}
+    name: linux-x64
     needs: preflight
-    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     environment: qt-production-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-            build-parallel: 4
-            qt_host: linux
-            qt_arch: linux_gcc_64
-            linuxdeploy_arch: x86_64
-            linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-            qt_plugin_sha256: 15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            build-parallel: 4
-            qt_host: linux_arm64
-            qt_arch: linux_gcc_arm64
-            linuxdeploy_arch: aarch64
-            linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
-            qt_plugin_sha256: bf1c24aff6d749b5cf423afad6f15abd4440f81dec1aab95706b25f6667cdcf1
+    env:
+      OPENNOW_BUILD_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Build release
+        uses: ./.github/actions/linux-release-build
         with:
-          components: clippy, rustfmt
+          version: ${{ inputs.version }}
+          update-public-key: ${{ inputs.update_public_key }}
 
-      - name: Set up Python for the Qt installer
-        uses: actions/setup-python@v5
+      - name: Create and smoke-test the AppImage
+        uses: ./.github/actions/linux-package
         with:
-          python-version: "3.12"
-      - uses: jurplel/install-qt-action@v4
-        with:
-          setup-python: false
-          version: ${{ env.QT_VERSION }}
-          host: ${{ matrix.qt_host }}
-          target: desktop
-          arch: ${{ matrix.qt_arch }}
-          modules: qtmultimedia qtshadertools qtwaylandcompositor
-          cache: true
-          cache-key-prefix: qt-target-linux-${{ matrix.arch }}
+          arch: x86_64
+          channel: stable
+          deb: "false"
 
-      - name: Install native build dependencies
+      - name: Record artifact checksums
         shell: bash
-        run: |
-          sudo bash .github/scripts/update-ubuntu-apt.sh
-          sudo apt-get install -y clang libclang-dev libasound2-dev libdbus-1-dev libdrm-dev libpulse-dev libsecret-1-dev \
-            libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-good1.0-0 libva-dev libvulkan-dev libx11-dev \
-            libwayland-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev \
-            libxrandr-dev libxrender-dev libxss-dev libxtst-dev make mesa-vulkan-drivers nasm pkg-config wayland-protocols xvfb
-
-      - name: Install ARM64 V4L2 request dependencies
-        if: matrix.arch == 'arm64'
-        run: sudo apt-get install -y libudev-dev
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: ./.github/actions/rust-build-cache
-        with:
-          shared-key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
-          workspaces: |
-            native/opennow-core -> target
-            native/opennow-streamer -> target
-            native/opennow-core -> ../../build/opennow-qt-release/rust-target
-            native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
-            native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
-            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
-
-      - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
-        with:
-          key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
-          restore-keys: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
-          max-size: 1G
-          evict-old-files: job
-          verbose: 1
-
-      - name: Build and cache SDL3
-        uses: ./.github/actions/sdl3
-        with:
-          version: ${{ env.SDL_VERSION }}
-          target-arch: ${{ matrix.arch }}
-          parallel: 4
-
-      - name: Configure, build, and test release
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
-        run: |
-          cmake -S opennow-qt -B build/opennow-qt-release -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
-            -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
-            -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
-          cmake --build build/opennow-qt-release --config Release --parallel 4
-          ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel ${{ matrix.build-parallel }}
-
-      - name: Build DEB and AppImage
-        shell: bash
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-          EXTRA_QT_MODULES: waylandcompositor
-          LINUXDEPLOY_ARCH: ${{ matrix.linuxdeploy_arch }}
-          LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
-          QT_PLUGIN_SHA256: ${{ matrix.qt_plugin_sha256 }}
-          APPIMAGE_RUNTIME_SHA256: ${{ matrix.arch == 'arm64' && '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444' || '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d' }}
-          PACKAGE_ARCH: ${{ matrix.arch }}
-        run: |
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          mkdir -p build/release-artifacts
-          cmake --install build/opennow-qt-release --config Release --prefix "$PWD/build/AppDir/usr"
-          test -f build/AppDir/usr/lib/libopennow_streamer_ffi.so
-          test -x build/AppDir/usr/bin/opennow-streamer
-          python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib
-          curl --fail --location --retry 3 \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
-            --output "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
-          curl --fail --location --retry 3 \
-            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-${LINUXDEPLOY_ARCH}.AppImage" \
-            --output "build/linuxdeploy-plugin-qt-${LINUXDEPLOY_ARCH}.AppImage"
-          echo "$LINUXDEPLOY_SHA256  build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" | sha256sum --check --strict
-          echo "$QT_PLUGIN_SHA256  build/linuxdeploy-plugin-qt-${LINUXDEPLOY_ARCH}.AppImage" | sha256sum --check --strict
-          curl --fail --location --retry 5 --retry-all-errors --retry-max-time 300 \
-            --connect-timeout 20 --max-time 120 \
-            "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${LINUXDEPLOY_ARCH}" \
-            --output "build/appimage-runtime-${LINUXDEPLOY_ARCH}"
-          echo "$APPIMAGE_RUNTIME_SHA256  build/appimage-runtime-${LINUXDEPLOY_ARCH}" | sha256sum --check --strict
-          chmod +x build/linuxdeploy-*.AppImage build/linuxdeploy-plugin-qt-*.AppImage
-          install -Dm644 opennow-qt/packaging/opennow-vaapi-hook.sh \
-            build/AppDir/apprun-hooks/opennow-vaapi-hook.sh
-          for library in libva libva-drm; do
-            install -Dm644 "$(pkg-config --variable=libdir "$library")/$library.so.2" \
-              "build/AppDir/usr/lib/libva-fallback/$library.so.2"
-            install -Dm644 "/usr/share/doc/${library}2/copyright" \
-              "build/AppDir/usr/share/doc/${library}2/copyright"
-          done
-          export LDAI_UPDATE_INFORMATION
-          LDAI_UPDATE_INFORMATION=$(python3 opennow-qt/packaging/appimage_updates.py information \
-            --channel stable --arch "$PACKAGE_ARCH")
-          qt_plugins=$("$QT_ROOT_DIR/bin/qmake" -query QT_INSTALL_PLUGINS)
-          platform_plugins_file="$RUNNER_TEMP/opennow-platform-plugins.txt"
-          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLATFORM_PLUGINS_FILE=$platform_plugins_file" \
-            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
-          export EXTRA_PLATFORM_PLUGINS
-          EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
-          QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
-          LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
-          OUTPUT="OpenNOW-Qt-${{ inputs.version }}-Linux-${{ matrix.arch }}.AppImage" \
-            "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
-              --appdir build/AppDir \
-              --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop \
-              --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg \
-              --exclude-library 'libva.so.*' \
-              --exclude-library 'libva-drm.so.*' \
-              --exclude-library libglib-2.0.so.0 \
-              --exclude-library libgobject-2.0.so.0 \
-              --exclude-library libgio-2.0.so.0 \
-              --exclude-library libgmodule-2.0.so.0 \
-              --plugin qt --output appimage
-          cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
-            -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
-          LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
-            python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib --appdir build/AppDir
-          python3 opennow-qt/packaging/appimage_updates.py verify \
-            --channel stable --arch "$PACKAGE_ARCH" \
-            --appimage "OpenNOW-Qt-${{ inputs.version }}-Linux-${PACKAGE_ARCH}.AppImage"
-          mv OpenNOW-Qt-*.AppImage OpenNOW-Qt-*.AppImage.zsync build/release-artifacts/
-          cpack --config build/opennow-qt-release/CPackConfig.cmake \
-            -D "CPACK_PROJECT_CONFIG_FILE=$PWD/opennow-qt/packaging/LinuxBundledDeb.cmake" \
-            -D "OPENNOW_APPDIR=$PWD/build/AppDir" \
-            -C Release -G DEB -B build/release-artifacts
-          debs=(build/release-artifacts/*.deb)
-          [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
-          bash opennow-qt/packaging/verify_bundled_deb.sh "${debs[0]}"
-
-      - name: Smoke release artifacts and record checksums
-        shell: bash
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          set -euo pipefail
-          appimage=$(find build/release-artifacts -maxdepth 1 -type f -name '*.AppImage' -print -quit)
-          env -u QT_PLUGIN_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH \
-            -u QML2_IMPORT_PATH -u QML_IMPORT_PATH -u LD_LIBRARY_PATH \
-            "$appimage" --smoke-test --allow-multiple-instances --route home --reduced-motion
-          (cd build/release-artifacts && sha256sum -- *.AppImage *.AppImage.zsync *.deb > SHA256SUMS)
+        run: (cd build/qt-packages && sha256sum -- *.AppImage *.AppImage.zsync > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opennow-qt-${{ inputs.version }}-linux-${{ matrix.arch }}-signed
+          name: opennow-qt-${{ inputs.version }}-linux-x64
           path: |
-            build/release-artifacts/*.AppImage
-            build/release-artifacts/*.AppImage.zsync
-            build/release-artifacts/*.deb
-            build/release-artifacts/SHA256SUMS
+            build/qt-packages/*.AppImage
+            build/qt-packages/*.AppImage.zsync
+            build/qt-packages/SHA256SUMS
           if-no-files-found: error
 
   windows:
@@ -455,6 +284,7 @@ jobs:
           version: ${{ env.SDL_VERSION }}
           target-arch: ${{ matrix.macos-arch }}
           parallel: 8
+          local-directory: ${{ runner.tool_cache }}/opennow-sdl/${{ matrix.arch }}
 
       - name: Reuse compiled Rust code from earlier releases
         shell: bash
@@ -652,31 +482,15 @@ jobs:
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
 
-  flatpak:
-    name: Flatpak ${{ matrix.arch }}
-    needs: preflight
-    if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    uses: ./.github/workflows/qt-flatpak.yml
-    with:
-      arch: ${{ matrix.arch }}
-      version: ${{ inputs.version }}
-      update_public_key: ${{ inputs.update_public_key }}
-
   inventory:
     name: isolated-update-signing-and-inventory
     runs-on: ubuntu-24.04
     environment: qt-update-signing
-    needs: [preflight, linux, windows, macos, flatpak]
+    needs: [preflight, linux, windows, macos]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
-      needs.windows.result == 'success' &&
-      contains(fromJSON('["success", "skipped"]'), needs.linux.result) &&
-      needs.macos.result == 'success' &&
-      contains(fromJSON('["success", "skipped"]'), needs.flatpak.result)
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success'
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -696,23 +510,14 @@ jobs:
           WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
           UPDATE_PRIVATE_KEY: ${{ secrets.OPENNOW_UPDATE_ED25519_PRIVATE_KEY }}
-          ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}
         run: |
           set -euo pipefail
           if find candidate -type l -print -quit | grep -q .; then
             echo "Candidate contains a symbolic link" >&2
             exit 1
           fi
-          expected=$(for arch in x64 arm64; do
-            if [[ "$ALL_PLATFORMS" == true ]]; then
-              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
-                "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
-              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-              if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
-                printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
-              fi
-            fi
-          done
+          expected=$(printf 'OpenNOW-Qt-%s-Linux-x64.AppImage\nOpenNOW-Qt-%s-Linux-x64.AppImage.zsync\n' \
+            "$RELEASE_VERSION" "$RELEASE_VERSION"
           printf 'OpenNOW-Qt-%s-Darwin-arm64.dmg\nOpenNOW-Qt-%s-Darwin-arm64.zip\n' \
             "$RELEASE_VERSION" "$RELEASE_VERSION"
           printf 'OpenNOW-Qt-%s-Windows-x64.zip\nOpenNOW-Qt-%s-Windows-x64-setup.exe\n' \
@@ -720,7 +525,7 @@ jobs:
           actual=$(find candidate -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)
           [[ "$actual" == "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ]]
           assets=$(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
-            -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
+            -o -name '*.AppImage.zsync' -o -name '*.zip' -o -name '*-setup.exe' \) | wc -l)
           [[ "$assets" -eq $(printf '%s\n' "$expected" | wc -l) ]]
 
           signing_dir=$(mktemp -d "$RUNNER_TEMP/opennow-update-signing.XXXXXX")
@@ -758,7 +563,7 @@ jobs:
               > "$temporary"
             mv "$temporary" "$manifest"
           done < <(find candidate -type f \( -name '*.dmg' -o -name '*.AppImage' \
-            -o -name '*.AppImage.zsync' -o -name '*.flatpak' -o -name '*.deb' -o -name '*.zip' -o -name '*-setup.exe' \) -print0)
+            -o -name '*.AppImage.zsync' -o -name '*.zip' -o -name '*-setup.exe' \) -print0)
 
           manifests=$(find candidate -type f -name '*.manifest.json' | wc -l)
           [[ "$manifests" -eq "$assets" ]]

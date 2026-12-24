@@ -1,13 +1,17 @@
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+LINUX_RELEASE = ROOT / ".github/actions/linux-release-build/action.yml"
 WINDOWS_RELEASE = ROOT / ".github/actions/windows-release-build/action.yml"
 
 
@@ -16,9 +20,9 @@ def jobs(workflow):
     return dict(zip(sections[1::2], sections[2::2]))
 
 
-def windows_release_steps():
-    # The release build is a shared action; indent it like the steps of a job.
-    return WINDOWS_RELEASE.read_text().replace("\n", "\n  ").replace("inputs.arch", "matrix.arch")
+def release_steps(action):
+    # The release builds are shared actions; indent them like the steps of a job.
+    return action.read_text().replace("\n", "\n  ").replace("inputs.arch", "matrix.arch")
 
 
 class CIWorkflowTest(unittest.TestCase):
@@ -35,9 +39,10 @@ class CIWorkflowTest(unittest.TestCase):
         for name in ("qt-build.yml", "qt-release-candidate.yml"):
             with self.subTest(workflow=name):
                 workflow = (WORKFLOWS / name).read_text()
-                if name == "qt-build.yml":
-                    self.assertIn("uses: ./.github/actions/linux-package", workflow)
-                    workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
+                self.assertIn("uses: ./.github/actions/linux-package", workflow)
+                workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
+                if name == "qt-release-candidate.yml":
+                    workflow = LINUX_RELEASE.read_text() + workflow
                 self.assertIn("qtwaylandcompositor", workflow)
                 self.assertIn("EXTRA_QT_MODULES: waylandcompositor", workflow)
                 deploy = workflow.index("--plugin qt")
@@ -50,14 +55,16 @@ class CIWorkflowTest(unittest.TestCase):
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         entries = jobs(ci)
-        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "release-cache", "build"})
+        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "release-cache",
+                                        "release-cache-linux", "build"})
         self.assertIn("uses: ./.github/workflows/qt-checks.yml", entries["contracts"])
         self.assertNotIn("    if:", entries["contracts"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", entries["build"])
         self.assertIn("    needs: [contracts, preflight]\n", entries["build"])
         self.assertIn("uses: ./.github/workflows/qt-build.yml", entries["build"])
-        self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", entries["release-cache"])
-        self.assertNotIn("upload-artifact", entries["release-cache"])
+        for name in ("release-cache", "release-cache-linux"):
+            self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", entries[name])
+            self.assertNotIn("upload-artifact", entries[name])
         self.assertIn("  pull_request:\n", ci)
         self.assertIn("  push:\n", ci)
         self.assertEqual(ci.count('      - ".github/workflows/qt-checks.yml"'), 2)
@@ -334,23 +341,72 @@ class CIWorkflowTest(unittest.TestCase):
                 self.assertEqual(len(configures), 1)
                 self.assertIn("-DBUILD_TESTING=OFF", configures[0])
 
-    def test_main_prepares_the_windows_release_cache_that_releases_read(self):
-        action = WINDOWS_RELEASE.read_text()
-        self.assertIn("if: steps.rust-cache.outputs.save == 'true'\n      uses: actions/cache/save@v4", action)
-        self.assertIn("save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}", action)
-        self.assertNotIn("secrets.", action)
-        prepare = jobs((WORKFLOWS / "qt-ci.yml").read_text())["release-cache"]
+    def test_main_prepares_the_release_caches_that_releases_read(self):
+        ci = jobs((WORKFLOWS / "qt-ci.yml").read_text())
         candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
-        release = jobs(candidate)["windows"]
-        for job in (prepare, release):
-            self.assertIn("uses: ./.github/actions/windows-release-build", job)
-            self.assertIn("map-windows-workspace.ps1", job)
-            self.assertIn("runs-on: windows-2022", job)
-        # Both are part of what decides whether the cache matches.
-        for name in ("QT_VERSION", "SDL_VERSION"):
-            setting = rf"^ +{name}: (\S+)$"
-            self.assertEqual(re.search(setting, prepare, re.MULTILINE)[1], re.search(setting, candidate, re.MULTILINE)[1])
-        self.assertIn((ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(), prepare)
+        for action, prepare, release, runner in (
+                (WINDOWS_RELEASE, ci["release-cache"], jobs(candidate)["windows"], "windows-2022"),
+                (LINUX_RELEASE, ci["release-cache-linux"], jobs(candidate)["linux"], "ubuntu-24.04")):
+            with self.subTest(runner=runner):
+                source = action.read_text()
+                self.assertIn("if: steps.rust-cache.outputs.save == 'true'\n      uses: actions/cache/save@v4", source)
+                self.assertIn("save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}", source)
+                self.assertNotIn("secrets.", source)
+                for job in (prepare, release):
+                    self.assertIn(f"uses: ./.github/actions/{action.parent.name}\n", job)
+                    self.assertIn(f"runs-on: {runner}\n", job)
+                    self.assertEqual("map-windows-workspace.ps1" in job, runner == "windows-2022")
+                # Both are part of what decides whether the cache matches.
+                for name in ("QT_VERSION", "SDL_VERSION"):
+                    setting = rf"^ +{name}: (\S+)$"
+                    self.assertEqual(re.search(setting, prepare, re.MULTILINE)[1],
+                                     re.search(setting, candidate, re.MULTILINE)[1])
+                self.assertIn((ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(), prepare)
+
+    def test_mac_releases_keep_sdl_on_the_runner_disk(self):
+        candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
+        self.assertIn("local-directory: ${{ runner.tool_cache }}/opennow-sdl/${{ matrix.arch }}\n",
+                      jobs(candidate)["macos"])
+        action = (ROOT / ".github/actions/sdl3/action.yml").read_text()
+        steps = {step.split("\n", 1)[0]: step for step in action.split("    - name: ")[1:]}
+        reuse, keep = steps["Reuse SDL3 from this machine"], steps["Keep SDL3 on this machine"]
+        # Both places must agree on what makes a saved SDL3 usable.
+        self.assertEqual(re.search(r"SDL_LOCAL: .*?/(sdl3-.*)", reuse)[1],
+                         re.search(r"key: (sdl3-.*)", steps["Cache SDL3 installation"])[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed, saved = root / "temp/SDL-install", root / "tools/arm64/sdl3-key"
+            installed.mkdir(parents=True)
+            (installed / "library").write_text("built")
+            (saved.parent / "sdl3-older").mkdir(parents=True)
+
+            def run(step):
+                script = textwrap.dedent(step.split("      run: |\n", 1)[1])
+                output = root / "output"
+                output.write_text("")
+                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, env={
+                    **os.environ, "SDL_LOCAL": str(saved), "RUNNER_TEMP": str(root / "temp"),
+                    "GITHUB_OUTPUT": str(output)})
+                return output.read_text()
+
+            self.assertNotIn("hit=true", run(reuse))
+            run(keep)
+            self.assertEqual([path.name for path in saved.parent.iterdir()], ["sdl3-key"])
+            shutil.rmtree(installed)
+            self.assertIn("hit=true", run(reuse))
+            self.assertEqual((installed / "library").read_text(), "built")
+
+    def test_linux_is_tested_before_a_release_can_skip_its_checks(self):
+        action = LINUX_RELEASE.read_text()
+        step = action.split("    - name: Test the Linux release\n", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("if: inputs.test == 'true'", step)
+        self.assertIn("-p opennow-streamer-platform-linux", step)
+        self.assertIn("--no-tests=error -LE interactive-desktop", step)
+        self.assertLess(action.index("Test the Linux release"), action.index("Save Rust build state"))
+        for job in (jobs((WORKFLOWS / "qt-ci.yml").read_text())["release-cache-linux"],
+                    jobs((WORKFLOWS / "qt-release.yml").read_text())["checks-linux"]):
+            self.assertIn('          test: "true"\n', job)
+            self.assertNotIn("continue-on-error", job)
 
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
@@ -456,7 +512,8 @@ class CIWorkflowTest(unittest.TestCase):
             ("qt-release-candidate.yml", ("linux", "windows")),
         ):
             workflow_jobs = jobs((WORKFLOWS / workflow_name).read_text())
-            workflow_jobs["windows"] = windows_release_steps()
+            workflow_jobs["linux"] = release_steps(LINUX_RELEASE)
+            workflow_jobs["windows"] = release_steps(WINDOWS_RELEASE)
             for job_name in job_names:
                 with self.subTest(workflow=workflow_name, job=job_name):
                     cache = workflow_jobs[job_name].split("uses: hendrikmuhs/ccache-action@", 1)[1].split("\n      -", 1)[0]
@@ -475,7 +532,8 @@ class CIWorkflowTest(unittest.TestCase):
         nightly = jobs((WORKFLOWS / "qt-build.yml").read_text())["packages"]
         candidates = jobs((WORKFLOWS / "qt-release-candidate.yml").read_text())
         windows_arches = re.findall(r"- arch: (\S+)\n", candidates["windows"])
-        candidates["windows"] = windows_release_steps()
+        candidates["linux"] = release_steps(LINUX_RELEASE)
+        candidates["windows"] = release_steps(WINDOWS_RELEASE)
 
         # Resolve the nightly package job's own key expression per matrix entry,
         # so a rename in either workflow has to move both sides together.
@@ -498,17 +556,13 @@ class CIWorkflowTest(unittest.TestCase):
         # The self-hosted Mac keeps compiled Rust code on its own disk.
         self.assertNotIn("actions/cache", candidates["macos"])
         self.assertNotIn("./.github/actions/rust-build-cache", candidates["macos"])
-        platforms = {label: key for label, key in platforms.items() if not label.startswith("macos-")}
+        platforms = {label: platforms[label] for label in ("linux-x64", "windows-x64")}
         # A candidate restores the nightly cache only when its own key pattern
         # resolves to that platform's key.
         linux = key_expression(block(candidates["linux"], "./.github/actions/rust-build-cache"), "shared-key")
         windows = key_expression(block(candidates["windows"], "./.github/actions/rust-build-cache"), "shared-key")
         self.assertEqual({
-            **{
-                f"linux-{arch}": linux.replace("${{ matrix.runner }}", runner)
-                                      .replace("${{ matrix.arch }}", arch)
-                for arch, runner in re.findall(r"- arch: (\S+)\n\s+runner: (\S+)\n", candidates["linux"])
-            },
+            "linux-x64": linux,
             **{
                 f"windows-{arch}": windows.replace("${{ matrix.arch }}", arch)
                 for arch in windows_arches
@@ -529,7 +583,7 @@ class CIWorkflowTest(unittest.TestCase):
 
         self.assertEqual(re.search(r"cache-key-prefix: (qt-target-.+)$", nightly, re.MULTILINE).group(1),
                          "qt-target-${{ matrix.label }}")
-        for name, prefix in (("linux", "qt-target-linux-${{ matrix.arch }}"),
+        for name, prefix in (("linux", "qt-target-linux-x64"),
                              ("windows", "qt-target-windows-${{ matrix.arch }}")):
             with self.subTest(candidate=name):
                 self.assertIn(f"cache-key-prefix: {prefix}\n", candidates[name])

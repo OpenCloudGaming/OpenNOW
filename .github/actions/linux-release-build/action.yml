@@ -1,0 +1,96 @@
+name: Build the Linux release
+description: >-
+  Compile the Linux x64 release in build/opennow-qt-release. Releases and the main build that
+  tests it and prepares its caches both use this, so their cache keys match.
+  The caller must set QT_VERSION and SDL_VERSION.
+inputs:
+  version:
+    description: Numeric version compiled into the app
+    required: true
+  update-public-key:
+    description: Base64 Ed25519 public key pinned into the build
+    required: true
+  test:
+    description: Also build and run the tests, true or false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@1.101.0
+    - name: Set up Python for the Qt installer
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: jurplel/install-qt-action@v4
+      with:
+        setup-python: false
+        version: ${{ env.QT_VERSION }}
+        host: linux
+        target: desktop
+        arch: linux_gcc_64
+        modules: qtmultimedia qtshadertools qtwaylandcompositor
+        cache: true
+        cache-key-prefix: qt-target-linux-x64
+    - name: Install Linux media dependencies
+      uses: ./.github/actions/linux-dependencies
+      with:
+        arch: x86_64
+    - name: Cache Rust dependencies and build artifacts
+      id: rust-cache
+      uses: ./.github/actions/rust-build-cache
+      with:
+        shared-key: qt-ci-ubuntu-24.04-linux-x64
+        workspaces: |
+          native/opennow-core -> target
+          native/opennow-streamer -> target
+          native/opennow-core -> ../../build/opennow-qt-release/rust-target
+          native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
+          native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
+          native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
+    - name: Cache Qt C++ compilation
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
+      with:
+        key: qt-ci-ubuntu-24.04-linux-x64
+        restore-keys: qt-ci-ubuntu-24.04-linux-x64
+        max-size: 1G
+        evict-old-files: job
+        save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        verbose: 1
+    - name: Build and cache SDL3
+      uses: ./.github/actions/sdl3
+      with:
+        version: ${{ env.SDL_VERSION }}
+        target-arch: x64
+        parallel: 4
+    - name: Configure and build release
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+        UPDATE_PUBLIC_KEY: ${{ inputs.update-public-key }}
+        BUILD_TESTING: ${{ inputs.test == 'true' && 'ON' || 'OFF' }}
+      run: |
+        cmake -S opennow-qt -B build/opennow-qt-release -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING="$BUILD_TESTING" \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
+          -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
+          -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
+        cmake --build build/opennow-qt-release --config Release --parallel 4
+    # The Windows checks run the shared Rust tests; only the Linux code is left for this.
+    - name: Test the Linux release
+      if: inputs.test == 'true'
+      shell: bash
+      env:
+        CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      run: |
+        cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml -p opennow-streamer-platform-linux
+        ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 \
+          --no-tests=error -LE interactive-desktop
+    # Only main may save, and a release can read what main saved. The nested cache action cannot save
+    # from its own post step; see qt-unit-tests.
+    - name: Save Rust build state
+      if: steps.rust-cache.outputs.save == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.rust-cache.outputs.paths }}
+        key: ${{ steps.rust-cache.outputs.archive-key }}

@@ -10,12 +10,9 @@ from update_signing import digest, verify_manifests
 
 def assemble(source, destination, version, commit, public_key):
     assets = expected_packages(version, commit, "stable") | {f"OpenNOW-Qt-{version}-Darwin-arm64.zip"}
-    if version == "1.0.7":
-        assets = {name for name in assets if not name.endswith(".flatpak")}
-    # Linux is absent as a whole while it is paused, and never in part.
-    linux = f"OpenNOW-Qt-{version}-Linux-"
-    if not any(path.name.startswith(linux) for path in source.rglob("*")):
-        assets = {name for name in assets if not name.startswith(linux)}
+    # The only Linux package in a release is the x64 AppImage; manual builds make the others.
+    appimage = f"OpenNOW-Qt-{version}-Linux-x64.AppImage"
+    assets = {name for name in assets if "-Linux-" not in name} | {appimage, appimage + ".zsync"}
     expected = assets | {name + ".manifest.json" for name in assets}
     files = {}
     paths = {}

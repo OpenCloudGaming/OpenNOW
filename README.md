@@ -89,15 +89,13 @@ Look for packages starting with `OpenNOW-Qt-` in
 To try an unreleased build, sign in to GitHub and download the unsigned test packages from a
 successful [`qt-ci` run on `main`](https://github.com/volturine/OpenNOW/actions/workflows/qt-ci.yml?query=branch%3Amain).
 
-**Linux packages are paused.** New releases contain only Windows and macOS packages; use an older
-release or build from source on Linux.
+Linux releases are an x64 AppImage only. For ARM64, a `.deb`, or a Flatpak, use an older release or
+build from source.
 
 | Platform | Qt package | How to run it |
 | --- | --- | --- |
 | Windows x64 | `-setup.exe`, portable `.zip` | Run setup.exe, or extract the entire ZIP and run `bin/OpenNOW.exe`. MSI installers are no longer published; if you installed OpenNOW from an `.msi`, run setup.exe once to replace it. |
-| Linux x64 / ARM64 | `.AppImage`, recommended | Make the file executable, then launch it. |
-| Linux x64 / ARM64 | `.flatpak` | Run `flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak` with the downloaded filename, then `flatpak run io.github.opencloudgaming.OpenNOW`. Install new bundles manually to update. |
-| Linux x64 / ARM64 | `.deb` | Your distribution must provide Qt 6.8+ and SDL3. Use the AppImage on stock Ubuntu 24.04. |
+| Linux x64 | `.AppImage` | Make the file executable, then launch it. |
 | macOS Apple Silicon, macOS 13+ | `.dmg` | Open the DMG and drag OpenNOW into Applications. |
 
 **Install your first fork build by hand.** Fork releases are signed with this fork's own

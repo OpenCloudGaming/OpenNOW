@@ -32,12 +32,11 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
 1. **Preflight** requires a `vX.Y.Z` tag without leading zeros on a commit that is on `main`,
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
-2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
-   job when it is resumed (see [Releases without Linux](#releases-without-linux)). The shared and
-   Windows checks are skipped only when `qt-ci` already passed on `main` for the same commit. The macOS
+2. **Checks:** the shared checks (`qt-checks.yml`), the Windows unit-test job, and the Linux
+   tests. They are skipped only when `qt-ci` already passed on `main` for the same commit. The macOS
    build runs its own Rust and Qt tests while it signs, and uploads nothing until they pass.
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
-   reusable workflow with no manual trigger. It builds Windows x64, macOS ARM64, and Linux when resumed, with
+   reusable workflow with no manual trigger. It builds Windows x64, macOS ARM64, and Linux x64, with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version. It tests, Developer ID-signs and notarizes macOS,
    leaves Windows unsigned (`windows_signing_mode: unsigned`), and Ed25519-signs the update
    manifests in the isolated `qt-update-signing` job.
@@ -85,34 +84,21 @@ A failed run publishes nothing. Fix the problem on `main`, push it, and push a n
 (for example `v1.0.8`). Do not move or reuse the old tag. The failed run can leave a draft
 release; delete the draft, and the tag if you want it gone, before moving on.
 
-## Releases without Linux
-
-Linux is paused: releases contain only the Windows and macOS packages unless the repository
-variable `OPENNOW_ALL_PLATFORMS` is `true` (commands in [`ci.md`](ci.md#triggers)). Installed Linux
-apps are not offered a release that has no package for them. When the variable is set, every Linux
-package is required again.
-
-macOS packages are always required. They are built on [the fork owner's Mac](mac-runner.md), so a
-release waits while that Mac is off.
-
 ## Package set
 
-A complete release with Linux has ten packages, two AppImage `.zsync` sidecars, a sibling
+A release has five packages, an AppImage `.zsync` sidecar, a sibling
 `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. File counts are in
-[`update-signing.md`](update-signing.md#manifest-format). There are no Windows ARM64 or Intel Mac
-packages; installed apps there are not offered these releases.
+[`update-signing.md`](update-signing.md#manifest-format). Every package is
+required. There are no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages; installed
+apps of those kinds are not offered these releases. macOS packages are built on
+[the fork owner's Mac](mac-runner.md), so a release waits while that Mac is off.
 
 - `OpenNOW-Qt-<version>-Windows-x64.zip` is an unsigned portable build. Extract the whole archive and run `bin/OpenNOW.exe`. Windows may show SmartScreen or
   unknown-publisher warnings.
 - `...-Windows-x64-setup.exe` installs the same layout into
   `%LOCALAPPDATA%\OpenNOW`. MSI installers are no longer published. Run setup.exe once to replace
   an MSI installation; settings in `%APPDATA%\OpenNOW` are kept.
-- `...-Linux-x64.AppImage` and `...-Linux-arm64.AppImage` are the recommended Linux downloads.
-  Make the file executable before starting it.
-- `...-Linux-x64.deb` and `...-Linux-arm64.deb` bundle Qt, QML plugins, SDL3, and the media
-  runtime under `/opt/opennow`. Install with `sudo apt install ./OpenNOW-Qt-<version>-Linux-x64.deb`
-  so APT adds the remaining dependencies, including `pkexec` for graphical update authorization.
-- `...-Linux-x64.flatpak` and `...-Linux-arm64.flatpak` are Flatpak bundles.
+- `...-Linux-x64.AppImage` is the only Linux package. Make the file executable before starting it.
 - `...-Darwin-arm64.dmg` and `...-Darwin-arm64.zip` are for Apple Silicon Macs with macOS 13+, both
   Developer ID-signed and notarized.
 
@@ -120,15 +106,14 @@ Checksums only detect corruption; they do not say who published a package.
 
 ## What CI verifies
 
-- Apart from Linux while it is paused, the inventory step fails
-  unless every platform, architecture, sidecar, and manifest is present
+- The inventory step fails unless every platform, architecture, sidecar, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
 - Windows packages must contain every binary in
   [`windows-release-binaries.txt`](../opennow-qt/packaging/windows-release-binaries.txt),
   including the update helper, which may import only system DLLs. The extracted ZIP must match
   the deployment copies byte for byte.
-- Linux AppImages are smoke-tested with host Qt paths removed. DEBs are installed in a clean
+- Linux AppImages are smoke-tested with host Qt paths removed. The DEBs of manual package builds are installed in a clean
   Ubuntu 24.04 container on each native architecture, with offscreen and X11 smoke tests and
   reinstall/removal. Run `bash opennow-qt/packaging/verify_bundled_deb.sh <package.deb>` to repeat
   that locally with Docker.
@@ -141,7 +126,7 @@ Checksums only detect corruption; they do not say who published a package.
 
 ### AppImage delta updates
 
-Both Linux architectures embed `gh-releases-zsync` update information that uses GitHub's `latest`
+AppImages embed `gh-releases-zsync` update information that uses GitHub's `latest`
 selector. Packaging verifies the sidecar's filename, URL, length, and SHA-1 against the finished
 AppImage. Keep the `.zsync` and AppImage together on the release.
 

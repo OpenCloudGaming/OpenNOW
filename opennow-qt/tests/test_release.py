@@ -15,14 +15,11 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class ReleaseTest(unittest.TestCase):
-    def release_notes(self, version, linux=True):
+    def release_notes(self, version):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "release").mkdir()
-            if linux:
-                (Path(directory) / f"release/OpenNOW-Qt-{version}-Linux-x64.deb").touch()
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
                 env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40},
@@ -33,18 +30,15 @@ class ReleaseTest(unittest.TestCase):
     def test_generated_release_notes_describe_the_signed_macos_dmg(self):
         notes = self.release_notes("1.2.3")
         for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon",
-                         "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg", "no Windows ARM64 or Intel Mac packages"):
+                         "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg", "no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages"):
             self.assertIn(required, notes)
 
-    def test_release_notes_describe_linux_only_when_it_is_released(self):
+    def test_release_notes_describe_the_only_linux_package(self):
         notes = self.release_notes("1.2.3")
-        for required in ("Linux AppImages include", "`sudo apt install ./OpenNOW-Qt-1.2.3-Linux-x64.deb`",
-                         "`flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak`"):
-            self.assertIn(required, notes)
+        self.assertIn("`OpenNOW-Qt-1.2.3-Linux-x64.AppImage`", notes)
         self.assertNotIn("\n ", notes)
-        without_linux = self.release_notes("1.2.3", linux=False)
-        self.assertIn("This release has no Linux packages.", without_linux)
-        self.assertNotIn("Linux-x64", without_linux)
+        for absent in (".deb`", ".flatpak`", "Linux-arm64"):
+            self.assertNotIn(absent, notes)
 
     def test_stable_version_uses_project_version_without_nightly_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,21 +168,19 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", workflow)
         self.assertNotIn("workflow_dispatch", workflow)
         self.assertIn("uses: ./.github/actions/qt-unit-tests", workflow)
-        for label in ("linux-x64", "windows-x64"):
-            self.assertIn(f"label: {label}", workflow)
-        for job, paused in (("checks", False), ("checks-linux", True)):
-            header = workflow.split(f"  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
-            self.assertEqual("    if: vars.OPENNOW_ALL_PLATFORMS == 'true'\n" in header, paused, job)
+        self.assertIn("label: windows-x64", workflow)
+        self.assertIn("uses: ./.github/actions/linux-release-build", workflow)
+        self.assertNotIn("OPENNOW_ALL_PLATFORMS", workflow)
         publisher = workflow.split("  publish:\n", 1)[1]
         for required in ("needs.preflight.result == 'success'", "needs.contracts.result == 'success'",
                          "needs.checks.result == 'success'",
-                         """contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result)""",
                          "needs.candidate.result == 'success'"):
             self.assertIn(required, publisher)
-        self.assertIn("((needs.contracts.result == 'success' && needs.checks.result == 'success') ||\n"
-                      "      (needs.preflight.outputs.checked == 'true' &&\n"
-                      "      needs.contracts.result == 'skipped' && needs.checks.result == 'skipped')) &&\n", publisher)
-        for job in ("contracts", "checks"):
+        self.assertIn("((needs.contracts.result == 'success' && needs.checks.result == 'success' &&\n"
+                      "      needs.checks-linux.result == 'success') ||\n"
+                      "      (needs.preflight.outputs.checked == 'true' && needs.contracts.result == 'skipped' &&\n"
+                      "      needs.checks.result == 'skipped' && needs.checks-linux.result == 'skipped')) &&\n", publisher)
+        for job in ("contracts", "checks", "checks-linux"):
             header = workflow.split(f"  {job}:\n", 1)[1][:200]
             self.assertIn("    needs: preflight\n    if: needs.preflight.outputs.checked != 'true'\n", header)
         self.assertIn("environment: qt-production-release", publisher)

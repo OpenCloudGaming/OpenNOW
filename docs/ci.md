@@ -14,17 +14,18 @@ manual runs remain independent. `qt-ci` never publishes a release.
 Releases come from `qt-release`, which runs when a `vX.Y.Z` tag is pushed; see
 [`qt-release.md`](qt-release.md).
 
-`qt-ci` checks Windows x64. To keep runs short, its Linux and macOS checks and the Linux
-release packages are paused. They run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
+On pull requests `qt-ci` checks Windows x64. To keep runs short, its Linux and macOS checks
+are paused. They run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
 
 ```sh
 gh variable set OPENNOW_ALL_PLATFORMS --body true -R volturine/OpenNOW  # resume
 gh variable delete OPENNOW_ALL_PLATFORMS -R volturine/OpenNOW           # pause again
 ```
 
-With the variable set, `qt-ci` also checks Linux x64 and macOS ARM64. Manual package builds also cover
-Linux ARM64. The release build (`qt-release-candidate.yml`, called by `qt-release`) builds Windows
-x64 and macOS ARM64, plus Linux when resumed. There are no Windows ARM64 or Intel Mac packages.
+The variable does not affect releases. Every push to `main` builds and tests the Linux release. The
+release build (`qt-release-candidate.yml`, called by `qt-release`) builds Windows x64, macOS ARM64,
+and the Linux x64 AppImage. Manual package builds also cover Linux ARM64, DEB, and Flatpak. There are no
+Windows ARM64 or Intel Mac packages.
 
 ## Runners
 
@@ -80,13 +81,13 @@ packaging, smoke, and signing steps are unchanged.
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.
 
-The self-hosted Mac uses only the SDL3 cache. It keeps the Qt SDK, Rust, and the Cargo targets of
-earlier releases on its own disk; see [`mac-runner.md`](mac-runner.md).
+The self-hosted Mac uses none of these caches for releases. It keeps the Qt SDK, SDL3, Rust, and the
+Cargo targets of earlier releases on its own disk; see [`mac-runner.md`](mac-runner.md).
 
 Manual package jobs and Linux and Windows release builds share one cache namespace per platform;
 `opennow-qt/tests/test_ci_workflow.py` pins that alignment. A release runs on a tag and can read only
-what `main` saved, so every push to `main` also compiles the Windows release (the `release-cache` job in
-`qt-ci`) and saves it. All compiler and dependency
+what `main` saved, so every push to `main` also compiles the Windows and Linux releases (the `release-cache` and
+`release-cache-linux` jobs in `qt-ci`) and saves them. The Linux job also runs the Linux tests. All compiler and dependency
 caches distinguish the target architecture, including cross-builds on the same host.
 
 Rust caches are written only by push or manual runs on `main` that have the triggering

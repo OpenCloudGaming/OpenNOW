@@ -129,13 +129,19 @@ include(CPack)
 
 
 class BundledDebWorkflowTest(unittest.TestCase):
-    def test_every_release_deb_uses_and_tests_the_deployed_runtime(self):
-        for name in ("qt-build.yml", "qt-release-candidate.yml"):
+    def test_releases_leave_out_the_deb(self):
+        candidate = (ROOT / ".github/workflows/qt-release-candidate.yml").read_text()
+        self.assertIn('          deb: "false"\n', candidate)
+        action = (ROOT / ".github/actions/linux-package/action.yml").read_text()
+        self.assertIn("      if: runner.os == 'Linux' && inputs.deb == 'true'\n", action)
+        self.assertNotIn("deb:", (ROOT / ".github/workflows/qt-build.yml").read_text())
+
+    def test_every_deb_uses_and_tests_the_deployed_runtime(self):
+        for name in ("qt-build.yml",):
             with self.subTest(workflow=name):
                 workflow = (ROOT / ".github/workflows" / name).read_text()
-                if name == "qt-build.yml":
-                    self.assertIn("uses: ./.github/actions/linux-package", workflow)
-                    workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
+                self.assertIn("uses: ./.github/actions/linux-package", workflow)
+                workflow += (ROOT / ".github/actions/linux-package/action.yml").read_text()
                 self.assertIn('CPACK_PROJECT_CONFIG_FILE=$PWD/opennow-qt/packaging/LinuxBundledDeb.cmake', workflow)
                 self.assertIn('OPENNOW_APPDIR=$PWD/build/AppDir', workflow)
                 self.assertIn('bash opennow-qt/packaging/verify_bundled_deb.sh "${debs[0]}"', workflow)
