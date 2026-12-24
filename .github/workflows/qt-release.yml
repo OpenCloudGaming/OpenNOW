@@ -18,8 +18,12 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.source.outputs.version }}
+      checked: ${{ steps.checked.outputs.checked }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,13 +53,26 @@ jobs:
         run: |
           python3 opennow-qt/packaging/verify_release_tag.py --newer-than-published \
             --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+      # Anything but a completed, successful qt-ci run on main for this commit runs the checks here.
+      - name: Look for checks that passed on main for this commit
+        id: checked
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/qt-ci.yml/runs"
+          passed=$(gh api "$runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success" \
+            --jq '.total_count') || passed=0
+          if [[ "$passed" =~ ^[1-9][0-9]*$ ]]; then checked=true; else checked=false; fi
+          echo "checked=$checked" >> "$GITHUB_OUTPUT"
 
   contracts:
     needs: preflight
+    if: needs.preflight.outputs.checked != 'true'
     uses: ./.github/workflows/qt-checks.yml
 
   checks:
-    needs: contracts
+    needs: preflight
+    if: needs.preflight.outputs.checked != 'true'
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -74,7 +91,7 @@ jobs:
   # Linux is released only while the repository variable OPENNOW_ALL_PLATFORMS is
   # "true"; see docs/qt-release.md.
   checks-linux:
-    needs: contracts
+    needs: preflight
     if: vars.OPENNOW_ALL_PLATFORMS == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -105,7 +122,9 @@ jobs:
     needs: [preflight, contracts, checks, checks-linux, candidate]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
-      needs.contracts.result == 'success' && needs.checks.result == 'success' &&
+      ((needs.contracts.result == 'success' && needs.checks.result == 'success') ||
+      (needs.preflight.outputs.checked == 'true' &&
+      needs.contracts.result == 'skipped' && needs.checks.result == 'skipped')) &&
       contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result) &&
       needs.candidate.result == 'success'
     runs-on: ubuntu-24.04

@@ -159,6 +159,27 @@ jobs:
           target-arch: ${{ matrix.target-arch }}
           parallel: ${{ matrix.parallel }}
 
+  # A release runs on a tag and can only read what main saved, so main compiles the release too.
+  release-cache:
+    name: Windows release cache
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 4
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
+    steps:
+      - uses: actions/checkout@v4
+      - name: Map stable Windows workspace
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
+      - uses: ./.github/actions/windows-release-build
+        with:
+          version: 0.0.0
+          update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
+
   build:
     name: Manual test packages
     if: github.event_name == 'workflow_dispatch'

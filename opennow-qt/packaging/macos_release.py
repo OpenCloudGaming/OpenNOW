@@ -1,5 +1,7 @@
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -162,13 +164,21 @@ def package(build, output, version, arch):
                 if plistlib.load(source).get("CFBundleIdentifier") != BUNDLE_ID:
                     raise ValueError("Unexpected application bundle identifier")
             print("Signing and verifying nested code inside-out", flush=True)
-            for target in verified_bundle_targets(app, "x86_64" if arch == "x64" else "arm64"):
+
+            def sign(target):
                 options = ["--identifier", BUNDLE_ID, "--entitlements", ENTITLEMENTS] if target == app else []
                 if target == app / "Contents/Helpers/opennow-awdl-helper":
                     options = ["--identifier", AWDL_HELPER_ID]
                 run("codesign", "--force", "--sign", identity, "--keychain", keychain,
                     "--options", "runtime", "--timestamp", *options, target)
                 run("codesign", "--verify", "--strict", "-R", requirement, target)
+
+            # Each signature waits for Apple's timestamp server. Code at one depth cannot contain
+            # other code at that depth, so only the depths have to follow each other.
+            targets = verified_bundle_targets(app, "x86_64" if arch == "x64" else "arm64")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for _, level in groupby(targets, key=lambda path: len(path.parts)):
+                    list(pool.map(sign, level))
             run("codesign", "--verify", "--deep", "--strict", "-R", requirement, app)
             credentials = (key, values["OPENNOW_APPLE_API_KEY_ID"], values["OPENNOW_APPLE_API_ISSUER_ID"])
             submission = temporary / "notarization.zip"

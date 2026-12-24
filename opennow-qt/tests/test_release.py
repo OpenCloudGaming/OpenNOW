@@ -141,6 +141,23 @@ class ReleaseTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
 
+    def test_checks_are_reused_only_when_main_passed_them_for_this_commit(self):
+        workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
+        step = workflow.split("      - name: Look for checks that passed on main for this commit\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
+        for reply, checked in (("echo 1", "true"), ("echo 2", "true"), ("echo 0", "false"), ("echo", "false"),
+                               ("echo null", "false"), ("echo 1; exit 1", "false"), ("exit 1", "false")):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "gh").write_text(f'#!/bin/bash\necho "$@" > "{root}/request"\n{reply}\n')
+                (root / "gh").chmod(0o755)
+                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, env={
+                    **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "owner/app",
+                    "GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": str(root / "output")})
+                self.assertEqual((root / "output").read_text(), f"checked={checked}\n")
+                self.assertIn("repos/owner/app/actions/workflows/qt-ci.yml/runs?head_sha=" + "a" * 40
+                              + "&event=push&branch=main&status=success", (root / "request").read_text())
+
     def test_only_version_tags_publish_after_checks_and_signed_packages(self):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         trigger = workflow.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
@@ -168,6 +185,12 @@ class ReleaseTest(unittest.TestCase):
                          """contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result)""",
                          "needs.candidate.result == 'success'"):
             self.assertIn(required, publisher)
+        self.assertIn("((needs.contracts.result == 'success' && needs.checks.result == 'success') ||\n"
+                      "      (needs.preflight.outputs.checked == 'true' &&\n"
+                      "      needs.contracts.result == 'skipped' && needs.checks.result == 'skipped')) &&\n", publisher)
+        for job in ("contracts", "checks"):
+            header = workflow.split(f"  {job}:\n", 1)[1][:200]
+            self.assertIn("    needs: preflight\n    if: needs.preflight.outputs.checked != 'true'\n", header)
         self.assertIn("environment: qt-production-release", publisher)
         self.assertIn("persist-credentials: false", publisher)
         self.assertNotIn("secrets.", workflow)

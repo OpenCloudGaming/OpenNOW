@@ -8,7 +8,8 @@ Credentials are set up once; see [Set up signed Qt releases](qt-release-signing-
 
 ## Cut a release
 
-1. Push `main` to the fork.
+1. Push `main` to the fork and wait for its `qt-ci` run to pass. A release takes about 10 minutes
+   after that. Tagging earlier works too, but then the release repeats the checks and compiles more.
 2. Tag a commit on `main` and push the tag:
 
    ```sh
@@ -32,8 +33,9 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
 2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
-   job when it is resumed (see [Releases without Linux](#releases-without-linux)). The macOS
-   build runs its own Rust and Qt tests before it signs anything.
+   job when it is resumed (see [Releases without Linux](#releases-without-linux)). The shared and
+   Windows checks are skipped only when `qt-ci` already passed on `main` for the same commit. The macOS
+   build runs its own Rust and Qt tests while it signs, and uploads nothing until they pass.
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
    reusable workflow with no manual trigger. It builds Windows x64, macOS ARM64, and Linux when resumed, with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version. It tests, Developer ID-signs and notarizes macOS,
