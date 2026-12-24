@@ -8,11 +8,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+WINDOWS_RELEASE = ROOT / ".github/actions/windows-release-build/action.yml"
 
 
 def jobs(workflow):
     sections = re.split(r"^  ([a-z][a-z0-9-]*):\n", workflow.split("jobs:\n", 1)[1], flags=re.MULTILINE)
     return dict(zip(sections[1::2], sections[2::2]))
+
+
+def windows_release_steps():
+    # The release build is a shared action; indent it like the steps of a job.
+    return WINDOWS_RELEASE.read_text().replace("\n", "\n  ").replace("inputs.arch", "matrix.arch")
 
 
 class CIWorkflowTest(unittest.TestCase):
@@ -44,12 +50,14 @@ class CIWorkflowTest(unittest.TestCase):
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         entries = jobs(ci)
-        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "build"})
+        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "release-cache", "build"})
         self.assertIn("uses: ./.github/workflows/qt-checks.yml", entries["contracts"])
         self.assertNotIn("    if:", entries["contracts"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", entries["build"])
         self.assertIn("    needs: [contracts, preflight]\n", entries["build"])
         self.assertIn("uses: ./.github/workflows/qt-build.yml", entries["build"])
+        self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n", entries["release-cache"])
+        self.assertNotIn("upload-artifact", entries["release-cache"])
         self.assertIn("  pull_request:\n", ci)
         self.assertIn("  push:\n", ci)
         self.assertEqual(ci.count('      - ".github/workflows/qt-checks.yml"'), 2)
@@ -319,12 +327,30 @@ class CIWorkflowTest(unittest.TestCase):
                     self.assertIn(runner, hosted)
 
     def test_windows_packages_do_not_build_tests(self):
-        for name in ("qt-build.yml", "qt-release-candidate.yml"):
-            with self.subTest(workflow=name):
-                configures = [line for line in (WORKFLOWS / name).read_text().splitlines()
+        for path in (WORKFLOWS / "qt-build.yml", WINDOWS_RELEASE):
+            with self.subTest(file=path):
+                configures = [line for line in path.read_text().splitlines()
                               if "-DCMAKE_C_COMPILER=cl" in line]
                 self.assertEqual(len(configures), 1)
                 self.assertIn("-DBUILD_TESTING=OFF", configures[0])
+
+    def test_main_prepares_the_windows_release_cache_that_releases_read(self):
+        action = WINDOWS_RELEASE.read_text()
+        self.assertIn("if: steps.rust-cache.outputs.save == 'true'\n      uses: actions/cache/save@v4", action)
+        self.assertIn("save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}", action)
+        self.assertNotIn("secrets.", action)
+        prepare = jobs((WORKFLOWS / "qt-ci.yml").read_text())["release-cache"]
+        candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
+        release = jobs(candidate)["windows"]
+        for job in (prepare, release):
+            self.assertIn("uses: ./.github/actions/windows-release-build", job)
+            self.assertIn("map-windows-workspace.ps1", job)
+            self.assertIn("runs-on: windows-2022", job)
+        # Both are part of what decides whether the cache matches.
+        for name in ("QT_VERSION", "SDL_VERSION"):
+            setting = rf"^ +{name}: (\S+)$"
+            self.assertEqual(re.search(setting, prepare, re.MULTILINE)[1], re.search(setting, candidate, re.MULTILINE)[1])
+        self.assertIn((ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(), prepare)
 
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
@@ -430,6 +456,7 @@ class CIWorkflowTest(unittest.TestCase):
             ("qt-release-candidate.yml", ("linux", "windows")),
         ):
             workflow_jobs = jobs((WORKFLOWS / workflow_name).read_text())
+            workflow_jobs["windows"] = windows_release_steps()
             for job_name in job_names:
                 with self.subTest(workflow=workflow_name, job=job_name):
                     cache = workflow_jobs[job_name].split("uses: hendrikmuhs/ccache-action@", 1)[1].split("\n      -", 1)[0]
@@ -447,6 +474,8 @@ class CIWorkflowTest(unittest.TestCase):
 
         nightly = jobs((WORKFLOWS / "qt-build.yml").read_text())["packages"]
         candidates = jobs((WORKFLOWS / "qt-release-candidate.yml").read_text())
+        windows_arches = re.findall(r"- arch: (\S+)\n", candidates["windows"])
+        candidates["windows"] = windows_release_steps()
 
         # Resolve the nightly package job's own key expression per matrix entry,
         # so a rename in either workflow has to move both sides together.
@@ -466,8 +495,9 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertEqual(set(platforms), {
             "linux-x64", "linux-arm64", "windows-x64", "macos-arm64",
         })
-        # Release macOS packages are built from scratch on the self-hosted Mac.
-        self.assertNotIn("cache", candidates["macos"].replace("Build and cache SDL3", ""))
+        # The self-hosted Mac keeps compiled Rust code on its own disk.
+        self.assertNotIn("actions/cache", candidates["macos"])
+        self.assertNotIn("./.github/actions/rust-build-cache", candidates["macos"])
         platforms = {label: key for label, key in platforms.items() if not label.startswith("macos-")}
         # A candidate restores the nightly cache only when its own key pattern
         # resolves to that platform's key.
@@ -481,7 +511,7 @@ class CIWorkflowTest(unittest.TestCase):
             },
             **{
                 f"windows-{arch}": windows.replace("${{ matrix.arch }}", arch)
-                for arch in re.findall(r"- arch: (\S+)\n", candidates["windows"])
+                for arch in windows_arches
             },
         }, platforms)
 

@@ -504,6 +504,14 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
                          'mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.unavailable"',
                          '"--smoke-test"', "macos_release.py"):
             self.assertIn(required, macos)
+        # Nothing is uploaded, and the build is not moved away, until the background tests passed.
+        order = [macos.index(f"- name: {name}\n") for name in (
+            "Start macOS native, signing and Qt tests", "Sign and notarize deployed macOS app and final packages",
+            "Require the macOS tests to pass", "Test relocated bundle without development libraries")]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(order[-1], macos.index("actions/upload-artifact"))
+        self.assertNotIn("secrets.", macos[order[0]:order[1]])
+        self.assertIn('test -f "$RUNNER_TEMP/macos-tests.passed"', macos[order[2]:order[3]])
         self.assertNotIn("cpack ", macos)
         self.assertNotIn("OPENNOW_MACOS_ADHOC_SIGN", macos)
         self.assertNotIn("OPENNOW_UPDATE_ED25519_PRIVATE_KEY", macos)

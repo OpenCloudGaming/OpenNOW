@@ -311,100 +311,13 @@ jobs:
         shell: pwsh
         run: .github/scripts/map-windows-workspace.ps1
 
-      - name: Start Windows Media Foundation installation
-        shell: pwsh
-        run: .github/scripts/windows-media-foundation-background.ps1 Start
-
-      - uses: dtolnay/rust-toolchain@1.101.0
-
-      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build release
+        uses: ./.github/actions/windows-release-build
         with:
-          arch: x64
-
-      - name: Pin the Windows x64 Rust linker
-        shell: pwsh
-        run: |
-          $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
-          if (-not (Test-Path $linker)) { throw "The MSVC x64 linker is unavailable." }
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Install LLVM
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          choco install llvm -y --no-progress
-          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
-          if (-not (Test-Path (Join-Path $llvmBin "clang.exe")) -or
-              -not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
-            throw "LLVM installation is missing libclang.dll"
-          }
-          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Set up Python for the Qt installer
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: jurplel/install-qt-action@v4
-        with:
-          setup-python: false
-          version: ${{ env.QT_VERSION }}
-          host: windows
-          target: desktop
-          arch: ${{ matrix.qt_arch }}
-          modules: qtmultimedia qtshadertools
-          cache: true
-          cache-key-prefix: qt-target-windows-${{ matrix.arch }}
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: ./.github/actions/rust-build-cache
-        with:
-          shared-key: qt-ci-windows-2022-windows-${{ matrix.arch }}
-          workspaces: |
-            native/opennow-core -> target
-            native/opennow-streamer -> target
-            native/opennow-core -> ../../build/opennow-qt-release/rust-target
-            native/opennow-core -> ../../build/opennow-qt-release/update-helper-rust-target
-            native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target
-            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
-
-      - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
-        with:
-          key: qt-ci-windows-2022-windows-${{ matrix.arch }}
-          restore-keys: qt-ci-windows-2022-windows-${{ matrix.arch }}
-          max-size: 1G
-          evict-old-files: job
-          verbose: 1
-
-      - name: Build and cache SDL3
-        uses: ./.github/actions/sdl3
-        with:
-          version: ${{ env.SDL_VERSION }}
-          target-arch: ${{ matrix.arch }}
-          parallel: 4
-
-      - name: Finish Windows Media Foundation installation
-        shell: pwsh
-        run: |
-          .github/scripts/windows-media-foundation-background.ps1 Wait
-          .github/scripts/ensure-windows-media-foundation.ps1
-
-      - name: Configure and build release
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
-        run: |
-          cd /o
-          # The checks job builds and runs the tests; nothing here does.
-          args=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING=OFF)
-          cmake -S opennow-qt -B build/opennow-qt-release -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
-            -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
-            -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" "${args[@]}"
-          cmake --build build/opennow-qt-release --config Release --parallel 4
+          version: ${{ inputs.version }}
+          update-public-key: ${{ inputs.update_public_key }}
+          arch: ${{ matrix.arch }}
+          qt-arch: ${{ matrix.qt_arch }}
 
       - name: Authenticode-sign application binaries
         if: inputs.windows_signing_mode == 'authenticode'
@@ -543,15 +456,19 @@ jobs:
           target-arch: ${{ matrix.macos-arch }}
           parallel: 8
 
-      - name: Test macOS native and signing contracts
+      - name: Reuse compiled Rust code from earlier releases
         shell: bash
+        env:
+          RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust/${{ matrix.arch }}
+          RUST_CACHE_SHARED_KEY: macos-release-${{ matrix.arch }}
+          RUST_CACHE_WORKSPACES: |
+            native/opennow-core -> target
+            native/opennow-streamer -> target
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
         run: |
-          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
-          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
-          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
-          cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target "${{ matrix.rust-target }}"
-          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target "${{ matrix.rust-target }}" \
-            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
+          python .github/scripts/rust-build-cache.py prepare
+          python .github/scripts/rust-build-cache.py link
 
       - name: Configure and build Qt native release
         shell: bash
@@ -567,11 +484,26 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
           cmake --build build/opennow-qt-release --parallel 8
 
-      - name: Test Qt shell and embedded runtime offscreen
+      # Signing mostly waits for Apple, so the tests run at the same time, one after another. They
+      # start in their own step because that keeps the signing secrets out of their environment.
+      - name: Start macOS native, signing and Qt tests
+        id: macos-tests
         shell: bash
         run: |
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
+          cat > "$RUNNER_TEMP/macos-tests.sh" <<'TESTS'
+          set -euxo pipefail
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target "${{ matrix.rust-target }}"
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target "${{ matrix.rust-target }}" \
+            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
           ctest --test-dir build/opennow-qt-release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop \
             -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
+          touch "$RUNNER_TEMP/macos-tests.passed"
+          TESTS
+          nohup bash "$RUNNER_TEMP/macos-tests.sh" > "$RUNNER_TEMP/macos-tests.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/macos-tests.pid"
 
       - name: Sign and notarize deployed macOS app and final packages
         shell: bash
@@ -587,6 +519,16 @@ jobs:
           python3 opennow-qt/packaging/macos_release.py \
             --build build/opennow-qt-release --output build/release-artifacts --version "$RELEASE_VERSION" \
             --arch "$OPENNOW_PACKAGE_ARCH"
+
+      # The next step moves the build and Qt away, so the tests must be done with them.
+      - name: Require the macOS tests to pass
+        if: ${{ !cancelled() && steps.macos-tests.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          while kill -0 "$(cat "$RUNNER_TEMP/macos-tests.pid")" 2>/dev/null; do sleep 1; done
+          cat "$RUNNER_TEMP/macos-tests.log"
+          test -f "$RUNNER_TEMP/macos-tests.passed"
 
       - name: Test relocated bundle without development libraries
         shell: bash

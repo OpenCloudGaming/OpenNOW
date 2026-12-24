@@ -80,11 +80,13 @@ packaging, smoke, and signing steps are unchanged.
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.
 
-The self-hosted Mac uses only the SDL3 cache. It keeps the Qt SDK and Rust on disk and builds
-packages from scratch.
+The self-hosted Mac uses only the SDL3 cache. It keeps the Qt SDK, Rust, and the Cargo targets of
+earlier releases on its own disk; see [`mac-runner.md`](mac-runner.md).
 
 Manual package jobs and Linux and Windows release builds share one cache namespace per platform;
-`opennow-qt/tests/test_ci_workflow.py` pins that alignment. All compiler and dependency
+`opennow-qt/tests/test_ci_workflow.py` pins that alignment. A release runs on a tag and can read only
+what `main` saved, so every push to `main` also compiles the Windows release (the `release-cache` job in
+`qt-ci`) and saves it. All compiler and dependency
 caches distinguish the target architecture, including cross-builds on the same host.
 
 Rust caches are written only by push or manual runs on `main` that have the triggering

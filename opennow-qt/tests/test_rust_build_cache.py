@@ -197,6 +197,28 @@ class RustBuildCacheTest(unittest.TestCase):
             for entry in plan["links"]:
                 self.assertTrue(Path(entry["destination"]).is_relative_to(root / "temp/opennow-rust-cache"))
 
+    def test_a_local_directory_keeps_only_targets_and_drops_other_toolchains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = self.fixture(root)
+            env = {**self.environment(root), "RUST_CACHE_DIRECTORY": str(root / "local")}
+            with patch.object(CACHE, "tool_identity", return_value={"rustc": "fixture"}), \
+                    patch.object(CACHE, "command_output", return_value=env["GITHUB_SHA"]):
+                CACHE.prepare(env)
+            plan = json.loads((root / "temp/opennow-rust-cache-plan.json").read_text())
+            self.assertEqual([entry["source"] for entry in plan["links"]], [str(workspace / "target")])
+            current, old, other = root / "local" / plan["disk-key"], root / "local/opennow-rust-v1-old", root / "local/other"
+            for path in (current, old, other):
+                path.mkdir(parents=True)
+                (path / "kept").touch()
+            with patch.dict(os.environ, {"GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(root / "temp")}), \
+                    patch.object(sys, "argv", ["rust-build-cache.py", "link"]), \
+                    patch.object(CACHE.subprocess, "check_output", return_value=b""):
+                CACHE.main()
+            self.assertTrue((workspace / "target").resolve().is_relative_to(current))
+            self.assertTrue((current / "source-mtimes.json").is_file())
+            self.assertEqual(sorted(path.name for path in (root / "local").iterdir()), sorted([current.name, "other"]))
+
     def test_vendored_native_recipe_or_probe_dependencies_select_a_new_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

@@ -173,13 +173,16 @@ def prepare(env):
     values = {**keys, "save": str(trusted_writer(env, commit)).lower(),
               "paths": "\n".join(str(path) for path in paths)}
     write_outputs(values, Path(env["GITHUB_OUTPUT"]))
-    disk = Path(env["RUNNER_TEMP"]) / "opennow-rust-cache"
-    links = [{"source": str(path), "destination": str(disk / "cargo" / path.name)}
-             for path in paths[:2]]
+    # A self-hosted runner can keep the targets on its own disk; its Cargo downloads stay there anyway.
+    local = env.get("RUST_CACHE_DIRECTORY")
+    disk = Path(local) / keys["disk-key"] if local else Path(env["RUNNER_TEMP"]) / "opennow-rust-cache"
+    links = [] if local else [{"source": str(path), "destination": str(disk / "cargo" / path.name)}
+                              for path in paths[:2]]
     links.extend({"source": str(path),
                   "destination": str(disk / "targets" / digest(str(path.relative_to(root))))}
                  for path in targets)
-    plan = {"started": started, "links": links, "save": values["save"], "disk-key": keys["disk-key"]}
+    plan = {"started": started, "links": links, "save": values["save"], "disk-key": keys["disk-key"],
+            "disk": str(disk)}
     (Path(env["RUNNER_TEMP"]) / "opennow-rust-cache-plan.json").write_text(json.dumps(plan))
     print(f"Rust cache identity prepared in {time.time() - started:.2f}s; writer={values['save']}")
 
@@ -293,11 +296,17 @@ def main():
         return
     plan = json.loads((Path(os.environ["RUNNER_TEMP"]) / "opennow-rust-cache-plan.json").read_text())
     if args.command == "link":
+        disk = Path(plan["disk"])
+        if disk.name == plan["disk-key"] and disk.parent.is_dir():
+            # Another compiler, SDK or build recipe made these; nothing can use them any more.
+            for old in disk.parent.glob("opennow-rust-v1-*"):
+                if old != disk and not old.is_symlink():
+                    shutil.rmtree(old)
         for entry in plan["links"]:
             link_directory(Path(entry["source"]), Path(entry["destination"]))
         restore_source_mtimes(
             Path(os.environ["GITHUB_WORKSPACE"]).resolve(),
-            Path(os.environ["RUNNER_TEMP"]) / "opennow-rust-cache/source-mtimes.json",
+            disk / "source-mtimes.json",
             [Path(entry["source"]) for entry in plan["links"]],
         )
     elif args.command == "timestamps":

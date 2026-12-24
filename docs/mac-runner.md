@@ -70,5 +70,6 @@ Mac must have Apple Silicon. Then, as the user that is logged in on the Mac:
 `./config.sh remove`, then delete the folder.
 
 Rust and the Qt SDK stay in the runner's folder between jobs. `.github/scripts/prepare-mac-runner.sh`
-downloads Qt the first time; delete `toolcache/opennow-qt` to download it again. The packages
-themselves are always built from scratch.
+downloads Qt the first time; delete `toolcache/opennow-qt` to download it again. Compiled Rust code stays
+in `toolcache/opennow-rust`, so a release compiles only what changed; it is replaced when the
+compiler, Xcode, or the vendored sources change. Delete it to build the next release from scratch.
