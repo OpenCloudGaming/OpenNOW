@@ -18,8 +18,7 @@ Credentials are set up once; see [Set up signed Qt releases](qt-release-signing-
    `fork` is the remote for volturine/OpenNOW. The tag is the version: every package is built as
    `1.1.0`. It must be newer than every release the fork has published; the run stops otherwise.
    Do not bump `opennow-qt/CMakeLists.txt`; its version only names local and manual test builds.
-3. The run publishes the release when every job passes, or when only macOS jobs were cancelled
-   (see [Releases without macOS](#releases-without-macos)). No approval is needed unless you turn on
+3. The run publishes the release when every job passes. No approval is needed unless you turn on
    required reviewers (see [Environments and secrets](#environments-and-secrets)).
 4. Check the published release and install it on each platform you can reach. The hardware
    rows in [`qt-acceptance.md`](qt-acceptance.md) are not run by CI.
@@ -33,10 +32,11 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
 2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
-   and macOS jobs when they are resumed (see [Windows-only releases](#windows-only-releases)).
+   job when it is resumed (see [Releases without Linux](#releases-without-linux)). The macOS
+   build runs its own Rust and Qt tests before it signs anything.
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
-   reusable workflow with no manual trigger. It builds every released platform on x64 and ARM64 with
-   `-DOPENNOW_BUILD_VERSION` set to the tag's version, Developer ID-signs and notarizes macOS,
+   reusable workflow with no manual trigger. It builds Windows x64, macOS on ARM64 and x64, and Linux when resumed, with
+   `-DOPENNOW_BUILD_VERSION` set to the tag's version. It tests, Developer ID-signs and notarizes macOS,
    leaves Windows unsigned (`windows_signing_mode: unsigned`), and Ed25519-signs the update
    manifests in the isolated `qt-update-signing` job.
 4. **Publish** verifies every signature (`promote_candidate.py assemble`), checks the tag still
@@ -44,7 +44,8 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    existing tag (`gh release create --verify-tag`), checks the tag again, and publishes the
    release as the latest one.
 
-CI runs on GitHub-hosted runners; see [`ci.md`](ci.md).
+macOS is built on [the fork owner's Mac](mac-runner.md), everything else on GitHub-hosted runners; see
+[`ci.md`](ci.md).
 
 ## Environments and secrets
 
@@ -82,34 +83,27 @@ A failed run publishes nothing. Fix the problem on `main`, push it, and push a n
 (for example `v1.0.8`). Do not move or reuse the old tag. The failed run can leave a draft
 release; delete the draft, and the tag if you want it gone, before moving on.
 
-## Windows-only releases
+## Releases without Linux
 
-Linux and macOS are paused: releases contain only the Windows packages unless the repository
+Linux is paused: releases contain only the Windows and macOS packages unless the repository
 variable `OPENNOW_ALL_PLATFORMS` is `true` (commands in [`ci.md`](ci.md#triggers)). Installed Linux
-and Mac apps are not offered a release that has no package for them. When the variable is set, every
-Linux package is required again, and macOS follows the rules below.
+apps are not offered a release that has no package for them. When the variable is set, every Linux
+package is required again.
 
-## Releases without macOS
-
-GitHub often has no free macOS ARM64 machine and cancels the job after about 15 minutes without
-starting it. The release then goes out without that macOS architecture, and its notes say so.
-Installed Mac apps are not offered a release that has no package for them. If only the macOS checks
-got no machine, both macOS architectures are left out, so untested packages are never published. A
-macOS job that starts and then fails or times out still stops the release. To ship macOS later, push a new patch tag; do not rerun a
-published release's run.
+macOS packages are always required. They are built on [the fork owner's Mac](mac-runner.md), so a
+release waits while that Mac is off.
 
 ## Package set
 
-A complete release has fourteen packages, two AppImage `.zsync` sidecars, a sibling
-`<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
+A complete release with Linux has ten packages plus the Apple Silicon ZIP, two AppImage `.zsync`
+sidecars, a sibling `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
 built and verified, but left out of the release because older Windows updaters can mistake
 `Darwin-x64.zip` for a Windows package; Intel Macs update from the DMG. File counts are in
 [`update-signing.md`](update-signing.md#manifest-format).
 
-- `OpenNOW-Qt-<version>-Windows-x64.zip` and `...-Windows-arm64.zip` are unsigned portable
-  builds. Extract the whole archive and run `bin/OpenNOW.exe`. Windows may show SmartScreen or
+- `OpenNOW-Qt-<version>-Windows-x64.zip` is an unsigned portable build. Extract the whole archive and run `bin/OpenNOW.exe`. Windows may show SmartScreen or
   unknown-publisher warnings.
-- `...-Windows-x64-setup.exe` and `...-Windows-arm64-setup.exe` install the same layout into
+- `...-Windows-x64-setup.exe` installs the same layout into
   `%LOCALAPPDATA%\OpenNOW`. MSI installers are no longer published. Run setup.exe once to replace
   an MSI installation; settings in `%APPDATA%\OpenNOW` are kept.
 - `...-Linux-x64.AppImage` and `...-Linux-arm64.AppImage` are the recommended Linux downloads.
@@ -126,14 +120,14 @@ Checksums only detect corruption; they do not say who published a package.
 
 ## What CI verifies
 
-- Apart from paused platforms and a whole macOS architecture GitHub had no machine for, the inventory step fails
+- Apart from Linux while it is paused, the inventory step fails
   unless every platform, architecture, sidecar, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
 - Windows packages must contain every binary in
   [`windows-release-binaries.txt`](../opennow-qt/packaging/windows-release-binaries.txt),
   including the update helper, which may import only system DLLs. The extracted ZIP must match
-  the deployment copies byte for byte. Windows ARM64 is cross-built and not runtime-tested.
+  the deployment copies byte for byte.
 - Linux AppImages are smoke-tested with host Qt paths removed. DEBs are installed in a clean
   Ubuntu 24.04 container on each native architecture, with offscreen and X11 smoke tests and
   reinstall/removal. Run `bash opennow-qt/packaging/verify_bundled_deb.sh <package.deb>` to repeat

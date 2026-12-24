@@ -63,8 +63,8 @@ syntax checks, and the headless-compatible `ci-unit` Qt tests. The Qt check comp
 bundled FFmpeg. Rust test binaries and the SDL3 test dependency still need compiling;
 Rust, Qt, and SDL caches reduce repeated work.
 Check and package jobs use GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`,
-`windows-2022`, `macos-15`, and `macos-15-intel` for release-candidate Intel builds). The
-isolated release-signing jobs run separately on `ubuntu-24.04`. See [CI](../docs/ci.md).
+`windows-2022` and `macos-15`), except release macOS packages, which are built on
+[the fork owner's Mac](../docs/mac-runner.md). The isolated release-signing jobs run separately on `ubuntu-24.04`. See [CI](../docs/ci.md).
 
 Rust target directories are cached with `actions/cache` through
 `.github/actions/rust-build-cache`. Platform-specific shared keys survive job renames, and

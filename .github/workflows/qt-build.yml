@@ -71,7 +71,6 @@ jobs:
             qt-arch: linux_gcc_64
             package-generator: DEB
             rust-target: ""
-            cmake-arch: ""
             linuxdeploy-arch: x86_64
           - label: linux-arm64
             os: ubuntu-24.04-arm
@@ -80,16 +79,7 @@ jobs:
             qt-arch: linux_gcc_arm64
             package-generator: DEB
             rust-target: ""
-            cmake-arch: ""
             linuxdeploy-arch: aarch64
-          - label: windows-arm64
-            os: windows-2022
-            build-parallel: 4
-            qt-host: windows
-            qt-arch: win64_msvc2022_arm64_cross_compiled
-            package-generator: "ZIP"
-            rust-target: aarch64-pc-windows-msvc
-            cmake-arch: ARM64
           - label: windows-x64
             os: windows-2022
             build-parallel: 4
@@ -97,7 +87,6 @@ jobs:
             qt-arch: win64_msvc2022_64
             package-generator: "ZIP"
             rust-target: ""
-            cmake-arch: ""
             linuxdeploy-arch: ""
           - label: macos-arm64
             os: macos-15
@@ -106,7 +95,6 @@ jobs:
             qt-arch: clang_64
             package-generator: "DragNDrop;ZIP"
             rust-target: aarch64-apple-darwin
-            cmake-arch: ""
             macos-arch: arm64
             package-arch: arm64
           - label: macos-x64
@@ -116,7 +104,6 @@ jobs:
             qt-arch: clang_64
             package-generator: "DragNDrop;ZIP"
             rust-target: x86_64-apple-darwin
-            cmake-arch: ""
             macos-arch: x86_64
             package-arch: x64
 
@@ -176,41 +163,11 @@ jobs:
         shell: bash
         run: bash .github/scripts/prepare-macos-target.sh
 
-      - name: Install Windows ARM64 compiler
-        if: matrix.label == 'windows-arm64'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $installerRoot = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
-          $installPath = & "$installerRoot\vswhere.exe" -latest -products * -property installationPath
-          if (-not $installPath) {
-            throw "Visual Studio Build Tools installation was not found."
-          }
-          $compiler = Get-ChildItem "$installPath\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $compiler) {
-            $arguments = "modify --installPath `"$installPath`" --quiet --norestart --add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
-            $install = Start-Process "$installerRoot\vs_installer.exe" -ArgumentList $arguments -Wait -PassThru
-            if ($install.ExitCode -notin 0, 3010) {
-              throw "Visual Studio ARM64 compiler installation failed with exit code $($install.ExitCode)."
-            }
-            $compiler = Get-ChildItem "$installPath\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
-          if (-not $compiler) {
-            throw "Visual Studio ARM64 compiler is unavailable after installation."
-          }
-          $linker = Join-Path $compiler.Directory.FullName "link.exe"
-          if (-not (Test-Path $linker)) {
-            throw "Visual Studio ARM64 linker is unavailable after installation."
-          }
-          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Using Windows ARM64 compiler: $($compiler.FullName)"
-          Write-Host "Using Windows ARM64 linker: $linker"
-
       - name: Setup Windows build tools
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
+          arch: x64
 
       - name: Bound Windows Rust compilation
         if: runner.os == 'Windows'
@@ -236,30 +193,6 @@ jobs:
           }
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Set up Python for the Qt installer
-        if: matrix.label == 'windows-arm64'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Windows host Qt tools
-        if: matrix.label == 'windows-arm64'
-        uses: jurplel/install-qt-action@v4
-        with:
-          setup-python: false
-          version: "6.8.3"
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-          modules: qtshadertools
-          dir: ${{ runner.temp }}/qt-host
-          cache: true
-          cache-key-prefix: qt-host-windows-x64
-
-      - name: Remember Windows host Qt path
-        if: matrix.label == 'windows-arm64'
-        shell: bash
-        run: echo "OPENNOW_QT_HOST_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Python for the Qt installer
         uses: actions/setup-python@v5
@@ -333,15 +266,9 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             cd /o
             OPENNOW_CMAKE_ARGS+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
-            if [[ "${{ matrix.cmake-arch }}" == ARM64 ]]; then
-              OPENNOW_CMAKE_ARGS+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64)
-            fi
           fi
           if [[ -n "${{ matrix.rust-target }}" ]]; then
             OPENNOW_CMAKE_ARGS+=("-DOPENNOW_RUST_TARGET=${{ matrix.rust-target }}")
-          fi
-          if [[ -n "${OPENNOW_QT_HOST_PATH:-}" ]]; then
-            OPENNOW_CMAKE_ARGS+=("-DQT_HOST_PATH=${OPENNOW_QT_HOST_PATH}")
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             OPENNOW_CMAKE_ARGS+=(-DCMAKE_INSTALL_LIBDIR=lib)
@@ -397,7 +324,7 @@ jobs:
         shell: pwsh
         env:
           SETUP_VERSION: ${{ needs.metadata.outputs.version }}
-          SETUP_ARCH: ${{ matrix.label == 'windows-arm64' && 'arm64' || 'x64' }}
+          SETUP_ARCH: x64
         run: |
           $ErrorActionPreference = "Stop"
           $zip = @(Get-ChildItem build/qt-packages -Filter *.zip)

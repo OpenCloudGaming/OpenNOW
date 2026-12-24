@@ -126,9 +126,8 @@ class FlatpakTests(unittest.TestCase):
                     for job in ("linux", "flatpak"):
                         self.assertIn(f"""contains(fromJSON('["success", "skipped"]'), needs.{job}.result)""", inventory)
                     self.assertIn("ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}", inventory)
-                    for job in ("preflight", "windows"):
+                    for job in ("preflight", "windows", "macos"):
                         self.assertIn(f"needs.{job}.result == 'success'", inventory)
-                    self.assertIn("""contains(fromJSON('["success", "cancelled", "skipped"]'), needs.macos.result)""", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)

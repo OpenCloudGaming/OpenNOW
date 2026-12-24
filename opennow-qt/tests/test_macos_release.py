@@ -57,7 +57,8 @@ class MacOSReleaseTest(unittest.TestCase):
         if self.fail_at == len(self.calls):
             raise RuntimeError("injected command failure")
         if args[:4] == ["security", "list-keychains", "-d", "user"] and "-s" not in args:
-            return '"/Users/fixture/Library/Keychains/login.keychain-db"\n'
+            return ('"/Users/fixture/Library/Keychains/login.keychain-db"\n'
+                    '    "/Users/fixture/killed-run/signing.keychain-db"\n')
         if args[:2] == ["security", "create-keychain"]:
             Path(args[-1]).touch()
         elif args[:2] == ["security", "delete-keychain"]:
@@ -443,20 +444,16 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         names = [f"OpenNOW-Qt-1.2.3-{platform}-{arch}.{extension}"
                  for platform, arches, extensions in (
                      ("Linux", ("x64", "arm64"), ("AppImage", "AppImage.zsync", "deb", "flatpak")),
-                     ("Windows", ("x64", "arm64"), ("zip",)),
+                     ("Windows", ("x64",), ("zip",)),
                      ("Darwin", ("x64", "arm64"), ("dmg", "zip")))
                  for arch in arches for extension in extensions]
-        names.extend(f"OpenNOW-Qt-1.2.3-Windows-{arch}-setup.exe" for arch in ("x64", "arm64"))
+        names.append("OpenNOW-Qt-1.2.3-Windows-x64-setup.exe")
         return names
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_exact_platform_artifacts_are_required(self):
         names = self.names()
-        self.assertEqual(len(names), 16)
-        self.assertEqual([name for name in names if name.endswith("-setup.exe")], [
-            "OpenNOW-Qt-1.2.3-Windows-x64-setup.exe",
-            "OpenNOW-Qt-1.2.3-Windows-arm64-setup.exe",
-        ])
+        self.assertEqual(len(names), 14)
         result = self.inventory(names)
         self.assertEqual(result.returncode, 0, result.stderr)
         for index in range(len(names)):
@@ -465,29 +462,30 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         for changed in (names[:-1] + [names[0]],
                         [name.replace("Darwin-arm64", "Darwin-x64") for name in names],
                         [name.replace("1.2.3", "1.2.4") for name in names],
+                        names + ["OpenNOW-Qt-1.2.3-Windows-arm64.zip"],
                         names + ["unexpected.txt"], names + [names[0] + ".manifest.json"]):
             with self.subTest(names=changed):
                 self.assertNotEqual(self.inventory(changed).returncode, 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
-    def test_paused_platforms_leave_only_the_complete_windows_set(self):
-        windows = [name for name in self.names() if "-Windows-" in name]
-        self.assertEqual(len(windows), 4)
-        result = self.inventory(windows, all_platforms="")
+    def test_paused_linux_leaves_the_complete_windows_and_macos_set(self):
+        released = [name for name in self.names() if "-Linux-" not in name]
+        self.assertEqual(len(released), 6)
+        result = self.inventory(released, all_platforms="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.inventory(windows).returncode, 0)
-        for name in windows:
+        self.assertNotEqual(self.inventory(released).returncode, 0)
+        for name in released:
             with self.subTest(missing=name):
-                self.assertNotEqual(self.inventory([asset for asset in windows if asset != name],
+                self.assertNotEqual(self.inventory([asset for asset in released if asset != name],
                                                    all_platforms="").returncode, 0)
         linux = next(name for name in self.names() if "-Linux-" in name)
-        self.assertNotEqual(self.inventory(windows + [linux], all_platforms="").returncode, 0)
+        self.assertNotEqual(self.inventory(released + [linux], all_platforms="").returncode, 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
         assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
         native = [name for name in assets if not name.endswith(".flatpak")]
-        self.assertEqual(len(native), 14)
+        self.assertEqual(len(native), 12)
         result = self.inventory(native, version="1.0.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
@@ -500,7 +498,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         macos = workflow.split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
         self.assertIn("needs: [preflight, linux, windows, macos, flatpak]", workflow)
-        for required in ("os: macos-15\n", "environment: qt-production-release",
+        for required in ("    runs-on: opennow-mac\n", "environment: qt-production-release",
                          'CMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH"',
                          "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=", "--locked", "ctest --test-dir",
                          'mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.unavailable"',
@@ -514,14 +512,6 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         self.assertNotIn("softprops/action-gh-release", workflow)
         for name in RELEASE.SECRET_NAMES:
             self.assertIn("secrets." + name, macos)
-
-    def test_production_candidate_does_not_require_ccache_on_intel(self):
-        macos = WORKFLOW.read_text().split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
-        self.assertIn("OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}", macos)
-        cache = macos.split("- name: Cache Qt C++ compilation\n", 1)[1].split("\n      - name:", 1)[0]
-        self.assertIn("if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'", cache)
-        for language in ("C", "CXX"):
-            self.assertIn(f'-DCMAKE_{language}_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER"', macos)
 
 
 if __name__ == "__main__":

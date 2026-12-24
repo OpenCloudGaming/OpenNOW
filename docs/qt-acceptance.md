@@ -331,7 +331,6 @@ used to claim that this experimental path passed release acceptance.
 | Platform | Architecture | Window system | Required package |
 | --- | --- | --- | --- |
 | Windows 11 | x64 | Win32/DWM | Signed installer and signed portable ZIP |
-| Windows 11 | ARM64 | Win32/DWM | Signed installer and signed portable ZIP |
 | macOS | Apple Silicon | AppKit/Metal | Developer ID signed and notarized DMG/ZIP |
 | macOS | Intel | AppKit/Metal | Developer ID signed and notarized DMG/ZIP |
 | Linux | x64 | X11 | AppImage and DEB |
@@ -477,7 +476,7 @@ store them under the release candidate and matrix-row identifier. A checklist wi
 artifacts is not proof of the gate.
 
 Copy [`qt-acceptance-attestations.example.json`](qt-acceptance-attestations.example.json) for the
-matrix row. Use exactly one of `windows-x64`, `windows-arm64`, `macos-apple-silicon`, `macos-intel`,
+matrix row. Use exactly one of `windows-x64`, `macos-apple-silicon`, `macos-intel`,
 `linux-x64-x11`, `linux-x64-wayland` or `linux-arm64-native`. Leave a check `false` until it was
 actually exercised. `hdr` and `vrr` accept `passed` or an evidence-backed `not-supported`.
 `microphoneUpstream`, if present in an older attestation template, is compatibility metadata and is

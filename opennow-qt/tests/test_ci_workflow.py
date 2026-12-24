@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import unittest
 
 
@@ -68,7 +69,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_all_platforms_share_one_packaging_matrix(self):
         entries = jobs((WORKFLOWS / "qt-build.yml").read_text())
         labels = re.findall(r"^          - label: (.+)$", entries["packages"], re.MULTILINE)
-        self.assertCountEqual(labels, ["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-arm64", "macos-x64"])
+        self.assertCountEqual(labels, ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x64"])
         self.assertIn("name: Package ${{ matrix.label }}", entries["packages"])
         self.assertIn("Create Linux AppImage", entries["packages"])
         self.assertIn("Test relocated bundle without development libraries", entries["packages"])
@@ -108,7 +109,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_linux_and_windows_packages_use_four_core_build_parallelism(self):
         packages = jobs((WORKFLOWS / "qt-build.yml").read_text())["packages"]
         for label, runner in (("linux-x64", "ubuntu-24.04"), ("linux-arm64", "ubuntu-24.04-arm"),
-                              ("windows-x64", "windows-2022"), ("windows-arm64", "windows-2022")):
+                              ("windows-x64", "windows-2022")):
             with self.subTest(label=label):
                 entry = packages.split(f"          - label: {label}\n", 1)[1].split("          - label:", 1)[0]
                 self.assertIn(f"            os: {runner}\n", entry)
@@ -305,18 +306,53 @@ class CIWorkflowTest(unittest.TestCase):
             for runner in runners:
                 with self.subTest(workflow=workflow.name, runner=runner):
                     if runner == "macos-15-intel":
-                        if workflow.name == "qt-sdk-macos-qualification.yml":
-                            self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
-                                          source)
-                        else:
-                            self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
-                            self.assertIn("            macos-arch: x86_64\n", source)
+                        self.assertEqual(workflow.name, "qt-sdk-macos-qualification.yml")
+                        self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n", source)
+                        continue
+                    if runner == "opennow-mac":
+                        self.assertIn(workflow.name, ("ios-testflight.yml", "qt-release-candidate.yml"))
                         continue
                     if runner.startswith("${{"):
                         labels = set(re.findall(r"'((?:ubuntu|windows|macos|xcode|blacksmith)[a-z0-9.-]*)'", runner))
                         self.assertLessEqual(labels, hosted)
                         continue
                     self.assertIn(runner, hosted)
+
+    def test_the_self_hosted_mac_only_runs_releases_and_testflight_uploads(self):
+        # The repository is public: a pull request must never reach this machine.
+        for workflow in WORKFLOWS.glob("*.yml"):
+            source = workflow.read_text()
+            if "opennow-mac" not in source:
+                continue
+            with self.subTest(workflow=workflow.name):
+                triggers = source.split("\non:\n", 1)[1].split("\njobs:", 1)[0]
+                self.assertNotIn("pull_request", triggers)
+                self.assertNotIn("sudo", jobs(source)["macos" if "macos" in jobs(source) else "testflight"])
+        callers = [workflow.name for workflow in WORKFLOWS.glob("*.yml")
+                   if "uses: ./.github/workflows/qt-release-candidate.yml" in workflow.read_text()]
+        self.assertEqual(callers, ["qt-release.yml"])
+
+    @unittest.skipUnless(sys.platform == "darwin" and "GITHUB_ACTIONS" not in os.environ,
+                         "A refusing hook kills the runner that started it")
+    def test_the_self_hosted_mac_refuses_every_other_job(self):
+        hook = ROOT / ".github/mac-runner/job-started.sh"
+        ios, release = "ios-testflight.yml", "qt-release.yml"
+        for event, ref, workflow, accepted in (
+                ("push", "refs/heads/main", ios, True),
+                ("workflow_dispatch", "refs/heads/main", ios, True),
+                ("push", "refs/tags/v1.2.3", release, True),
+                ("push", "refs/heads/feature", ios, False),
+                ("pull_request", "refs/pull/1/merge", ios, False),
+                ("pull_request", "refs/heads/main", ios, False),
+                ("push", "refs/heads/main", "other.yml", False),
+                ("push", "refs/tags/v1.2.3-rc.1", release, False),
+                ("push", "refs/heads/v1.2.3", release, False)):
+            for repository in ("volturine/OpenNOW", "someone/OpenNOW"):
+                with self.subTest(event=event, ref=ref, workflow=workflow, repository=repository):
+                    result = subprocess.run(["/bin/bash", str(hook)], capture_output=True, text=True, env={
+                        "PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": repository, "GITHUB_EVENT_NAME": event,
+                        "GITHUB_REF": ref, "GITHUB_WORKFLOW_REF": f"{repository}/.github/workflows/{workflow}@{ref}"})
+                    self.assertEqual(result.returncode == 0, accepted and repository == "volturine/OpenNOW", result.stderr)
 
     def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
         for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):
@@ -371,7 +407,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_package_compile_caches_restore_their_own_timestamped_entries(self):
         for workflow_name, job_names in (
             ("qt-build.yml", ("packages",)),
-            ("qt-release-candidate.yml", ("linux", "windows", "macos")),
+            ("qt-release-candidate.yml", ("linux", "windows")),
         ):
             workflow_jobs = jobs((WORKFLOWS / workflow_name).read_text())
             for job_name in job_names:
@@ -408,8 +444,11 @@ class CIWorkflowTest(unittest.TestCase):
             for label, image in re.findall(r"- label: (\S+)\n\s+os: (\S+)\n", nightly)
         }
         self.assertEqual(set(platforms), {
-            "linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-arm64", "macos-x64",
+            "linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x64",
         })
+        # Release macOS packages are built from scratch on the self-hosted Mac.
+        self.assertNotIn("cache", candidates["macos"].replace("Build and cache SDL3", ""))
+        platforms = {label: key for label, key in platforms.items() if not label.startswith("macos-")}
         # A candidate restores the nightly cache only when its own key pattern
         # resolves to that platform's key.
         linux = key_expression(block(candidates["linux"], "./.github/actions/rust-build-cache"), "shared-key")
@@ -424,17 +463,12 @@ class CIWorkflowTest(unittest.TestCase):
                 f"windows-{arch}": windows.replace("${{ matrix.arch }}", arch)
                 for arch in re.findall(r"- arch: (\S+)\n", candidates["windows"])
             },
-            **{
-                f"macos-{arch}": key_expression(block(candidates["macos"], "./.github/actions/rust-build-cache"), "shared-key")
-                                .replace("${{ matrix.arch }}", arch)
-                for arch in re.findall(r"- arch: (\S+)\n", candidates["macos"])
-            },
         }, platforms)
 
         nightly_workspaces = nightly_rust.split("workspaces: |", 1)[1].strip()
         self.assertIn("native/opennow-core -> ../../build/opennow-qt-release/rust-target", nightly_workspaces)
         self.assertIn("native/opennow-streamer -> ../../build/opennow-qt-release/peer-probe-rust-target", nightly_workspaces)
-        for name in ("linux", "windows", "macos"):
+        for name in ("linux", "windows"):
             with self.subTest(candidate=name):
                 rust = block(candidates[name], "./.github/actions/rust-build-cache")
                 ccache = block(candidates[name], "hendrikmuhs/ccache-action")
@@ -446,8 +480,7 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertEqual(re.search(r"cache-key-prefix: (qt-target-.+)$", nightly, re.MULTILINE).group(1),
                          "qt-target-${{ matrix.label }}")
         for name, prefix in (("linux", "qt-target-linux-${{ matrix.arch }}"),
-                             ("windows", "qt-target-windows-${{ matrix.arch }}"),
-                             ("macos", "qt-target-macos-${{ matrix.arch }}")):
+                             ("windows", "qt-target-windows-${{ matrix.arch }}")):
             with self.subTest(candidate=name):
                 self.assertIn(f"cache-key-prefix: {prefix}\n", candidates[name])
 

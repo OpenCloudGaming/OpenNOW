@@ -71,7 +71,7 @@ jobs:
           target-arch: x64
           parallel: "4"
 
-  # Linux and macOS are released only while the repository variable OPENNOW_ALL_PLATFORMS is
+  # Linux is released only while the repository variable OPENNOW_ALL_PLATFORMS is
   # "true"; see docs/qt-release.md.
   checks-linux:
     needs: contracts
@@ -91,27 +91,6 @@ jobs:
           target-arch: x64
           parallel: "4"
 
-  # GitHub cancels a macOS ARM64 job when it has no free machine for it. That must not hold back
-  # the other platforms, so publish accepts "cancelled" here if the job never started.
-  checks-macos:
-    needs: contracts
-    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
-      OPENNOW_CHECKOUT: ${{ github.workspace }}
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/qt-unit-tests
-        with:
-          label: macos-arm64
-          qt-host: mac
-          qt-arch: clang_64
-          target-arch: arm64
-          parallel: "3"
-
   candidate:
     needs: preflight
     uses: ./.github/workflows/qt-release-candidate.yml
@@ -123,14 +102,12 @@ jobs:
     secrets: inherit
 
   publish:
-    needs: [preflight, contracts, checks, checks-linux, checks-macos, candidate]
-    # A candidate without its signed inventory has no artifact, so the download below stops the run.
+    needs: [preflight, contracts, checks, checks-linux, candidate]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
       needs.contracts.result == 'success' && needs.checks.result == 'success' &&
       contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result) &&
-      contains(fromJSON('["success", "cancelled", "skipped"]'), needs.checks-macos.result) &&
-      contains(fromJSON('["success", "cancelled"]'), needs.candidate.result)
+      needs.candidate.result == 'success'
     runs-on: ubuntu-24.04
     environment: qt-production-release
     permissions:
@@ -145,43 +122,18 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Require every cancelled job to have had no machine
-        run: |
-          set -euo pipefail
-          # A timed-out job is "cancelled" too, but unlike one GitHub had no machine for, it started.
-          started=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion == "cancelled" and (.runner_id // 0) != 0) | .name')
-          if [[ -n "$started" ]]; then
-            printf 'Cancelled after starting:\n%s\n' "$started" >&2
-            exit 1
-          fi
       - uses: actions/download-artifact@v4
         with:
           name: opennow-qt-${{ needs.preflight.outputs.version }}-complete-candidate
           path: candidate
       - name: Verify signatures and prepare complete release inventory
-        env:
-          MACOS_CHECKS: ${{ needs.checks-macos.result }}
         run: |
-          arguments=()
-          # Never publish macOS packages whose checks did not run.
-          if [[ "$MACOS_CHECKS" != success ]]; then arguments+=(--omit-macos); fi
           python3 opennow-qt/packaging/promote_candidate.py assemble \
             --source candidate --destination release \
-            --version "$RELEASE_VERSION" --commit "$SOURCE_SHA" "${arguments[@]}"
+            --version "$RELEASE_VERSION" --commit "$SOURCE_SHA"
           (cd release && sha256sum --check --strict SHA256SUMS)
       - name: Prepare public release notes
         run: |
-          macos=""
-          for arch in arm64 x64; do
-            package="OpenNOW-Qt-$RELEASE_VERSION-Darwin-$arch.dmg"
-            label=$([[ "$arch" == arm64 ]] && echo "Apple Silicon (arm64)" || echo "Intel (x64)")
-            if [[ -f "release/$package" ]]; then
-              macos+="Use \`$package\` for $label; it requires macOS 13+ and is Developer ID-signed and notarized."$'\n'
-            else
-              macos+="This release has no macOS package for $label. An installed Mac app stays on its version until a later release includes one."$'\n'
-            fi
-          done
           linux="This release has no Linux packages. An installed Linux app stays on its version until a later release includes them."
           if [[ -f "release/OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.deb" ]]; then
             linux="Linux AppImages include embedded update information and .zsync sidecars for external delta-update tools. Make the AppImage executable before launching.
@@ -194,11 +146,11 @@ jobs:
           This build uses Qt Quick and a native Rust streaming engine. It keeps OpenNOW's app name and app IDs, so it installs over an existing OpenNOW and keeps its settings.
 
           The fork signs its update manifests with its own Ed25519 key. Installs from upstream OpenNOW cannot verify fork updates, so the first install from this fork is manual on every platform; later fork releases update in the app.
-          ${macos%$'\n'}
+          On macOS 13+, use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\` for Apple Silicon (arm64) or \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-x64.dmg\` for Intel (x64). Both are Developer ID-signed and notarized.
           Windows packages are not code-signed, so Windows SmartScreen warns before the first launch; choose More info, then Run anyway.
           $linux
 
-          Windows ARM64 is cross-built, not runtime-tested by CI. Hardware-specific gameplay acceptance is not implied by CI passing.
+          There is no Windows ARM64 package. Hardware-specific gameplay acceptance is not implied by CI passing.
           SHA256SUMS detects corrupted downloads; update manifests authenticate the exact asset bytes.
 
           Source commit: \`$SOURCE_SHA\`.

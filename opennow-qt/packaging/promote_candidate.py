@@ -8,19 +8,16 @@ from nightly_release import expected_packages
 from update_signing import digest, verify_manifests
 
 
-def assemble(source, destination, version, commit, public_key, omit_macos=False):
+def assemble(source, destination, version, commit, public_key):
     assets = expected_packages(version, commit, "stable") | {
         f"OpenNOW-Qt-{version}-Darwin-{arch}.zip" for arch in ("x64", "arm64")
     }
     if version == "1.0.7":
         assets = {name for name in assets if not name.endswith(".flatpak")}
-    # Linux is absent as a whole while it is paused. A macOS architecture is absent as a whole
-    # while macOS is paused or when GitHub had no machine for it. Neither is ever absent in part.
-    present = {path.name for path in source.rglob("*")}
-    for group in ("Linux-", "Darwin-x64.", "Darwin-arm64."):
-        prefix = f"OpenNOW-Qt-{version}-{group}"
-        if not any(name.startswith(prefix) for name in present):
-            assets = {name for name in assets if not name.startswith(prefix)}
+    # Linux is absent as a whole while it is paused, and never in part.
+    linux = f"OpenNOW-Qt-{version}-Linux-"
+    if not any(path.name.startswith(linux) for path in source.rglob("*")):
+        assets = {name for name in assets if not name.startswith(linux)}
     expected = assets | {name + ".manifest.json" for name in assets}
     files = {}
     paths = {}
@@ -61,12 +58,10 @@ def assemble(source, destination, version, commit, public_key, omit_macos=False)
         asset_info = [{"name": name, "size": (staged / name).stat().st_size,
                        "sha256": digest(staged / name)} for name in sorted(assets)]
         verify_manifests(staged, version, asset_info, public_key)
-        candidate_only = {name for name in assets if name == f"OpenNOW-Qt-{version}-Darwin-x64.zip"
-                          or (omit_macos and "-Darwin-" in name)}
-        for name in candidate_only:
-            (staged / name).unlink()
-            (staged / (name + ".manifest.json")).unlink()
-        asset_info = [asset for asset in asset_info if asset["name"] not in candidate_only]
+        candidate_only = f"OpenNOW-Qt-{version}-Darwin-x64.zip"
+        (staged / candidate_only).unlink()
+        (staged / (candidate_only + ".manifest.json")).unlink()
+        asset_info = [asset for asset in asset_info if asset["name"] != candidate_only]
         metadata = {"version": version, "sourceCommit": commit,
                     "platformSigning": "macos-developer-id", "windowsSigningMode": lines[3].split("=", 1)[1],
                     "updates": "signed-manifest", "assets": asset_info}
@@ -84,11 +79,9 @@ def main():
     promote.add_argument("--destination", type=Path, required=True)
     promote.add_argument("--version", required=True)
     promote.add_argument("--commit", required=True)
-    promote.add_argument("--omit-macos", action="store_true",
-                         help="Verify macOS packages but leave them out, because their checks did not run")
     args = parser.parse_args()
     public_key = Path(__file__).with_name("update-public-key.base64").read_text().strip()
-    assemble(args.source, args.destination, args.version, args.commit, public_key, args.omit_macos)
+    assemble(args.source, args.destination, args.version, args.commit, public_key)
 
 
 if __name__ == "__main__":
