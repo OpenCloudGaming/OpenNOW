@@ -49,7 +49,8 @@ not a build failure: rerun the failed jobs.
 Windows desktop-application tests are not run by GitHub Actions. Windows x64 checks run
 Cargo tests, `ctest -L ci-unit`, and the signed update-helper integration.
 
-Every job uses the same fixed Rust version, because a new Rust release can add lints that fail the
+Every job except the opt-in Qt SDK qualifications, which set their own version, uses the same fixed
+Rust version, because a new Rust release can add lints that fail the
 checks. To update, change `dtolnay/rust-toolchain@<version>` everywhere under `.github` in one pull
 request and fix what the new version reports. The first run after that builds without a Rust cache.
 

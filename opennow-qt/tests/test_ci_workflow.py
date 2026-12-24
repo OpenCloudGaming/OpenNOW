@@ -320,8 +320,11 @@ class CIWorkflowTest(unittest.TestCase):
 
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
-        versions = [version for path in (ROOT / ".github").rglob("*.yml")
-                    for version in re.findall(r"dtolnay/rust-toolchain@(\S+)", path.read_text())]
+        # The opt-in Qt SDK qualifications set their own version.
+        sources = [path.read_text() for path in (ROOT / ".github").rglob("*.yml") if "qualification" not in path.name]
+        versions = [version for source in sources for version in re.findall(r"dtolnay/rust-toolchain@(\S+)", source)]
+        for source in sources:
+            self.assertNotRegex(source, r"rustup (toolchain|default|update)|RUSTUP_TOOLCHAIN|\n\s+toolchain:")
         self.assertGreater(len(versions), 1)
         self.assertEqual(len(set(versions)), 1, versions)
         self.assertRegex(versions[0], r"^\d+\.\d+\.\d+$")
