@@ -27,8 +27,10 @@ that user's files. Two things keep other code out:
 Pull requests from forks and from bots are refused. To test one, review it and push it to a branch
 of this repository.
 
-Anyone who can push a branch or a release tag to this repository can run code on the Mac, so give write
-access only to people you trust with it. Never use `sudo` in its jobs.
+Anyone who can push a branch to this repository can run code on the Mac before it is reviewed, as the same
+user that signs releases. That code could change anything the user can, including the folders releases use
+and the Mac's copy of `job-started.sh`. Pushing a branch therefore needs the same trust as publishing a
+release: give write access only to people you trust with both. Never use `sudo` in the Mac's jobs.
 
 ## Setup
 
@@ -79,4 +81,5 @@ downloads Qt the first time; delete `toolcache/opennow-qt` to download it again.
 in `toolcache/opennow-rust`, so a release compiles only what changed; it is replaced when the
 compiler, Xcode, or the vendored sources change. Delete it to build the next release from scratch.
 The built SDL3 stays in `toolcache/opennow-sdl` and is rebuilt when its version, the compiler, or the recipe
-changes. Pull requests keep their own copies of both in `arm64-checks`, so a release never uses what they compiled.
+changes. Pull requests keep their own copies of both in `arm64-checks`, so that a release does not pick up what they
+compiled. This prevents mix-ups; it does not protect against code that writes to the other folders on purpose.

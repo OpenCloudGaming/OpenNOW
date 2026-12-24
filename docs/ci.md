@@ -30,8 +30,8 @@ exactly what was tested, and neither `main` nor a release tests it again. When `
 **Update branch** on the pull request; its checks then run again. Direct pushes to `main` are refused,
 so upstream merges need a pull request too.
 
-A push to `main` compiles the same code without running tests, because pull requests and
-releases can read only the caches that `main` saved.
+A push to `main` compiles the Windows and Linux code without running tests, because pull requests and
+releases can read only the caches that `main` saved. The Mac keeps its own on its disk.
 
 ## Runners
 
