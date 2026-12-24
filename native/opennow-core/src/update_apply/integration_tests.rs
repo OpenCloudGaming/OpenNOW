@@ -553,7 +553,11 @@ fn single_executable_fixture() -> Fixture {
     while !pid_file.exists() {
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "The launcher did not start the application"
+            "The launcher did not start the application; unpacked: {:?}",
+            fs::read_dir(root.join("OpenNOW App")).map(|entries| entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>())
         );
         std::thread::sleep(Duration::from_millis(50));
     }

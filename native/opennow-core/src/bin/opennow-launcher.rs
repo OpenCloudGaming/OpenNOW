@@ -4,6 +4,8 @@ fn main() {
     match opennow_core::update_apply::launcher::run() {
         Ok(code) => std::process::exit(code),
         Err(error) => {
+            eprintln!("{error}");
+            #[cfg(windows)]
             show(&error);
             std::process::exit(1);
         }
@@ -22,9 +24,4 @@ fn show(message: &str) {
             MB_OK | MB_ICONERROR,
         );
     }
-}
-
-#[cfg(not(windows))]
-fn show(message: &str) {
-    eprintln!("{message}");
 }
