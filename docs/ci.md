@@ -20,7 +20,7 @@ Windows ARM64 or Intel Mac packages.
 
 ## Merging into main
 
-Tests run on pull requests: the shared checks, then Windows x64, macOS ARM64, and Linux x64. The platform
+Tests run on pull requests: the shared checks, Windows x64, macOS ARM64, and Linux x64, all at the same time. The platform
 checks are skipped when only `docs/`, `ios/`, or Markdown files in the repository root changed. CI does not run
 the iOS app's tests.
 
