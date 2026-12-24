@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Prepare Ubuntu HTTPS mirrors
         run: sudo python3 .github/scripts/prepare-ubuntu-apt-https.py
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-unknown-linux-gnu
       - name: Set up Python for the Qt installer

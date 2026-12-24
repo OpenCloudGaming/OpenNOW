@@ -31,11 +31,10 @@ class NightlyReleaseTest(unittest.TestCase):
             package.parent.mkdir(parents=True, exist_ok=True)
             package.write_bytes(f"test fixture Windows {suffix}".encode())
             self.packages.append(package)
-        for arch in ("x64", "arm64"):
-            package = self.source / f"Darwin-{arch}" / f"OpenNOW-Qt-{self.version}-Darwin-{arch}.dmg"
-            package.parent.mkdir(parents=True)
-            package.write_bytes(f"test fixture Darwin {arch}".encode())
-            self.packages.append(package)
+        package = self.source / "Darwin-arm64" / f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg"
+        package.parent.mkdir(parents=True)
+        package.write_bytes(b"test fixture Darwin arm64")
+        self.packages.append(package)
 
     def collect(self):
         assemble(self.source, self.destination, self.version, self.commit)
@@ -46,11 +45,10 @@ class NightlyReleaseTest(unittest.TestCase):
         self.assertEqual(metadata["sourceCommit"], self.commit)
         self.assertEqual(metadata["version"], self.version)
         self.assertEqual(metadata["updates"], "manual-download")
-        self.assertEqual(len(metadata["assets"]), 12)
+        self.assertEqual(len(metadata["assets"]), 11)
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith(".dmg")],
-            [f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg",
-             f"OpenNOW-Qt-{self.version}-Darwin-x64.dmg"])
+            [f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg"])
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith(".flatpak")],
             [f"OpenNOW-Qt-{self.version}-Linux-arm64.flatpak",
@@ -59,7 +57,7 @@ class NightlyReleaseTest(unittest.TestCase):
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith("-setup.exe")],
             [f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe"])
         sums = (self.destination / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 13)
+        self.assertEqual(len(sums), 12)
         for line in sums:
             digest, name = line.split("  ")
             self.assertEqual(digest, hashlib.sha256((self.destination / name).read_bytes()).hexdigest())
@@ -103,14 +101,12 @@ class NightlyReleaseTest(unittest.TestCase):
                     self.collect()
                 extra.unlink()
 
-    def test_public_inventories_exclude_intel_darwin_zips_in_every_channel(self):
+    def test_public_inventories_have_no_intel_mac_packages_in_any_channel(self):
         for version, channel in ((self.version, "nightly"), ("1.0.0", "stable"),
                                  ("1.0.0-supporter.123.2", "supporter")):
             with self.subTest(channel=channel):
                 names = expected_packages(version, self.commit, channel)
-                self.assertIn(f"OpenNOW-Qt-{version}-Darwin-x64.dmg", names)
-                self.assertFalse(any("Darwin" in name and "x64" in name and name.endswith(".zip")
-                                     for name in names))
+                self.assertFalse(any("Darwin-x64" in name for name in names))
 
     def test_wrong_version_and_empty_artifacts_are_rejected(self):
         self.packages[0].write_bytes(b"")

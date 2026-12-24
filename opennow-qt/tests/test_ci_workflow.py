@@ -69,7 +69,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_all_platforms_share_one_packaging_matrix(self):
         entries = jobs((WORKFLOWS / "qt-build.yml").read_text())
         labels = re.findall(r"^          - label: (.+)$", entries["packages"], re.MULTILINE)
-        self.assertCountEqual(labels, ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x64"])
+        self.assertCountEqual(labels, ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64"])
         self.assertIn("name: Package ${{ matrix.label }}", entries["packages"])
         self.assertIn("Create Linux AppImage", entries["packages"])
         self.assertIn("Test relocated bundle without development libraries", entries["packages"])
@@ -245,7 +245,7 @@ class CIWorkflowTest(unittest.TestCase):
         marker = "    - name: Test Rust\n"
         before, after = action.split(marker, 1)
         step = after.split("    - name:", 1)[0]
-        for setup in ("uses: ilammy/msvc-dev-cmd@v1", "uses: dtolnay/rust-toolchain@stable",
+        for setup in ("uses: ilammy/msvc-dev-cmd@v1", "uses: dtolnay/rust-toolchain@1.101.0",
                       "name: Install Linux test dependencies", "name: Build Rust and Qt tests concurrently"):
             self.assertIn(setup, before)
         self.assertNotIn("      if:", step)
@@ -317,6 +317,17 @@ class CIWorkflowTest(unittest.TestCase):
                         self.assertLessEqual(labels, hosted)
                         continue
                     self.assertIn(runner, hosted)
+
+    def test_every_job_uses_the_same_fixed_rust_version(self):
+        # A new Rust release must not add lints, or empty the caches, in the middle of a release.
+        # The opt-in Qt SDK qualifications set their own version.
+        sources = [path.read_text() for path in (ROOT / ".github").rglob("*.yml") if "qualification" not in path.name]
+        versions = [version for source in sources for version in re.findall(r"dtolnay/rust-toolchain@(\S+)", source)]
+        for source in sources:
+            self.assertNotRegex(source, r"rustup (toolchain|default|update)|RUSTUP_TOOLCHAIN|\n\s+toolchain:")
+        self.assertGreater(len(versions), 1)
+        self.assertEqual(len(set(versions)), 1, versions)
+        self.assertRegex(versions[0], r"^\d+\.\d+\.\d+$")
 
     def test_the_self_hosted_mac_only_runs_releases_and_testflight_uploads(self):
         # The repository is public: a pull request must never reach this machine.
@@ -444,7 +455,7 @@ class CIWorkflowTest(unittest.TestCase):
             for label, image in re.findall(r"- label: (\S+)\n\s+os: (\S+)\n", nightly)
         }
         self.assertEqual(set(platforms), {
-            "linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x64",
+            "linux-x64", "linux-arm64", "windows-x64", "macos-arm64",
         })
         # Release macOS packages are built from scratch on the self-hosted Mac.
         self.assertNotIn("cache", candidates["macos"].replace("Build and cache SDL3", ""))

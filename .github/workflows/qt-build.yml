@@ -97,15 +97,6 @@ jobs:
             rust-target: aarch64-apple-darwin
             macos-arch: arm64
             package-arch: arm64
-          - label: macos-x64
-            os: macos-15
-            build-parallel: 3
-            qt-host: mac
-            qt-arch: clang_64
-            package-generator: "DragNDrop;ZIP"
-            rust-target: x86_64-apple-darwin
-            macos-arch: x86_64
-            package-arch: x64
 
     env:
       CARGO_TERM_COLOR: always
@@ -114,7 +105,6 @@ jobs:
       OPENNOW_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
       MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '13.0' || '' }}
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
-      OPENNOW_MACOS_HOST_ARCH: ${{ startsWith(matrix.label, 'macos-') && 'arm64' || '' }}
       OPENNOW_PACKAGE_ARCH: ${{ matrix.package-arch }}
 
     steps:
@@ -139,7 +129,7 @@ jobs:
         run: .github/scripts/map-windows-workspace.ps1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
@@ -157,11 +147,6 @@ jobs:
         if: matrix.rust-target != ''
         shell: bash
         run: rustup target add "${{ matrix.rust-target }}"
-
-      - name: Prepare macOS build target
-        if: runner.os == 'macOS'
-        shell: bash
-        run: bash .github/scripts/prepare-macos-target.sh
 
       - name: Setup Windows build tools
         if: runner.os == 'Windows'
@@ -362,15 +347,11 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          [[ "$(uname -m)" == "$OPENNOW_MACOS_HOST_ARCH" ]]
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
           python3 -m unittest discover -s opennow-qt/tests -p test_macos_build.py
           python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
-          rust_test_target=()
-          if [[ "$OPENNOW_MACOS_HOST_ARCH" != "$OPENNOW_MACOS_ARCH" ]]; then
-            rust_test_target=(--target "${{ matrix.rust-target }}")
-          fi
-          cargo test --manifest-path native/opennow-core/Cargo.toml --locked "${rust_test_target[@]}"
-          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked "${rust_test_target[@]}" \
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked \
             -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
       - name: Configure and build Qt native release
         if: runner.os == 'macOS'
@@ -389,7 +370,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel ${{ matrix.label == 'macos-x64' && 2 || matrix.build-parallel }} --no-tests=error -LE interactive-desktop \
+          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel ${{ matrix.build-parallel }} --no-tests=error -LE interactive-desktop \
             -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
       - name: Package unsigned macOS DMG and validation ZIP
         if: runner.os == 'macOS'

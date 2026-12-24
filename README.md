@@ -98,7 +98,7 @@ release or build from source on Linux.
 | Linux x64 / ARM64 | `.AppImage`, recommended | Make the file executable, then launch it. |
 | Linux x64 / ARM64 | `.flatpak` | Run `flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak` with the downloaded filename, then `flatpak run io.github.opencloudgaming.OpenNOW`. Install new bundles manually to update. |
 | Linux x64 / ARM64 | `.deb` | Your distribution must provide Qt 6.8+ and SDL3. Use the AppImage on stock Ubuntu 24.04. |
-| macOS Apple Silicon / Intel x64, macOS 13+ | `.dmg` | Choose the `arm64` package for Apple Silicon or `x64` for Intel. Open the DMG and drag OpenNOW into Applications. |
+| macOS Apple Silicon, macOS 13+ | `.dmg` | Open the DMG and drag OpenNOW into Applications. |
 
 **Install your first fork build by hand.** Fork releases are signed with this fork's own
 update key, so an installed upstream build cannot update to them, and they only check this

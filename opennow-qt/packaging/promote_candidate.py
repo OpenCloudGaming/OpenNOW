@@ -9,9 +9,7 @@ from update_signing import digest, verify_manifests
 
 
 def assemble(source, destination, version, commit, public_key):
-    assets = expected_packages(version, commit, "stable") | {
-        f"OpenNOW-Qt-{version}-Darwin-{arch}.zip" for arch in ("x64", "arm64")
-    }
+    assets = expected_packages(version, commit, "stable") | {f"OpenNOW-Qt-{version}-Darwin-arm64.zip"}
     if version == "1.0.7":
         assets = {name for name in assets if not name.endswith(".flatpak")}
     # Linux is absent as a whole while it is paused, and never in part.
@@ -58,10 +56,6 @@ def assemble(source, destination, version, commit, public_key):
         asset_info = [{"name": name, "size": (staged / name).stat().st_size,
                        "sha256": digest(staged / name)} for name in sorted(assets)]
         verify_manifests(staged, version, asset_info, public_key)
-        candidate_only = f"OpenNOW-Qt-{version}-Darwin-x64.zip"
-        (staged / candidate_only).unlink()
-        (staged / (candidate_only + ".manifest.json")).unlink()
-        asset_info = [asset for asset in asset_info if asset["name"] != candidate_only]
         metadata = {"version": version, "sourceCommit": commit,
                     "platformSigning": "macos-developer-id", "windowsSigningMode": lines[3].split("=", 1)[1],
                     "updates": "signed-manifest", "assets": asset_info}

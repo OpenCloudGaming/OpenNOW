@@ -35,7 +35,7 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    job when it is resumed (see [Releases without Linux](#releases-without-linux)). The macOS
    build runs its own Rust and Qt tests before it signs anything.
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
-   reusable workflow with no manual trigger. It builds Windows x64, macOS on ARM64 and x64, and Linux when resumed, with
+   reusable workflow with no manual trigger. It builds Windows x64, macOS ARM64, and Linux when resumed, with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version. It tests, Developer ID-signs and notarizes macOS,
    leaves Windows unsigned (`windows_signing_mode: unsigned`), and Ed25519-signs the update
    manifests in the isolated `qt-update-signing` job.
@@ -95,11 +95,10 @@ release waits while that Mac is off.
 
 ## Package set
 
-A complete release with Linux has ten packages plus the Apple Silicon ZIP, two AppImage `.zsync`
-sidecars, a sibling `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
-built and verified, but left out of the release because older Windows updaters can mistake
-`Darwin-x64.zip` for a Windows package; Intel Macs update from the DMG. File counts are in
-[`update-signing.md`](update-signing.md#manifest-format).
+A complete release with Linux has ten packages, two AppImage `.zsync` sidecars, a sibling
+`<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. File counts are in
+[`update-signing.md`](update-signing.md#manifest-format). There are no Windows ARM64 or Intel Mac
+packages; installed apps there are not offered these releases.
 
 - `OpenNOW-Qt-<version>-Windows-x64.zip` is an unsigned portable build. Extract the whole archive and run `bin/OpenNOW.exe`. Windows may show SmartScreen or
   unknown-publisher warnings.
@@ -112,9 +111,8 @@ built and verified, but left out of the release because older Windows updaters c
   runtime under `/opt/opennow`. Install with `sudo apt install ./OpenNOW-Qt-<version>-Linux-x64.deb`
   so APT adds the remaining dependencies, including `pkexec` for graphical update authorization.
 - `...-Linux-x64.flatpak` and `...-Linux-arm64.flatpak` are Flatpak bundles.
-- `...-Darwin-arm64.dmg` (Apple Silicon) and `...-Darwin-x64.dmg` (Intel) are separate native
-  packages for macOS 13+, both Developer ID-signed and notarized. The Apple Silicon ZIP is also
-  published.
+- `...-Darwin-arm64.dmg` and `...-Darwin-arm64.zip` are for Apple Silicon Macs with macOS 13+, both
+  Developer ID-signed and notarized.
 
 Checksums only detect corruption; they do not say who published a package.
 

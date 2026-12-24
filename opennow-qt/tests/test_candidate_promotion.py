@@ -19,7 +19,6 @@ from update_signing import digest, verify_manifests
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
 class CandidatePromotionTest(unittest.TestCase):
     version = "1.2.3"
-
     linux = True
 
     def setUp(self):
@@ -32,8 +31,7 @@ class CandidatePromotionTest(unittest.TestCase):
         packages.mkdir(parents=True)
         self.commit = "a" * 40
         names = expected_packages(self.version, self.commit, "stable") | {
-            f"OpenNOW-Qt-{self.version}-Darwin-{arch}.{extension}"
-            for arch in ("x64", "arm64") for extension in ("dmg", "zip")
+            f"OpenNOW-Qt-{self.version}-Darwin-arm64.{extension}" for extension in ("dmg", "zip")
         }
         if not self.linux:
             names = {name for name in names if "-Linux-" not in name}
@@ -80,12 +78,11 @@ class CandidatePromotionTest(unittest.TestCase):
         self.assertEqual([asset["name"] for asset in info["assets"] if asset["name"].endswith("-setup.exe")], [
             "OpenNOW-Qt-1.2.3-Windows-x64-setup.exe",
         ])
-        self.assertEqual(len(info["assets"]), 13)
-        self.assertEqual(len(list(self.destination.iterdir())), 28)
+        self.assertEqual(len(info["assets"]), 12)
+        self.assertEqual(len(list(self.destination.iterdir())), 26)
         self.assertEqual([asset["name"] for asset in info["assets"] if "-Darwin-" in asset["name"]], [
             "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
             "OpenNOW-Qt-1.2.3-Darwin-arm64.zip",
-            "OpenNOW-Qt-1.2.3-Darwin-x64.dmg",
         ])
         self.assertEqual([asset["name"] for asset in info["assets"] if asset["name"].endswith(".flatpak")], [
             "OpenNOW-Qt-1.2.3-Linux-arm64.flatpak",
@@ -96,7 +93,7 @@ class CandidatePromotionTest(unittest.TestCase):
             self.assertEqual((self.source / "packages" / asset["name"]).read_bytes(),
                              (self.destination / asset["name"]).read_bytes())
         sums = (self.destination / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 27)
+        self.assertEqual(len(sums), 25)
         for line in sums:
             expected, name = line.split("  ")
             self.assertEqual(digest(self.destination / name), expected)
@@ -129,29 +126,6 @@ class CandidatePromotionTest(unittest.TestCase):
             assets = len(files) - len(manifests) - len(other)
             self.assertIn(f"| {label} | {assets} | {len(manifests)} | {len(other)} | {len(files)} |",
                           documentation)
-
-    def test_intel_zip_and_manifest_are_validated_but_never_published(self):
-        self.promote()
-        name = f"OpenNOW-Qt-{self.version}-Darwin-x64.zip"
-        info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
-        public_names = {asset["name"] for asset in info["assets"]}
-        self.assertIn(name.removesuffix(".zip") + ".dmg", public_names)
-        self.assertFalse(any("Darwin" in name and "x64" in name and name.endswith(".zip")
-                             for name in public_names))
-        for suffix in ("", ".manifest.json"):
-            self.assertTrue((self.source / "packages" / (name + suffix)).is_file())
-            self.assertFalse((self.destination / (name + suffix)).exists())
-            self.assertNotIn(name + suffix, (self.destination / "SHA256SUMS").read_text())
-
-    def test_rejects_tampered_candidate_only_intel_zip_manifest(self):
-        path = self.source / "packages" / f"OpenNOW-Qt-{self.version}-Darwin-x64.zip.manifest.json"
-        manifest = json.loads(path.read_text())
-        manifest["signature"] = base64.b64encode(bytes(64)).decode()
-        path.write_text(json.dumps(manifest))
-        self.rehash()
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.promote()
-        self.assertFalse(self.destination.exists())
 
     def test_rejects_missing_sidecar_manifest_wrong_source_and_changed_checksums(self):
         sidecar = next(self.source.rglob("*.zsync.manifest.json"))
@@ -192,23 +166,22 @@ class CandidatePromotionTest(unittest.TestCase):
                     self.assertFalse(self.destination.exists())
                     path.write_bytes(content)
 
-    def test_requires_both_macos_architectures_formats_and_signed_manifests(self):
-        for arch in ("x64", "arm64"):
-            for extension in ("dmg", "zip"):
-                for suffix in ("", ".manifest.json"):
-                    name = f"OpenNOW-Qt-{self.version}-Darwin-{arch}.{extension}{suffix}"
-                    with self.subTest(name=name):
-                        path = self.source / "packages" / name
-                        content = path.read_bytes()
-                        path.unlink()
-                        with self.assertRaisesRegex(ValueError, "Missing"):
-                            self.promote()
-                        self.assertFalse(self.destination.exists())
-                        path.write_bytes(content)
+    def test_requires_both_macos_formats_and_signed_manifests(self):
+        for extension in ("dmg", "zip"):
+            for suffix in ("", ".manifest.json"):
+                name = f"OpenNOW-Qt-{self.version}-Darwin-arm64.{extension}{suffix}"
+                with self.subTest(name=name):
+                    path = self.source / "packages" / name
+                    content = path.read_bytes()
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, "Missing"):
+                        self.promote()
+                    self.assertFalse(self.destination.exists())
+                    path.write_bytes(content)
 
-    def test_rejects_macos_manifest_for_the_other_architecture(self):
+    def test_rejects_macos_manifest_for_the_other_format(self):
         packages = self.source / "packages"
-        target = packages / f"OpenNOW-Qt-{self.version}-Darwin-x64.dmg.manifest.json"
+        target = packages / f"OpenNOW-Qt-{self.version}-Darwin-arm64.zip.manifest.json"
         source = packages / f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg.manifest.json"
         target.write_bytes(source.read_bytes())
         self.rehash()
@@ -240,7 +213,7 @@ class PausedLinuxCandidatePromotionTest(unittest.TestCase):
         info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
         self.assertEqual([asset["name"] for asset in info["assets"]], [
             f"OpenNOW-Qt-1.2.3-{package}" for package in (
-                "Darwin-arm64.dmg", "Darwin-arm64.zip", "Darwin-x64.dmg", "Windows-x64-setup.exe", "Windows-x64.zip")])
+                "Darwin-arm64.dmg", "Darwin-arm64.zip", "Windows-x64-setup.exe", "Windows-x64.zip")])
         verify_manifests(self.destination, self.version, info["assets"], self.public)
 
     def test_still_requires_every_windows_and_macos_package(self):
@@ -265,10 +238,10 @@ class NativeOnlyCandidatePromotionTest(unittest.TestCase):
     def test_promotes_v107_without_flatpak_and_preserves_every_native_signature(self):
         self.promote()
         info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
-        self.assertEqual(len(info["assets"]), 11)
-        self.assertEqual(len(list(self.destination.iterdir())), 24)
+        self.assertEqual(len(info["assets"]), 10)
+        self.assertEqual(len(list(self.destination.iterdir())), 22)
         self.assertFalse(any(".flatpak" in path.name for path in self.destination.iterdir()))
-        self.assertEqual(len(list(self.source.rglob("*.manifest.json"))), 12)
+        self.assertEqual(len(list(self.source.rglob("*.manifest.json"))), 10)
         verify_manifests(self.destination, self.version, info["assets"], self.public)
 
     def test_v107_rejects_unexpected_flatpak_asset_or_manifest(self):

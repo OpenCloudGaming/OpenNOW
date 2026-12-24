@@ -27,9 +27,8 @@ Anyone who can push to `main` or push a release tag can still run code on the Ma
 
 ## Setup
 
-Install Xcode 27, and with Homebrew `cmake`, `ninja`, `nasm`, `pkg-config`, `python` and `xcodegen`. On
-Apple Silicon also install Rosetta (`softwareupdate --install-rosetta`), which runs the Intel tests.
-Then, as the user that is logged in on the Mac:
+Install Xcode 27, and with Homebrew `cmake`, `ninja`, `nasm`, `pkg-config`, `python` and `xcodegen`. The
+Mac must have Apple Silicon. Then, as the user that is logged in on the Mac:
 
 1. Create `~/actions-runner-opennow` with mode 700 and unpack the
    [runner](https://github.com/actions/runner/releases) for `osx-arm64` in it, after checking its SHA-256.

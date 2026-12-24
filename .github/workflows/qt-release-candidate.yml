@@ -113,7 +113,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
@@ -315,7 +315,7 @@ jobs:
         shell: pwsh
         run: .github/scripts/windows-media-foundation-background.ps1 Start
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -504,7 +504,7 @@ jobs:
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
 
-  # Built one after the other on the fork's own Mac; see docs/mac-runner.md.
+  # Built on the fork's own Mac; see docs/mac-runner.md.
   macos:
     name: macos-${{ matrix.arch }}
     needs: preflight
@@ -516,29 +516,20 @@ jobs:
           - arch: arm64
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
-          - arch: x64
-            macos-arch: x86_64
-            rust-target: x86_64-apple-darwin
     timeout-minutes: 120
     environment: qt-production-release
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
-      # Intel packages are cross-built, and their tests run through Rosetta.
-      OPENNOW_MACOS_HOST_ARCH: arm64
       OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: ${{ matrix.rust-target }}
-
-      - name: Prepare macOS build target
-        shell: bash
-        run: bash .github/scripts/prepare-macos-target.sh
 
       - name: Install Qt
         shell: bash
@@ -554,7 +545,7 @@ jobs:
       - name: Test macOS native and signing contracts
         shell: bash
         run: |
-          [[ "$(uname -m)" == "$OPENNOW_MACOS_HOST_ARCH" ]]
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
           python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
           python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
           cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target "${{ matrix.rust-target }}"
@@ -778,9 +769,9 @@ jobs:
                 printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
               fi
             fi
-            printf 'OpenNOW-Qt-%s-Darwin-%s.dmg\nOpenNOW-Qt-%s-Darwin-%s.zip\n' \
-              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
           done
+          printf 'OpenNOW-Qt-%s-Darwin-arm64.dmg\nOpenNOW-Qt-%s-Darwin-arm64.zip\n' \
+            "$RELEASE_VERSION" "$RELEASE_VERSION"
           printf 'OpenNOW-Qt-%s-Windows-x64.zip\nOpenNOW-Qt-%s-Windows-x64-setup.exe\n' \
             "$RELEASE_VERSION" "$RELEASE_VERSION")
           actual=$(find candidate -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)

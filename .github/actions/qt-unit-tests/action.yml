@@ -66,7 +66,7 @@ runs:
         $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
         if (-not (Test-Path $linker)) { throw "MSVC linker is unavailable" }
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.101.0
       with:
         components: clippy, rustfmt
     - name: Check Rust formatting

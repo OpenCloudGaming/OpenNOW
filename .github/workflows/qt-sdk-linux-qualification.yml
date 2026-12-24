@@ -35,7 +35,7 @@ jobs:
           [[ "$ID/$VERSION_ID/$VERSION_CODENAME" == ubuntu/24.04/noble ]]
           [[ "$(uname -m)" == aarch64 && "$(dpkg --print-architecture)" == arm64 ]]
           [[ "$(getconf GNU_LIBC_VERSION)" == "glibc 2.39" ]]
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: ./.github/actions/linux-dependencies
         with:
           arch: aarch64

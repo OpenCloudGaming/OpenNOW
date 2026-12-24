@@ -146,11 +146,11 @@ jobs:
           This build uses Qt Quick and a native Rust streaming engine. It keeps OpenNOW's app name and app IDs, so it installs over an existing OpenNOW and keeps its settings.
 
           The fork signs its update manifests with its own Ed25519 key. Installs from upstream OpenNOW cannot verify fork updates, so the first install from this fork is manual on every platform; later fork releases update in the app.
-          On macOS 13+, use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\` for Apple Silicon (arm64) or \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-x64.dmg\` for Intel (x64). Both are Developer ID-signed and notarized.
+          On Apple Silicon Macs with macOS 13+, use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\`. It is Developer ID-signed and notarized.
           Windows packages are not code-signed, so Windows SmartScreen warns before the first launch; choose More info, then Run anyway.
           $linux
 
-          There is no Windows ARM64 package. Hardware-specific gameplay acceptance is not implied by CI passing.
+          There are no Windows ARM64 or Intel Mac packages. Hardware-specific gameplay acceptance is not implied by CI passing.
           SHA256SUMS detects corrupted downloads; update manifests authenticate the exact asset bytes.
 
           Source commit: \`$SOURCE_SHA\`.
