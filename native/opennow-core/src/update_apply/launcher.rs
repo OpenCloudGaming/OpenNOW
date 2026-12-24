@@ -94,7 +94,7 @@ fn unpack(launcher: &Path, home: &Path) -> Result<PathBuf, String> {
     }
     let suffix = format!("{:016x}", rand::random::<u64>());
     let new = home.join(format!("new-{suffix}"));
-    archive::extract_zip(launcher, &new, false)?;
+    archive::extract_archive(open(launcher)?, &new, false)?;
     super::atomic_json(&new.join(RECORD), &record)?;
     let old = home.join(format!("old-{suffix}"));
     if root.exists()
@@ -126,32 +126,61 @@ fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+fn describe(error: impl std::fmt::Display) -> String {
+    format!("This OpenNOW download is incomplete: {error}")
+}
+
+/// Opens the ZIP behind the launcher.
+///
+/// The library would search for the start of the ZIP by its signatures, but the launcher's own code
+/// contains them too. The end record gives the exact place.
+fn open(launcher: &Path) -> Result<zip::ZipArchive<File>, String> {
+    // An Authenticode signature can follow the ZIP.
+    const TAIL: u64 = 1024 * 1024;
+    let mut file = File::open(launcher).map_err(describe)?;
+    let length = file.metadata().map_err(describe)?.len();
+    let tail_start = length.saturating_sub(TAIL);
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(tail_start)).map_err(describe)?;
+    file.read_to_end(&mut tail).map_err(describe)?;
+    let end = tail
+        .windows(22)
+        .rposition(|window| window.starts_with(b"PK\x05\x06"))
+        .ok_or_else(|| describe("the application is missing"))?;
+    let field = |at: usize| {
+        u64::from(u32::from_le_bytes(
+            tail[end + at..end + at + 4].try_into().unwrap(),
+        ))
+    };
+    let directory = (tail_start + end as u64).checked_sub(field(12));
+    let start = directory
+        .and_then(|directory| directory.checked_sub(field(16)))
+        .ok_or_else(|| describe("the application list is damaged"))?;
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(start),
+    };
+    zip::ZipArchive::with_config(config, file).map_err(describe)
+}
+
 /// Identifies the ZIP by its directory, which holds every file's name, size, and checksum.
 fn contents(launcher: &Path) -> Result<(String, Vec<(PathBuf, u64)>), String> {
-    let describe = |error: String| format!("This OpenNOW download is incomplete: {error}");
-    let mut file = File::open(launcher).map_err(|error| describe(error.to_string()))?;
-    let mut archive =
-        zip::ZipArchive::new(&mut file).map_err(|error| describe(error.to_string()))?;
+    let mut archive = open(launcher)?;
     let mut files = Vec::new();
     for index in 0..archive.len() {
-        let entry = archive
-            .by_index_raw(index)
-            .map_err(|error| describe(error.to_string()))?;
+        let entry = archive.by_index_raw(index).map_err(describe)?;
         if !entry.is_dir() {
-            let name = entry.name().map_err(|error| describe(error.to_string()))?;
+            let name = entry.name().map_err(describe)?;
             files.push((archive::archive_path(&name)?, entry.size()));
         }
     }
     if !files.iter().any(|(path, _)| path == Path::new(APPLICATION)) {
-        return Err(describe("the application is missing".to_owned()));
+        return Err(describe("the application is missing"));
     }
     let start = archive.central_directory_start();
-    drop(archive);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| describe(error.to_string()))?;
+    let mut file = archive.into_inner();
+    file.seek(SeekFrom::Start(start)).map_err(describe)?;
     let mut directory = Vec::new();
-    file.read_to_end(&mut directory)
-        .map_err(|error| describe(error.to_string()))?;
+    file.read_to_end(&mut directory).map_err(describe)?;
     Ok((format!("{:x}", Sha256::digest(&directory)), files))
 }
 
@@ -171,7 +200,10 @@ mod tests {
     use std::io::Write;
 
     fn launcher(path: &Path, files: &[(&str, &str)]) {
-        let mut bytes = b"MZ the launcher itself".to_vec();
+        // The launcher's own code holds the ZIP signatures that a search would find.
+        let mut bytes = vec![0; 4096];
+        bytes.extend(b"PK\x01\x02 PK\x05\x06 PK\x06\x06");
+        bytes.extend([0; 64]);
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, content) in files {
             writer
