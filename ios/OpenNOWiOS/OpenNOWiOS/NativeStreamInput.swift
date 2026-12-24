@@ -508,6 +508,10 @@ enum NativeStreamPhysicalInput {
     static var keyboardOrMouseConnected: Bool {
         GCKeyboard.coalesced != nil || !GCMouse.mice().isEmpty
     }
+
+    static var anyConnected: Bool {
+        keyboardOrMouseConnected || GCController.controllers().contains { $0.extendedGamepad != nil }
+    }
 }
 
 enum NativeStreamKeyboardMapper {

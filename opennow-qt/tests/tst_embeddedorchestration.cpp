@@ -3561,6 +3561,16 @@ private slots:
         check("rejectStreamQuality(); settings.maxBitrateMbps === 40 && streamQualityChange === null"
               " && streamVideoRequest.width === 2560 && streamVideoRequest.fps === 120 && notices.length === 1");
         check("confirmStreamQuality(); streamVideoRequest === null && settings.maxBitrateMbps === 40");
+        // Giving up on a reconnect drops the change too, so Retry asks for what worked.
+        QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
+            var maximumSessionReconnectAttempts = 8, streamerRecoveryExhausted = false, streamState = '';
+            var sessionRecoveryPending = false, streamStopRequestId = '', sessionStopIntentId = '', lastError = '';
+            var streamMessage = '', streamerRestartTimer = {stop:function() {}, restart:function() {}};
+        )JS")).isError());
+        QVERIFY(loadShellFunction(engine, QStringLiteral("scheduleSessionRecovery")));
+        check("applyStreamQuality(20, 'h265', '1920x1080', 60); sessionReconnectAttempts = 8;"
+              " scheduleSessionRecovery('gone'); streamerRecoveryExhausted && streamQualityChange === null"
+              " && streamVideoRequest.width === 2560 && settings.maxBitrateMbps === 40");
         check("streamQualityAvailable = false; !applyStreamQuality(20, 'auto', '1280x720', 60)");
     }
 

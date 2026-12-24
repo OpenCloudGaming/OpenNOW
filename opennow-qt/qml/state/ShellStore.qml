@@ -415,9 +415,10 @@ QtObject {
     // The size and frame rate the session started with; the server never goes above them.
     property var streamVideoCeiling: null
     property bool streamAudioMuted: false
-    readonly property bool streamQualityAvailable: Boolean(activeSession) && Boolean(streamer)
-        && streamer.status === "streaming" && String(activeSession.transportMode || "nvst") !== "webrtc"
-        && !sessionRecoveryPending && streamQualityChange === null
+    readonly property bool streamLeaveAvailable: Boolean(activeSession) && Boolean(streamer)
+        && streamer.status === "streaming" && !sessionRecoveryPending
+    readonly property bool streamQualityAvailable: streamLeaveAvailable && streamQualityChange === null
+        && String(activeSession.transportMode || "nvst") !== "webrtc"
     property string sentMouseTuning: "1|1"
     readonly property string mouseTuning: Number(settings.mouseSensitivity || 1) + "|" + Number(settings.mouseAcceleration || 1)
     onMouseTuningChanged: syncMouseTuning()
@@ -453,9 +454,10 @@ QtObject {
             streamQualityChange = null
         if (streamVideoRequest && streamVideoRequest.sessionId !== sessionId)
             streamVideoRequest = null
-        if (!streamVideoCeiling || streamVideoCeiling.sessionId !== sessionId) {
+        // Leaving clears the session; rejoining it later must not take a lowered size as its start.
+        if (sessionId !== "" && (!streamVideoCeiling || streamVideoCeiling.sessionId !== sessionId)) {
             const video = acceptedStreamVideo()
-            streamVideoCeiling = sessionId !== "" && video ? Object.assign({sessionId: sessionId}, video) : null
+            streamVideoCeiling = video ? Object.assign({sessionId: sessionId}, video) : null
         }
         if (sessionId === "")
             streamAudioMuted = false
@@ -2813,6 +2815,8 @@ QtObject {
             return
         }
         if (sessionReconnectAttempts >= maximumSessionReconnectAttempts) {
+            if (streamQualityChange)
+                rejectStreamQuality()
             streamerRecoveryExhausted = true
             streamerRestartTimer.stop()
             streamState = "error"
@@ -2849,6 +2853,8 @@ QtObject {
         if (!activeSession || streamStopRequestId !== ""
                 || sessionStopIntentId === String(activeSession.sessionId)) return
         if (sessionReconnectAttempts >= maximumSessionReconnectAttempts) {
+            if (streamQualityChange)
+                rejectStreamQuality()
             streamerRecoveryExhausted = true
             streamerRestartTimer.stop()
             streamState = "error"
@@ -3556,6 +3562,8 @@ QtObject {
         if (activeSession.resumePending && (++resumePollAttempts > 60
                 || (resumePollDeadlineMs > 0 && Date.now() >= resumePollDeadlineMs))) {
             streamPollTimer.stop()
+            if (streamQualityChange)
+                rejectStreamQuality()
             scheduleSessionRecovery(qsTr("The resumed session did not become ready. Retrying…"))
             return
         }
@@ -4015,7 +4023,7 @@ QtObject {
     // rejoined, ended, or the service times it out.
     function leaveStream() {
         const session = activeSession
-        if (!session || !streamer || streamer.status !== "streaming" || sessionRecoveryPending)
+        if (!streamLeaveAvailable)
             return
         reportSessionEnd(session, "")
         AppController.showOverlay("")

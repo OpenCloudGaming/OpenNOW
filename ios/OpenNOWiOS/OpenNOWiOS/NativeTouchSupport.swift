@@ -66,9 +66,11 @@ enum NativeTouchSupport {
         } ?? catalogClaimsTouchSupport(game)
     }
 
-    /// Empty when there is nothing to ask. Never and Always are already answers.
-    static func launchInputModes(game: CloudGame, launchOption: GameLaunchOption?, settings: AppSettings) -> [LaunchInputMode] {
-        let allowsTouch = settings.touch.nativeTouchMode == .automatic
+    /// Empty when there is nothing to ask. Never and Always are already answers, and so is a
+    /// connected controller, keyboard or mouse.
+    static func launchInputModes(game: CloudGame, launchOption: GameLaunchOption?, settings: AppSettings,
+                                 physicalInputConnected: Bool) -> [LaunchInputMode] {
+        let allowsTouch = settings.touch.nativeTouchMode == .automatic && !physicalInputConnected
             && launchOptionSupportsTouch(launchOption, game: game)
         let preservesVideoPolicy = !StreamSettingsResolver.requiresDesktopColorProvisioning(for: settings)
             || settings.experimentalDesktop444TouchEnabled

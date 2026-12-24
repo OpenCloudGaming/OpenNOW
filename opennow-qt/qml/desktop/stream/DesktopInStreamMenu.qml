@@ -692,7 +692,7 @@ FocusScope {
                     DesktopStreamMenuRow {
                         id: leaveRow
                         objectName: "streamLeaveRow"
-                        enabled: ShellStore.streamQualityAvailable
+                        enabled: ShellStore.streamLeaveAvailable
                         glyph: "desktop-collapse.svg"
                         title: qsTr("Leave stream")
                         subtitle: qsTr("The game keeps running. Rejoin from the top bar.")

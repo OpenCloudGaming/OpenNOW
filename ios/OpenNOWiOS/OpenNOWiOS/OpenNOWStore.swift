@@ -8254,7 +8254,8 @@ final class OpenNOWStore: ObservableObject {
             && (catalogGeneration == nil || catalogGeneration == catalogCacheGeneration)
     }
 
-    private func preservingCatalogMetadata(in games: [CloudGame], from fallbackGames: [CloudGame]) -> [CloudGame] {
+    private func preservingCatalogMetadata(in games: [CloudGame], from fallbackGames: [CloudGame],
+                                           preservingLibraryStatus: Bool = true) -> [CloudGame] {
         let byID = Dictionary(fallbackGames.map { ($0.id, $0) }, uniquingKeysWith: { current, _ in current })
         let byUUID = Dictionary(
             fallbackGames.compactMap { game in game.uuid.map { ($0, game) } },
@@ -8262,7 +8263,7 @@ final class OpenNOWStore: ObservableObject {
         )
         return games.map { game in
             let fallback = byID[game.id] ?? game.uuid.flatMap { byUUID[$0] }
-            return game.fillingMissingMetadata(from: fallback)
+            return game.fillingMissingMetadata(from: fallback, preservingLibraryStatus: preservingLibraryStatus)
         }
     }
 
@@ -8382,7 +8383,9 @@ final class OpenNOWStore: ObservableObject {
         let vpcId = cachedVpcId
         let fetched = try await api.fetchLibraryGames(session: session, vpcId: vpcId)
         try checkScope()
-        let synced = preservingCatalogMetadata(in: fetched, from: libraryGames + allGames)
+        // A completed sync is the whole answer, so a missing status must not revive old ownership.
+        let synced = preservingCatalogMetadata(in: fetched, from: libraryGames + allGames,
+                                               preservingLibraryStatus: completedStore == nil)
         let updated = LibrarySyncOwnership.afterSync(library: synced, catalog: allGames, syncedStore: completedStore)
         if allGames != updated.catalog { allGames = updated.catalog }
         if libraryGames != updated.library { libraryGames = updated.library }
@@ -8625,8 +8628,14 @@ final class OpenNOWStore: ObservableObject {
                     throw CloudMatchSessionLimitError(sessions: [staleLaunchCandidate], code: nil)
                 }
                 // Ask before anything is stopped or allocated, so Cancel leaves everything as it was.
+                #if canImport(GameController)
+                let physicalInputConnected = NativeStreamPhysicalInput.anyConnected
+                #else
+                let physicalInputConnected = false
+                #endif
                 let inputModes = NativeTouchSupport.launchInputModes(
-                    game: game, launchOption: effectiveLaunchOption, settings: launchSettings
+                    game: game, launchOption: effectiveLaunchOption, settings: launchSettings,
+                    physicalInputConnected: physicalInputConnected
                 )
                 if !inputModes.isEmpty {
                     guard let inputMode = await requestLaunchInputChoice(gameTitle: game.title, modes: inputModes) else {

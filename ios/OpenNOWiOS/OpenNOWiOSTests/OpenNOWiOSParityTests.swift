@@ -7787,10 +7787,13 @@ final class OpenNOWiOSParityTests: XCTestCase {
         settings.preferredColorQuality = StreamColorQuality.eightBit420.rawValue
         settings.touch.nativeTouchMode = .automatic
 
-        XCTAssertEqual(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings),
+        XCTAssertEqual(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                           physicalInputConnected: false),
                        [.nativeTouch, .controller])
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                          physicalInputConnected: true).isEmpty)
         XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: controllerVariant,
-                                                          settings: settings).isEmpty)
+                                                          settings: settings, physicalInputConnected: false).isEmpty)
         let touch = LaunchInputMode.nativeTouch.applying(to: settings)
         let controller = LaunchInputMode.controller.applying(to: settings)
         XCTAssertEqual(touch.touch.nativeTouchMode, .always)
@@ -7801,7 +7804,8 @@ final class OpenNOWiOSParityTests: XCTestCase {
         // An explicit Always or Never is the answer already.
         for mode in [NativeTouchMode.always, .never] {
             settings.touch.nativeTouchMode = mode
-            XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings).isEmpty)
+            XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                              physicalInputConnected: false).isEmpty)
         }
     }
 
