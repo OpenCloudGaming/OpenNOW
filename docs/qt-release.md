@@ -112,7 +112,7 @@ If that file was moved or deleted, the app says so instead of offering the updat
 Windows shows a SmartScreen warning the first time because the file is not code-signed. To remove
 OpenNOW, delete the `.exe` and `%LOCALAPPDATA%\OpenNOW App`.
 
-Versions up to 1.1.4 used another package set and separate manifest files, so they cannot update to
+Versions up to 1.1.5 used another package set and separate manifest files, so they cannot update to
 these releases. Download the new file once by hand. On Windows, uninstall the old
 OpenNOW first: the new file does not touch it, and its Start menu entry keeps opening the old version.
 
