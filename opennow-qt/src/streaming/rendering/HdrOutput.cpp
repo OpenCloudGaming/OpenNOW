@@ -181,9 +181,10 @@ void HdrOutput::updateOutput()
 #if defined(Q_OS_WIN)
     // Let Qt finish its own resize/device-loss recovery before applying a
     // format change. A successful transition is used by the next frame.
+    // Keep the published HDR state: Qt emits afterFrameEnd for the failed
+    // beginFrame too, and a brief loss must not withdraw HDR support.
     if (!d->hasActiveSwapchain || !d->hasRenderableSwapchain) {
         m_probeRequested.store(true);
-        publish({});
         return;
     }
 #endif
