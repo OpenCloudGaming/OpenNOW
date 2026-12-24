@@ -54,7 +54,8 @@ jobs:
           password="$(openssl rand -hex 32)"
           export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           certificate="$RUNNER_TEMP/development.p12"
-          original_keychains="$(security list-keychains -d user | xargs)"
+          # A killed run can leave its temporary keychain in the list; do not restore that one.
+          original_keychains="$(security list-keychains -d user | grep -v '/signing\.keychain-db"' | xargs)"
           cleanup() {
             security list-keychains -d user -s $original_keychains || true
             security delete-keychain "$keychain" || true

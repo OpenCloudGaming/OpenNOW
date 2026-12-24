@@ -32,7 +32,8 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
 2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
-   job when it is resumed (see [Releases without Linux](#releases-without-linux)).
+   job when it is resumed (see [Releases without Linux](#releases-without-linux)). The macOS
+   build runs its own Rust and Qt tests before it signs anything.
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
    reusable workflow with no manual trigger. It builds Windows x64, macOS on ARM64 and x64, and Linux when resumed, with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version. It tests, Developer ID-signs and notarizes macOS,
@@ -94,8 +95,8 @@ release waits while that Mac is off.
 
 ## Package set
 
-A complete release with Linux has twelve packages plus the Apple Silicon ZIP, two AppImage `.zsync` sidecars, a sibling
-`<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
+A complete release with Linux has ten packages plus the Apple Silicon ZIP, two AppImage `.zsync`
+sidecars, a sibling `<asset>.manifest.json` for each, `RELEASE-INFO.json`, and `SHA256SUMS`. The Intel macOS ZIP is
 built and verified, but left out of the release because older Windows updaters can mistake
 `Darwin-x64.zip` for a Windows package; Intel Macs update from the DMG. File counts are in
 [`update-signing.md`](update-signing.md#manifest-format).

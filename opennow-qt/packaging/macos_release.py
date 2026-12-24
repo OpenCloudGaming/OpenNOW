@@ -144,7 +144,9 @@ def package(build, output, version, arch):
         key.chmod(0o600)
         certificate.chmod(0o600)
         password = secrets.token_urlsafe(32)
-        original_keychains = shlex.split(run("security", "list-keychains", "-d", "user"))
+        # A killed run can leave its temporary keychain in the list; do not restore that one.
+        original_keychains = [path for path in shlex.split(run("security", "list-keychains", "-d", "user"))
+                              if Path(path).name != keychain.name]
         try:
             run("security", "create-keychain", "-p", password, keychain)
             run("security", "set-keychain-settings", "-lut", "21600", keychain)

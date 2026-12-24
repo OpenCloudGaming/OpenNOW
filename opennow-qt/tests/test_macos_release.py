@@ -57,7 +57,8 @@ class MacOSReleaseTest(unittest.TestCase):
         if self.fail_at == len(self.calls):
             raise RuntimeError("injected command failure")
         if args[:4] == ["security", "list-keychains", "-d", "user"] and "-s" not in args:
-            return '"/Users/fixture/Library/Keychains/login.keychain-db"\n'
+            return ('"/Users/fixture/Library/Keychains/login.keychain-db"\n'
+                    '    "/Users/fixture/killed-run/signing.keychain-db"\n')
         if args[:2] == ["security", "create-keychain"]:
             Path(args[-1]).touch()
         elif args[:2] == ["security", "delete-keychain"]:
