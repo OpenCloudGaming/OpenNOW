@@ -4341,6 +4341,7 @@
     "signOutOfN": "Wyloguj się z konta %1",
     "signInExpired": "Sesja logowania wygasła",
     "signInExpiredSignInAgain": "Sesja logowania wygasła · zaloguj się ponownie",
+    "signInsAreKeptInYourSystemKeychain": "Dane logowania są przechowywane w systemowym magazynie poświadczeń.",
     "skipThisScreenAndStartAsTheLastUsedAccount": "Pomiń ten ekran i rozpoczynaj pracę na ostatnio używanym koncie",
     "skipWhosPlaying": "Pomiń ekran „Kto gra?”",
     "switchAccountConfirmation": "Potwierdzenie zmiany konta",
