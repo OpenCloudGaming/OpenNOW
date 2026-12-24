@@ -139,7 +139,7 @@ jobs:
         run: .github/scripts/map-windows-workspace.ps1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
 

@@ -245,7 +245,7 @@ class CIWorkflowTest(unittest.TestCase):
         marker = "    - name: Test Rust\n"
         before, after = action.split(marker, 1)
         step = after.split("    - name:", 1)[0]
-        for setup in ("uses: ilammy/msvc-dev-cmd@v1", "uses: dtolnay/rust-toolchain@stable",
+        for setup in ("uses: ilammy/msvc-dev-cmd@v1", "uses: dtolnay/rust-toolchain@1.100.1",
                       "name: Install Linux test dependencies", "name: Build Rust and Qt tests concurrently"):
             self.assertIn(setup, before)
         self.assertNotIn("      if:", step)
@@ -317,6 +317,14 @@ class CIWorkflowTest(unittest.TestCase):
                         self.assertLessEqual(labels, hosted)
                         continue
                     self.assertIn(runner, hosted)
+
+    def test_every_job_uses_the_same_fixed_rust_version(self):
+        # A new Rust release must not add lints, or empty the caches, in the middle of a release.
+        versions = [version for path in (ROOT / ".github").rglob("*.yml")
+                    for version in re.findall(r"dtolnay/rust-toolchain@(\S+)", path.read_text())]
+        self.assertGreater(len(versions), 1)
+        self.assertEqual(len(set(versions)), 1, versions)
+        self.assertRegex(versions[0], r"^\d+\.\d+\.\d+$")
 
     def test_the_self_hosted_mac_only_runs_releases_and_testflight_uploads(self):
         # The repository is public: a pull request must never reach this machine.

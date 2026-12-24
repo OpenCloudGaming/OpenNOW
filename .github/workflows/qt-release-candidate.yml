@@ -113,7 +113,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
 
@@ -315,7 +315,7 @@ jobs:
         shell: pwsh
         run: .github/scripts/windows-media-foundation-background.ps1 Start
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -532,7 +532,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.rust-target }}
 

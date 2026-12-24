@@ -62,7 +62,7 @@ jobs:
             echo "package_arch=$package_arch"
             echo "bundle=build/flatpak/OpenNOW-Qt-$version-Linux-$package_arch.flatpak"
           } >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Install Flatpak tools and SDK
         run: |
           sudo bash .github/scripts/update-ubuntu-apt.sh
