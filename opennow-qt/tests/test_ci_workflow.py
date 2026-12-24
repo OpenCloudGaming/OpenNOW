@@ -554,9 +554,22 @@ class CIWorkflowTest(unittest.TestCase):
         for available, expected in ((runs, ("opennow-mac", 40)), (runs[:3], ("opennow-mac-checks", 20)), (runs[:1], None)):
             answers = [{"workflow_runs": available}, {"workflow_runs": []}]
             with mock.patch.object(service, "github", side_effect=answers), \
-                    mock.patch.object(service, "on_main", return_value=True):
-                found = service.next_job(lambda run: jobs[run["id"]])
+                    mock.patch.object(service, "on_main", return_value=True), \
+                    mock.patch.object(service, "jobs_of", side_effect=lambda run: jobs[run["id"]]):
+                found = service.next_job()
             self.assertEqual(found and (found[0], found[1]["id"]), expected)
+
+    def test_the_self_hosted_mac_ends_a_job_that_took_another_jobs_virtual_mac(self):
+        service = mac_service()
+        run = {"id": 1, "path": ".github/workflows/qt-ci.yml", "event": "pull_request", "head_branch": "a",
+               "head_sha": "a" * 40, "head_repository": {"full_name": "volturine/OpenNOW"}}
+        job = {"id": 10, "runner_name": "opennow-vm-1", "html_url": "job"}
+        with mock.patch.object(service, "github", return_value={"workflow_runs": [run]}), \
+                mock.patch.object(service, "jobs_of", return_value=[job]):
+            self.assertEqual(service.job_on("opennow-vm-1", "opennow-mac-checks"), job)
+            self.assertIsNone(service.job_on("opennow-vm-2", "opennow-mac-checks"))
+            with self.assertRaisesRegex(PermissionError, "may not run here"):
+                service.job_on("opennow-vm-1", "opennow-mac")
 
     def test_virtual_macs_cannot_reach_the_mac_or_its_network(self):
         source = (ROOT / ".github/mac-runner/serve.py").read_text()

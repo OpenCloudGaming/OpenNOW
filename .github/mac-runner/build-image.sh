@@ -6,7 +6,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 home="$HOME/opennow-ci-vm"
 export TART_HOME="$home/tart"
 tart="$home/tools/tart.app/Contents/MacOS/tart"
-base=${1:-ghcr.io/cirruslabs/macos-golden-gate-base:latest}
+# Pinned, because releases are signed in copies of it. Look at what changed before you update it:
+# https://github.com/cirruslabs/macos-image-templates
+base=${1:-ghcr.io/cirruslabs/macos-golden-gate-base@sha256:c0d35e8553bbf76548ee27eaf7399b87520ce9774c21d1872cfac3c41dee79f6}
 
 mkdir -p "$home/setup"
 trap 'rm -rf "$home/setup"; "$tart" stop image-new 2> /dev/null || true' EXIT

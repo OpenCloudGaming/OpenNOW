@@ -32,7 +32,8 @@ Docker cannot do this: on a Mac it runs Linux only.
 
 [`serve.py`](../.github/mac-runner/serve.py) decides which jobs get a virtual Mac. It asks GitHub what each waiting job
 belongs to and ignores everything that is not in the table, pull requests from forks, and release or
-TestFlight runs of a commit that `main` does not contain. The Mac runs its own copy, so changing the file in the repository changes
+TestFlight runs of a commit that `main` does not contain. If GitHub gives a virtual Mac to such a job anyway, because it
+asks for the same label, the virtual Mac is stopped. The Mac runs its own copy, so changing the file in the repository changes
 nothing until the owner installs it.
 
 ## Setup
@@ -57,8 +58,8 @@ administrator of the repository. Everything is in `~/opennow-ci-vm` (mode 700):
 
 - `~/opennow-ci-vm/logs/service.log` lists the jobs. GitHub has the output of each job.
 - After a change to `serve.py` or `guest-job.sh`, run `install.sh` again. This ends a running job.
-- After an Xcode update, or when GitHub calls the runner outdated, run `build-image.sh` again. Without an
-  argument it downloads the newest base image.
+- After an Xcode update, or when GitHub calls the runner outdated, run `build-image.sh` again. It pins
+  the base image; for a newer macOS or runner, change the digest in the script first.
 - Delete `disks/release.asif` or `disks/checks.asif` in `~/opennow-ci-vm` to start without earlier downloads and compiled code.
   The next job is then several minutes slower.
 - To remove everything: `launchctl bootout gui/$(id -u)/io.github.volturine.opennow-ci`, then delete that file from

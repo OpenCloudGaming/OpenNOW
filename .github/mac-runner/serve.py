@@ -69,7 +69,11 @@ def accepted_label(run):
     return None
 
 
-def next_job(jobs_of=lambda run: github(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"]):
+def jobs_of(run):
+    return github(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+
+
+def next_job():
     """The queued job to run next, as (label, job): releases first, then the oldest."""
     waiting = []
     for status in ("queued", "in_progress"):
@@ -81,6 +85,21 @@ def next_job(jobs_of=lambda run: github(f"actions/runs/{run['id']}/jobs?per_page
             waiting += [(label != RELEASES, job["created_at"], job["id"], label, job)
                         for job in jobs if label and job["labels"] == [label]]
     return min(waiting)[3:] if waiting else None
+
+
+def job_on(runner, label):
+    """The job GitHub gave to a runner, or None while GitHub does not show it yet.
+
+    A runner has only a label, so GitHub can give it another waiting job with that label. That is fine
+    for the next pull request, but not for a job that would not have got a virtual Mac by itself.
+    """
+    for run in github("actions/runs?status=in_progress&per_page=50")["workflow_runs"]:
+        for job in jobs_of(run):
+            if job["runner_name"] == runner:
+                if accepted_label(run) != label:
+                    raise PermissionError(f"Ended a job that may not run here: {job['html_url']}")
+                return job
+    return None
 
 
 def remove_vm():
@@ -152,11 +171,17 @@ def run_job(label, job):
               '(nohup ./run.sh --jitconfig "$configuration" > ~/runner.log 2>&1; touch ~/finished) '
               '< /dev/null > /dev/null 2>&1 &', input=configuration)
         started = time.monotonic()
-        picked_up = False
+        picked_up = known = False
         while not guest_true("test -e ~/finished"):
             if machine.poll() is not None:
                 raise RuntimeError("The virtual Mac stopped during the job")
             picked_up = picked_up or guest_true("ls ~/actions-runner/_diag/Worker_*")
+            if picked_up and not known:
+                try:
+                    found = job_on(runner, label)
+                    job, known = found or job, bool(found)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass  # GitHub did not answer; ask again.
             seconds = time.monotonic() - started
             if seconds > (JOB_SECONDS if picked_up else PICKUP_SECONDS):
                 raise RuntimeError("The job took too long" if picked_up else "No job arrived")
