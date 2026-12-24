@@ -129,7 +129,8 @@ struct Acknowledgement {
 
 pub const WINDOWS_INSTALLER_REPLACEMENT_MESSAGE: &str = "This OpenNOW installation is registered with Windows Installer. Uninstall it and download OpenNOW again. In-app updates do not run Windows Installer.";
 
-pub fn windows_installer_replacement_message() -> Result<Option<&'static str>, String> {
+/// Why the user has to download OpenNOW by hand instead of updating in the app, if they do.
+pub fn manual_replacement_message() -> Result<Option<&'static str>, String> {
     #[cfg(windows)]
     {
         let Some(executable) = std::env::var_os("OPENNOW_APP_EXECUTABLE") else {
@@ -138,6 +139,9 @@ pub fn windows_installer_replacement_message() -> Result<Option<&'static str>, S
         let Ok(executable) = canonical_file(Path::new(&executable)) else {
             return Ok(None);
         };
+        if launcher::is_missing(&executable) {
+            return Ok(Some(launcher::MISSING_MESSAGE));
+        }
         let Ok(root) = installation_target(InstallKind::WindowsMsi, &executable) else {
             return Ok(None);
         };

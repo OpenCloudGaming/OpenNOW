@@ -43,6 +43,15 @@ pub(super) fn launcher_of(application: &Path) -> Option<PathBuf> {
     read_record(root).map(|record| record.launcher)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const MISSING_MESSAGE: &str = "The OpenNOW file you downloaded was moved or deleted, so it cannot be updated. Open it from its new place, or download OpenNOW again.";
+
+/// Pinned icons start the unpacked application directly, so it can outlive the launcher.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn is_missing(application: &Path) -> bool {
+    launcher_of(application).is_some_and(|launcher| canonical_file(&launcher).is_err())
+}
+
 fn unpack(launcher: &Path, home: &Path) -> Result<PathBuf, String> {
     let describe = |error: std::io::Error| format!("OpenNOW could not unpack itself: {error}");
     fs::create_dir_all(home).map_err(describe)?;
@@ -225,9 +234,13 @@ mod tests {
         assert!(!home.join("new-interrupted").exists());
 
         let moved = directory.path().join("b.exe");
+        assert!(!is_missing(&root.join(APPLICATION)));
         fs::rename(&exe, &moved).unwrap();
+        assert!(is_missing(&root.join(APPLICATION)));
         unpack(&moved, &home).unwrap();
+        assert!(!is_missing(&root.join(APPLICATION)));
         assert_eq!(launcher_of(&root.join(APPLICATION)), Some(moved));
+        assert!(!is_missing(&directory.path().join("other/bin/OpenNOW.exe")));
     }
 
     #[test]

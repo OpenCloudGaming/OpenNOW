@@ -31,7 +31,8 @@ class ReleaseTest(unittest.TestCase):
     def test_generated_release_notes_describe_the_signed_macos_dmg(self):
         notes = self.release_notes("1.2.3")
         for required in ("macOS 13 or later", "Signed and notarized", "Apple silicon",
-                         "`OpenNOW-Qt-1.2.3-Darwin-arm64.dmg`", "`OpenNOW-Qt-1.2.3-Windows-x64.exe`"):
+                         "`OpenNOW-Qt-1.2.3-Darwin-arm64.dmg`", "`OpenNOW-Qt-1.2.3-Windows-x64.exe`",
+                         "uninstall the old OpenNOW first"):
             self.assertIn(required, notes)
 
     def test_release_notes_describe_the_only_linux_package(self):

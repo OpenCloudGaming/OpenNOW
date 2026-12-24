@@ -107,12 +107,14 @@ application ZIP. The first start unpacks the ZIP into `%LOCALAPPDATA%\OpenNOW Ap
 starts reuse it and unpack again only when the content changed or a file is missing. The folder
 stays the same, so pinned icons and `opennow://` links survive updates. Settings remain in
 `%APPDATA%\OpenNOW`. An in-app update replaces the `.exe` where the user keeps it.
+If that file was moved or deleted, the app says so instead of offering the update.
 
 Windows shows a SmartScreen warning the first time because the file is not code-signed. To remove
 OpenNOW, delete the `.exe` and `%LOCALAPPDATA%\OpenNOW App`.
 
 Versions up to 1.1.4 used another package set and separate manifest files, so they cannot update to
-these releases. Download the new file once by hand.
+these releases. Download the new file once by hand. On Windows, uninstall the old
+OpenNOW first: the new file does not touch it, and its Start menu entry keeps opening the old version.
 
 ## What CI verifies
 
