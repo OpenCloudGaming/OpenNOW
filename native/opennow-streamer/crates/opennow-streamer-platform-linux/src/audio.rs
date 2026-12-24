@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::{self, Write};
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr::NonNull;
 use std::slice;
@@ -28,6 +28,27 @@ const PIPEWIRE_LEAD_MS: usize = 40;
 // latency. Past this, the sink drops new audio until the pipe is back at the lead.
 const PIPEWIRE_MAX_QUEUED_MS: usize = 2 * PIPEWIRE_LEAD_MS;
 const PIPEWIRE_NODE_LATENCY: &str = "10ms";
+#[cfg(test)]
+const PIPEWIRE_APP_NAME: &str = "OpenNOW";
+#[cfg(test)]
+const PIPEWIRE_APP_ICON_NAME: &str = "io.github.opencloudgaming.OpenNOW";
+#[cfg(test)]
+const PIPEWIRE_MEDIA_NAME: &str = "Game Audio";
+const PIPEWIRE_MEDIA_ROLE: &str = "Game";
+const PIPEWIRE_DEFAULT_PROPERTIES: &str = concat!(
+    "{\"application.name\":\"OpenNOW\",",
+    "\"application.icon-name\":\"io.github.opencloudgaming.OpenNOW\",",
+    "\"node.name\":\"OpenNOW\",",
+    "\"media.name\":\"Game Audio\"}"
+);
+const PIPEWIRE_FIXED_TARGET_PROPERTIES: &str = concat!(
+    "{\"application.name\":\"OpenNOW\",",
+    "\"application.icon-name\":\"io.github.opencloudgaming.OpenNOW\",",
+    "\"node.name\":\"OpenNOW\",",
+    "\"media.name\":\"Game Audio\",",
+    "\"node.dont-fallback\":true,",
+    "\"node.dont-reconnect\":true}"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioBackend {
@@ -761,6 +782,47 @@ struct PipeWireProcess {
     stdin: ChildStdin,
 }
 
+fn pipewire_command(
+    executable: &Path,
+    help_output: &str,
+    config: &AudioConfig,
+    target: Option<&str>,
+) -> Command {
+    let mut command = Command::new(executable);
+    if help_output.contains("--raw") {
+        command.arg("--raw");
+    }
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
+    let properties = if target.is_some() {
+        PIPEWIRE_FIXED_TARGET_PROPERTIES
+    } else {
+        PIPEWIRE_DEFAULT_PROPERTIES
+    };
+    command
+        .args([
+            "--playback",
+            "--media-role",
+            PIPEWIRE_MEDIA_ROLE,
+            "--properties",
+            properties,
+            "--format",
+            "f32",
+            "--rate",
+            &config.sample_rate.to_string(),
+            "--channels",
+            &config.channels.to_string(),
+            "--latency",
+            PIPEWIRE_NODE_LATENCY,
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
 impl PipeWireSink {
     fn open(config: &AudioConfig) -> Result<Self> {
         let target = config.output_device.strip_prefix("pipewire:");
@@ -783,34 +845,8 @@ impl PipeWireSink {
             Command::new(&executable).arg("--help"),
             std::time::Duration::from_millis(250),
         )?;
-        let mut command = Command::new(executable);
-        if String::from_utf8_lossy(&help).contains("--raw") {
-            command.arg("--raw");
-        }
-        if let Some(target) = target {
-            command.args([
-                "--target",
-                target,
-                "--properties",
-                "{\"node.dont-fallback\":true,\"node.dont-reconnect\":true}",
-            ]);
-        }
-        command
-            .args([
-                "--playback",
-                "--format",
-                "f32",
-                "--rate",
-                &config.sample_rate.to_string(),
-                "--channels",
-                &config.channels.to_string(),
-                "--latency",
-                PIPEWIRE_NODE_LATENCY,
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut command =
+            pipewire_command(&executable, &String::from_utf8_lossy(&help), config, target);
         let process = PipeWireProcess::spawn(&mut command)?;
         Ok(Self {
             command,
@@ -1961,6 +1997,68 @@ mod tests {
     }
 
     #[test]
+    fn pipewire_command_sets_opennow_stream_metadata() {
+        let config = AudioConfig::default();
+
+        let default_cmd = pipewire_command(Path::new("/usr/bin/pw-cat"), "--raw", &config, None);
+        let default_args: Vec<_> = default_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(default_args.contains(&"--raw".to_owned()));
+        assert!(!default_args.contains(&"--target".to_owned()));
+        let role_idx = default_args
+            .iter()
+            .position(|arg| arg == "--media-role")
+            .expect("--media-role flag");
+        assert_eq!(default_args[role_idx + 1], PIPEWIRE_MEDIA_ROLE);
+        let props_idx = default_args
+            .iter()
+            .position(|arg| arg == "--properties")
+            .expect("--properties flag");
+        let default_props: serde_json::Value =
+            serde_json::from_str(&default_args[props_idx + 1]).expect("valid properties JSON");
+        assert_eq!(default_props["application.name"], PIPEWIRE_APP_NAME);
+        assert_eq!(
+            default_props["application.icon-name"],
+            PIPEWIRE_APP_ICON_NAME
+        );
+        assert_eq!(default_props["node.name"], PIPEWIRE_APP_NAME);
+        assert_eq!(default_props["media.name"], PIPEWIRE_MEDIA_NAME);
+        assert!(default_props.get("node.dont-fallback").is_none());
+        assert!(default_props.get("node.dont-reconnect").is_none());
+
+        let fixed_cmd = pipewire_command(
+            Path::new("/usr/bin/pw-cat"),
+            "",
+            &config,
+            Some("usb.speakers"),
+        );
+        let fixed_args: Vec<_> = fixed_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!fixed_args.contains(&"--raw".to_owned()));
+        let target_idx = fixed_args
+            .iter()
+            .position(|arg| arg == "--target")
+            .expect("--target flag");
+        assert_eq!(fixed_args[target_idx + 1], "usb.speakers");
+        let fixed_props_idx = fixed_args
+            .iter()
+            .position(|arg| arg == "--properties")
+            .expect("--properties flag");
+        let fixed_props: serde_json::Value =
+            serde_json::from_str(&fixed_args[fixed_props_idx + 1]).expect("valid properties JSON");
+        assert_eq!(fixed_props["application.name"], PIPEWIRE_APP_NAME);
+        assert_eq!(fixed_props["application.icon-name"], PIPEWIRE_APP_ICON_NAME);
+        assert_eq!(fixed_props["node.name"], PIPEWIRE_APP_NAME);
+        assert_eq!(fixed_props["media.name"], PIPEWIRE_MEDIA_NAME);
+        assert_eq!(fixed_props["node.dont-fallback"], true);
+        assert_eq!(fixed_props["node.dont-reconnect"], true);
+    }
+
+    #[test]
     fn fixed_audio_output_validates_backend_and_forbids_fallback() {
         assert!(AudioConfig::default().validate().is_ok());
         for name in ["pipewire:usb.speakers", "alsa:front:CARD=USB"] {
@@ -2081,6 +2179,17 @@ mod tests {
                     "opennow_test_output"
                 );
                 assert_eq!(stream["info"]["props"]["node.dont-fallback"], true);
+                assert_eq!(
+                    stream["info"]["props"]["application.name"],
+                    PIPEWIRE_APP_NAME
+                );
+                assert_eq!(
+                    stream["info"]["props"]["application.icon-name"],
+                    PIPEWIRE_APP_ICON_NAME
+                );
+                assert_eq!(stream["info"]["props"]["node.name"], PIPEWIRE_APP_NAME);
+                assert_eq!(stream["info"]["props"]["media.name"], PIPEWIRE_MEDIA_NAME);
+                assert_eq!(stream["info"]["props"]["media.role"], PIPEWIRE_MEDIA_ROLE);
                 if graph.iter().any(|object| {
                     object["type"] == "PipeWire:Interface:Link"
                         && object["info"]["output-node-id"] == stream["id"]
