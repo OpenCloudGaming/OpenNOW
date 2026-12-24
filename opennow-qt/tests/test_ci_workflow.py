@@ -43,7 +43,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_automatic_events_run_checks_without_packages(self):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         entries = jobs(ci)
-        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "build"})
+        self.assertEqual(set(entries), {"preflight", "contracts", "checks", "checks-paused-platforms", "build"})
         self.assertIn("uses: ./.github/workflows/qt-checks.yml", entries["contracts"])
         self.assertNotIn("    if:", entries["contracts"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", entries["build"])
@@ -74,19 +74,23 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("Test relocated bundle without development libraries", entries["packages"])
 
     def test_all_native_platform_checks_keep_required_status_names(self):
-        checks = jobs((WORKFLOWS / "qt-ci.yml").read_text())["checks"]
-        labels = re.findall(r"^          - label: (.+)$", checks, re.MULTILINE)
-        self.assertCountEqual(labels, ["linux-x64", "windows-x64", "macos-arm64"])
-        self.assertIn("    name: ${{ matrix.label }}\n", checks)
-        self.assertIn("    runs-on: ${{ matrix.os }}\n", checks)
-        self.assertIn("      fail-fast: false\n", checks)
-        self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
-        self.assertIn("os: windows-2022", checks)
-        self.assertIn("os: macos-15\n", checks)
-        self.assertNotIn("continue-on-error", checks)
+        entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
+        for name, expected in (("checks", ["windows-x64"]), ("checks-paused-platforms", ["linux-x64", "macos-arm64"])):
+            with self.subTest(name=name):
+                checks = entries[name]
+                labels = re.findall(r"^          - label: (.+)$", checks, re.MULTILINE)
+                self.assertCountEqual(labels, expected)
+                self.assertIn("    name: ${{ matrix.label }}\n", checks)
+                self.assertIn("    runs-on: ${{ matrix.os }}\n", checks)
+                self.assertIn("      fail-fast: false\n", checks)
+                self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
+                self.assertNotIn("continue-on-error", checks)
+        self.assertIn("os: windows-2022", entries["checks"])
+        self.assertIn("os: macos-15\n", entries["checks-paused-platforms"])
 
     def test_linux_and_windows_checks_match_four_core_hosted_runners(self):
-        checks = jobs((WORKFLOWS / "qt-ci.yml").read_text())["checks"]
+        entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
+        checks = entries["checks"] + entries["checks-paused-platforms"]
         for label, runner in (("linux-x64", "ubuntu-24.04"),
                               ("windows-x64", "windows-2022")):
             with self.subTest(label=label):
@@ -119,9 +123,13 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", entries["build"])
 
     def test_required_platform_checks_fail_when_shared_checks_do_not_succeed(self):
-        checks = jobs((WORKFLOWS / "qt-ci.yml").read_text())["checks"]
+        entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
+        checks = entries["checks"]
         self.assertIn("    needs: contracts\n    if: ${{ !cancelled() && needs.contracts.result != 'cancelled' }}\n", checks)
-        self.assertIn("CONTRACTS_RESULT: ${{ needs.contracts.result }}", checks)
+        self.assertIn("    if: ${{ !cancelled() && vars.OPENNOW_ALL_PLATFORMS == 'true' && "
+                      "needs.contracts.result != 'cancelled' }}\n", entries["checks-paused-platforms"])
+        for name in ("checks", "checks-paused-platforms"):
+            self.assertIn("CONTRACTS_RESULT: ${{ needs.contracts.result }}", entries[name])
         script = re.search(r"        run: (test .+)\n", checks)[1]
         for result in ("success", "failure", "skipped", ""):
             with self.subTest(result=result):
@@ -250,7 +258,7 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertNotIn("secrets.", step)
         ci = jobs((WORKFLOWS / "qt-ci.yml").read_text())
         for label in ("linux-x64", "windows-x64", "macos-arm64"):
-            self.assertIn(f"label: {label}", ci["checks"])
+            self.assertIn(f"label: {label}", ci["checks"] + ci["checks-paused-platforms"])
         self.assertIn("uses: ./.github/actions/qt-unit-tests", ci["checks"])
         candidate = jobs((WORKFLOWS / "qt-release-candidate.yml").read_text())
         self.assertNotIn("run_update_helper_integration.py", candidate["inventory"])

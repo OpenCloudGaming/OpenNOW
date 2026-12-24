@@ -14,9 +14,17 @@ manual runs remain independent. `qt-ci` never publishes a release.
 Releases come from `qt-release`, which runs when a `vX.Y.Z` tag is pushed; see
 [`qt-release.md`](qt-release.md).
 
-`qt-ci` checks Linux x64, Windows x64, and macOS ARM64. Manual package builds also cover
+`qt-ci` checks Windows x64. Linux and macOS are paused to keep runs short: their checks and
+release packages run only while the repository variable `OPENNOW_ALL_PLATFORMS` is `true`:
+
+```sh
+gh variable set OPENNOW_ALL_PLATFORMS --body true -R volturine/OpenNOW  # resume
+gh variable delete OPENNOW_ALL_PLATFORMS -R volturine/OpenNOW           # pause again
+```
+
+With the variable set, `qt-ci` also checks Linux x64 and macOS ARM64. Manual package builds also cover
 Linux ARM64, Windows ARM64, and Intel macOS x64. The release build (`qt-release-candidate.yml`,
-called by `qt-release`) builds all three platforms on x64 and ARM64.
+called by `qt-release`) builds Windows on x64 and ARM64, plus Linux and macOS when resumed.
 
 ## Runners
 

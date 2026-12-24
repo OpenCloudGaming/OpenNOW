@@ -426,7 +426,7 @@ class MacOSSigningCommandTest(unittest.TestCase):
 
 
 class MacOSCandidateWorkflowTest(unittest.TestCase):
-    def inventory(self, names, version="1.2.3"):
+    def inventory(self, names, version="1.2.3", all_platforms="true"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for index, name in enumerate(names):
@@ -436,7 +436,8 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
             step = WORKFLOW.read_text().split("      - name: Verify complete platform artifact set and produce inventory\n", 1)[1]
             script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          signing_dir=", 1)[0])
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                  env={**os.environ, "RELEASE_VERSION": version}, capture_output=True, text=True)
+                                  env={**os.environ, "RELEASE_VERSION": version, "ALL_PLATFORMS": all_platforms},
+                                  capture_output=True, text=True)
 
     def names(self):
         names = [f"OpenNOW-Qt-1.2.3-{platform}-{arch}.{extension}"
@@ -467,6 +468,20 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
                         names + ["unexpected.txt"], names + [names[0] + ".manifest.json"]):
             with self.subTest(names=changed):
                 self.assertNotEqual(self.inventory(changed).returncode, 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
+    def test_paused_platforms_leave_only_the_complete_windows_set(self):
+        windows = [name for name in self.names() if "-Windows-" in name]
+        self.assertEqual(len(windows), 4)
+        result = self.inventory(windows, all_platforms="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.inventory(windows).returncode, 0)
+        for name in windows:
+            with self.subTest(missing=name):
+                self.assertNotEqual(self.inventory([asset for asset in windows if asset != name],
+                                                   all_platforms="").returncode, 0)
+        linux = next(name for name in self.names() if "-Linux-" in name)
+        self.assertNotEqual(self.inventory(windows + [linux], all_platforms="").returncode, 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):

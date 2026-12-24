@@ -80,9 +80,12 @@ jobs:
           [[ "$actual" == "$SOURCE_COMMIT" ]]
           echo "source_sha=$actual" >> "$GITHUB_OUTPUT"
 
+  # Linux, macOS and Flatpak are built only while the repository variable OPENNOW_ALL_PLATFORMS
+  # is "true"; see docs/qt-release.md.
   linux:
     name: linux-${{ matrix.arch }}
     needs: preflight
+    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
     runs-on: ${{ matrix.runner }}
     environment: qt-production-release
     strategy:
@@ -560,6 +563,7 @@ jobs:
   macos:
     name: macos-${{ matrix.arch }}
     needs: preflight
+    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -817,7 +821,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: preflight
-    if: inputs.version != '1.0.7'
+    if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -835,10 +839,10 @@ jobs:
     needs: [preflight, linux, windows, macos, flatpak]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
-      needs.linux.result == 'success' && needs.windows.result == 'success' &&
-      contains(fromJSON('["success", "cancelled"]'), needs.macos.result) &&
-      ((inputs.version == '1.0.7' && needs.flatpak.result == 'skipped') ||
-       (inputs.version != '1.0.7' && needs.flatpak.result == 'success'))
+      needs.windows.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.linux.result) &&
+      contains(fromJSON('["success", "cancelled", "skipped"]'), needs.macos.result) &&
+      contains(fromJSON('["success", "skipped"]'), needs.flatpak.result)
     timeout-minutes: 30
     steps:
       - name: Verify signing tools
@@ -858,6 +862,7 @@ jobs:
           WINDOWS_SIGNING_MODE: ${{ inputs.windows_signing_mode }}
           UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
           UPDATE_PRIVATE_KEY: ${{ secrets.OPENNOW_UPDATE_ED25519_PRIVATE_KEY }}
+          ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}
         run: |
           set -euo pipefail
           if find candidate -type l -print -quit | grep -q .; then
@@ -865,11 +870,13 @@ jobs:
             exit 1
           fi
           expected=$(for arch in x64 arm64; do
-            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
-              "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
-            printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
-            if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
-              printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+            if [[ "$ALL_PLATFORMS" == true ]]; then
+              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage\nOpenNOW-Qt-%s-Linux-%s.deb\n' \
+                "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"
+              printf 'OpenNOW-Qt-%s-Linux-%s.AppImage.zsync\n' "$RELEASE_VERSION" "$arch"
+              if [[ "$RELEASE_VERSION" != 1.0.7 ]]; then
+                printf 'OpenNOW-Qt-%s-Linux-%s.flatpak\n' "$RELEASE_VERSION" "$arch"
+              fi
             fi
             printf 'OpenNOW-Qt-%s-Windows-%s.zip\nOpenNOW-Qt-%s-Windows-%s-setup.exe\n' \
               "$RELEASE_VERSION" "$arch" "$RELEASE_VERSION" "$arch"

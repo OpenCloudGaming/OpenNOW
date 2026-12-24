@@ -14,10 +14,11 @@ def assemble(source, destination, version, commit, public_key, omit_macos=False)
     }
     if version == "1.0.7":
         assets = {name for name in assets if not name.endswith(".flatpak")}
-    # A macOS architecture GitHub had no machine for is absent as a whole, never in part.
+    # Linux is absent as a whole while it is paused. A macOS architecture is absent as a whole
+    # while macOS is paused or when GitHub had no machine for it. Neither is ever absent in part.
     present = {path.name for path in source.rglob("*")}
-    for arch in ("x64", "arm64"):
-        prefix = f"OpenNOW-Qt-{version}-Darwin-{arch}."
+    for group in ("Linux-", "Darwin-x64.", "Darwin-arm64."):
+        prefix = f"OpenNOW-Qt-{version}-{group}"
         if not any(name.startswith(prefix) for name in present):
             assets = {name for name in assets if not name.startswith(prefix)}
     expected = assets | {name + ".manifest.json" for name in assets}

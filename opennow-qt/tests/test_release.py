@@ -15,7 +15,7 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class ReleaseTest(unittest.TestCase):
-    def release_notes(self, version, macos=("arm64", "x64")):
+    def release_notes(self, version, macos=("arm64", "x64"), linux=True):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -23,6 +23,8 @@ class ReleaseTest(unittest.TestCase):
             (Path(directory) / "release").mkdir()
             for arch in macos:
                 (Path(directory) / f"release/OpenNOW-Qt-{version}-Darwin-{arch}.dmg").touch()
+            if linux:
+                (Path(directory) / f"release/OpenNOW-Qt-{version}-Linux-x64.deb").touch()
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
                 env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40},
@@ -44,6 +46,16 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("OpenNOW-Qt-1.2.3-Darwin-x64.dmg", notes)
         self.assertNotIn("Darwin-arm64.dmg", notes)
         self.assertNotIn("Darwin", self.release_notes("1.2.3", macos=()))
+
+    def test_release_notes_describe_linux_only_when_it_is_released(self):
+        notes = self.release_notes("1.2.3")
+        for required in ("Linux AppImages include", "`sudo apt install ./OpenNOW-Qt-1.2.3-Linux-x64.deb`",
+                         "`flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak`"):
+            self.assertIn(required, notes)
+        self.assertNotIn("\n ", notes)
+        windows_only = self.release_notes("1.2.3", macos=(), linux=False)
+        self.assertIn("This release has no Linux packages.", windows_only)
+        self.assertNotIn("Linux-x64", windows_only)
 
     def test_stable_version_uses_project_version_without_nightly_suffix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -168,7 +180,7 @@ class ReleaseTest(unittest.TestCase):
                          "      source_commit: ${{ github.sha }}\n",
                          "      update_public_key: " + (ROOT / "opennow-qt/packaging/update-public-key.base64").read_text().strip(),
                          "    secrets: inherit\n",
-                         "needs: [preflight, contracts, checks, checks-macos, candidate]",
+                         "needs: [preflight, contracts, checks, checks-linux, checks-macos, candidate]",
                          "sha256sum --check --strict SHA256SUMS", "promote_candidate.py assemble",
                          "MACOS_CHECKS: ${{ needs.checks-macos.result }}", "arguments+=(--omit-macos)",
                          "--verify-tag", "--draft --latest=false", "--draft=false --prerelease=false --latest",
@@ -179,10 +191,14 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("uses: ./.github/actions/qt-unit-tests", workflow)
         for label in ("linux-x64", "windows-x64", "macos-arm64"):
             self.assertIn(f"label: {label}", workflow)
+        for job, paused in (("checks", False), ("checks-linux", True), ("checks-macos", True)):
+            header = workflow.split(f"  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
+            self.assertEqual("    if: vars.OPENNOW_ALL_PLATFORMS == 'true'\n" in header, paused, job)
         publisher = workflow.split("  publish:\n", 1)[1]
         for required in ("needs.preflight.result == 'success'", "needs.contracts.result == 'success'",
                          "needs.checks.result == 'success'",
-                         """contains(fromJSON('["success", "cancelled"]'), needs.checks-macos.result)""",
+                         """contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result)""",
+                         """contains(fromJSON('["success", "cancelled", "skipped"]'), needs.checks-macos.result)""",
                          """contains(fromJSON('["success", "cancelled"]'), needs.candidate.result)"""):
             self.assertIn(required, publisher)
         self.assertIn("environment: qt-production-release", publisher)

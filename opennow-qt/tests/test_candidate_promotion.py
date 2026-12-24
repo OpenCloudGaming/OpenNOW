@@ -21,6 +21,7 @@ class CandidatePromotionTest(unittest.TestCase):
     version = "1.2.3"
 
     macos = ("x64", "arm64")
+    linux = True
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -37,6 +38,8 @@ class CandidatePromotionTest(unittest.TestCase):
         }
         names = {name for name in names if "-Darwin-" not in name
                  or name.split("-Darwin-", 1)[1].split(".", 1)[0] in self.macos}
+        if not self.linux:
+            names = {name for name in names if "-Linux-" not in name}
         if self.version == "1.0.7":
             names = {name for name in names if not name.endswith(".flatpak")}
         for name in names:
@@ -57,6 +60,7 @@ class CandidatePromotionTest(unittest.TestCase):
                                 env={**os.environ, "RELEASE_VERSION": self.version, "SOURCE_SHA": self.commit,
                                      "WINDOWS_SIGNING_MODE": "unsigned", "RUNNER_TEMP": str(self.root),
                                      "UPDATE_PUBLIC_KEY": self.public,
+                                     "ALL_PLATFORMS": "true" if self.linux else "",
                                      "UPDATE_PRIVATE_KEY": base64.b64encode(seed).decode()}, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
@@ -239,6 +243,7 @@ class CandidatePromotionTest(unittest.TestCase):
 class MissingMacosCandidatePromotionTest(unittest.TestCase):
     version = "1.2.3"
     macos = ()
+    linux = True
     setUp = CandidatePromotionTest.setUp
     promote = CandidatePromotionTest.promote
 
@@ -256,9 +261,32 @@ class MissingMacosCandidatePromotionTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
+class WindowsOnlyCandidatePromotionTest(unittest.TestCase):
+    version = "1.2.3"
+    macos = ()
+    linux = False
+    setUp = CandidatePromotionTest.setUp
+    promote = CandidatePromotionTest.promote
+
+    def test_promotes_only_windows_while_the_other_platforms_are_paused(self):
+        assemble(self.source, self.destination, self.version, self.commit, self.public, omit_macos=True)
+        info = json.loads((self.destination / "RELEASE-INFO.json").read_text())
+        self.assertEqual([asset["name"] for asset in info["assets"]], [
+            f"OpenNOW-Qt-1.2.3-Windows-{arch}{suffix}"
+            for arch in ("arm64", "x64") for suffix in ("-setup.exe", ".zip")])
+        verify_manifests(self.destination, self.version, info["assets"], self.public)
+
+    def test_still_requires_every_windows_package(self):
+        next(self.source.rglob("*-Windows-x64-setup.exe")).unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.promote()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("jq"), "Requires Linux candidate signing tools")
 class IntelOnlyMacosCandidatePromotionTest(unittest.TestCase):
     version = "1.2.3"
     macos = ("x64",)
+    linux = True
     setUp = CandidatePromotionTest.setUp
     promote = CandidatePromotionTest.promote
 
@@ -272,6 +300,7 @@ class IntelOnlyMacosCandidatePromotionTest(unittest.TestCase):
 class NativeOnlyCandidatePromotionTest(unittest.TestCase):
     version = "1.0.7"
     macos = CandidatePromotionTest.macos
+    linux = True
     setUp = CandidatePromotionTest.setUp
     promote = CandidatePromotionTest.promote
     rehash = CandidatePromotionTest.rehash

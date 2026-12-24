@@ -122,12 +122,13 @@ class FlatpakTests(unittest.TestCase):
                 self.assertIn(", flatpak]", inventory)
                 self.assertNotIn("continue-on-error", flatpak + inventory)
                 if workflow == "qt-release-candidate.yml":
-                    self.assertIn("if: inputs.version != '1.0.7'", flatpak)
-                    self.assertIn("inputs.version == '1.0.7' && needs.flatpak.result == 'skipped'", inventory)
-                    self.assertIn("inputs.version != '1.0.7' && needs.flatpak.result == 'success'", inventory)
-                    for job in ("preflight", "linux", "windows"):
+                    self.assertIn("if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'", flatpak)
+                    for job in ("linux", "flatpak"):
+                        self.assertIn(f"""contains(fromJSON('["success", "skipped"]'), needs.{job}.result)""", inventory)
+                    self.assertIn("ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}", inventory)
+                    for job in ("preflight", "windows"):
                         self.assertIn(f"needs.{job}.result == 'success'", inventory)
-                    self.assertIn("""contains(fromJSON('["success", "cancelled"]'), needs.macos.result)""", inventory)
+                    self.assertIn("""contains(fromJSON('["success", "cancelled", "skipped"]'), needs.macos.result)""", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)

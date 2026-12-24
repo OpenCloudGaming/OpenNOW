@@ -32,9 +32,10 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
 1. **Preflight** requires a `vX.Y.Z` tag without leading zeros on a commit that is on `main`,
    newer than every published release, and takes the version from the tag. Release runs queue
    one at a time, so two tags pushed together cannot publish out of order.
-2. **Checks:** the shared checks (`qt-checks.yml`) and the Linux, Windows, and macOS unit-test jobs.
+2. **Checks:** the shared checks (`qt-checks.yml`) and the Windows unit-test job, plus the Linux
+   and macOS jobs when they are resumed (see [Windows-only releases](#windows-only-releases)).
 3. **Build and sign**, in parallel with the checks, through `qt-release-candidate.yml`. It is a
-   reusable workflow with no manual trigger. It builds every package on x64 and ARM64 with
+   reusable workflow with no manual trigger. It builds every released platform on x64 and ARM64 with
    `-DOPENNOW_BUILD_VERSION` set to the tag's version, Developer ID-signs and notarizes macOS,
    leaves Windows unsigned (`windows_signing_mode: unsigned`), and Ed25519-signs the update
    manifests in the isolated `qt-update-signing` job.
@@ -81,6 +82,13 @@ A failed run publishes nothing. Fix the problem on `main`, push it, and push a n
 (for example `v1.0.8`). Do not move or reuse the old tag. The failed run can leave a draft
 release; delete the draft, and the tag if you want it gone, before moving on.
 
+## Windows-only releases
+
+Linux and macOS are paused: releases contain only the Windows packages unless the repository
+variable `OPENNOW_ALL_PLATFORMS` is `true` (commands in [`ci.md`](ci.md#triggers)). Installed Linux
+and Mac apps are not offered a release that has no package for them. When the variable is set, every
+Linux package is required again, and macOS follows the rules below.
+
 ## Releases without macOS
 
 GitHub often has no free macOS ARM64 machine and cancels the job after about 15 minutes without
@@ -118,7 +126,7 @@ Checksums only detect corruption; they do not say who published a package.
 
 ## What CI verifies
 
-- Apart from a whole macOS architecture GitHub had no machine for, the inventory step fails
+- Apart from paused platforms and a whole macOS architecture GitHub had no machine for, the inventory step fails
   unless every platform, architecture, sidecar, and manifest is present
   with the right version, no duplicates, and no empty or unexpected files. It records the source
   commit and the SHA-256 of every file, plus `windowsSigningMode`.
