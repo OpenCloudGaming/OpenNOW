@@ -969,6 +969,7 @@ final class NativeStreamInputBridge {
         hudDirection = nil
         updateSteamControllerSuspension()
         if active {
+            resetVirtualControllerState()
             updateEmulatedMouseButton(0, pressed: false)
             updateEmulatedMouseButton(1, pressed: false)
             mouseAccumulator = .zero
@@ -1130,6 +1131,19 @@ final class NativeStreamInputBridge {
         // Preserve the established touch baseline while applying the same
         // sensitivity and acceleration curve as a physical relative mouse.
         coalesceMouse(dx: dx * 1.35, dy: dy * 1.35)
+    }
+
+    /// Places the pointer at a point of the streamed picture, then presses or releases the left
+    /// button there if asked. Everything goes reliably so the button cannot overtake the position.
+    func sendTouchMousePosition(_ point: CGPoint, streamSize: CGSize, buttonDown: Bool? = nil) {
+        let limit = CGFloat(UInt16.max)
+        guard (1...limit).contains(streamSize.width), (1...limit).contains(streamSize.height),
+              point.x.isFinite, point.y.isFinite else { return }
+        sink?.sendReliableInput(encoder.encodeMouseAbsolute(
+            x: UInt16(min(max(point.x.rounded(), 0), streamSize.width)),
+            y: UInt16(min(max(point.y.rounded(), 0), streamSize.height)),
+            width: UInt16(streamSize.width.rounded()), height: UInt16(streamSize.height.rounded())))
+        if let buttonDown { sendMouseButton(1, pressed: buttonDown) }
     }
 
     /// Sends one batch of finger updates. Reliable, because a dropped lift leaves a finger stuck
@@ -1416,7 +1430,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualButton(_ button: NativeStreamVirtualGamepadButton, pressed: Bool) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         if pressed {
             virtualButtons |= button.rawValue
         } else {
@@ -1426,7 +1440,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualStick(_ stick: NativeStreamVirtualGamepadStick, x: CGFloat, y: CGFloat) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         let xValue = int16Axis(Float(min(max(x, -1), 1)))
         let yValue = int16Axis(Float(min(max(y, -1), 1)))
         switch stick {
@@ -1443,7 +1457,7 @@ final class NativeStreamInputBridge {
     }
 
     func setVirtualTrigger(_ trigger: NativeStreamVirtualGamepadTrigger, value: CGFloat) {
-        guard virtualControllerEnabled else { return }
+        guard virtualControllerEnabled, !controllerHUDActive else { return }
         let scaled = UInt8(min(max(Int((value * 255).rounded()), 0), 255))
         switch trigger {
         case .left: virtualLeftTrigger = scaled
@@ -2285,6 +2299,7 @@ final class NativeStreamInputBridge {
     var hardwareMouseForwarding: Bool { true }
     func setHardwareMouseForwarding(_ enabled: Bool) {}
     func sendTouchMouseMove(dx: CGFloat, dy: CGFloat) {}
+    func sendTouchMousePosition(_ point: CGPoint, streamSize: CGSize, buttonDown: Bool? = nil) {}
     @discardableResult
     func sendNativeTouch(_ records: [NativeTouchRecord]) -> Bool { false }
     func sendMouseButton(_ button: Int, pressed: Bool) {}

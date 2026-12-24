@@ -150,7 +150,7 @@ final class GameStreamOverrideTests: XCTestCase {
         XCTAssertEqual(linked.preferredResolution, "2560x1440")
         XCTAssertEqual(linked.preferredFPS, 60)
         XCTAssertEqual(linked.maxBitrateMbps, 50, "what the link leaves out comes from the game")
-        XCTAssertNil(DeepLinkStreamOverride(query: ["fps": "45"]))
+        XCTAssertNil(DeepLinkStreamOverride(query: ["fps": "20"]))
 
         // The plan still caps what the game asks for.
         var ultimate = store.settings

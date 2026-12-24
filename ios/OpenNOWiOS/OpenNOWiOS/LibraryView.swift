@@ -480,10 +480,6 @@ struct LibraryCatalogIndex: Sendable {
     let platforms: [String]
 
     init(games: [CloudGame]) throws {
-        let fractionalDate = ISO8601DateFormatter()
-        fractionalDate.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let wholeDate = ISO8601DateFormatter()
-        wholeDate.formatOptions = [.withInternetDateTime]
         var entries: [LibraryCatalogEntry] = []
         var stores = Set<String>()
         var genres = Set<String>()
@@ -506,10 +502,7 @@ struct LibraryCatalogIndex: Sendable {
                 subtitle: storefronts.map(storeDisplayName).joined(separator: " · "),
                 searchableText: searchableText,
                 supportsTouch: NativeTouchSupport.catalogClaimsTouchSupport(game),
-                lastPlayed: game.launchOptions.compactMap { option -> Date? in
-                    guard let value = option.lastPlayedDate?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-                    return fractionalDate.date(from: value) ?? wholeDate.date(from: value)
-                }.max() ?? .distantPast
+                lastPlayed: game.lastPlayedInstant ?? .distantPast
             ))
         }
         self.entries = entries
@@ -801,6 +794,7 @@ private struct AddLibraryGameSheet: View {
     @State private var storefront = "STEAM"
     @State private var results: [CloudGame] = []
     @State private var isLookingUp = false
+    @State private var lookupTask: Task<Void, Never>?
     @State private var error: String?
     @State private var gameToRemove: CloudGame?
 
@@ -822,7 +816,7 @@ private struct AddLibraryGameSheet: View {
                         Text("Ubisoft").tag("UPLAY")
                     }
                     Button {
-                        Task { await findGames() }
+                        lookupTask = Task { await findGames() }
                     } label: {
                         HStack {
                             Text("Find Game")
@@ -915,7 +909,10 @@ private struct AddLibraryGameSheet: View {
                         .font(.openNow.button)
                 }
             }
-            .onChangeCompat(of: input) { _ in results = []; error = nil }
+            .onChangeCompat(of: input) { _ in cancelLookup() }
+            .onChangeCompat(of: title) { _ in cancelLookup() }
+            .onChangeCompat(of: storefront) { _ in cancelLookup() }
+            .onDisappear(perform: cancelLookup)
             .confirmationDialog(
                 "Remove Added Game?",
                 isPresented: Binding(
@@ -937,18 +934,27 @@ private struct AddLibraryGameSheet: View {
         .presentationBackground(theme.shell)
     }
 
+    /// A search for what the fields no longer say must not fill in results or an error.
+    private func cancelLookup() {
+        lookupTask?.cancel()
+        lookupTask = nil
+        isLookingUp = false
+        results = []
+        error = nil
+    }
+
     @MainActor private func findGames() async {
         isLookingUp = true
         error = nil
         let submittedInput = input
-        defer { isLookingUp = false }
+        defer { if !Task.isCancelled { isLookingUp = false } }
         do {
             let matches = try await store.lookupGamesToAdd(submittedInput, title: title, storefront: storefront)
-            guard input == submittedInput else { return }
+            guard !Task.isCancelled, input == submittedInput else { return }
             results = matches
             if matches.isEmpty { error = "No matching games were returned. Try the GeForce NOW link or app ID." }
         } catch {
-            guard input == submittedInput else { return }
+            guard !Task.isCancelled, input == submittedInput else { return }
             self.error = error.localizedDescription
         }
     }

@@ -92,6 +92,54 @@ final class SessionLimitTests: XCTestCase {
     }
 
     @MainActor
+    func testDLSSOverridesTravelInCloudMatchCreateOnly() async throws {
+        let client = Self.client(protocolClass: DLSSSessionProtocol.self)
+        let entitlements = try await client.fetchSubscription(session: Self.auth, vpcId: "NP-AMS-08")
+        var settings = Self.settings
+        settings.dlssOverrides.srModel = 13
+        settings.dlssOverrides.srMode = DLSSOverrides.SuperResolutionMode.quality.rawValue
+        settings.dlssOverrides.rrModel = 7
+        settings.dlssOverrides.fgModel = 1
+        settings.dlssOverrides.fgMode = 1
+        settings.dlssOverrides.fgMultiplier = 4
+        let game = OpenNOWStore.debugStorePreviewGames[0]
+        let baseURL = Self.auth.provider.streamingServiceUrl
+        let started = try await client.startSession(session: Self.auth, game: game,
+            vpcId: "NP-AMS-08", settings: settings, streamProfile: Self.profile,
+            streamingBaseUrl: baseURL, launchAppIdOverride: "100013311", deviceId: "fixture-device",
+            dlssEntitlements: entitlements.dlssOverrideEntitlements)
+        XCTAssertEqual(started.id, "dlss-create")
+
+        let candidate = RemoteSessionCandidate(id: started.id, appId: "100013311", status: 2,
+            serverIp: "192.0.2.1", streamSettingsSignature: nil, resolution: "1920x1080", fps: 60)
+        let resumed = try await client.claimSession(session: Self.auth, candidate: candidate, game: game,
+            streamingBaseUrl: baseURL, vpcId: "NP-AMS-08", settings: settings, deviceId: "fixture-device")
+        XCTAssertEqual(resumed.id, started.id)
+        XCTAssertEqual(resumed.gpuType, "Resume Fixture GPU")
+    }
+
+    func testAccountLibrarySyncPostsEmptyJSONWithIDTokenAndAccepts202() async throws {
+        let client = Self.client(protocolClass: AccountLibrarySyncProtocol.self)
+        let auth = Self.auth
+        let tokens = AuthTokens(accessToken: auth.tokens.accessToken, refreshToken: nil, idToken: "fixture-id",
+            expiresAt: auth.tokens.expiresAt, clientToken: nil, clientTokenExpiresAt: nil)
+        let session = AuthSession(provider: auth.provider, tokens: tokens, user: auth.user)
+
+        try await client.requestAccountLibrarySync(store: "  steam  ", session: session)
+    }
+
+    func testAccountLibrarySyncRejectsOtherSuccessStatusesAndUsesAccessTokenFallback() async throws {
+        let client = Self.client(protocolClass: UnacceptedAccountLibrarySyncProtocol.self)
+
+        do {
+            try await client.requestAccountLibrarySync(store: "STEAM", session: Self.auth)
+            XCTFail("Only HTTP 202 means the sync was accepted")
+        } catch {
+            XCTAssertEqual((error as NSError).code, 200)
+        }
+    }
+
+    @MainActor
     func testQueuedResumePollsTheExistingControlHostWithoutCreatingOrClaiming() async throws {
         let client = Self.client(protocolClass: SessionLimitQueueProtocol.self)
         let candidate = try XCTUnwrap(GFNAPIClient.remoteSessionCandidates(in: [Self.queuedSession]).first)
@@ -214,6 +262,21 @@ private class SessionLimitRefusalProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    func bodyData() throws -> Data {
+        if let body = request.httpBody { return body }
+        let stream = try XCTUnwrap(request.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count == 0 { return body }
+            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
+            body.append(contentsOf: buffer.prefix(count))
+        }
+    }
 }
 
 private final class SessionLimitQueueProtocol: SessionLimitRefusalProtocol, @unchecked Sendable {
@@ -223,4 +286,63 @@ private final class SessionLimitQueueProtocol: SessionLimitRefusalProtocol, @unc
         XCTAssertEqual(request.url?.path, "/v2/session/existing-queue")
         respond(status: 200, payload: ["requestStatus": ["statusCode": 1], "session": SessionLimitTests.queuedSession])
     }
+}
+
+private final class DLSSSessionProtocol: SessionLimitRefusalProtocol, @unchecked Sendable {
+    override func startLoading() {
+        if let url = request.url,
+           URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .contains(where: { $0.name == "serviceName" && $0.value == "gfn_pc" }) == true {
+            respond(status: 200, payload: ["features": ["features": [
+                ["key": "SUPPORTED_DLSS_OVERRIDE_SR", "textValue": "true"],
+                ["key": "SUPPORTED_DLSS_OVERRIDE_FG", "textValue": #"["DYNAMIC"]"#],
+                ["key": "SUPPORTED_DLSS_OVERRIDE_RR", "textValue": "false"],
+                ["key": "SUPPORTED_DLSS_FG_MULTIPLIERS", "setValue": ["3X", "4X", "5X"]]
+            ]]])
+            return
+        }
+        var session = SessionLimitTests.queuedSession
+        session["sessionId"] = "dlss-create"
+        session["status"] = 2
+        if request.httpMethod == "POST" || request.httpMethod == "PUT" {
+            do {
+                let body = try JSONSerialization.jsonObject(with: bodyData()) as? [String: Any]
+                let data = try XCTUnwrap(body?["sessionRequestData"] as? [String: Any])
+                let features = try XCTUnwrap(data["requestedStreamingFeatures"] as? [String: Any])
+                if request.httpMethod == "POST" {
+                    XCTAssertEqual(features["dlssOverrides"] as? [String: Int], [
+                        "srMode": 3, "srModel": 13, "srScale": 67, "rrModel": 0,
+                        "fgMode": 1, "fgModel": 1, "fgMultiplier": 4
+                    ])
+                } else {
+                    XCTAssertEqual(body?["data"] as? String, "RESUME")
+                    XCTAssertNil(features["dlssOverrides"])
+                    session["gpuType"] = "Resume Fixture GPU"
+                }
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+        }
+        respond(status: 200, payload: ["requestStatus": ["statusCode": 1], "session": session])
+    }
+}
+
+private class AccountLibrarySyncProtocol: SessionLimitRefusalProtocol, @unchecked Sendable {
+    var responseStatus: Int { 202 }
+    var expectedAuthorization: String { "Bearer fixture-id" }
+
+    override func startLoading() {
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, "https://als.geforcenow.com/v1/sync/STEAM")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), expectedAuthorization)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(try bodyData(), Data("{}".utf8))
+        respond(status: responseStatus, payload: [:])
+    }
+}
+
+private final class UnacceptedAccountLibrarySyncProtocol: AccountLibrarySyncProtocol, @unchecked Sendable {
+    override var responseStatus: Int { 200 }
+    override var expectedAuthorization: String { "Bearer fixture" }
 }

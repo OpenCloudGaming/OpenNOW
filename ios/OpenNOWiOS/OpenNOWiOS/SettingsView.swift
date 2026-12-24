@@ -46,7 +46,7 @@ enum SettingsCategory: String, CaseIterable, Hashable, Identifiable {
     var pages: [SettingsPage] {
         switch self {
         case .general: return [.privacy, .appData]
-        case .stream: return [.streamQuality, .video, .connection]
+        case .stream: return [.streamQuality, .dlssOverrides, .video, .connection]
         case .input: return [.keyboard, .pointer, .nativeTouch, .touchController, .controller]
         case .interface: return [.appearance, .catalog, .consoleMode, .stats, .streamControls, .sessions]
         case .advanced: return [.experimental, .diagnostics]
@@ -122,6 +122,7 @@ private extension SettingsPage {
         case .privacy: return String(localized: "Privacy")
         case .appData: return String(localized: "App Data")
         case .streamQuality: return String(localized: "Quality")
+        case .dlssOverrides: return String(localized: "DLSS")
         case .video: return String(localized: "Video")
         case .connection: return String(localized: "Connection")
         case .keyboard: return String(localized: "Audio & Keyboard")
@@ -221,6 +222,7 @@ struct SettingsView: View {
     @State private var showingResetAppConfirmation = false
     @State private var showingSignOutAllConfirmation = false
     @State private var showingTouchLayoutResetConfirmation = false
+    @State private var showingControllerSkinSuggestion = false
     @State private var showingSessionProxyWarning = false
     @State private var showingAddAccountProvider = false
     @State private var connectorPendingDisconnect: AccountConnector?
@@ -895,6 +897,8 @@ struct SettingsView: View {
             inputTutorialSection
         case .streamQuality:
             streamQualitySection
+        case .dlssOverrides:
+            dlssOverridesSection
         case .video:
             streamVideoSection
         case .connection:
@@ -1141,7 +1145,22 @@ struct SettingsView: View {
                         }
                     }
                     .padding(.vertical, 3)
+
+                    if connector.canSyncLibrary {
+                        Button {
+                            Task { await store.syncAccountLibrary(connector) }
+                        } label: {
+                            Label("Sync \(connector.label) Library", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(store.connectorActionStore != nil || store.loadingAccountConnectors)
+                    }
                 }
+            }
+
+            if let feedback = store.connectorSyncFeedback {
+                Text(feedback.message)
+                    .font(.openNow.caption)
+                    .foregroundStyle(feedback.failed ? theme.dangerText : theme.textMuted)
             }
 
             Button {
@@ -1589,11 +1608,42 @@ struct SettingsView: View {
                     Text("Outlined controls with separate sticks and stick-click buttons. The center gamepad opens stream controls. Edit the layout to move each control.")
                         .font(.openNow.caption).foregroundStyle(theme.textMuted)
                 }
-                if !store.settings.touch.controllerPreset.usesIndependentControls {
-                    OpenNOWSettingsPicker("Style", selection: $store.settings.touch.style,
-                                          options: TouchControllerStyle.allCases.map { OpenNOWOption(value: $0, label: $0.label) },
-                                          presentation: .segmented)
+                #if os(iOS) && canImport(WebRTC)
+                NativeStreamControllerSkinPreview(settings: store.settings.touch)
+                OpenNOWSettingsPicker("Skin", selection: $store.settings.touch.controllerSkin,
+                                      options: TouchControllerStyle.allCases.map { OpenNOWOption(value: $0, label: $0.label) },
+                                      presentation: .menu)
+                OpenNOWSettingsPicker("Tint", selection: $store.settings.touch.skinTint,
+                                      options: TouchControllerTint.allCases.map { OpenNOWOption(value: $0, label: $0.label) },
+                                      presentation: .menu)
+                Toggle("Button Labels", isOn: $store.settings.touch.showsButtonLabels)
+                settingsSlider(
+                    "Button Fill",
+                    value: $store.settings.touch.buttonFillOpacity,
+                    range: 0...1,
+                    step: 0.05,
+                    format: { String(format: "%.0f%%", $0 * 100) }
+                )
+                settingsSlider(
+                    "Stick Knob Size",
+                    value: $store.settings.touch.stickKnobScale,
+                    range: 0.65...1.4,
+                    step: 0.05,
+                    format: { String(format: "%.0f%%", $0 * 100) }
+                )
+                #if canImport(FoundationModels)
+                if #available(iOS 26.0, *), NativeStreamControllerSkinSuggestion.isAvailable {
+                    Button {
+                        showingControllerSkinSuggestion = true
+                    } label: {
+                        Label("Describe a Style", systemImage: "sparkles")
+                    }
+                    .sheet(isPresented: $showingControllerSkinSuggestion) {
+                        NativeStreamControllerSkinSuggestion(settings: $store.settings.touch)
+                    }
                 }
+                #endif
+                #endif
                 OpenNOWSettingsPicker("Joystick", selection: $store.settings.touch.joystickMode,
                                       options: TouchJoystickMode.allCases.map { OpenNOWOption(value: $0, label: $0.label) },
                                       presentation: .segmented)
@@ -1751,6 +1801,126 @@ struct SettingsView: View {
     /// One slider row shape, so a label, its value and its accessibility value never drift apart:
     /// the settings row with `OpenNOWSlider`, which shows the value itself. The row puts it beside
     /// the label where there is room and under it otherwise.
+    // MARK: DLSS
+
+    /// Sent only when a session is created, so a running session keeps what it started with.
+    @ViewBuilder
+    private var dlssOverridesSection: some View {
+        let entitlements = store.subscription?.dlssOverrideEntitlements
+        if let entitlements, entitlements.hasAnyOverride {
+            if entitlements.superResolution {
+                Section {
+                    dlssModelPicker(DLSSOverrides.superResolutionModels, selection: dlssBinding(\.srModel))
+                    OpenNOWSettingsPicker("Upscaling Mode", selection: dlssSuperResolutionMode,
+                                          options: DLSSOverrides.SuperResolutionMode.allCases.map {
+                                              OpenNOWOption(value: $0, label: $0.label)
+                                          },
+                                          presentation: .menu)
+                    if store.settings.dlssOverrides.superResolutionMode == .custom {
+                        settingsSlider(
+                            "Input Resolution",
+                            value: Binding(get: { Double(store.settings.dlssOverrides.srScale) },
+                                           set: { dlssBinding(\.srScale).wrappedValue = Int($0.rounded()) }),
+                            range: Double(DLSSOverrides.customScaleRange.lowerBound)...Double(DLSSOverrides.customScaleRange.upperBound),
+                            step: 1,
+                            format: { "\(Int($0.rounded()))%" }
+                        )
+                    }
+                } header: {
+                    SettingsPageHeader("Super Resolution")
+                }
+            }
+            if entitlements.frameGeneration {
+                let multipliers = entitlements.dynamicMultipliers
+                Section {
+                    dlssModelPicker(DLSSOverrides.frameGenerationModels, selection: dlssBinding(\.fgModel))
+                    if let first = multipliers.first {
+                        Toggle("Dynamic Frame Generation", isOn: dlssDynamicFrameGeneration(defaultMultiplier: first))
+                        if store.settings.dlssOverrides.usesDynamicFrameGeneration {
+                            OpenNOWSettingsPicker(
+                                "Max Frame Multiplier",
+                                selection: Binding(get: {
+                                    let saved = store.settings.dlssOverrides.fgMultiplier
+                                    return multipliers.contains(saved) ? saved : first
+                                }, set: { store.settings.dlssOverrides.fgMultiplier = $0 }),
+                                options: multipliers.map { OpenNOWOption(value: $0, label: "\($0)×") },
+                                presentation: .segmented)
+                        }
+                    }
+                } header: {
+                    SettingsPageHeader("Frame Generation")
+                } footer: {
+                    if multipliers.isEmpty {
+                        SettingsFooter { Text("Dynamic Frame Generation requires an eligible RTX 5080 cloud rig.") }
+                    }
+                }
+            }
+            if entitlements.rayReconstruction {
+                Section {
+                    dlssModelPicker(DLSSOverrides.rayReconstructionModels, selection: dlssBinding(\.rrModel))
+                } header: {
+                    SettingsPageHeader("Ray Reconstruction")
+                }
+            }
+            Section {
+                Button("Reset to In-Game") { store.settings.dlssOverrides = .init() }
+                    .disabled(store.settings.dlssOverrides == .init())
+            } footer: {
+                SettingsFooter { Text("Start a new session and enable the matching DLSS feature in the game.") }
+            }
+        } else {
+            Section {
+                if store.user == nil {
+                    Text("Sign in to check DLSS availability.")
+                } else if entitlements == nil {
+                    Text("Waiting for membership details.")
+                } else {
+                    Text("DLSS overrides are unavailable on your current GeForce NOW membership.")
+                }
+            } header: {
+                SettingsPageHeader("DLSS Overrides")
+            }
+        }
+    }
+
+    private func dlssModelPicker(_ models: [Int], selection: Binding<Int>) -> some View {
+        OpenNOWSettingsPicker("Model Preset", selection: selection,
+                              options: models.map { OpenNOWOption(value: $0, label: DLSSOverrides.modelLabel($0)) },
+                              presentation: .menu)
+    }
+
+    private func dlssBinding(_ keyPath: WritableKeyPath<DLSSOverrides, Int>) -> Binding<Int> {
+        Binding(get: { store.settings.dlssOverrides[keyPath: keyPath] }, set: { value in
+            var updated = store.settings.dlssOverrides
+            updated[keyPath: keyPath] = value
+            updated.normalize()
+            store.settings.dlssOverrides = updated
+        })
+    }
+
+    private var dlssSuperResolutionMode: Binding<DLSSOverrides.SuperResolutionMode> {
+        Binding(get: { store.settings.dlssOverrides.superResolutionMode }, set: { mode in
+            var updated = store.settings.dlssOverrides
+            updated.srMode = mode.rawValue
+            if mode != .inGame && updated.srModel == 0 { updated.srModel = 1 }
+            updated.srScale = mode.fixedScale ?? DLSSOverrides.defaultCustomScale
+            store.settings.dlssOverrides = updated
+        })
+    }
+
+    private func dlssDynamicFrameGeneration(defaultMultiplier: Int) -> Binding<Bool> {
+        Binding(get: { store.settings.dlssOverrides.usesDynamicFrameGeneration }, set: { enabled in
+            var updated = store.settings.dlssOverrides
+            updated.fgMode = enabled ? 1 : 0
+            if enabled {
+                if updated.fgModel == 0 { updated.fgModel = 1 }
+                updated.fgMultiplier = defaultMultiplier
+            }
+            updated.normalize()
+            store.settings.dlssOverrides = updated
+        })
+    }
+
     private func settingsSlider(
         _ title: String,
         value: Binding<Double>,
