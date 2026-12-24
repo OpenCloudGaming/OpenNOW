@@ -363,16 +363,20 @@ qt_add_qml_module(opennow-qt
         qml/desktop/store/DesktopStoreShelf.qml
         qml/desktop/stream/DesktopInStreamMenu.qml
         qml/desktop/stream/DesktopSessionStarting.qml
+        qml/desktop/stream/DesktopStreamChoiceRow.qml
         qml/desktop/stream/DesktopStreamControllersPage.qml
         qml/desktop/stream/DesktopStreamDrawerButton.qml
         qml/desktop/stream/DesktopStreamEndNotice.qml
         qml/desktop/stream/DesktopStreamExitConfirm.qml
         qml/desktop/stream/DesktopStreamLayoutMenus.qml
         qml/desktop/stream/DesktopStreamOverlayHost.qml
+        qml/desktop/stream/DesktopStreamMenuRow.qml
         qml/desktop/stream/DesktopStreamScreen.qml
+        qml/desktop/stream/DesktopStreamSettingsPage.qml
         qml/desktop/stream/DesktopStreamStats.qml
         qml/desktop/stream/DesktopStreamToast.qml
         qml/desktop/stream/DesktopStreamToasts.qml
+        qml/desktop/stream/DesktopStreamTuneSlider.qml
         qml/desktop/updates/DesktopUpdateChip.qml
         qml/desktop/updates/DesktopUpdateHeadline.qml
         qml/desktop/updates/DesktopUpdatePanel.qml
@@ -524,6 +528,16 @@ qt_add_qml_module(opennow-qt
         res/icons/desktop-logout-on-light.svg
         res/icons/desktop-plus-ink.svg
         res/icons/desktop-mic.svg
+        res/icons/desktop-volume.svg
+        res/icons/desktop-volume-on-light.svg
+        res/icons/desktop-volume-off.svg
+        res/icons/desktop-volume-off-on-light.svg
+        res/icons/desktop-mouse.svg
+        res/icons/desktop-mouse-on-light.svg
+        res/icons/desktop-image.svg
+        res/icons/desktop-image-on-light.svg
+        res/icons/desktop-activity.svg
+        res/icons/desktop-activity-on-light.svg
         res/icons/desktop-mic-off.svg
         res/icons/desktop-play-stroke.svg
         res/icons/desktop-play-stroke-on-light.svg

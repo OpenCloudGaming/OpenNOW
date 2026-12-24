@@ -1458,6 +1458,7 @@ impl CloudMatchService {
             .as_str()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| invalid("session.claim requires sessionId"))?;
+        let video_request = VideoRequest::from_params(params)?;
         self.check_allocation_owner(session_id, auth)?;
         let requested = requested_streaming_base(params, settings, auth)?;
         let headers = cloudmatch_headers(session_token(auth), device_id)?;
@@ -1567,6 +1568,11 @@ impl CloudMatchService {
                 resume_session["transportMode"] = active.info["transportMode"].clone();
             }
             let mut body = build_resume_body(&app_id, &resume_session, settings, device_id);
+            if let Some(video) = &video_request
+                && !webrtc
+            {
+                request_resume_video(&mut body, &resume_session, settings, video);
+            }
             let mut resume_headers = headers.clone();
             apply_session_client_identity(auth, &mut body, &mut resume_headers);
             #[cfg(test)]
@@ -1988,6 +1994,59 @@ fn build_resume_body(app_id: &str, session: &Value, settings: &Value, device_id:
     }
     json!({"action":2, "data":"RESUME", "sessionRequestData":request,
         "metaData":null, "adUpdates":null})
+}
+
+/// A size and frame rate the player asked for while the session runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoRequest {
+    width: i64,
+    height: i64,
+    fps: i64,
+}
+
+impl VideoRequest {
+    fn from_params(params: &Value) -> Result<Option<Self>, ServiceError> {
+        let request = &params["videoRequest"];
+        if request.is_null() {
+            return Ok(None);
+        }
+        let field = |key: &str, range: std::ops::RangeInclusive<i64>| {
+            request[key]
+                .as_i64()
+                .filter(|value| range.contains(value))
+                .ok_or_else(|| invalid("videoRequest requires a valid width, height and fps"))
+        };
+        Ok(Some(Self {
+            width: field("width", 640..=7680)?,
+            height: field("height", 480..=4320)?,
+            fps: field("fps", 30..=360)?,
+        }))
+    }
+}
+
+/// Only an explicit in-stream request renegotiates the picture size and frame rate. The colour
+/// format stays the one the session was allocated with.
+fn request_resume_video(body: &mut Value, session: &Value, settings: &Value, video: &VideoRequest) {
+    let hdr = accepted_hdr_mode(session).unwrap_or(0) == 1;
+    let request = &mut body["sessionRequestData"];
+    request["clientRequestMonitorSettings"] = json!([{
+        "monitorId":0,"positionX":0,"positionY":0,
+        "widthInPixels":video.width,"heightInPixels":video.height,"framesPerSecond":video.fps,
+        "sdrHdrMode":i64::from(hdr),
+        "displayData":monitor_display_data(hdr, settings),
+        "hdr10PlusGamingData":null,
+        "dpi":monitor_request_dpi(&Value::Null, settings)
+    }]);
+    let features = &session["sessionRequestData"]["requestedStreamingFeatures"];
+    if features.is_object() {
+        request["requestedStreamingFeatures"] = features.clone();
+    }
+    if let Some(metadata) = request["metaData"].as_array_mut() {
+        metadata.push(json!({
+            "key":"clientPhysicalResolution",
+            "value":json!({"horizontalPixels":video.width,"verticalPixels":video.height}).to_string()
+        }));
+    }
 }
 
 fn monitor_display_data(hdr: bool, settings: &Value) -> Value {
@@ -5767,6 +5826,46 @@ mod tests {
                     !webrtc
                 );
             }
+        }
+    }
+
+    #[test]
+    fn in_stream_video_request_changes_only_size_and_frame_rate() {
+        let session = json!({"sdrHdrMode":1,"sessionRequestData":{
+            "secureRTSPSupported":true,
+            "requestedStreamingFeatures":{"bitDepth":1,"chromaFormat":0,"reflex":true}
+        }});
+        let settings = json!({"resolution":"3840x2160","fps":120,"colorQuality":"8bit_420"});
+        let mut body = build_resume_body("123", &session, &settings, "device");
+        assert!(body["sessionRequestData"]["clientRequestMonitorSettings"].is_null());
+        let video = VideoRequest::from_params(
+            &json!({"videoRequest":{"width":1920,"height":1080,"fps":60}}),
+        )
+        .unwrap()
+        .unwrap();
+        request_resume_video(&mut body, &session, &settings, &video);
+        let request = &body["sessionRequestData"];
+        let monitor = &request["clientRequestMonitorSettings"][0];
+        assert_eq!(monitor["widthInPixels"], 1920);
+        assert_eq!(monitor["heightInPixels"], 1080);
+        assert_eq!(monitor["framesPerSecond"], 60);
+        assert_eq!(monitor["sdrHdrMode"], 1);
+        assert_eq!(
+            request["requestedStreamingFeatures"],
+            session["sessionRequestData"]["requestedStreamingFeatures"]
+        );
+        assert!(request["metaData"].as_array().unwrap().iter().any(|entry| {
+            entry["key"] == "clientPhysicalResolution"
+                && entry["value"] == r#"{"horizontalPixels":1920,"verticalPixels":1080}"#
+        }));
+        assert_eq!(VideoRequest::from_params(&json!({})).unwrap(), None);
+        for bad in [
+            json!({"width":0,"height":1080,"fps":60}),
+            json!({"width":1920,"height":1080}),
+            json!({"width":"1920","height":1080,"fps":60}),
+            json!("1920x1080"),
+        ] {
+            assert!(VideoRequest::from_params(&json!({"videoRequest":bad})).is_err());
         }
     }
 

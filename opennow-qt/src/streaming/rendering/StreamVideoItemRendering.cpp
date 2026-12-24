@@ -27,7 +27,7 @@ public:
                 item->displayRefreshOverrideHz() > 0 ? double(item->displayRefreshOverrideHz()) : detected);
             m_callback->setGeneratedFramesOnly(item->isVisible() && item->generatedFramesOnly());
         }
-        m_viewport = StreamVideoItem::aspectFitRect(item->videoSize(), m_bounds.size().toSize());
+        m_viewport = StreamVideoItem::aspectFitRect(item->fittedVideoSize(), m_bounds.size().toSize());
         m_metalFxUpscaling = item->metalFxUpscaling() && item->isVisible();
         m_fsrUpscaling = item->fsrUpscaling() && item->isVisible();
         if (m_callback) m_callback->setFsrUpscaling(m_fsrUpscaling);

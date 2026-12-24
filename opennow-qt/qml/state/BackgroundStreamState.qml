@@ -6,11 +6,13 @@ QtObject {
     required property bool applicationActive
     required property bool streaming
     required property bool nativeRuntimeReady
+    property bool streamMuted: false
     signal audioMuteRequested(bool muted)
     signal reminderRequested()
     property bool lastRequestedMute: false
 
-    readonly property bool audioMuted: settings.muteWhenOutOfFocus === true && !applicationActive
+    readonly property bool audioMuted: streamMuted
+        || (settings.muteWhenOutOfFocus === true && !applicationActive)
     readonly property bool reminderRunning: settings.backgroundStreamReminder === true
         && streaming && !applicationActive
 

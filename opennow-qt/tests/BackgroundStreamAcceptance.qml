@@ -48,6 +48,7 @@ QtObject {
         const screen = find(parent, "desktopSettingsScreen")
         check(screen !== null, "desktop settings must load")
         screen.selectedSection = 3
+        screen.advancedOpen = true
         const reminder = find(screen, "backgroundStreamReminderToggle")
         check(reminder !== null, "Stream settings must expose the background reminder")
         check(!mute.checked && !reminder.checked, "both settings must default off")

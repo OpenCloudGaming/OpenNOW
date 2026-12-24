@@ -1545,6 +1545,20 @@ private slots:
                  QRect(0, 0, 2560, 1440));
     }
 
+    void stretchToFillDropsTheAspectRatioOnlyWhileEnabled()
+    {
+        StreamVideoItem item;
+        item.setVideoSize(QSize(1920, 1080));
+        QCOMPARE(item.fittedVideoSize(), QSize(1920, 1080));
+        QSignalSpy changed(&item, &StreamVideoItem::stretchToFillChanged);
+        item.setStretchToFill(true);
+        item.setStretchToFill(true);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(StreamVideoItem::aspectFitRect(item.fittedVideoSize(), QSize(1000, 1000)), QRect(0, 0, 1000, 1000));
+        item.setStretchToFill(false);
+        QCOMPARE(item.fittedVideoSize(), QSize(1920, 1080));
+    }
+
     void handlesUnknownAndInvalidSizesPredictably()
     {
         QCOMPARE(StreamVideoItem::aspectFitRect(QSize(), QSize(640, 360)),

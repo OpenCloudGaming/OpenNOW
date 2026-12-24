@@ -754,6 +754,8 @@ private slots:
             var streamRecordingActive=false,streamerStopExpected=false,sessionRecoveryPending=false,sessionRecoveryAwaitingAuth=false;
             var streamState='starting',streamMessage='',sessionReconnectAttempts=0,maximumSessionReconnectAttempts=8;
             var streamStopRequestId='',streamerRecoveryExhausted=false,lastError='',streamerRestartAttempts=0;
+            var streamQualityChange = null, streamVideoRequest = null;
+            function confirmStreamQuality() {streamQualityChange = null; streamVideoRequest = null;}
             var recoveryDiscoveryRequestId='',sessionClaimRequestId='',streamerStopRequestId='',recoverySessionId='';
             var sessionClaimIsRecovery=false,resumePollAttempts=0,resumePollDeadlineMs=0,ready=true;
             var coreSessionRestoreId='',sessionStopIntentId='',streamPollFailureAttempts=0;
@@ -1415,6 +1417,8 @@ private slots:
             var streamerPrepareRequestId = '', sessionClaimRequestId = '', streamerRecoveryExhausted = false;
             var streamerRestartTimer = {running:false}, streamer = null, nativeRuntimeReady = true;
             var nativeRuntimeCapabilities = {}, sessionStreamBitrate = null, settings = {maxBitrateMbps:75};
+            var streamQualityChange = null, streamVideoRequest = null;
+            function confirmStreamQuality() {streamQualityChange = null; streamVideoRequest = null;}
             var streamIdleWarning = null, streamColorFormat = null, microphoneRequestId = '';
             var sessionMicrophoneMode = 'disabled', streamInputStateKnown = false, streamerStopExpected = false;
             var overlayRequestGeneration = 0, screenshotRequestGeneration = 0, recordingToggleRequestGeneration = 0;
@@ -2825,6 +2829,8 @@ private slots:
             var streamPollRequestId = '', streamStopRequestId = '', streamerStopRequestId = '';
             var streamerStartRequestId = '', sessionClaimRequestId = '', streamerPrepareRequestId = '', sessionStreamBitrate = null;
             var streamerRestartAttempts = 0, sessionReconnectAttempts = 0, streamPollFailureAttempts = 0;
+            var streamQualityChange = null, streamVideoRequest = null;
+            function confirmStreamQuality() {streamQualityChange = null; streamVideoRequest = null;}
             var sessionRecoveryPending = false, sessionRecoveryAwaitingAuth = false;
             var streamerRecoveryExhausted = false, streamerStopExpected = false, streamRecordingActive = false;
             var streamInputStateKnown = false, desiredStreamInputPaused = false;
@@ -3001,6 +3007,8 @@ private slots:
             var streamer = {status: 'starting', sessionId: 'seat'};
             var runtimeStreamProfile = {}, streamMessage = '', streamState = '', lastError = '';
             var streamerRestartAttempts = 0, sessionReconnectAttempts = 0;
+            var streamQualityChange = null, streamVideoRequest = null;
+            function confirmStreamQuality() {streamQualityChange = null; streamVideoRequest = null;}
             var coreSessionRestoreId = '', sessionStopIntentId = '', streamPollFailureAttempts = 0;
             var streamerRecoveryExhausted = false, streamerRestartRecoveryCount = 0, sessionRecoveryCount = 0;
             var streamerStopExpected = false, streamInputStateKnown = false, streamRecordingActive = false;
@@ -3448,9 +3456,9 @@ private slots:
         QVERIFY(runtime.contains(QStringLiteral("publishDecodedDisplaySize(QSize(int(info->width), int(info->height)), generation)")));
         QVERIFY(item.contains(QStringLiteral("&NativeStreamRuntime::decodedDisplaySizeChanged")));
         QVERIFY(item.contains(QStringLiteral("m_decodedVideoSize.isEmpty() ? m_requestedVideoSize : m_decodedVideoSize")));
-        QVERIFY(rendering.contains(QStringLiteral("aspectFitRect(item->videoSize(),")));
-        QVERIFY(input.contains(QStringLiteral("position, m_videoSize, QSizeF(width(), height())")));
-        QVERIFY(input.contains(QStringLiteral("const auto viewport = aspectFitRect(m_videoSize,")));
+        QVERIFY(rendering.contains(QStringLiteral("aspectFitRect(item->fittedVideoSize(),")));
+        QVERIFY(input.contains(QStringLiteral("position, fittedVideoSize(), QSizeF(width(), height())")));
+        QVERIFY(input.contains(QStringLiteral("const auto viewport = aspectFitRect(fittedVideoSize(),")));
     }
 
     void liveScreensRenderThroughStreamVideoItem()
@@ -3521,12 +3529,63 @@ private slots:
         }
     }
 
+    void streamQualityChangeIsSavedOnlyOnceVideoArrives()
+    {
+        QJSEngine engine;
+        QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
+            var activeSession = {sessionId:'seat', negotiatedStreamProfile:{width:2560,height:1440,fps:120}};
+            var streamQualityAvailable = true, streamQualityChange = null, streamVideoRequest = null;
+            var settings = {codec:'auto', maxBitrateMbps:75}, sessionReconnectAttempts = 3, recoveries = 0;
+            var accessibilityMessage = '', notices = [];
+            function qsTr(text) {return text;}
+            function streamCaptureAnnounced(message) {notices.push(message);}
+            function streamBitrateMbps() {return settings.maxBitrateMbps;}
+            function setStreamBitrateMbps(value) {settings.maxBitrateMbps = value;}
+            function setSetting(key, value) {settings[key] = value;}
+            function recoverStreamingSession() {recoveries++;}
+        )JS")).isError());
+        for (const auto &name : {"acceptedStreamVideo", "applyStreamQuality", "confirmStreamQuality", "rejectStreamQuality"})
+            QVERIFY(loadShellFunction(engine, QString::fromLatin1(name)));
+        const auto check = [&](const char *script) {
+            const auto result = engine.evaluate(QString::fromLatin1(script));
+            QVERIFY2(!result.isError(), qPrintable(result.toString()));
+            QVERIFY2(result.toBool(), script);
+        };
+        check("!applyStreamQuality(75, 'auto', '2560x1440', 120) && recoveries === 0");
+        check("applyStreamQuality(40, 'h265', '2560x1440', 120) && recoveries === 1 && sessionReconnectAttempts === 0"
+              " && streamVideoRequest === null && settings.maxBitrateMbps === 75 && settings.codec === 'auto'");
+        check("confirmStreamQuality(); settings.maxBitrateMbps === 40 && settings.codec === 'h265'"
+              " && streamQualityChange === null && notices.length === 0");
+        check("applyStreamQuality(20, 'h265', '1920x1080', 60) && streamVideoRequest.width === 1920"
+              " && streamVideoRequest.fps === 60 && streamVideoRequest.sessionId === 'seat'");
+        check("rejectStreamQuality(); settings.maxBitrateMbps === 40 && streamQualityChange === null"
+              " && streamVideoRequest.width === 2560 && streamVideoRequest.fps === 120 && notices.length === 1");
+        check("confirmStreamQuality(); streamVideoRequest === null && settings.maxBitrateMbps === 40");
+        check("streamQualityAvailable = false; !applyStreamQuality(20, 'auto', '1280x720', 60)");
+    }
+
+    void mouseTuningReachesARunningStreamOnce()
+    {
+        QJSEngine engine;
+        QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
+            var settings = {mouseSensitivity:1.5, mouseAcceleration:20}, nativeRuntimeReady = false;
+            var mouseTuning = '1.5|20', sentMouseTuning = '1|1', sent = [];
+            function sendNativeCommand(type, fields) {sent.push(Object.assign({type:type}, fields)); return 'id';}
+        )JS")).isError());
+        QVERIFY(loadShellFunction(engine, QStringLiteral("syncMouseTuning")));
+        const auto result = engine.evaluate(QStringLiteral(R"JS(
+            syncMouseTuning(); var early = sent.length;
+            nativeRuntimeReady = true; syncMouseTuning(); syncMouseTuning();
+            early === 0 && sent.length === 1 && sent[0].type === 'mouse-tuning'
+                && sent[0].mouseSensitivity === 1.5 && sent[0].mouseAcceleration === 20;
+        )JS"));
+        QVERIFY2(!result.isError() && result.toBool(), qPrintable(result.toString()));
+    }
+
     void statsOverlayNeverPaintsOverTheStream()
     {
         const auto host = source(QStringLiteral("qml/desktop/stream/DesktopStreamOverlayHost.qml"));
         QVERIFY(!host.contains(QStringLiteral("visible: root.statsVisible\n        color:")));
-        const auto menu = source(QStringLiteral("qml/desktop/stream/DesktopInStreamMenu.qml"));
-        QVERIFY(!menu.contains(QStringLiteral("Stream quality")));
     }
 
     void fullscreenStatsShortcutHasAWindowIndependentOwner()

@@ -960,7 +960,7 @@ void StreamVideoItem::resynchronizeInput()
 void StreamVideoItem::submitAbsoluteMouse(const QPointF &position)
 {
     const auto coordinates = absoluteMouseCoordinates(
-        position, m_videoSize, QSizeF(width(), height()));
+        position, fittedVideoSize(), QSizeF(width(), height()));
     s_nativeRuntime->submitMouseAbsolute(
         static_cast<quint16>(std::min(coordinates.x(), 65535)),
         static_cast<quint16>(std::min(coordinates.y(), 65535)),
@@ -989,14 +989,14 @@ void StreamVideoItem::syncCaptureState()
             || (m_usesMacPointerCapture && m_relativeMouse && !m_macPointer->locked())))
         releaseInput();
     if (WaylandPointerCapture::isWayland()) {
-        const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+        const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
         auto region = mapRectToScene(QRectF(viewport)).toAlignedRect();
         if (window()) region.translate(window()->frameMargins().left(), window()->frameMargins().top());
         m_waylandPointer->setCapture(window(), desired && m_relativeMouse, region);
         if (m_relativeMouse) desired = desired && m_waylandPointer->locked();
     }
     if (m_usesMacPointerCapture) {
-        const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+        const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
         m_macPointer->setCapture(window(), desired && m_relativeMouse,
                                  mapRectToScene(QRectF(viewport)).toAlignedRect());
         if (m_relativeMouse) desired = desired && m_macPointer->locked();
@@ -1097,7 +1097,7 @@ void StreamVideoItem::updateCursorConfinement()
         releaseCursorConfinement();
         return;
     }
-    const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+    const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
     const auto first = mapToItem(content, QPointF(viewport.x(), viewport.y()));
     const auto second = mapToItem(content, QPointF(viewport.x() + viewport.width(),
                                                 viewport.y() + viewport.height()));
@@ -1251,7 +1251,7 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     if (reposition && metadata.normalizedPosition && m_pressedMouseButtons.isEmpty()
         && m_captureActive && !m_relativeMouse && !WaylandPointerCapture::isWayland()) {
         const auto local = mapRemoteCursorPosition(
-            *metadata.normalizedPosition, m_videoSize, QSizeF(width(), height()));
+            *metadata.normalizedPosition, fittedVideoSize(), QSizeF(width(), height()));
         QCursor::setPos(mapToGlobal(local).toPoint());
         m_lastMousePosition = local;
     }

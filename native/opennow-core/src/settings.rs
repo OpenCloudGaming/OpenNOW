@@ -1123,8 +1123,8 @@ pub fn effective_stream_settings(settings: &Value, catalog_app_id: Option<&str>)
 }
 
 /// The settings `streamer.prepare` uses: the owned session's game overrides, then the optional
-/// session-only `sessionMaxBitrateMbps`, which is never saved. A present value that is not a
-/// finite number is refused.
+/// session-only `sessionMaxBitrateMbps` and `sessionCodec`, which are never saved. A present
+/// value that is not a finite number or a known codec is refused.
 pub fn prepared_stream_settings(settings: &Value, params: &Value) -> Result<Value, String> {
     let mut effective =
         effective_stream_settings(settings, params["session"]["catalogAppId"].as_str());
@@ -1133,6 +1133,16 @@ pub fn prepared_stream_settings(settings: &Value, params: &Value) -> Result<Valu
         Some(value) => {
             effective["maxBitrateMbps"] = bitrate_mbps(Some(value))
                 .ok_or_else(|| "sessionMaxBitrateMbps must be a number".to_owned())?;
+        }
+    }
+    match params.get("sessionCodec") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            effective["codec"] = value
+                .as_str()
+                .filter(|codec| ["auto", "h264", "h265", "av1"].contains(codec))
+                .map(Value::from)
+                .ok_or_else(|| "sessionCodec must be auto, h264, h265 or av1".to_owned())?;
         }
     }
     Ok(effective)
@@ -1617,7 +1627,7 @@ fn defaults() -> Map<String, Value> {
         "codec":"auto", "fallbackCodec":"auto", "decoderPreference":"auto",
         "encoderPreference":"auto", "colorQuality":"8bit_420", "enableHdr":false, "region":"", "regionProviderIdpId":"", "providerRegions":{},
         "suppressTenBitWarning":false,
-        "sessionProxyEnabled":false, "sessionProxyUrl":"", "clipboardPaste":false, "networkTest":false,
+        "sessionProxyEnabled":false, "sessionProxyUrl":"", "clipboardPaste":false, "stretchToFill":false, "networkTest":false,
         "suppressAwdlWhileStreaming":false,
         "enableGyroscopeControls":false, "steamControllerCompatibilityMode":false,
         "nativeCursorOverlay":true, "macPointerLockEnabled":true, "mouseSensitivity":1, "mouseAcceleration":1,
@@ -4597,6 +4607,15 @@ mod tests {
             prepared_stream_settings(&global, &owned(json!({"sessionMaxBitrateMbps":"fast"})))
                 .is_err()
         );
+        assert_eq!(
+            prepared_stream_settings(&global, &owned(json!({"sessionCodec":"av1"}))).unwrap()["codec"],
+            json!("av1")
+        );
+        for codec in [json!("vp9"), json!(1)] {
+            assert!(
+                prepared_stream_settings(&global, &owned(json!({"sessionCodec":codec}))).is_err()
+            );
+        }
         // A session the core did not create carries no catalogAppId and uses the globals.
         let unowned = json!({"session":{"sessionId":"seat","catalogAppId":null}});
         assert_eq!(

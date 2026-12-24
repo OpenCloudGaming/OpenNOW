@@ -2181,6 +2181,9 @@ impl GfnService {
         if !active.is_null() && params["signalingReconnect"] == true {
             owned["signalingReconnect"] = json!(true);
         }
+        if !active.is_null() && !params["videoRequest"].is_null() {
+            owned["videoRequest"] = params["videoRequest"].clone();
+        }
         // A resume started from a game's page names that game, so its stream overrides apply.
         if owned["catalogAppId"].is_null()
             && let Some(game) = params["catalogAppId"]

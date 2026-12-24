@@ -432,6 +432,26 @@ void StreamVideoItem::setUpscalingDenoise(int value)
     update();
 }
 
+bool StreamVideoItem::stretchToFill() const
+{
+    return m_stretchToFill;
+}
+
+void StreamVideoItem::setStretchToFill(bool enabled)
+{
+    if (m_stretchToFill == enabled) return;
+    m_stretchToFill = enabled;
+    emit stretchToFillChanged();
+    // Pointer capture and absolute coordinates follow the picture.
+    resynchronizeInput();
+    update();
+}
+
+QSize StreamVideoItem::fittedVideoSize() const
+{
+    return m_stretchToFill ? QSize{} : m_videoSize;
+}
+
 bool StreamVideoItem::metalFxUpscaling() const
 {
     return m_metalFxUpscaling;
