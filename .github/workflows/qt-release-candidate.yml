@@ -459,7 +459,7 @@ jobs:
       - name: Reuse compiled Rust code from earlier releases
         shell: bash
         env:
-          RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust
+          RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust/${{ matrix.arch }}
           RUST_CACHE_SHARED_KEY: macos-release-${{ matrix.arch }}
           RUST_CACHE_WORKSPACES: |
             native/opennow-core -> target
@@ -487,6 +487,7 @@ jobs:
       # Signing mostly waits for Apple, so the tests run at the same time, one after another. They
       # start in their own step because that keeps the signing secrets out of their environment.
       - name: Start macOS native, signing and Qt tests
+        id: macos-tests
         shell: bash
         run: |
           [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
@@ -521,6 +522,7 @@ jobs:
 
       # The next step moves the build and Qt away, so the tests must be done with them.
       - name: Require the macOS tests to pass
+        if: ${{ !cancelled() && steps.macos-tests.outcome == 'success' }}
         shell: bash
         timeout-minutes: 20
         run: |
