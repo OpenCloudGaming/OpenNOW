@@ -7,6 +7,9 @@ inputs:
   channel:
     description: Update channel
     required: true
+  deb:
+    description: Also build the bundled DEB, true or false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -85,7 +88,7 @@ runs:
         mv OpenNOW-Qt-*.AppImage OpenNOW-Qt-*.AppImage.zsync build/qt-packages/
 
     - name: Create bundled Linux DEB
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && inputs.deb == 'true'
       shell: bash
       run: |
         cpack --config build/opennow-qt-release/CPackConfig.cmake \

@@ -73,3 +73,5 @@ Rust and the Qt SDK stay in the runner's folder between jobs. `.github/scripts/p
 downloads Qt the first time; delete `toolcache/opennow-qt` to download it again. Compiled Rust code stays
 in `toolcache/opennow-rust`, so a release compiles only what changed; it is replaced when the
 compiler, Xcode, or the vendored sources change. Delete it to build the next release from scratch.
+The built SDL3 stays in `toolcache/opennow-sdl` and is rebuilt when its version, the compiler, or the recipe
+changes.

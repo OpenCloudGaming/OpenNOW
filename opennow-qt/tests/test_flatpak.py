@@ -105,29 +105,17 @@ class FlatpakTests(unittest.TestCase):
                     PREPARE.prepare_manifest(root, version, key)
                 self.assertEqual(list(root.iterdir()), [])
 
-    def test_release_workflows_require_both_flatpak_architectures_except_v107_candidate(self):
-        for workflow, dependency, version in (
-                ("qt-build.yml", "metadata", "needs.metadata.outputs.version"),
-                ("qt-release-candidate.yml", "preflight", "inputs.version")):
-            with self.subTest(workflow=workflow):
-                contents = (ROOT / ".github/workflows" / workflow).read_text()
-                inventory_header = "  artifact-inventory:\n" if workflow == "qt-build.yml" else "  inventory:\n"
-                flatpak = contents.split("  flatpak:\n", 1)[1].split(inventory_header, 1)[0]
-                self.assertIn(f"needs: {dependency}", flatpak)
-                self.assertIn("arch: [x86_64, aarch64]", flatpak)
-                self.assertIn("uses: ./.github/workflows/qt-flatpak.yml", flatpak)
-                self.assertIn("version: ${{ " + version + " }}", flatpak)
-                self.assertIn("update_public_key: ${{ inputs.update_public_key }}", flatpak)
-                inventory = contents.split(inventory_header, 1)[1]
-                self.assertIn(", flatpak]", inventory)
-                self.assertNotIn("continue-on-error", flatpak + inventory)
-                if workflow == "qt-release-candidate.yml":
-                    self.assertIn("if: inputs.version != '1.0.7' && vars.OPENNOW_ALL_PLATFORMS == 'true'", flatpak)
-                    for job in ("linux", "flatpak"):
-                        self.assertIn(f"""contains(fromJSON('["success", "skipped"]'), needs.{job}.result)""", inventory)
-                    self.assertIn("ALL_PLATFORMS: ${{ vars.OPENNOW_ALL_PLATFORMS }}", inventory)
-                    for job in ("preflight", "windows", "macos"):
-                        self.assertIn(f"needs.{job}.result == 'success'", inventory)
+    def test_manual_packages_require_both_flatpak_architectures_and_releases_have_none(self):
+        contents = (ROOT / ".github/workflows/qt-build.yml").read_text()
+        flatpak, inventory = contents.split("  flatpak:\n", 1)[1].split("  artifact-inventory:\n", 1)
+        self.assertIn("needs: metadata", flatpak)
+        self.assertIn("arch: [x86_64, aarch64]", flatpak)
+        self.assertIn("uses: ./.github/workflows/qt-flatpak.yml", flatpak)
+        self.assertIn("version: ${{ needs.metadata.outputs.version }}", flatpak)
+        self.assertIn("update_public_key: ${{ inputs.update_public_key }}", flatpak)
+        self.assertIn(", flatpak]", inventory)
+        self.assertNotIn("continue-on-error", flatpak + inventory)
+        self.assertNotIn("flatpak", (ROOT / ".github/workflows/qt-release-candidate.yml").read_text())
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)

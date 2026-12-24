@@ -180,6 +180,24 @@ jobs:
           version: 0.0.0
           update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
 
+  # Releases include a Linux AppImage. Pull requests do not wait for this; only main runs it.
+  release-cache-linux:
+    name: Linux release tests and cache
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-release-build
+        with:
+          version: 0.0.0
+          update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
+          test: "true"
+
   build:
     name: Manual test packages
     if: github.event_name == 'workflow_dispatch'

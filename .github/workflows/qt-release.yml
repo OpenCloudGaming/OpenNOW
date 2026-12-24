@@ -88,25 +88,22 @@ jobs:
           target-arch: x64
           parallel: "4"
 
-  # Linux is released only while the repository variable OPENNOW_ALL_PLATFORMS is
-  # "true"; see docs/qt-release.md.
   checks-linux:
     needs: preflight
-    if: vars.OPENNOW_ALL_PLATFORMS == 'true'
+    if: needs.preflight.outputs.checked != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
-      OPENNOW_CHECKOUT: ${{ github.workspace }}
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/qt-unit-tests
+      - uses: ./.github/actions/linux-release-build
         with:
-          label: linux-x64
-          qt-host: linux
-          qt-arch: linux_gcc_64
-          target-arch: x64
-          parallel: "4"
+          version: 0.0.0
+          update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
+          test: "true"
 
   candidate:
     needs: preflight
@@ -122,10 +119,10 @@ jobs:
     needs: [preflight, contracts, checks, checks-linux, candidate]
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
-      ((needs.contracts.result == 'success' && needs.checks.result == 'success') ||
-      (needs.preflight.outputs.checked == 'true' &&
-      needs.contracts.result == 'skipped' && needs.checks.result == 'skipped')) &&
-      contains(fromJSON('["success", "skipped"]'), needs.checks-linux.result) &&
+      ((needs.contracts.result == 'success' && needs.checks.result == 'success' &&
+      needs.checks-linux.result == 'success') ||
+      (needs.preflight.outputs.checked == 'true' && needs.contracts.result == 'skipped' &&
+      needs.checks.result == 'skipped' && needs.checks-linux.result == 'skipped')) &&
       needs.candidate.result == 'success'
     runs-on: ubuntu-24.04
     environment: qt-production-release
@@ -153,12 +150,6 @@ jobs:
           (cd release && sha256sum --check --strict SHA256SUMS)
       - name: Prepare public release notes
         run: |
-          linux="This release has no Linux packages. An installed Linux app stays on its version until a later release includes them."
-          if [[ -f "release/OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.deb" ]]; then
-            linux="Linux AppImages include embedded update information and .zsync sidecars for external delta-update tools. Make the AppImage executable before launching.
-          DEBs bundle Qt and SDL3; install with \`sudo apt install ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.deb\` (use arm64 on ARM systems) to install system dependencies, including pkexec for update authorization.
-          Flatpak bundles are included for x64 and arm64; install with \`flatpak install --user ./OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.flatpak\` (use arm64 on ARM systems). Flatpak updates are managed externally, not by the in-app updater."
-          fi
           cat > release-notes.md <<EOF
           OpenNOW $RELEASE_VERSION, built and released by the volturine fork of OpenNOW: https://github.com/volturine/OpenNOW
 
@@ -167,9 +158,9 @@ jobs:
           The fork signs its update manifests with its own Ed25519 key. Installs from upstream OpenNOW cannot verify fork updates, so the first install from this fork is manual on every platform; later fork releases update in the app.
           On Apple Silicon Macs with macOS 13+, use \`OpenNOW-Qt-$RELEASE_VERSION-Darwin-arm64.dmg\`. It is Developer ID-signed and notarized.
           Windows packages are not code-signed, so Windows SmartScreen warns before the first launch; choose More info, then Run anyway.
-          $linux
+          On 64-bit Intel or AMD Linux PCs, use \`OpenNOW-Qt-$RELEASE_VERSION-Linux-x64.AppImage\`. Make it executable before launching. The .zsync file next to it is only for external delta-update tools.
 
-          There are no Windows ARM64 or Intel Mac packages. Hardware-specific gameplay acceptance is not implied by CI passing.
+          There are no Windows ARM64, Intel Mac, Linux ARM64, DEB, or Flatpak packages. Hardware-specific gameplay acceptance is not implied by CI passing.
           SHA256SUMS detects corrupted downloads; update manifests authenticate the exact asset bytes.
 
           Source commit: \`$SOURCE_SHA\`.

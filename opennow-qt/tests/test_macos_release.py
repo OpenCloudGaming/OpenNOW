@@ -427,7 +427,7 @@ class MacOSSigningCommandTest(unittest.TestCase):
 
 
 class MacOSCandidateWorkflowTest(unittest.TestCase):
-    def inventory(self, names, version="1.2.3", all_platforms="true"):
+    def inventory(self, names):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for index, name in enumerate(names):
@@ -437,13 +437,13 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
             step = WORKFLOW.read_text().split("      - name: Verify complete platform artifact set and produce inventory\n", 1)[1]
             script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("          signing_dir=", 1)[0])
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                  env={**os.environ, "RELEASE_VERSION": version, "ALL_PLATFORMS": all_platforms},
+                                  env={**os.environ, "RELEASE_VERSION": "1.2.3"},
                                   capture_output=True, text=True)
 
     def names(self):
         names = [f"OpenNOW-Qt-1.2.3-{platform}-{arch}.{extension}"
                  for platform, arches, extensions in (
-                     ("Linux", ("x64", "arm64"), ("AppImage", "AppImage.zsync", "deb", "flatpak")),
+                     ("Linux", ("x64",), ("AppImage", "AppImage.zsync")),
                      ("Windows", ("x64",), ("zip",)),
                      ("Darwin", ("arm64",), ("dmg", "zip")))
                  for arch in arches for extension in extensions]
@@ -453,7 +453,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_exact_platform_artifacts_are_required(self):
         names = self.names()
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 6)
         result = self.inventory(names)
         self.assertEqual(result.returncode, 0, result.stderr)
         for index in range(len(names)):
@@ -463,41 +463,16 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
                         [name.replace("Darwin-arm64", "Darwin-x64") for name in names],
                         [name.replace("1.2.3", "1.2.4") for name in names],
                         names + ["OpenNOW-Qt-1.2.3-Windows-arm64.zip"],
+                        names + ["OpenNOW-Qt-1.2.3-Linux-x64.deb"],
+                        names + ["OpenNOW-Qt-1.2.3-Linux-arm64.AppImage"],
                         names + ["unexpected.txt"], names + [names[0] + ".manifest.json"]):
             with self.subTest(names=changed):
                 self.assertNotEqual(self.inventory(changed).returncode, 0)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
-    def test_paused_linux_leaves_the_complete_windows_and_macos_set(self):
-        released = [name for name in self.names() if "-Linux-" not in name]
-        self.assertEqual(len(released), 4)
-        result = self.inventory(released, all_platforms="")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.inventory(released).returncode, 0)
-        for name in released:
-            with self.subTest(missing=name):
-                self.assertNotEqual(self.inventory([asset for asset in released if asset != name],
-                                                   all_platforms="").returncode, 0)
-        linux = next(name for name in self.names() if "-Linux-" in name)
-        self.assertNotEqual(self.inventory(released + [linux], all_platforms="").returncode, 0)
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
-    def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
-        assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
-        native = [name for name in assets if not name.endswith(".flatpak")]
-        self.assertEqual(len(native), 10)
-        result = self.inventory(native, version="1.0.7")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
-        for name in native:
-            with self.subTest(missing=name):
-                self.assertNotEqual(self.inventory([asset for asset in native if asset != name],
-                                                   version="1.0.7").returncode, 0)
-
     def test_production_candidate_is_native_protected_and_never_published(self):
         workflow = WORKFLOW.read_text()
         macos = workflow.split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
-        self.assertIn("needs: [preflight, linux, windows, macos, flatpak]", workflow)
+        self.assertIn("needs: [preflight, linux, windows, macos]", workflow)
         for required in ("    runs-on: opennow-mac\n", "environment: qt-production-release",
                          'CMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH"',
                          "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=", "--locked", "ctest --test-dir",
