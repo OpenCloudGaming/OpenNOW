@@ -23,9 +23,8 @@ gh variable delete OPENNOW_ALL_PLATFORMS -R volturine/OpenNOW           # pause 
 ```
 
 With the variable set, `qt-ci` also checks Linux x64 and macOS ARM64. Manual package builds also cover
-Linux ARM64 and Intel macOS x64. The release build (`qt-release-candidate.yml`, called by
-`qt-release`) builds Windows x64 and macOS on ARM64 and x64, plus Linux when resumed. There are no
-Windows ARM64 packages.
+Linux ARM64. The release build (`qt-release-candidate.yml`, called by `qt-release`) builds Windows
+x64 and macOS ARM64, plus Linux when resumed. There are no Windows ARM64 or Intel Mac packages.
 
 ## Runners
 
@@ -107,11 +106,8 @@ not overlap external Rust workloads.
 
 ## Manual build experiments
 
-The manual `qt-ci` workflow builds Intel macOS packages on the Apple Silicon runner. It
-builds x86_64 libraries and applications with native ARM compiler tools, then runs target
-Rust tests and packaged-app checks through Rosetta. Rosetta checks do not validate
-Intel-specific GPU behavior. These are unsigned test packages kept as
-workflow artifacts for 14 days; they are never published.
+The manual `qt-ci` workflow builds unsigned test packages kept as workflow artifacts for 14 days; they
+are never published.
 
 The same workflow accepts `linux_arm64_host=x64` to benchmark an additional ARM64 Linux
 release and all Qt test executables cross-built on the x64 runner, alongside the native

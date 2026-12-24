@@ -30,11 +30,10 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return (Path(directory) / "release-notes.md").read_text()
 
-    def test_generated_release_notes_describe_both_signed_macos_dmgs(self):
+    def test_generated_release_notes_describe_the_signed_macos_dmg(self):
         notes = self.release_notes("1.2.3")
-        for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon (arm64)",
-                         "Intel (x64)", "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
-                         "OpenNOW-Qt-1.2.3-Darwin-x64.dmg"):
+        for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon",
+                         "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg", "no Windows ARM64 or Intel Mac packages"):
             self.assertIn(required, notes)
 
     def test_release_notes_describe_linux_only_when_it_is_released(self):
@@ -68,11 +67,11 @@ class ReleaseTest(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             names = expected_packages("1.0.0", "a" * 40, "stable")
-            self.assertEqual(len(names), 12)
+            self.assertEqual(len(names), 11)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-x64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Linux-arm64.flatpak", names)
             self.assertIn("OpenNOW-Qt-1.0.0-Darwin-arm64.dmg", names)
-            self.assertIn("OpenNOW-Qt-1.0.0-Darwin-x64.dmg", names)
+            self.assertFalse(any("Darwin-x64" in name for name in names))
             self.assertIn("OpenNOW-Qt-1.0.0-Windows-x64-setup.exe", names)
             self.assertFalse(any("Windows-arm64" in name for name in names))
             for name in names:

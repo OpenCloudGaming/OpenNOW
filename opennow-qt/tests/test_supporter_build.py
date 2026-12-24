@@ -50,8 +50,7 @@ class SupporterBuildTest(unittest.TestCase):
                 package.write_bytes(f"fixture {platform} {arch}".encode())
         for suffix in (".zip", "-setup.exe"):
             (source / f"OpenNOW-Qt-{self.version}-Windows-x64{suffix}").write_bytes(f"fixture Windows {suffix}".encode())
-        for arch in ("x64", "arm64"):
-            (source / f"OpenNOW-Qt-{self.version}-Darwin-{arch}.dmg").write_bytes(f"fixture Darwin {arch}".encode())
+        (source / f"OpenNOW-Qt-{self.version}-Darwin-arm64.dmg").write_bytes(b"fixture Darwin arm64")
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "assemble", "--source", str(source),
              "--destination", str(destination), "--version", self.version,
@@ -64,12 +63,12 @@ class SupporterBuildTest(unittest.TestCase):
         self.assertEqual(metadata["sourceCommit"], self.commit)
         self.assertEqual(metadata["platformSigning"], "unsigned")
         self.assertEqual(metadata["updates"], "manual-download")
-        self.assertEqual(len(metadata["assets"]), 12)
+        self.assertEqual(len(metadata["assets"]), 11)
         self.assertEqual(
             [asset["name"] for asset in metadata["assets"] if asset["name"].endswith("-setup.exe")],
             [f"OpenNOW-Qt-{self.version}-Windows-x64-setup.exe"])
         sums = (destination / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 13)
+        self.assertEqual(len(sums), 12)
         for line in sums:
             digest, name = line.split("  ")
             self.assertEqual(digest, hashlib.sha256((destination / name).read_bytes()).hexdigest())

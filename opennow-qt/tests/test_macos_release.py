@@ -445,7 +445,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
                  for platform, arches, extensions in (
                      ("Linux", ("x64", "arm64"), ("AppImage", "AppImage.zsync", "deb", "flatpak")),
                      ("Windows", ("x64",), ("zip",)),
-                     ("Darwin", ("x64", "arm64"), ("dmg", "zip")))
+                     ("Darwin", ("arm64",), ("dmg", "zip")))
                  for arch in arches for extension in extensions]
         names.append("OpenNOW-Qt-1.2.3-Windows-x64-setup.exe")
         return names
@@ -453,7 +453,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_exact_platform_artifacts_are_required(self):
         names = self.names()
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 12)
         result = self.inventory(names)
         self.assertEqual(result.returncode, 0, result.stderr)
         for index in range(len(names)):
@@ -470,7 +470,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Inventory uses GNU find on the Linux signing runner")
     def test_paused_linux_leaves_the_complete_windows_and_macos_set(self):
         released = [name for name in self.names() if "-Linux-" not in name]
-        self.assertEqual(len(released), 6)
+        self.assertEqual(len(released), 4)
         result = self.inventory(released, all_platforms="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.inventory(released).returncode, 0)
@@ -485,7 +485,7 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
     def test_v107_inventory_excludes_flatpak_but_requires_all_native_assets(self):
         assets = [name.replace("1.2.3", "1.0.7") for name in self.names()]
         native = [name for name in assets if not name.endswith(".flatpak")]
-        self.assertEqual(len(native), 12)
+        self.assertEqual(len(native), 10)
         result = self.inventory(native, version="1.0.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.inventory(assets, version="1.0.7").returncode, 0)
