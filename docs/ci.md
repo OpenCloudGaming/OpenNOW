@@ -63,6 +63,8 @@ packaging, smoke, and signing steps are unchanged.
 - **Qt C++:** `ccache-action` persists a compressed compiler cache, capped at 1 GB per
   platform/architecture. CMake uses `ccache` as its compiler launcher, including Windows
   Ninja Multi-Config builds.
+- **Flatpak:** deliberately uncached. The SDK and build state are several GB and would push the
+  Rust and compiler caches out of GitHub's 10 GB repository limit.
 - **SDL3:** `actions/cache` persists only the Release installation. Keys include the SDL
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.

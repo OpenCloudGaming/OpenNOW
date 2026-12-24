@@ -155,7 +155,7 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
           key: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
           restore-keys: qt-ci-${{ matrix.runner }}-linux-${{ matrix.arch }}
@@ -417,7 +417,7 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
           key: qt-ci-windows-2022-windows-${{ matrix.arch }}
           restore-keys: qt-ci-windows-2022-windows-${{ matrix.arch }}
@@ -620,7 +620,7 @@ jobs:
 
       - name: Cache Qt C++ compilation
         if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af
         with:
           key: qt-ci-macos-${{ matrix.arch }}
           restore-keys: qt-ci-macos-${{ matrix.arch }}

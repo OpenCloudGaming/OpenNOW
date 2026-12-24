@@ -20,7 +20,7 @@ jobs:
   compile:
     name: Compile ARM64 on x64
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
       SDL_VERSION: release-3.4.22
@@ -120,7 +120,7 @@ jobs:
     name: Validate and package cross-build on ARM64
     needs: compile
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       OPENNOW_BUILD_VERSION: ${{ inputs.version }}
     steps:
