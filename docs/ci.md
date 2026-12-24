@@ -49,7 +49,7 @@ not a build failure: rerun the failed jobs.
 Windows desktop-application tests are not run by GitHub Actions. Windows x64 checks run
 Cargo tests, `ctest -L ci-unit`, and the signed update-helper integration.
 
-Every job except the opt-in Qt SDK qualifications, which set their own version, uses the same fixed
+Every job except the opt-in macOS and Windows Qt SDK qualifications, which set their own version, uses the same fixed
 Rust version, because a new Rust release can add lints that fail the
 checks. To update, change `dtolnay/rust-toolchain@<version>` everywhere under `.github` in one pull
 request and fix what the new version reports. The first run after that builds without a Rust cache.
@@ -98,8 +98,9 @@ an occasional cold build.
 
 Qt and native dependencies are installed before Cargo compilation. The native check
 runner uses independent core, streamer, and Qt lanes with a bounded CPU budget and
-separate logs. Core tests finish before the signed-helper integration test cleans and
-rebuilds their shared target. That integration test keeps its single-threaded execution
+separate logs. The core tests are the exception: a core test thread uses about half
+a CPU core, so that lane runs two threads per core of its share. Core tests finish before
+the signed-helper integration test cleans and rebuilds their shared target. That integration test keeps its single-threaded execution
 and ephemeral signing key.
 
 Each Qt build directory has one CTest scheduler. Full package performance acceptance does

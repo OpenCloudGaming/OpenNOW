@@ -250,7 +250,7 @@ jobs:
           OPENNOW_CMAKE_ARGS=()
           if [[ "$RUNNER_OS" == Windows ]]; then
             cd /o
-            OPENNOW_CMAKE_ARGS+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+            OPENNOW_CMAKE_ARGS+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING=OFF)
           fi
           if [[ -n "${{ matrix.rust-target }}" ]]; then
             OPENNOW_CMAKE_ARGS+=("-DOPENNOW_RUST_TARGET=${{ matrix.rust-target }}")

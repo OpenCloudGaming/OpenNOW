@@ -318,10 +318,19 @@ class CIWorkflowTest(unittest.TestCase):
                         continue
                     self.assertIn(runner, hosted)
 
+    def test_windows_packages_do_not_build_tests(self):
+        for name in ("qt-build.yml", "qt-release-candidate.yml"):
+            with self.subTest(workflow=name):
+                configures = [line for line in (WORKFLOWS / name).read_text().splitlines()
+                              if "-DCMAKE_C_COMPILER=cl" in line]
+                self.assertEqual(len(configures), 1)
+                self.assertIn("-DBUILD_TESTING=OFF", configures[0])
+
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
-        # The opt-in Qt SDK qualifications set their own version.
-        sources = [path.read_text() for path in (ROOT / ".github").rglob("*.yml") if "qualification" not in path.name]
+        # The opt-in macOS and Windows Qt SDK qualifications set their own version.
+        own_version = {"qt-sdk-macos-qualification.yml", "qt-sdk-windows-qualification.yml"}
+        sources = [path.read_text() for path in (ROOT / ".github").rglob("*.yml") if path.name not in own_version]
         versions = [version for source in sources for version in re.findall(r"dtolnay/rust-toolchain@(\S+)", source)]
         for source in sources:
             self.assertNotRegex(source, r"rustup (toolchain|default|update)|RUSTUP_TOOLCHAIN|\n\s+toolchain:")
