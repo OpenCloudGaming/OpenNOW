@@ -45,7 +45,7 @@ Push only the tag you mean to release, never `git push --tags`. Upstream's tags 
    existing tag (`gh release create --verify-tag`), checks the tag again, and publishes the
    release as the latest one.
 
-macOS is built on [the fork owner's Mac](mac-runner.md), everything else on GitHub-hosted runners; see
+macOS is built in [a virtual Mac on the fork owner's Mac](mac-runner.md), everything else on GitHub-hosted runners; see
 [`ci.md`](ci.md).
 
 ## Environments and secrets

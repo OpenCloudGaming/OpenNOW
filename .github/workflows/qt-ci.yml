@@ -142,16 +142,16 @@ jobs:
           update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
           test: ${{ github.event_name == 'push' && 'build' || 'true' }}
 
-  # GitHub rarely has a free Mac, so this runs on the fork owner's. The Mac itself also refuses pull
-  # requests from other repositories; see docs/mac-runner.md. It keeps what it compiles on its own
-  # disk, apart from what releases use, so main has nothing to prepare for it.
+  # GitHub rarely has a free Mac, so this runs in a virtual Mac on the fork owner's. It is deleted after
+  # the job and refuses pull requests from other repositories; see docs/mac-runner.md. What the job
+  # compiles stays on a disk that releases do not use, so main has nothing to prepare for it.
   checks-macos:
     name: macos-arm64
     needs: changes
     if: >-
       github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: opennow-mac
+    runs-on: opennow-mac-checks
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always

@@ -247,7 +247,7 @@ jobs:
             build/release-artifacts/SHA256SUMS
           if-no-files-found: error
 
-  # Built on the fork's own Mac; see docs/mac-runner.md.
+  # Built in a virtual Mac on the fork owner's Mac; see docs/mac-runner.md.
   macos:
     name: macos-${{ matrix.arch }}
     needs: preflight

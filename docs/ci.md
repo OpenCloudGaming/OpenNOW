@@ -2,7 +2,7 @@
 
 This fork's CI runs in GitHub Actions on [volturine/OpenNOW](https://github.com/volturine/OpenNOW)
 on standard GitHub-hosted runners, which are free for public repositories, except for the macOS checks and the
-macOS and iOS packages, which use [the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
+macOS and iOS packages, which use [virtual Macs on the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
 
 ## Triggers
 
@@ -31,7 +31,7 @@ exactly what was tested, and neither `main` nor a release tests it again. When `
 so upstream merges need a pull request too.
 
 A push to `main` compiles the Windows and Linux code without running tests, because pull requests and
-releases can read only the caches that `main` saved. The Mac keeps its own on its disk.
+releases can read only the caches that `main` saved. The Mac jobs keep their own on the Mac.
 
 ## Runners
 
@@ -41,7 +41,8 @@ releases can read only the caches that `main` saved. The Mac keeps its own on it
 | Linux ARM64 packages | `ubuntu-24.04-arm` |
 | Windows x64 checks and packages | `windows-2022` |
 | Unsigned macOS test packages | `macos-15` |
-| macOS checks, release macOS packages, iOS TestFlight builds | `opennow-mac`, [the fork owner's Mac](mac-runner.md) |
+| Release macOS packages, iOS TestFlight builds | `opennow-mac`, a new [virtual Mac](mac-runner.md) per job |
+| macOS checks | `opennow-mac-checks`, a new [virtual Mac](mac-runner.md) per job |
 | Update-signing jobs | `ubuntu-24.04`, separate job, no workspace cache |
 
 Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3. Windows
@@ -87,8 +88,8 @@ packaging, smoke, and signing steps are unchanged.
   release, host and target architecture, compiler/CMake identity, macOS deployment target,
   and recipe hash. There is deliberately no partial-key restore for this prebuilt dependency.
 
-The self-hosted Mac uses none of these caches for releases. It keeps the Qt SDK, SDL3, Rust, and the
-Cargo targets of earlier releases on its own disk; see [`mac-runner.md`](mac-runner.md).
+The virtual Macs use none of these caches. They keep the Qt SDK, SDL3, Rust, and the Cargo targets on two disks,
+one for releases and one for pull requests; see [`mac-runner.md`](mac-runner.md).
 
 Manual package jobs and Linux and Windows release builds share one cache namespace per platform;
 `opennow-qt/tests/test_ci_workflow.py` pins that alignment. A release runs on a tag and can read only
