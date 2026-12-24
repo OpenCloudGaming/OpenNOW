@@ -69,6 +69,7 @@ public:
     explicit GenericHidInput(std::shared_ptr<GenericHidBackend> backend = {}, QObject *parent = nullptr);
     ~GenericHidInput() override;
     static bool allowed(quint16 vendor, quint16 product);
+    static bool windowsPathsContain(const QString &paths, quint16 vendor, quint16 product);
     static QVariantList supportedDevices();
     static QVariantMap deviceMetadata(quint16 vendor, quint16 product);
     static QByteArray groupKey(const GenericHidBackend::Device &device);
