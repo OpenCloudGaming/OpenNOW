@@ -18,6 +18,7 @@ QtObject {
         applicationActive: Qt.application.state === Qt.ApplicationActive
         streaming: root.activeSession !== null && root.streamerStatus === "streaming"
         nativeRuntimeReady: root.nativeRuntimeReady
+        streamMuted: root.streamAudioMuted
         onAudioMuteRequested: muted => root.sendNativeCommand("setAudioMuted", {muted: muted})
         onReminderRequested: root.backgroundStreamReminderRequested()
     }
@@ -406,6 +407,22 @@ QtObject {
     property string pinMessage: ""
     property var activeSession: null
     property var sessionStreamBitrate: null
+    // An in-stream quality change that has not shown video yet: {sessionId, maxBitrateMbps, codec,
+    // previousVideo, prepared}. Saved once the first frame arrives, dropped if the stream fails.
+    property var streamQualityChange: null
+    // Size and frame rate the next recovery claim asks for: {sessionId, width, height, fps}.
+    property var streamVideoRequest: null
+    // The size and frame rate the session started with; the server never goes above them.
+    property var streamVideoCeiling: null
+    property bool streamAudioMuted: false
+    readonly property bool streamLeaveAvailable: Boolean(activeSession) && Boolean(streamer)
+        && streamer.status === "streaming" && !sessionRecoveryPending
+    readonly property bool streamQualityAvailable: streamLeaveAvailable && streamQualityChange === null
+        && String(activeSession.transportMode || "nvst") !== "webrtc"
+    property string sentMouseTuning: "1|1"
+    readonly property string mouseTuning: Number(settings.mouseSensitivity || 1) + "|" + Number(settings.mouseAcceleration || 1)
+    onMouseTuningChanged: syncMouseTuning()
+    onNativeRuntimeReadyChanged: syncMouseTuning()
     property var streamIdleWarning: null
     property string colorFormatSessionId: ""
     property string pendingRequestedColorQuality: ""
@@ -433,6 +450,17 @@ QtObject {
             streamIdleWarning = null
         if (sessionStreamBitrate && sessionStreamBitrate.sessionId !== sessionId)
             sessionStreamBitrate = null
+        if (streamQualityChange && streamQualityChange.sessionId !== sessionId)
+            streamQualityChange = null
+        if (streamVideoRequest && streamVideoRequest.sessionId !== sessionId)
+            streamVideoRequest = null
+        // Leaving clears the session; rejoining it later must not take a lowered size as its start.
+        if (sessionId !== "" && (!streamVideoCeiling || streamVideoCeiling.sessionId !== sessionId)) {
+            const video = acceptedStreamVideo()
+            streamVideoCeiling = video ? Object.assign({sessionId: sessionId}, video) : null
+        }
+        if (sessionId === "")
+            streamAudioMuted = false
         if (sessionId !== mediaRecordingTargetSessionId)
             cancelRecordingTarget()
         if (streamRecordingAttempt && sessionId !== streamRecordingAttempt.sessionId) {
@@ -640,10 +668,17 @@ QtObject {
             })
             root.selectedLaunchDecision = result.decision || ({status:"metadata_unconfirmed", message:""})
             if (root.selectedLaunchDecision.status !== "ready") {
-                root.streamState = "error"
                 root.streamMessage = root.selectedLaunchDecision.message || qsTr("Availability could not be confirmed. Refresh and try again.")
                 root.lastError = root.streamMessage
                 root.pendingLaunchParams = null
+                if (stage === "stop" && root.conflictSession && String(root.conflictSession.sessionId) === seatId) {
+                    if (storeOriginated)
+                        root.invalidateStoreLaunch()
+                    root.streamState = "conflict"
+                    AppController.showOverlay("session-conflict")
+                    return
+                }
+                root.streamState = "error"
                 if (storeOriginated)
                     root.failStoreLaunch(root.selectedLaunchDecision)
                 else
@@ -831,6 +866,8 @@ QtObject {
     property string updaterInstallRequestId: ""
     property string socialCapabilitiesRequestId: ""
     property string discordRequestId: ""
+    property bool discordActivityRequested: false
+    readonly property bool discordActivityWanted: Boolean(settings.discordRichPresence && activeSession)
     property double streamStartedAtMs: 0
     property double launchRequestedAtMs: 0
     property string feedbackRequestId: ""
@@ -2448,8 +2485,12 @@ QtObject {
     function syncDiscordPresence() {
         if (!ready || discordRequestId !== "")
             return
-        if (!Boolean(settings.discordRichPresence) || !activeSession) {
+        if (!discordActivityWanted) {
+            if (!discordActivityRequested)
+                return
             discordRequestId = CoreClient.request("discord.activity.clear", {}, 5000)
+            if (discordRequestId !== "")
+                discordActivityRequested = false
             return
         }
         const status = Number(activeSession.status || 0)
@@ -2463,6 +2504,19 @@ QtObject {
             queuePosition: Number(activeSession.queuePosition || 0),
             startTimestampMs: streamStartedAtMs
         }, 5000)
+        if (discordRequestId !== "")
+            discordActivityRequested = true
+    }
+
+    function finishDiscordRequest(failed) {
+        const requested = discordActivityRequested
+        discordRequestId = ""
+        // A failed clear may have left the previous activity set. Retry on the
+        // next state sync, or immediately send a changed intent.
+        if (failed && !requested)
+            discordActivityRequested = true
+        if (requested !== discordActivityWanted)
+            syncDiscordPresence()
     }
 
     function abandonSessionAdReports(sessionId) {
@@ -2636,7 +2690,11 @@ QtObject {
             return
         }
         const prepareParams = {session: activeSession, runtimeCapabilities: nativeRuntimeCapabilities}
-        if (sessionStreamBitrate && sessionStreamBitrate.sessionId === String(activeSession.sessionId)
+        if (streamQualityChange) {
+            prepareParams.sessionMaxBitrateMbps = streamQualityChange.maxBitrateMbps
+            prepareParams.sessionCodec = streamQualityChange.codec
+            streamQualityChange = Object.assign({}, streamQualityChange, {prepared: true})
+        } else if (sessionStreamBitrate && sessionStreamBitrate.sessionId === String(activeSession.sessionId)
                 && streamBitrateIsSessionOnly())
             prepareParams.sessionMaxBitrateMbps = sessionStreamBitrate.maxBitrateMbps
         streamerPrepareRequestId = CoreClient.request("streamer.prepare", prepareParams, 15000)
@@ -2722,6 +2780,8 @@ QtObject {
             ? qsTr("Native media startup failed") : qsTr("The native media runtime stopped unexpectedly"))
         if (!activeSession)
             return
+        if (streamQualityChange && streamQualityChange.prepared)
+            rejectStreamQuality()
         if (streamer.errorCode === "missing-video-peer"
                 || streamer.errorCode === "nvst-legacy-transport-unsupported"
                 || streamer.errorCode === "streamer_presentation_unsupported") {
@@ -2755,6 +2815,8 @@ QtObject {
             return
         }
         if (sessionReconnectAttempts >= maximumSessionReconnectAttempts) {
+            if (streamQualityChange)
+                rejectStreamQuality()
             streamerRecoveryExhausted = true
             streamerRestartTimer.stop()
             streamState = "error"
@@ -2791,6 +2853,8 @@ QtObject {
         if (!activeSession || streamStopRequestId !== ""
                 || sessionStopIntentId === String(activeSession.sessionId)) return
         if (sessionReconnectAttempts >= maximumSessionReconnectAttempts) {
+            if (streamQualityChange)
+                rejectStreamQuality()
             streamerRecoveryExhausted = true
             streamerRestartTimer.stop()
             streamState = "error"
@@ -2844,6 +2908,9 @@ QtObject {
         // A core that restarted lost the session's game; the claim restores it.
         if (String(activeSession.catalogAppId || "") !== "")
             params.catalogAppId = String(activeSession.catalogAppId)
+        if (streamVideoRequest)
+            params.videoRequest = {width: streamVideoRequest.width, height: streamVideoRequest.height,
+                fps: streamVideoRequest.fps}
         sessionClaimRequestId = CoreClient.request("session.claim", params, 35000)
         if (sessionClaimRequestId === "") scheduleSessionRecovery(qsTr("Waiting to resume the session…"))
     }
@@ -3495,6 +3562,8 @@ QtObject {
         if (activeSession.resumePending && (++resumePollAttempts > 60
                 || (resumePollDeadlineMs > 0 && Date.now() >= resumePollDeadlineMs))) {
             streamPollTimer.stop()
+            if (streamQualityChange)
+                rejectStreamQuality()
             scheduleSessionRecovery(qsTr("The resumed session did not become ready. Retrying…"))
             return
         }
@@ -3858,6 +3927,118 @@ QtObject {
         return ""
     }
 
+    // In-stream quality. GeForce NOW negotiates the bitrate ceiling and the codec on every
+    // connection, so both change by reconnecting to the same running game.
+    function streamCodecChoices() {
+        const profile = negotiatedStreamProfile
+        const color = String(profile.colorQuality || "")
+        const allowed = codec => color.endsWith("_444") ? codec === "h265"
+            : codec !== "h264" || (profile.enableHdr !== true && !color.startsWith("10bit"))
+        return [{label: qsTr("Auto"), value: "auto"}].concat(
+            [{label: "AV1", value: "av1"}, {label: "H.265", value: "h265"}, {label: "H.264", value: "h264"}]
+                .filter(item => allowed(item.value) && codecAvailable(item.value)))
+    }
+
+    function acceptedStreamVideo() {
+        const profile = activeSession && activeSession.negotiatedStreamProfile || ({})
+        const video = {width: Number(profile.width || 0), height: Number(profile.height || 0), fps: Number(profile.fps || 0)}
+        return video.width > 0 && video.height > 0 && video.fps > 0 ? video : null
+    }
+
+    // Sizes in the session's shape, up to the one it started with.
+    function streamResolutionChoices() {
+        const top = streamVideoCeiling
+        if (!top)
+            return []
+        const values = resolutionItems().filter(item => item.kind === "choice").map(item => String(item.value))
+            .filter(value => {
+                const size = value.split("x").map(Number)
+                return size[1] >= 720 && size[0] < top.width && size[1] < top.height
+                    && Math.abs(size[0] / size[1] - top.width / top.height) < 0.01
+            })
+        return values.concat([top.width + "x" + top.height])
+            .map(value => ({label: value.replace("x", "×"), value: value}))
+    }
+
+    function streamFpsChoices() {
+        const top = streamVideoCeiling
+        return top ? canonicalFpsValues().filter(fps => fps < top.fps).concat([top.fps])
+            .map(fps => ({label: String(fps), value: String(fps)})) : []
+    }
+
+    function applyStreamQuality(maxBitrateMbps, codec, resolution, fps) {
+        const current = acceptedStreamVideo()
+        if (!streamQualityAvailable || !current)
+            return false
+        const size = String(resolution).split("x").map(Number)
+        const video = {width: size[0], height: size[1], fps: Number(fps)}
+        const videoChanged = video.width !== current.width || video.height !== current.height || video.fps !== current.fps
+        if (Number(maxBitrateMbps) === streamBitrateMbps() && codec === String(settings.codec || "auto") && !videoChanged)
+            return false
+        const sessionId = String(activeSession.sessionId)
+        streamQualityChange = {sessionId: sessionId, maxBitrateMbps: Number(maxBitrateMbps), codec: String(codec),
+            previousVideo: videoChanged ? current : null, prepared: false}
+        streamVideoRequest = videoChanged ? Object.assign({sessionId: sessionId}, video) : null
+        sessionReconnectAttempts = 0
+        recoverStreamingSession(qsTr("Applying stream quality…"))
+        if (streamState !== "reconnecting") {
+            // No reconnect started, so the change must not wait for an unrelated one.
+            streamQualityChange = null
+            streamVideoRequest = null
+            return false
+        }
+        return true
+    }
+
+    // The new stream shows video, so the change stands. Bitrate and codec are saved like any
+    // other setting; size and frame rate belong to this session.
+    function confirmStreamQuality() {
+        const change = streamQualityChange
+        streamQualityChange = null
+        streamVideoRequest = null
+        if (!change)
+            return
+        if (change.maxBitrateMbps !== streamBitrateMbps())
+            setStreamBitrateMbps(change.maxBitrateMbps)
+        if (change.codec !== String(settings.codec || "auto"))
+            setSetting("codec", change.codec)
+    }
+
+    // The recovery that follows reconnects with the settings that worked before.
+    function rejectStreamQuality() {
+        const change = streamQualityChange
+        streamQualityChange = null
+        streamVideoRequest = change.previousVideo
+            ? Object.assign({sessionId: change.sessionId}, change.previousVideo) : null
+        const message = qsTr("The stream could not start with the new quality. Your previous settings are back.")
+        accessibilityMessage = message
+        streamCaptureAnnounced(message)
+    }
+
+    function syncMouseTuning() {
+        if (!nativeRuntimeReady || mouseTuning === sentMouseTuning)
+            return
+        if (sendNativeCommand("mouse-tuning", {
+            mouseSensitivity: Number(settings.mouseSensitivity || 1),
+            mouseAcceleration: Number(settings.mouseAcceleration || 1)
+        }, "mouse-tuning") !== "")
+            sentMouseTuning = mouseTuning
+    }
+
+    // Closes only the local connection. The game keeps running on GeForce NOW until it is
+    // rejoined, ended, or the service times it out.
+    function leaveStream() {
+        const session = activeSession
+        if (!streamLeaveAvailable)
+            return
+        reportSessionEnd(session, "")
+        AppController.showOverlay("")
+        acceptStreamingSession(null)
+        remoteSessions = [session]
+        AppController.navigateFromLastPrimary("game-detail")
+        accessibilityMessage = qsTr("You left the stream. Your game is still running.")
+    }
+
     function updateShortcuts(bindings) {
         return settingsOwner.updateShortcuts(bindings)
     }
@@ -4162,6 +4343,8 @@ QtObject {
             sessionReconnectAttempts = 0
             streamerRecoveryExhausted = false
             streamerRestartTimer.stop()
+            if (!streamQualityChange || streamQualityChange.prepared)
+                confirmStreamQuality()
             if (streamer && (streamer.firstFrameLatencyMs === undefined
                     || streamer.firstFrameLatencyMs === null)) {
                 fields.firstFrameLatencyMs = Math.max(0,
@@ -4330,6 +4513,8 @@ QtObject {
                 root.flushSessionAdReports()
             }
             else {
+                root.discordRequestId = ""
+                root.discordActivityRequested = false
                 root.invalidateStoreLaunch()
                 if (CoreClient.state === "failed") {
                     root.lastError = CoreClient.lastError
@@ -4634,7 +4819,7 @@ QtObject {
                 root.socialCapabilitiesRequestId = ""
                 root.socialCapabilities = result
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(false)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "sent"
@@ -4929,7 +5114,7 @@ QtObject {
                     reason: qsTr("Provider social capabilities could not be checked.")
                 })
             } else if (requestId === root.discordRequestId) {
-                root.discordRequestId = ""
+                root.finishDiscordRequest(true)
             } else if (requestId === root.feedbackRequestId) {
                 root.feedbackRequestId = ""
                 root.reportingState = "error"
@@ -4963,8 +5148,12 @@ QtObject {
                 if (recovering) {
                     if (code === "session_not_found")
                         root.finishRemoteSession({source: "cloudmatch-http", httpStatus: 404, resumable: false})
-                    else
+                    else {
+                        // The server may have refused the size itself; never keep asking for it.
+                        if (root.streamQualityChange && root.streamQualityChange.previousVideo)
+                            root.rejectStreamQuality()
                         root.scheduleSessionRecovery(message)
+                    }
                 } else
                     root.showConflictClaimFailure(code)
             } else if (requestId === root.streamCreateRequestId) {

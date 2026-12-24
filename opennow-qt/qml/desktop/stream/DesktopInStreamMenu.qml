@@ -21,8 +21,17 @@ FocusScope {
     signal fullscreenRequested()
     signal endSessionRequested()
     signal statsRequested()
+    signal leaveRequested()
 
     property string page: "main"
+    // Pages the drawer slides to, each opened from its own row.
+    readonly property var pageRows: ({controllers: controllersRow, quality: qualityRow, picture: pictureRow,
+        mouse: mouseRow, stats: statsRow})
+    // The overlay previews its settings beside the drawer.
+    readonly property bool statsPreview: opened && page === "stats"
+    readonly property real drawerEdge: drawerMargin + drawerWidth
+    // The page still sliding out after Back.
+    property string slidePage: "controllers"
     property string pendingAction: ""
     property bool closing: false
     property double nowMs: Date.now()
@@ -98,8 +107,12 @@ FocusScope {
             fullscreenRequested()
             return
         }
-        if (action === "controllers") {
-            openPage("controllers")
+        if (action === "sound") {
+            ShellStore.streamAudioMuted = !ShellStore.streamAudioMuted
+            return
+        }
+        if (pageRows[action]) {
+            openPage(action)
             return
         }
         pendingAction = action
@@ -114,12 +127,19 @@ FocusScope {
         else if (action === "invite") inviteRequested()
         else if (action === "console") consoleModeRequested(!root.modeOn)
         else if (action === "end") endSessionRequested()
-        else if (action === "stats") statsRequested()
+        else if (action === "statsOverlay") statsRequested()
+        else if (action === "leave") leaveRequested()
     }
     function openPage(name) {
+        const previous = page
         page = name
+        if (name === "main") {
+            pageRows[previous].forceActiveFocus()
+            return
+        }
+        slidePage = name
         if (name === "controllers") controllersPage.focusFirst()
-        else controllersRow.forceActiveFocus()
+        else settingsPage.open(name)
     }
     function clockText() {
         if (ShellStore.streamStartedAtMs <= 0)
@@ -133,13 +153,8 @@ FocusScope {
     }
 
     readonly property var mainItems: [backButton, microphoneTile, antiAfkTile, statsTile, fullscreenTile,
-        frameGenerationTile, controllersRow, inviteRow, consoleRow, pointerLockRow, endRow]
-    // Index tables for the quick-toggle grid (2 columns, the fifth tile alone in its row):
-    // [up, down, left, right]; -1 keeps focus.
-    readonly property var gridMoves: [
-        [-1, 1, -1, -1], [0, 3, -1, 2], [0, 4, 1, -1], [1, 5, -1, 4], [2, 5, 3, -1],
-        [3, 6, -1, -1], [5, 7, -1, -1], [6, 8, -1, -1], [7, 9, -1, -1], [8, 10, -1, -1], [9, -1, -1, -1]
-    ]
+        soundTile, frameGenerationTile, qualityRow, pictureRow, mouseRow, controllersRow, statsRow, inviteRow,
+        consoleRow, pointerLockRow, leaveRow, endRow]
     function usable(item) { return item && item.visible && item.enabled }
     function focusMain(index) {
         const item = mainItems[index]
@@ -159,14 +174,28 @@ FocusScope {
         }
         return from
     }
+    // Up, down, left, right by position, so hidden and disabled controls never leave a dead end.
     function moveMain(direction) {
-        const from = Math.max(0, mainItems.findIndex(item => item.activeFocus))
-        let index = gridMoves[from][direction]
-        while (index >= 0 && !usable(mainItems[index])) {
-            const sibling = gridMoves[index][3] >= 0 ? gridMoves[index][3] : gridMoves[index][2]
-            index = direction < 2 && sibling >= 0 && usable(mainItems[sibling]) ? sibling : gridMoves[index][direction]
-        }
-        if (index >= 0) focusMain(index)
+        const center = item => item.mapToItem(mainColumn, item.width / 2, item.height / 2)
+        const from = mainItems.find(item => item.activeFocus) || backButton
+        const origin = center(from)
+        const vertical = direction < 2
+        const sign = direction % 2 ? 1 : -1
+        let best = -1
+        let bestScore = Infinity
+        mainItems.forEach((item, index) => {
+            if (item === from || !usable(item)) return
+            const point = center(item)
+            const along = sign * (vertical ? point.y - origin.y : point.x - origin.x)
+            const across = Math.abs(vertical ? point.x - origin.x : point.y - origin.y)
+            if (along < 4 || (!vertical && across > 4)) return
+            const score = along * 1000 + across
+            if (score < bestScore) {
+                best = index
+                bestScore = score
+            }
+        })
+        if (best >= 0) focusMain(best)
     }
 
     component QuickTile: DesktopStreamDrawerButton {
@@ -218,78 +247,6 @@ FocusScope {
         }
     }
 
-    component MenuRow: DesktopStreamDrawerButton {
-        id: row
-        property string title: ""
-        property string subtitle: ""
-        property string detail: ""
-        property color detailColor: DesktopTokens.textFaint
-        property string glyph: ""
-        property bool danger: false
-        property bool drillIn: false
-        property string shortcutText: ""
-        width: parent ? parent.width : 0
-        height: subtitle !== "" ? 58 : 50
-        text: title
-        fill: danger ? "#14FF8A80" : "#0FFFFFFF"
-        hoverFill: danger ? "#29FF8A80" : "#1FFFFFFF"
-        edge: danger ? "#40FF8A80" : "#17FFFFFF"
-        Rectangle {
-            x: 12; anchors.verticalCenter: parent.verticalCenter
-            width: 30; height: 30; radius: 8
-            color: row.danger ? "#1FFF8A80" : "#12FFFFFF"
-            DesktopGlyph { anchors.centerIn: parent; width: 16; height: 16; icon: row.glyph }
-        }
-        Column {
-            x: 54; anchors.verticalCenter: parent.verticalCenter
-            width: parent.width - x - trailing.width - 26
-            spacing: 2
-            Text {
-                width: parent.width
-                text: row.title
-                color: row.danger ? (Theme.lightMode ? "#9F1239" : "#FFB4AE") : DesktopTokens.textHigh
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 13; font.weight: Font.Bold
-                elide: Text.ElideRight
-            }
-            Text {
-                width: parent.width
-                visible: row.subtitle !== ""
-                text: row.subtitle
-                color: DesktopTokens.textMuted
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 11; font.weight: Font.DemiBold
-                elide: Text.ElideRight
-            }
-        }
-        Row {
-            id: trailing
-            anchors.right: parent.right; anchors.rightMargin: 14
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 8
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                visible: row.detail !== ""
-                text: row.detail
-                color: row.detailColor
-                font.family: DesktopTokens.monoFont; font.pixelSize: 9
-                font.weight: Font.Bold; font.letterSpacing: 0.8
-            }
-            KeyboardGlyph {
-                anchors.verticalCenter: parent.verticalCenter
-                visible: row.shortcutText !== ""
-                shortcut: row.shortcutText
-                keySize: 18
-                ink: DesktopTokens.textMuted
-            }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                visible: row.drillIn
-                text: "›"
-                color: DesktopTokens.textMuted
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 20; font.weight: Font.Bold
-            }
-        }
-    }
-
     MotionProgress {
         id: reveal
         objectName: "streamMenuMotion"
@@ -302,7 +259,7 @@ FocusScope {
     }
     MotionProgress {
         id: pageMotion
-        shown: root.page === "controllers"
+        shown: root.page !== "main"
         enterDuration: 220
         exitDuration: 180
     }
@@ -572,12 +529,10 @@ FocusScope {
                         }
                     }
 
-                    Grid {
+                    Flow {
                         id: quickGrid
                         width: parent.width
-                        columns: 2
-                        columnSpacing: 12
-                        rowSpacing: 12
+                        spacing: 12
                         QuickTile {
                             id: microphoneTile
                             objectName: "streamMicrophoneControl"
@@ -611,7 +566,7 @@ FocusScope {
                             stateText: qsTr("Opens over the game")
                             description: qsTr("See frame rate, latency and bitrate without leaving the game.")
                             shortcutText: root.shortcut("shortcutToggleStats", "Ctrl+N")
-                            onActivated: root.runAction("stats")
+                            onActivated: root.runAction("statsOverlay")
                         }
                         QuickTile {
                             id: fullscreenTile
@@ -625,6 +580,18 @@ FocusScope {
                             onActivated: root.runAction("fullscreen")
                         }
                         QuickTile {
+                            id: soundTile
+                            objectName: "streamSoundControl"
+                            width: frameGenerationTile.visible ? (parent.width - 12) / 2 : parent.width
+                            height: frameGenerationTile.visible ? 116 : 92
+                            checked: !ShellStore.streamAudioMuted
+                            glyph: ShellStore.streamAudioMuted ? "desktop-volume-off.svg" : "desktop-volume.svg"
+                            title: qsTr("Game sound")
+                            text: ShellStore.streamAudioMuted ? qsTr("Turn game sound on") : qsTr("Mute game sound")
+                            stateText: ShellStore.streamAudioMuted ? qsTr("Muted") : qsTr("On")
+                            onActivated: root.runAction("sound")
+                        }
+                        QuickTile {
                             id: frameGenerationTile
                             objectName: "streamFrameGenerationControl"
                             visible: ShellStore.frameGenerationQuickVisible()
@@ -634,12 +601,39 @@ FocusScope {
                             title: qsTr("Frame generation")
                             text: ShellStore.frameGenerationMode() !== "off" ? qsTr("Turn frame generation off") : qsTr("Turn frame generation on")
                             stateText: ShellStore.frameGenerationQuickText()
-                            description: qsTr("Applies to the running stream at once. Levels, target rate and the capability test live in Settings › Stream.")
+                            description: qsTr("Applies to the running stream at once. Levels, target rate and the capability test live in Settings › Stream › Advanced.")
                             onActivated: root.runAction("frameGeneration")
                         }
                     }
 
-                    MenuRow {
+                    DesktopStreamMenuRow {
+                        id: qualityRow
+                        objectName: "streamQualityRow"
+                        glyph: "desktop-sliders.svg"
+                        title: qsTr("Stream quality")
+                        subtitle: qsTr("%1 · up to %2 Mbps").arg(root.codecText).arg(ShellStore.streamBitrateMbps() || 75)
+                        drillIn: true
+                        onClicked: root.runAction("quality")
+                    }
+                    DesktopStreamMenuRow {
+                        id: pictureRow
+                        objectName: "streamPictureRow"
+                        glyph: "desktop-image.svg"
+                        title: qsTr("Picture")
+                        subtitle: qsTr("Stretch, upscaling and clarity")
+                        drillIn: true
+                        onClicked: root.runAction("picture")
+                    }
+                    DesktopStreamMenuRow {
+                        id: mouseRow
+                        objectName: "streamMouseRow"
+                        glyph: "desktop-mouse.svg"
+                        title: qsTr("Mouse and keyboard")
+                        subtitle: qsTr("Sensitivity %1%").arg(Math.round(Number(ShellStore.settings.mouseSensitivity || 1) * 100))
+                        drillIn: true
+                        onClicked: root.runAction("mouse")
+                    }
+                    DesktopStreamMenuRow {
                         id: controllersRow
                         objectName: "streamControllersRow"
                         glyph: "desktop-gamepad.svg"
@@ -657,16 +651,24 @@ FocusScope {
                         drillIn: true
                         onClicked: root.runAction("controllers")
                     }
-                    MenuRow {
+                    DesktopStreamMenuRow {
+                        id: statsRow
+                        objectName: "streamStatsRow"
+                        glyph: "desktop-activity.svg"
+                        title: qsTr("Statistics")
+                        subtitle: qsTr("Position, size and what to show")
+                        drillIn: true
+                        onClicked: root.runAction("stats")
+                    }
+                    DesktopStreamMenuRow {
                         id: inviteRow
                         objectName: "streamInviteRow"
-                        enabled: root.invitesAvailable
+                        visible: root.invitesAvailable
                         glyph: "desktop-user-plus.svg"
                         title: qsTr("Invite a friend")
-                        detail: root.invitesAvailable ? "" : qsTr("UNAVAILABLE")
                         onClicked: root.runAction("invite")
                     }
-                    MenuRow {
+                    DesktopStreamMenuRow {
                         id: consoleRow
                         objectName: "streamConsoleModeRow"
                         glyph: "desktop-gamepad.svg"
@@ -674,7 +676,7 @@ FocusScope {
                         detail: root.modePending ? qsTr("SWITCHING…") : root.modeOn ? qsTr("DESKTOP READY") : qsTr("GAMEPAD READY")
                         onClicked: root.runAction("console")
                     }
-                    MenuRow {
+                    DesktopStreamMenuRow {
                         id: pointerLockRow
                         objectName: "streamPointerLockRow"
                         visible: Qt.platform.os === "osx"
@@ -687,7 +689,16 @@ FocusScope {
                         onClicked: ShellStore.pointerLockToggleRequested()
                     }
                     Item { width: 1; height: 4 }
-                    MenuRow {
+                    DesktopStreamMenuRow {
+                        id: leaveRow
+                        objectName: "streamLeaveRow"
+                        enabled: ShellStore.streamLeaveAvailable
+                        glyph: "desktop-collapse.svg"
+                        title: qsTr("Leave stream")
+                        subtitle: qsTr("The game keeps running. Rejoin from the top bar.")
+                        onClicked: root.runAction("leave")
+                    }
+                    DesktopStreamMenuRow {
                         id: endRow
                         objectName: "streamEndSessionRow"
                         danger: true
@@ -742,8 +753,22 @@ FocusScope {
             x: (1 - pageMotion.progress) * drawer.width
             width: drawer.width
             height: drawer.height
-            visible: pageMotion.progress > 0
+            visible: pageMotion.progress > 0 && root.slidePage === "controllers"
             active: root.opened && root.page === "controllers"
+            enabled: active
+            focus: active
+            controllerHints: root.controllerHints
+            onBackRequested: root.openPage("main")
+            onResumeRequested: root.runAction("resume")
+        }
+
+        DesktopStreamSettingsPage {
+            id: settingsPage
+            x: controllersPage.x
+            width: drawer.width
+            height: drawer.height
+            visible: pageMotion.progress > 0 && root.slidePage !== "controllers"
+            active: root.opened && root.page !== "main" && root.page !== "controllers"
             enabled: active
             focus: active
             controllerHints: root.controllerHints

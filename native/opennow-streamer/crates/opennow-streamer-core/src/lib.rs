@@ -128,7 +128,10 @@ enum State {
     Connected,
 }
 
-const ENCODED_MEDIA_QUEUE_CAPACITY: usize = 8;
+/// A repaired gap releases every frame held behind it at once: up to 52 ms of video plus the
+/// repaired frame, 9 frames at 120 fps or 15 at 240, and more while gap waits run in series.
+/// A frame that does not fit is dropped and costs a keyframe.
+const ENCODED_MEDIA_QUEUE_CAPACITY: usize = 32;
 const NVST_RECOVERY_ATTEMPT_LIMIT: usize = 1;
 const NATIVE_INPUT_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const MAX_STREAM_FPS: u32 = 360;
@@ -503,6 +506,7 @@ impl Engine {
             "hello" => self.hello(&command),
             "audioDevices" => self.audio_devices(&command),
             "setAudioMuted" => self.set_audio_muted(command),
+            "mouse-tuning" => Self::set_mouse_tuning(command),
             "nvst-bind" => self.nvst_bind(command),
             "nvst-unbind" => self.nvst_unbind(command),
             "nvst-send" => self.nvst_send(command),
@@ -1353,6 +1357,21 @@ impl Engine {
             )
         })?;
         runtime.set_audio_muted(muted);
+        Ok(vec![response(command.id, "ok")])
+    }
+
+    /// Applies at once and stays for later sessions in this process.
+    fn set_mouse_tuning(command: Command) -> Result<Vec<Value>, Value> {
+        let (Some(sensitivity), Some(acceleration)) =
+            (command.mouse_sensitivity, command.mouse_acceleration)
+        else {
+            return Err(error(
+                Some(&command.id),
+                "missing-mouse-tuning",
+                "Mouse tuning requires sensitivity and acceleration",
+            ));
+        };
+        *mouse_tuner() = MouseTuner::new(InputTuning::new(sensitivity, acceleration));
         Ok(vec![response(command.id, "ok")])
     }
 
@@ -3111,7 +3130,7 @@ fn captured_input_packet(input: CapturedInput, timestamp_us: u64) -> Vec<u8> {
             packet
         }
         CapturedInput::MouseMove { delta_x, delta_y } => {
-            let (delta_x, delta_y) = tune_relative_mouse(delta_x, delta_y, input_tuning());
+            let (delta_x, delta_y) = mouse_tuner().apply(delta_x, delta_y);
             let mut packet = Vec::with_capacity(22);
             packet.extend_from_slice(&7_u32.to_le_bytes());
             packet.extend_from_slice(&delta_x.to_be_bytes());
@@ -3192,46 +3211,88 @@ fn captured_input_packet(input: CapturedInput, timestamp_us: u64) -> Vec<u8> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InputTuning {
     sensitivity: f64,
     acceleration_percent: f64,
 }
 
-fn input_tuning() -> InputTuning {
-    static TUNING: OnceLock<InputTuning> = OnceLock::new();
-    *TUNING.get_or_init(|| InputTuning {
-        sensitivity: std::env::var("OPENNOW_MOUSE_SENSITIVITY")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.1, 3.0),
-        acceleration_percent: std::env::var("OPENNOW_MOUSE_ACCELERATION")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(1.0, 150.0),
-    })
+impl InputTuning {
+    fn new(sensitivity: f64, acceleration_percent: f64) -> Self {
+        Self {
+            sensitivity: sensitivity.clamp(0.1, 3.0),
+            acceleration_percent: acceleration_percent.clamp(1.0, 150.0),
+        }
+    }
+
+    fn from_environment() -> Self {
+        let number = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(1.0)
+        };
+        Self::new(
+            number("OPENNOW_MOUSE_SENSITIVITY"),
+            number("OPENNOW_MOUSE_ACCELERATION"),
+        )
+    }
 }
 
-fn tune_relative_mouse(delta_x: i16, delta_y: i16, tuning: InputTuning) -> (i16, i16) {
-    let mut x = f64::from(delta_x) * tuning.sensitivity;
-    let mut y = f64::from(delta_y) * tuning.sensitivity;
-    if tuning.acceleration_percent > 1.0 {
-        let speed = x.hypot(y);
-        let strength = (tuning.acceleration_percent - 1.0) / 149.0;
-        // Match the legacy client curve: preserve low-speed precision and cap
-        // the maximum turn boost at 60% for the 150% setting.
-        let factor = 1.0 + (0.6 * strength).min(speed / 50.0 * strength);
-        x *= factor;
-        y *= factor;
+/// Scales relative mouse motion and carries the fraction a whole-pixel packet cannot hold, so
+/// slow movement keeps its speed at any sensitivity.
+#[derive(Debug)]
+struct MouseTuner {
+    tuning: InputTuning,
+    remainder: (f64, f64),
+}
+
+impl MouseTuner {
+    fn new(tuning: InputTuning) -> Self {
+        Self {
+            tuning,
+            remainder: (0.0, 0.0),
+        }
     }
-    let clamp = |value: f64| {
-        value
-            .round()
-            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
-    };
-    (clamp(x), clamp(y))
+
+    fn apply(&mut self, delta_x: i16, delta_y: i16) -> (i16, i16) {
+        let tuning = self.tuning;
+        if tuning.sensitivity == 1.0 && tuning.acceleration_percent <= 1.0 {
+            return (delta_x, delta_y);
+        }
+        let mut x = f64::from(delta_x) * tuning.sensitivity;
+        let mut y = f64::from(delta_y) * tuning.sensitivity;
+        if tuning.acceleration_percent > 1.0 {
+            let speed = x.hypot(y);
+            let strength = (tuning.acceleration_percent - 1.0) / 149.0;
+            // Match the legacy client curve: preserve low-speed precision and cap
+            // the maximum turn boost at 60% for the 150% setting.
+            let factor = 1.0 + (0.6 * strength).min(speed / 50.0 * strength);
+            x *= factor;
+            y *= factor;
+        }
+        let whole = |value: f64, remainder: &mut f64| {
+            let value = value + *remainder;
+            let sent = value
+                .trunc()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX));
+            *remainder = (value - sent).clamp(-1.0, 1.0);
+            sent as i16
+        };
+        (
+            whole(x, &mut self.remainder.0),
+            whole(y, &mut self.remainder.1),
+        )
+    }
+}
+
+fn mouse_tuner() -> MutexGuard<'static, MouseTuner> {
+    static TUNER: OnceLock<Mutex<MouseTuner>> = OnceLock::new();
+    TUNER
+        .get_or_init(|| Mutex::new(MouseTuner::new(InputTuning::from_environment())))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn media_stream_config(context: &SessionContext) -> MediaStreamConfig {
@@ -5260,37 +5321,64 @@ mod tests {
 
     #[test]
     fn relative_mouse_tuning_matches_sensitivity_and_bounded_acceleration() {
+        let tune = |sensitivity, acceleration, x, y| {
+            MouseTuner::new(InputTuning::new(sensitivity, acceleration)).apply(x, y)
+        };
+        assert_eq!(tune(1.0, 1.0, 20, -10), (20, -10));
+        assert_eq!(tune(0.5, 1.0, 20, -10), (10, -5));
+        assert_eq!(tune(1.0, 150.0, 100, 0), (160, 0));
+        assert_eq!(tune(3.0, 150.0, i16::MAX, i16::MIN), (i16::MAX, i16::MIN));
+    }
+
+    #[test]
+    fn slow_mouse_motion_keeps_its_speed_at_fractional_sensitivity() {
+        for (sensitivity, expected) in [(0.3, 30), (0.5, 50), (1.5, 150)] {
+            let mut tuner = MouseTuner::new(InputTuning::new(sensitivity, 1.0));
+            let (mut x, mut y) = (0_i32, 0_i32);
+            for _ in 0..100 {
+                let (dx, dy) = tuner.apply(1, -1);
+                x += i32::from(dx);
+                y += i32::from(dy);
+            }
+            assert!((x - expected).abs() <= 1, "{sensitivity}: {x}");
+            assert!((y + expected).abs() <= 1, "{sensitivity}: {y}");
+        }
+    }
+
+    #[test]
+    fn mouse_tuning_command_applies_to_the_next_movement_without_a_session() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let mut engine = Engine::new(sender);
+        for invalid in [json!({}), json!({"mouseSensitivity": 2.0})] {
+            let mut message = json!({"type": "mouse-tuning", "id": "tune"});
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            let (responses, _) = engine.handle(command(message));
+            assert_eq!(responses[0]["code"], "missing-mouse-tuning");
+        }
+        // Out-of-range values are bounded like the saved settings.
         assert_eq!(
-            tune_relative_mouse(
-                20,
-                -10,
-                InputTuning {
-                    sensitivity: 0.5,
-                    acceleration_percent: 1.0,
-                },
-            ),
-            (10, -5)
-        );
-        let accelerated = tune_relative_mouse(
-            100,
-            0,
+            InputTuning::new(99.0, 0.0),
             InputTuning {
-                sensitivity: 1.0,
-                acceleration_percent: 150.0,
-            },
+                sensitivity: 3.0,
+                acceleration_percent: 1.0
+            }
         );
-        assert_eq!(accelerated, (160, 0));
-        assert_eq!(
-            tune_relative_mouse(
-                i16::MAX,
-                i16::MIN,
-                InputTuning {
-                    sensitivity: 3.0,
-                    acceleration_percent: 150.0,
-                },
-            ),
-            (i16::MAX, i16::MIN)
-        );
+        let delta = |engine: &mut Engine, sensitivity: f64| {
+            let (responses, keep_running) = engine.handle(command(json!({
+                "type": "mouse-tuning", "id": "tune",
+                "mouseSensitivity": sensitivity, "mouseAcceleration": 1.0
+            })));
+            assert!(keep_running);
+            assert_eq!(responses[0]["type"], "ok");
+            assert_eq!(responses[0]["id"], "tune");
+            mouse_tuner().apply(10, -20)
+        };
+        assert_eq!(delta(&mut engine, 2.0), (20, -40));
+        assert_eq!(delta(&mut engine, 1.0), (10, -20));
+        assert_eq!(lifecycle_state(&engine), State::Idle);
     }
 
     #[test]

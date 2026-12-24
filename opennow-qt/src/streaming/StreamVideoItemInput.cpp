@@ -544,7 +544,7 @@ quint16 StreamVideoItem::eventVirtualKey(const QKeyEvent *event) const
 #if defined(Q_OS_WIN)
     return windowsGameplayVirtualKey(event->key(), event->modifiers(),
                                      event->nativeScanCode(), event->nativeVirtualKey());
-#elif defined(Q_OS_LINUX)
+#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
     const auto evdevCode = PhysicalKeyMap::evdevCodeFromNativeScanCode(event->nativeScanCode());
     if (m_keyboardMap && (m_keyboardMap->locale == "sv-SE" || m_keyboardMap->locale == "de-DE")) {
         const auto physical = linuxPhysicalVirtualKey(event->nativeScanCode());
@@ -579,7 +579,7 @@ Qt::KeyboardModifiers StreamVideoItem::eventModifiers(const QKeyEvent *event) co
 {
     auto modifiers = event->modifiers();
     if (event->key() == Qt::Key_AltGr
-#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
         || (modifiers.testFlag(Qt::ControlModifier) && eventVirtualKey(event) == 0xa5)
 #endif
         || std::any_of(m_pressedKeys.cbegin(), m_pressedKeys.cend(),
@@ -800,6 +800,14 @@ void StreamVideoItem::hoverMoveEvent(QHoverEvent *event)
         event->ignore();
         return;
     }
+    // Qt Quick re-delivers the last hover position after frames while the
+    // mouse rests (frame-synchronous hover). Forwarding those repeats sends an
+    // unchanged absolute move per frame and pulls the remote pointer back to
+    // the mouse after anything else, such as a touch, has moved it.
+    if (event->position() == event->oldPosF()) {
+        event->accept();
+        return;
+    }
     // With no button held Qt does not call mouseMoveEvent for this item. Keep
     // the absolute GFN pointer current so remote hover and click hit-testing
     // use the same coordinates.
@@ -814,10 +822,9 @@ void StreamVideoItem::wheelEvent(QWheelEvent *event)
         event->ignore();
         return;
     }
-    if (!m_rawInputActive) {
+    const auto delta = event->angleDelta();
+    if (!m_rawInputActive && !delta.isNull()) {
         if (!m_relativeMouse) submitAbsoluteMouse(event->position());
-        const auto delta = event->pixelDelta().isNull() ? event->angleDelta()
-                                                        : event->pixelDelta();
         s_nativeRuntime->submitMouseWheel(
             static_cast<qint16>(std::clamp(delta.x(), -32768, 32767)),
             static_cast<qint16>(std::clamp(delta.y(), -32768, 32767)));
@@ -953,7 +960,7 @@ void StreamVideoItem::resynchronizeInput()
 void StreamVideoItem::submitAbsoluteMouse(const QPointF &position)
 {
     const auto coordinates = absoluteMouseCoordinates(
-        position, m_videoSize, QSizeF(width(), height()));
+        position, fittedVideoSize(), QSizeF(width(), height()));
     s_nativeRuntime->submitMouseAbsolute(
         static_cast<quint16>(std::min(coordinates.x(), 65535)),
         static_cast<quint16>(std::min(coordinates.y(), 65535)),
@@ -982,14 +989,14 @@ void StreamVideoItem::syncCaptureState()
             || (m_usesMacPointerCapture && m_relativeMouse && !m_macPointer->locked())))
         releaseInput();
     if (WaylandPointerCapture::isWayland()) {
-        const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+        const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
         auto region = mapRectToScene(QRectF(viewport)).toAlignedRect();
         if (window()) region.translate(window()->frameMargins().left(), window()->frameMargins().top());
         m_waylandPointer->setCapture(window(), desired && m_relativeMouse, region);
         if (m_relativeMouse) desired = desired && m_waylandPointer->locked();
     }
     if (m_usesMacPointerCapture) {
-        const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+        const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
         m_macPointer->setCapture(window(), desired && m_relativeMouse,
                                  mapRectToScene(QRectF(viewport)).toAlignedRect());
         if (m_relativeMouse) desired = desired && m_macPointer->locked();
@@ -1090,7 +1097,7 @@ void StreamVideoItem::updateCursorConfinement()
         releaseCursorConfinement();
         return;
     }
-    const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
+    const auto viewport = aspectFitRect(fittedVideoSize(), QSize(qRound(width()), qRound(height())));
     const auto first = mapToItem(content, QPointF(viewport.x(), viewport.y()));
     const auto second = mapToItem(content, QPointF(viewport.x() + viewport.width(),
                                                 viewport.y() + viewport.height()));
@@ -1168,8 +1175,9 @@ void StreamVideoItem::updateLocalCursor()
         unsetCursor();
         return;
     }
-    if (m_relativeMouse || (m_serverCursorComposited && !m_usesMacPointerCapture
-                           && m_manualRelativeMouse != false)) {
+    const bool manualAbsolute = m_usesMacPointerCapture ? !m_macPointerLockEnabled
+                                                       : m_manualRelativeMouse == false;
+    if (m_relativeMouse || (m_serverCursorComposited && !manualAbsolute)) {
         setCursor(Qt::BlankCursor);
         return;
     }
@@ -1243,7 +1251,7 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     if (reposition && metadata.normalizedPosition && m_pressedMouseButtons.isEmpty()
         && m_captureActive && !m_relativeMouse && !WaylandPointerCapture::isWayland()) {
         const auto local = mapRemoteCursorPosition(
-            *metadata.normalizedPosition, m_videoSize, QSizeF(width(), height()));
+            *metadata.normalizedPosition, fittedVideoSize(), QSizeF(width(), height()));
         QCursor::setPos(mapToGlobal(local).toPoint());
         m_lastMousePosition = local;
     }

@@ -14,7 +14,7 @@ struct QueueLiveActivityWidget: Widget {
             LockScreenQueueLiveActivityView(attributes: context.attributes, presentation: presentation)
                 .activityBackgroundTint(QueueActivityPalette(presentation: presentation).background)
                 .activitySystemActionForegroundColor(.white)
-                .widgetURL(presentation.destination)
+                .widgetURL(presentation.destination(sessionId: context.attributes.sessionId))
         } dynamicIsland: { context in
             let presentation = QueueActivityPresentation(state: context.state, isStale: context.isStale)
             let palette = QueueActivityPalette(presentation: presentation)
@@ -32,7 +32,7 @@ struct QueueLiveActivityWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 3) {
-                        Text(verbatim: context.attributes.gameTitle)
+                        QueueActivityTitle(gameTitle: context.attributes.gameTitle)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -40,6 +40,7 @@ struct QueueLiveActivityWidget: Widget {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(palette.accent)
                             .lineLimit(1)
+                            .unredacted()
                     }
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
@@ -67,7 +68,7 @@ struct QueueLiveActivityWidget: Widget {
                     .padding(.horizontal, 4)
             }
             .keylineTint(palette.accent)
-            .widgetURL(presentation.destination)
+            .widgetURL(presentation.destination(sessionId: context.attributes.sessionId))
         }
     }
 }
@@ -120,6 +121,35 @@ struct LockScreenQueueLiveActivityView: View {
     private var palette: QueueActivityPalette { QueueActivityPalette(presentation: presentation) }
 
     var body: some View {
+        Group {
+            if #available(iOSApplicationExtension 17.0, *) {
+                stackLayout
+            } else {
+                // Avoid iOS 16 StackLayout traps when WidgetKit measures the padded root.
+                LegacyQueueActivityView(attributes: attributes, presentation: presentation)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 15)
+        .background {
+            LinearGradient(
+                colors: [palette.highlight, palette.background],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(.white.opacity(0.15))
+                    .frame(height: 1)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("OpenNOW")
+        .accessibilityValue(Text(verbatim: presentation.accessibilityValue))
+        .accessibilityHint(presentation.isStale ? "Opens OpenNOW to check the session" : "Opens your session in OpenNOW")
+    }
+
+    private var stackLayout: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image("LiveActivityAppIcon")
@@ -142,15 +172,15 @@ struct LockScreenQueueLiveActivityView: View {
                 QueueStatusEmblem(presentation: presentation, diameter: 42)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: attributes.gameTitle)
+                    QueueActivityTitle(gameTitle: attributes.gameTitle)
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                        .truncationMode(.tail)
                     Text(verbatim: presentation.headline)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.accent)
                         .lineLimit(1)
+                        .unredacted()
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 0)
@@ -160,29 +190,54 @@ struct LockScreenQueueLiveActivityView: View {
             QueueProgressStatus(presentation: presentation)
             QueueActivityFooter(presentation: presentation, expandedIsland: false)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 15)
-        .background {
-            LinearGradient(
-                colors: [palette.highlight, palette.background],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(.white.opacity(0.15))
-                    .frame(height: 1)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "OpenNOW. \(attributes.gameTitle). \(presentation.headline)"))
-        .accessibilityValue(Text(verbatim: presentation.accessibilityValue))
-        .accessibilityHint(presentation.isStale ? "Opens OpenNOW to check the session" : "Opens your session in OpenNOW")
     }
 
     private var storeName: String {
         let store = attributes.storeName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return store.isEmpty ? "GeForce NOW" : store
+    }
+}
+
+struct LegacyQueueActivityView: View {
+    let attributes: QueueActivityAttributes
+    let presentation: QueueActivityPresentation
+
+    var body: some View {
+        Grid(alignment: .leading, verticalSpacing: 5) {
+            QueueActivityTitle(gameTitle: attributes.gameTitle)
+                .font(.headline)
+                .lineLimit(1)
+            GridRow {
+                Text(verbatim: presentation.headline)
+                    .lineLimit(1)
+                if let position = presentation.queuePosition {
+                    Text(position, format: .number.grouping(.never))
+                        .monospacedDigit()
+                        .gridColumnAlignment(.trailing)
+                }
+            }
+            .foregroundStyle(QueueActivityPalette(presentation: presentation).accent)
+            .unredacted()
+            QueueProgressStatus(presentation: presentation)
+                .gridCellUnsizedAxes(.horizontal)
+            QueueActivityFooter(presentation: presentation, expandedIsland: false)
+        }
+        .foregroundStyle(.white)
+    }
+}
+
+/// Hides the game's name where the system redacts private content, such as a locked screen.
+private struct QueueActivityTitle: View {
+    @Environment(\.redactionReasons) private var redactionReasons
+    let gameTitle: String
+
+    var body: some View {
+        if redactionReasons.contains(.privacy) {
+            Text("OpenNOW").unredacted()
+        } else {
+            Text(verbatim: gameTitle)
+                .privacySensitive()
+        }
     }
 }
 
@@ -294,6 +349,7 @@ private struct QueueActivityFooter: View {
                 .accessibilityLabel("Elapsed wait")
             }
         }
+        .unredacted()
     }
 }
 
@@ -328,6 +384,7 @@ private struct QueueValueText: View {
         .lineLimit(1)
         .minimumScaleFactor(0.8)
         .accessibilityLabel(Text(verbatim: presentation.accessibilityValue))
+        .unredacted()
     }
 }
 
@@ -349,6 +406,7 @@ private struct QueueMinimalIndicator: View {
         .font(.caption2.weight(.bold))
         .foregroundStyle(QueueActivityPalette(presentation: presentation).accent)
         .accessibilityLabel(Text(verbatim: presentation.accessibilityValue))
+        .unredacted()
     }
 }
 

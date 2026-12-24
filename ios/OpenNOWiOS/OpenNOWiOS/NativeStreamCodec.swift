@@ -91,6 +91,11 @@ enum NativeStreamLaunchSettingsResolver {
 
 enum NativeStreamCodecProbe {
     static func report() -> NativeStreamCodecReport {
+        runtimeReport
+    }
+
+    // Codec advertisements and hardware support are fixed for the current runtime.
+    private static let runtimeReport: NativeStreamCodecReport = {
         let supportedWebRTCCodecs = webRTCSupportedCodecs()
         let capabilities = NativeStreamVideoCodec.allCases.map { codec in
             NativeStreamCodecCapability(
@@ -101,7 +106,7 @@ enum NativeStreamCodecProbe {
             )
         }
         return NativeStreamCodecReport(capabilities: capabilities)
-    }
+    }()
 
     private static func videoToolboxHardwareDecodeSupported(for codec: NativeStreamVideoCodec) -> Bool {
         switch codec {

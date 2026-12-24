@@ -1,0 +1,103 @@
+name: Qt 6.11.3 native Linux ARM64 qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/scripts/build-linux-arm64-qt-sdk.sh"
+      - ".github/scripts/qualify-linux-arm64-qt-sdk.sh"
+      - ".github/workflows/qt-sdk-linux-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
+      - "opennow-qt/tests/test_qt_sdk_linux_arm64.py"
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'Linux') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-linux-qualification-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: blacksmith-8vcpu-ubuntu-2404-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require native Ubuntu 24.04 ARM64
+        run: |
+          . /etc/os-release
+          [[ "$ID/$VERSION_ID/$VERSION_CODENAME" == ubuntu/24.04/noble ]]
+          [[ "$(uname -m)" == aarch64 && "$(dpkg --print-architecture)" == arm64 ]]
+          [[ "$(getconf GNU_LIBC_VERSION)" == "glibc 2.39" ]]
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/linux-dependencies
+        with:
+          arch: aarch64
+      - name: Install Qt source build dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libbrotli-dev libegl-dev libfontconfig-dev \
+            libfreetype-dev libgbm-dev libgl-dev libicu-dev libjpeg-dev libpng-dev libssl-dev \
+            libx11-xcb-dev libxcb-cursor-dev libxcb-glx0-dev libxcb-icccm4-dev \
+            libxcb-image0-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev \
+            libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xinput-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Check qualification and staging contracts
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_qt_sdk*.py'
+      - name: Identify selected Linux ARM64 SDK inputs and host
+        id: sdk
+        env:
+          QUALIFICATION_ROOT: ${{ runner.temp }}/opennow-qt-sdk-linux-arm64
+        run: |
+          mkdir "$QUALIFICATION_ROOT"
+          identity="$(bash .github/scripts/qualify-linux-arm64-qt-sdk.sh prepare "$QUALIFICATION_ROOT")"
+          scope="$(printf '%s' "$GITHUB_REF" | sha256sum | cut -d ' ' -f 1)"
+          echo "root=$QUALIFICATION_ROOT" >> "$GITHUB_OUTPUT"
+          echo "key=opennow-qt-qualification-linux-arm64-v1-$scope-$identity" >> "$GITHUB_OUTPUT"
+      - name: Restore exact Linux ARM64 qualification SDK
+        id: sdk-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.sdk.outputs.root }}/sdk
+          key: ${{ steps.sdk.outputs.key }}
+      - name: Build selected Qt and SDL3 SDK on cache miss
+        env:
+          QUALIFICATION_ROOT: ${{ steps.sdk.outputs.root }}
+          CACHE_HIT: ${{ steps.sdk-cache.outputs.cache-hit }}
+          MATCHED_KEY: ${{ steps.sdk-cache.outputs.cache-matched-key }}
+          SDK_KEY: ${{ steps.sdk.outputs.key }}
+        run: |
+          if [[ "$CACHE_HIT" == true ]]; then
+            if [[ "$MATCHED_KEY" != "$SDK_KEY" ]]; then
+              echo "::error::Linux ARM64 qualification SDK cache reported an inconsistent exact match"
+              exit 1
+            fi
+          elif [[ -n "$MATCHED_KEY" ]]; then
+            echo "::error::Refusing to use an inexact Linux ARM64 qualification SDK cache"
+            exit 1
+          else
+            bash .github/scripts/qualify-linux-arm64-qt-sdk.sh build-sdk "$QUALIFICATION_ROOT"
+          fi
+      - name: Verify installed Linux ARM64 SDK
+        env:
+          QUALIFICATION_ROOT: ${{ steps.sdk.outputs.root }}
+        run: bash .github/scripts/qualify-linux-arm64-qt-sdk.sh verify-sdk "$QUALIFICATION_ROOT"
+      - name: Save verified Linux ARM64 qualification SDK
+        if: github.event_name == 'pull_request' && steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.sdk.outputs.root }}/sdk
+          key: ${{ steps.sdk.outputs.key }}
+      - name: Build and qualify installed OpenNOW
+        env:
+          QUALIFICATION_ROOT: ${{ steps.sdk.outputs.root }}
+        run: bash .github/scripts/qualify-linux-arm64-qt-sdk.sh app "$QUALIFICATION_ROOT"

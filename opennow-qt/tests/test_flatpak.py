@@ -110,7 +110,7 @@ class FlatpakTests(unittest.TestCase):
                     PREPARE.prepare_manifest(root, version, key)
                 self.assertEqual(list(root.iterdir()), [])
 
-    def test_release_workflows_require_both_flatpak_architectures_before_inventory(self):
+    def test_release_workflows_require_both_flatpak_architectures_except_v107_candidate(self):
         for workflow, dependency, version in (
                 ("qt-build.yml", "metadata", "needs.metadata.outputs.version"),
                 ("qt-release-candidate.yml", "preflight", "inputs.version")):
@@ -126,6 +126,12 @@ class FlatpakTests(unittest.TestCase):
                 inventory = contents.split(inventory_header, 1)[1]
                 self.assertIn(", flatpak]", inventory)
                 self.assertNotIn("continue-on-error", flatpak + inventory)
+                if workflow == "qt-release-candidate.yml":
+                    self.assertIn("if: inputs.version != '1.0.7'", flatpak)
+                    self.assertIn("inputs.version == '1.0.7' && needs.flatpak.result == 'skipped'", inventory)
+                    self.assertIn("inputs.version != '1.0.7' && needs.flatpak.result == 'success'", inventory)
+                    for job in ("preflight", "linux", "windows", "macos"):
+                        self.assertIn(f"needs.{job}.result == 'success'", inventory)
         reusable = (ROOT / ".github/workflows/qt-flatpak.yml").read_text()
         self.assertIn("  workflow_call:\n", reusable)
         self.assertIn("  workflow_dispatch:\n", reusable)
@@ -169,10 +175,19 @@ class FlatpakTests(unittest.TestCase):
         self.assertEqual(len(archives), 1)
         archive = archives[0]
         self.assertNotIn("only-arches", archive)
-        self.assertEqual(archive["url"], "https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz")
-        self.assertEqual(len(archive["sha256"]), 64)
+        self.assertEqual(archive["url"], "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz")
+        self.assertEqual(archive["sha256"], "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da")
         patches = ROOT / "native/opennow-streamer/vendor/ffmpeg-sys-next/patches/v4l2-request"
         self.assertTrue(sorted(patches.glob("*.patch")))
+
+    def test_sdl3_uses_the_pinned_release_archive(self):
+        manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())
+        sdl = next(module for module in manifest["modules"] if module["name"] == "sdl3")
+        self.assertEqual(sdl["sources"], [{
+            "type": "archive",
+            "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz",
+            "sha256": "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427",
+        }])
 
     def test_export_excludes_oversized_icons_and_preserves_supported_icons(self):
         manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())

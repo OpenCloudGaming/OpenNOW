@@ -1,4 +1,5 @@
 #include "core/CoreClient.h"
+#include "diagnostics/DiagnosticsPaths.h"
 #include "media/MediaPaths.h"
 
 #include <QSignalSpy>
@@ -34,6 +35,29 @@ class CoreClientTest final : public QObject
     Q_OBJECT
 
 private slots:
+#ifdef Q_OS_LINUX
+    void diagnosticsUseTheExistingCoreDataDirectory()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const auto oldOverride = qEnvironmentVariable("OPENNOW_DATA_DIR");
+        const bool hadOverride = qEnvironmentVariableIsSet("OPENNOW_DATA_DIR");
+        const auto restore = qScopeGuard([&] {
+            if (hadOverride) qputenv("OPENNOW_DATA_DIR", oldOverride.toUtf8());
+            else qunsetenv("OPENNOW_DATA_DIR");
+        });
+
+        const auto primary = root.filePath(QStringLiteral("OpenNOW"));
+        const auto legacy = root.filePath(QStringLiteral("opennow"));
+        qputenv("OPENNOW_DATA_DIR", primary.toUtf8());
+        QCOMPARE(coreDiagnosticsDataRoot(), primary);
+        QVERIFY(QDir().mkpath(legacy));
+        QCOMPARE(coreDiagnosticsDataRoot(), legacy);
+        QVERIFY(QDir().mkpath(primary));
+        QCOMPARE(coreDiagnosticsDataRoot(), primary);
+    }
+#endif
+
     void allocationCancellationWaitsForExplicitSettlement_data()
     {
         QTest::addColumn<bool>("cancelExplicitly");

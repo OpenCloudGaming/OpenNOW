@@ -36,6 +36,17 @@ Column {
             }
         }
         DesktopSettingsRow {
+            width: parent.width; paperStyle: true; glyph: "arrows"; title: qsTr("Mouse acceleration")
+            description: qsTr("Turns fast movements into longer ones while a game captures the mouse. 1% is off.")
+            DesktopSettingsSlider {
+                objectName: "mouseAccelerationSlider"
+                accessibleName: qsTr("Mouse acceleration")
+                from: 1; to: 150; stepSize: 1; suffix: "%"
+                value: Number(controlsRoot.settingsScreen.valueSetting("mouseAcceleration", 1))
+                onCommitted: value => controlsRoot.settingsScreen.setSetting("mouseAcceleration", Math.round(value))
+            }
+        }
+        DesktopSettingsRow {
             visible: Qt.platform.os === "osx"
             width: parent.width; paperStyle: true; glyph: "mouse"; title: qsTr("Pointer lock")
             description: qsTr("Capture the mouse for unrestricted movement. Temporarily released for menus and when OpenNOW loses focus.")

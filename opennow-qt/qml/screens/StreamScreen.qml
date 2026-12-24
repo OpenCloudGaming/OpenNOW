@@ -172,6 +172,7 @@ FocusScope {
         fsrUpscaling: Qt.platform.os !== "osx" && ShellStore.settings.upscaling === "fsr1"
         upscalingSharpness: Number(ShellStore.settings.upscalingSharpness ?? 10)
         upscalingDenoise: Number(ShellStore.settings.upscalingDenoise ?? 0)
+        stretchToFill: ShellStore.settings.stretchToFill === true
         z: 0
         onLocalShortcutRequested: action => ShellStore.applyStreamShortcutAction(action)
         onClipboardPasteFailed: {

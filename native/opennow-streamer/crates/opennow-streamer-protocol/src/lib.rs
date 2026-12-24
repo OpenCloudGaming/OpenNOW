@@ -96,6 +96,10 @@ pub struct Command {
     #[serde(default)]
     pub muted: Option<bool>,
     #[serde(default)]
+    pub mouse_sensitivity: Option<f64>,
+    #[serde(default)]
+    pub mouse_acceleration: Option<f64>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub microphone_enabled: Option<bool>,

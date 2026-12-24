@@ -344,10 +344,8 @@ pub fn fcm_register(
         "auth": URL_SAFE_NO_PAD.encode(auth_secret),
         "p256dh": URL_SAFE_NO_PAD.encode(public_key),
     });
-    if let Some(vapid) = identity.vapid_key.as_deref() {
-        if !vapid.is_empty() {
-            web["application_pub_key"] = serde_json::Value::String(vapid.to_owned());
-        }
+    if let Some(vapid) = identity.vapid_key.as_deref().filter(|key| !key.is_empty()) {
+        web["application_pub_key"] = serde_json::Value::String(vapid.to_owned());
     }
     let body = serde_json::json!({ "web": web }).to_string();
     let response = client.http.execute(&HttpRequest {

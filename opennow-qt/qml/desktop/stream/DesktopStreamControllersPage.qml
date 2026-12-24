@@ -412,138 +412,6 @@ FocusScope {
         }
     }
 
-    component TuneSlider: Item {
-        id: tune
-        property string title: ""
-        property string note: ""
-        property real value: 0
-        property int maximum: 50
-        property int minimum: 0
-        property int step: 1
-        property int trailingWidth: 0
-        readonly property alias control: slider.control
-        signal committed(int value)
-        width: parent ? parent.width : 0
-        height: 58
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: -4
-            radius: 12
-            color: slider.control.activeFocus ? "#0F7FD4FF" : "transparent"
-            border.width: 2
-            border.color: DesktopTokens.focus
-            visible: slider.control.activeFocus && AppController.inputMode !== "pointer"
-        }
-        Text {
-            x: 6; y: 4
-            text: tune.title
-            color: DesktopTokens.textHigh
-            font.family: DesktopTokens.bodyFont; font.pixelSize: 13; font.weight: Font.Bold
-        }
-        Text {
-            anchors.right: parent.right; anchors.rightMargin: tune.trailingWidth + 6; y: 6
-            text: tune.note
-            color: DesktopTokens.textFaint
-            font.family: DesktopTokens.monoFont; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 0.9
-        }
-        DesktopSettingsSlider {
-            id: slider
-            x: 6; y: 26
-            from: tune.minimum; to: tune.maximum; stepSize: tune.step
-            value: tune.value
-            wheelEnabled: true
-            accessibleName: tune.title
-            trackWidth: tune.width - 12 - tune.trailingWidth - DesktopTokens.px(80) - spacing
-            onCommitted: value => tune.committed(Math.round(value))
-        }
-    }
-
-    component ChoiceRow: Item {
-        id: choice
-        property string title: ""
-        property var options: []
-        property string value: ""
-        readonly property int currentIndex: Math.max(0, options.findIndex(option => option.value === value))
-        readonly property string currentLabel: options[currentIndex] ? String(options[currentIndex].label) : ""
-        readonly property Item control: chooser
-        signal picked(string value)
-        function step(delta) {
-            if (options.length === 0) return
-            picked(options[(currentIndex + delta + options.length) % options.length].value)
-        }
-        width: parent ? parent.width : 0
-        height: 44
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: -4
-            radius: 12
-            color: chooser.activeFocus ? "#0F7FD4FF" : "transparent"
-            border.width: 2
-            border.color: DesktopTokens.focus
-            visible: chooser.activeFocus && AppController.inputMode !== "pointer"
-        }
-        Text {
-            x: 6
-            anchors.verticalCenter: parent.verticalCenter
-            // A game's name can be long; it gives way to the value.
-            width: Math.max(0, prevGlyph.x - x - 8)
-            elide: Text.ElideRight
-            text: choice.title
-            color: DesktopTokens.textHigh
-            font.family: DesktopTokens.bodyFont; font.pixelSize: 13; font.weight: Font.Bold
-        }
-        Item {
-            id: chooser
-            anchors.fill: parent
-            activeFocusOnTab: true
-            Accessible.role: Accessible.ComboBox
-            Accessible.name: choice.title
-            Accessible.description: choice.currentLabel
-            Keys.onLeftPressed: event => { choice.step(-1); event.accepted = true }
-            Keys.onRightPressed: event => { choice.step(1); event.accepted = true }
-            Keys.onReturnPressed: event => { choice.step(1); event.accepted = true }
-            Keys.onEnterPressed: event => { choice.step(1); event.accepted = true }
-            Keys.onSpacePressed: event => { choice.step(1); event.accepted = true }
-            Text {
-                id: nextGlyph
-                anchors.right: parent.right; anchors.rightMargin: 8
-                anchors.verticalCenter: parent.verticalCenter
-                text: "›"
-                color: DesktopTokens.textMuted
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 20; font.weight: Font.Bold
-            }
-            Text {
-                id: valueText
-                anchors.right: nextGlyph.left; anchors.rightMargin: 6
-                anchors.verticalCenter: parent.verticalCenter
-                width: Math.min(implicitWidth, choice.width * 0.5)
-                horizontalAlignment: Text.AlignRight
-                elide: Text.ElideRight
-                text: choice.currentLabel
-                color: DesktopTokens.textHigh
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 12; font.weight: Font.Bold
-            }
-            Text {
-                id: prevGlyph
-                anchors.right: valueText.left; anchors.rightMargin: 6
-                anchors.verticalCenter: parent.verticalCenter
-                text: "‹"
-                color: DesktopTokens.textMuted
-                font.family: DesktopTokens.bodyFont; font.pixelSize: 20; font.weight: Font.Bold
-            }
-            MouseArea {
-                anchors.fill: parent
-                onClicked: mouse => {
-                    chooser.forceActiveFocus()
-                    if (mouse.x >= prevGlyph.x - 6 && mouse.x <= prevGlyph.x + prevGlyph.width + 6)
-                        choice.step(-1)
-                    else
-                        choice.step(1)
-                }
-            }
-        }
-    }
-
     component StickRing: Item {
         id: ring
         property string label: ""
@@ -852,21 +720,21 @@ FocusScope {
                 width: parent.width
                 spacing: 10
                 SectionLabel { text: qsTr("DEFAULTS FOR EVERY PAD") }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     id: globalLeftTune
                     objectName: "controllerDefaultLeftDeadzone"
                     title: qsTr("Left stick dead zone")
                     value: root.globalLeft
                     onCommitted: value => ShellStore.setSetting("controllerLeftStickDeadzone", value)
                 }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     id: globalRightTune
                     objectName: "controllerDefaultRightDeadzone"
                     title: qsTr("Right stick dead zone")
                     value: root.globalRight
                     onCommitted: value => ShellStore.setSetting("controllerRightStickDeadzone", value)
                 }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     id: globalVibrationTune
                     objectName: "controllerDefaultVibration"
                     title: qsTr("Vibration")
@@ -1086,7 +954,7 @@ FocusScope {
                 wrapMode: Text.WordWrap
             }
 
-            TuneSlider {
+            DesktopStreamTuneSlider {
                 id: leftTune
                 objectName: "controllerLeftDeadzone"
                 visible: root.selectedPad !== null
@@ -1095,7 +963,7 @@ FocusScope {
                 value: root.selectedPad ? Number(root.selectedPad.leftStickDeadzone) : root.globalLeft
                 onCommitted: value => root.writePad(root.selectedPad, {leftStickDeadzone: value})
             }
-            TuneSlider {
+            DesktopStreamTuneSlider {
                 id: rightTune
                 objectName: "controllerRightDeadzone"
                 visible: root.selectedPad !== null
@@ -1108,7 +976,7 @@ FocusScope {
                 visible: root.selectedPad !== null
                 width: parent.width
                 height: vibrationTune.height
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     id: vibrationTune
                     objectName: "controllerVibration"
                     title: qsTr("Vibration")
@@ -1147,7 +1015,7 @@ FocusScope {
                     visible: root.hasCustomise
                     text: qsTr("CUSTOMISE")
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerLayout"
                     visible: root.layoutCapable
                     title: qsTr("Layout")
@@ -1155,7 +1023,7 @@ FocusScope {
                     value: root.generalLayout
                     onPicked: value => root.writePad(root.selectedPad, {layout: value})
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerGameLayout"
                     visible: root.layoutCapable && root.gameKey !== ""
                     title: qsTr("For %1").arg(root.gameTitle)
@@ -1174,7 +1042,7 @@ FocusScope {
                 Repeater {
                     id: customiseRepeater
                     model: root.visibleBindings
-                    delegate: ChoiceRow {
+                    delegate: DesktopStreamChoiceRow {
                         id: bindRow
                         required property var modelData
                         objectName: "controllerBind-" + modelData
@@ -1184,7 +1052,7 @@ FocusScope {
                         onPicked: value => root.writePad(root.selectedPad, ({[root.bindField(bindRow.modelData)]: value}))
                     }
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerGyroMode"
                     visible: root.gyroCapable && root.editable
                     title: qsTr("Gyro")
@@ -1192,7 +1060,7 @@ FocusScope {
                     value: root.selectedProfile.gyroMode || ""
                     onPicked: value => root.writePad(root.selectedPad, {gyroMode: value})
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerGyroActivation"
                     visible: root.gyroActive
                     title: qsTr("Gyro is active")
@@ -1200,7 +1068,7 @@ FocusScope {
                     value: root.selectedProfile.gyroActivation || ""
                     onPicked: value => root.writePad(root.selectedPad, {gyroActivation: value})
                 }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     objectName: "controllerGyroSensitivity"
                     visible: root.gyroActive
                     title: qsTr("Gyro sensitivity")
@@ -1210,7 +1078,7 @@ FocusScope {
                     value: Number(root.selectedProfile.gyroSensitivity ?? 100)
                     onCommitted: value => root.writePad(root.selectedPad, {gyroSensitivity: value})
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerPadMode-0"
                     visible: root.touchpadCount > 0 && root.editable
                     title: root.touchpadCount > 1 ? qsTr("Left trackpad") : qsTr("Trackpad")
@@ -1218,7 +1086,7 @@ FocusScope {
                     value: root.selectedProfile.leftPadMode || ""
                     onPicked: value => root.writePad(root.selectedPad, {leftPadMode: value})
                 }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     objectName: "controllerPadSensitivity-0"
                     visible: root.touchpadCount > 0 && root.editable && (root.selectedProfile.leftPadMode || "") !== ""
                     title: root.touchpadCount > 1 ? qsTr("Left trackpad sensitivity") : qsTr("Trackpad sensitivity")
@@ -1228,7 +1096,7 @@ FocusScope {
                     value: Number(root.selectedProfile.leftPadSensitivity ?? 100)
                     onCommitted: value => root.writePad(root.selectedPad, {leftPadSensitivity: value})
                 }
-                ChoiceRow {
+                DesktopStreamChoiceRow {
                     objectName: "controllerPadMode-1"
                     visible: root.touchpadCount > 1 && root.editable
                     title: qsTr("Right trackpad")
@@ -1236,7 +1104,7 @@ FocusScope {
                     value: root.selectedProfile.rightPadMode || ""
                     onPicked: value => root.writePad(root.selectedPad, {rightPadMode: value})
                 }
-                TuneSlider {
+                DesktopStreamTuneSlider {
                     objectName: "controllerPadSensitivity-1"
                     visible: root.touchpadCount > 1 && root.editable && (root.selectedProfile.rightPadMode || "") !== ""
                     title: qsTr("Right trackpad sensitivity")

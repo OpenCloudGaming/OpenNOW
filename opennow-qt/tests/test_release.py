@@ -14,17 +14,20 @@ from nightly_release import assemble, expected_packages, nightly_version
 
 
 class ReleaseTest(unittest.TestCase):
-    def test_generated_release_notes_describe_both_signed_macos_dmgs(self):
+    def release_notes(self, version):
         workflow = (ROOT / ".github/workflows/qt-release.yml").read_text()
         step = workflow.split("      - name: Prepare public release notes\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], cwd=directory,
-                env={**os.environ, "RELEASE_VERSION": "1.2.3", "SOURCE_SHA": "a" * 40},
+                env={**os.environ, "RELEASE_VERSION": version, "SOURCE_SHA": "a" * 40},
                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            notes = (Path(directory) / "release-notes.md").read_text()
+            return (Path(directory) / "release-notes.md").read_text()
+
+    def test_generated_release_notes_describe_both_signed_macos_dmgs(self):
+        notes = self.release_notes("1.2.3")
         for required in ("macOS 13+", "Developer ID-signed and notarized", "Apple Silicon (arm64)",
                          "Intel (x64)", "OpenNOW-Qt-1.2.3-Darwin-arm64.dmg",
                          "OpenNOW-Qt-1.2.3-Darwin-x64.dmg"):

@@ -1548,7 +1548,7 @@ final class OpenNOWiOSParityTests: XCTestCase {
             XCTAssertNil(presentation.queuePosition)
             XCTAssertNil(presentation.progress)
             XCTAssertEqual(presentation.phaseLabel, "Check session")
-            XCTAssertEqual(presentation.destination?.absoluteString, "opennow://")
+            XCTAssertEqual(presentation.destination(sessionId: "session")?.absoluteString, "opennow://")
             XCTAssertFalse(presentation.headline.contains("Ready"))
             XCTAssertNotEqual(presentation.symbol, "play.fill")
         }
@@ -1762,6 +1762,17 @@ final class OpenNOWiOSParityTests: XCTestCase {
         XCTAssertTrue(store.queueOverlayVisible)
         XCTAssertFalse(input.isFirstResponder)
         XCTAssertEqual(store.activeSession?.id, "debug-queue-preview")
+    }
+
+    @MainActor
+    func testRestoringTheSessionSurfaceKeepsARunningStream() throws {
+        let store = OpenNOWStore()
+        store.installDebugQueuePreview(position: 1, isSettingUp: true)
+        store.streamSession = store.activeSession
+
+        store.jumpBackToSession()
+
+        XCTAssertEqual(try XCTUnwrap(store.streamSession).id, "debug-queue-preview")
     }
 
     @MainActor
@@ -7570,6 +7581,309 @@ final class OpenNOWiOSParityTests: XCTestCase {
         let json = Data(#"{"accessToken":"access","expiresAt":123,"clientToken":null,"clientTokenExpiresAt":null,"idToken":null,"refreshToken":null}"#.utf8)
         let tokens = try JSONDecoder().decode(AuthTokens.self, from: json)
         XCTAssertNil(tokens.authClientId)
+    }
+
+    func testDLSSOverridesRoundTripAndRespectMembership() throws {
+        let old = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(old.dlssOverrides, DLSSOverrides())
+        let entitlement = DLSSOverrideEntitlements(subscription: ["features": ["features": [
+            ["key": "SUPPORTED_DLSS_OVERRIDE_SR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_FG", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_OVERRIDE_RR", "textValue": "true"],
+            ["key": "SUPPORTED_DLSS_FG_MULTIPLIERS", "textValue": #"[{"value":"3X","isEntitled":true},{"value":"4X","isEntitled":false},{"value":"5X","isEntitled":true}]"#]
+        ]]])
+        XCTAssertEqual(entitlement.dynamicMultipliers, [3])
+        XCTAssertNil(old.dlssOverrides.sessionRequest(entitlements: entitlement))
+
+        var settings = old
+        settings.dlssOverrides.srModel = 14
+        settings.dlssOverrides.srMode = DLSSOverrides.SuperResolutionMode.custom.rawValue
+        settings.dlssOverrides.srScale = 72
+        settings.dlssOverrides.fgModel = 2
+        settings.dlssOverrides.fgMode = 1
+        settings.dlssOverrides.fgMultiplier = 4
+        settings.dlssOverrides.rrModel = 5
+        let reloaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(reloaded.dlssOverrides, settings.dlssOverrides)
+        XCTAssertEqual(StreamSettingsResolver.sessionSignature(for: old),
+                       StreamSettingsResolver.sessionSignature(for: reloaded))
+        XCTAssertNil(reloaded.dlssOverrides.sessionRequest(entitlements: nil))
+        XCTAssertEqual(reloaded.dlssOverrides.sessionRequest(entitlements: entitlement), [
+            "srMode": 6, "srModel": 14, "srScale": 72, "rrModel": 5,
+            "fgMode": 1, "fgModel": 2, "fgMultiplier": 3
+        ])
+
+        settings.dlssOverrides.srScale = 20
+        settings.dlssOverrides.fgMode = 0
+        let modelOnly = settings.dlssOverrides.sessionRequest(entitlements: entitlement)
+        XCTAssertEqual(modelOnly?["srScale"], 33)
+        XCTAssertEqual(modelOnly?["fgModel"], 2)
+        XCTAssertNil(modelOnly?["fgMultiplier"])
+    }
+
+    func testSessionProxyRequiresAValidEndpoint() {
+        XCTAssertEqual(SessionProxyConfiguration.parse(" https://proxy.example:8443/ "),
+                       .init(host: "proxy.example", port: 8443))
+        XCTAssertEqual(SessionProxyConfiguration.parse("http://proxy.example")?.port, 80)
+        XCTAssertEqual(SessionProxyConfiguration.parse("https://proxy.example")?.port, 443)
+        for input in ["", "example.com", "https://", "socks://proxy.example", "https://proxy.example:0",
+                      "http://proxy.example:70000", "https://user:pass@proxy.example", "https://proxy.example/path"] {
+            XCTAssertNil(SessionProxyConfiguration.parse(input), input)
+        }
+    }
+
+    func testRestoredResolutionWithOversizedDimensionsFallsBackWithoutOverflow() {
+        let invalid = "\(Int.max)x3000"
+        let expected = StreamSettingsResolver.normalizedResolution("1920x1080", aspectRatio: "16:9", maxPlan: .free)
+        XCTAssertEqual(
+            StreamSettingsResolver.normalizedResolution(invalid, aspectRatio: "16:9", maxPlan: .free),
+            expected
+        )
+        XCTAssertNil(StreamSettingsResolver.externalResolutionChoice(invalid))
+        for unusable in ["1x1", "1921x1081", "638x360"] {
+            XCTAssertNil(StreamSettingsResolver.externalResolutionChoice(unusable), unusable)
+        }
+        XCTAssertEqual(StreamSettingsResolver.externalResolutionChoice("2000x1200")?.value, "2000x1200")
+    }
+
+    func testOpeningHUDReleasesVirtualInputWithoutDisconnectingTheController() throws {
+        let bridge = NativeStreamInputBridge()
+        bridge.configure(protocolVersion: 2, partiallyReliableGamepadMask: 0)
+        let sink = RecordingNativeStreamInputSink()
+        bridge.sink = sink
+        bridge.setVirtualControllerEnabled(true)
+        // The last eight bytes contain a fresh timestamp on every packet.
+        let neutral = try XCTUnwrap(sink.reliablePackets.last).prefix(30)
+        bridge.setVirtualButton(.a, pressed: true)
+        bridge.setVirtualStick(.left, x: 0.5, y: 0)
+        XCTAssertNotEqual(sink.reliablePackets.last?.prefix(30), neutral)
+
+        bridge.setControllerHUDActive(true)
+        XCTAssertEqual(sink.reliablePackets.last?.prefix(30), neutral)
+        bridge.setVirtualButton(.b, pressed: true)
+        bridge.setVirtualStick(.right, x: 0.5, y: 0)
+        bridge.setControllerHUDActive(false)
+        XCTAssertEqual(sink.reliablePackets.last?.prefix(30), neutral)
+
+        bridge.setVirtualButton(.a, pressed: true)
+        XCTAssertNotEqual(sink.reliablePackets.last?.prefix(30), neutral)
+        bridge.setVirtualControllerEnabled(false)
+    }
+
+    func testControllerSkinPreservesLegacyPresetAppearanceAndPersistsOverrides() throws {
+        let legacy = Data(#"{"controllerPreset":"xbox","style":"solid","joystickDeadZone":0.12}"#.utf8)
+        var settings = try JSONDecoder().decode(TouchSettings.self, from: legacy)
+        XCTAssertEqual(settings.controllerSkin, .outline)
+        XCTAssertEqual(settings.skinTint, .skinDefault)
+        XCTAssertEqual(settings.buttonFillOpacity, 1)
+        XCTAssertEqual(settings.stickKnobScale, 1)
+        XCTAssertTrue(settings.showsButtonLabels)
+
+        settings.controllerSkin = .neon
+        settings.skinTint = .magenta
+        settings.buttonFillOpacity = -5
+        settings.stickKnobScale = 3
+        settings.showsButtonLabels = false
+        let data = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(TouchSettings.self, from: data)
+        XCTAssertEqual(restored.controllerSkin, .neon)
+        XCTAssertEqual(restored.skinTint, .magenta)
+        XCTAssertEqual(restored.buttonFillOpacity, 0)
+        XCTAssertEqual(restored.stickKnobScale, 1.4)
+        XCTAssertFalse(restored.showsButtonLabels)
+        XCTAssertEqual(restored.controllerPreset, .xbox)
+        XCTAssertEqual(restored.joystickDeadZone, 0.12)
+    }
+
+    func testLibrarySyncRequiresANewerSuccessfulSnapshot() {
+        func steam(_ date: String, state: String = "SYNC_SUCCESS", syncCapability: Bool? = nil) -> AccountConnector {
+            AccountConnector(store: "STEAM", label: "Steam", supported: true, required: false,
+                userDisplayName: nil, userIdentifier: nil, expiresInSeconds: nil, syncedGameCount: nil,
+                syncState: state, syncDate: date, librarySyncSupported: syncCapability, hasLinkedStoreEntry: true)
+        }
+
+        let previous = steam("2026-12-06T10:00:00Z")
+        XCTAssertTrue(previous.canSyncLibrary)
+        XCTAssertFalse(steam("2026-12-06T10:00:00Z", syncCapability: false).canSyncLibrary)
+        XCTAssertFalse(steam("2026-12-06T10:00:00.000Z").librarySyncFinished(since: previous))
+        XCTAssertFalse(steam("2026-12-06T10:00:01Z", state: "SYNCING").librarySyncFinished(since: previous))
+        XCTAssertTrue(steam("2026-12-06T10:00:01.500Z").librarySyncFinished(since: previous))
+    }
+
+    @MainActor
+    func testLegacyQueueLayoutAtCompactWidths() throws {
+        for phase in [QueueActivityAttributes.ContentState.Phase.queued, .waiting, .ready] {
+            let state = QueueActivityAttributes.ContentState(
+                phase: phase, headline: "Session status", detail: "Cloud session",
+                queueLabel: "Queue", queuePosition: 1234, progress: phase == .queued ? 0.25 : nil,
+                waitStartedAt: Date().addingTimeInterval(-60)
+            )
+            for size in [DynamicTypeSize.large, .accessibility1] {
+                let card = LegacyQueueActivityView(
+                    attributes: QueueActivityAttributes(sessionId: "test", gameTitle: "Long game title for a small screen", storeName: "Steam"),
+                    presentation: .init(state: state, isStale: false)
+                )
+                .environment(\.dynamicTypeSize, size)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
+                .frame(width: 320)
+                let image = try XCTUnwrap(ImageRenderer(content: card).uiImage)
+                XCTAssertEqual(image.size.width, 320)
+                XCTAssertGreaterThan(image.size.height, 30)
+            }
+        }
+    }
+
+    func testLinkVideoOptionsApplyToOneSessionAndRespectProfileLimits() throws {
+        var saved = AppSettings.default
+        saved.gameLanguage = "pt_PT"
+        saved.maxBitrateMbps = 50
+        let options = try XCTUnwrap(DeepLinkStreamOverride(query: [
+            "resolution": " 2560X1440 ", "fps": " 90 ", "bitrate": "42", "codec": "HEVC", "hdr": "on"
+        ]))
+        let launch = options.applied(to: saved, hdrAvailable: true)
+        XCTAssertEqual(launch.streamPreset, .custom)
+        XCTAssertEqual(launch.gameLanguage, "pt_PT")
+        XCTAssertEqual(launch.preferredCodec, "H265")
+        XCTAssertTrue(launch.hdrEnabled)
+        XCTAssertEqual(StreamSettingsResolver.colorQuality(for: launch), .tenBit420)
+        let ultimate = deterministicProfile(for: launch, membershipTier: "ULTIMATE")
+        XCTAssertEqual(ultimate.resolutionString, "2560x1440")
+        XCTAssertEqual(ultimate.fps, 90)
+        // The fork offers bitrates in steps, so a link's value lands on the nearest one.
+        XCTAssertEqual(ultimate.maxBitrateKbps, 40_000)
+        let free = deterministicProfile(for: launch, membershipTier: "FREE")
+        XCTAssertNotEqual(free.resolutionString, "2560x1440")
+        XCTAssertEqual(free.fps, 60)
+        XCTAssertFalse(options.applied(to: saved, hdrAvailable: false).hdrEnabled)
+        XCTAssertEqual(saved.maxBitrateMbps, 50)
+        XCTAssertFalse(saved.hdrEnabled)
+    }
+
+    func testInvalidExternalVideoOptionsLeaveSavedValuesAndExplicitSDRDisablesHDR() throws {
+        XCTAssertNil(DeepLinkStreamOverride(query: [
+            "resolution": "9223372036854775807x4320", "fps": "360", "bitrate": "251", "codec": "unknown", "hdr": "maybe"
+        ]))
+        var saved = AppSettings.default
+        saved.hdrEnabled = true
+        let mixed = try XCTUnwrap(DeepLinkStreamOverride(query: [
+            "resolution": "1920x1000", "fps": "-60", "bitrate": "invalid", "hdr": "off"
+        ]))
+        let launch = mixed.applied(to: saved, hdrAvailable: false)
+        XCTAssertFalse(launch.hdrEnabled)
+        XCTAssertEqual(launch.preferredFPS, saved.preferredFPS)
+        XCTAssertEqual(launch.maxBitrateMbps, saved.maxBitrateMbps)
+        XCTAssertEqual(launch.preferredResolution, "1920x1000")
+    }
+
+    func testAbsoluteFingerMouseIsOrderedReliablyAndReachesNVST() throws {
+        let bridge = NativeStreamInputBridge()
+        let sink = RecordingNativeStreamInputSink()
+        bridge.sink = sink
+        bridge.configure(protocolVersion: 3, partiallyReliableGamepadMask: 0)
+        let size = CGSize(width: 1280, height: 720)
+
+        bridge.sendTouchMousePosition(CGPoint(x: 320, y: 180), streamSize: size, buttonDown: true)
+        bridge.sendTouchMousePosition(CGPoint(x: 320, y: 180), streamSize: size, buttonDown: false)
+
+        XCTAssertTrue(sink.partiallyReliablePackets.isEmpty)
+        guard sink.reliablePackets.count == 4 else { return XCTFail("Expected position, press, position, release") }
+        let outputs = try NativeStreamNVSTInput.translate(sink.reliablePackets[0], timestamp: 10, sequence: 3)
+        guard case let .control(command)? = outputs.first else { return XCTFail("Missing native absolute input") }
+        let expected = NvstRemoteInput.absoluteMouseMove(x: 320, y: 180, viewportWidth: 1280, viewportHeight: 720)
+        XCTAssertEqual(command.payload,
+            NvstRemoteInput.framed(expected, framing: .enveloped, sequence: 3, timestampMicroseconds: 10))
+    }
+
+    func testLaunchInputChoiceOverridesOnlyTheSessionInputProfile() {
+        let game = Self.makeGame(title: "Touch-capable title", controls: ["TOUCHSCREEN"])
+        let controllerVariant = GameLaunchOption(storefront: "Steam", appId: "123", supportedControls: ["GAMEPAD"])
+        var settings = AppSettings.default
+        settings.preferredColorQuality = StreamColorQuality.eightBit420.rawValue
+        settings.touch.nativeTouchMode = .automatic
+
+        XCTAssertEqual(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                           physicalInputConnected: false),
+                       [.nativeTouch, .controller])
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                          physicalInputConnected: true).isEmpty)
+        XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: controllerVariant,
+                                                          settings: settings, physicalInputConnected: false).isEmpty)
+        let touch = LaunchInputMode.nativeTouch.applying(to: settings)
+        let controller = LaunchInputMode.controller.applying(to: settings)
+        XCTAssertEqual(touch.touch.nativeTouchMode, .always)
+        XCTAssertEqual(controller.touch.nativeTouchMode, .never)
+        XCTAssertTrue(controller.streamerPreferences.touchControllerVisible)
+        XCTAssertEqual(settings.touch.nativeTouchMode, .automatic)
+
+        // An explicit Always or Never is the answer already.
+        for mode in [NativeTouchMode.always, .never] {
+            settings.touch.nativeTouchMode = mode
+            XCTAssertTrue(NativeTouchSupport.launchInputModes(game: game, launchOption: nil, settings: settings,
+                                                              physicalInputConnected: false).isEmpty)
+        }
+    }
+
+    @MainActor
+    func testFingerMouseRunsAlongsideTheOnScreenController() {
+        var settings = LaunchInputMode.controller.applying(to: .default)
+        settings.streamTutorialCompleted = true
+        let coordinator = makeTouchControlsCoordinator(settings: settings)
+
+        coordinator.setFingerMouseEnabled(true)
+        XCTAssertTrue(coordinator.shouldShowVirtualController)
+        XCTAssertTrue(coordinator.fingerMouseCaptureEnabled)
+        coordinator.setFingerMouseEnabled(false)
+        XCTAssertTrue(coordinator.shouldShowVirtualController)
+        XCTAssertFalse(coordinator.fingerMouseCaptureEnabled)
+    }
+
+    func testLibraryOwnershipFollowsTheFreshLibraryForTheMatchingVariant() {
+        func option(_ store: String, _ appId: String, _ status: String) -> GameLaunchOption {
+            GameLaunchOption(storefront: store, appId: appId, supportedControls: [], libraryStatus: status)
+        }
+        let title = "Purchased game"
+        let catalog = Self.makeGame(title: title, controls: [], options: [
+            option("STEAM", "2", "NOT_OWNED"), option("STEAM", "3", "NOT_OWNED"), option("EPIC", "4", "MANUAL")])
+        let fresh = Self.makeGame(title: title, controls: [], options: [option("STEAM", "2", "PLATFORM_SYNC")])
+
+        let updated = LibrarySyncOwnership.applying(from: [fresh], to: [catalog])
+        XCTAssertEqual(updated.first?.launchOptions,
+                       [option("STEAM", "2", "PLATFORM_SYNC"), option("STEAM", "3", "NOT_OWNED"),
+                        option("EPIC", "4", "MANUAL")])
+        XCTAssertEqual(LibrarySyncOwnership.applying(from: [], to: [catalog]), [catalog])
+    }
+
+    func testCompletedSteamSyncRevokesOnlyMissingSteamPlatformOwnership() {
+        func option(_ store: String, _ appId: String, _ status: String) -> GameLaunchOption {
+            GameLaunchOption(storefront: store, appId: appId, supportedControls: [], libraryStatus: status)
+        }
+        let title = "Multiple storefronts"
+        let catalog = Self.makeGame(title: title, controls: [], options: [
+            option("STEAM", "2", "PLATFORM_SYNC"), option("STEAM", "3", "MANUAL"),
+            option("EPIC", "4", "PLATFORM_SYNC"), option("STEAM", "5", "NOT_OWNED")])
+        let purchased = option("STEAM", "5", "PLATFORM_SYNC")
+        let synced = Self.makeGame(title: title, controls: [], options: [purchased])
+        let expected = [option("STEAM", "2", "NOT_OWNED"), option("STEAM", "3", "MANUAL"),
+                        option("EPIC", "4", "PLATFORM_SYNC"), purchased]
+
+        let refreshed = LibrarySyncOwnership.afterSync(library: [synced], catalog: [catalog], syncedStore: "steam")
+        XCTAssertEqual(refreshed.catalog.first?.launchOptions, expected)
+        XCTAssertEqual(Set(refreshed.library.first?.launchOptions.map(\.id) ?? []), Set(expected.map(\.id)))
+    }
+
+    func testPendingSteamSyncAcceptsKnownPurchasesWithoutRevokingOwnership() {
+        let owned = GameLaunchOption(storefront: "STEAM", appId: "2", supportedControls: [],
+                                     libraryStatus: "PLATFORM_SYNC")
+        let cached = Self.makeGame(title: "Existing game", controls: [], options: [owned])
+        let new = GameLaunchOption(storefront: "STEAM", appId: "3", supportedControls: [],
+                                   libraryStatus: "PLATFORM_SYNC")
+        let newGame = Self.makeGame(title: "Newly cataloged game", controls: [], options: [new])
+
+        let refreshed = LibrarySyncOwnership.afterSync(library: [newGame, newGame], catalog: [cached],
+                                                       syncedStore: nil)
+        XCTAssertEqual(refreshed.catalog.map(\.title), [cached.title, newGame.title])
+        XCTAssertEqual(refreshed.catalog.first?.launchOptions, [owned])
     }
 
     private func deterministicProfile(

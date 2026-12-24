@@ -1,0 +1,126 @@
+name: Patched Qt SDK qualification (macOS)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+    paths:
+      - ".github/scripts/build-macos-qt-sdk.sh"
+      - ".github/scripts/qualify-macos-qt-sdk.sh"
+      - ".github/workflows/qt-sdk-macos-qualification.yml"
+      - "opennow-qt/packaging/qt-sdk/**"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      ((github.event.label.name == 'Testing' || github.event.label.name == 'macOS') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: qt-sdk-macos-qualification-${{ github.event.pull_request.number || github.ref }}-${{ matrix.macos-arch }}
+      cancel-in-progress: true
+    name: macOS ${{ matrix.macos-arch }} (native, non-release)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - macos-arch: arm64
+            runner: blacksmith-6vcpu-macos-15
+            rust-target: aarch64-apple-darwin
+          - macos-arch: x86_64
+            runner: macos-15-intel
+            rust-target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
+      OPENNOW_RUST_TARGET: ${{ matrix.rust-target }}
+      RUSTUP_TOOLCHAIN: '1.99.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: ${{ matrix.rust-target }}
+
+      - name: Check qualification contracts and install build tools
+        shell: bash
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_qt_sdk_source.py'
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          python3 -m pip --isolated install --only-binary=:all: 'cmake==3.31.10' 'ninja==1.13.0'
+
+      - name: Identify the native qualification SDK
+        id: sdk-identity
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/opennow-qt-sdk-qualification"
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$work" init
+          printf 'key=%s-pr-%s\n' "$(cat "$work/evidence/sdk-key.txt")" "$PR_NUMBER" >> "$GITHUB_OUTPUT"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
+      - name: Look up the exact qualification SDK
+        id: sdk-lookup
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+          lookup-only: true
+
+      - name: Restore the exact qualification SDK
+        id: sdk-restore
+        if: steps.sdk-lookup.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Build or reverify the relocated Qt and SDL SDK
+        shell: bash
+        env:
+          SDK_CACHE_HIT: ${{ steps.sdk-restore.outputs.cache-hit }}
+        run: |
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification" sdk "${SDK_CACHE_HIT:-false}"
+
+      - name: Save the verified qualification SDK
+        if: github.event_name == 'pull_request' && steps.sdk-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/sdk-cache
+          key: ${{ steps.sdk-identity.outputs.key }}
+
+      - name: Build and verify the relocated OpenNOW packages
+        shell: bash
+        run: |
+          bash .github/scripts/qualify-macos-qt-sdk.sh "$RUNNER_TEMP/opennow-qt-sdk-qualification" app
+
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-sdk-qualification-macos-${{ matrix.macos-arch }}-evidence
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/evidence/
+          if-no-files-found: warn
+
+      - name: Upload verified non-release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-sdk-qualification-macos-${{ matrix.macos-arch }}-unsigned
+          path: ${{ runner.temp }}/opennow-qt-sdk-qualification/packages/
+          if-no-files-found: error
+          retention-days: 7

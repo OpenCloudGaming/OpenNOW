@@ -22,6 +22,7 @@ QtObject {
         check(GraphicsDevices.choices.length === count + 1, "only hardware choices plus Automatic")
         const desktop = find(parent, "desktopSettingsScreen")
         if (desktop) {
+            desktop.advancedOpen = true
             const selector = find(parent, "graphicsProcessorSelector")
             check(selector !== null, "desktop selector exists")
             check(selector.visible === (count >= 2), "desktop row is hidden below two GPUs")
@@ -35,7 +36,6 @@ QtObject {
                 check(selector.items[2].codecs.join(",") === "h264,h265", "integrated fixture lists H.264 and H.265")
                 selector.expanded = true
             }
-            desktop.advancedOpen = true
         } else {
             const consoleScreen = find(parent, "consoleSettingsScreen")
             check(consoleScreen !== null, "console settings exists")

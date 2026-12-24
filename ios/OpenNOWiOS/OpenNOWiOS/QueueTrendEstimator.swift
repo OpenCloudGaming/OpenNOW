@@ -65,10 +65,12 @@ struct QueueTrendEstimator: Equatable {
     /// exactly the signal the stall detector needs.
     mutating func record(position: Int, at time: Date = Date()) {
         guard position >= 0, time.timeIntervalSinceReferenceDate.isFinite else { return }
-        if let last = samples.last, time <= last.time { return }
-        if let last = samples.last, last.position == position, time.timeIntervalSince(last.time) < 5 {
+        if let last = samples.last {
+            // Use the older elapsed-time API to avoid the iOS 27.2 Date comparison symbol.
+            let elapsed = time.timeIntervalSince(last.time)
+            guard elapsed > 0 else { return }
             // Poll cadence can be faster than the queue changes. Collapse the noise.
-            return
+            if last.position == position, elapsed < 5 { return }
         }
         samples.append(Sample(time: time, position: position))
         prune(now: time)

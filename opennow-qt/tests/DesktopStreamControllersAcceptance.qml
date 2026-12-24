@@ -125,26 +125,36 @@ QtObject {
         check(menu !== null, "the production menu navigation owner exists")
         generation.visible = true
         pointer.visible = true
+        generation.parent.forceLayout()
         need("streamFullscreenControl").forceActiveFocus()
         menu.moveMain(1)
         check(generation.activeFocus, "Down reaches frame generation after the fullscreen tile")
         menu.moveMain(1)
-        check(need("streamControllersRow").activeFocus, "Down leaves frame generation for Controllers")
+        check(need("streamQualityRow").activeFocus, "Down leaves frame generation for Stream quality")
+        need("streamStatsRow").forceActiveFocus()
+        menu.moveMain(0)
+        check(need("streamControllersRow").activeFocus, "Up returns from Statistics to Controllers")
         need("streamConsoleModeRow").forceActiveFocus()
         menu.moveMain(1)
         check(pointer.activeFocus, "Down reaches pointer lock after console mode")
         menu.moveMain(1)
-        check(need("streamEndSessionRow").activeFocus, "Down leaves pointer lock for End session")
+        check(need("streamLeaveRow").activeFocus, "Down leaves pointer lock for Leave stream")
+        menu.moveMain(1)
+        check(need("streamEndSessionRow").activeFocus, "Down reaches End session last")
+        menu.moveMain(0)
         menu.moveMain(0)
         check(pointer.activeFocus, "Up returns from End session to pointer lock")
         generation.visible = false
         pointer.visible = false
+        generation.parent.forceLayout()
         need("streamFullscreenControl").forceActiveFocus()
         menu.moveMain(1)
-        check(need("streamControllersRow").activeFocus, "Down skips hidden frame generation")
+        check(need("streamSoundControl").activeFocus, "Down reaches the last tile without frame generation")
+        menu.moveMain(1)
+        check(need("streamQualityRow").activeFocus, "Down leaves the tiles for Stream quality")
         need("streamConsoleModeRow").forceActiveFocus()
         menu.moveMain(1)
-        check(need("streamEndSessionRow").activeFocus, "Down skips hidden pointer lock")
+        check(need("streamLeaveRow").activeFocus, "Down skips hidden pointer lock")
         generation.visible = generationVisible
         pointer.visible = pointerVisible
         need("streamMenuBackToGame").forceActiveFocus()
@@ -165,7 +175,9 @@ QtObject {
         ShellStore.selectedGame = {title: "Cyberpunk 2077", imageUrl: ""}
         ShellStore.catalogGames = [{id: "cyberpunk", title: "Cyberpunk 2077", launchAppId: "1091500", variants: []}]
         ShellStore.activeSession = {sessionId: sessionId, appId: "1091500", phase: "ready", status: 2,
-            streamProfile: {height: 1440, codec: "av1"}}
+            streamProfile: {height: 1440, codec: "av1"}, transportMode: "nvst",
+            negotiatedStreamProfile: {width: 2560, height: 1440, fps: 120, codec: "AV1", colorQuality: "10bit_420", enableHdr: false}}
+        ShellStore.nativeRuntimeReady = true
         ShellStore.streamer = {status: "streaming", sessionId: sessionId, fps: 120, bitrateMbps: 48,
             transport: "nvst", codec: "av1", mediaBackend: "vaapi"}
         ShellStore.streamState = "streaming"
@@ -189,9 +201,11 @@ QtObject {
             check(need("streamMenuScrim").width < parent.width, "the scrim only darkens the drawer side")
             check(need("streamMenuEdgeShadow").x >= drawer.x + drawer.width - 8, "the shadow falls onto the game")
             for (const name of ["streamMenuConnection", "streamMicrophoneControl", "streamAntiAfkControl",
-                                "streamStatsControl", "streamFullscreenControl", "streamControllersRow",
-                                "streamInviteRow", "streamConsoleModeRow", "streamEndSessionRow"])
+                                "streamStatsControl", "streamFullscreenControl", "streamSoundControl",
+                                "streamQualityRow", "streamPictureRow", "streamMouseRow", "streamControllersRow",
+                                "streamStatsRow", "streamConsoleModeRow", "streamLeaveRow", "streamEndSessionRow"])
                 check(need(name).visible, name + " is shown")
+            check(!need("streamInviteRow").visible, "invites stay hidden while the service has none")
             check(need("streamMenuBackToGame").activeFocus, "Back to game starts focused")
             check(input.shellCaptureEnabled, "the open drawer keeps controller input away from the game")
             check(streamAlive(), "opening the drawer keeps the stream and the video item")
@@ -245,7 +259,7 @@ QtObject {
                     "End session already fits in the short drawer y=" + before.y + " view=" + scroll.height)
             }
             if (!end.activeFocus) {
-                check(shortTabs < 12, "Tab never reached End session on the short drawer")
+                check(shortTabs < 18, "Tab never reached End session on the short drawer")
                 shortTabs += 1
                 press(Qt.Key_Tab)
                 return false
@@ -283,8 +297,80 @@ QtObject {
             press(Qt.Key_Down)
         },
         function() {
+            check(need("streamSoundControl").activeFocus, "Down reaches the game sound tile")
+            press(Qt.Key_Return)
+        },
+        function() {
+            check(ShellStore.streamAudioMuted && !need("streamSoundControl").checked, "Enter mutes the game")
+            check(ShellStore.backgroundStreamState.audioMuted, "the mute reaches the native audio state")
+            press(Qt.Key_Return)
+        },
+        function() {
+            check(!ShellStore.streamAudioMuted, "Enter turns the game sound back on")
+            press(Qt.Key_Down)
+        },
+        function() {
+            check(need("streamQualityRow").activeFocus, "Down leaves the tiles for Stream quality")
+            press(Qt.Key_Return)
+        },
+        function() {
+            const page = need("streamSettingsPage")
+            if (!page.active || !need("streamBitrateSlider").control.activeFocus) return false
+            check(page.draftBitrate === 75 && page.draftFps === "120" && page.draftResolution === "2560x1440",
+                "the editor starts from the running stream")
+            const sizes = need("streamResolutionChoice").options.map(option => option.value)
+            check(sizes.indexOf("1920x1080") >= 0 && sizes[sizes.length - 1] === "2560x1440"
+                && sizes.indexOf("3840x2160") < 0 && sizes.indexOf("1920x1200") < 0,
+                "sizes keep the shape and stop at the one the session started with")
+            check(!need("streamQualityApply").enabled, "nothing to apply yet")
+            press(Qt.Key_Left)
+        },
+        function() {
+            const page = need("streamSettingsPage")
+            if (page.draftBitrate !== 74) return false
+            check(page.currentBitrate === 75, "the draft is not saved")
+            check(need("streamQualityApply").enabled, "a changed draft can be applied")
+            need("streamQualityReset").clicked()
+            check(page.draftBitrate === 75 && !page.draftChanged, "Undo changes goes back to the running stream")
+            press(Qt.Key_Escape)
+        },
+        function() {
+            check(!need("streamSettingsPage").active && need("streamQualityRow").activeFocus,
+                "Esc steps back to the row that opened the page")
+            need("streamMouseRow").clicked()
+        },
+        function() {
+            if (!need("streamMouseSensitivity").control.activeFocus) return false
+            press(Qt.Key_Right)
+        },
+        function() {
+            if (Number(ShellStore.settings.mouseSensitivity) !== 1.05) return false
+            press(Qt.Key_Escape)
+        },
+        function() {
+            need("streamPictureRow").clicked()
+            check(need("streamStretchRow").visible && !video.stretchToFill, "Picture starts without stretching")
+            need("streamStretchRow").clicked()
+            check(video.stretchToFill && need("streamStretchRow").checked, "Stretch to fill reaches the running picture")
+            need("streamStretchRow").clicked()
+            check(!video.stretchToFill, "Stretch to fill turns off again")
+            press(Qt.Key_Escape)
+        },
+        function() {
+            need("streamStatsRow").clicked()
+            check(need("desktopStreamStats").visible, "the overlay previews while its settings are open")
+            need("streamMetric-statsShowPing").clicked()
+            check(ShellStore.settings.statsShowPing === false, "a metric can be hidden in the stream")
+            need("streamMetric-statsShowPing").clicked()
+            press(Qt.Key_Escape)
+        },
+        function() {
+            check(!need("desktopStreamStats").visible, "the preview closes with the page")
+            check(streamAlive(), "every page keeps the stream and the video item")
+            need("streamControllersRow").forceActiveFocus()
+        },
+        function() {
             const row = need("streamControllersRow")
-            check(row.activeFocus, "Down leaves the grid for Controllers")
             check(row.subtitle === qsTr("%1 connected · dead zones and vibration").arg(2), "the row counts connected pads")
             press(Qt.Key_Return)
         },
@@ -652,6 +738,8 @@ QtObject {
                 items: ["Raptor", "Skimmer", "Griffon", "Jackal"], selected: 1, columns: 2}]
             input.steamActionSetChanged("Flying")
         }
+        const editor = {quality: "streamQualityRow", picture: "streamPictureRow", mouse: "streamMouseRow", stats: "streamStatsRow"}[name.split("-")[0]]
+        if (editor) need(editor).clicked()
         if (name.indexOf("controllers") === 0 || name === "disconnect" || name === "four") {
             need("streamControllersRow").clicked()
             if (name === "four") page.selectedInstanceId = xboxTwin.instanceId

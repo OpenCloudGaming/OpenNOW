@@ -139,7 +139,7 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
     var heroImageUrl: String? = nil
     var tvBannerUrl: String? = nil
     let launchAppId: String?
-    let launchOptions: [GameLaunchOption]
+    fileprivate(set) var launchOptions: [GameLaunchOption]
     let uuid: String?
     let summary: String?
     let longDescription: String?
@@ -164,6 +164,22 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
         }.max()
     }
 
+    var lastPlayedInstant: Date? {
+        launchOptions.compactMap { option in
+            option.lastPlayedDate.flatMap(Self.parseLastPlayedInstant)
+        }.max()
+    }
+
+    /// The service sends some timestamps without a time zone; those are UTC.
+    static func parseLastPlayedInstant(_ value: String) -> Date? {
+        let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count >= 19 else { return nil }
+        let hasZone = raw.dropFirst(10).contains { $0 == "Z" || $0 == "z" || $0 == "+" || $0 == "-" }
+        let timestamp = hasZone ? raw : raw + "Z"
+        let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        return (try? fractional.parse(timestamp)) ?? (try? Date.ISO8601FormatStyle().parse(timestamp))
+    }
+
     var ownedStorefronts: [String] {
         var seen = Set<String>()
         return launchOptions.filter(\.isOwned).compactMap { option in
@@ -176,7 +192,7 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
         return ["RTX 5080 Ready", "RTX", "HDR", "Reflex"].filter { labels.contains($0) }
     }
 
-    func fillingMissingMetadata(from fallback: CloudGame?) -> CloudGame {
+    func fillingMissingMetadata(from fallback: CloudGame?, preservingLibraryStatus: Bool = true) -> CloudGame {
         guard let fallback else { return self }
         let mergedScreenshots = Self.mergingArtworkURLs(screenshotUrls, fallback.screenshotUrls)
         return CloudGame(
@@ -193,7 +209,9 @@ struct CloudGame: Identifiable, Codable, Equatable, Sendable {
             launchOptions: launchOptions.map { option in
                 guard let previous = fallback.launchOptions.first(where: { $0.id == option.id }) else { return option }
                 var merged = option
-                merged.libraryStatus = option.libraryStatus ?? previous.libraryStatus
+                if preservingLibraryStatus {
+                    merged.libraryStatus = option.libraryStatus ?? previous.libraryStatus
+                }
                 merged.lastPlayedDate = option.lastPlayedDate ?? previous.lastPlayedDate
                 merged.storeURL = option.storeURL ?? previous.storeURL
                 return merged
@@ -759,6 +777,7 @@ struct SubscriptionSnapshot: Codable, Equatable {
     let remainingHours: Double
     let totalHours: Double
     let storageAddon: StorageAddon?
+    var dlssOverrideEntitlements: DLSSOverrideEntitlements? = nil
 }
 
 struct AccountConnector: Identifiable, Codable, Equatable {
@@ -773,14 +792,112 @@ struct AccountConnector: Identifiable, Codable, Equatable {
     let syncedGameCount: Int?
     let syncState: String?
     let syncDate: String?
+    var librarySyncSupported: Bool? = nil
+    var hasLinkedStoreEntry: Bool? = nil
+
+    var canSyncLibrary: Bool {
+        isLinked && (librarySyncSupported ?? (normalizeGameStore(store) == "STEAM"))
+    }
 
     var isLinked: Bool {
-        userDisplayName?.isEmpty == false ||
+        hasLinkedStoreEntry == true ||
+            userDisplayName?.isEmpty == false ||
             userIdentifier?.isEmpty == false ||
             expiresInSeconds != nil ||
             syncedGameCount != nil ||
             syncState?.isEmpty == false ||
             syncDate?.isEmpty == false
+    }
+
+    func librarySyncFinished(since previous: AccountConnector) -> Bool {
+        guard syncState == "SYNC_SUCCESS", let syncDate,
+              let latest = Self.parseSyncDate(syncDate) else { return false }
+        guard let old = previous.syncDate.flatMap(Self.parseSyncDate) else { return true }
+        return latest > old
+    }
+
+    private static func parseSyncDate(_ value: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+            ?? (try? Date.ISO8601FormatStyle().parse(value))
+    }
+}
+
+struct AccountLibrarySyncFeedback {
+    let message: String
+    var failed = false
+}
+
+/// Carries what a fresh library says the player owns over to the catalog's copies of those games.
+enum LibrarySyncOwnership {
+    /// `syncedStore` is a store whose sync just completed: platform ownership it no longer
+    /// reports is gone. Without it ownership is only ever added.
+    static func applying(from library: [CloudGame], to catalog: [CloudGame],
+                         syncedStore: String? = nil) -> [CloudGame] {
+        let store = syncedStore.map(normalizeGameStore)
+        var ownedVariantsByGame: [String: [String: String]] = [:]
+        for game in library {
+            let key = catalogStableGameKey(game)
+            for option in game.launchOptions where option.isOwned {
+                guard let status = option.libraryStatus else { continue }
+                ownedVariantsByGame[key, default: [:]][option.id.uppercased()] = status
+            }
+        }
+        return catalog.map { game in
+            let ownedVariants = ownedVariantsByGame[catalogStableGameKey(game)]
+            guard ownedVariants != nil || store != nil else { return game }
+            var result = game
+            result.launchOptions = game.launchOptions.map { option in
+                let platformSynced = option.libraryStatus?.uppercased() == "PLATFORM_SYNC"
+                if let store {
+                    guard normalizeGameStore(option.storefront) == store else { return option }
+                    // A completed store sync can drop platform ownership. Manual additions remain.
+                    guard platformSynced || !option.isOwned else { return option }
+                } else if option.isOwned {
+                    return option
+                }
+                var updated = option
+                if let status = ownedVariants?[option.id.uppercased()] {
+                    updated.libraryStatus = status
+                } else if platformSynced, store != nil {
+                    updated.libraryStatus = "NOT_OWNED"
+                }
+                return updated
+            }
+            return result
+        }
+    }
+
+    /// The library and catalog after a sync, with each library game listing the catalog's variants.
+    static func afterSync(library: [CloudGame], catalog: [CloudGame], syncedStore: String?)
+        -> (library: [CloudGame], catalog: [CloudGame]) {
+        var updatedCatalog = applying(from: library, to: catalog, syncedStore: syncedStore)
+        var games = library
+        if let store = syncedStore.map(normalizeGameStore) {
+            let variantsByGame = Dictionary(updatedCatalog.map { (catalogStableGameKey($0), $0.launchOptions) },
+                                            uniquingKeysWith: { first, _ in first })
+            games = library.map { game in
+                guard let variants = variantsByGame[catalogStableGameKey(game)] else { return game }
+                let byID = Dictionary(variants.map { ($0.id.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
+                var unmatched = Set(byID.keys)
+                var result = game
+                result.launchOptions = game.launchOptions.map { option in
+                    let id = option.id.uppercased()
+                    unmatched.remove(id)
+                    guard let variant = byID[id],
+                          variant.isOwned || normalizeGameStore(option.storefront) == store else { return option }
+                    var merged = option
+                    merged.libraryStatus = variant.libraryStatus
+                    return merged
+                } + variants.filter { unmatched.contains($0.id.uppercased()) }
+                return result
+            }
+        }
+        // A purchase the catalog has not listed yet still shows up.
+        var seen = Set(updatedCatalog.map(catalogStableGameKey))
+        updatedCatalog += games.filter { game in
+            game.launchOptions.contains(where: \.isOwned) && seen.insert(catalogStableGameKey(game)).inserted
+        }
+        return (LibraryGameCollection.games(synced: games, catalog: updatedCatalog, imported: []), updatedCatalog)
     }
 }
 
@@ -1050,6 +1167,12 @@ struct PendingLaunchRequest: Equatable {
     let launchOption: GameLaunchOption?
 }
 
+struct PendingLaunchInputChoice: Identifiable, Sendable {
+    let id: UUID
+    let gameTitle: String
+    let modes: [LaunchInputMode]
+}
+
 /// A launch that would end a session already running on another game.
 struct LaunchConflict: Identifiable, Equatable {
     let runningGame: CloudGame
@@ -1142,44 +1265,61 @@ struct GameStreamOverride: Codable, Equatable {
     }
 }
 
-/// The stream fields a launch link asks for (`?codec=`, `?resolution=`, `?fps=`). They go on top
+/// The stream fields a launch link asks for (`codec`, `resolution`, `fps`, `bitrate`, `hdr`). They go on top
 /// of the game's own settings, so a link's choice wins over both those and the global settings.
 struct DeepLinkStreamOverride: Equatable {
     var codec: String?
-    /// A known resolution choice, with its aspect ratio.
-    var resolution: StreamSettingsResolver.StreamResolutionChoice?
+    /// A known resolution choice or a custom size. Only a known choice carries an aspect ratio.
+    var resolution: (value: String, aspectRatio: String?)?
     var fps: Int?
+    var bitrate: Int?
+    var hdr: Bool?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.codec == rhs.codec && lhs.resolution?.value == rhs.resolution?.value
+            && lhs.fps == rhs.fps && lhs.bitrate == rhs.bitrate && lhs.hdr == rhs.hdr
+    }
 
     /// Nil when the link asks for nothing this understands.
     init?(query: [String: String]) {
-        if let rawCodec = query["codec"] ?? query["videoCodec"],
-           let codec = NativeStreamVideoCodec.normalized(rawCodec) {
-            self.codec = codec.rawValue
+        func value(_ key: String) -> String? {
+            query[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
-        if let rawResolution = query["resolution"] {
-            let trimmed = rawResolution.trimmingCharacters(in: .whitespacesAndNewlines)
-            resolution = StreamSettingsResolver.resolutionChoices.first {
-                $0.value.caseInsensitiveCompare(trimmed) == .orderedSame
-            }
+
+        codec = (value("codec") ?? value("videoCodec")).flatMap(NativeStreamVideoCodec.normalized)?.rawValue
+        resolution = value("resolution").flatMap(StreamSettingsResolver.externalResolutionChoice)
+        fps = value("fps").flatMap(Int.init).flatMap { (30...120).contains($0) ? $0 : nil }
+        bitrate = value("bitrate").flatMap(Int.init).flatMap {
+            StreamSettingsResolver.externalBitrateRangeMbps.contains($0) ? $0 : nil
         }
-        if let rawFPS = query["fps"], let fps = Int(rawFPS), [30, 60, 120].contains(fps) {
-            self.fps = fps
+        switch value("hdr") {
+        case "true", "1", "on": hdr = true
+        case "false", "0", "off": hdr = false
+        default: hdr = nil
         }
-        guard codec != nil || resolution != nil || fps != nil else { return nil }
+        guard codec != nil || resolution != nil || fps != nil || bitrate != nil || hdr != nil else { return nil }
     }
 
-    func applied(to settings: AppSettings) -> AppSettings {
-        var updated = settings
-        if let codec { updated.preferredCodec = codec }
+    func applied(to saved: AppSettings, hdrAvailable: Bool = false) -> AppSettings {
+        var updated = saved
         if let resolution {
-            updated.streamPreset = .custom
-            updated.preferredAspectRatio = resolution.aspectRatio
+            updated.preferredAspectRatio = resolution.aspectRatio ?? updated.preferredAspectRatio
             updated.preferredResolution = resolution.value
         }
-        if let fps {
-            updated.streamPreset = .custom
-            updated.preferredFPS = fps
+        if let fps { updated.preferredFPS = fps }
+        if let bitrate { updated.maxBitrateMbps = bitrate }
+        if let hdr {
+            if !hdr {
+                updated.hdrEnabled = false
+            } else if hdrAvailable && (codec == nil || codec == "H265") {
+                updated = StreamSettingsResolver.selectingHDR(true, in: updated, h265Available: true)
+            }
         }
+        if let codec {
+            updated.preferredCodec = codec
+            if codec == "H264" { updated.hdrEnabled = false }
+        }
+        if updated != saved { updated.streamPreset = .custom }
         updated.normalizeStreamDefaults()
         return updated
     }
@@ -1198,6 +1338,7 @@ struct AppSettings: Codable, Equatable {
     var experimentalDesktop444TouchEnabled: Bool = false
     var preferredColorQuality: String = StreamColorQuality.eightBit420.rawValue
     var hdrEnabled: Bool = false
+    var dlssOverrides = DLSSOverrides()
     var maxBitrateMbps: Int
     var keyboardLayout: String
     var gameLanguage: String
@@ -1374,6 +1515,7 @@ struct AppSettings: Codable, Equatable {
         case experimentalDesktop444TouchEnabled
         case preferredColorQuality
         case hdrEnabled
+        case dlssOverrides
         case maxBitrateMbps
         case keyboardLayout
         case gameLanguage
@@ -1523,6 +1665,7 @@ struct AppSettings: Codable, Equatable {
         experimentalDesktop444TouchEnabled = try container.decodeIfPresent(Bool.self, forKey: .experimentalDesktop444TouchEnabled) ?? false
         preferredColorQuality = try container.decodeIfPresent(String.self, forKey: .preferredColorQuality) ?? StreamColorQuality.eightBit420.rawValue
         hdrEnabled = try container.decodeIfPresent(Bool.self, forKey: .hdrEnabled) ?? false
+        dlssOverrides = (try? container.decode(DLSSOverrides.self, forKey: .dlssOverrides)) ?? .init()
         maxBitrateMbps = try container.decodeIfPresent(Int.self, forKey: .maxBitrateMbps) ?? 0
         keyboardLayout = try container.decodeIfPresent(String.self, forKey: .keyboardLayout) ?? "en-US"
         gameLanguage = try container.decodeIfPresent(String.self, forKey: .gameLanguage) ?? "en_US"
@@ -1770,6 +1913,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     mutating func normalizeStreamDefaults() {
+        dlssOverrides.normalize()
         controllerRumbleStrength = NativeStreamControllerRumbleGain.normalize(controllerRumbleStrength)
         if sessionReportDefaultVersion < appSettingsSessionReportDefaultVersion {
             showSessionReportAfterStream = false
@@ -2590,6 +2734,19 @@ enum StreamSettingsResolver {
         aspectRatioOptions.contains(value) ? value : "16:9"
     }
 
+    /// The bitrates a link may ask for. `normalizeStreamDefaults` then snaps to a preset.
+    static let externalBitrateRangeMbps = 5...150
+
+    static func externalResolutionChoice(_ value: String) -> (value: String, aspectRatio: String?)? {
+        guard let size = parseResolution(value) else { return nil }
+        let resolution = "\(size.width)x\(size.height)"
+        let known = resolutionChoices.first { $0.value == resolution }
+        // Any app or web page can open a link, so a custom size must be one a stream can use.
+        guard known != nil || (size.width >= 640 && size.height >= 360
+            && size.width.isMultiple(of: 2) && size.height.isMultiple(of: 2)) else { return nil }
+        return (resolution, known?.aspectRatio)
+    }
+
     static func normalizedResolution(_ value: String, aspectRatio: String) -> String {
         normalizedResolution(value, aspectRatio: aspectRatio, maxPlan: .ultimate)
     }
@@ -2729,8 +2886,8 @@ enum StreamSettingsResolver {
         guard parts.count == 2,
               let width = Int(parts[0]),
               let height = Int(parts[1]),
-              width > 0,
-              height > 0 else {
+              (1...16_384).contains(width),
+              (1...16_384).contains(height) else {
             return nil
         }
         return (width, height)
@@ -3617,9 +3774,9 @@ enum CloudMatchStreamingFeatureRequest {
         }
     }
 
-    static func build(settings: AppSettings, profile: StreamVideoProfile,
-                      bitDepth: Int, chromaFormat: Int) -> [String: Any] {
-        [
+    static func build(settings: AppSettings, profile: StreamVideoProfile, bitDepth: Int, chromaFormat: Int,
+                      dlssEntitlements: DLSSOverrideEntitlements? = nil) -> [String: Any] {
+        var features: [String: Any] = [
             "reflex": profile.fps >= 120,
             // CloudMatch uses enums, unlike the literal bit count in the NVST SDP.
             "bitDepth": bitDepth == 10 ? 1 : 0,
@@ -3634,6 +3791,10 @@ enum CloudMatchStreamingFeatureRequest {
             "prefilterNoiseReduction": 0,
             "hudStreamingMode": 0
         ]
+        if let overrides = settings.dlssOverrides.sessionRequest(entitlements: dlssEntitlements) {
+            features["dlssOverrides"] = overrides
+        }
+        return features
     }
 }
 
@@ -3686,6 +3847,7 @@ actor GFNAPIClient {
     }
 
     private let session: URLSession
+    private var cachedProxySession: (proxy: SessionProxyConfiguration, session: URLSession)?
 
     init(session: URLSession? = nil) {
         if let session {
@@ -3715,9 +3877,18 @@ actor GFNAPIClient {
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
-        let urlSession = Self.shouldUseSessionProxy(for: url, settings: sessionSettings)
-            ? proxiedSession(settings: sessionSettings)
-            : self.session
+        let urlSession: URLSession
+        if let sessionSettings, sessionSettings.sessionProxyEnabled,
+           let host = url.host, Self.isZoneHostname(host) {
+            guard let proxy = SessionProxyConfiguration.parse(sessionSettings.sessionProxyUrl) else {
+                throw NSError(domain: "OpenNOW.Network", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: String(localized: "Enter a valid Session Proxy URL in Settings.")
+                ])
+            }
+            urlSession = proxiedSession(proxy)
+        } else {
+            urlSession = session
+        }
         let (data, response) = try await DiagnosticsHTTPRecorder.data(
             for: req,
             using: urlSession,
@@ -3729,35 +3900,24 @@ actor GFNAPIClient {
         return (data, http)
     }
 
-    private static func shouldUseSessionProxy(for url: URL, settings: AppSettings?) -> Bool {
-        guard let settings,
-              settings.sessionProxyEnabled,
-              !settings.sessionProxyUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let host = url.host else {
-            return false
-        }
-        return isZoneHostname(host)
-    }
-
-    private func proxiedSession(settings: AppSettings?) -> URLSession {
-        guard let settings,
-              let proxyURL = URL(string: settings.sessionProxyUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let proxyHost = proxyURL.host else {
-            return session
+    private func proxiedSession(_ proxy: SessionProxyConfiguration) -> URLSession {
+        if let cachedProxySession, cachedProxySession.proxy == proxy {
+            return cachedProxySession.session
         }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
-        let scheme = (proxyURL.scheme ?? "http").lowercased()
-        let port = proxyURL.port ?? (scheme == "https" ? 443 : 80)
         config.connectionProxyDictionary = [
             "HTTPEnable": true,
-            "HTTPProxy": proxyHost,
-            "HTTPPort": port,
+            "HTTPProxy": proxy.host,
+            "HTTPPort": proxy.port,
             "HTTPSEnable": true,
-            "HTTPSProxy": proxyHost,
-            "HTTPSPort": port
+            "HTTPSProxy": proxy.host,
+            "HTTPSPort": proxy.port
         ]
-        return URLSession(configuration: config)
+        let session = URLSession(configuration: config)
+        cachedProxySession?.session.finishTasksAndInvalidate()
+        cachedProxySession = (proxy, session)
+        return session
     }
 
     private func parseJSON(_ data: Data) throws -> [String: Any] {
@@ -3795,39 +3955,39 @@ actor GFNAPIClient {
         ]
     }
 
-    func fetchProviders() async -> [LoginProvider] {
-        do {
-            let (data, response) = try await request(
-                url: GFNConstants.serviceUrlsEndpoint,
-                headers: headersForOAuth()
-            )
-            guard (200..<300).contains(response.statusCode) else { return [GFNConstants.defaultProvider] }
-            let json = try parseJSON(data)
-            let gfnInfo = json["gfnServiceInfo"] as? [String: Any]
-            let endpoints = gfnInfo?["gfnServiceEndpoints"] as? [[String: Any]] ?? []
-            let providers = endpoints.compactMap { item -> LoginProvider? in
-                guard let idp = item["idpId"] as? String, !idp.isEmpty,
-                      let rawURL = item["streamingServiceUrl"] as? String,
-                      let parsedURL = URLComponents(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                      parsedURL.scheme?.lowercased() == "https",
-                      let host = parsedURL.host, !host.isEmpty,
-                      !host.hasPrefix("."), !host.contains("..") else {
-                    return nil
-                }
-                let rawCode = (item["loginProviderCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let code = rawCode.isEmpty ? "NVIDIA" : rawCode
-                let rawName = (item["loginProviderDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let name = rawName.isEmpty ? code : rawName
-                let prio = item["loginProviderPriority"] as? Int ?? 0
-                let display = (code == "BPC") ? "bro.game" : name
-                let port = parsedURL.port.map { $0 == 443 ? "" : ":\($0)" } ?? ""
-                let normalizedURL = "https://\(host)\(port)/"
-                return LoginProvider(idpId: idp, code: code, displayName: display, streamingServiceUrl: normalizedURL, priority: prio)
-            }.sorted { $0.priority == $1.priority ? $0.displayName < $1.displayName : $0.priority < $1.priority }
-            return providers.isEmpty ? [GFNConstants.defaultProvider] : providers
-        } catch {
-            return [GFNConstants.defaultProvider]
+    func fetchProviders() async throws -> [LoginProvider] {
+        let (data, response) = try await request(
+            url: GFNConstants.serviceUrlsEndpoint,
+            headers: headersForOAuth()
+        )
+        guard (200..<300).contains(response.statusCode) else {
+            throw responseError(domain: "OpenNOW.Providers", response: response, data: data,
+                                fallback: "Providers could not be refreshed.")
         }
+        let json = try parseJSON(data)
+        let gfnInfo = json["gfnServiceInfo"] as? [String: Any]
+        let endpoints = gfnInfo?["gfnServiceEndpoints"] as? [[String: Any]] ?? []
+        let providers = endpoints.compactMap { item -> LoginProvider? in
+            guard let idp = item["idpId"] as? String, !idp.isEmpty,
+                  let rawURL = item["streamingServiceUrl"] as? String,
+                  let parsedURL = URLComponents(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  parsedURL.scheme?.lowercased() == "https",
+                  let host = parsedURL.host, !host.isEmpty,
+                  !host.hasPrefix("."), !host.contains("..") else {
+                return nil
+            }
+            let rawCode = (item["loginProviderCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let code = rawCode.isEmpty ? "NVIDIA" : rawCode
+            let rawName = (item["loginProviderDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = rawName.isEmpty ? code : rawName
+            let prio = item["loginProviderPriority"] as? Int ?? 0
+            let display = (code == "BPC") ? "bro.game" : name
+            let port = parsedURL.port.map { $0 == 443 ? "" : ":\($0)" } ?? ""
+            let normalizedURL = "https://\(host)\(port)/"
+            return LoginProvider(idpId: idp, code: code, displayName: display, streamingServiceUrl: normalizedURL, priority: prio)
+        }.sorted { $0.priority == $1.priority ? $0.displayName < $1.displayName : $0.priority < $1.priority }
+        guard !providers.isEmpty else { throw URLError(.cannotParseResponse) }
+        return providers
     }
 
     func login(
@@ -4479,7 +4639,8 @@ actor GFNAPIClient {
             isUnlimited: isUnlimited,
             remainingHours: remaining,
             totalHours: total,
-            storageAddon: storageAddon
+            storageAddon: storageAddon,
+            dlssOverrideEntitlements: DLSSOverrideEntitlements(subscription: json)
         )
     }
 
@@ -4511,7 +4672,7 @@ actor GFNAPIClient {
             (addon["status"] as? String) == "OK"
     }
 
-    func fetchAccountConnectors(session: AuthSession) async throws -> [AccountConnector] {
+    func fetchAccountConnectors(session: AuthSession, timeoutInterval: TimeInterval? = nil) async throws -> [AccountConnector] {
         let token = session.tokens.idToken ?? session.tokens.accessToken
         let query = """
         query GetAccountConnectors($locale: String!, $stringsKey: [String]!) {
@@ -4564,7 +4725,8 @@ actor GFNAPIClient {
             url: URL(string: GFNConstants.graphQL)!,
             method: "POST",
             headers: Self.desktopGraphQLHeaders(token: token, contentType: "application/json; charset=utf-8"),
-            body: body
+            body: body,
+            timeoutInterval: timeoutInterval
         )
         guard response.statusCode == 200 else {
             let text = String(data: data, encoding: .utf8) ?? "unknown"
@@ -4588,7 +4750,9 @@ actor GFNAPIClient {
         var connectors = (((dataObject["appStoreDefinitions"] as? [[String: Any]]) ?? []).compactMap { raw -> AccountConnector? in
             guard let storeId = raw["store"] as? String, !storeId.isEmpty else { return nil }
             let metadata = raw["accountLinkingMetadata"] as? [String: Any]
-            let featureSupported = ((raw["features"] as? [[String: Any]]) ?? []).contains { feature in
+            let features = raw["features"] as? [[String: Any]] ?? []
+            let librarySyncSupported = features.first { $0["__typename"] as? String == "AccountGamesSyncing" }?["supported"] as? Bool
+            let featureSupported = features.contains { feature in
                 (feature["supported"] as? Bool) == true &&
                     ((feature["__typename"] as? String) == "AccountLinkingSso" ||
                      (feature["__typename"] as? String) == "AccountGamesSyncing")
@@ -4608,7 +4772,9 @@ actor GFNAPIClient {
                 expiresInSeconds: Self.toPositiveInt(linked?["expiresIn"]),
                 syncedGameCount: Self.toPositiveInt(sync?["totalNumberOfSyncedGfnGames"]),
                 syncState: sync?["syncState"] as? String,
-                syncDate: sync?["syncDate"] as? String
+                syncDate: sync?["syncDate"] as? String,
+                librarySyncSupported: librarySyncSupported,
+                hasLinkedStoreEntry: userStores[normalizedStoreId] != nil
             )
         })
         if !connectors.contains(where: { normalizeGameStore($0.store) == "STEAM" }) {
@@ -4625,7 +4791,8 @@ actor GFNAPIClient {
                     expiresInSeconds: Self.toPositiveInt(linked?["expiresIn"]),
                     syncedGameCount: Self.toPositiveInt(sync?["totalNumberOfSyncedGfnGames"]),
                     syncState: sync?["syncState"] as? String,
-                    syncDate: sync?["syncDate"] as? String
+                    syncDate: sync?["syncDate"] as? String,
+                    hasLinkedStoreEntry: userStores["STEAM"] != nil
                 )
             )
         }
@@ -4660,6 +4827,21 @@ actor GFNAPIClient {
             throw NSError(domain: "OpenNOW.AccountConnectors", code: 2, userInfo: [NSLocalizedDescriptionKey: "Store connection did not return a login URL"])
         }
         return url
+    }
+
+    func requestAccountLibrarySync(store: String, session: AuthSession) async throws {
+        let token = session.tokens.idToken ?? session.tokens.accessToken
+        let url = GFNConstants.accountLinkingBase
+            .appendingPathComponent("sync")
+            .appendingPathComponent(Self.accountLinkingPlatform(store))
+        var headers = Self.accountLinkingHeaders(token: token)
+        headers["Content-Type"] = "application/json"
+        let (_, response) = try await request(url: url, method: "POST", headers: headers, body: Data("{}".utf8))
+        guard response.statusCode == 202 else {
+            throw NSError(domain: "OpenNOW.AccountConnectors", code: response.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: String(localized: "NVIDIA could not start the library sync (HTTP \(response.statusCode)).")
+            ])
+        }
     }
 
     func disconnectAccountConnector(store: String, session: AuthSession) async throws {
@@ -4745,7 +4927,8 @@ actor GFNAPIClient {
         launchAppIdOverride: String? = nil,
         launcherName: String = "Auto",
         deviceId: String,
-        accountLinked: Bool = true
+        accountLinked: Bool = true,
+        dlssEntitlements: DLSSOverrideEntitlements? = nil
     ) async throws -> ActiveSession {
         let resolvedLaunchAppId = launchAppIdOverride ?? game.launchAppId
         guard let launchAppId = resolvedLaunchAppId, !launchAppId.isEmpty else {
@@ -4773,7 +4956,8 @@ actor GFNAPIClient {
             deviceProfile: deviceProfile,
             deviceHashId: deviceId,
             accountLinked: accountLinked,
-            streamingBaseURL: base
+            streamingBaseURL: base,
+            dlssEntitlements: dlssEntitlements
         )
         Logger(subsystem: "OpenNOWiOS", category: "GFNAPI").info(
             "Session create profile=\(streamProfile.width)x\(streamProfile.height) fps=\(streamProfile.fps) codec=\(settings.preferredCodec, privacy: .public) color=\(settings.preferredColorQuality, privacy: .public) hdr=\(settings.hdrEnabled) identity=\(deviceProfile.clientPlatformName, privacy: .public)"
@@ -5174,7 +5358,8 @@ actor GFNAPIClient {
         streamingBaseUrl: String,
         vpcId: String,
         settings: AppSettings,
-        deviceId: String
+        deviceId: String,
+        touchProvisioned: Bool? = nil
     ) async throws -> ActiveSession {
         var pending = ActiveSession(
             id: candidate.id, game: game, startedAt: .now, status: candidate.status,
@@ -5185,6 +5370,7 @@ actor GFNAPIClient {
         )
         pending.sessionControlBaseUrl = candidate.sessionControlBaseUrl
         pending.allocatedAppId = candidate.appId
+        pending.touchProvisioned = touchProvisioned
         let hydrated = try await pollSession(session: session, activeSession: pending, settings: settings)
         return mergeQueueSessionState(previous: pending, next: hydrated)
     }
@@ -6556,7 +6742,8 @@ actor GFNAPIClient {
         deviceProfile: StreamDeviceProfile,
         deviceHashId: String,
         accountLinked: Bool,
-        streamingBaseURL: String
+        streamingBaseURL: String,
+        dlssEntitlements: DLSSOverrideEntitlements?
     ) -> Data {
         let hdrEnabled = settings.hdrEnabled
         let colorQuality = StreamSettingsResolver.colorQuality(for: settings)
@@ -6615,12 +6802,12 @@ actor GFNAPIClient {
                 "accountLinked": accountLinked,
                 "enablePersistingInGameSettings": deviceProfile.persistsInGameSettings,
                 "userAge": 26,
-                "requestedStreamingFeatures": requestedStreamingFeatures(
+                "requestedStreamingFeatures": CloudMatchStreamingFeatureRequest.build(
                     settings: settings,
                     profile: profile,
                     bitDepth: bitDepth,
                     chromaFormat: chromaFormat,
-                    hdrEnabled: hdrEnabled
+                    dlssEntitlements: dlssEntitlements
                 )
             ]
         ]
@@ -6695,30 +6882,18 @@ actor GFNAPIClient {
                 "enablePersistingInGameSettings": deviceProfile.persistsInGameSettings,
                 "secureRTSPSupported": false,
                 "userAge": 26,
-                "requestedStreamingFeatures": requestedStreamingFeatures(
+                // DLSS is configured by CREATE. Leave the allocation's settings intact on RESUME.
+                "requestedStreamingFeatures": CloudMatchStreamingFeatureRequest.build(
                     settings: settings,
                     profile: profile,
                     bitDepth: bitDepth,
-                    chromaFormat: chromaFormat,
-                    hdrEnabled: hdrEnabled
+                    chromaFormat: chromaFormat
                 )
             ],
             "metaData": []
         ]
         return (try? JSONSerialization.data(withJSONObject: NativeStreamNVSTConfiguration.requestBody(body,
             enabled: settings.experimentalNativeNVSTEnabled, streamingBaseURL: streamingBaseURL))) ?? Data()
-    }
-
-    private static func requestedStreamingFeatures(
-        settings: AppSettings,
-        profile: StreamVideoProfile,
-        bitDepth: Int,
-        chromaFormat: Int,
-        hdrEnabled: Bool
-    ) -> [String: Any] {
-        CloudMatchStreamingFeatureRequest.build(
-            settings: settings, profile: profile, bitDepth: bitDepth, chromaFormat: chromaFormat
-        )
     }
 
     private static func hdrDisplayData() -> [String: Any] {
@@ -6826,6 +7001,8 @@ private enum AuthKeychainStore {
 final class OpenNOWStore: ObservableObject {
     let sessionHistory = StreamSessionHistoryStore()
     @Published private(set) var user: UserProfile?
+    @Published private(set) var providerRefreshFailed = false
+    @Published private(set) var isRefreshingProviders = false
     @Published private(set) var providers: [LoginProvider] = []
     @Published private(set) var allGames: [CloudGame] = [] {
         didSet { invalidateCatalogPresentation() }
@@ -6845,6 +7022,7 @@ final class OpenNOWStore: ObservableObject {
     @Published private(set) var availableRegions: [StreamRegion] = []
     @Published private(set) var loadingAccountConnectors = false
     @Published private(set) var connectorActionStore: String?
+    @Published private(set) var connectorSyncFeedback: AccountLibrarySyncFeedback?
     @Published private(set) var switchingAccountUserId: String?
     @Published var settings: AppSettings
     @Published var searchText = "" {
@@ -6903,6 +7081,7 @@ final class OpenNOWStore: ObservableObject {
 
     /// A launch that is waiting on the user to confirm ending the session it would replace.
     @Published private(set) var pendingLaunchConflict: LaunchConflict?
+    @Published private(set) var pendingLaunchInputChoice: PendingLaunchInputChoice?
     @Published private(set) var pendingTerminationConfirmation: SessionTerminationConfirmation?
 
     /// The last failure, classified. `lastError` still carries the same text for anything that
@@ -6926,6 +7105,8 @@ final class OpenNOWStore: ObservableObject {
     private var sessionOperationGeneration = UUID()
     private var streamPresentationGeneration = UUID()
     private var sessionPollTask: Task<Void, Never>?
+    private var sessionPollID: UUID?
+    private var launchInputReply: CheckedContinuation<LaunchInputMode?, Never>?
     private var sessionReconciliationTask: Task<Void, Never>?
     private var endedSessionIDs: [String] = []
     private var launchTask: Task<Void, Never>?
@@ -6942,6 +7123,9 @@ final class OpenNOWStore: ObservableObject {
     private var catalogCacheGeneration = UUID()
     private var catalogContentGeneration = UUID()
     private var catalogHydrationTask: Task<Void, Never>?
+    /// The account generation whose catalog is being read, so a library sync can wait its turn.
+    private var catalogRefreshScope: UUID?
+    private var catalogRefreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var accountRefreshTask: Task<Void, Never>?
     private var backgroundRefreshingAccountUserId: String?
     #if os(tvOS)
@@ -7079,7 +7263,14 @@ final class OpenNOWStore: ObservableObject {
     /// then a launch link's choices, normalized and resolved for this device.
     func launchStreamSettings(for game: CloudGame, streamOverride: DeepLinkStreamOverride? = nil) -> AppSettings {
         var launchSettings = settings.applyingGameStreamOverride(forGameKey: catalogStableGameKey(game))
-        if let streamOverride { launchSettings = streamOverride.applied(to: launchSettings) }
+        if let streamOverride {
+            let hdrAvailable = StreamSettingsResolver.isHDRAvailable(
+                subscription: subscription,
+                fallbackMembershipTier: user?.membershipTier
+            ) && UIScreen.main.potentialEDRHeadroom > 1
+                && NativeStreamCodecProbe.report().capability(for: .h265)?.launchSafe == true
+            launchSettings = streamOverride.applied(to: launchSettings, hdrAvailable: hdrAvailable)
+        }
         launchSettings.normalizeStreamDefaults()
         return nativeLaunchSettings(for: launchSettings, context: "launch")
     }
@@ -7279,8 +7470,20 @@ final class OpenNOWStore: ObservableObject {
     }
 
     func refreshProviders() async {
-        let fetchedProviders = await api.fetchProviders()
-        providers = fetchedProviders.isEmpty ? [GFNConstants.defaultProvider] : fetchedProviders
+        guard !isRefreshingProviders else { return }
+        isRefreshingProviders = true
+        defer { isRefreshingProviders = false }
+        do {
+            let fetched = try await api.fetchProviders()
+            try Task.checkCancellation()
+            if providers != fetched { providers = fetched }
+            providerRefreshFailed = false
+        } catch where OpenNOWErrorPresenter.isCancellation(error) {
+            return
+        } catch {
+            if providers.isEmpty { providers = [GFNConstants.defaultProvider] }
+            providerRefreshFailed = true
+        }
         if settings.selectedProviderIdpId.isEmpty {
             settings.selectedProviderIdpId = providers.first?.idpId ?? GFNConstants.defaultProvider.idpId
             persistSettings()
@@ -7821,10 +8024,13 @@ final class OpenNOWStore: ObservableObject {
     }
 
     private func clearAccountScopedState() {
+        if let catalogRefreshScope { finishCatalogRefresh(for: catalogRefreshScope) }
+        connectorSyncFeedback = nil
         catalogCacheGeneration = UUID()
         catalogHydrationTask?.cancel()
         catalogHydrationTask = nil
         sessionOperationGeneration = UUID()
+        cancelLaunchInputChoice()
         reopenToken = UUID()
         catalogSearchTask?.cancel()
         catalogSearchTask = nil
@@ -7867,13 +8073,16 @@ final class OpenNOWStore: ObservableObject {
     }
 
     func refreshCatalog() async {
-        guard !isLoadingGames, !isLoadingFullCatalog, let session = authSession else { return }
+        guard !isLoadingGames, !isLoadingFullCatalog, catalogRefreshScope != catalogCacheGeneration,
+              let session = authSession else { return }
         catalogError = nil
         let requestedUserId = session.user.userId
         let requestedGeneration = authGeneration
         let requestedCacheGeneration = catalogCacheGeneration
+        catalogRefreshScope = requestedCacheGeneration
         isLoadingGames = true
         defer {
+            finishCatalogRefresh(for: requestedCacheGeneration)
             if accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) {
                 isLoadingGames = false
                 isLoadingFullCatalog = false
@@ -7889,7 +8098,7 @@ final class OpenNOWStore: ObservableObject {
             }
 
             let (fetchedMainGames, vpcId, regions, loadedCompleteCatalog) = try await api.fetchMainGames(session: refreshed)
-            let mainGames = preservingCatalogMetadata(in: fetchedMainGames, from: allGames)
+            var mainGames = preservingCatalogMetadata(in: fetchedMainGames, from: allGames)
             var libraryWarning: String?
             let fetchedLibrary: [CloudGame]
             do {
@@ -7904,6 +8113,10 @@ final class OpenNOWStore: ObservableObject {
             let library = preservingCatalogMetadata(in: fetchedLibrary, from: libraryGames + allGames)
             let filteredRegions = regions.filter {
                 !StreamZonePolicy.isBlocked($0.url) && !StreamZonePolicy.isBlocked($0.name)
+            }
+            // A library that could not be read says nothing about what is owned now.
+            if libraryWarning == nil {
+                mainGames = LibrarySyncOwnership.applying(from: fetchedLibrary, to: mainGames)
             }
 
             guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
@@ -7939,7 +8152,9 @@ final class OpenNOWStore: ObservableObject {
                 guard accountIsCurrent(requestedUserId, generation: requestedGeneration, catalogGeneration: requestedCacheGeneration) else { return }
                 let merged = preservingCatalogMetadata(in: catalog, from: mainGames + allGames + library)
                 var seen = Set(merged.map { catalogStableGameKey($0) })
-                allGames = merged + (mainGames + library).filter { seen.insert(catalogStableGameKey($0)).inserted }
+                let combined = merged + (mainGames + library).filter { seen.insert(catalogStableGameKey($0)).inserted }
+                allGames = libraryWarning == nil
+                    ? LibrarySyncOwnership.applying(from: fetchedLibrary, to: combined) : combined
                 libraryGames = LibraryGameCollection.games(synced: library, catalog: allGames, imported: [])
                 await persistCachedCatalog(allGames: allGames, featuredGames: featuredGames,
                     libraryGames: libraryGames, vpcId: vpcId, for: catalogSession)
@@ -7995,7 +8210,7 @@ final class OpenNOWStore: ObservableObject {
             persistAuthSession(updatedSession)
 
             subscription = refreshedSubscription
-            accountConnectors = refreshedConnectors
+            if connectorActionStore == nil { accountConnectors = refreshedConnectors }
             persistCachedAccount(for: updatedSession)
             if let refreshedRemoteSessions {
                 resumableSessions = refreshedRemoteSessions.filter {
@@ -8042,7 +8257,8 @@ final class OpenNOWStore: ObservableObject {
             && (catalogGeneration == nil || catalogGeneration == catalogCacheGeneration)
     }
 
-    private func preservingCatalogMetadata(in games: [CloudGame], from fallbackGames: [CloudGame]) -> [CloudGame] {
+    private func preservingCatalogMetadata(in games: [CloudGame], from fallbackGames: [CloudGame],
+                                           preservingLibraryStatus: Bool = true) -> [CloudGame] {
         let byID = Dictionary(fallbackGames.map { ($0.id, $0) }, uniquingKeysWith: { current, _ in current })
         let byUUID = Dictionary(
             fallbackGames.compactMap { game in game.uuid.map { ($0, game) } },
@@ -8050,24 +8266,151 @@ final class OpenNOWStore: ObservableObject {
         )
         return games.map { game in
             let fallback = byID[game.id] ?? game.uuid.flatMap { byUUID[$0] }
-            return game.fillingMissingMetadata(from: fallback)
+            return game.fillingMissingMetadata(from: fallback, preservingLibraryStatus: preservingLibraryStatus)
         }
     }
 
+    private func finishCatalogRefresh(for generation: UUID) {
+        guard catalogRefreshScope == generation else { return }
+        catalogRefreshScope = nil
+        let waiters = catalogRefreshWaiters
+        catalogRefreshWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func syncAccountLibrary(_ connector: AccountConnector) async {
+        guard connector.canSyncLibrary, let session = authSession,
+              !loadingAccountConnectors, connectorActionStore == nil else { return }
+        accountError = nil
+        connectorSyncFeedback = nil
+        connectorActionStore = connector.store
+        let userId = session.user.userId
+        let generation = authGeneration
+        let catalogGeneration = catalogCacheGeneration
+        let store = normalizeGameStore(connector.store)
+        defer {
+            if accountIsCurrent(userId, generation: generation) { connectorActionStore = nil }
+        }
+
+        func checkScope() throws {
+            try Task.checkCancellation()
+            guard accountIsCurrent(userId, generation: generation, catalogGeneration: catalogGeneration) else {
+                throw CancellationError()
+            }
+        }
+
+        do {
+            let refreshed = try await api.refreshSession(session)
+            try checkScope()
+            let initial = try await api.fetchAccountConnectors(session: refreshed, timeoutInterval: 8)
+            try checkScope()
+            accountConnectors = initial
+            guard let baseline = initial.first(where: { normalizeGameStore($0.store) == store }),
+                  baseline.canSyncLibrary else {
+                connectorSyncFeedback = AccountLibrarySyncFeedback(
+                    message: String(localized: "\(connector.label) library sync is unavailable."), failed: true
+                )
+                return
+            }
+
+            authSession = refreshed
+            user = refreshed.user
+            persistAuthSession(refreshed)
+            try await api.requestAccountLibrarySync(store: store, session: refreshed)
+            try checkScope()
+
+            let completed = try await observeAccountLibrarySync(
+                baseline: baseline, session: refreshed, checkScope: checkScope
+            )
+            try await refreshSyncedLibrary(
+                session: refreshed, completedStore: completed ? store : nil,
+                catalogGeneration: catalogGeneration, checkScope: checkScope
+            )
+            try checkScope()
+            persistCachedAccount(for: refreshed)
+            let message = completed
+                ? String(localized: "\(connector.label) library updated.")
+                : String(localized: "Sync requested. NVIDIA may still be updating your library.")
+            connectorSyncFeedback = AccountLibrarySyncFeedback(message: message)
+        } catch where OpenNOWErrorPresenter.isCancellation(error) {
+            return
+        } catch {
+            guard accountIsCurrent(userId, generation: generation, catalogGeneration: catalogGeneration) else { return }
+            connectorSyncFeedback = AccountLibrarySyncFeedback(
+                message: OpenNOWErrorPresenter.message(
+                    for: error, fallback: String(localized: "Could not sync your \(connector.label) library.")
+                ),
+                failed: true
+            )
+        }
+    }
+
+    private func observeAccountLibrarySync(
+        baseline: AccountConnector, session: AuthSession, checkScope: () throws -> Void
+    ) async throws -> Bool {
+        let store = normalizeGameStore(baseline.store)
+        for delay in [2, 3, 5, 5, 10, 10, 10] {
+            try await Task.sleep(for: .seconds(delay))
+            try checkScope()
+            let connectors: [AccountConnector]
+            do {
+                connectors = try await api.fetchAccountConnectors(session: session, timeoutInterval: 6)
+            } catch where !OpenNOWErrorPresenter.isCancellation(error) {
+                continue
+            }
+            try checkScope()
+            if accountConnectors != connectors { accountConnectors = connectors }
+            guard let current = connectors.first(where: { normalizeGameStore($0.store) == store }) else { continue }
+            if current.librarySyncFinished(since: baseline) { return true }
+            if ["SYNC_FAILED", "FAILED"].contains(current.syncState ?? ""),
+               current.syncDate != baseline.syncDate || current.syncState != baseline.syncState {
+                throw NSError(domain: "OpenNOW.AccountConnectors", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: String(localized: "NVIDIA could not sync your \(baseline.label) library.")
+                ])
+            }
+        }
+        return false
+    }
+
+    private func refreshSyncedLibrary(
+        session: AuthSession, completedStore: String?, catalogGeneration: UUID, checkScope: () throws -> Void
+    ) async throws {
+        // A catalog read already running may have fetched the old library. Let it publish
+        // before reading and publishing ownership from the sync.
+        while catalogRefreshScope == catalogGeneration {
+            await withCheckedContinuation { catalogRefreshWaiters.append($0) }
+            try checkScope()
+        }
+        catalogRefreshScope = catalogGeneration
+        defer { finishCatalogRefresh(for: catalogGeneration) }
+        let vpcId = cachedVpcId
+        let fetched = try await api.fetchLibraryGames(session: session, vpcId: vpcId)
+        try checkScope()
+        // A completed sync is the whole answer, so a missing status must not revive old ownership.
+        let synced = preservingCatalogMetadata(in: fetched, from: libraryGames + allGames,
+                                               preservingLibraryStatus: completedStore == nil)
+        let updated = LibrarySyncOwnership.afterSync(library: synced, catalog: allGames, syncedStore: completedStore)
+        if allGames != updated.catalog { allGames = updated.catalog }
+        if libraryGames != updated.library { libraryGames = updated.library }
+        await persistCachedCatalog(allGames: allGames, featuredGames: featuredGames,
+            libraryGames: libraryGames, vpcId: vpcId, for: session)
+    }
+
     func refreshAccountConnectors() async {
-        guard let session = authSession else { return }
+        guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
         let requestedUserId = session.user.userId
+        let generation = authGeneration
         loadingAccountConnectors = true
         defer {
-            if accountIsCurrent(requestedUserId) {
+            if accountIsCurrent(requestedUserId, generation: generation) {
                 loadingAccountConnectors = false
             }
         }
         do {
             let refreshed = try await api.refreshSession(session)
             let connectors = try await api.fetchAccountConnectors(session: refreshed)
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             authSession = refreshed
             user = refreshed.user
             persistAuthSession(refreshed)
@@ -8077,7 +8420,7 @@ final class OpenNOWStore: ObservableObject {
         } catch where OpenNOWErrorPresenter.isCancellation(error) {
             return
         } catch {
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             hydrateCachedAccount(for: session, onlyMissing: true)
             lastError = "Failed to load account connections: \(OpenNOWErrorPresenter.message(for: error, fallback: "Store connections could not be refreshed."))"
             accountError = lastError
@@ -8085,53 +8428,61 @@ final class OpenNOWStore: ObservableObject {
     }
 
     func connectAccountConnector(_ connector: AccountConnector, openURL: @escaping (URL) -> Void) async {
-        guard let session = authSession else { return }
+        guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
+        connectorSyncFeedback = nil
         let requestedUserId = session.user.userId
+        let generation = authGeneration
         connectorActionStore = connector.store
-        defer { connectorActionStore = nil }
+        defer {
+            if accountIsCurrent(requestedUserId, generation: generation) { connectorActionStore = nil }
+        }
         do {
             let refreshed = try await api.refreshSession(session)
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             authSession = refreshed
             user = refreshed.user
             persistAuthSession(refreshed)
             let url = try await api.accountConnectorLoginURL(store: connector.store, session: refreshed)
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             openURL(url)
             scheduleAccountConnectorRefreshAfterLinking()
             lastError = nil
         } catch where OpenNOWErrorPresenter.isCancellation(error) {
             return
         } catch {
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             lastError = "Failed to connect \(connector.label): \(OpenNOWErrorPresenter.message(for: error, fallback: "The store connection could not be started."))"
             accountError = lastError
         }
     }
 
     func disconnectAccountConnector(_ connector: AccountConnector) async {
-        guard let session = authSession else { return }
+        guard let session = authSession, !loadingAccountConnectors, connectorActionStore == nil else { return }
         accountError = nil
+        connectorSyncFeedback = nil
         let requestedUserId = session.user.userId
+        let generation = authGeneration
         connectorActionStore = connector.store
-        defer { connectorActionStore = nil }
+        defer {
+            if accountIsCurrent(requestedUserId, generation: generation) { connectorActionStore = nil }
+        }
         do {
             let refreshed = try await api.refreshSession(session)
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             authSession = refreshed
             user = refreshed.user
             persistAuthSession(refreshed)
             try await api.disconnectAccountConnector(store: connector.store, session: refreshed)
             let connectors = try await api.fetchAccountConnectors(session: refreshed)
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             accountConnectors = connectors
             persistCachedAccount(for: refreshed)
             lastError = nil
         } catch where OpenNOWErrorPresenter.isCancellation(error) {
             return
         } catch {
-            guard accountIsCurrent(requestedUserId) else { return }
+            guard accountIsCurrent(requestedUserId, generation: generation) else { return }
             lastError = "Failed to disconnect \(connector.label): \(OpenNOWErrorPresenter.message(for: error, fallback: "The store connection could not be removed."))"
             accountError = lastError
         }
@@ -8161,7 +8512,7 @@ final class OpenNOWStore: ObservableObject {
             sessionError = lastError
             return
         }
-        let launchSettings = launchStreamSettings(for: game, streamOverride: streamOverride)
+        var launchSettings = launchStreamSettings(for: game, streamOverride: streamOverride)
         let launchBitrateIsSessionOnly = streamBitrateIsSessionOnly(for: game)
         guard let session = authSession else {
             lastError = "Sign in first."
@@ -8251,6 +8602,7 @@ final class OpenNOWStore: ObservableObject {
 
             var started: ActiveSession
             if let readyCandidate {
+                preserveLaunchInput(for: readyCandidate.id, in: &launchSettings)
                 started = try await api.claimSession(
                     session: refreshed,
                     candidate: readyCandidate,
@@ -8259,9 +8611,11 @@ final class OpenNOWStore: ObservableObject {
                     vpcId: cachedVpcId,
                     settings: launchSettings,
                     deviceId: deviceId,
+                    touchProvisionedOverride: activeSession?.id == readyCandidate.id ? activeSession?.touchProvisioned : nil,
                     membershipTier: subscription?.membershipTier ?? refreshed.user.membershipTier
                 )
             } else if let launchingCandidate {
+                preserveLaunchInput(for: launchingCandidate.id, in: &launchSettings)
                 started = try await api.resumeQueuedSession(
                     session: refreshed,
                     candidate: launchingCandidate,
@@ -8269,13 +8623,39 @@ final class OpenNOWStore: ObservableObject {
                     streamingBaseUrl: baseUrl,
                     vpcId: cachedVpcId,
                     settings: launchSettings,
-                    deviceId: deviceId
+                    deviceId: deviceId,
+                    touchProvisioned: activeSession?.id == launchingCandidate.id ? activeSession?.touchProvisioned : nil
                 )
             } else {
-                if let staleLaunchCandidate {
-                    if staleLaunchCandidate.status == 1 {
-                        throw CloudMatchSessionLimitError(sessions: [staleLaunchCandidate], code: nil)
+                if let staleLaunchCandidate, staleLaunchCandidate.status == 1 {
+                    throw CloudMatchSessionLimitError(sessions: [staleLaunchCandidate], code: nil)
+                }
+                // Ask before anything is stopped or allocated, so Cancel leaves everything as it was.
+                #if canImport(GameController)
+                let physicalInputConnected = NativeStreamPhysicalInput.anyConnected
+                #else
+                let physicalInputConnected = false
+                #endif
+                let inputModes = NativeTouchSupport.launchInputModes(
+                    game: game, launchOption: effectiveLaunchOption, settings: launchSettings,
+                    physicalInputConnected: physicalInputConnected
+                )
+                if !inputModes.isEmpty {
+                    guard let inputMode = await requestLaunchInputChoice(gameTitle: game.title, modes: inputModes) else {
+                        guard generation == authGeneration, operation == sessionOperationGeneration else { return }
+                        showStreamLoading = false
+                        queueOverlayVisible = false
+                        syncTrackedSessionSurface()
+                        return
                     }
+                    try Task.checkCancellation()
+                    guard generation == authGeneration, operation == sessionOperationGeneration else { throw CancellationError() }
+                    launchSettings = inputMode.applying(to: launchSettings)
+                } else if launchSettings.touch.nativeTouchMode == .automatic,
+                          !NativeTouchSupport.launchOptionSupportsTouch(effectiveLaunchOption, game: game) {
+                    launchSettings.touch.nativeTouchMode = .never
+                }
+                if let staleLaunchCandidate {
                     try await api.stopRemoteSession(
                         session: refreshed,
                         candidate: staleLaunchCandidate,
@@ -8303,7 +8683,8 @@ final class OpenNOWStore: ObservableObject {
                         launchAppIdOverride: launchAppId,
                         launcherName: effectiveLaunchOption?.storefront ?? "Auto",
                         deviceId: deviceId,
-                        accountLinked: shouldSendAccountLinked(game: game, launchOption: effectiveLaunchOption)
+                        accountLinked: shouldSendAccountLinked(game: game, launchOption: effectiveLaunchOption),
+                        dlssEntitlements: subscription?.dlssOverrideEntitlements
                     )
                 }
                 do {
@@ -8317,10 +8698,12 @@ final class OpenNOWStore: ObservableObject {
                     if !blockingSessions.isEmpty { resumableSessions = blockingSessions }
                     if let queued = compatibleRemoteSessions(blockingSessions, settings: launchSettings, session: refreshed)
                         .first(where: { $0.appId == launchAppId && $0.status == 1 }) {
+                        preserveLaunchInput(for: queued.id, in: &launchSettings)
                         started = try await api.resumeQueuedSession(
                             session: refreshed, candidate: queued, game: game,
                             streamingBaseUrl: baseUrl, vpcId: cachedVpcId,
-                            settings: launchSettings, deviceId: deviceId
+                            settings: launchSettings, deviceId: deviceId,
+                            touchProvisioned: activeSession?.id == queued.id ? activeSession?.touchProvisioned : nil
                         )
                     } else {
                         throw limit
@@ -8348,6 +8731,49 @@ final class OpenNOWStore: ObservableObject {
             syncTrackedSessionSurface()
             report(error, context: .launch)
         }
+    }
+
+    /// Re-attaching to the session already tracked keeps the input it was started with.
+    private func preserveLaunchInput(for sessionID: String, in launchSettings: inout AppSettings) {
+        guard activeSession?.id == sessionID, let activeStreamSettings else { return }
+        launchSettings.touch = activeStreamSettings.touch
+        launchSettings.streamerPreferences.touchControllerVisible = activeStreamSettings.streamerPreferences.touchControllerVisible
+        launchSettings.fingerMouseEnabled = activeStreamSettings.fingerMouseEnabled
+    }
+
+    private func requestLaunchInputChoice(gameTitle: String, modes: [LaunchInputMode]) async -> LaunchInputMode? {
+        let choice = PendingLaunchInputChoice(id: UUID(), gameTitle: gameTitle, modes: modes)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                guard !Task.isCancelled else {
+                    reply.resume(returning: nil)
+                    return
+                }
+                launchInputReply = reply
+                pendingLaunchInputChoice = choice
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard self?.pendingLaunchInputChoice?.id == choice.id else { return }
+                self?.cancelLaunchInputChoice()
+            }
+        }
+    }
+
+    func chooseLaunchInputMode(_ mode: LaunchInputMode) {
+        guard pendingLaunchInputChoice?.modes.contains(mode) == true else { return }
+        finishLaunchInputChoice(mode)
+    }
+
+    func cancelLaunchInputChoice() {
+        finishLaunchInputChoice(nil)
+    }
+
+    private func finishLaunchInputChoice(_ mode: LaunchInputMode?) {
+        let reply = launchInputReply
+        launchInputReply = nil
+        pendingLaunchInputChoice = nil
+        reply?.resume(returning: mode)
     }
 
     func scheduleLaunch(game: CloudGame, zoneUrl: String? = nil, launchOption: GameLaunchOption? = nil) {
@@ -8532,7 +8958,11 @@ final class OpenNOWStore: ObservableObject {
                 } catch { self.lastError = error.localizedDescription }
             }
         case "resume", "continue", "jumpback":
-            jumpBackToSession()
+            if let targetSession = query["session"], activeSession?.id != targetSession {
+                sessionManagementPresented = true
+            } else {
+                jumpBackToSession()
+            }
         case "refresh":
             launchTask?.cancel()
             launchTask = Task { await self.refreshCatalog() }
@@ -8561,15 +8991,26 @@ final class OpenNOWStore: ObservableObject {
                 self.lastError = "Sign in before launching from a link."
                 return
             }
+            // Looking the game up takes time. Drop the launch if the account or session moved on.
+            let accountScope = self.catalogCacheGeneration
+            let sessionScope = self.sessionOperationGeneration
+            @MainActor
+            func isCurrent() -> Bool {
+                !Task.isCancelled && self.catalogCacheGeneration == accountScope
+                    && self.sessionOperationGeneration == sessionScope
+            }
             if self.allGames.isEmpty {
                 await self.refreshCatalog()
             }
+            guard isCurrent() else { return }
             // A Home Screen icon can outlive the local catalog cache. Resolve its saved identity.
             if self.deepLinkLaunchTarget(appId: appId, storefront: storefront) == nil, let importURL {
                 do {
                     let games = try await self.lookupGamesToAdd(importURL.absoluteString)
+                    guard isCurrent() else { return }
                     if let game = games.first { self.addImportedGame(game) }
                 } catch {
+                    guard isCurrent(), !OpenNOWErrorPresenter.isCancellation(error) else { return }
                     self.lastError = OpenNOWErrorPresenter.message(for: error, fallback: "This game could not be opened.")
                     return
                 }
@@ -8954,6 +9395,7 @@ final class OpenNOWStore: ObservableObject {
         sessionReconciliationTask?.cancel()
         sessionReconciliationTask = nil
         sessionOperationGeneration = UUID()
+        cancelLaunchInputChoice()
         reopenToken = UUID()
         isLaunchingSession = false
         finalizeSessionReport(reason: reason)
@@ -9040,7 +9482,7 @@ final class OpenNOWStore: ObservableObject {
     func reportQueueAdFinished(adId: String, watchedTimeInMs: Int) {
         let lastAction = adReportStateById[adId]
         guard lastAction != .finish && lastAction != .cancel else { return }
-        let completedAdDurationMs = activeQueueAd?.adLengthInSeconds.map { Int(round($0 * 1000)) }
+        let completedAdDurationMs = activeQueueAd?.adLengthInSeconds.flatMap { Int(exactly: ($0 * 1000).rounded()) }
             ?? activeQueueAd?.durationMs
         adReportStateById[adId] = .finish
         if var active = activeSession {
@@ -9344,6 +9786,14 @@ final class OpenNOWStore: ObservableObject {
         next.evenFramePacing = updated.evenFramePacing
         next.metalFXUpscalingEnabled = updated.metalFXUpscalingEnabled
         next.touch = updated.touch
+        // The launch choice forced the mode for this session only; save it just when the player
+        // changed it in the stream.
+        if updated.touch.nativeTouchMode == activeStreamSettings?.touch.nativeTouchMode {
+            next.touch.nativeTouchMode = settings.touch.nativeTouchMode
+        }
+        activeStreamSettings?.touch = updated.touch
+        next.hideStreamButtons = updated.hideStreamButtons
+        activeStreamSettings?.hideStreamButtons = updated.hideStreamButtons
         next.mouseSensitivity = updated.mouseSensitivity
         next.mouseScrollSensitivity = updated.mouseScrollSensitivity
         next.controllerMouseEmulation = updated.controllerMouseEmulation
@@ -9573,7 +10023,9 @@ final class OpenNOWStore: ObservableObject {
     private func restoreActiveSessionSurface(_ session: ActiveSession) {
         guard !isEndingSession else { return }
         guard activeSession?.id == session.id else { return }
-        if streamSession == nil && isReadyForStreamer(session) {
+        let hasQueuePoll = sessionPollTask?.isCancelled == false
+        // The running poll owns the first handoff when a queue becomes ready.
+        if !hasQueuePoll && streamSession == nil && isReadyForStreamer(session) {
             reopenStreamer()
             return
         }
@@ -9582,7 +10034,8 @@ final class OpenNOWStore: ObservableObject {
             showStreamLoading = true
             queueOverlayVisible = true
         }
-        if sessionPollTask == nil {
+        // Starting the poll resets the stream, so never do it while one is running.
+        if !hasQueuePoll && streamSession == nil {
             startSessionTasks()
         } else {
             syncTrackedSessionSurface()
@@ -9878,7 +10331,12 @@ final class OpenNOWStore: ObservableObject {
     }
 
     func updateStreamerPreferences(_ preferences: StreamerPreferences) {
+        let sessionVisibility = activeStreamSettings?.streamerPreferences.touchControllerVisible
+        let savedVisibility = settings.streamerPreferences.touchControllerVisible
         settings.streamerPreferences = preferences
+        if preferences.touchControllerVisible == sessionVisibility {
+            settings.streamerPreferences.touchControllerVisible = savedVisibility
+        }
         if activeStreamSettings != nil {
             activeStreamSettings?.streamerPreferences = preferences
             syncTrackedSessionSurface()
@@ -10220,8 +10678,18 @@ final class OpenNOWStore: ObservableObject {
         // derived from `activeSession.startedAt` on demand instead, and the surfaces that show it
         // ticking use `Text(_:style: .timer)`, which the system animates locally.
 
+        let pollID = UUID()
+        sessionPollID = pollID
         sessionPollTask = Task { [weak self] in
             guard let self else { return }
+            // A finished poll clears itself, so restoring the surface can tell it has to start one.
+            defer {
+                if self.sessionPollID == pollID {
+                    self.sessionPollID = nil
+                    self.sessionPollTask = nil
+                    self.endSessionPollBackgroundTask()
+                }
+            }
             let generation = self.authGeneration
             var previousStatus = self.activeSession?.status
             var consecutivePollFailures = 0
@@ -10286,6 +10754,8 @@ final class OpenNOWStore: ObservableObject {
                     if readyPollStreak >= requiredReadyPollStreak
                         && readyHoldElapsed >= requiredReadyHoldSeconds
                         && !loggedReadyForStreamer
+                        // The streamer is only presented to an app that is on screen.
+                        && self.currentScenePhase == .active
                     {
                         if !self.supportsEmbeddedStreamer {
                             self.logger.notice(
@@ -10301,16 +10771,18 @@ final class OpenNOWStore: ObservableObject {
                         }
                         let handoffSession = await self.prepareSessionForStreamer(polled)
                         guard !Task.isCancelled, operation == self.sessionOperationGeneration else { break }
-                        self.logger.notice(
-                            "Session ready for streamer handoff id=\(handoffSession.id, privacy: .public) status=\(handoffSession.status) readyStreak=\(readyPollStreak) readyHoldSeconds=\(Int(readyHoldElapsed)). Presenting iOS streamer."
-                        )
-                        if self.activeSession?.id == handoffSession.id {
-                            self.activeSession = handoffSession
+                        if self.currentScenePhase == .active {
+                            self.logger.notice(
+                                "Session ready for streamer handoff id=\(handoffSession.id, privacy: .public) status=\(handoffSession.status) readyStreak=\(readyPollStreak) readyHoldSeconds=\(Int(readyHoldElapsed)). Presenting iOS streamer."
+                            )
+                            if self.activeSession?.id == handoffSession.id {
+                                self.activeSession = handoffSession
+                            }
+                            self.setStreamSession(handoffSession, reason: "sessionPollTask.handoffReady")
+                            self.recordDebugEvent("stream", "Session ready for streamer handoff status=\(handoffSession.status)")
+                            loggedReadyForStreamer = true
+                            self.sessionPollTask?.cancel()
                         }
-                        self.setStreamSession(handoffSession, reason: "sessionPollTask.handoffReady")
-                        self.recordDebugEvent("stream", "Session ready for streamer handoff status=\(handoffSession.status)")
-                        loggedReadyForStreamer = true
-                        self.sessionPollTask?.cancel()
                     } else if !readyForStreamer {
                         loggedReadyForStreamer = false
                         dismissedOverlayAfterReady = false
@@ -10359,9 +10831,10 @@ final class OpenNOWStore: ObservableObject {
                         dismissedOverlayAfterReady = true
                     }
                 } catch where OpenNOWErrorPresenter.isCancellation(error) {
-                    // The loop is being torn down, or a poll was superseded. Neither is a failure,
-                    // and both used to end the session on a banner reading "cancelled".
-                    break
+                    // Neither teardown nor a superseded poll is a failure. iOS can also cancel a
+                    // request on its own, and then this poll carries on.
+                    guard !Task.isCancelled, generation == self.authGeneration,
+                          operation == self.sessionOperationGeneration else { break }
                 } catch where (error as NSError).domain == "OpenNOW.Queue" {
                     guard !Task.isCancelled, operation == self.sessionOperationGeneration else { break }
                     self.logger.notice("CloudMatch ended the queue request. Clearing the local session.")
@@ -10394,7 +10867,6 @@ final class OpenNOWStore: ObservableObject {
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
-            self.endSessionPollBackgroundTask()
         }
     }
 
@@ -10613,19 +11085,22 @@ final class OpenNOWStore: ObservableObject {
         errorInfo: String? = nil
     ) async {
         guard let session = authSession, let active = activeSession else { return }
+        let generation = authGeneration
+        let operation = sessionOperationGeneration
         let pausedTimeInMs: Int? = {
             guard let startedAt = adStartedAtById[adId], action == .finish || action == .cancel else {
                 return nil
             }
             let elapsed = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
             let adDurationMs = completedAdDurationMs
-                ?? activeQueueAd?.adLengthInSeconds.map { Int(round($0 * 1000)) }
+                ?? activeQueueAd?.adLengthInSeconds.flatMap { Int(exactly: ($0 * 1000).rounded()) }
                 ?? activeQueueAd?.durationMs
             guard let adDurationMs, elapsed > adDurationMs else { return 0 }
             return elapsed - adDurationMs
         }()
         do {
             let refreshed = try await api.refreshSession(session)
+            guard generation == authGeneration, operation == sessionOperationGeneration else { return }
             authSession = refreshed
             persistAuthSession(refreshed)
             let updated = try await api.reportSessionAd(
@@ -10639,9 +11114,10 @@ final class OpenNOWStore: ObservableObject {
                 errorInfo: errorInfo,
                 settings: settings
             )
-            if activeSession?.id == updated.id {
+            guard generation == authGeneration, operation == sessionOperationGeneration else { return }
+            // Merge into what polling has learned since this report was sent.
+            if var previous = activeSession, previous.id == updated.id {
                 let terminalAction = action == .finish || action == .cancel
-                var previous = active
                 if terminalAction {
                     previous.adState = removeSessionAdItem(previous.adState, adId: adId)
                 }
@@ -10742,14 +11218,19 @@ final class OpenNOWStore: ObservableObject {
         }
         persistActiveSession(active)
         persistActiveStreamSettings(active == nil ? nil : activeStreamSettings)
-        var state = settings.queueLiveActivitiesEnabled ? active.flatMap(queueActivityState(for:)) : nil
-        state?.focusHex = queueActivityFocusHex
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
+            let active = self.activeSession
+            let enabled = self.settings.queueLiveActivitiesEnabled
+            var state = enabled ? active.flatMap { self.queueActivityState(for: $0) } : nil
+            state?.focusHex = self.queueActivityFocusHex
             await QueueLiveActivityManager.shared.sync(
                 sessionId: active?.id,
                 gameTitle: active?.game.title,
-                storeName: active.map { queueActivityStoreName(for: $0) },
-                state: state
+                storeName: active.map { self.queueActivityStoreName(for: $0) },
+                state: state,
+                keepsUnverifiedActivity: enabled && self.streamSession == nil && self.sessionAvailability != .available,
+                canStartActivity: self.currentScenePhase == .active
             )
         }
     }
@@ -10806,7 +11287,8 @@ final class OpenNOWStore: ObservableObject {
         if isInQueuePhase(session) {
             let detail: String
             let queueLabel: String
-            if let queue = session.queuePosition {
+            let position = displayQueuePosition ?? session.queuePosition
+            if let queue = position {
                 // The Live Activity is glanced at from the lock screen, so the estimate matters
                 // more here than anywhere: it is the difference between checking every minute and
                 // putting the phone down. It only appears when the estimator has earned it.
@@ -10825,10 +11307,10 @@ final class OpenNOWStore: ObservableObject {
             }
             return QueueActivityAttributes.ContentState(
                 phase: .queued,
-                headline: session.queuePosition == 1 ? "You're next" : "In queue",
+                headline: position == 1 ? "You're next" : "In queue",
                 detail: detail,
                 queueLabel: queueLabel,
-                queuePosition: session.queuePosition,
+                queuePosition: position,
                 progress: queueTrend.progress(),
                 waitStartedAt: session.startedAt
             )

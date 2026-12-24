@@ -24,6 +24,7 @@ struct WaylandHdrOutput::Private
 {
     WaylandHdrOutput *q = nullptr;
     QPointer<QWindow> window;
+    QPointer<QScreen> observedScreen;
     std::vector<QMetaObject::Connection> windowConnections;
     std::vector<QMetaObject::Connection> screenConnections;
     mutable QMutex mutex;
@@ -32,27 +33,17 @@ struct WaylandHdrOutput::Private
     bool queued = false;
     bool surfaceAlive = false;
 
-    void publish(State value = {})
-    {
-        {
-            QMutexLocker lock(&mutex);
-            if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits
-                && snapshot.minimumNits == value.minimumNits
-                && snapshot.maximumNits == value.maximumNits
-                && snapshot.targetMinimumNits == value.targetMinimumNits
-                && snapshot.targetMaximumNits == value.targetMaximumNits
-                && snapshot.targetPrimaries == value.targetPrimaries)
-                return;
-            snapshot = value;
-        }
-        emit q->changed();
-    }
-
     void invalidate()
     {
+        observedScreen = eligibleScreen();
         ++generation;
-        publish();
+        q->publish({});
         schedule();
+    }
+
+    void windowGeometryChanged()
+    {
+        if (eligibleScreen() != observedScreen) invalidate();
     }
 
     void schedule()
@@ -142,7 +133,7 @@ struct WaylandHdrOutput::Private
             && screenOutput(outputScreen) == nativeOutput;
         const State result = validOutput ? stateForDescription(metadata) : State{};
         clearRequest();
-        if (current) publish(result);
+        if (current) q->publish(result);
         else schedule();
     }
 
@@ -191,7 +182,9 @@ struct WaylandHdrOutput::Private
                 static_cast<Private *>(data)->metadata.power = true;
             },
             [](void *data, wp_image_description_info_v1 *, uint32_t tf) {
-                static_cast<Private *>(data)->metadata.pq = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+                auto &value = static_cast<Private *>(data)->metadata;
+                value.pq = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+                value.gamma22 = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22;
             },
             [](void *data, wp_image_description_info_v1 *, uint32_t min, uint32_t max, uint32_t ref) {
                 auto *d = static_cast<Private *>(data);
@@ -263,14 +256,14 @@ struct WaylandHdrOutput::Private
 #ifdef OPENNOW_WAYLAND_HDR
         if (!registryReady || !managerReady || !manager) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         auto *screen = eligibleScreen();
         auto *native = screenOutput(screen);
         if (!native) {
             clearOutput();
-            publish();
+            q->publish({});
             return;
         }
         if (outputScreen != screen || nativeOutput != native) {
@@ -375,27 +368,52 @@ WaylandHdrOutput::State WaylandHdrOutput::state() const
     return d->snapshot;
 }
 
+void WaylandHdrOutput::publish(State value)
+{
+    {
+        QMutexLocker lock(&d->mutex);
+        const auto &snapshot = d->snapshot;
+        if (snapshot.supported == value.supported && snapshot.whiteNits == value.whiteNits
+            && snapshot.targetLuminanceProvided == value.targetLuminanceProvided
+            && snapshot.minimumNits == value.minimumNits && snapshot.maximumNits == value.maximumNits
+            && snapshot.targetMinimumNits == value.targetMinimumNits
+            && snapshot.targetMaximumNits == value.targetMaximumNits
+            && snapshot.targetPrimaries == value.targetPrimaries)
+            return;
+        d->snapshot = value;
+    }
+    emit changed();
+}
+
 WaylandHdrOutput::State WaylandHdrOutput::stateForDescription(const Description &value)
 {
-    if (!value.ready || !value.complete || !value.primaries || !value.pq || value.power || value.icc
-        || !value.luminances || !value.targetLuminance || !std::isfinite(value.white)
-        || value.white < 80.0 || value.white > 500.0 || !std::isfinite(value.minimum)
+    // KWin reports gamma 2.2 with headroom above the configured SDR white.
+    const bool gammaWithHeadroom = value.gamma22 && value.maximum > value.white;
+    if (!value.ready || !value.complete || !value.primaries || (!value.pq && !gammaWithHeadroom)
+        || value.power || value.icc || !value.luminances || !std::isfinite(value.white)
+        || value.white < 80.0 || !std::isfinite(value.minimum)
         || value.minimum < 0.0 || value.minimum >= value.white || !std::isfinite(value.maximum)
-        || value.maximum < value.white || value.maximum > 10000.0
-        || !std::isfinite(value.targetMinimum) || value.targetMinimum < 0.0
-        || value.targetMinimum >= value.white || !std::isfinite(value.targetMaximum)
-        || value.targetMaximum <= value.white || value.targetMaximum > 10000.0)
+        || value.maximum < value.white || value.maximum > 10000.0)
         return {};
+    State state;
+    if (value.targetLuminance) {
+        if (!std::isfinite(value.targetMinimum) || value.targetMinimum < 0.0
+            || value.targetMinimum >= value.white || !std::isfinite(value.targetMaximum)
+            || value.targetMaximum <= value.white || value.targetMaximum > 10000.0)
+            return {};
+        state.targetLuminanceProvided = true;
+        state.targetMinimumNits = float(value.targetMinimum);
+        state.targetMaximumNits = float(value.targetMaximum);
+    } else if (value.maximum <= value.white) {
+        return {};
+    }
     const auto &primaries = value.targetPrimaries ? value.targetPrimariesValue : value.primariesValue;
     for (double coordinate : primaries)
         if (!std::isfinite(coordinate) || coordinate < 0.0 || coordinate > 1.0) return {};
-    State state;
     state.supported = true;
     state.whiteNits = float(value.white);
     state.minimumNits = float(value.minimum);
     state.maximumNits = float(value.maximum);
-    state.targetMinimumNits = float(value.targetMinimum);
-    state.targetMaximumNits = float(value.targetMaximum);
     state.targetPrimaries = primaries;
     return state;
 }
@@ -411,6 +429,8 @@ bool WaylandHdrOutput::eventFilter(QObject *watched, QEvent *event)
             break;
         case QEvent::Move:
         case QEvent::Resize:
+            d->windowGeometryChanged();
+            break;
         case QEvent::Show:
         case QEvent::Hide:
         case QEvent::WindowStateChange:

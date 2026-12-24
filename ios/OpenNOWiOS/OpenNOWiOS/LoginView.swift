@@ -369,6 +369,17 @@ struct ProviderChooserSheet: View {
                     OpenNOWFormFooter("Choose the GeForce NOW service that holds your account.")
                 }
                 .openNowFormRows()
+                if store.isRefreshingProviders {
+                    Section { ProgressView("Refreshing providers…") }
+                        .openNowFormRows()
+                } else if store.providerRefreshFailed {
+                    Section {
+                        Text("Couldn’t refresh providers.")
+                            .foregroundStyle(theme.textMuted)
+                        Button("Retry") { Task { await store.refreshProviders() } }
+                    }
+                    .openNowFormRows()
+                }
             }
             .openNowFormChrome()
             .navigationTitle("Choose Provider")

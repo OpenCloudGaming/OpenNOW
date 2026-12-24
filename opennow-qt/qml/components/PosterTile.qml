@@ -38,6 +38,7 @@ ItemDelegate {
             width: parent.width - 24
             visible: root.labelVisible
             text: root.title
+            textFormat: Text.PlainText
             color: Theme.mediaForeground
             elide: Text.ElideRight
             maximumLineCount: 2

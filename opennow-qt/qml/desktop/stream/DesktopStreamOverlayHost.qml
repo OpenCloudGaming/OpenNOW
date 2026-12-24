@@ -60,6 +60,7 @@ FocusScope {
             ShellStore.requestStreamExitConfirmation()
         }
         onFullscreenRequested: ShellStore.fullscreenToggleRequested()
+        onLeaveRequested: ShellStore.leaveStream()
         onStatsRequested: AppController.showOverlay("desktop-stream-stats-expanded")
     }
 
@@ -74,7 +75,8 @@ FocusScope {
     DesktopStreamStats {
         id: statsView
         anchors.fill: parent
-        visible: root.statsVisible
+        anchors.leftMargin: menuView.statsPreview ? menuView.drawerEdge : 0
+        visible: root.statsVisible || menuView.statsPreview
         frameGenerationStats: root.frameGenerationStats
         swapStats: root.swapStats
         pointerLocked: root.pointerLocked

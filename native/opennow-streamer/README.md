@@ -60,6 +60,17 @@ audio device recovery within that runtime. Creating a new runtime resets it, so
 the shell must resend its desired state when its native runtime becomes ready.
 The FFI ABI is unchanged.
 
+### Mouse tuning
+
+Protocol 7 accepts
+`{"type":"mouse-tuning","id":"mouse-1","mouseSensitivity":1.25,"mouseAcceleration":1}`
+and returns the correlated `ok` response. Both numbers are required; omitting one
+returns `missing-mouse-tuning`. Sensitivity is bounded to 0.1-3 and acceleration to
+1-150, where 1 is off. It applies to the next relative movement, before or during a
+session, and lasts for the life of the process. Absolute (cursor) positions are not
+scaled. `OPENNOW_MOUSE_SENSITIVITY` and `OPENNOW_MOUSE_ACCELERATION` only set the
+starting values.
+
 Mute replaces samples with silence only at SDL, ALSA/PipeWire, CoreAudio, and
 WASAPI playback boundaries. Playback queues keep draining; transport, Opus decode,
 recording, replay capture, microphone capture, and video remain active. Samples

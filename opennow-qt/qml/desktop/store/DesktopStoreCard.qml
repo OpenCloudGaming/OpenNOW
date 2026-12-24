@@ -77,6 +77,7 @@ Item {
             width: root.tileWidth
             height: implicitHeight
             text: root.game ? String(root.game.title || qsTr("Untitled game")) : qsTr("Untitled game")
+            textFormat: Text.PlainText
             color: DesktopTokens.text
             font.family: Theme.bodyFont
             font.pixelSize: DesktopTokens.monoSize
@@ -109,6 +110,7 @@ Item {
                     id: discountLabel
                     anchors.centerIn: parent
                     text: root.discount
+                    textFormat: Text.PlainText
                     color: DesktopTokens.green
                     font.family: Theme.monoFont
                     font.pixelSize: DesktopTokens.tinySize
@@ -131,6 +133,7 @@ Item {
                 text: root.owned ? qsTr("In library")
                                  : root.freeToPlay ? qsTr("Free to play")
                                                    : root.price
+                textFormat: Text.PlainText
                 color: root.freeToPlay ? DesktopTokens.green
                                        : root.owned ? DesktopTokens.textMuted
                                                     : DesktopTokens.text

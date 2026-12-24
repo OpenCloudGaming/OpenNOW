@@ -994,11 +994,17 @@ impl D3d11FrameProducer {
     }
 
     pub fn acquire_latest(&self) -> Result<Option<D3d11Frame>, BackendError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let frame = state.acquire_latest()?;
+        let mut discarded = VecDeque::new();
+        let frame = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.acquire_latest(&mut discarded)?
+        };
+        // Releasing an MF sample may enter the graphics driver. Neither the
+        // decoder nor the GUI should need to wait for it to access a queue.
+        drop(discarded);
         Ok(frame.map(|frame| D3d11Frame {
             frame,
             state: Arc::clone(&self.state),
@@ -1016,7 +1022,10 @@ impl D3d11FrameProducer {
 }
 
 impl D3d11Pipeline {
-    fn acquire_latest(&mut self) -> Result<Option<DecodedVideoFrame>, BackendError> {
+    fn acquire_latest(
+        &mut self,
+        discarded: &mut VecDeque<ReadyDecodedFrame>,
+    ) -> Result<Option<DecodedVideoFrame>, BackendError> {
         self.ensure_render_thread()?;
         if !poll_decoder_startup(&mut self.startup)? {
             return Ok(None);
@@ -1029,12 +1038,14 @@ impl D3d11Pipeline {
             return Ok(None);
         };
         if !decoded.is_empty() {
-            decoded.clear();
+            std::mem::swap(&mut *decoded, discarded);
+        }
+        drop(decoded);
+        if !discarded.is_empty() {
             let _ = self
                 .events
                 .push(BackendEvent::QueueOverflow(Subsystem::VideoPresentation));
         }
-        drop(decoded);
         if ready.decoder_generation != self.presented_decoder_generation {
             self.resources.reset_decoder_views();
             self.presented_decoder_generation = ready.decoder_generation;
@@ -1060,10 +1071,7 @@ impl Drop for D3d11Pipeline {
         // The worker retains its device, queues, and MF runtime until it exits.
         // Dropping a JoinHandle detaches, without waiting for driver shutdown.
         drop(self.decoder_worker.take());
-        self.decoded
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        discard_decoded_frames(&self.decoded);
     }
 }
 
@@ -1149,30 +1157,34 @@ fn run_decoder_worker(
                 produced_frames = produced_frames.saturating_add(produced as u64);
                 if produced > 0 {
                     let generation = decoder_generation.load(Ordering::Acquire);
-                    let mut ready = decoded
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     while let Some(frame) = output.pop_front() {
-                        if ready.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
-                            ready.pop_front();
+                        let discarded = {
+                            let mut ready = decoded
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let discarded = if ready.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
+                                ready.pop_front()
+                            } else {
+                                None
+                            };
+                            ready.push_back(ReadyDecodedFrame {
+                                frame,
+                                decoder_generation: generation,
+                            });
+                            discarded
+                        };
+                        if discarded.is_some() {
+                            drop(discarded);
                             let _ = events
                                 .push(BackendEvent::QueueOverflow(Subsystem::VideoPresentation));
                         }
-                        ready.push_back(ReadyDecodedFrame {
-                            frame,
-                            decoder_generation: generation,
-                        });
                     }
-                    drop(ready);
                     frame_ready();
                 }
             }
             Err(message) => {
+                discard_decoded_frames(&decoded);
                 decoder.stop();
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
                 encoded.clear();
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 opennow_streamer_protocol::log::diagnostic(
@@ -1208,10 +1220,7 @@ fn run_decoder_worker(
                 break;
             };
             if frame.reset_decoder && submitted_any {
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
+                discard_decoded_frames(&decoded);
                 match decoder.flush() {
                     Ok(()) => {
                         submitted_any = false;
@@ -1253,11 +1262,8 @@ fn run_decoder_worker(
                 }
             }
             if let Err(message) = decoder.submit(frame) {
+                discard_decoded_frames(&decoded);
                 decoder.stop();
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
                 encoded.clear();
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 opennow_streamer_protocol::log::diagnostic(
@@ -1327,6 +1333,16 @@ fn next_encoded_frame(
     pending.take().or_else(|| encoded.try_pop())
 }
 
+fn discard_decoded_frames(decoded: &Mutex<VecDeque<ReadyDecodedFrame>>) {
+    let discarded = {
+        let mut queued = decoded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queued)
+    };
+    drop(discarded);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_recovery_keyframe(
     device: &DecoderDeviceSnapshot,
@@ -1352,10 +1368,7 @@ fn wait_for_recovery_keyframe(
             Ok(replacement) => {
                 *decoder = replacement;
                 *submitted_any = false;
-                decoded
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
+                discard_decoded_frames(decoded);
                 decoder_generation.fetch_add(1, Ordering::AcqRel);
                 let _ = events.push(BackendEvent::DeviceRecovered(Subsystem::VideoDecode));
                 frame_ready();

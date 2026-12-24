@@ -8,6 +8,7 @@
 #include <QQuickWindow>
 #include <QQuickGraphicsConfiguration>
 #include <QGuiApplication>
+#include <QSignalSpy>
 #include <QTest>
 #include <QVector3D>
 #include <qfloat16.h>
@@ -123,9 +124,22 @@ private slots:
     {
         QCOMPARE(preferredHdrSwapChainFormat(true, true, false), QRhiSwapChain::HDRExtendedSrgbLinear);
         QCOMPARE(preferredHdrSwapChainFormat(true, false, false), QRhiSwapChain::SDR);
-        QCOMPARE(preferredHdrSwapChainFormat(true, true, false), QRhiSwapChain::HDRExtendedSrgbLinear);
+        QCOMPARE(preferredHdrSwapChainFormat(true, true, true), QRhiSwapChain::HDRExtendedSrgbLinear);
         QCOMPARE(preferredHdrSwapChainFormat(true, false, true), QRhiSwapChain::HDR10);
         QCOMPARE(preferredHdrSwapChainFormat(false, true, true), QRhiSwapChain::SDR);
+
+        // Linux/Wayland prefers HDR10 (PQ) over scRGB when both are advertised, and keeps the
+        // swapchain SDR until HDR video is actually presented.
+        QCOMPARE(preferredHdrSwapChainFormat(true, true, true, true), QRhiSwapChain::HDR10);
+        QCOMPARE(preferredHdrSwapChainFormat(true, true, false, true), QRhiSwapChain::HDRExtendedSrgbLinear);
+        QCOMPARE(preferredHdrSwapChainFormat(true, false, true, true), QRhiSwapChain::HDR10);
+        QCOMPARE(preferredHdrSwapChainFormat(true, false, false, true), QRhiSwapChain::SDR);
+        QCOMPARE(preferredHdrSwapChainFormat(false, true, true, true), QRhiSwapChain::SDR);
+
+        QCOMPARE(desiredHdrSwapChainFormat(QRhiSwapChain::SDR, true, true), QRhiSwapChain::SDR);
+        QCOMPARE(desiredHdrSwapChainFormat(QRhiSwapChain::HDR10, true, false), QRhiSwapChain::SDR);
+        QCOMPARE(desiredHdrSwapChainFormat(QRhiSwapChain::HDR10, true, true), QRhiSwapChain::HDR10);
+        QCOMPARE(desiredHdrSwapChainFormat(QRhiSwapChain::HDR10, false, false), QRhiSwapChain::HDR10);
     }
 
     void failedHdrCreationFallsBackToSdr()
@@ -227,7 +241,10 @@ private slots:
         window.showNormal();
         window.resize(128, 96);
         verifySdr();
-        QTest::qWait(1600);
+        QTest::qWait(250);
+        QSignalSpy idleSwaps(&window, &QQuickWindow::frameSwapped);
+        QTest::qWait(1800);
+        QCOMPARE(idleSwaps.count(), 0);
         verifySdr();
 #else
         QSKIP("Linux-only HDR output policy");

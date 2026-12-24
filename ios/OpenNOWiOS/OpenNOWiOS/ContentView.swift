@@ -821,6 +821,22 @@ struct MainTabView: View {
         } message: { conflict in
             Text(conflict.message)
         }
+        .confirmationDialog(
+            "Choose Input",
+            isPresented: Binding(
+                get: { store.pendingLaunchInputChoice != nil },
+                set: { if !$0 { store.cancelLaunchInputChoice() } }
+            ),
+            titleVisibility: .visible,
+            presenting: store.pendingLaunchInputChoice
+        ) { choice in
+            ForEach(choice.modes, id: \.self) { mode in
+                Button(mode.title) { store.chooseLaunchInputMode(mode) }
+            }
+            Button("Cancel", role: .cancel, action: store.cancelLaunchInputChoice)
+        } message: { choice in
+            Text("Choose how to play \(choice.gameTitle).")
+        }
         .sheet(item: Binding(
             get: { streamerCovers == 0 ? store.sessionReport : nil },
             set: { if $0 == nil { store.dismissSessionReport() } }
@@ -999,6 +1015,7 @@ struct MainTabView: View {
         // The server picker, a launch conflict or the share sheet Details put up holds it too, as
         // does a system sheet from Settings (Report a Problem, Add Account).
         if consoleDetails.holdsControllerInput || store.pendingLaunchConflict != nil
+            || store.pendingLaunchInputChoice != nil
             || (consolePage == .settings && consoleSettings.holdsControllerInput) {
             return
         }

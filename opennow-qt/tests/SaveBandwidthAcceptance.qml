@@ -30,6 +30,7 @@ QtObject {
     }
     function run(parent) {
         ShellStore.settings = Object.assign({}, ShellStore.settings, {resolution: "1920x1080", fps: 60})
+        find(parent, "desktopSettingsScreen").advancedOpen = true
         const toggle = find(parent, "saveBandwidthToggle")
         check(toggle, "desktop exposes the bandwidth-saving toggle")
         check(!toggle.checked, "desktop preference defaults off, so fixed quality stays the wire default")

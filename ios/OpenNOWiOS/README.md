@@ -97,6 +97,12 @@ Catalog projections are reused until their inputs change, and catalog snapshot J
 
 Continue Playing supports Android-style local dismissal: long-press a recently played card and choose **Remove from Continue Playing**. **Show Hidden Games** in the section's options menu restores those cards. Playing a game again also restores it. This does not alter provider history or hide active/resumable sessions.
 
+## Launch input, controller skins and library sync
+
+A game that advertises touchscreen support asks **Native Touch** or **Controller** before a new session starts, when the native touch setting is Automatic; Always and Never already answer it. It does not ask while a controller, keyboard or mouse is connected: a keyboard or mouse starts without touch, and a controller keeps touch available beside it. Resumed sessions keep what they were provisioned with. The on-screen controller has skins, tints, fill, labels and knob size under Settings → Input and in the stream controls; the Classic and Outline defaults look as before. On devices with Apple Intelligence, **Describe a Style** suggests a skin on the device. Linked stores that support it offer **Sync Library** under the account connectors; only a completed sync removes platform ownership, and manual additions remain. **DLSS Overrides** follow what the membership reports and apply to new sessions.
+
+Launch links also accept `fps` (30–120), `resolution` (a listed choice or a custom size) and `bitrate`; the plan's limits still apply, and bitrate lands on the nearest step.
+
 ## Native shell parity
 
 Settings uses searchable native pages for quality, display, connection, input, appearance, catalog, statistics, sessions, and diagnostics. Existing audio mute, controller passthrough, HUD clock, text-clear confirmation, and controller-prompt preferences are exposed where they have working consumers. Resetting the default touch layout restores its geometry, sizes, opacity, padding, and offsets without deleting custom profiles or changing unrelated input preferences. Proxy activation requires a trust confirmation. The unused analytics switch and consent prompt are removed; persisted preference decoding remains compatible.

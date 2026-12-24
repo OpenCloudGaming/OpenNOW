@@ -508,15 +508,16 @@ impl GfnService {
             };
             // A cold/partial cache grows by at most one upstream page per explicit
             // demand. Never crawl the entire catalog on startup or a search keypress.
-            if result["count"] == 0 && result["cacheComplete"] == false {
-                if let Some(cursor) = result["upstreamCursor"].as_str().filter(|s| !s.is_empty()) {
-                    self.store_catalog(
-                        &json!({"limit":100,"cursor":cursor,"searchQuery":""}),
-                        settings,
-                    )?;
-                    scope = refreshed_scope()?;
-                    result = self.store_cache.local_query(&scope, params)?;
-                }
+            if result["count"] == 0
+                && result["cacheComplete"] == false
+                && let Some(cursor) = result["upstreamCursor"].as_str().filter(|s| !s.is_empty())
+            {
+                self.store_catalog(
+                    &json!({"limit":100,"cursor":cursor,"searchQuery":""}),
+                    settings,
+                )?;
+                scope = refreshed_scope()?;
+                result = self.store_cache.local_query(&scope, params)?;
             }
             result
                 .as_object_mut()

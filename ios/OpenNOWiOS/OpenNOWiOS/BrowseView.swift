@@ -343,15 +343,8 @@ enum CatalogSortMode: String, CaseIterable, Identifiable {
         case .title:
             return games.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .lastPlayed:
-            let standard = ISO8601DateFormatter()
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             let datedGames: [(game: CloudGame, date: Date)] = games.map { game in
-                let latest = game.launchOptions.compactMap { option -> Date? in
-                    guard let value = option.lastPlayedDate?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-                    return fractional.date(from: value) ?? standard.date(from: value)
-                }.max()
-                return (game: game, date: latest ?? Date.distantPast)
+                (game: game, date: game.lastPlayedInstant ?? Date.distantPast)
             }
             let sortedGames = datedGames.sorted { left, right in
                 if left.date != right.date { return left.date > right.date }

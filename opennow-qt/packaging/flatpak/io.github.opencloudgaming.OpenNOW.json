@@ -1,7 +1,7 @@
 {
     "app-id": "io.github.opencloudgaming.OpenNOW",
     "runtime": "org.kde.Platform",
-    "runtime-version": "6.10",
+    "runtime-version": "6.11",
     "sdk": "org.kde.Sdk",
     "sdk-extensions": [
         "org.freedesktop.Sdk.Extension.rust-stable",
@@ -97,8 +97,8 @@
                 },
                 {
                     "type": "file",
-                    "url": "https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz",
-                    "sha256": "7f607a00dd0d28a729d5a4811205812eef01cf6ef6155025febb6f36a9062d52",
+                    "url": "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz",
+                    "sha256": "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da",
                     "dest-filename": "ffmpeg-source.tar"
                 }
             ]

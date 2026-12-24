@@ -37,6 +37,7 @@ QtObject {
     function run(parent) {
         client.state = "ready"
         ShellStore.settings = {controllerMode:true, launchInConsoleMode:true}
+        find(parent, "desktopSettingsScreen").advancedOpen = true
         const toggle = find(parent, "steamBigPictureToggle")
         check(toggle && !toggle.checked, "desktop setting defaults off despite controller and console preferences")
         toggle.clicked()

@@ -798,6 +798,7 @@ struct StreamerView: View {
                     inputBridge: coordinator.inputBridge,
                     inputEnabled: coordinator.fingerMouseCaptureEnabled,
                     nativeTouchEnabled: coordinator.nativeTouchCaptureEnabled,
+                    directClickEnabled: coordinator.liveSettings.touch.mouseDirectClick,
                     geometry: { [weak coordinator] in
                         coordinator?.currentTouchGeometry() ?? NativeStreamTouchGeometry()
                     },
@@ -2541,14 +2542,6 @@ struct NativeStreamControlsPanel: View {
                         range: 0.5...2
                     )
                 }
-                if !touch.controllerPreset.usesIndependentControls {
-                    NativeStreamChoiceRow(
-                        title: "Style",
-                        options: [TouchControllerStyle.solid, .outline].map { (label: $0.label, value: $0) },
-                        selection: touch.style,
-                        onSelect: { style in coordinator.updateLiveSettings { $0.touch.style = style } }
-                    )
-                }
                 NativeStreamChoiceRow(
                     title: "Joystick",
                     options: [TouchJoystickMode.fixed, .dynamic].map { (label: $0.label, value: $0) },
@@ -2568,6 +2561,39 @@ struct NativeStreamControlsPanel: View {
                         set: { value in coordinator.updateLiveSettings { $0.touch.joystickDeadZone = value } }
                     ),
                     range: 0...0.3
+                )
+            }
+
+            NativeStreamPanelSection(title: "Appearance") {
+                NativeStreamActionRow(title: "Skin", value: touch.controllerSkin.label, actionLabel: "Change") {
+                    coordinator.updateLiveSettings { $0.touch.controllerSkin = $0.touch.controllerSkin.next }
+                }
+                NativeStreamActionRow(title: "Tint", value: touch.skinTint.label, actionLabel: "Change") {
+                    coordinator.updateLiveSettings { $0.touch.skinTint = $0.touch.skinTint.next }
+                }
+                NativeStreamToggleRow(
+                    title: "Button labels",
+                    value: touch.showsButtonLabels ? "On" : "Off",
+                    isOn: Binding(
+                        get: { coordinator.liveSettings.touch.showsButtonLabels },
+                        set: { value in coordinator.updateLiveSettings { $0.touch.showsButtonLabels = value } }
+                    )
+                )
+                NativeStreamSliderRow(
+                    title: "Button fill",
+                    value: Binding(
+                        get: { coordinator.liveSettings.touch.buttonFillOpacity },
+                        set: { value in coordinator.updateLiveSettings { $0.touch.buttonFillOpacity = value } }
+                    ),
+                    range: 0...1
+                )
+                NativeStreamSliderRow(
+                    title: "Stick knob size",
+                    value: Binding(
+                        get: { coordinator.liveSettings.touch.stickKnobScale },
+                        set: { value in coordinator.updateLiveSettings { $0.touch.stickKnobScale = value } }
+                    ),
+                    range: 0.65...1.4
                 )
             }
 
@@ -4735,10 +4761,9 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             presentedGuidanceSheet == nil
     }
 
-    fileprivate var fingerMouseCaptureEnabled: Bool {
+    var fingerMouseCaptureEnabled: Bool {
         fingerMouseEnabled &&
             !nativeTouchActive &&
-            !shouldShowVirtualController &&
             !controlsPanelVisible &&
             presentedGuidanceSheet == nil
     }
@@ -4963,7 +4988,7 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     }
 
     fileprivate func applyFingerMouseZoom(_ scaleChange: CGFloat, _ pan: CGSize) {
-        guard fingerMouseCaptureEnabled else { return }
+        guard fingerMouseCaptureEnabled, !shouldShowVirtualController else { return }
         let normalizedScaleChange = min(max(scaleChange, 0.82), 1.22)
         let nextScale = min(max(streamZoomScale * normalizedScaleChange, 1), 3)
         streamZoomScale = nextScale
@@ -8531,11 +8556,13 @@ private struct NativeStreamVirtualControllerOverlay: View {
                             NativeStreamVirtualHoldButton(
                                 label: "L1",
                                 size: buttonSize,
+                                part: .shoulder,
                                 pressed: { inputBridge.setVirtualButton(.leftShoulder, pressed: $0) }
                             )
                             NativeStreamVirtualHoldButton(
                                 label: "L2",
                                 size: buttonSize,
+                                part: .shoulder,
                                 pressed: { inputBridge.setVirtualTrigger(.left, value: $0 ? 1 : 0) }
                             )
                         }
@@ -8573,11 +8600,13 @@ private struct NativeStreamVirtualControllerOverlay: View {
                             NativeStreamVirtualHoldButton(
                                 label: "R2",
                                 size: buttonSize,
+                                part: .shoulder,
                                 pressed: { inputBridge.setVirtualTrigger(.right, value: $0 ? 1 : 0) }
                             )
                             NativeStreamVirtualHoldButton(
                                 label: "R1",
                                 size: buttonSize,
+                                part: .shoulder,
                                 pressed: { inputBridge.setVirtualButton(.rightShoulder, pressed: $0) }
                             )
                         }
@@ -8596,7 +8625,6 @@ private struct NativeStreamVirtualControllerOverlay: View {
                                     size: stickSize,
                                     deadZone: touchSettings.joystickDeadZone,
                                     followsFinger: touchSettings.joystickMode == .dynamic,
-                                    outlineStyle: touchSettings.style == .outline,
                                     changed: { x, y in inputBridge.setVirtualStick(.left, x: x, y: y) },
                                     pressed: { inputBridge.setVirtualButton(.leftStick, pressed: $0) }
                                 )
@@ -8618,7 +8646,6 @@ private struct NativeStreamVirtualControllerOverlay: View {
                                     size: stickSize,
                                     deadZone: touchSettings.joystickDeadZone,
                                     followsFinger: touchSettings.joystickMode == .dynamic,
-                                    outlineStyle: touchSettings.style == .outline,
                                     changed: { x, y in inputBridge.setVirtualStick(.right, x: x, y: y) },
                                     pressed: { inputBridge.setVirtualButton(.rightStick, pressed: $0) }
                                 )
@@ -8639,6 +8666,7 @@ private struct NativeStreamVirtualControllerOverlay: View {
                 }
             }
         }
+        .environment(\.touchControllerSkin, NativeStreamControllerSkin(settings: touchSettings))
         .onAppear { inputBridge.setVirtualControllerEnabled(inputEnabled) }
         .onChangeCompat(of: inputEnabled) { inputBridge.setVirtualControllerEnabled($0) }
         .onDisappear { inputBridge.setVirtualControllerEnabled(false) }
@@ -8899,6 +8927,7 @@ private struct NativeStreamVirtualDPad: View {
             label: image.replacingOccurrences(of: "chevron.", with: "D-pad "),
             systemImage: image,
             size: size,
+            part: .direction,
             pressed: { inputBridge.setVirtualButton(button, pressed: $0) }
         )
     }
@@ -8943,26 +8972,15 @@ struct NativeStreamVirtualHoldButton: View {
     var tint: Color = .white
     var width: CGFloat? = nil
     var height: CGFloat? = nil
-    var outlineStyle = false
+    var part: NativeStreamControllerPart = .cap
     let pressed: (Bool) -> Void
 
     @State private var isPressed = false
 
     var body: some View {
-        Group {
-            if let systemImage {
-                Image(systemName: systemImage)
-            } else {
-                Text(label)
-            }
-        }
-        .font(outlineStyle ? .system(size: size * 0.25, weight: .medium) : .caption.weight(.bold))
-        .foregroundStyle(tint)
+        NativeStreamControllerCapArtwork(label: label, systemImage: systemImage, part: part,
+                                         pressed: isPressed, fallbackTint: tint, glyphSize: size * 0.25)
         .frame(width: width ?? size, height: height ?? size)
-        .background {
-            Capsule().fill(outlineStyle ? AnyShapeStyle(Color.black.opacity(isPressed ? 0.35 : 0.12)) : AnyShapeStyle(.ultraThinMaterial))
-        }
-        .overlay(Capsule().stroke(tint.opacity(isPressed ? 0.9 : outlineStyle ? 0.65 : 0.28), lineWidth: isPressed ? 2 : 1))
         .scaleEffect(isPressed ? 0.91 : 1)
         .contentShape(Capsule())
         .overlay {
@@ -9220,6 +9238,7 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
     let inputBridge: NativeStreamInputBridge
     let inputEnabled: Bool
     let nativeTouchEnabled: Bool
+    var directClickEnabled = false
     let geometry: () -> NativeStreamTouchGeometry
     let onZoomGesture: (CGFloat, CGSize) -> Void
 
@@ -9230,6 +9249,7 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
         view.onZoomGesture = onZoomGesture
         view.nativeTouchEnabled = nativeTouchEnabled
         view.inputEnabled = inputEnabled
+        view.directClickEnabled = directClickEnabled
         return view
     }
 
@@ -9239,10 +9259,11 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
         uiView.onZoomGesture = onZoomGesture
         uiView.nativeTouchEnabled = nativeTouchEnabled
         uiView.inputEnabled = inputEnabled
+        uiView.directClickEnabled = directClickEnabled
     }
 
     static func dismantleUIView(_ uiView: NativeStreamTouchView, coordinator: ()) {
-        uiView.releaseAllNativeTouches()
+        uiView.releaseAllTouches()
     }
 }
 
@@ -9289,6 +9310,15 @@ final class NativeStreamTouchView: UIView {
         }
     }
 
+    /// Tap clicks where the finger is, and a drag holds the button from where it started.
+    var directClickEnabled = false {
+        didSet {
+            guard directClickEnabled != oldValue else { return }
+            cancelTouchInteraction()
+            updateAccessibilityPresentation()
+        }
+    }
+
     var geometryProvider: (() -> NativeStreamTouchGeometry)?
     var onZoomGesture: ((CGFloat, CGSize) -> Void)?
     private static let tapMovementThreshold: CGFloat = 8
@@ -9304,6 +9334,8 @@ final class NativeStreamTouchView: UIView {
     private var touchStartPoint: CGPoint?
     private var lastPoint: CGPoint?
     private var movedBeyondTapThreshold = false
+    private var primaryButtonHeld = false
+    private var releaseClickWork: DispatchWorkItem?
     private var pinchTouches: [UITouch] = []
     private var lastPinchDistance: CGFloat = 0
     private var lastPinchCentroid: CGPoint?
@@ -9380,7 +9412,9 @@ final class NativeStreamTouchView: UIView {
         if nativeTouchEnabled {
             accessibilityHint = "Touch is sent to the game directly."
         } else if inputEnabled {
-            accessibilityHint = "Drag to move the pointer, tap to click, tap with two fingers to right-click, or pinch with two fingers to zoom."
+            accessibilityHint = directClickEnabled
+                ? "Tap or drag where you want to click, tap with two fingers to right-click, or pinch with two fingers to zoom."
+                : "Drag to move the pointer, tap to click, tap with two fingers to right-click, or pinch with two fingers to zoom."
         } else {
             accessibilityHint = nil
         }
@@ -9432,12 +9466,18 @@ final class NativeStreamTouchView: UIView {
             return
         }
         guard !pinchActive, !suppressSingleTouchUntilAllEnded else { return }
-        guard let activeTouch, touches.contains(activeTouch), let lastPoint else { return }
+        guard let activeTouch, touches.contains(activeTouch), let lastPoint, let touchStartPoint else { return }
         let point = activeTouch.location(in: self)
-        if let touchStartPoint, point.distance(to: touchStartPoint) > Self.tapMovementThreshold {
+        let wasDragging = movedBeyondTapThreshold
+        if point.distance(to: touchStartPoint) > Self.tapMovementThreshold {
             movedBeyondTapThreshold = true
         }
-        inputBridge?.sendTouchMouseMove(dx: point.x - lastPoint.x, dy: point.y - lastPoint.y)
+        if !directClickEnabled {
+            inputBridge?.sendTouchMouseMove(dx: point.x - lastPoint.x, dy: point.y - lastPoint.y)
+        } else if movedBeyondTapThreshold {
+            if !wasDragging { pressPrimary(at: touchStartPoint) }
+            if primaryButtonHeld { movePointer(to: point) }
+        }
         self.lastPoint = point
     }
 
@@ -9470,8 +9510,16 @@ final class NativeStreamTouchView: UIView {
         guard inputEnabled else { return }
         guard let activeTouch, touches.contains(activeTouch) else { return }
         let shouldClick = !movedBeyondTapThreshold
+        let point = activeTouch.location(in: self)
         resetActiveTouch()
-        if shouldClick {
+        if directClickEnabled {
+            if shouldClick {
+                sendPrimaryClick(at: point)
+            } else if primaryButtonHeld {
+                movePointer(to: point)
+                releasePrimary()
+            }
+        } else if shouldClick {
             sendPrimaryClick()
         }
     }
@@ -9495,6 +9543,7 @@ final class NativeStreamTouchView: UIView {
             return
         }
         guard let activeTouch, touches.contains(activeTouch) else { return }
+        releasePrimary()
         resetActiveTouch()
     }
 
@@ -9587,6 +9636,12 @@ final class NativeStreamTouchView: UIView {
         inputBridge?.sendNativeTouch(records)
     }
 
+    /// Lifts fingers and the held mouse button when the surface goes away.
+    func releaseAllTouches() {
+        releaseAllNativeTouches()
+        cancelTouchInteraction()
+    }
+
     private func activeTouches(in event: UIEvent?, fallback: Set<UITouch>) -> [UITouch] {
         let candidates = event?.touches(for: self) ?? fallback
         return candidates.filter { touch in
@@ -9596,6 +9651,7 @@ final class NativeStreamTouchView: UIView {
 
     private func beginPinch(using touches: [UITouch]) {
         guard touches.count >= 2 else { return }
+        releasePrimary()
         resetActiveTouch()
         pinchTouches = Array(touches.prefix(2))
         let points = pinchTouches.map { $0.location(in: self) }
@@ -9682,6 +9738,7 @@ final class NativeStreamTouchView: UIView {
     }
 
     private func cancelTouchInteraction() {
+        releasePrimary()
         resetActiveTouch()
         pinchTouches.removeAll(keepingCapacity: true)
         lastPinchDistance = 0
@@ -9704,8 +9761,54 @@ final class NativeStreamTouchView: UIView {
         return true
     }
 
-    private func sendPrimaryClick() {
-        sendClick(button: 1)
+    /// The point of the picture under `point`, or nil on the letterbox bars when not clamping.
+    private func streamPosition(at point: CGPoint, clamp: Bool) -> (point: CGPoint, streamSize: CGSize)? {
+        guard let geometry = geometryProvider?(), bounds.width > 0, bounds.height > 0 else { return nil }
+        let mapped = NativeTouchGeometry.streamPoint(
+            touch: point, viewSize: bounds.size, streamSize: geometry.streamSize,
+            stretchToFill: geometry.stretchToFill, zoomScale: geometry.zoomScale, zoomOffset: geometry.zoomOffset,
+            clamp: clamp
+        )
+        guard (0...geometry.streamSize.width).contains(mapped.x),
+              (0...geometry.streamSize.height).contains(mapped.y) else { return nil }
+        return (mapped, geometry.streamSize)
+    }
+
+    private func movePointer(to point: CGPoint) {
+        guard let position = streamPosition(at: point, clamp: true) else { return }
+        inputBridge?.sendTouchMousePosition(position.point, streamSize: position.streamSize)
+    }
+
+    /// Holds the left button down where a finger landed. Nothing happens on the letterbox bars.
+    private func pressPrimary(at point: CGPoint) {
+        guard inputEnabled, let position = streamPosition(at: point, clamp: false) else { return }
+        releasePrimary()
+        primaryButtonHeld = true
+        inputBridge?.sendTouchMousePosition(position.point, streamSize: position.streamSize, buttonDown: true)
+    }
+
+    private func releasePrimary() {
+        releaseClickWork?.cancel()
+        releaseClickWork = nil
+        guard primaryButtonHeld else { return }
+        primaryButtonHeld = false
+        inputBridge?.sendMouseButton(1, pressed: false)
+    }
+
+    /// Clicks at `point` when given one, otherwise wherever the host's pointer is.
+    private func sendPrimaryClick(at point: CGPoint? = nil) {
+        guard inputEnabled else { return }
+        releasePrimary()
+        if let point {
+            pressPrimary(at: point)
+        } else {
+            primaryButtonHeld = true
+            inputBridge?.sendMouseButton(1, pressed: true)
+        }
+        guard primaryButtonHeld else { return }
+        let work = DispatchWorkItem { [weak self] in self?.releasePrimary() }
+        releaseClickWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.clickReleaseDelay, execute: work)
     }
 
     private func sendClick(button: Int) {

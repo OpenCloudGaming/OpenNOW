@@ -14,6 +14,7 @@
 		A184D1000000000000000001 /* SessionConnectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A184D1000000000000000002; };
 		A184D1000000000000000003 /* SessionLifecyclePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A184D1000000000000000004; };
 		A16E9C000000000000000001 /* NativeStreamVirtualStick.swift in Sources */ = {isa = PBXBuildFile; fileRef = A16E9C000000000000000002; };
+		812AA6D5075347A1BE3E0101 /* NativeStreamControllerSkin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 812AA6D5075347A1BE3E0102; };
 		C1B0A2D30000000000000001 /* NativeStreamKeyboardModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1B0A2D30000000000000002; };
 		C1B0A2D30000000000000005 /* NativeStreamTextTyping.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1B0A2D30000000000000006; };
 		C1B0A2D40000000000000001 /* NativeStreamPastePill.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1B0A2D40000000000000002; };
@@ -285,6 +286,7 @@
 		A184D1000000000000000002 /* SessionConnectionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionConnectionPolicy.swift; sourceTree = "<group>"; };
 		A184D1000000000000000004 /* SessionLifecyclePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionLifecyclePolicy.swift; sourceTree = "<group>"; };
 		A16E9C000000000000000002 /* NativeStreamVirtualStick.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamVirtualStick.swift; sourceTree = "<group>"; };
+		812AA6D5075347A1BE3E0102 /* NativeStreamControllerSkin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamControllerSkin.swift; sourceTree = "<group>"; };
 		C1B0A2D30000000000000002 /* NativeStreamKeyboardModifiers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamKeyboardModifiers.swift; sourceTree = "<group>"; };
 		C1B0A2D30000000000000006 /* NativeStreamTextTyping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamTextTyping.swift; sourceTree = "<group>"; };
 		C1B0A2D40000000000000002 /* NativeStreamPastePill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStreamPastePill.swift; sourceTree = "<group>"; };
@@ -682,6 +684,7 @@
 				6BEF4FE1193044C9B24243CB /* StreamSessionHistory.swift */,
 				5A1DC3C28C7F44DC86ADCDC8 /* NativeStreamGeForceNOWControls.swift */,
 				A16E9C000000000000000002 /* NativeStreamVirtualStick.swift */,
+				812AA6D5075347A1BE3E0102 /* NativeStreamControllerSkin.swift */,
 				C1B0A2D30000000000000002 /* NativeStreamKeyboardModifiers.swift */,
 				C1B0A2D30000000000000006 /* NativeStreamTextTyping.swift */,
 				C1B0A2D40000000000000002 /* NativeStreamPastePill.swift */,
@@ -1103,6 +1106,7 @@
 				DC2C1BC3FB56423B96FF2C69 /* StreamSessionHistory.swift in Sources */,
 				8E278E5098934E5AB52375FC /* NativeStreamGeForceNOWControls.swift in Sources */,
 				A16E9C000000000000000001 /* NativeStreamVirtualStick.swift in Sources */,
+				812AA6D5075347A1BE3E0101 /* NativeStreamControllerSkin.swift in Sources */,
 				C1B0A2D30000000000000001 /* NativeStreamKeyboardModifiers.swift in Sources */,
 				C1B0A2D30000000000000005 /* NativeStreamTextTyping.swift in Sources */,
 				C1B0A2D40000000000000001 /* NativeStreamPastePill.swift in Sources */,

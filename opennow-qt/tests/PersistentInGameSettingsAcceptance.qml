@@ -31,6 +31,7 @@ QtObject {
     function run(parent) {
         client.state = "ready"
         ShellStore.settings = ({})
+        find(parent, "desktopSettingsScreen").advancedOpen = true
         const toggle = find(parent, "persistentInGameSettingsToggle")
         check(toggle && toggle.checked, "desktop preference defaults on")
         ShellStore.settings = {enablePersistingInGameSettings:true}

@@ -67,6 +67,8 @@ class StreamVideoItem : public QQuickItem
                    NOTIFY upscalingSharpnessChanged)
     Q_PROPERTY(int upscalingDenoise READ upscalingDenoise WRITE setUpscalingDenoise
                    NOTIFY upscalingDenoiseChanged)
+    Q_PROPERTY(bool stretchToFill READ stretchToFill WRITE setStretchToFill
+                   NOTIFY stretchToFillChanged)
     Q_PROPERTY(QVariantMap frameGenerationStats READ frameGenerationStats
                    NOTIFY frameGenerationStatsChanged)
     Q_PROPERTY(QVariantMap swapStats READ swapStats NOTIFY swapStatsChanged)
@@ -119,6 +121,10 @@ public:
     void setUpscalingSharpness(int value);
     int upscalingDenoise() const;
     void setUpscalingDenoise(int value);
+    bool stretchToFill() const;
+    void setStretchToFill(bool enabled);
+    // The size to fit into the item: empty while stretching, which fills it.
+    QSize fittedVideoSize() const;
     QVariantMap frameGenerationStats() const;
     QVariantMap swapStats() const;
 
@@ -175,6 +181,7 @@ signals:
     void fsrUpscalingChanged();
     void upscalingSharpnessChanged();
     void upscalingDenoiseChanged();
+    void stretchToFillChanged();
     void frameGenerationStatsChanged();
     void swapStatsChanged();
     void localShortcutRequested(const QString &action);
@@ -219,6 +226,7 @@ private:
     void updateCursorConfinement();
     void updateSwapGate();
     void syncSwapGate();
+    void syncGuiStallProbe();
     [[nodiscard]] QString currentSwapGateSource() const;
     void pushSwapGate();
     [[nodiscard]] static QRect cursorConfinementRect(const QRect &viewport, bool rawRelative);
@@ -258,6 +266,7 @@ private:
     bool m_fsrUpscaling = false;
     int m_upscalingSharpness = 10;
     int m_upscalingDenoise = 0;
+    bool m_stretchToFill = false;
     QTimer m_frameStatsTimer;
     QTimer m_swapStatsTimer;
     // Measures how late the GUI thread runs a 10 ms timer while a stream is shown: frames

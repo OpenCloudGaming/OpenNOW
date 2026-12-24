@@ -75,10 +75,11 @@ pub(crate) fn pns_base_is_usable(base: &str) -> bool {
 
 pub fn from_json(raw: &Value, provider_idp_id: &str, device_id: String) -> Option<PushOwnerConfig> {
     let object = raw.as_object()?;
-    if let Some(enabled) = object.get("enabled") {
-        if enabled.as_bool() != Some(true) {
-            return None;
-        }
+    if object
+        .get("enabled")
+        .is_some_and(|enabled| enabled.as_bool() != Some(true))
+    {
+        return None;
     }
     let string = |key: &str| -> Option<String> {
         object

@@ -21,7 +21,6 @@ Item {
     width: 1160
     height: Math.max(DesktopTokens.px(260), Math.min(DesktopTokens.px(344), Math.round(width * 5 / 16)))
     readonly property int inset: DesktopTokens.px(24)
-    property real slideProgress: 0
     readonly property bool advancing: autoAdvance && visible && slides.length > 1
         && Qt.application.state === Qt.ApplicationActive && !AppController.reducedMotion
         && !controlsHover.hovered && !pager.activeFocus
@@ -35,42 +34,21 @@ Item {
             currentSlide = (currentSlide + 1) % slides.length
     }
 
-    function syncCountdown() {
-        if (advancing) {
-            if (countdown.paused)
-                countdown.resume()
-            else if (!countdown.running)
-                countdown.start()
-        } else if (countdown.running && !countdown.paused) {
-            countdown.pause()
-        }
-    }
-
-    function resetCountdown() {
-        countdown.stop()
-        slideProgress = 0
-        syncCountdown()
-    }
-
     onSlidesChanged: {
         if (currentSlide !== 0)
             currentSlide = 0
-        else
-            resetCountdown()
+        else if (advancing)
+            advanceTimer.restart()
     }
-    onCurrentSlideChanged: resetCountdown()
-    onAdvancingChanged: syncCountdown()
-    Component.onCompleted: syncCountdown()
+    onCurrentSlideChanged: if (advancing) advanceTimer.restart()
 
-    NumberAnimation {
-        id: countdown
-        objectName: "heroCountdown"
-        target: root
-        property: "slideProgress"
-        from: 0
-        to: 1
-        duration: 6000
-        onFinished: root.nextSlide()
+    Timer {
+        id: advanceTimer
+        objectName: "heroAdvanceTimer"
+        interval: 6000
+        repeat: true
+        running: root.advancing
+        onTriggered: root.nextSlide()
     }
 
     // Keep the text's contrast backing outside the effect layer. Qt's software
@@ -329,21 +307,12 @@ Item {
 
                         background: Item {
                             Rectangle {
-                                id: track
                                 anchors.centerIn: parent
                                 width: DesktopTokens.px(slideButton.selected ? 22 : 6)
                                 height: DesktopTokens.px(5)
                                 radius: height / 2
-                                color: slideButton.selected ? Qt.alpha(DesktopTokens.focus, 0.28)
+                                color: slideButton.selected ? DesktopTokens.focus
                                     : slideButton.hovered || slideButton.activeFocus ? "#CCFFFFFF" : "#61FFFFFF"
-
-                                Rectangle {
-                                    visible: slideButton.selected
-                                    height: parent.height
-                                    width: parent.width * (AppController.reducedMotion ? 1 : root.slideProgress)
-                                    radius: Math.min(height, width) / 2
-                                    color: DesktopTokens.focus
-                                }
                             }
                             Rectangle {
                                 anchors.fill: parent

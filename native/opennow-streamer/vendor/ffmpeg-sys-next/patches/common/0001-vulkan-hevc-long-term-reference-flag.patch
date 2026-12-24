@@ -1,0 +1,19 @@
+vulkan_hevc: tell the driver which reference pictures are long-term
+
+StdVideoDecodeH265ReferenceInfoFlags.used_for_long_term_reference is a
+one-bit field. Assigning pic->flags & HEVC_FRAME_FLAG_LONG_REF (0 or 4)
+to it keeps only bit 0, so every reference reached the driver marked
+short-term. Long-term references then get short-term motion-vector
+prediction (scaling, candidate availability) and the picture breaks up
+from the first frame that uses one.
+
+--- a/libavcodec/vulkan_hevc.c
++++ b/libavcodec/vulkan_hevc.c
+@@ -149,6 +149,6 @@
+     *h265_ref = (StdVideoDecodeH265ReferenceInfo) {
+         .flags = (StdVideoDecodeH265ReferenceInfoFlags) {
+-            .used_for_long_term_reference = pic->flags & HEVC_FRAME_FLAG_LONG_REF,
++            .used_for_long_term_reference = !!(pic->flags & HEVC_FRAME_FLAG_LONG_REF),
+             .unused_for_reference = 0,
+         },
+         .PicOrderCntVal = pic->poc,

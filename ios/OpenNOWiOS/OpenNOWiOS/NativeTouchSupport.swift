@@ -1,6 +1,27 @@
 import CoreGraphics
 import Foundation
 
+/// The input offered at launch for a game that supports touch.
+enum LaunchInputMode: CaseIterable, Hashable, Sendable {
+    case nativeTouch
+    case controller
+
+    var title: String {
+        switch self {
+        case .nativeTouch: return String(localized: "Native Touch")
+        case .controller: return String(localized: "Controller")
+        }
+    }
+
+    /// Changes the session being launched, never the saved settings.
+    func applying(to settings: AppSettings) -> AppSettings {
+        var sessionSettings = settings
+        sessionSettings.touch.nativeTouchMode = self == .nativeTouch ? .always : .never
+        sessionSettings.streamerPreferences.touchControllerVisible = self == .controller
+        return sessionSettings
+    }
+}
+
 /// Which games get native touch.
 ///
 /// GeForce NOW ships no per-game touch layouts. The games that "support touch" are simply the ones
@@ -35,6 +56,25 @@ enum NativeTouchSupport {
         case .always: return true
         case .automatic: return catalogClaimsTouchSupport(game)
         }
+    }
+
+    /// Whether the variant being launched takes touch. A variant that lists no controls falls back
+    /// to what the catalog says about the game.
+    static func launchOptionSupportsTouch(_ launchOption: GameLaunchOption?, game: CloudGame) -> Bool {
+        launchOption?.supportedControls.map { controls in
+            controls.contains { $0.caseInsensitiveCompare(supportedControlTouchscreen) == .orderedSame }
+        } ?? catalogClaimsTouchSupport(game)
+    }
+
+    /// Empty when there is nothing to ask. Never and Always are already answers, and so is a
+    /// connected controller, keyboard or mouse.
+    static func launchInputModes(game: CloudGame, launchOption: GameLaunchOption?, settings: AppSettings,
+                                 physicalInputConnected: Bool) -> [LaunchInputMode] {
+        let allowsTouch = settings.touch.nativeTouchMode == .automatic && !physicalInputConnected
+            && launchOptionSupportsTouch(launchOption, game: game)
+        let preservesVideoPolicy = !StreamSettingsResolver.requiresDesktopColorProvisioning(for: settings)
+            || settings.experimentalDesktop444TouchEnabled
+        return allowsTouch && preservesVideoPolicy ? LaunchInputMode.allCases : []
     }
 
     /// An explicit Always choice must provision touch even with a keyboard/mouse attached.

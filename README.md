@@ -93,6 +93,7 @@ successful [`qt-ci` run on `main`](https://github.com/volturine/OpenNOW/actions/
 | --- | --- | --- |
 | Windows x64 / ARM64 | `-setup.exe`, portable `.zip` | Run setup.exe, or extract the entire ZIP and run `bin/OpenNOW.exe`. MSI installers are no longer published; if you installed OpenNOW from an `.msi`, run setup.exe once to replace it. |
 | Linux x64 / ARM64 | `.AppImage`, recommended | Make the file executable, then launch it. |
+| Linux x64 / ARM64 | `.flatpak` | Run `flatpak install --user ./OpenNOW-Qt-1.2.3-Linux-x64.flatpak` with the downloaded filename, then `flatpak run io.github.opencloudgaming.OpenNOW`. Install new bundles manually to update. |
 | Linux x64 / ARM64 | `.deb` | Your distribution must provide Qt 6.8+ and SDL3. Use the AppImage on stock Ubuntu 24.04. |
 | macOS Apple Silicon / Intel x64, macOS 13+ | `.dmg` | Choose the `arm64` package for Apple Silicon or `x64` for Intel. Open the DMG and drag OpenNOW into Applications. |
 

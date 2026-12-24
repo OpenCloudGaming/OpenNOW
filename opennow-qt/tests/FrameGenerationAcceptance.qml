@@ -20,6 +20,8 @@ QtObject {
         // preset (resolution, frame rate, GPU, engine).
         ShellStore.settings = Object.assign({}, ShellStore.settings,
             {fps: 60, resolution: "1920x1080", frameGeneration: "off", frameGenerationTargetFps: 0, frameGenerationProfiles: {}})
+        const desktopSettings = find(parent, "desktopSettingsScreen")
+        if (desktopSettings) desktopSettings.advancedOpen = true
         const two = find(parent, "settingsOption-2x")
         const three = find(parent, "settingsOption-3x")
         const four = find(parent, "settingsOption-4x")
