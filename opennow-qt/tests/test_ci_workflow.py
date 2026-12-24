@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import re
 import shutil
@@ -56,7 +57,7 @@ class CIWorkflowTest(unittest.TestCase):
         ci = (WORKFLOWS / "qt-ci.yml").read_text()
         entries = jobs(ci)
         self.assertEqual(set(entries), {"preflight", "changes", "contracts", "checks", "checks-linux",
-                                        "required", "release-cache", "build"})
+                                        "checks-macos", "required", "release-cache", "build"})
         self.assertIn("uses: ./.github/workflows/qt-checks.yml", entries["contracts"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", entries["build"])
         self.assertIn("    needs: [contracts, preflight]\n", entries["build"])
@@ -90,8 +91,7 @@ class CIWorkflowTest(unittest.TestCase):
     def test_pull_requests_test_every_released_platform_and_main_only_compiles(self):
         entries = jobs((WORKFLOWS / "qt-ci.yml").read_text())
         checks, linux = entries["checks"], entries["checks-linux"]
-        self.assertCountEqual(re.findall(r"^          - label: (.+)$", checks, re.MULTILINE), ["windows-x64", "macos-arm64"])
-        self.assertIn("os: macos-15\n", checks)
+        self.assertCountEqual(re.findall(r"^          - label: (.+)$", checks, re.MULTILINE), ["windows-x64"])
         self.assertIn("      fail-fast: false\n", checks)
         self.assertIn("uses: ./.github/actions/qt-unit-tests", checks)
         self.assertIn("          test: ${{ github.event_name != 'push' }}\n", checks)
@@ -150,17 +150,17 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertIn("    name: Pull request checks\n", required)
         # A skipped required check counts as passed on GitHub, so this one must always run.
         self.assertIn("    if: always() && github.event_name == 'pull_request'\n", required)
-        self.assertIn("    needs: [changes, contracts, checks, checks-linux]\n", required)
+        self.assertIn("    needs: [changes, contracts, checks, checks-linux, checks-macos]\n", required)
         script = textwrap.dedent(required.split("        run: |\n", 1)[1])
         for shared, desktop, platforms, passes in (
-                ("success success", "true", "success success", True),
-                ("success success", "false", "skipped skipped", True),
-                ("success success", "true", "skipped skipped", False),
-                ("success success", "true", "success failure", False),
-                ("success success", "true", "cancelled success", False),
-                ("success failure", "true", "success success", False),
-                ("failure success", "", "skipped skipped", False),
-                ("success success", "", "skipped skipped", False)):
+                ("success success", "true", "success success success", True),
+                ("success success", "false", "skipped skipped skipped", True),
+                ("success success", "true", "success success skipped", False),
+                ("success success", "true", "success success failure", False),
+                ("success success", "true", "cancelled success success", False),
+                ("success failure", "true", "success success success", False),
+                ("failure success", "", "skipped skipped skipped", False),
+                ("success success", "", "skipped skipped skipped", False)):
             with self.subTest(shared=shared, desktop=desktop, platforms=platforms):
                 process = subprocess.run(["bash", "-e", "-c", script], capture_output=True, env={
                     **os.environ, "SHARED": shared, "DESKTOP": desktop, "PLATFORMS": platforms})
@@ -366,7 +366,7 @@ class CIWorkflowTest(unittest.TestCase):
                         self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n", source)
                         continue
                     if runner == "opennow-mac":
-                        self.assertIn(workflow.name, ("ios-testflight.yml", "qt-release-candidate.yml"))
+                        self.assertIn(workflow.name, ("ios-testflight.yml", "qt-release-candidate.yml", "qt-ci.yml"))
                         continue
                     if runner.startswith("${{"):
                         labels = set(re.findall(r"'((?:ubuntu|windows|macos|xcode|blacksmith)[a-z0-9.-]*)'", runner))
@@ -452,17 +452,24 @@ class CIWorkflowTest(unittest.TestCase):
         order = [action.index(name) for name in ("Compile the Rust tests", "Save Rust build state", "Test the Linux release")]
         self.assertEqual(order, sorted(order))
 
-    def test_mac_pull_requests_also_test_the_complete_app(self):
-        action = (ROOT / ".github/actions/qt-unit-tests/action.yml").read_text()
-        steps = {step.split("\n", 1)[0]: step for step in action.split("    - name: ")[1:]}
-        test = steps["Test the complete macOS app"]
-        self.assertIn("if: runner.os == 'macOS' && inputs.test == 'true'", test)
-        # The unit tests ran before, so this must add the tests they leave out.
-        self.assertIn("-LE 'interactive-desktop|ci-unit'", test)
-        self.assertIn("--no-tests=error", test)
+    def test_mac_pull_requests_run_on_the_owners_mac_apart_from_release_builds(self):
+        ci = jobs((WORKFLOWS / "qt-ci.yml").read_text())["checks-macos"]
+        candidate = (WORKFLOWS / "qt-release-candidate.yml").read_text()
+        release = jobs(candidate)["macos"]
+        self.assertIn("    runs-on: opennow-mac\n", ci)
+        self.assertIn("github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' &&\n"
+                      "      github.event.pull_request.head.repo.full_name == github.repository\n", ci)
+        for forbidden in ("secrets.", "environment:", "sudo", "continue-on-error"):
+            self.assertNotIn(forbidden, ci)
+        # What a pull request compiled must never end up in a signed release.
+        self.assertEqual(ci.count("/arm64-checks\n"), 2)
+        self.assertNotIn("arm64-checks", release)
+        for command in ("-p 'test_macos_*.py'", "-p test_macos_awdl.py", "opennow-core/Cargo.toml --locked",
+                        "-p opennow-streamer-platform-macos", "--no-tests=error -LE interactive-desktop"):
+            self.assertIn(command, ci)
         packages = (WORKFLOWS / "qt-build.yml").read_text()
-        self.assertEqual(re.search(r"-R '(.+)'", test)[1], re.search(r"-R '(\^opennow-.+)'", packages)[1])
-        self.assertLess(action.index("Build the complete macOS app"), action.index("Save Rust build state"))
+        pattern = r"-R '(\^opennow-.+)'"
+        self.assertEqual(re.search(pattern, ci)[1], re.search(pattern, packages)[1])
 
     def test_every_job_uses_the_same_fixed_rust_version(self):
         # A new Rust release must not add lints, or empty the caches, in the middle of a release.
@@ -476,16 +483,21 @@ class CIWorkflowTest(unittest.TestCase):
         self.assertEqual(len(set(versions)), 1, versions)
         self.assertRegex(versions[0], r"^\d+\.\d+\.\d+$")
 
-    def test_the_self_hosted_mac_only_runs_releases_and_testflight_uploads(self):
-        # The repository is public: a pull request must never reach this machine.
+    def test_the_self_hosted_mac_takes_no_pull_requests_from_forks(self):
+        # The repository is public: only its own branches may reach this machine.
         for workflow in WORKFLOWS.glob("*.yml"):
             source = workflow.read_text()
             if "opennow-mac" not in source:
                 continue
             with self.subTest(workflow=workflow.name):
                 triggers = source.split("\non:\n", 1)[1].split("\njobs:", 1)[0]
-                self.assertNotIn("pull_request", triggers)
-                self.assertNotIn("sudo", jobs(source)["macos" if "macos" in jobs(source) else "testflight"])
+                self.assertNotIn("pull_request_target", triggers)
+                for job in jobs(source).values():
+                    if "runs-on: opennow-mac\n" not in job:
+                        continue
+                    self.assertNotIn("sudo", job)
+                    if "pull_request" in triggers:
+                        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job)
         callers = [workflow.name for workflow in WORKFLOWS.glob("*.yml")
                    if "uses: ./.github/workflows/qt-release-candidate.yml" in workflow.read_text()]
         self.assertEqual(callers, ["qt-release.yml"])
@@ -494,7 +506,7 @@ class CIWorkflowTest(unittest.TestCase):
                          "A refusing hook kills the runner that started it")
     def test_the_self_hosted_mac_refuses_every_other_job(self):
         hook = ROOT / ".github/mac-runner/job-started.sh"
-        ios, release = "ios-testflight.yml", "qt-release.yml"
+        ios, release, checks = "ios-testflight.yml", "qt-release.yml", "qt-ci.yml"
         for event, ref, workflow, accepted in (
                 ("push", "refs/heads/main", ios, True),
                 ("workflow_dispatch", "refs/heads/main", ios, True),
@@ -503,6 +515,7 @@ class CIWorkflowTest(unittest.TestCase):
                 ("pull_request", "refs/pull/1/merge", ios, False),
                 ("pull_request", "refs/heads/main", ios, False),
                 ("push", "refs/heads/main", "other.yml", False),
+                ("push", "refs/heads/main", checks, False),
                 ("push", "refs/tags/v1.2.3-rc.1", release, False),
                 ("push", "refs/heads/v1.2.3", release, False)):
             for repository in ("volturine/OpenNOW", "someone/OpenNOW"):
@@ -511,6 +524,32 @@ class CIWorkflowTest(unittest.TestCase):
                         "PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": repository, "GITHUB_EVENT_NAME": event,
                         "GITHUB_REF": ref, "GITHUB_WORKFLOW_REF": f"{repository}/.github/workflows/{workflow}@{ref}"})
                     self.assertEqual(result.returncode == 0, accepted and repository == "volturine/OpenNOW", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin" and "GITHUB_ACTIONS" not in os.environ,
+                         "A refusing hook kills the runner that started it")
+    def test_the_self_hosted_mac_accepts_only_pull_requests_people_open_from_this_repository(self):
+        hook = ROOT / ".github/mac-runner/job-started.sh"
+        own, ref = "volturine/OpenNOW", "refs/pull/1/merge"
+        for repository, user, event_ref, workflow, accepted in (
+                (own, "User", ref, "qt-ci.yml", True),
+                ("someone/OpenNOW", "User", ref, "qt-ci.yml", False),
+                (own, "Bot", ref, "qt-ci.yml", False),
+                (None, "User", ref, "qt-ci.yml", False),
+                (own, "User", ref, "other.yml", False),
+                (own, "User", "refs/heads/main", "qt-ci.yml", False),
+                ("missing file", "User", ref, "qt-ci.yml", False)):
+            with self.subTest(repository=repository, user=user, ref=event_ref, workflow=workflow), \
+                    tempfile.TemporaryDirectory() as directory:
+                payload = Path(directory) / "event.json"
+                if repository != "missing file":
+                    payload.write_text(json.dumps({"pull_request": {
+                        "body": None, "user": {"type": user},
+                        "head": {"repo": repository and {"full_name": repository}}}}))
+                result = subprocess.run(["/bin/bash", str(hook)], capture_output=True, text=True, env={
+                    "PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": own, "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_REF": event_ref, "GITHUB_EVENT_PATH": str(payload),
+                    "GITHUB_WORKFLOW_REF": f"{own}/.github/workflows/{workflow}@{event_ref}"})
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_sdk_qualification_is_opt_in_and_has_no_release_credentials(self):
         for platform, label in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):

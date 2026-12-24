@@ -1,15 +1,17 @@
 # The self-hosted Mac
 
-macOS packages and iOS TestFlight uploads are built on the fork owner's Mac mini, registered with
+macOS packages and iOS TestFlight uploads are built, and the macOS tests of pull requests run, on the fork owner's Mac mini, registered with
 GitHub as a self-hosted runner. Its only label is `opennow-mac`; jobs that use it are:
 
 | Workflow | Starts on |
 | --- | --- |
 | `ios-testflight.yml` | a push to `main` that changes the iOS app, or a manual run on `main` |
 | `qt-release-candidate.yml`, called by `qt-release.yml` | a pushed `vX.Y.Z` tag |
+| `qt-ci.yml`, job `macos-arm64` | a pull request from a branch of this repository |
 
 It runs one job at a time. While the Mac is off or offline these jobs wait, for up to 24 hours, and
-a release is not published until its macOS packages are built.
+a release is not published until its macOS packages are built. A pull request that changes the desktop
+app cannot be merged before its macOS tests passed here.
 
 ## What may run here
 
@@ -22,8 +24,11 @@ that user's files. Two things keep other code out:
   every job. It accepts only the jobs in the table above and ends anything else at once. The Mac
   uses its own copy, so changing the file in the repository does not change what the Mac accepts.
 
-Anyone who can push to `main` or push a release tag can still run code on the Mac. Never use
-`opennow-mac` in a workflow that pull requests start, and never use `sudo` in its jobs.
+Pull requests from forks and from bots are refused. To test one, review it and push it to a branch
+of this repository.
+
+Anyone who can push a branch or a release tag to this repository can run code on the Mac, so give write
+access only to people you trust with it. Never use `sudo` in its jobs.
 
 ## Setup
 
@@ -74,4 +79,4 @@ downloads Qt the first time; delete `toolcache/opennow-qt` to download it again.
 in `toolcache/opennow-rust`, so a release compiles only what changed; it is replaced when the
 compiler, Xcode, or the vendored sources change. Delete it to build the next release from scratch.
 The built SDL3 stays in `toolcache/opennow-sdl` and is rebuilt when its version, the compiler, or the recipe
-changes.
+changes. Pull requests keep their own copies of both in `arm64-checks`, so a release never uses what they compiled.

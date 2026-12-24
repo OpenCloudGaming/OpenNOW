@@ -109,16 +109,9 @@ jobs:
             qt-arch: win64_msvc2022_64
             target-arch: x64
             parallel: "4"
-          - label: macos-arm64
-            os: macos-15
-            qt-host: mac
-            qt-arch: clang_64
-            target-arch: arm64
-            parallel: "3"
     env:
       CARGO_TERM_COLOR: always
-      OPENNOW_CHECKOUT: ${{ matrix.label == 'windows-x64' && 'O:/' || github.workspace }}
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.label == 'macos-arm64' && '13.0' || '' }}
+      OPENNOW_CHECKOUT: O:/
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/qt-unit-tests
@@ -149,11 +142,79 @@ jobs:
           update-public-key: GsxSQqGrpFcvP+AMUdRKoTK3EMRHl8K4SwHrDxVlvUs=
           test: ${{ github.event_name == 'push' && 'build' || 'true' }}
 
+  # GitHub rarely has a free Mac, so this runs on the fork owner's. The Mac itself also refuses pull
+  # requests from other repositories; see docs/mac-runner.md. It keeps what it compiles on its own
+  # disk, apart from what releases use, so main has nothing to prepare for it.
+  checks-macos:
+    name: macos-arm64
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: opennow-mac
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      QT_VERSION: 6.8.3
+      SDL_VERSION: release-3.4.22
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: aarch64-apple-darwin
+      - name: Install Qt
+        shell: bash
+        run: bash .github/scripts/prepare-mac-runner.sh
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: arm64
+          parallel: 8
+          local-directory: ${{ runner.tool_cache }}/opennow-sdl/arm64-checks
+      - name: Reuse compiled Rust code from earlier checks
+        shell: bash
+        env:
+          RUST_CACHE_DIRECTORY: ${{ runner.tool_cache }}/opennow-rust/arm64-checks
+          RUST_CACHE_SHARED_KEY: macos-checks-arm64
+          RUST_CACHE_WORKSPACES: |
+            native/opennow-core -> target
+            native/opennow-streamer -> target
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
+        run: |
+          python .github/scripts/rust-build-cache.py prepare
+          python .github/scripts/rust-build-cache.py link
+      - name: Build the release with its tests
+        shell: bash
+        run: |
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
+          cmake --build build/opennow-qt-release --parallel 8
+      - name: Test macOS packaging and native code
+        shell: bash
+        run: |
+          python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
+          python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked --target aarch64-apple-darwin
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --target aarch64-apple-darwin \
+            -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
+      - name: Test the app
+        shell: bash
+        run: |
+          ctest --test-dir build/opennow-qt-release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop \
+            -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
+
   # The only check that main requires. It always reports, also when the platform checks are skipped.
   required:
     name: Pull request checks
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, contracts, checks, checks-linux]
+    needs: [changes, contracts, checks, checks-linux, checks-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -161,11 +222,11 @@ jobs:
         env:
           DESKTOP: ${{ needs.changes.outputs.desktop }}
           SHARED: ${{ needs.changes.result }} ${{ needs.contracts.result }}
-          PLATFORMS: ${{ needs.checks.result }} ${{ needs.checks-linux.result }}
+          PLATFORMS: ${{ needs.checks.result }} ${{ needs.checks-linux.result }} ${{ needs.checks-macos.result }}
         run: |
           echo "Shared: $SHARED. Desktop changes: $DESKTOP. Platforms: $PLATFORMS."
           case "$SHARED/$DESKTOP/$PLATFORMS" in
-            "success success/true/success success" | "success success/false/skipped skipped") ;;
+            "success success/true/success success success" | "success success/false/skipped skipped skipped") ;;
             *) exit 1 ;;
           esac
 

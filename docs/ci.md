@@ -1,8 +1,8 @@
 # Qt/native CI
 
 This fork's CI runs in GitHub Actions on [volturine/OpenNOW](https://github.com/volturine/OpenNOW)
-on standard GitHub-hosted runners, which are free for public repositories, except for macOS and iOS
-packages, which are built on [the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
+on standard GitHub-hosted runners, which are free for public repositories, except for the macOS checks and the
+macOS and iOS packages, which use [the fork owner's Mac](mac-runner.md). `main` is the only long-lived branch.
 
 ## Triggers
 
@@ -40,8 +40,8 @@ releases can read only the caches that `main` saved.
 | Shared checks, Linux x64 checks and packages | `ubuntu-24.04` |
 | Linux ARM64 packages | `ubuntu-24.04-arm` |
 | Windows x64 checks and packages | `windows-2022` |
-| `qt-ci` macOS checks and unsigned test packages | `macos-15` |
-| Release macOS packages, iOS TestFlight builds | `opennow-mac`, [the fork owner's Mac](mac-runner.md) |
+| Unsigned macOS test packages | `macos-15` |
+| macOS checks, release macOS packages, iOS TestFlight builds | `opennow-mac`, [the fork owner's Mac](mac-runner.md) |
 | Update-signing jobs | `ubuntu-24.04`, separate job, no workspace cache |
 
 Pin the Ubuntu version: the signing jobs require Python 3.11 or newer and OpenSSL 3. Windows

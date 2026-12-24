@@ -149,12 +149,6 @@ runs:
         CARGO_BUILD_JOBS: ${{ inputs.parallel }}
         TARGET_ARCH: ${{ inputs.target-arch }}
       run: python .github/scripts/run-native-checks.py build --parallel "$CARGO_BUILD_JOBS"
-    - name: Build the complete macOS app and its tests
-      if: runner.os == 'macOS'
-      shell: bash
-      env:
-        CARGO_BUILD_JOBS: ${{ inputs.parallel }}
-      run: cmake --build build/opennow-qt-checks --parallel "$CARGO_BUILD_JOBS"
     # The nested cache action cannot save from its own post step: GitHub evaluates its paths there
     # without the nested step outputs and skips the save.
     - name: Save Rust build state
@@ -176,18 +170,6 @@ runs:
       env:
         CARGO_BUILD_JOBS: ${{ inputs.parallel }}
       run: python .github/scripts/run-native-checks.py test --parallel "$CARGO_BUILD_JOBS"
-    # The unit tests above leave out the app itself. Linux runs these with its release build.
-    - name: Test the complete macOS app
-      if: runner.os == 'macOS' && inputs.test == 'true'
-      shell: bash
-      env:
-        TEST_JOBS: ${{ inputs.parallel }}
-      run: |
-        python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
-        python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
-        ctest --test-dir build/opennow-qt-checks --output-on-failure --parallel "$TEST_JOBS" --no-tests=error \
-          -LE 'interactive-desktop|ci-unit' \
-          -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
     - name: Upload native check diagnostics
       if: always()
       uses: actions/upload-artifact@v4
