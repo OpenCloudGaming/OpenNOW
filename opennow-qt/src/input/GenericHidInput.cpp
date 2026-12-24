@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #ifdef Q_OS_LINUX
 #include "input/platform/LinuxHidIdentity.h"
@@ -21,6 +23,7 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include <hidsdi.h>
@@ -86,6 +89,10 @@ io_service_t hidService(const QByteArray &path)
 }
 #endif
 
+#ifdef Q_OS_WIN
+constexpr GUID hidInterfaceGuid = {0x4d1e55b2, 0xf16f, 0x11cf, {0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
+#endif
+
 struct DeviceIdentity {
     QByteArray physicalKey;
     QByteArray instanceKey;
@@ -97,14 +104,13 @@ DeviceIdentity deviceIdentity(const GenericHidBackend::Device &device)
     const auto identity = LinuxHidIdentity::resolve(device);
     return {identity.physicalKey, identity.instanceKey};
 #elif defined(Q_OS_WIN)
-    const GUID hidGuid = {0x4d1e55b2, 0xf16f, 0x11cf, {0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
-    const auto set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    const auto set = SetupDiGetClassDevsW(&hidInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (set == INVALID_HANDLE_VALUE) return {};
     DeviceIdentity result;
     for (DWORD index = 0; ; ++index) {
         SP_DEVICE_INTERFACE_DATA interfaceData{};
         interfaceData.cbSize = sizeof(interfaceData);
-        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, index, &interfaceData)) break;
+        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &hidInterfaceGuid, index, &interfaceData)) break;
         DWORD required = 0;
         SetupDiGetDeviceInterfaceDetailW(set, &interfaceData, nullptr, 0, &required, nullptr);
         if (required == 0 || required > 65536) continue;
@@ -170,6 +176,26 @@ DeviceIdentity deviceIdentity(const GenericHidBackend::Device &device)
     return {};
 }
 
+#ifdef Q_OS_WIN
+// Lists the connected HID devices without opening any of them.
+std::optional<QString> connectedHidPaths()
+{
+    auto hidGuid = hidInterfaceGuid;
+    std::vector<wchar_t> paths;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        ULONG length = 0;
+        if (CM_Get_Device_Interface_List_SizeW(&length, &hidGuid, nullptr,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return std::nullopt;
+        paths.assign(length, 0);
+        const auto result = CM_Get_Device_Interface_ListW(&hidGuid, nullptr, paths.data(), length,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (result == CR_SUCCESS) return QString::fromWCharArray(paths.data(), qsizetype(length));
+        if (result != CR_BUFFER_SMALL) return std::nullopt;
+    }
+    return std::nullopt;
+}
+#endif
+
 class SdlHidBackend final : public GenericHidBackend
 {
     struct OpenHandle {
@@ -198,7 +224,15 @@ public:
     QList<Device> enumerate() override
     {
         QList<Device> devices;
+#ifdef Q_OS_WIN
+        // SDL opens every HID device on the PC for each model it is asked about.
+        // Only USB paths are matched; Bluetooth paths name the model differently.
+        const auto connected = connectedHidPaths();
+#endif
         for (const auto [vendor, product] : allowlist) {
+#ifdef Q_OS_WIN
+            if (connected && !GenericHidInput::windowsPathsContain(*connected, vendor, product)) continue;
+#endif
             auto *head = SDL_hid_enumerate(vendor, product);
             for (auto *entry = head; entry; entry = entry->next) {
                 Device device;
@@ -393,6 +427,12 @@ void GenericHidInput::stop()
 bool GenericHidInput::allowed(quint16 vendor, quint16 product)
 {
     return std::find(allowlist.begin(), allowlist.end(), std::pair{vendor, product}) != allowlist.end();
+}
+
+bool GenericHidInput::windowsPathsContain(const QString &paths, quint16 vendor, quint16 product)
+{
+    return paths.contains(QStringLiteral("vid_%1&pid_%2").arg(vendor, 4, 16, QLatin1Char('0'))
+        .arg(product, 4, 16, QLatin1Char('0')), Qt::CaseInsensitive);
 }
 
 QVariantMap GenericHidInput::deviceMetadata(quint16 vendor, quint16 product)
