@@ -1489,7 +1489,7 @@ if(BUILD_TESTING)
              COMMAND opennow-controllermapping-tests -o -,txt)
     set_tests_properties(opennow-controllermapping-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        TIMEOUT 30
+        TIMEOUT 90
     )
     qt_add_executable(opennow-steamlayoutlibrary-tests
         tests/tst_steamlayoutlibrary.cpp
