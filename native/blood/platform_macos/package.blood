@@ -13,6 +13,7 @@ Package {
             "ivar_getOffset"
             "object_getClass"
             "protocol_getName"
+            "memcpy"
             "memmove"
             "CF*"
             "kCF*"

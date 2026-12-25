@@ -25,70 +25,78 @@ priv struct FailureState {
     fatal: Option<BackendFailure>
 }
 
+priv struct Streaks {
+    video_decode: Atomic<u64>
+    metal: Atomic<u64>
+    audio: Atomic<u64>
+}
+
+/// A handle; every stage holds its own share.
 pub linear struct FailureReporter {
-    priv state: Mutex<FailureState>
-    priv video_decode_streak: Atomic<u64>
-    priv metal_streak: Atomic<u64>
-    priv audio_streak: Atomic<u64>
+    priv state: Shared<Mutex<FailureState>>
+    priv streaks: Shared<Streaks>
 }
 
 pub fn FailureReporter.new() -> FailureReporter {
     FailureReporter {
-        state: Mutex.new(FailureState { decode_losses: std.VecDeque.new(), fatal: .None })
-        video_decode_streak: Atomic.new(0)
-        metal_streak: Atomic.new(0)
-        audio_streak: Atomic.new(0)
+        state: Shared.new_mutex(FailureState { decode_losses: std.VecDeque.new(), fatal: .None })
+        streaks: Shared.new(Streaks { video_decode: Atomic.new(0), metal: Atomic.new(0), audio: Atomic.new(0) })
     }
+}
+
+pub fn FailureReporter.share(r: FailureReporter) -> FailureReporter {
+    FailureReporter { state: r.state.share(), streaks: r.streaks.share() }
 }
 
 pub fn FailureReporter.release(move r: FailureReporter) {
-    let FailureReporter { state, video_decode_streak: _, metal_streak: _, audio_streak: _ } = move r
-    let _ = Mutex.into_inner(move state)
+    let FailureReporter { state, streaks } = move r
+    Shared.release_mutex(move state)
+    Shared.release(move streaks)
 }
 
-pub fn FailureReporter.video_decode_succeeded(r: FailureReporter) { r.video_decode_streak.store(0, .Release) }
+pub fn FailureReporter.video_decode_succeeded(r: FailureReporter) { r.streaks.with { s => s.video_decode.store(0, .Release) } }
 
 pub fn FailureReporter.video_decode_failed(r: FailureReporter, status: Option<i32>) {
-    r.state.with { mut held =>
+    r.state.with_mutex { mut held =>
         if held.decode_losses.len() == DECODE_LOSS_CAPACITY { let _ = held.decode_losses.pop_front() }
         held.decode_losses.push_back(VideoDecodeLoss { status })
     }
-    if increment_streak(r.video_decode_streak) >= REPEATED_FAILURE_THRESHOLD {
+    if r.streaks.with({ s => increment_streak(s.video_decode) }) >= REPEATED_FAILURE_THRESHOLD {
         let detail = if status is .Some(code) { "with OSStatus $code" } else { "without an output pixel buffer" }
         r.report_fatal(.VideoToolbox, "VideoToolbox failed to decode $REPEATED_FAILURE_THRESHOLD consecutive frames; last failure was $detail")
     }
 }
 
-pub fn FailureReporter.metal_succeeded(r: FailureReporter) { r.metal_streak.store(0, .Release) }
+pub fn FailureReporter.metal_succeeded(r: FailureReporter) { r.streaks.with { s => s.metal.store(0, .Release) } }
 
 /// True once the failure has become fatal.
 pub fn FailureReporter.metal_failed(r: FailureReporter, message: str) -> bool {
-    if increment_streak(r.metal_streak) < REPEATED_FAILURE_THRESHOLD { return false }
+    if r.streaks.with({ s => increment_streak(s.metal) }) < REPEATED_FAILURE_THRESHOLD { return false }
     r.report_fatal(.Metal, "Metal presentation failed $REPEATED_FAILURE_THRESHOLD consecutive times: $message")
     true
 }
 
-pub fn FailureReporter.audio_succeeded(r: FailureReporter) { r.audio_streak.store(0, .Release) }
+pub fn FailureReporter.audio_succeeded(r: FailureReporter) { r.streaks.with { s => s.audio.store(0, .Release) } }
 
 pub fn FailureReporter.audio_failed(r: FailureReporter, message: str) -> bool {
-    if increment_streak(r.audio_streak) < REPEATED_FAILURE_THRESHOLD { return false }
+    if r.streaks.with({ s => increment_streak(s.audio) }) < REPEATED_FAILURE_THRESHOLD { return false }
     r.report_fatal(.AudioWorker, "the audio worker failed $REPEATED_FAILURE_THRESHOLD consecutive times: $message")
     true
 }
 
 /// Only the first fatal failure is kept.
 pub fn FailureReporter.report_fatal(r: FailureReporter, subsystem: BackendSubsystem, move message: str) {
-    r.state.with { mut held =>
+    r.state.with_mutex { mut held =>
         if held.fatal.is_none() { held.fatal = .Some(BackendFailure { subsystem, message: message.clone() }) }
     }
 }
 
 pub fn FailureReporter.pop_video_decode_loss(r: FailureReporter) -> Option<VideoDecodeLoss> {
-    r.state.with { mut held => held.decode_losses.pop_front() }
+    r.state.with_mutex { mut held => held.decode_losses.pop_front() }
 }
 
 pub fn FailureReporter.fatal_failure(r: FailureReporter) -> Option<BackendFailure> {
-    r.state.with { mut held => held.fatal.clone() }
+    r.state.with_mutex { mut held => held.fatal.clone() }
 }
 
 /// Counts one more failure and saturates instead of wrapping back to a healthy streak.

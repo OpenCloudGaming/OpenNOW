@@ -27,25 +27,36 @@ pub struct CmSampleTiming {
 @repr(C)
 pub struct DecompressionCallbackRecord {
     pub callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>
-    pub refcon: std.ffi.Ptr<u8>
+    pub refcon: u64
 }
 
-@target(os: "macos")
 pub shareable extern service Cf {
+    fn load(mut value: Ref, symbol: std.ffi.Ptr<Ref>, bytes: u64) = "memcpy";
     fn retain(value: Ref) -> Option<Ref> = "CFRetain";
     fn release(value: Ref) = "CFRelease";
     fn dictionary(allocator: Option<Ref>, @ptr keys: [Ref], @ptr values: [Ref], count: i64, key_callbacks: std.ffi.Ptr<u8>, value_callbacks: std.ffi.Ptr<u8>) -> Option<Ref> = "CFDictionaryCreate";
     fn number(allocator: Option<Ref>, kind: i64, @ptr value: [i32]) -> Option<Ref> = "CFNumberCreate";
+    fn number_value(number: Ref, kind: i64, mut value: i32) -> u8 = "CFNumberGetValue";
+    fn string(allocator: Option<Ref>, @ptr bytes: [u8], length: i64, encoding: u32, external: u8) -> Option<Ref> = "CFStringCreateWithBytes";
+    fn data(allocator: Option<Ref>, @ptr bytes: [u8], length: i64) -> Option<Ref> = "CFDataCreate";
+    fn type_of(value: Ref) -> u64 = "CFGetTypeID";
+    fn number_type() -> u64 = "CFNumberGetTypeID";
+    fn string_type() -> u64 = "CFStringGetTypeID";
+    fn equal(a: Ref, b: Ref) -> u8 = "CFEqual";
     @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_callbacks() -> std.ffi.Ptr<u8>;
     @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_callbacks() -> std.ffi.Ptr<u8>;
     @c_symbol("kCFBooleanTrue") fn true_value() -> std.ffi.Ptr<Ref>;
 }
 
-@target(os: "macos")
 pub shareable extern service Media {
     /// The address of borrowed bytes, for a C table of pointers. The caller keeps the bytes alive.
     fn address(@ptr bytes: [u8], @ptr same: [u8], length: u64) -> std.ffi.Ptr<u8> = "memmove";
     fn h264_description(allocator: Option<Ref>, count: u64, @ptr sets: [std.ffi.Ptr<u8>], @ptr sizes: [u64], nal_header_length: i32, mut description: Option<Ref>) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn h265_description(allocator: Option<Ref>, count: u64, @ptr sets: [std.ffi.Ptr<u8>], @ptr sizes: [u64], nal_header_length: i32, extensions: Option<Ref>, mut description: Option<Ref>) -> i32 = "CMVideoFormatDescriptionCreateFromHEVCParameterSets";
+    fn video_description(allocator: Option<Ref>, codec: u32, width: i32, height: i32, extensions: Option<Ref>, mut description: Option<Ref>) -> i32 = "CMVideoFormatDescriptionCreate";
+    fn extension(description: Ref, key: Ref) -> Option<Ref> = "CMFormatDescriptionGetExtension";
+    @c_symbol("kCMFormatDescriptionExtension_BitsPerComponent") fn bits_per_component_key() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms") fn atoms_key() -> std.ffi.Ptr<Ref>;
     fn block_buffer(allocator: Option<Ref>, memory: Option<std.ffi.Ptr<u8>>, length: u64, block_allocator: Option<Ref>, source: Option<std.ffi.Ptr<u8>>, offset: u64, data_length: u64, flags: u32, mut block: Option<Ref>) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
     fn replace_bytes(@ptr source: [u8], block: Ref, offset: u64, length: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
     fn sample_ready(allocator: Option<Ref>, block: Ref, description: Ref, samples: i64, timings: i64, timing: CmSampleTiming, sizes: i64, @ptr sample_sizes: [u64], mut sample: Option<Ref>) -> i32 = "CMSampleBufferCreateReady";
@@ -53,17 +64,26 @@ pub shareable extern service Media {
     @c_symbol("kCVPixelBufferMetalCompatibilityKey") fn metal_key() -> std.ffi.Ptr<Ref>;
     @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") fn surface_key() -> std.ffi.Ptr<Ref>;
     fn pixel_format(image: Ref) -> u32 = "CVPixelBufferGetPixelFormatType";
+    fn plane_count(image: Ref) -> u64 = "CVPixelBufferGetPlaneCount";
     fn plane_width(image: Ref, plane: u64) -> u64 = "CVPixelBufferGetWidthOfPlane";
     fn plane_height(image: Ref, plane: u64) -> u64 = "CVPixelBufferGetHeightOfPlane";
     fn surface(image: Ref) -> Option<Ref> = "CVPixelBufferGetIOSurface";
 }
 
-@target(os: "macos")
 pub shareable extern service Toolbox {
     fn hardware_supported(codec: u32) -> u8 = "VTIsHardwareDecodeSupported";
     fn create(allocator: Option<Ref>, description: Ref, decoder: Option<Ref>, destination: Option<Ref>, callback: DecompressionCallbackRecord, mut session: Option<Ref>) -> i32 = "VTDecompressionSessionCreate";
     fn decode(session: Ref, sample: Ref, flags: u32, frame: Option<std.ffi.Ptr<u8>>, info: Option<std.ffi.Ptr<u32>>) -> i32 = "VTDecompressionSessionDecodeFrame";
     fn wait(session: Ref) -> i32 = "VTDecompressionSessionWaitForAsynchronousFrames";
+    fn set_property(session: Ref, key: Ref, value: Ref) -> i32 = "VTSessionSetProperty";
+    @c_symbol("kVTDecompressionPropertyKey_RealTime") fn real_time_key() -> std.ffi.Ptr<Ref>;
     fn invalidate(session: Ref) = "VTDecompressionSessionInvalidate";
     @c_symbol("kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder") fn require_hardware_key() -> std.ffi.Ptr<Ref>;
+}
+
+/// The object a framework constant such as `kCFBooleanTrue` holds.
+pub fn constant(symbol: std.ffi.Ptr<Ref>) -> Ref needs { Cf } {
+    let value = Ref { raw: 0 }
+    Cf.load(mut value, symbol, 8)
+    value
 }

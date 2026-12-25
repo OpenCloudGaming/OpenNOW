@@ -10,48 +10,58 @@ priv struct QueueState<T> {
     closed: bool
 }
 
-/// A queue that replaces its oldest value when full. `ready` holds at least one permit per queued
+/// A handle to a queue that replaces its oldest value when full. `ready` holds at least one permit per queued
 /// value, and one that stays once the queue is closed.
 pub linear struct BoundedQueue<T> {
     priv capacity: u64
-    priv state: Mutex<QueueState<T>>
-    priv ready: std.sync.Semaphore
+    priv state: Shared<Mutex<QueueState<T>>>
+    priv ready: Shared<std.sync.Semaphore>
 }
 
 pub fn BoundedQueue.new<T: std.Portable + std.Storable>(capacity: u64) -> BoundedQueue<T> requires capacity > 0 {
     BoundedQueue {
         capacity
-        state: Mutex.new(QueueState { values: std.VecDeque.with_capacity(capacity), closed: false })
-        ready: std.sync.Semaphore.new(0)
+        state: Shared.new_mutex(QueueState { values: std.VecDeque.with_capacity(capacity), closed: false })
+        ready: Shared.new(std.sync.Semaphore.new(0))
     }
 }
 
-pub fn BoundedQueue.release<T: std.Portable + std.Storable>(move q: BoundedQueue<T>) {
-    let BoundedQueue { capacity: _, state, ready: _ } = move q
-    let _ = Mutex.into_inner(move state)
+pub fn BoundedQueue.share<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> BoundedQueue<T> {
+    BoundedQueue { capacity: q.capacity, state: q.state.share(), ready: q.ready.share() }
+}
+
+/// The last release returns what was still queued.
+pub fn BoundedQueue.release<T: std.Portable + std.Storable>(move q: BoundedQueue<T>) -> std.VecDeque<T> {
+    let BoundedQueue { capacity: _, state, ready } = move q
+    Shared.release(move ready)
+    let left: std.VecDeque<T> = std.VecDeque.new()
+    Shared.release_mutex_with(move state) { move last =>
+        std.mem.swap(mut left, mut last.values)
+    }
+    left
 }
 
 pub fn BoundedQueue.push_drop_oldest<T: std.Portable + std.Storable>(q: BoundedQueue<T>, move value: T) -> PushResult<T> {
     let slot: Option<T> = .Some(move value)
-    let result: PushResult<T> = q.state.with { mut held =>
+    let result: PushResult<T> = q.state.with_mutex { mut held =>
         let .Some(item) = std.mem.take(mut slot) else { return .Pushed }
         if held.closed { return .Closed(move item) }
         let oldest: Option<T> = if held.values.len() == q.capacity { held.values.pop_front() } else { .None }
         held.values.push_back(move item)
         match move oldest { .Some(old) => .Replaced(move old), .None => .Pushed }
     }
-    if result is .Pushed { q.ready.release(1) }
+    if result is .Pushed { q.ready.with { ready => ready.release(1) } }
     result
 }
 
 /// Waits for a value. `.None` means the queue is closed and empty.
 pub fn BoundedQueue.pop_wait<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> Option<T> {
     loop {
-        q.ready.acquire(1)
+        q.ready.with { ready => ready.acquire(1) }
         match move take_front(q) {
             .Value(value) => return .Some(move value)
             .Closed => {
-                q.ready.release(1)
+                q.ready.with { ready => ready.release(1) }
                 return .None
             }
             .Empty => ()
@@ -60,14 +70,14 @@ pub fn BoundedQueue.pop_wait<T: std.Portable + std.Storable>(q: BoundedQueue<T>)
 }
 
 pub fn BoundedQueue.pop_now<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> TryPopResult<T> {
-    let _ = q.ready.try_acquire_one()
+    let _ = q.ready.with { ready => ready.try_acquire_one() }
     let taken = take_front(q)
-    if taken is .Closed { q.ready.release(1) }
+    if taken is .Closed { q.ready.with { ready => ready.release(1) } }
     taken
 }
 
 priv fn take_front<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> TryPopResult<T> {
-    q.state.with { mut held =>
+    q.state.with_mutex { mut held =>
         match move held.values.pop_front() {
             .Some(value) => .Value(move value)
             .None => if held.closed { .Closed } else { .Empty }
@@ -75,26 +85,22 @@ priv fn take_front<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> TryPop
     }
 }
 
-pub fn BoundedQueue.len<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> u64 { q.state.with { mut held => held.values.len() } }
+pub fn BoundedQueue.len<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> u64 { q.state.with_mutex { mut held => held.values.len() } }
 
 pub fn BoundedQueue.close<T: std.Portable + std.Storable>(q: BoundedQueue<T>) {
-    q.state.with { mut held => held.closed = true }
-    q.ready.release(1)
+    q.state.with_mutex { mut held => held.closed = true }
+    q.ready.with { ready => ready.release(1) }
 }
 
-pub fn BoundedQueue.close_and_discard<T: std.Portable + std.Storable>(q: BoundedQueue<T>) {
-    q.state.with { mut held =>
-        held.closed = true
-        held.values.clear()
-    }
-    q.ready.release(1)
+/// Closes the queue and returns what it held.
+pub fn BoundedQueue.close_and_discard<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> std.VecDeque<T> {
+    q.close()
+    q.clear()
 }
 
-/// Discards what is queued and returns how much that was. The queue stays open.
-pub fn BoundedQueue.clear<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> u64 {
-    q.state.with { mut held =>
-        let discarded = held.values.len()
-        held.values.clear()
-        discarded
-    }
+/// Empties the queue, which stays open, and returns what it held.
+pub fn BoundedQueue.clear<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> std.VecDeque<T> {
+    let discarded: std.VecDeque<T> = std.VecDeque.with_capacity(q.capacity)
+    q.state.with_mutex { mut held => std.mem.swap(mut held.values, mut discarded) }
+    discarded
 }

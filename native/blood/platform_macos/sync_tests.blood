@@ -155,7 +155,7 @@ test "queue replaces oldest at capacity" {
     assert queue.len() == 2
     assert queue.pop_wait() == .Some(2)
     assert queue.pop_wait() == .Some(3)
-    BoundedQueue.release(move queue)
+    let _ = BoundedQueue.release(move queue)
 }
 
 test "queue close wakes waiter and rejects pushes" {
@@ -169,7 +169,7 @@ test "queue close wakes waiter and rejects pushes" {
     assert woken.load(.Relaxed) == 2
     assert queue.push_drop_oldest(7) is .Closed(7)
     assert queue.pop_now() is .Closed
-    BoundedQueue.release(move queue)
+    let _ = BoundedQueue.release(move queue)
 }
 
 test "queue drains what was pushed before close" {
@@ -179,23 +179,33 @@ test "queue drains what was pushed before close" {
     assert queue.pop_wait() == .Some(1)
     assert queue.pop_wait().is_none()
     assert queue.pop_wait().is_none()
-    BoundedQueue.release(move queue)
+    let _ = BoundedQueue.release(move queue)
 }
 
 test "queue discard close drops queued work" {
     let queue: BoundedQueue<u64> = BoundedQueue.new(2)
     assert queue.push_drop_oldest(1) is .Pushed
-    queue.close_and_discard()
+    assert queue.close_and_discard().len() == 1
     assert queue.pop_wait().is_none()
-    BoundedQueue.release(move queue)
+    let _ = BoundedQueue.release(move queue)
 }
 
 test "queue clear keeps it open" {
     let queue: BoundedQueue<u64> = BoundedQueue.new(2)
     assert queue.push_drop_oldest(1) is .Pushed
-    assert queue.clear() == 1
+    assert queue.clear().len() == 1
     assert queue.pop_now() is .Empty
     assert queue.push_drop_oldest(2) is .Pushed
     assert queue.pop_wait() == .Some(2)
-    BoundedQueue.release(move queue)
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "mailbox replaces stale value and consumes latest once" {
+    let mailbox: LatestMailbox<u64> = LatestMailbox.new()
+    assert mailbox.replace(1).is_none()
+    assert mailbox.replace(2) == .Some(1)
+    assert mailbox.take() == .Some(2)
+    assert mailbox.take().is_none()
+    let _ = mailbox.replace(3)
+    assert LatestMailbox.release(move mailbox) == .Some(3)
 }

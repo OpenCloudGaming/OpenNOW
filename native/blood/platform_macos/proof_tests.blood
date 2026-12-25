@@ -117,7 +117,7 @@ test "VideoToolbox hardware decode calls back into Blood with IOSurface frames" 
 
         let frames = Shared.new_mutex(ProofFrames { status: [], formats: [], sizes: [], times: [], surfaces: 0 })
         let context = publish_frames(move frames.share())
-        let record = DecompressionCallbackRecord { callback: ProofSymbols.output(), refcon: std.ffi.Ptr.from_raw<u8>(context) }
+        let record = DecompressionCallbackRecord { callback: ProofSymbols.output(), refcon: context }
         let created: Option<Ref> = .None
         assert Toolbox.create(.None, description, .Some(decoder), .Some(destination), record, mut created) == 0
         let session = must(created)

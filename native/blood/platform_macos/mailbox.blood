@@ -1,0 +1,30 @@
+/// Holds only the newest value. Whatever is taken out belongs to the caller.
+namespace platform_macos
+
+/// A handle; the producer and the consumer each hold a share.
+pub linear struct LatestMailbox<T> { priv value: Shared<Mutex<Option<T>>> }
+
+pub fn LatestMailbox.new<T: std.Portable + std.Storable>() -> LatestMailbox<T> { LatestMailbox { value: Shared.new_mutex(.None) } }
+
+pub fn LatestMailbox.share<T: std.Portable + std.Storable>(m: LatestMailbox<T>) -> LatestMailbox<T> { LatestMailbox { value: m.value.share() } }
+
+/// Stores `value` and returns the stale one it replaced.
+pub fn LatestMailbox.replace<T: std.Portable + std.Storable>(m: LatestMailbox<T>, move value: T) -> Option<T> {
+    let next: Option<T> = .Some(move value)
+    m.value.with_mutex { mut held => std.mem.swap(mut held, mut next) }
+    next
+}
+
+pub fn LatestMailbox.take<T: std.Portable + std.Storable>(m: LatestMailbox<T>) -> Option<T> {
+    let taken: Option<T> = .None
+    m.value.with_mutex { mut held => std.mem.swap(mut held, mut taken) }
+    taken
+}
+
+/// The last release returns the value nobody took.
+pub fn LatestMailbox.release<T: std.Portable + std.Storable>(move m: LatestMailbox<T>) -> Option<T> {
+    let LatestMailbox { value } = move m
+    let left: Option<T> = .None
+    Shared.release_mutex_with(move value) { move last => std.mem.swap(mut left, mut last) }
+    left
+}

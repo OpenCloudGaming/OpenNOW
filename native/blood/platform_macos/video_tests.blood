@@ -1,0 +1,110 @@
+namespace platform_macos
+
+test "in flight admission preserves zero limit and releases capacity" {
+    let disabled = InFlight.new(0)
+    assert !disabled.try_acquire()
+    let limit = InFlight.new(2)
+    assert limit.try_acquire()
+    assert limit.try_acquire()
+    assert !limit.try_acquire()
+    limit.release()
+    assert limit.try_acquire()
+    assert !limit.try_acquire()
+}
+
+test "concurrent in flight admission never exceeds the limit" {
+    let limit = InFlight.new(3)
+    let acquired: Atomic<u64> = Atomic.new(0)
+    let workers: Vec<u64> = Vec.filled(16, 0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for(workers) { _ => if limit.try_acquire() { count(acquired, 1) } }
+    }
+    assert acquired.load(.Acquire) == 3
+    assert !limit.try_acquire()
+}
+
+priv fn at_90khz(value: i64) -> CmTime { CmTime { value, timescale: 90_000, flags: 1, epoch: 0 } }
+
+test "converts core media durations to seconds without clamping to 240" {
+    assert frame_duration_seconds(at_90khz(750)) == 1.0 / 120.0
+    assert frame_duration_seconds(at_90khz(250)) == 1.0 / 360.0
+    assert frame_duration_seconds(at_90khz(1)) == 1.0 / 360.0
+    assert frame_duration_seconds(at_90khz(90_000)) == 1.0 / 24.0
+    assert frame_duration_seconds(at_90khz(0)) == 1.0 / 60.0
+    assert frame_duration_seconds(CmTime { value: 1, timescale: 0, flags: 0, epoch: 0 }) == 1.0 / 60.0
+}
+
+test "converts core media time to cross platform 100ns units and saturates" {
+    assert time_to_100ns(at_90khz(90_000)) == 10_000_000
+    assert time_to_100ns(at_90khz(-1)) == -111
+    assert time_to_100ns(at_90khz(1)) == 111
+    assert time_to_100ns(CmTime { value: 5, timescale: 0, flags: 0, epoch: 0 }) == 0
+    let second = CmTime { value: std.i64.MAX, timescale: 1, flags: 1, epoch: 0 }
+    assert time_to_100ns(second) == std.i64.MAX
+    assert time_to_100ns(CmTime { value: std.i64.MIN, ..second }) == std.i64.MIN
+    assert time_to_100ns(CmTime { value: std.i64.MIN, timescale: 10_000_000, flags: 1, epoch: 0 }) == std.i64.MIN
+    assert time_to_100ns(CmTime { value: std.i64.MAX, timescale: 10_000_000, flags: 1, epoch: 0 }) == std.i64.MAX
+}
+
+test "callback accepts only the negotiated depth and chroma" {
+    assert preserves_format(.Ten, .Yuv444, PIXEL_FORMAT_X444) && preserves_format(.Ten, .Yuv444, PIXEL_FORMAT_XF44)
+    assert preserves_format(.Ten, .Yuv420, PIXEL_FORMAT_X420) && preserves_format(.Ten, .Yuv420, PIXEL_FORMAT_XF20)
+    assert !preserves_format(.Ten, .Yuv420, PIXEL_FORMAT_420V) && !preserves_format(.Ten, .Yuv444, PIXEL_FORMAT_X420)
+    assert preserves_format(.Eight, .Yuv420, PIXEL_FORMAT_420V)
+    assert !preserves_format(.Eight, .Yuv444, PIXEL_FORMAT_X444)
+}
+
+test "refuses formats this output cannot show" {
+    let sets = H265ParameterSets.new([0x40, 1], [0x42, 1], [0x44, 1])?
+    let hdr = VideoFormat.H265(H265Format { bit_depth: .Ten, transfer: .Pq, ..H265Format.new(sets.clone(), .Bt2020) })
+    assert checked_bit_depth(hdr, .None, false)? == .Ten
+    let presented: Result<VideoBitDepth, BackendError> = try checked_bit_depth(hdr, .None, true)
+    assert presented == .Err(.Metal("HDR and 4:4:4 require embedded Metal presentation"))
+    let shallow: Result<VideoBitDepth, BackendError> = try checked_bit_depth(.H265(H265Format { transfer: .Pq, ..H265Format.new(sets.clone(), .Bt2020) }), .Some(8), false)
+    assert shallow == .Err(.Metal("4:4:4 and HDR require ten-bit output"))
+    let narrow: Result<VideoBitDepth, BackendError> = try checked_bit_depth(.H265(H265Format { bit_depth: .Ten, transfer: .Pq, ..H265Format.new(sets.clone(), .Bt709) }), .None, false)
+    assert narrow == .Err(.Metal("PQ output requires negotiated BT.2020 color"))
+    let deep: Result<VideoBitDepth, BackendError> = try checked_bit_depth(.H265(H265Format.new(sets, .Bt709)), .Some(12), false)
+    assert deep == .Err(.Format(.UnsupportedVideoBitDepth(12)))
+}
+
+priv fn h264_test_format() -> VideoFormat fails { FormatError } {
+    .H264(H264Format.new(H264ParameterSets.new(PROOF_SPS[0..23], PROOF_PPS[0..5])?, .Bt709))
+}
+
+@target(os: "macos")
+test "VideoDecoder fills the mailbox signals once and reports bad data" {
+    provide { Cf, Media, Toolbox, DecoderSymbols, std.sys.Host } {
+        let format = h264_test_format()?
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let mailbox: LatestMailbox<DecodedFrame> = LatestMailbox.new()
+        defer LatestMailbox.release(move mailbox)
+        let ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        let output = DecodedFrameOutput.EmbeddedMailbox { mailbox: mailbox.share(), frame_ready: .Some(ready.sink()) }
+        let decoder = VideoDecoder.new(format, move output, telemetry.share(), 3)?
+        defer VideoDecoder.release(move decoder)
+        for _ in 0..3 {
+            assert decoder.submit(PROOF_AVCC[0..27], FrameTiming.from_90khz(90_000, 1500))?
+            assert decoder.wait() == 0
+        }
+        assert ready.len() == 1
+        let stats = telemetry.stats()
+        assert stats.video_decoded == 3 && stats.video_frames_dropped == 2 && stats.video_decoded_queue_dropped == 2
+        let .Some(frame) = mailbox.take() else {
+            assert false
+            return
+        }
+        assert frame.timestamp_100ns == 10_000_000 && frame.minimum_frame_duration_seconds == 1.0 / 60.0
+        assert Media.pixel_format(frame.image) == PIXEL_FORMAT_420V && Media.surface(frame.image).is_some()
+        DecodedFrame.release(move frame)
+        let garbage: [u8; 6] = [0, 0, 0, 2, 0x65, 0xff]
+        let submitted: Result<bool, BackendError> = try decoder.submit(garbage, FrameTiming.from_90khz(91_500, 1500))
+        let _ = decoder.wait()
+        std.sys.Stdio.eprintln("undecodable frame: submit ok ${submitted.is_ok()}, ${telemetry.stats().video_decode_errors} errors")
+        assert telemetry.stats().video_decode_errors == 1
+        assert telemetry.failures.pop_video_decode_loss().is_some()
+        assert telemetry.failures.fatal_failure().is_none()
+    }
+}
