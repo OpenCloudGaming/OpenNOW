@@ -19,6 +19,7 @@ keeps its Rust name, arguments and error cases.
 | `ffmpeg/` | FFmpeg bindings. `generated.blood` comes from `tools/ffgen.py`, `fixtures.blood` from `tools/fixturegen.py`; `state.c` holds the log callback |
 | `ffmpeg_decoder`, `vaapi_probe` | Decoding through libavcodec, and which render node suits it |
 | `vulkan_device`, `vulkan_select`, `vulkan_copy` | The device shared with Qt, how it is chosen, and the copies the presenter keeps |
+| `h264/` | The H.264 parser, picture buffer and decoding process of cros-codecs. It does no I/O: it returns the commands a backend runs |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
 | `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
 
@@ -66,3 +67,15 @@ where the dynamic loader looks for the streamer. Tests that need them pass witho
 they are missing. To run those, link the static libraries of the bundled build into shared ones with
 these names and point `LD_LIBRARY_PATH` at them. After an FFmpeg update, run `tools/ffgen.py` with the new
 headers and change the names in `ffmpeg/ffmpeg.blood`.
+
+## H.264 comparison
+
+`h264/parity/` runs cros-codecs and `h264` on the same streams and compares every parsed header, picture
+order count, reference list and output decision. The streams are the cros-codecs test streams, ones encoded
+with x264, damaged copies and synthetic slice headers. It needs `ffmpeg` with libx264. From `native/blood`:
+
+```sh
+(cd platform_linux/h264/parity && cargo build --release)
+BLOOD_CPU=generic blood build platform_linux.h264.parity.main -o /tmp/h264-blood
+python3 platform_linux/h264/parity/compare.py platform_linux/h264/parity/target/release/h264-parity /tmp/h264-blood
+```

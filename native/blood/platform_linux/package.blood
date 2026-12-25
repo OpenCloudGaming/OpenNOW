@@ -1,6 +1,7 @@
 /// Port of opennow-streamer-platform-linux.
 Package {
     name: "platform_linux"
+    entry: "platform_linux.h264.parity.main"
     deps: [
         Dep { name: "protocol", allow_ffi: true }
     ]
