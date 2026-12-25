@@ -12,6 +12,8 @@ enum Reply {
     /// From here on answers every submission, poll, drain and close with these payloads of `RESULT`
     /// until the client goes away.
     Always { submit: Vec<u8>, poll: Vec<u8>, drain: Vec<u8> }
+    /// Has no pictures, drains at once, and hangs up instead of confirming a close.
+    HangsUpAtClose
 }
 
 @derive(Eq)
@@ -89,6 +91,16 @@ priv fn serve_connection(fd: i32, replies: Vec<Reply>, mut log: Vec<Request>) ne
             .Message { kind, payload } => send_pieces(fd, message(kind, payload), 3, 0),
             .Raw { bytes, gap_ms } => send_pieces(fd, bytes, if gap_ms == 0 { bytes.len() } else { 1 }, gap_ms),
             .Silence => true,
+            .HangsUpAtClose => {
+                while request.kind != CLOSE {
+                    let status: u8 = if request.kind == DRAIN { 1 } else { 0 }
+                    if !send_pieces(fd, message(RESULT, [0, 0, 0, status, 0, 0, 0, 0]), 24, 0) { return }
+                    let .Some(next) = read_request(fd) else { return }
+                    log.push(next.clone())
+                    request = next
+                }
+                return
+            },
             .Always { submit, poll, drain } => {
                 loop {
                     let answer = match request.kind {
@@ -123,7 +135,7 @@ priv fn serve(job: Job) -> Vec<Vec<Request>> needs { platform_linux.Host, Listen
 priv fn finish_serving(move thread: std.sys.Thread<Vec<Vec<Request>>>) { let _ = std.sys.Thread.join(move thread) }
 
 /// Runs `client` with the path of a bridge that accepts one connection per script, and returns the
-/// requests each connection sent.
+/// requests each connection sent. A connection without a script fails the test.
 fn with_bridge<E>(move connections: Vec<Vec<Reply>>, client: str -> () fails E) -> Vec<Vec<Request>> needs { platform_linux.Host, Listener, std.r#test.Asserts, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
     let directory = std.r#test.TempDir.with_prefix("opennow-mc")?
     defer std.r#test.TempDir.close_quiet(move directory)
@@ -137,5 +149,8 @@ fn with_bridge<E>(move connections: Vec<Vec<Reply>>, client: str -> () fails E) 
     }
     errdefer finish_serving(move thread)
     client(path)?
-    std.sys.Thread.join(move thread)
+    let logs = std.sys.Thread.join(move thread)
+    let waiting: [platform_linux.sys.PollFd; 1] = [platform_linux.sys.PollFd { fd: listener, events: platform_linux.sys.POLLIN }]
+    assert platform_linux.sys.C.poll(mut waiting, 1, 0) == 0
+    logs
 }

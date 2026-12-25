@@ -1,0 +1,58 @@
+/// What a session does when the MediaCodec bridge does or does not confirm that it let its codec go.
+namespace platform_linux
+
+priv fn codec_session(path: str) -> LinuxSession needs { Host } fails { Error } {
+    let config = SessionConfig.new(StreamFormat.video_default(2, 2)?)
+    config.decoder_preference = .MediaCodecOnly
+    config.mediacodec_socket = .Some(path.clone())
+    config.audio = .None
+    LinuxSession.start(move config, .None, .None)?
+}
+
+/// Whether `done` came true within two seconds.
+priv fn within_two_seconds(done: () -> bool) -> bool needs { Host } {
+    for _ in 0..2000 {
+        if done() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "mediacodec session stop exposes a missing release ack" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), .HangsUpAtClose]]) { path =>
+            let session = codec_session(path)?
+            assert (try session.stop()) is .Err(_)
+        }?
+        assert logs[0][logs[0].len() - 1].kind == mediacodec.CLOSE
+    } } }
+}
+
+test "mediacodec reconfiguration waits for release before the next open" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let script: Vec<mediacodec.Reply> = [bridge_opened(), .Always { submit: bridge_results(0, []), poll: bridge_results(0, []), drain: bridge_results(1, []) }]
+        let logs = mediacodec.with_bridge<Error>([script.clone(), script]) { path =>
+            let format = StreamFormat.video_default(2, 2)?
+            let session = codec_session(path)?
+            let asked = try session.reconfigure(format)
+            let changed = within_two_seconds() { session.try_recv_event() is .Some(.FormatChanged { .. }) }
+            let stopped = try session.stop()
+            assert asked is .Ok(_) && changed && stopped is .Ok(_)
+        }?
+        for log in logs { assert log[log.len() - 1].kind == mediacodec.CLOSE }
+    } } }
+}
+
+test "mediacodec reconfiguration close failure prevents a replacement" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), .HangsUpAtClose]]) { path =>
+            let format = StreamFormat.video_default(2, 2)?
+            let session = codec_session(path)?
+            let asked = try session.reconfigure(format)
+            let failed = within_two_seconds() { session.state() == .Failed }
+            let stopped = try session.stop()
+            assert asked is .Ok(_) && failed && stopped is .Err(_)
+        }?
+        assert logs.len() == 1
+    } } }
+}
