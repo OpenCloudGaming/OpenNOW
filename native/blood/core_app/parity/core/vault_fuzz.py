@@ -5,7 +5,7 @@ usage: vault_fuzz.py RUST_PROGRAM BLOOD_PROGRAM WORK_DIR [CASES] [SEED]
 
 On Linux run it inside a private session bus with an unlocked keyring, as keyring_compare.py describes.
 On macOS prepare as keyring_items.py describes. Only a session bus can be pointed elsewhere, so the cases
-with an unreachable store run on Linux alone.
+with an unreachable store run on Linux alone. So do those with local files only, the Steam Deck's store.
 
 Each case starts from random, partly damaged files. Afterwards each build also reads what the other left.
 """
@@ -168,6 +168,8 @@ seen = {}
 for case in range(CASES):
     files, items = starting_files(), starting_items()
     store = rng.choice(["keyring", "encrypted", "local"])
+    if store == "local" and sys.platform != "linux":
+        store = "keyring"
     environment = dict(os.environ, PARITY_STORE=store)
     offline = dict(environment, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
     steps = []

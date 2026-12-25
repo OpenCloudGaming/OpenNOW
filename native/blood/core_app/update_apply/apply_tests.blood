@@ -115,6 +115,7 @@ test "apply swaps every program and restores them all without an acknowledgement
     }
 }
 
+/// Linux refuses the file with a known error. macOS does not.
 test "apply restores an AppImage that cannot start" {
     if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
@@ -126,7 +127,8 @@ test "apply restores an AppImage that cannot start" {
         let candidate = join(root, "candidate")
         put_program(candidate, "not an executable")?
         let error = failure_of(try replace_and_restart(plan, root, candidate, 100))
-        assert error.starts_with("Updated application could not start: ") && error.contains("(os error 8); previous installation restored")
+        assert error.contains("; previous installation restored")
+        if std.os.target() is .Linux { assert error.starts_with("Updated application could not start: ") && error.contains("(os error 8); ") }
         assert text_at(plan.target) == "original appimage"
         assert text_at(join(root, "failed")) == "not an executable"
         assert status_in(root)? == .Some(.RolledBack)
