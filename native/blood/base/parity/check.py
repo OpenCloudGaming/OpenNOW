@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compares the Rust and Blood HTTP clients: check.py RUST_PROGRAM BLOOD_PROGRAM.
+"""Compares the Rust and Blood HTTP and WebSocket clients: check.py RUST_PROGRAM BLOOD_PROGRAM.
 
-Both make the same requests to server.py. Their results and the bytes they sent must match, except for
-the order of headers after a redirect, where reqwest's header map shuffles them."""
-import pathlib, subprocess, sys, tempfile
+Both make the same requests to server.py. Their results and the bytes they sent must match. The order of
+headers is ignored, because reqwest's header map shuffles them after a redirect, and so is the order of
+requests, because the server logs each connection when it ends."""
+import pathlib, subprocess, sys, tempfile, time
 
 here = pathlib.Path(__file__).parent
 
@@ -15,6 +16,7 @@ def run(program, scratch):
     try:
         port = server.stdout.readline().strip()
         results = subprocess.run([program, f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=120)
+        time.sleep(1)
     finally:
         server.kill()
         server.wait()
@@ -25,7 +27,7 @@ def run(program, scratch):
         head, _, body = request.partition("\n\n")
         first, *headers = head.splitlines() or [""]
         requests.append("\n".join([first, *sorted(headers), "", body]))
-    return results.stdout.replace(port, "PORT").splitlines(), requests
+    return results.stdout.replace(port, "PORT").splitlines(), sorted(requests)
 
 
 with tempfile.TemporaryDirectory() as scratch:

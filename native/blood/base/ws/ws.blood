@@ -1,0 +1,375 @@
+/// A WebSocket client (RFC 6455) that behaves as tungstenite does for the streamer's signalling and RTSP.
+/// Nothing blocks past the deadline it was given, so one thread can poll it between other work.
+namespace base.ws
+
+@derive(Eq, Show) pub struct CloseFrame { pub code: u16, pub reason: str }
+
+@derive(Eq, Show)
+pub enum Message {
+    Text(str)
+    Binary(Vec<u8>)
+    /// Already answered.
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    /// The peer is closing, and the reply is on its way. Only [[Socket.release]] is left to do.
+    Close(Option<CloseFrame>)
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Both sides closed properly.
+    ConnectionClosed
+    /// The connection had already ended.
+    AlreadyClosed
+    /// `Net(.TimedOut)` from a read only means that nothing has arrived yet.
+    Net(base.net.Error)
+    /// A message is over the size limit.
+    Capacity { size: u64, limit: u64 }
+    /// Named as tungstenite's `ProtocolError` variants are.
+    Protocol(str)
+    /// The peer is not taking data, and the queue is at its limit.
+    WriteBufferFull
+    Utf8
+    Url
+    /// The server answered the upgrade with this status instead.
+    Http { status: u16, location: Option<str> }
+    HttpFormat
+}
+
+/// Names the reason without addresses, URLs or server text.
+pub fn Error.detail(e: Error) -> str {
+    match e {
+        .ConnectionClosed => "connection-closed"
+        .AlreadyClosed => "already-closed"
+        .Net(.Tls(_)) => "tls"
+        .Net(.Io(kind)) | .Net(.Connect(kind)) => io_detail(kind)
+        .Net(.TimedOut) => "io kind=TimedOut os_code=none"
+        .Net(.Cancelled) => "io kind=Interrupted os_code=none"
+        .Net(.Dns) => "io kind=Uncategorized os_code=none"
+        .Capacity { .. } => "capacity"
+        .Protocol(name) => "protocol=$name"
+        .WriteBufferFull => "write-buffer-full"
+        .Utf8 => "utf8"
+        .Url => "url"
+        .Http { status, .. } => "http status=$status"
+        .HttpFormat => "http-format"
+    }
+}
+
+priv fn io_detail(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code } => {
+            let name = if code == std.os.ECONNRESET { "ConnectionReset" } else if code == std.os.ECONNREFUSED { "ConnectionRefused" } else { "Uncategorized" }
+            "io kind=$name os_code=$code"
+        }
+        .BrokenPipe => "io kind=BrokenPipe os_code=${std.os.EPIPE}"
+        .Denied => "io kind=PermissionDenied os_code=none"
+        .UnexpectedEof => "io kind=UnexpectedEof os_code=none"
+        _ => "io kind=Other os_code=none"
+    }
+}
+
+pub struct Options {
+    /// Added to the request in this order. A `sec-websocket-protocol` here must be answered in kind.
+    pub headers: Vec<base.http.Header> = []
+    pub max_message: u64 = 67_108_864
+    pub max_queue: u64 = 134_217_728
+}
+
+@derive(Copy, Eq) priv enum State { Active, ClosedByUs, ClosedByPeer, CloseAcknowledged, Terminated }
+
+pub struct Socket {
+    priv stream: base.net.Stream
+    priv client: bool
+    priv state: State
+    priv max_message: u64
+    priv max_queue: u64
+    priv input: std.bytes.Bytes
+    /// The fragments of a message so far, and whether it is text.
+    priv partial: Option<bool>
+    priv parts: std.bytes.Bytes
+}
+
+/// Opens `url`, a `ws` or `wss` address. `wss` trusts what `tls` does; tungstenite's default is
+/// `base.tls.Config.client(.System)`. Redirects are returned as [[Error.Http]].
+pub fn Socket.connect(url: str, options: Options, tls: base.tls.Config, deadline: base.net.Deadline, cancelled: () -> bool) -> Socket needs { base.net.Online } fails { Error } {
+    let to = std.url.parse(url) catch { std.Malformed { .. } => fail .Url }
+    if (to.scheme != "ws" && to.scheme != "wss") || to.host.is_empty() { fail .Url }
+    let secure = to.scheme == "wss"
+    let addresses = base.net.resolve(to.host, to.port ?? (if secure { 443 } else { 80 })) catch { e => fail .Net(e.clone()) }
+    if addresses.len() > 8 { addresses.truncate(8) }
+    let stream = base.net.Stream.connect(addresses, deadline, cancelled) catch { e => fail .Net(e.clone()) }
+    let rest = std.bytes.Bytes.new()
+    match try shake_hands(mut stream, url, to, options, tls, mut rest, deadline, cancelled) {
+        .Ok(_) => Socket.over(move stream, true, options, move rest)
+        .Err(e) => { base.net.Stream.close(move stream); fail e }
+    }
+}
+
+/// Takes over a connection whose upgrade is done. `early` is what arrived after it. A server passes
+/// `client: false`.
+pub fn Socket.over(move stream: base.net.Stream, client: bool, options: Options, move early: std.bytes.Bytes) -> Socket {
+    Socket {
+        stream: move stream, client, state: .Active, max_message: options.max_message, max_queue: options.max_queue
+        input: move early, partial: .None, parts: std.bytes.Bytes.new()
+    }
+}
+
+/// Closes the connection at once. Call [[Socket.close]] first to say goodbye.
+pub fn Socket.release(move s: Socket) needs { base.net.Online } {
+    let Socket { stream, .. } = move s
+    base.net.Stream.close(move stream)
+}
+
+priv fn shake_hands(mut s: base.net.Stream, url: str, to: std.url.Url, options: Options, tls: base.tls.Config, mut rest: std.bytes.Bytes, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    if to.scheme == "wss" {
+        match try s.start_tls(tls, to.host, [], deadline, cancelled) { .Ok(_) => {}, .Err(e) => fail .Net(e) }
+    }
+    let nonce = base.crypto.random_bytes(16)
+    let key = std.enc.base64_str(nonce, .Standard)
+    let query = match to.query { .Some(q) => "?$q", .None => "" }
+    let text = "GET ${to.path}$query HTTP/1.1\r\nHost: ${authority(url)}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n"
+    let asked: Option<str> = .None
+    for h in options.headers {
+        if !base.http.is_valid(h) { fail .HttpFormat }
+        let name = std.text.ascii_lower_str(h.name)
+        if name == "sec-websocket-protocol" { asked = .Some(h.value.clone()) }
+        let shown = match name { "sec-websocket-protocol" => "Sec-WebSocket-Protocol", "origin" => "Origin", _ => name.clone() }
+        text.push("$shown: ${h.value}\r\n")
+    }
+    text.push("\r\n")
+    let (status, headers) = match try base.http.upgrade(mut s, text, mut rest, deadline, cancelled) {
+        .Ok(answer) => answer
+        .Err(e) => fail (match e.cause {
+            .TimedOut => Error.Net(.TimedOut)
+            .Cancelled => Error.Net(.Cancelled)
+            .Tls(why) => Error.Net(.Tls(why.clone()))
+            .Io(kind) => Error.Net(.Io(kind))
+            _ => Error.HttpFormat
+        })
+    }
+    if status != 101 { fail .Http { status, location: base.http.find_header(headers, "location") } }
+    let upgrade = base.http.find_header(headers, "upgrade") ?? ""
+    if !std.text.eq_ignore_ascii_case(upgrade, "websocket") { fail .Protocol("MissingUpgradeWebSocketHeader") }
+    let connection = base.http.find_header(headers, "connection") ?? ""
+    if !std.text.eq_ignore_ascii_case(connection, "upgrade") { fail .Protocol("MissingConnectionUpgradeHeader") }
+    if base.http.find_header(headers, "sec-websocket-accept") != .Some(accept_key(key)) { fail .Protocol("SecWebSocketAcceptKeyMismatch") }
+    match (asked, base.http.find_header(headers, "sec-websocket-protocol")) {
+        (.None, .None) => {}
+        (.Some(list), .Some(chosen)) => {
+            for p in list.split(",") { if std.text.trim(p) == chosen { return } }
+            fail .Protocol("SecWebSocketSubProtocolError")
+        }
+        _ => fail .Protocol("SecWebSocketSubProtocolError")
+    }
+}
+
+/// The value that proves a server read `Sec-WebSocket-Key`.
+pub fn accept_key(key: str) -> str needs { base.crypto.Native } {
+    std.enc.base64_str(base.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+}
+
+/// The host and port as the URL spells them, since tungstenite keeps even a default port in `Host`.
+priv fn authority(url: str) -> str {
+    let rest = match try std.text.split_once(url, "://") { .Ok(p) => p.after.clone(), .Err(_) => url.clone() }
+    for mark in ["/", "?", "#"] {
+        if (try std.text.split_once(rest, mark)) is .Ok(p) { rest = p.before.clone() }
+    }
+    match try std.text.rsplit_once(rest, "@") { .Ok(p) => p.after.clone(), .Err(_) => rest }
+}
+
+/// Queues a message and sends what the connection takes now. False if some of it still waits for
+/// [[Socket.flush_now]] or [[Socket.flush]].
+pub fn Socket.send(mut s: Socket, message: Message) -> bool needs { base.net.Online } fails { Error } {
+    match s.state { .Terminated => fail .AlreadyClosed, .Active => {}, _ => fail .Protocol("SendAfterClosing") }
+    match message {
+        .Text(text) => s.queue_frame(1, text)?
+        .Binary(data) => s.queue_frame(2, data)?
+        .Ping(data) => s.queue_frame(9, data)?
+        .Pong(data) => s.queue_frame(10, data)?
+        .Close(frame) => { s.state = .ClosedByUs; s.queue_frame(8, close_payload(frame))? }
+    }
+    s.flush_now()?
+}
+
+/// Starts closing. Keep reading until [[Error.ConnectionClosed]] for a clean end, or just release it.
+pub fn Socket.close(mut s: Socket, frame: Option<CloseFrame>) needs { base.net.Online } fails { Error } {
+    if s.state == State.Active { let _ = s.send(.Close(frame.clone()))? }
+}
+
+/// Sends what the connection takes now. True once nothing waits.
+pub fn Socket.flush_now(mut s: Socket) -> bool needs { base.net.Online } fails { Error } {
+    match try s.stream.flush_now() { .Ok(done) => done, .Err(e) => fail s.net_error(e) }
+}
+
+pub fn Socket.flush(mut s: Socket, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    match try s.stream.flush(deadline, cancelled) { .Ok(_) => {}, .Err(e) => fail s.net_error(e) }
+}
+
+/// The next message. Fails with `Net(.TimedOut)` when none is complete by `deadline`; what arrived of it
+/// is kept for the next call.
+pub fn Socket.read(mut s: Socket, deadline: base.net.Deadline, cancelled: () -> bool) -> Message needs { base.net.Online } fails { Error } {
+    if s.state == State.Terminated { fail .AlreadyClosed }
+    let _ = s.flush_now()?
+    loop {
+        if parse_header(s.input, s.max_message)? is .Some(header) {
+            if s.input.len() >= header.start + header.len {
+                let payload = s.input.view_range(header.start, header.start + header.len).to_vec()
+                s.input.consume(header.start + header.len)
+                if s.accept(header, move payload)? is .Some(message) { return message }
+                continue
+            }
+        }
+        match try s.stream.read(mut s.input, 65536, deadline, cancelled) {
+            .Ok(.Data(_)) => {}
+            .Ok(.Closed) => {
+                let ended = s.state == State.ClosedByPeer || s.state == State.CloseAcknowledged
+                s.state = .Terminated
+                fail (if ended { Error.ConnectionClosed } else { Error.Protocol("ResetWithoutClosingHandshake") })
+            }
+            .Err(e) => fail s.net_error(e)
+        }
+    }
+}
+
+priv fn Socket.net_error(s: Socket, e: base.net.Error) -> Error {
+    let reading = s.state == State.Active || s.state == State.ClosedByUs
+    if !reading && e is .Io(.Other { code }) && code == std.os.ECONNRESET { return .ConnectionClosed }
+    .Net(e.clone())
+}
+
+@derive(Copy) priv struct FrameHeader { first: u8, mask: Option<u32>, start: u64, len: u64 }
+
+/// The header at the start of `data`, or `None` while it is incomplete.
+priv fn parse_header(data: [u8], limit: u64) -> Option<FrameHeader> fails { Error } {
+    if data.len() < 2 { return .None }
+    if data[0] & 0x07 > 2 { fail .Protocol("InvalidOpcode") }
+    let short = (data[1] & 0x7f).to_u64()
+    let extra: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    let masked = data[1] & 0x80 != 0
+    let start = 2 + extra + (if masked { 4u64 } else { 0 })
+    if data.len() < start { return .None }
+    let len = short
+    if extra > 0 {
+        len = 0
+        for b in data[2..2 + extra] { len = (len << 8) | b.to_u64() }
+    }
+    if len > limit { fail .Capacity { size: len, limit } }
+    let mask: Option<u32> = .None
+    if masked {
+        let m: u32 = 0
+        for b in data[2 + extra..start] { m = (m << 8) | b.to_u32() }
+        mask = .Some(m)
+    }
+    .Some(FrameHeader { first: data[0], mask, start, len })
+}
+
+priv fn unmask(mut data: [u8], mask: u32) {
+    for i in 0..data.len() { data[i] = data[i] ^ (mask >> (24 - 8 * (i % 4)).to_u32()).to_u8() }
+}
+
+/// Applies one frame. `None` when it completes no message.
+priv fn Socket.accept(mut s: Socket, header: FrameHeader, move payload: Vec<u8>) -> Option<Message> needs { base.net.Online } fails { Error } {
+    if s.state != State.Active && s.state != State.ClosedByUs { fail .Protocol("ReceivedAfterClosing") }
+    if header.first & 0x70 != 0 { fail .Protocol("NonZeroReservedBits") }
+    match header.mask {
+        .Some(m) => { if s.client { fail .Protocol("MaskedFrameFromServer") }; unmask(mut payload, m) }
+        .None => if !s.client { fail .Protocol("UnmaskedFrameFromClient") }
+    }
+    let last = header.first & 0x80 != 0
+    let opcode = header.first & 0x0f
+    if opcode >= 8 {
+        if !last { fail .Protocol("FragmentedControlFrame") }
+        if payload.len() > 125 { fail .Protocol("ControlFrameTooBig") }
+        return match opcode {
+            8 => s.accept_close(payload)?
+            9 => {
+                if s.state == State.Active { s.queue_frame(10, payload)?; let _ = s.flush_now()? }
+                .Some(.Ping(move payload))
+            }
+            10 => .Some(.Pong(move payload))
+            _ => fail .Protocol("InvalidOpcode")
+        }
+    }
+    match opcode {
+        0 => if s.partial.is_none() { fail .Protocol("UnexpectedContinueFrame") }
+        1 | 2 => {
+            if s.partial.is_some() { fail .Protocol("ExpectedFragment") }
+            if last { return .Some(whole(opcode == 1, move payload)?) }
+            s.partial = .Some(opcode == 1)
+        }
+        _ => fail .Protocol("InvalidOpcode")
+    }
+    let size = s.parts.len() + payload.len()
+    if size > s.max_message { fail .Capacity { size, limit: s.max_message } }
+    s.parts.push_bytes(payload)
+    if !last { return .None }
+    let text = s.partial ?? false
+    s.partial = .None
+    .Some(whole(text, std.bytes.Bytes.into_vec(move std.mem.replace(mut s.parts, std.bytes.Bytes.new())))?)
+}
+
+priv fn whole(text: bool, move data: Vec<u8>) -> Message fails { Error } {
+    if !text { return .Binary(move data) }
+    let decoded = std.text.from_utf8(data) catch { std.Malformed { .. } => fail .Utf8 }
+    .Text(decoded)
+}
+
+priv fn Socket.accept_close(mut s: Socket, payload: Vec<u8>) -> Option<Message> needs { base.net.Online } fails { Error } {
+    let frame: Option<CloseFrame> = .None
+    if payload.len() == 1 { fail .Protocol("InvalidCloseSequence") }
+    if payload.len() >= 2 {
+        let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+        let reason = std.text.from_utf8_slice(payload[2..]) catch { std.Malformed { .. } => fail .Utf8 }
+        frame = .Some(if is_allowed(code) { CloseFrame { code, reason } } else { CloseFrame { code: 1002, reason: "Protocol violation" } })
+    }
+    if s.state == State.ClosedByUs {
+        s.state = .CloseAcknowledged
+        return .Some(.Close(frame))
+    }
+    s.state = .ClosedByPeer
+    s.queue_frame(8, close_payload(frame))?
+    // The peer may be gone already, and its message still counts.
+    let _ = try s.flush_now()
+    .Some(.Close(frame))
+}
+
+/// Whether a peer may send this close code (RFC 6455 section 7.4).
+priv fn is_allowed(code: u16) -> bool {
+    match code {
+        1000 | 1001 | 1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011 | 1012 | 1013 => true
+        _ => code >= 3000 && code < 5000
+    }
+}
+
+priv fn close_payload(frame: Option<CloseFrame>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if frame is .Some(f) {
+        out.push_u16_be(f.code)
+        out.push_str(f.reason)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Socket.queue_frame(mut s: Socket, opcode: u8, payload: [u8]) needs { base.net.Online } fails { Error } {
+    let n = payload.len()
+    if s.stream.unsent() + n + 14 > s.max_queue { fail .WriteBufferFull }
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    out.push_byte(0x80 | opcode)
+    let flag: u8 = if s.client { 0x80 } else { 0 }
+    if n < 126 {
+        out.push_byte(flag | n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(flag | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(flag | 127)
+        out.push_u64_be(n)
+    }
+    let mask = base.crypto.random_u32()
+    if s.client { out.push_u32_be(mask) }
+    let at = out.len()
+    out.push_bytes(payload)
+    if s.client { unmask(mut out.slice_mut(at, at + n), mask) }
+    match try s.stream.queue(out) { .Ok(_) => {}, .Err(e) => fail .Net(e) }
+}

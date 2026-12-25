@@ -40,4 +40,31 @@ fn main(){
   let p=Client::builder().proxy(reqwest::Proxy::all(base.replace("http://","http://us%40:p%3A@")).unwrap()).timeout(std::time::Duration::from_secs(2)).build().unwrap();
   show("proxy-http", p.get("http://origin.test/p?q").header("user-agent","ua")); show("proxy-https", p.get("https://origin.test/p").header("user-agent","ua"));
   show("proxy-v6", p.get("https://[::1]:99/p"));
+  for k in WS_CASES { println!("ws-{k}: {}", talk(&format!("{}/ws/{k}?a=b", base.replace("http://","ws://")))); }
 }
+const WS_CASES:[&str;38]=["text","frag","ping","pingfrag","binary","len16","len64","close","closenone","closebad","closeone","closeutf8","masked","rsv","ctlfrag","ctlbig","badop","badctl","contfirst","newfrag","toobig","toobigfrag","utf8bad","utf8split","cut","end","afterclose","pong","empty","s403","s302","s200","noupgrade","badconn","badkey","noproto","wrongproto","early"];
+fn talk(url:&str)->String{
+  use tungstenite::{client::IntoClientRequest,protocol::WebSocketConfig,Message};
+  let mut r=url.into_client_request().unwrap();
+  r.headers_mut().insert("Origin","https://o.test".parse().unwrap());
+  r.headers_mut().insert("X-A","1".parse().unwrap());
+  r.headers_mut().insert("Sec-WebSocket-Protocol","p1, p2".parse().unwrap());
+  let stream=std::net::TcpStream::connect(url.split('/').nth(2).unwrap()).unwrap();
+  let config=WebSocketConfig::default().max_message_size(Some(80000)).max_frame_size(Some(80000));
+  let mut s=match tungstenite::client::client_with_config(r,stream,Some(config)){Ok((s,_))=>s,Err(tungstenite::HandshakeError::Failure(e))=>return detail(&e),Err(_)=>unreachable!()};
+  let mut out=Vec::new();
+  if let Err(e)=s.send(Message::Text("hello".into())){return detail(&e)}
+  loop{ match s.read(){
+    Ok(Message::Text(t))=>out.push(format!("text {} {:?}",t.len(),&t[..t.len().min(9)])),
+    Ok(Message::Binary(b))=>out.push(format!("binary {:?}",&b[..b.len().min(9)])),
+    Ok(Message::Ping(b))=>out.push(format!("ping {:?}",&b[..])),
+    Ok(Message::Pong(b))=>out.push(format!("pong {:?}",&b[..])),
+    Ok(Message::Close(f))=>out.push(match f{Some(f)=>format!("close {} {:?}",u16::from(f.code),f.reason.as_str()),None=>"close none".into()}),
+    Ok(_)=>{}, Err(e)=>{out.push(detail(&e));break} } }
+  out.join(", ")
+}
+fn detail(e:&tungstenite::Error)->String{ use tungstenite::Error::*; match e {
+  ConnectionClosed=>"connection-closed".into(), AlreadyClosed=>"already-closed".into(),
+  Io(e)=>format!("io kind={:?} os_code={}",e.kind(),e.raw_os_error().map_or("none".into(),|c|c.to_string())),
+  Capacity(_)=>"capacity".into(), Protocol(e)=>format!("protocol={}",format!("{e:?}").split(['(',' ','{']).next().unwrap()),
+  Utf8(_)=>"utf8".into(), Http(r)=>format!("http status={}",r.status().as_u16()), _=>format!("{e:?}") } }

@@ -102,4 +102,30 @@ priv fn run(url: str) needs { base.net.Online, std.sys.Env, std.sys.Stdio } fail
     r.header("user-agent", "ua")
     show(p, "proxy-https", r)
     show(p, "proxy-v6", base.http.Request.get("https://[::1]:99/p"))
+    let tls = base.tls.Config.client(.Webpki) catch { base.tls.Error { reason } => fail base.http.Error { stage: .Builder, cause: .Tls(reason.clone()) } }
+    defer base.tls.Config.release(move tls)
+    for name in ["text", "frag", "ping", "pingfrag", "binary", "len16", "len64", "close", "closenone", "closebad", "closeone", "closeutf8", "masked", "rsv", "ctlfrag", "ctlbig", "badop", "badctl", "contfirst", "newfrag", "toobig", "toobigfrag", "utf8bad", "utf8split", "cut", "end", "afterclose", "pong", "empty", "s403", "s302", "s200", "noupgrade", "badconn", "badkey", "noproto", "wrongproto", "early"] {
+        let log: Vec<str> = []
+        match try talk("${url.replace("http://", "ws://")}/ws/$name?a=b", tls, mut log) { .Ok(_) => {}, .Err(e) => log.push(e.detail()) }
+        let _ = try std.sys.Stdio.write_out("ws-$name: ${std.text.join(log, ", ")}\n")
+    }
+}
+
+/// Greets the server and logs what it says until the connection fails or ends.
+priv fn talk(url: str, tls: base.tls.Config, mut log: Vec<str>) needs { base.net.Online } fails { base.ws.Error } {
+    let never = base.net.Deadline.never()
+    let headers: Vec<base.http.Header> = [base.http.Header { name: "origin", value: "https://o.test" }, base.http.Header { name: "x-a", value: "1" }, base.http.Header { name: "sec-websocket-protocol", value: "p1, p2" }]
+    let s = base.ws.Socket.connect(url, base.ws.Options { headers, max_message: 80000 }, tls, never, { => false })?
+    defer base.ws.Socket.release(move s)
+    let _ = s.send(.Text("hello"))?
+    while true {
+        log.push(match s.read(never, { => false })? {
+            .Text(t) => "text ${t.len()} ${std.json.encode(if t.len() > 9 { t[..9].clone() } else { t })}"
+            .Binary(b) => "binary $b"
+            .Ping(b) => "ping $b"
+            .Pong(b) => "pong $b"
+            .Close(.Some(f)) => "close ${f.code} ${std.json.encode(f.reason)}"
+            .Close(.None) => "close none"
+        })
+    }
 }

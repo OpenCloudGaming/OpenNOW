@@ -217,10 +217,6 @@ priv fn exchange(c: Client, method: str, url: std.url.Url, headers: Vec<Header>,
         if bypasses(r.bypass, url.host) { .None } else if secure { r.https.clone() } else { r.http.clone() }
     }
     let key = "${url.scheme}://${url.host}:${port_of(url)}"
-    let stream = match move checkout(c, key) {
-        .Some(s) => s
-        .None => dial(c, url, hop, base.net.Deadline.after_opt(c.connect_timeout).earlier(deadline), cancelled)?
-    }
     let forwarded = !secure && hop is .Some(h) && h.scheme.starts_with("http")
     let out = std.bytes.Bytes.new()
     out.push_str(if forwarded { "$method ${url.scheme}://${authority(url)}${target(url)} HTTP/1.1\r\n" } else { "$method ${target(url)} HTTP/1.1\r\n" })
@@ -233,14 +229,39 @@ priv fn exchange(c: Client, method: str, url: std.url.Url, headers: Vec<Header>,
     if find_header(headers, "host").is_none() { out.push_str("host: ${authority(url)}\r\n") }
     out.push_str("\r\n")
     out.push_bytes(body)
-    let buffer = std.bytes.Bytes.new()
-    match try converse(mut stream, out, mut buffer, method, deadline, cancelled) {
-        .Err(e) => { base.net.Stream.close(move stream); fail e }
-        .Ok((head, framing)) => Response {
-                status: head.status, headers: head.headers.clone(), url: bare_url(url), framing, keep: keeps_alive(head)
-                buffer, stream: move stream, home: Home { key, pool: c.pool.share() }, timeout
+    if move checkout(c, key) is .Some(kept) {
+        let buffer = std.bytes.Bytes.new()
+        match try converse(mut kept, out, mut buffer, method, deadline, cancelled) {
+            .Ok((head, framing)) => return respond(c, key, url, head, framing, move buffer, move kept, timeout)
+            .Err(e) => {
+                base.net.Stream.close(move kept)
+                // The server may have closed the idle connection just as the request left. Sending it
+                // again is safe only if doing it twice is.
+                let again = e.cause is .Io(_) && buffer.is_empty() && is_one_of(method, ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"])
+                if !again { fail e }
+            }
         }
     }
+    let stream = dial(c, url, hop, base.net.Deadline.after_opt(c.connect_timeout).earlier(deadline), cancelled)?
+    let buffer = std.bytes.Bytes.new()
+    match try converse(mut stream, out, mut buffer, method, deadline, cancelled) {
+        .Ok((head, framing)) => respond(c, key, url, head, framing, move buffer, move stream, timeout)
+        .Err(e) => { base.net.Stream.close(move stream); fail e }
+    }
+}
+
+priv fn respond(c: Client, key: str, url: std.url.Url, head: Head, framing: Framing, move buffer: std.bytes.Bytes, move stream: base.net.Stream, timeout: Option<std.time.Duration>) -> Response {
+    Response {
+        status: head.status, headers: head.headers.clone(), url: bare_url(url), framing, keep: keeps_alive(head)
+        buffer: move buffer, stream: move stream, home: Home { key: key.clone(), pool: c.pool.share() }, timeout
+    }
+}
+
+/// Sends the text of a request that asks to switch protocols, and returns the answer's status and
+/// headers. What followed them is left in `rest`. For [[base.ws]].
+pub fn upgrade(mut s: base.net.Stream, request: str, mut rest: std.bytes.Bytes, deadline: base.net.Deadline, cancelled: () -> bool) -> (u16, Vec<Header>) needs { base.net.Online } fails { Error } {
+    let (head, _) = converse(mut s, request, mut rest, "GET", deadline, cancelled)?
+    (head.status, head.headers.clone())
 }
 
 /// Writes the request and reads up to the end of the response's headers.

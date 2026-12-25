@@ -135,6 +135,8 @@ priv fn is_name(text: str) -> bool {
     !text.is_empty()
 }
 
+pub fn is_valid(h: Header) -> bool { header_problem(h).is_none() }
+
 /// Why this header cannot be sent. A line break in one would let its value add headers of its own.
 priv fn header_problem(h: Header) -> Option<str> {
     if !is_name(h.name) { return .Some("invalid header name") }
