@@ -1,0 +1,201 @@
+namespace core_gfn.cloudmatch
+
+const THRESHOLDS: str = r#"{"recommendedBandwidthMBPS":50.0,"requiredBandwidthMBPS":25.0,"recommendedLatencyMS":40.0,"requiredLatencyMS":80.0,"recommendedPacketLossPct":1.0,"requiredPacketLossPct":3.0}"#
+const SEAT_B: str = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"B","status":2}}"#
+
+/// The answer that allocates a network test at a local port.
+priv fn network_test_reply(id: str, port: u16) -> (u16, str) {
+    let (key, port_text) = ("~".repeat(32), "$port")
+    (200, filled(r#"{"netTestSession":{"sessionId":"@","serverId":"zone-1","hmacKey":"@","connectionInfo":[{"ip":"127.0.0.1","port":@,"appLevelProtocol":5}],"netTestThresholds":@}}"#, [id, key, port_text, THRESHOLDS]).to_text())
+}
+
+/// Confirms every authentic probe of up to `cap` bytes until `stop`: how many it confirmed.
+priv fn confirm_probes(socket: std.os.Fd, cap: u32, stop: std.sync.WaitFlag) -> u64 needs { std.sys.Net, base.crypto.Native } {
+    let served: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    while !stop.is_set() {
+        buffer.clear()
+        let .Ok(from) = try std.sys.Net.recv_from(socket, mut buffer, 4096) else {
+            let _ = stop.wait_timeout(MILLISECOND)
+            continue
+        }
+        let .Ok(probe) = try core_app.network_test.NetworkTestMessage.decode(buffer) else { continue }
+        let .Some(size) = probe.payload_size() else { continue }
+        if !(probe.verify(std.bytes.of_str("~".repeat(32))) ?? false) || size > cap { continue }
+        let answer = core_app.network_test.NetworkTestMessage.new()
+        answer.set_message_type(core_app.network_test.MESSAGE_TYPE_MTU_RESPONSE)
+        answer.set_session_id([110, 116, 45, 49])
+        answer.set_payload_size(size)
+        let _ = try std.sys.Net.send_to(socket, from.addr, answer.encode_response(size.to_u64()))
+        served += 1
+    }
+    served
+}
+
+/// Allocates at a zone whose path carries 1200 bytes: the result and what the zone was sent.
+priv fn measured_create(params: str, settings: core_app.json.Value) -> (core_app.json.Value, Vec<str>) needs { Online, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError } {
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let s = plain_service(rig)
+    defer CloudMatchService.release(move s)
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let port = std.sys.Net.local_port(socket)?
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let seat = reply_with(r#"{"sessionId":"seat-1","status":2,"connectionInfo":[{"ip":"127.0.0.1","port":49100,"usage":14,"resourcePath":"/nvst/"}]}"#)
+    scope {
+        let confirming = fork { confirm_probes(socket, 1200, stop) }
+        let serving = fork { serve(rig.server, [network_test_reply("nt-1", port), seat.clone()], { _ => }) }
+        let created = value_or_null(try create_with(s, params, settings, test_auth("NVIDIA"), rig.client, rig.url))
+        let seen = serving.join_ok()
+        stop.notify_all()
+        assert confirming.join_ok() > 0
+        (created, seen)
+    }
+}
+
+test "measured network test session reaches allocation and the session context" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let (created, seen) = measured_create(r#"{"appId":"123","networkTest":true}"#, json("{}"))?
+        assert at(created, "/session/sessionId") == "\"seat-1\"" && at(created, "/session/networkTest/sessionId") == "\"nt-1\""
+        assert at(created, "/session/networkTest/status") == "\"measured\"" && at(created, "/session/networkTestSessionId") == "\"nt-1\""
+        assert at(created, "/session/networkTest/zone") == "\"127.0.0.1\""
+        let measured = std.num.parse_u64(at(created, "/session/networkTest/measuredDatagramBytes"))?
+        assert measured <= 1200 && measured + 32 >= 1200
+        assert std.num.parse_u64(at(created, "/session/networkTest/probes"))? > 0
+        assert seen.len() == 2 && seen[0].starts_with("POST /v2/nettestsession") && seen[0].contains("\"clientPlatformName\"")
+        assert seen[1].starts_with("POST /v2/session") && seen[1].contains("\"networkTestSessionId\":\"nt-1\"")
+    }
+}
+
+test "the network test setting enables the probe" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let (created, seen) = measured_create(GAME, json(r#"{"networkTest":true}"#))?
+        assert at(created, "/session/networkTest/status") == "\"measured\"" && at(created, "/session/networkTestSessionId") == "\"nt-1\""
+        assert seen.len() == 2 && seen[0].starts_with("POST /v2/nettestsession")
+    }
+}
+
+test "the persisted network test setting reaches session creation" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = core_app.settings.SettingsStore.load(dir.path())?
+        assert store.all().index("networkTest").as_bool() == .Some(false)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let (created, seen) = exchange(rig, [(200, CREATED_A), (200, "{}")], { =>
+            let created = value_or_null(try create_with(s, GAME, store.all(), test_auth("NVIDIA"), rig.client, rig.url))
+            assert code_of(try s.finish_create("A", false)) == "ok"
+            created
+        })
+        assert at(created, "/session/networkTest/status") == "\"not_requested\""
+        assert seen.len() == 2 && seen[0].starts_with("POST /v2/session")
+        let _ = store.set("networkTest", core_app.json.bool(true))?
+        let restored = core_app.settings.SettingsStore.load(dir.path())?
+        assert restored.all().index("networkTest").as_bool() == .Some(true)
+        let (measured, probed) = measured_create(GAME, restored.all())?
+        assert at(measured, "/session/networkTest/status") == "\"measured\"" && at(measured, "/session/networkTestSessionId") == "\"nt-1\""
+        assert probed.len() == 2 && probed[0].starts_with("POST /v2/nettestsession")
+    }
+}
+
+test "a session without a response key refuses to probe" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let keyless = filled(r#"{"netTestSession":{"sessionId":"nt-nokey","connectionInfo":[{"ip":"127.0.0.1","port":49100,"appLevelProtocol":5}],"netTestThresholds":@}}"#, [THRESHOLDS])
+        let (created, seen) = exchange(rig, [(200, keyless.to_text()), (200, SEAT_B)], { => value_or_null(try create_seat(s, r#"{"appId":"123","networkTest":true}"#, rig.client, rig.url)) })
+        assert at(created, "/session/networkTest/status") == "\"unavailable\"" && at(created, "/session/networkTest/code") == "\"network-test-key-unavailable\""
+        assert at(created, "/session/networkTestSessionId") == "null"
+        assert seen.len() == 2 && seen[0].starts_with("POST /v2/nettestsession") && seen[1].starts_with("POST /v2/session")
+    }
+}
+
+/// The network test allocation alone, against a local server.
+priv fn allocate_test(client: base.http.Client, url: str) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    let zone = std.url.parse("$url/") catch { _ => fail invalid(url) }
+    try_network_test_session(client, zone, "token", "device", json("{}"), json("{}"))?
+}
+
+test "a stalled network test allocation times out" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        // No limit of its own: the allocation's eight seconds have to end this.
+        let patient = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move patient)
+        let started = std.sys.Clock.now()
+        assert code_of(try allocate_test(patient, rig.url)) == "network_error"
+        let waited = std.sys.Clock.now() - started
+        assert waited >= 7_900 * MILLISECOND && waited < 10_000 * MILLISECOND
+    }
+}
+
+test "a cancelled request never reaches the network test allocation" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let permit = admitted(requests, "nettest")?
+        defer requests.finish(move permit)
+        requests.cancel("nettest")
+        // Nothing listens there, so trying to connect would answer `network_error`.
+        let result = provide { core_app.requests.Current.Of(permit.token) } { code_of(try allocate_test(rig.client, "http://127.0.0.1:1")) }
+        assert result == "cancelled"
+    }
+}
+
+test "a zone without network test keeps the previous allocation body" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let (created, _) = exchange(rig, [(200, CREATED_A)], { => value_or_null(try create_seat(s, GAME, rig.client, rig.url)) })
+        assert at(created, "/session/networkTest/status") == "\"not_requested\"" && at(created, "/session/networkTestSessionId") == "null"
+    }
+}
+
+test "an oversized chunked allocation response is rejected" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let chunk = "10000\r\n${"x".repeat(65_536)}\r\n"
+        let answer = "HTTP/1.1 200 Fixture\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunk.repeat(65)}0\r\n\r\n"
+        scope {
+            let serving = fork { rig.server.answer(1) { _ => answer.clone() } }
+            let result = try allocate_test(rig.client, rig.url)
+            let _ = serving.join_ok()
+            match result {
+                .Ok(_) => assert false
+                .Err(e) => assert e.code == "network-test-rejected" && e.message.contains("size limit")
+            }
+        }
+    }
+}
+
+test "a path without a confirmed datagram is reported unmeasured" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let (created, _) = exchange(rig, [network_test_reply("nt-silent", port), (200, SEAT_B)], { =>
+            value_or_null(try create_seat(s, r#"{"appId":"123","networkTest":true}"#, rig.client, rig.url))
+        })
+        assert at(created, "/session/networkTest/status") == "\"unmeasured\"" && at(created, "/session/networkTest/measuredDatagramBytes") == "null"
+        assert std.num.parse_u64(at(created, "/session/networkTest/probes"))? > 0
+        assert at(created, "/session/networkTestSessionId") == "null" && at(created, "/session/sessionId") == "\"B\""
+    }
+}

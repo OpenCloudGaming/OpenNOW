@@ -121,9 +121,8 @@ priv fn save_record(path: str, text: str) -> () needs { std.sys.Fs } fails { std
 
 /// Removes the record for good; one that is already gone is fine.
 priv fn remove_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { std.sys.Fs.remove(path)? } catch { e => if !(e.kind is .NotFound) { fail e } }
-    if std.os.target() is .Windows { return }
-    if parent_of(path) is .Some(parent) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))? }
+    try { core_app.files.remove_file(path)? } catch { e => if !(e.kind is .NotFound) { fail e } }
+    if parent_of(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
 }
 
 priv fn parent_of(path: str) -> Option<str> { (try std.path.parent(path)).ok() }

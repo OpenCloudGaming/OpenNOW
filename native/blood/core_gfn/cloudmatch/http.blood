@@ -136,18 +136,29 @@ priv fn region_sessions(payload: core_app.json.Value, server: std.url.Url) -> Re
 }
 
 /// How one account's requests reach a region.
-pub struct RegionLink {
-    priv client: base.http.Client
-    priv headers: Vec<(str, str)>
-    priv test_control_base: Option<std.url.Url>
+priv struct RegionLink {
+    client: base.http.Client
+    headers: Vec<(str, str)>
+    test_control_base: Option<std.url.Url>
 }
 
-pub layer Regions.Live: Regions needs { base.net.Online } {
-    fn fetch(link: RegionLink, server: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> {
-        match try server.resolve("v2/session") {
-            .Ok(url) => fetch_region_sessions(link.client, redirected(link.test_control_base, url), link.headers, server, timeout_ns)
-            .Err(_) => .Err(final_failure(invalid("Invalid active-session URL")))
+/// Asks the regions `bases[place]` for each of `places`, a few at a time and none past the deadline.
+priv fn fetch_regions(link: RegionLink, bases: [std.url.Url], places: [u64], deadline: u64, request_timeout: u64) -> Vec<Result<Vec<core_app.json.Value>, RegionFailure>> needs { base.net.Online, core_app.requests.Current, std.tasks.Tasks } {
+    let request = core_app.requests.current()
+    let results = std.tasks.for_n_bounded(places.len(), DISCOVERY_CONCURRENCY) { position =>
+        match move (try time_for_region(request, deadline, request_timeout)) {
+            .Ok(timeout) => fetch_region(link, bases[places[position]], timeout)
+            .Err(e) => .Err(final_failure(move e))
         }
+    }
+    core_app.requests.Cancellation.release(move request)
+    results
+}
+
+priv fn fetch_region(link: RegionLink, server: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> needs { base.net.Online } {
+    match try server.resolve("v2/session") {
+        .Ok(url) => fetch_region_sessions(link.client, redirected(link.test_control_base, url), link.headers, server, timeout_ns)
+        .Err(_) => .Err(final_failure(invalid("Invalid active-session URL")))
     }
 }
 

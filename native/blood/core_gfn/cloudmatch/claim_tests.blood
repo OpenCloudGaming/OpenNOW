@@ -1,0 +1,339 @@
+namespace core_gfn.cloudmatch
+
+/// An answer for a WebRTC seat that is ready at this partner's endpoint.
+const PARTNER_READY: str = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"A","status":3,"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}]}}"#
+const ACCEPTED: str = r#"{"requestStatus":{"statusCode":1}}"#
+
+/// Whether a request's address asks for exactly this game language and keyboard layout.
+priv fn has_languages(request: str, game: str, keyboard: str) -> bool fails { std.Malformed } {
+    let target = request.split(" ")[1].clone()
+    let query = std.url.parse("https://fixture.invalid$target")?.query ?? ""
+    query == "keyboardLayout=$keyboard&languageCode=$game"
+}
+
+test "cancelled claim get never hands over or publishes" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let permit = admitted(requests, "claim")?
+        defer requests.finish(move permit)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        s.set_test_control_base("${rig.url}/")?
+        scope {
+            let serving = fork { serve(rig.server, [reply_with(r#"{"sessionId":"seat","status":3}"#)], { _ => requests.cancel("claim") }) }
+            let result = provide { core_app.requests.Current.Of(permit.token) } {
+                code_of(try s.claim(json(r#"{"sessionId":"seat"}"#), json("{}"), test_auth("NVIDIA"), "device"))
+            }
+            assert serving.join_ok().len() == 1
+            assert result == "cancelled" && is_idle(s)
+        }
+    }
+}
+
+test "failed attach provenance does not install an ownerless active seat" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for reconciling in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let kept = records_path(dir)
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            std.sys.Fs.make_dir_all(sibling(kept, WEBRTC_FILE))?
+            let s = kept_service(rig, kept)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let replies: Vec<(u16, str)> = [reply_with(r#"{"sessionId":"seat","status":2,"sessionRequestData":{"metaData":[{"key":"GSStreamerType","value":"WebRTC"}]}}"#)]
+            if !reconciling { replies.push((200, ACCEPTED)) }
+            let (result, seen) = exchange(rig, replies, { =>
+                code_of(try attach(s, json(r#"{"sessionId":"seat"}"#), json(r#"{"webrtcCompatibilityMode":"on"}"#), test_auth("NVIDIA"), "device", reconciling, { => .Ok(()) }))
+            })
+            assert result == "session_provenance_unavailable" && is_idle(s)
+            assert seen.len() == replies.len()
+        }
+    }
+}
+
+test "create and claim use exact independent language query pairs" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for (game, keyboard, expected_game, expected_keyboard) in [
+            ("de_DE", "de-DE", "de_DE", "de-DE"), ("es_419", "de-DE", "es_419", "de-DE"), ("zh_Hant_TW", "ja-JP", "zh_Hant_TW", "ja-106")
+            ("system", "es-ES", "en_US", "es-ES_tradnl"), ("uk_UA", "uk-UA", "uk_UA", "uk-UA")
+        ] {
+            let settings = filled(r#"{"appLanguage":"fr","gameLanguage":"@","keyboardLayout":"@"}"#, [game, keyboard])
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            let auth = test_auth("NVIDIA")
+            let replies: Vec<(u16, str)> = [(200, CREATED_A), (204, ""), reply_with(r#"{"sessionId":"B","status":2}"#), (200, ACCEPTED)]
+            let local = "${rig.url}/"
+            let (created, first) = exchange(rig, replies[..2], { =>
+                let session = value_or_null(try create_with(s, GAME, settings, auth, rig.client, rig.url))
+                assert code_of(try s.finish_create("A", false)) == "ok"
+                session
+            })
+            s.set_test_control_base(local)?
+            let (claimed, second) = exchange(rig, replies[2..], { => value_or_null(try s.claim(json(r#"{"sessionId":"B"}"#), settings, auth, "device")) })
+            assert created.index("session").index("keyboardLayout").is_str(expected_keyboard)
+            assert claimed.index("session").index("keyboardLayout").is_str(expected_keyboard)
+            assert first.len() == 2 && second.len() == 2
+            assert has_languages(first[0], expected_game, expected_keyboard)? && has_languages(second[1], expected_game, expected_keyboard)?
+            assert first[0].starts_with("POST ") && first[1].starts_with("DELETE /v2/session/A") && second[1].starts_with("PUT /v2/session/B?")
+        }
+    }
+}
+
+test "claim changes keyboard layout only after an accepted resume" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let ready = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"A","status":3,"connectionInfo":[{"usage":16,"ip":"127.0.0.1","port":47999}]}}"#
+        for (status, request_status, accepted) in [
+            (200u16, r#"{"statusCode":1}"#, true), (200, r#"{"statusCode":"1"}"#, true), (200, r#"{"statusCode":34}"#, false)
+            (400, r#"{"statusCode":34}"#, false), (409, r#"{"statusCode":"34"}"#, false)
+            (500, r#"{"statusCode":0,"statusDescription":"SESSION_NOT_PAUSED"}"#, false)
+        ] {
+            for previous in ["\"en-US\"", "null"] {
+                let rig = open_rig()?
+                defer close_rig(move rig)
+                let s = plain_service(rig)
+                defer CloudMatchService.release(move s)
+                s.set_test_control_base("${rig.url}/")?
+                store_active(s, mut filled(r#"{"sessionId":"A","status":3,"keyboardLayout":@}"#, [previous]), trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?, "auto", "123", rig.client)?
+                let auth = test_auth("NVIDIA")
+                let replies: Vec<(u16, str)> = [(200, ready.clone()), (status, "{\"requestStatus\":$request_status}"), (200, ready.clone())]
+                let ((claimed, polled), seen) = exchange(rig, replies, { =>
+                    let claimed = value_or_null(try s.claim(json(r#"{"sessionId":"A"}"#), json(r#"{"gameLanguage":"de_DE","keyboardLayout":"de-DE"}"#), auth, "device"))
+                    (claimed, value_or_null(try s.poll(json(r#"{"sessionId":"A"}"#), auth, "device")))
+                })
+                let expected = if accepted { "\"de-DE\"" } else { previous }
+                assert at(claimed, "/session/keyboardLayout") == expected && at(polled, "/session/keyboardLayout") == expected
+                assert at(claimed, "/session/resumePending") == "true" && at(polled, "/session/resumePending") == "false"
+                assert seen[1].starts_with("PUT /v2/session/A?keyboardLayout=de-DE&languageCode=de_DE ")
+            }
+        }
+    }
+}
+
+test "targeted not found is distinct from authentication and invalid payloads" {
+    provide { Machine } {
+        for (status, body, code) in [
+            (404u16, "{}", "session_not_found"), (401, "{}", "http_unauthorized"), (403, "{}", "authentication_required")
+            (200, r#"{"requestStatus":{"statusCode":32}}"#, "session_error")
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            let server = std.url.parse("${rig.url}/")?
+            let (result, seen) = exchange(rig, [(status, body.clone())], { => code_of(try get_session(s, rig.client, server, "seat", [])) })
+            assert result == code
+            assert lines_of(seen) == ["GET /v2/session/seat HTTP/1.1"]
+        }
+    }
+}
+
+/// Checks which client a request claims to come from.
+priv fn assert_identity(request: str, browser: bool) {
+    let head = std.text.ascii_lower_str(request.split("\r\n\r\n")[0])
+    assert head.contains(if browser { "\r\nnv-client-type: browser" } else { "\r\nnv-client-type: native" })
+    assert head.contains(if browser { "\r\nnv-client-streamer: webrtc" } else { "\r\nnv-client-streamer: nvidia-classic" })
+    if browser {
+        assert head.contains("\r\nnv-device-os: windows") && head.contains("\r\nx-device-id: device")
+        assert head.contains("\r\nuser-agent: mozilla/5.0 (windows")
+        assert at(json(base.fixture.body_of(request)), "/sessionRequestData/clientPlatformName") == "\"browser\""
+    }
+}
+
+test "automatic alliance transport and manual overrides select the allocation" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for (provider, mode, webrtc) in [
+            ("ALLIANCE", "auto", true), ("NVIDIA", "auto", false), ("nvidia", "auto", false), ("", "auto", false)
+            ("ALLIANCE", "off", false), ("NVIDIA", "on", true), ("ALLIANCE", "on", true), ("NVIDIA", "off", false)
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let settings = filled(r#"{"webrtcCompatibilityMode":"@","codec":"av1","resolution":"2560x1440","fps":120}"#, [mode])
+            let reply = reply_with(r#"{"sessionId":"A","status":1,"sessionControlInfo":{"ip":"seat.nvidiagrid.net","port":443}}"#)
+            let (created, seen) = exchange(rig, [reply], { => value_or_null(try create_with(s, GAME, settings, test_auth(provider), rig.client, rig.url)) })
+            assert seen.len() == 1 && seen[0].starts_with("POST ")
+            assert_identity(seen[0], webrtc && provider == "NVIDIA")
+            assert created.index("session").index("transportMode").is_str(if webrtc { "webrtc" } else { "nvst" })
+            if webrtc {
+                let profile = copy_of(created.index("session").to_value(), "negotiatedStreamProfile")
+                assert profile.index("codec").is_str("H264") && profile.index("resolution").is_str("1920x1080") && profile.index("fps").as_i64() == .Some(60)
+            }
+            assert settings.index("codec").is_str("av1")
+        }
+    }
+}
+
+test "alliance WebRTC allocation and poll keep owned transport and requested profile" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for provider in ["NVIDIA", "ALLIANCE"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let auth = test_auth(provider)
+            let settings = json(r#"{"allianceWebrtcCompatibility":true,"codec":"av1","resolution":"2560x1440","fps":120}"#)
+            let replies = [
+                reply_with(r#"{"sessionId":"A","status":1,"sessionControlInfo":{"ip":"seat.nvidiagrid.net","port":443}}"#)
+                reply_with(r#"{"sessionId":"A","status":3,"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":8443,"resourcePath":"/nvst/"},{"usage":2,"ip":"203.0.113.9","port":49000}]}"#)
+            ]
+            let ((created, polled), seen) = exchange(rig, replies, { =>
+                let created = value_or_null(try create_with(s, GAME, settings, auth, rig.client, rig.url))
+                assert code_of(try s.finish_create("A", true)) == "ok"
+                (created, value_or_null(try s.poll(json(r#"{"sessionId":"A","transportMode":"nvst"}"#), auth, "device")))
+            })
+            assert seen.len() == 2
+            assert at(created, "/session/transportMode") == "\"webrtc\"" && at(created, "/session/negotiatedStreamProfile/codec") == "\"H264\""
+            assert at(created, "/session/negotiatedStreamProfile/codecSource") == "\"request\""
+            assert at(polled, "/session/transportMode") == "\"webrtc\""
+            assert at(polled, "/session/signalingUrl") == "\"wss://seat.partner.example:8443/nvst/\""
+            assert at(polled, "/session/mediaConnectionInfo/port") == "49000"
+            assert at(polled, "/session/negotiatedStreamProfile/resolution") == "\"1920x1080\""
+            assert at(polled, "/session/negotiatedStreamProfile/fps") == "60" && at(polled, "/session/negotiatedStreamProfile/codec") == "\"H264\""
+            assert has_webrtc_endpoint(polled.index("session").to_value())
+        }
+    }
+}
+
+test "WebRTC HEVC profile survives allocation poll and restart" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = kept_service(rig, kept)
+        s.set_test_control_base("${rig.url}/") catch { _ => {} }
+        let auth = test_auth("YES")
+        let settings = json(r#"{"webrtcCompatibilityMode":"auto","codec":"h265","colorQuality":"10bit_420","resolution":"1920x1200","fps":60}"#)
+        let replies = [
+            reply_with(r#"{"sessionId":"hevc-seat","status":1,"sessionControlInfo":{"ip":"seat.nvidiagrid.net","port":443}}"#)
+            reply_with(r#"{"sessionId":"hevc-seat","status":3,"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}]}"#)
+        ]
+        let ((created, polled), seen) = exchange(rig, replies, { =>
+            let created = value_or_null(try create_with(s, GAME, settings, auth, rig.client, rig.url))
+            assert code_of(try s.finish_create("hevc-seat", true)) == "ok"
+            (created, value_or_null(try s.poll(json(r#"{"sessionId":"hevc-seat"}"#), auth, "device")))
+        })
+        CloudMatchService.release(move s)
+        assert seen.len() == 2
+        let restored = kept_service(rig, kept)
+        defer CloudMatchService.release(move restored)
+        let retained = retained_webrtc_allocation(restored, "hevc-seat", auth) ?? core_app.json.null()
+        for session in [created.index("session").to_value(), polled.index("session").to_value(), retained] {
+            assert session.index("transportMode").is_str("webrtc")
+            let profile = session.index("negotiatedStreamProfile")
+            assert profile.index("codec").is_str("H265") && profile.index("codecSource").is_str("request")
+            assert profile.index("colorQuality").is_str("10bit_420") && profile.index("bitDepth").as_i64() == .Some(10)
+            assert profile.index("resolution").is_str("1920x1200") && profile.index("fps").as_i64() == .Some(60)
+        }
+    }
+}
+
+test "alliance WebRTC restart retains owned transport when toggle and metadata are absent" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for provider in ["NVIDIA", "ALLIANCE"] {
+            let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let kept = records_path(dir)
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let auth = test_auth(provider)
+            let original = kept_service(rig, kept)
+            defer CloudMatchService.release(move original)
+            remember_webrtc_allocation(original, json(r#"{"sessionId":"A","status":3,"transportMode":"webrtc","negotiatedStreamProfile":{"codec":"H264","codecSource":"request","colorQuality":"8bit_420","bitDepth":8,"bitDepthSource":"request","chromaFormat":0,"chromaFormatSource":"request","enableHdr":false,"enableHdrSource":"request","resolution":"1280x720","fps":30}}"#), auth)?
+            let restored = kept_service(rig, kept)
+            defer CloudMatchService.release(move restored)
+            restored.set_test_control_base("${rig.url}/")?
+            let ((claimed, polled), seen) = exchange(rig, [(200, PARTNER_READY), (200, ACCEPTED), (200, PARTNER_READY)], { =>
+                let claimed = value_or_null(try restored.claim(json(r#"{"sessionId":"A","signalingReconnect":true}"#), json(r#"{"allianceWebrtcCompatibility":false,"codec":"av1"}"#), auth, "device"))
+                (claimed, value_or_null(try restored.poll(json(r#"{"sessionId":"A"}"#), auth, "device")))
+            })
+            assert at(claimed, "/session/transportMode") == "\"webrtc\"" && at(claimed, "/session/signalingReconnect") == "true"
+            assert at(claimed, "/session/negotiatedStreamProfile/codec") == "\"H264\""
+            assert at(polled, "/session/resumePending") == "false" && at(polled, "/session/transportMode") == "\"webrtc\""
+            assert at(polled, "/session/signalingReconnect") == "true"
+            assert at(polled, "/session/negotiatedStreamProfile/resolution") == "\"1280x720\""
+            let other = auth.clone()
+            other.user.user_id = "someone-else"
+            assert retained_webrtc_allocation(restored, "A", other).is_none()
+            let partner = auth.clone()
+            partner.provider.idp_id = "other-partner"
+            assert retained_webrtc_allocation(restored, "A", partner).is_none()
+            assert retained_webrtc_allocation(restored, "B", auth).is_none()
+            assert seen.len() == 3 && seen[1].starts_with("PUT ")
+            assert_identity(seen[0], false)
+            assert_identity(seen[1], provider == "NVIDIA")
+            assert_identity(seen[2], false)
+        }
+    }
+}
+
+test "claiming WebRTC uses the authenticated provider and explicit override" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let seat = r#"{"sessionId":"existing","status":3,"sessionRequestData":{"appId":"123","secureRTSPSupported":false,"metaData":[{"key":"GSStreamerType","value":"WebRTC"}]},"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}]}"#
+        for (provider, mode, allowed) in [("ALLIANCE", "auto", true), ("NVIDIA", "auto", false), ("ALLIANCE", "off", false), ("NVIDIA", "on", true)] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let replies: Vec<(u16, str)> = [reply_with(seat)]
+            if allowed { replies.push((200, ACCEPTED)) }
+            let settings = filled(r#"{"webrtcCompatibilityMode":"@"}"#, [mode])
+            let (result, seen) = exchange(rig, replies, { => try s.claim(json(r#"{"sessionId":"existing"}"#), settings, test_auth(provider), "device") })
+            assert seen.len() == replies.len()
+            if allowed {
+                let claimed = value_or_null(result)
+                assert at(claimed, "/session/transportMode") == "\"webrtc\"" && at(claimed, "/session/resumePending") == "true"
+                assert at(claimed, "/session/signalingReconnect") == "null"
+                assert seen[1].starts_with("PUT ")
+            } else {
+                assert code_of(result) == "session_transport_not_enabled" && is_idle(s)
+            }
+        }
+    }
+}
+
+test "alliance WebRTC foreign session without opt-in is retained without resume" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for provider in ["NVIDIA", "ALLIANCE"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let reply = reply_with(r#"{"sessionId":"foreign","status":3,"sessionRequestData":{"secureRTSPSupported":false,"metaData":[{"key":"GSStreamerType","value":"WebRTC"}]}}"#)
+            let (result, seen) = exchange(rig, [reply], { =>
+                code_of(try s.claim(json(r#"{"sessionId":"foreign","transportMode":"webrtc"}"#), json(r#"{"allianceWebrtcCompatibility":false}"#), test_auth(provider), "device"))
+            })
+            assert result == "session_transport_not_enabled" && is_idle(s)
+            assert seen.len() == 1 && seen[0].starts_with("GET ")
+        }
+    }
+}
+
+test "alliance WebRTC saved seat never converts a reported native allocation" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        s.set_test_control_base("${rig.url}/")?
+        let auth = test_auth("ALLIANCE")
+        remember_webrtc_allocation(s, json(r#"{"sessionId":"A","status":3,"transportMode":"webrtc"}"#), auth)?
+        let reply = reply_with(r#"{"sessionId":"A","status":3,"sessionRequestData":{"secureRTSPSupported":true,"streamerVersion":"14"}}"#)
+        let (result, seen) = exchange(rig, [reply], { => code_of(try s.claim(json(r#"{"sessionId":"A"}"#), json(r#"{"allianceWebrtcCompatibility":true}"#), auth, "device")) })
+        assert result == "session_transport_mismatch"
+        assert seen.len() == 1 && seen[0].starts_with("GET ")
+    }
+}

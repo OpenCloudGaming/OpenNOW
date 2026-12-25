@@ -32,7 +32,7 @@ priv fn take_conflict_sessions(s: CloudMatchService, auth: core_gfn.gfn.AuthSess
 
 /// Every session of the account, from every region. `session_hint` names a seat worth a retry when
 /// the regions that answered do not list it.
-pub fn CloudMatchService.remote_sessions(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, session_hint: Option<str>) -> core_app.json.Value needs { Online, Regions, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+pub fn CloudMatchService.remote_sessions(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, session_hint: Option<str>) -> core_app.json.Value needs { Online, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
     if !claim_allocation(s) { fail allocation_in_progress() }
     defer end_allocation(s)
     let client = settings_client(s, settings)?
@@ -119,7 +119,7 @@ priv fn verify_cleanup(s: CloudMatchService, owner: Owner, sessions: [core_app.j
 }
 
 /// The sessions found, whether every region was checked, and the endpoints covered.
-priv fn discover_remote_sessions(s: CloudMatchService, client: base.http.Client, headers: Vec<(str, str)>, requested: Vec<std.url.Url>, server_info_url: std.url.Url, deadline: u64, retry: DiscoveryRetry) -> (Vec<core_app.json.Value>, bool, Vec<std.url.Url>) needs { Online, Regions, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+priv fn discover_remote_sessions(s: CloudMatchService, client: base.http.Client, headers: Vec<(str, str)>, requested: Vec<std.url.Url>, server_info_url: std.url.Url, deadline: u64, retry: DiscoveryRetry) -> (Vec<core_app.json.Value>, bool, Vec<std.url.Url>) needs { Online, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
     core_app.requests.check()?
     let timeout = std.num.min(time_left(deadline), DISCOVERY_REQUEST_TIMEOUT_NS)
     if timeout == 0 { fail discovery_failed() }
@@ -149,7 +149,7 @@ priv fn discover_remote_sessions(s: CloudMatchService, client: base.http.Client,
     bases.truncate(MAX_DISCOVERY_REGIONS)
     let link = RegionLink { client: client.share(), headers: headers.clone(), test_control_base: s.test_control_base.clone() }
     defer release_link(move link)
-    let (sessions, complete) = discover_sessions_with_status(link, bases, deadline, incomplete, retry)?
+    let (sessions, complete) = discover_sessions_with_status(bases.len(), deadline, incomplete, retry, { places, timeout => fetch_regions(link, bases, places, deadline, timeout) })?
     (sessions, complete, bases)
 }
 

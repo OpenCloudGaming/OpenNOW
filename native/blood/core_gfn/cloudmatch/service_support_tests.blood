@@ -1,0 +1,120 @@
+/// What the tests that run the service against a local server share.
+namespace core_gfn.cloudmatch
+
+const CLEANUP_FILE: str = "pending-session-cleanup.json"
+
+/// The real machine, without the program's environment or its request.
+priv bundle Machine = {
+    base.net.Live, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks
+}
+
+priv fn test_client(timeout_ms: u64) -> base.http.Client needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    base.http.Client.new(base.http.Options { proxy: .Direct, timeout: .Some(std.time.millis(timeout_ms.to_i64())) })?
+}
+
+/// A local server and a client that connects to it directly.
+priv struct Rig {
+    server: base.fixture.Server
+    url: str
+    client: base.http.Client
+}
+
+priv fn open_rig() -> Rig needs { base.net.Online, std.sys.Env } fails { base.http.Error, std.sys.IoError } {
+    let server = base.fixture.Server.new()?
+    let url = server.url()
+    match move (try test_client(10_000)) {
+        .Ok(client) => Rig { server: move server, url, client: move client }
+        .Err(e) => { base.fixture.Server.release(move server); fail e }
+    }
+}
+
+priv fn close_rig(move r: Rig) needs { base.net.Online } {
+    let Rig { server, client, .. } = move r
+    base.http.Client.release(move client)
+    base.fixture.Server.release(move server)
+}
+
+/// A service that keeps no records.
+priv fn plain_service(r: Rig) -> CloudMatchService { CloudMatchService.new(r.client.share()) }
+
+/// A service that keeps its records beside `path`, as after a start of the program.
+priv fn kept_service(r: Rig, path: str) -> CloudMatchService needs { std.sys.Fs } { CloudMatchService.with_cleanup_path(r.client.share(), path) }
+
+priv fn records_path(dir: std.r#test.TempDir) -> str { std.path.join(dir.path(), CLEANUP_FILE) }
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { core_app.files.exists(path) }
+
+/// Answers each request with the next reply and tells `on_request` its place first. Returns the
+/// requests, head and body.
+priv fn serve(server: base.fixture.Server, replies: [(u16, str)], on_request: u64 -> ()) -> Vec<str> needs { base.net.Online } {
+    let place: Atomic<u64> = Atomic.new(0)
+    server.answer(replies.len()) { _ =>
+        let index = place.fetch_add(1, .SeqCst)
+        on_request(index)
+        let (status, body) = replies[index]
+        base.fixture.response(status, "content-type: application/json\r\nconnection: close\r\n", body)
+    }
+}
+
+/// The first line of each request.
+priv fn lines_of(requests: [str]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for request in requests { lines.push(request.split("\r\n")[0].clone()) }
+    lines
+}
+
+/// Allocates through `client` at the local server.
+priv fn create_with(s: CloudMatchService, params: str, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, client: base.http.Client, url: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let server = std.url.parse("$url/") catch { _ => fail invalid(url) }
+    create_at(move s.admit_create()?, json(params), settings, auth, "device", { => .Ok((client.share(), server.clone())) })?
+}
+
+priv fn create_seat(s: CloudMatchService, params: str, client: base.http.Client, url: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    create_with(s, params, json("{}"), test_auth("NVIDIA"), client, url)?
+}
+
+/// "ok", or the error's code.
+priv fn code_of<T>(result: Result<T, core_gfn.gfn.ServiceError>) -> str { match result { .Ok(_) => "ok", .Err(e) => e.code.clone() } }
+
+/// Whether a create would be admitted now: "ok", or the refusal's code.
+priv fn admission(s: CloudMatchService) -> str needs { core_app.requests.Current } {
+    match move (try s.admit_create()) {
+        .Ok(held) => { CreateAdmission.release(move held); "ok" }
+        .Err(e) => e.code
+    }
+}
+
+/// A place for a request that can be cancelled by `id`.
+priv fn admitted(requests: core_app.requests.Requests, id: str) -> core_app.requests.Permit fails { core_gfn.gfn.ServiceError } {
+    match move requests.admit(id, "session.create") { .Some(permit) => move permit, .None => fail error("test", "not admitted") }
+}
+
+/// The seat waiting for the shell to accept it.
+priv fn fresh_id(s: CloudMatchService) -> Option<str> {
+    s.fresh.with { mut fresh => match fresh { .Some(held) => .Some(held.info.index("sessionId").str_or("")), .None => .None } }
+}
+
+/// Runs `work` while the server answers with `replies`: what it answered, and the requests.
+@inline
+priv fn exchange<T>(rig: Rig, replies: [(u16, str)], work: () -> T) -> (T, Vec<str>) needs { base.net.Online, std.tasks.Tasks } {
+    scope {
+        let serving = fork { serve(rig.server, replies, { _ => }) }
+        let result = work()
+        let seen = serving.join_ok()
+        (move result, seen)
+    }
+}
+
+/// An accepted answer holding this session.
+priv fn reply_with(session: str) -> (u16, str) { (200, "{\"requestStatus\":{\"statusCode\":1},\"session\":$session}") }
+
+/// An accepted answer holding these sessions.
+priv fn reply_listing(sessions: str) -> (u16, str) { (200, "{\"requestStatus\":{\"statusCode\":1},\"sessions\":$sessions}") }
+
+/// Whether the service has no active session.
+priv fn is_idle(s: CloudMatchService) -> bool { s.active().index("session").is_null() }
+
+/// `result` when the call worked, else null.
+priv fn value_or_null(result: Result<core_app.json.Value, core_gfn.gfn.ServiceError>) -> core_app.json.Value {
+    match result { .Ok(value) => value.clone(), .Err(_) => .Null }
+}

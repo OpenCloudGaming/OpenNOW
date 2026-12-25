@@ -11,14 +11,13 @@ arguments, error codes and texts except where listed here.
   admission, ..)` uses it up. A caller that gives up in between must call
   `CreateAdmission.release(move admission)`, or no other session can be allocated. A second create is still
   refused before any network call.
-- **`remote_sessions` needs `core_gfn.cloudmatch.Regions` and `std.tasks.Tasks`.** The program provides
-  `core_gfn.cloudmatch.Regions.Live` and `std.tasks.PoolTasks` once, where it provides `base.net` layers. It is a
-  service because Blood's worker threads cannot call a closure their caller was given.
+- **`remote_sessions` needs `std.tasks.Tasks`** besides `Online`: it asks the regions on worker threads, as
+  Rust does. Provide `std.tasks.PoolTasks`.
 - **`release`.** `CloudMatchService` holds connections, so it is released at the end of the program.
 - **`reconcile` takes `check: () -> Result<(), ServiceError>`**, as in Rust. It runs on the calling thread.
 - **`CloudMatchService.active(s)`** and the other results are owned `core_app.json.Value`s. Rust's
   `service.active()["session"]` is `service.active().index("session")`.
-- **`Online`** is the bundle of services the methods need besides `Tasks` and `Regions`.
+- **`Online`** is the bundle of services the methods need besides `Tasks`.
 - **A connection that fails during a redirect** names the requested address in its error text; reqwest names
   the redirect's target. Session requests do not follow redirects in the program.
 - **Recovery files** are all written with a sync to disk before they replace the old one. Rust does this

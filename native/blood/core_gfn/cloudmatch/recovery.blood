@@ -240,7 +240,7 @@ priv fn stop_verified(s: CloudMatchService, verified: Option<VerifiedCleanup>, r
     if seen.owner != owner_of(auth) || copy_of(record, "owner") != owner_json(seen.owner) || !seen.info.index("sessionId").is_str(session_id) || !valid_session_id(session_id) { fail unverified }
     let zone_base = trusted_cloudmatch_base(seen.info.index("streamingBaseUrl").str_or(""))?
     let headers = cloudmatch_headers(session_token(auth), device_id)?
-    match move (try get_session_near(s, seen.client, claim_lookup_base(.Some(seen.info), zone_base), zone_base, session_id, headers)) {
+    match move (try get_session_near(s, seen.client, claim_lookup_base(.Some(seen.info.clone()), zone_base), zone_base, session_id, headers)) {
         .Err(e) => {
             if e.code != "session_not_found" { fail e }
             complete_stop(s, session_id)?
