@@ -1,0 +1,64 @@
+name: blood-engine
+
+# Tests the engine and the library Qt links where nothing else does. Intel Macs run the engine's tests in blood-macos-13.yml.
+on:
+  push:
+    branches: [capy/blood-backend]
+    paths:
+      - ".github/workflows/blood-engine.yml"
+      - ".github/actions/setup-blood/**"
+      - "native/blood/engine/**"
+      - "native/blood/streamer_ffi/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Engine and library (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    concurrency:
+      group: blood-engine-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+    env:
+      BLOOD_CPU: generic
+      MACOSX_DEPLOYMENT_TARGET: "14.4"
+      SDL_AUDIODRIVER: dummy
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build the vendored Opus
+        if: runner.os == 'macOS'
+        run: native/blood/platform_macos/opus/build_opus.sh
+      - name: Test the engine and the library
+        shell: bash
+        working-directory: native/blood
+        run: |
+          blood pkg fetch
+          failed=0
+          blood test engine --slowest 5 || failed=1
+          blood test streamer_ffi --slowest 5 || failed=1
+          exit $failed
+      - name: Use the library from C, with and without faults in it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          work=$RUNNER_TEMP/ffi-host
+          if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
+          bash native/blood/streamer_ffi/host/run.sh "$work"

@@ -10,8 +10,14 @@ rust=${2:-}
 mkdir -p "$work"/{good,faulty,rust}
 export BLOOD_CPU=${BLOOD_CPU:-generic}
 
-build() { (cd "$1" && blood build streamer_ffi --release --emit cdylib -o "$2/libopennow_streamer_ffi.so"); }
-link() { cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" -L"$1" -lopennow_streamer_ffi -Wl,-rpath,"$1" -pthread -o "$1/host"; }
+case $(uname -s) in
+Darwin) library=libopennow_streamer_ffi.dylib compiler=(cc) options=(-L{} -lopennow_streamer_ffi -Wl,-rpath,{} -pthread) ;;
+Linux) library=libopennow_streamer_ffi.so compiler=(cc) options=(-L{} -lopennow_streamer_ffi -Wl,-rpath,{} -pthread) ;;
+*) library=opennow_streamer_ffi.dll compiler=(clang -D_CRT_SECURE_NO_WARNINGS) options=({}/opennow_streamer_ffi.lib) ;;
+esac
+
+build() { (cd "$1" && blood build streamer_ffi --release --emit cdylib -o "$2/$library"); }
+link() { "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" "${options[@]//\{\}/$1}" -o "$1/host"; }
 
 build "$blood_root" "$work/good"
 link "$work/good"
@@ -19,7 +25,7 @@ link "$work/good"
 cat "$work/good/output"
 
 if [[ -n $rust ]]; then
-    cp "$rust" "$work/rust/libopennow_streamer_ffi.so"
+    cp "$rust" "$work/rust/$library"
     link "$work/rust"
     echo "--- Rust"
     LD_LIBRARY_PATH=$(dirname "$rust") "$work/rust/host" run >"$work/rust/output"

@@ -2,14 +2,18 @@
  * against the Rust and the Blood library, and must print the same. Timings go to stderr. `host trap` needs the
  * library run.sh builds with deliberate faults in it. */
 #include "opennow_streamer_ffi.h"
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include "posix_on_windows.h"
+#else
+#include <pthread.h>
 #include <unistd.h>
+#endif
 
 #define ROOM 64
 struct shell {
@@ -260,7 +264,9 @@ static int traps(struct shell *s) {
 int main(int argc, char **argv) {
     static struct shell s = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
     setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_DFL);
+#endif
     if (argc > 2) printf("log file %d\n", opennow_streamer_set_log_file(argv[2]));
     if (argc > 1 && strcmp(argv[1], "trap") == 0) return traps(&s) != 0;
     OpenNowStreamer *h = make(&s);
