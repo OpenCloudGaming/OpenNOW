@@ -26,7 +26,8 @@ updater and helper programs. Each namespace `core_app.<name>` replaces `native/o
 - **Order.** Where Rust goes by the order in which the file system lists saved sessions, Blood goes by
   file name. It shows only in the order of the removed accounts, and in which of two damaged files an
   error names.
-- **System errors** have Linux's wording on Windows. The number in `(os error N)` can differ too.
+- **System errors** on Windows have Windows' wording only for the kinds in `failure.blood`; the rest read
+  as on Linux, number included.
 - **Host names** that break IDNA's right-to-left or joiner rules fail at the lookup instead of being refused.
 
 ## The program
