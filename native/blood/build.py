@@ -70,7 +70,7 @@ def main():
             sys.exit(f"build.py: no HARDWARE_ONLY switch in {switch}")
         switch.write_text(source)
 
-    env = {**os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch, "CPATH": str(work / "base/vendor/include")}
+    env = {**os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch}
     if SYSTEM == "Darwin":
         env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     bash = shutil.which("bash") or sys.exit("build.py: bash is needed")

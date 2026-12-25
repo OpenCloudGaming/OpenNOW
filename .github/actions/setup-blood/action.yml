@@ -49,8 +49,4 @@ runs:
 
     - name: Build OpenSSL
       shell: bash
-      run: |
-        native/blood/base/openssl/build.sh
-        include="$PWD/native/blood/base/vendor/include"
-        if command -v cygpath >/dev/null; then include=$(cygpath -w "$include"); fi
-        echo "CPATH=$include" >> "$GITHUB_ENV"
+      run: native/blood/base/openssl/build.sh

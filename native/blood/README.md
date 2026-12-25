@@ -12,8 +12,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 You also need Clang 16 or newer and OpenSSL 3. On Linux the system's `libssl-dev` is enough to work with.
-`base/openssl/build.sh` builds the static copy that ships, for any system, into `base/vendor`. Set `CPATH`
-to `base/vendor/include` to compile against it. CI does both through `.github/actions/setup-blood`.
+`base/openssl/build.sh` builds the static copy that ships, for any system, into `base/vendor`, which is
+linked when it is there. CI does that through `.github/actions/setup-blood`. C sources cannot rely on
+OpenSSL's headers: Blood ignores `CPATH`, and `include_dirs` reach only the package that names them.
 
 ## Work on a package
 

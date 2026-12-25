@@ -29,8 +29,6 @@ fi
 cd "$work/source"
 for patch in "${patches[@]}"; do patch -s -p1 --forward --fuzz=0 < "$patch"; done
 export PKG_CONFIG_PATH="$crate/bundled-headers/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-# CPATH may name OpenSSL's headers here, and FFmpeg uses none.
-unset CPATH
 ./configure --prefix="$work/install" --enable-shared --disable-static --enable-pic --enable-pthreads \
     --disable-debug --enable-stripping --disable-autodetect --disable-programs --disable-doc \
     --disable-avdevice --disable-avfilter --disable-avformat --disable-swresample \
