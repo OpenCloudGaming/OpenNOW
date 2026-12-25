@@ -212,7 +212,8 @@ test "WebRTC HEVC profile survives allocation poll and restart" {
         let rig = open_rig()?
         defer close_rig(move rig)
         let s = kept_service(rig, kept)
-        s.set_test_control_base("${rig.url}/") catch { _ => {} }
+        defer CloudMatchService.release(move s)
+        s.set_test_control_base("${rig.url}/")?
         let auth = test_auth("YES")
         let settings = json(r#"{"webrtcCompatibilityMode":"auto","codec":"h265","colorQuality":"10bit_420","resolution":"1920x1200","fps":60}"#)
         let replies = [
@@ -224,7 +225,6 @@ test "WebRTC HEVC profile survives allocation poll and restart" {
             assert code_of(try s.finish_create("hevc-seat", true)) == "ok"
             (created, value_or_null(try s.poll(json(r#"{"sessionId":"hevc-seat"}"#), auth, "device")))
         })
-        CloudMatchService.release(move s)
         assert seen.len() == 2
         let restored = kept_service(rig, kept)
         defer CloudMatchService.release(move restored)

@@ -269,3 +269,51 @@ test "active queue position never rises for the same session" {
         }
     }
 }
+
+test "known conflict enables retry without a cached seat" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let auth = test_auth("NVIDIA")
+        let elsewhere = trusted_cloudmatch_base("https://other.nvidiagrid.net")?
+        for known in [false, true] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let replies: Vec<(u16, str)> = [(200, r#"{"metaData":[]}"#), (503, "{}")]
+            if known {
+                replies.push(reply_listing(r#"[{"sessionId":"seat","status":5,"sessionControlInfo":{"ip":"seat.nvidiagrid.net"}}]"#))
+                assert capture_session_conflict(s, 409, json(r#"{"requestStatus":{"statusCode":11}}"#), elsewhere, auth).is_some()
+            }
+            let params = filled(r#"{"streamingBaseUrl":"@"}"#, [elsewhere.text])
+            let (result, seen) = exchange(rig, replies, { => try s.remote_sessions(params, json("{}"), auth, "device", .None) })
+            let paths = std.text.join(lines_of(seen), "|")
+            if known {
+                let found = value_or_null(result)
+                assert at(found, "/sessions/0/sessionId") == "\"seat\""
+                assert at(found, "/sessions/0/streamingBaseUrl") == "\"https://other.nvidiagrid.net\""
+                assert paths == "GET /v2/serverInfo HTTP/1.1|GET /v2/session HTTP/1.1|GET /v2/session HTTP/1.1"
+            } else {
+                assert code_of(result) == "session_discovery_failed"
+                assert paths == "GET /v2/serverInfo HTTP/1.1|GET /v2/session HTTP/1.1"
+            }
+        }
+    }
+}
+
+test "invalid or rejected regional answers are final" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        let url = std.url.parse("${rig.url}/")?
+        for body in [r#"{"requestStatus":{"statusCode":4}}"#, ACCEPTED, "<html>"] {
+            let reply = body.clone()
+            let (result, _) = exchange(rig, [(200, reply)], { => fetch_region_sessions(rig.client, url, [], server, DISCOVERY_TIMEOUT_NS) })
+            match result {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .Final
+            }
+        }
+    }
+}

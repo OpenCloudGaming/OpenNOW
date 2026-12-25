@@ -56,7 +56,7 @@ priv fn try_network_test_session(client: base.http.Client, server: std.url.Url, 
         base.http.Response.release(move response)
         fail too_large()
     }
-    let read = base.http.Response.bytes_within(move response, MAXIMUM_NETWORK_TEST_RESPONSE_BYTES) catch { e => fail network(context, e.message()) }
+    let read = base.http.Response.bytes_within(move response, MAXIMUM_NETWORK_TEST_RESPONSE_BYTES) catch { base.http.Error { .. } => fail network(context, "request or response body error") }
     let .Some(bytes) = read else { fail too_large() }
     let parsed = try core_app.json.parse(bytes)
     if !is_success(status) {

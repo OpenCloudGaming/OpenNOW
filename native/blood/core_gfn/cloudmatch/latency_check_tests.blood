@@ -199,3 +199,19 @@ test "a path without a confirmed datagram is reported unmeasured" {
         assert at(created, "/session/networkTestSessionId") == "null" && at(created, "/session/sessionId") == "\"B\""
     }
 }
+
+test "the network test profile matches the session profile" {
+    provide { Machine } {
+        let backend = r#"{"protocolVersion":8,"videoBackends":[{"backend":"@","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420"]}]}]}"#
+        let settings = json(r#"{"resolution":"1920x1080","fps":360,"codec":"h265"}"#)
+        for (decoder, entitled, expected) in [("vaapi", "360", "360"), ("software", "360", "240"), ("", "360", "240"), ("vaapi", "0", "240"), ("vaapi", "120", "120")] {
+            let capabilities = if decoder.is_empty() { "{}" } else { backend.replace("@", decoder) }
+            let params = filled(r#"{"runtimeCapabilities":@,"maxEntitledFps":@}"#, [capabilities, entitled])
+            let session = build_create_body("12345", params, settings, "device-id")
+            let profile = network_test_display_profile(settings, params)
+            assert profile.width == 1920 && profile.height == 1080
+            assert at(core_app.network_test.allocation_body("GFN-PC", profile), "/netTestRequestData/netTestProfile/framesPerSecond") == expected
+            assert at(session, "$MONITOR/framesPerSecond") == expected
+        }
+    }
+}

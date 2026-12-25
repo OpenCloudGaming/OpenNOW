@@ -25,9 +25,17 @@ arguments, error codes and texts except where listed here.
 
 ## Tests
 
-`testdata/parity.jsonl` holds what the Rust functions answered for generated input, malformed input
-included. `parity_tests.blood` compares every line byte for byte. `CLOUDMATCH_PARITY` names another file
-in the same format, for a larger run.
+Every Rust test has a Blood test of the same name; the four `manual_*` codec tests are one table here.
+
+Two more tests replay what the Rust code did:
+
+- `testdata/parity.jsonl`: the answers of 24 functions that need no server, for generated and malformed
+  input. `CLOUDMATCH_PARITY` names another file, for a larger run.
+- `testdata/exchanges.jsonl`: whole calls against a scripted server. Each step compares the result or
+  error text, the request bytes, the three recovery files, the active session, whether another create is
+  allowed, and the pending cleanup. `CLOUDMATCH_EXCHANGES` names another file.
+
+Two values are masked because they change: the random `SubSessionId` and `clientTimezoneOffset`.
 
 `support_tests.blood` has what other packages' tests used from Rust's `cfg(test)` methods:
 `set_test_control_base`, `seed_owned_session` and `seed_discovered_sessions`.

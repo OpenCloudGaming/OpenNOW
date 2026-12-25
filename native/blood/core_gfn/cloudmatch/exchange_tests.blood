@@ -1,0 +1,180 @@
+/// Whole calls against a scripted server, compared with what Rust did.
+namespace core_gfn.cloudmatch
+
+const RECORD_FILES: [str; 3] = [CLEANUP_FILE, UNRESOLVED_FILE, WEBRTC_FILE]
+
+/// What the server answers during one step, and what it was asked.
+priv struct Desk {
+    replies: core_app.json.Value
+    asked: Map<str, u64>
+    seen: Vec<core_app.json.Value>
+}
+
+priv fn request_kind(request: str) -> str {
+    if request.starts_with("GET /v2/serverInfo") { return "info" }
+    if request.starts_with("GET /v2/session ") { return "list" }
+    if request.starts_with("GET ") { return "get" }
+    if request.starts_with("POST /v2/nettest") { return "net" }
+    if request.starts_with("POST ") { return "post" }
+    if request.starts_with("PUT ") { "put" } else { "delete" }
+}
+
+/// The next scripted answer for this kind of request; the last one repeats.
+priv fn scripted_response(desk: Mutex<Desk>, request: str) -> str {
+    let kind = request_kind(request)
+    let reply = desk.with { mut d =>
+        d.seen.push(core_app.json.string(scrub_request(request)))
+        let before = (try d.asked.get(kind)).ok() ?? 0
+        d.asked.insert(kind.clone(), before + 1)
+        let queue = d.replies.index(kind)
+        if queue.len() == 0 { json(r#"[500,"{}",""]"#) } else { queue.index_at(std.num.min(before, queue.len() - 1)).to_value() }
+    }
+    let mode = reply.index_at(2).str_or("")
+    if mode == "drop" { return "" }
+    let body = reply.index_at(1).str_or("")
+    let size = body.len() + (if mode == "cut" { 5u64 } else { 0 })
+    "HTTP/1.1 ${reply.index_at(0).as_u64() ?? 0} Fixture\r\nconnection: close\r\ncontent-length: $size\r\n\r\n$body"
+}
+
+priv fn scrub_request(request: str) -> str {
+    let body = base.fixture.body_of(request)
+    match try core_app.json.parse_str(body) {
+        .Ok(value) => "${request[..request.len() - body.len()]}${scrub(value.clone())}"
+        .Err(_) => request.clone()
+    }
+}
+
+priv fn done_or_error(result: Result<(), core_gfn.gfn.ServiceError>) -> str { match result { .Ok(_) => "\"done\"", .Err(e) => failure_text(e) } }
+
+priv fn run_step(s: CloudMatchService, step: core_app.json.Value, auth: core_gfn.gfn.AuthSession, client: base.http.Client, url: str) -> str needs { Online, std.tasks.Tasks } {
+    let params = step.index("params").to_value()
+    let settings = step.index("settings").to_value()
+    let device = step.index("device").str_or("")
+    let id = step.index("id").str_or("")
+    match step.index("op").str_or("") {
+        "create" => json_or_error(try create_step(s, params, settings, auth, device, client, url))
+        "admitted" => json_or_error(try admitted_step(s, params, settings, auth, device))
+        "base" => resolved_bases(client, url, auth, device)
+        "net" => json_or_error(try network_test_step(client, url, device, params, settings))
+        "finish" => done_or_error(try s.finish_create(id, step.index("accepted").is_true()))
+        "poll" => json_or_error(try s.poll(params, auth, device))
+        "claim" => json_or_error(try s.claim(params, settings, auth, device))
+        "reconcile" => json_or_error(try s.reconcile(params, settings, auth, device, { => .Ok(()) }))
+        "stop" => json_or_error(try s.stop(params, settings, auth, device))
+        "ad" => json_or_error(try s.report_ad(params, auth, device))
+        "remote" => json_or_error(try s.remote_sessions(params, settings, auth, device, text_of(step.index("id"))))
+        "ack" => done_or_error(try s.acknowledge_native_session_end(id))
+        _ => "\"done\""
+    }
+}
+
+priv fn create_step(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device: str, client: base.http.Client, url: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let server = std.url.parse("$url/") catch { _ => fail invalid(url) }
+    create_at(move s.admit_create()?, params, settings, auth, device, { => .Ok((client.share(), server.clone())) })?
+}
+
+priv fn admitted_step(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    CreateAdmission.create(move s.admit_create()?, params, settings, auth, device)?
+}
+
+priv fn network_test_step(client: base.http.Client, url: str, device: str, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let server = std.url.parse("$url/") catch { _ => fail invalid(url) }
+    try_network_test_session(client, server, "token", device, params, settings)?
+}
+
+/// The endpoint a create would use, skipping single zones and not.
+priv fn resolved_bases(client: base.http.Client, url: str, auth: core_gfn.gfn.AuthSession, device: str) -> str needs { base.net.Online } {
+    let .Ok(server) = try std.url.parse("$url/") else { return "bad base" }
+    let found: Vec<core_app.json.Value> = []
+    for skips_zones in [true, false] {
+        found.push(core_app.json.string(match try resolve_create_base(client, server, session_token(auth), device, skips_zones) { .Ok(base) => base.text.clone(), .Err(e) => failure_text(e) }))
+    }
+    core_app.json.array(move found).to_text()
+}
+
+/// The step's result, the requests it sent, the recovery files, and what the service says afterwards.
+priv fn outcome_text(s: CloudMatchService, dir: str, result: str, requests: Vec<core_app.json.Value>, auth: core_gfn.gfn.AuthSession) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Stdio, core_app.requests.Current } {
+    let files: Vec<core_app.json.Value> = []
+    for name in RECORD_FILES { files.push(core_app.json.opt_string((try std.sys.Fs.read_text(std.path.join(dir, name))).ok())) }
+    let admitted = match move (try s.admit_create()) {
+        .Ok(held) => { CreateAdmission.release(move held); "ok" }
+        .Err(e) => failure_text(e)
+    }
+    let pending = match pending_cleanup(s, auth) { .Some(record) => record.to_text(), .None => "none" }
+    core_app.json.array([
+        core_app.json.string(result), core_app.json.array(requests.clone()), core_app.json.array(move files)
+        core_app.json.string(s.active().to_text()), core_app.json.string(admitted), core_app.json.string(pending)
+    ]).to_text()
+}
+
+/// How many requests Rust sent over the whole case.
+priv fn requests_expected(case: core_app.json.Value) -> u64 {
+    let total: u64 = 0
+    for text in items_of(case, "r") { total += json(text.str_or("[]")).index_at(1).len() }
+    total
+}
+
+/// Plays one recorded case: a line for each step that went differently.
+priv fn play(case: core_app.json.Value) -> Vec<str> needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, core_app.requests.Current } fails { base.http.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let folder = dir.path().clone()
+    let kept = records_path(dir)
+    for name in RECORD_FILES {
+        if text_of(case.index("files").index(name)) is .Some(text) { std.sys.write_text(std.path.join(folder, name), text)? }
+    }
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let host = "127.0.0.1:${rig.server.port}"
+    let desk = Mutex.new(Desk { replies: .Null, asked: Map.new<str, u64>(), seen: [] })
+    defer { let _ = Mutex.into_inner(move desk) }
+    let expected = requests_expected(case)
+    let s = kept_service(rig, kept)
+    defer CloudMatchService.release(move s)
+    s.set_test_control_base("${rig.url}/")?
+    let wrong: Vec<str> = []
+    scope {
+        let serving = fork { rig.server.answer(expected) { request => scripted_response(desk, request) } }
+        let steps = items_of(case, "steps")
+        for i in 0..steps.len() {
+            let step = steps[i].clone()
+            let auth = core_gfn.gfn.AuthSession.from_value(step.index("auth").to_value()) ?? test_auth("UNREADABLE")
+            desk.with { mut d => { d.replies = step.index("replies").to_value(); d.asked.clear(); d.seen.clear() } }
+            if step.index("op").is_str("restart") {
+                let next = kept_service(rig, kept)
+                next.test_control_base = s.test_control_base.clone()
+                CloudMatchService.release(move std.mem.replace(mut s, move next))
+            }
+            let result = run_step(s, step, auth, rig.client, rig.url)
+            let requests = desk.with { mut d => d.seen.clone() }
+            let got = outcome_text(s, folder, result, requests, auth).replace(host, "HOST")
+            let want = case.index("r").index_at(i).str_or("")
+            if got != want {
+                wrong.push("step $i ${step.to_text()}\n  rust  $want\n  blood $got")
+                break
+            }
+        }
+        let _ = serving.join_ok()
+    }
+    wrong
+}
+
+/// Each line holds stored files, the steps with the server's answers, and what Rust did at each one.
+/// `CLOUDMATCH_EXCHANGES` names another file, for a larger run.
+test "scripted exchanges match the Rust service's" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let path = provide { std.sys.Host } { std.sys.Env.var("CLOUDMATCH_EXCHANGES") ?? "core_gfn/cloudmatch/testdata/exchanges.jsonl" }
+        let (seen, bad) = (0u64, 0u64)
+        for line in std.sys.Fs.read_text(path)?.split("\n") {
+            if line.is_empty() { continue }
+            seen += 1
+            let wrong = play(core_app.json.parse_str(line)?)?
+            if wrong.len() > 0 {
+                bad += 1
+                if bad <= 25 { std.sys.Stdio.eprintln("line $seen ${wrong[0]}") }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen exchanges, $bad differ")
+        assert seen > 0 && bad == 0
+    }
+}
