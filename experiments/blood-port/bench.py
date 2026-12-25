@@ -28,6 +28,11 @@ RUST = {
     "Rust, same shape": ("target-same", {}, SAME),
     "Rust, same shape, x86-64-v3": ("target-v3-same", V3, SAME),
 }
+# label -> (output directory, extra environment). Blood targets x86-64-v3 unless told otherwise.
+BLOOD = {
+    "Blood": ("generic", {"BLOOD_CPU": "generic"}),
+    "Blood, x86-64-v3": ("v3", {}),
+}
 INPUTS = {
     "nvst": ["h265-clean.trace", "h265-loss2.trace", "av1-clean.trace"],
     "catalog": ["catalog-100.json", "catalog-900.json"],
@@ -43,15 +48,16 @@ def binaries(slice_name):
     rust = {label: HERE / "rust" / spec[0] / "release" / slice_name for label, spec in RUST.items()}
     if slice_name == "catalog":
         rust = {label: path for label, path in rust.items() if "same" not in label}
-    return rust | {"Blood": HERE / "bin" / slice_name}
+    return rust | {label: HERE / "bin" / directory / slice_name for label, (directory, _) in BLOOD.items()}
 
 
 def build():
     for target, env, extra in RUST.values():
         run(["cargo", "build", "--release", "--locked", "--quiet", "--target-dir", target, *extra], HERE / "rust", env)
-    (HERE / "bin").mkdir(exist_ok=True)
-    for name in INPUTS:
-        run(["blood", "build", f"{name}.cli.main", "-o", f"../bin/{name}"], HERE / "blood", stdout=subprocess.DEVNULL)
+    for directory, env in BLOOD.values():
+        (HERE / "bin" / directory).mkdir(parents=True, exist_ok=True)
+        for name in INPUTS:
+            run(["blood", "build", f"{name}.cli.main", "-o", f"../bin/{directory}/{name}"], HERE / "blood", env, stdout=subprocess.DEVNULL)
     run([HERE / "rust/target/release/generate", HERE / "data"], stdout=subprocess.DEVNULL)
 
 
@@ -89,7 +95,7 @@ def timings(rounds, samples, core):
             shipped = statistics.median(sum(rows["Rust"], []))
             size = (HERE / "data" / data).stat().st_size / 1e6
             out.append(f"\n**{data}** ({size:.1f} MB)\n")
-            out.append("| Build | median ms | min ms | median ms of each round | MB/s | time vs Rust |")
+            out.append("| Build | median ms | min ms | median ms of each round | MB/s | time vs Rust as shipped |")
             out.append("|---|---|---|---|---|---|")
             for label, groups in rows.items():
                 every = sum(groups, [])
@@ -109,8 +115,9 @@ def footprint():
             rss = int(run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True).stderr.split()[-1]) / 1024
             scratch = tempfile.mkdtemp()
             start = time.monotonic()
-            if label == "Blood":
-                run(["blood", "build", f"{slice_name}.cli.main", "-o", f"{scratch}/out"], HERE / "blood", {"BLOOD_CACHE_DIR": f"{scratch}/cache"}, stdout=subprocess.DEVNULL)
+            if label in BLOOD:
+                env = BLOOD[label][1] | {"BLOOD_CACHE_DIR": f"{scratch}/cache"}
+                run(["blood", "build", f"{slice_name}.cli.main", "-o", f"{scratch}/out"], HERE / "blood", env, stdout=subprocess.DEVNULL)
             else:
                 _, env, extra = RUST[label]
                 run(["cargo", "build", "--release", "--locked", "--quiet", "--bin", slice_name, "--target-dir", scratch, *extra], HERE / "rust", env)
