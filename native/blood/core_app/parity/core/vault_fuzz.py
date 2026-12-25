@@ -158,8 +158,10 @@ def comparable(step, answer, created):
     if step["op"] == "device" and created != "a" * 64 and answer == f'ok "{created}" []':
         return "ok, the new random id in device-identity.json"
     # With two damaged files, the message names whichever the file system lists first; Blood sorts them.
-    if step["op"] == "remove_all" and answer.startswith("err ") and "; " not in answer.replace("recovered; secure", ""):
-        return "err " + answer[answer.rindex(" [") :]
+    if step["op"] == "remove_all" and answer.startswith("err "):
+        message, warnings = answer[:answer.index(" [")], answer[answer.index(" [") :]
+        if "; " not in message.replace("recovered; secure", ""):
+            return "err" + warnings
     return without_byte(answer)
 
 
