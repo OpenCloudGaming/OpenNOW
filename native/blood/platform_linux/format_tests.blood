@@ -1,0 +1,139 @@
+namespace platform_linux
+
+priv fn close_to(a: [f32; 2], b: [f32; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+test "chroma offsets preserve vertical siting and coded extent" {
+    let wide: f32 = 0.5 / 1920.0
+    let coded: f32 = 0.5 / 1088.0
+    let visible: f32 = 0.5 / 1080.0
+    for pixel_format in [PixelFormat.Nv12, .I420, .P010, .Nv24, .P410] {
+        for location in [ChromaLocation.Left, .Center, .TopLeft] {
+            let format = StreamFormat.video_default(1920, 1080)?
+            format.pixel_format = pixel_format
+            format.chroma_location = location
+            let expected: [f32; 2] = match location {
+                .Left => [wide, 0.0],
+                .Center => [0.0, 0.0],
+                .TopLeft => [wide, coded],
+            }
+            assert close_to(format.chroma_offset(.Some(1088)), if pixel_format.is_444() { [0.0, 0.0] } else { expected })
+            if !pixel_format.is_444() && location == .TopLeft {
+                assert close_to(format.chroma_offset(.None), [wide, visible])
+            }
+        }
+    }
+}
+
+test "SDR defaults remain BT.709 when resolution changes" {
+    for size in [(1920u32, 1080u32), (1280, 720), (960, 540), (640, 480)] {
+        for format in [StreamFormat.video_default(size.0, size.1)?, StreamFormat.h264_default(size.0, size.1)?] {
+            assert format.color_matrix == .Bt709
+            assert format.color_primaries == .Bt709
+            assert format.color_range == .Limited
+            assert format.color_transfer == .Sdr
+        }
+    }
+}
+
+priv fn plane(offset: u64, pitch: u64) -> DmaBufPlane { DmaBufPlane { object_index: 0, offset, pitch } }
+
+test "coded height is the gap between the planes, not the chroma offset" {
+    assert nv12_coded_height(plane(0, 1920), plane(1920 * 1088, 1920), 1080) == 1088
+    assert nv12_coded_height(plane(1920, 1920), plane(1920 + 1920 * 1088, 1920), 1080) == 1088
+}
+
+test "coded height falls back to the visible height for unusable layouts" {
+    assert nv12_coded_height(plane(0, 1920), plane(1920 * 1080, 1920), 1080) == 1080
+    assert nv12_coded_height(plane(0, 1920), plane(1920 * 1088 + 7, 1920), 1080) == 1080
+    assert nv12_coded_height(plane(0, 1920), plane(1920 * 1000, 1920), 1080) == 1080
+    assert nv12_coded_height(plane(1920 * 1088, 1920), plane(0, 1920), 1080) == 1080
+    assert nv12_coded_height(plane(0, 1920), plane(0, 1920), 1080) == 1080
+    assert nv12_coded_height(plane(0, 0), plane(1920 * 1088, 0), 1080) == 1080
+    let chroma = plane(1920 * 1088, 1920)
+    chroma.object_index = 1
+    assert nv12_coded_height(plane(0, 1920), chroma, 1080) == 1080
+}
+
+/// The failure text of a CPU frame's `validate`, or "" when it is valid.
+priv fn cpu_frame_error(format: StreamFormat, planes: [(u64, u64, u64)]) -> str needs { Host } {
+    let frame = DecodedVideoFrame {
+        format
+        planes: [FramePlane { data: Vec.filled<u8>(p.0, 0), stride: p.1, rows: p.2 } for p in planes]
+        dmabuf: .None
+        vulkan: .None
+        timestamp_us: 1
+    }
+    let checked = try frame.validate()
+    frame.release()
+    match checked { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "full resolution chroma accepts odd dimensions but requires GPU storage" {
+    provide { std.Unsafe } { provide { Host } {
+        for pixel_format in [PixelFormat.Nv24, .P410] {
+            let format = StreamFormat.video_default(4, 4)?
+            format.width = 3
+            format.height = 5
+            format.pixel_format = pixel_format
+            format.validate()?
+            for transfer in [ColorTransfer.Pq, .Hlg] {
+                format.color_transfer = transfer
+                assert (try format.validate()) is .Ok(_) == pixel_format.is_ten_bit()
+            }
+            format.color_transfer = .Sdr
+            assert cpu_frame_error(format, []) == "invalid media format: embedded 4:4:4 requires GPU-backed decode output"
+        }
+    } }
+}
+
+test "HDR rejects eight bit decode downgrades" {
+    let format = StreamFormat.video_default(1920, 1080)?
+    format.color_primaries = .Bt2020
+    for transfer in [ColorTransfer.Pq, .Hlg] {
+        format.color_transfer = transfer
+        for pixel_format in [PixelFormat.Nv12, .I420, .Bgra8, .Rgba8] {
+            format.pixel_format = pixel_format
+            assert (try format.validate()) is .Err(_)
+        }
+        format.pixel_format = .P010
+        format.validate()?
+    }
+}
+
+test "CPU planes are checked against the picture" {
+    provide { std.Unsafe } { provide { Host } {
+        let nv12 = StreamFormat.h264_default(4, 4)?
+        assert cpu_frame_error(nv12, [(32, 8, 4), (16, 8, 2)]) == ""
+        assert cpu_frame_error(nv12, [(15, 4, 4), (8, 4, 2)]) == "invalid media format: plane has 15 bytes but requires 16"
+        assert cpu_frame_error(nv12, [(16, 4, 4)]) == "invalid media format: NV12/P010 frames require two planes"
+        assert (try StreamFormat.h264_default(1919, 1080)) is .Err(_)
+
+        let p010 = nv12
+        p010.pixel_format = .P010
+        assert cpu_frame_error(p010, [(32, 8, 4), (16, 8, 2)]) == ""
+        assert cpu_frame_error(p010, [(32, 8, 4), (16, 4, 2)]) == "invalid media format: plane stride 4 is less than the required 8"
+        p010.width = 3
+        assert cpu_frame_error(p010, [(32, 8, 4), (16, 8, 2)]) == "invalid media format: 4:2:0 video dimensions must be even"
+
+        let i420 = nv12
+        i420.pixel_format = .I420
+        assert cpu_frame_error(i420, [(16, 4, 4), (4, 2, 2), (2, 2, 1)]) == "invalid media format: I420 plane height is too small"
+    } }
+}
+
+test "a GPU frame needs real handles and describes itself" {
+    provide { std.Unsafe } { provide { Host } {
+        let image = VulkanImage { image: 4, format: 1, width: 4, height: 4, layout: 1, access: 0, semaphore: 5, semaphore_value: 1, queue_family: 0 }
+        let frame = DecodedVideoFrame {
+            format: StreamFormat.video_default(4, 4)?
+            planes: []
+            dmabuf: .None
+            vulkan: .Some(VulkanVideoFrame { instance: 1, physical_device: 2, device: 3, queue_families: [0], image_usage: 0, image_flags: 0, images: [image], queue_lock: QueueLock {}, owner: FrameOwner.none() })
+            timestamp_us: 9
+        }
+        let valid = (try frame.validate()) is .Ok(_)
+        let gpu = frame.is_gpu_only() && frame.is_vulkan()
+        frame.release()
+        assert valid && gpu
+    } }
+}

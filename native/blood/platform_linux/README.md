@@ -1,0 +1,37 @@
+# platform_linux
+
+The Linux media backend: decode, audio, frame production and presentation. It replaces
+`opennow-streamer-platform-linux` and the H.264-over-VA-API part of cros-codecs. `platform` calls the
+signatures in [`platform/contract/linux.md`](../platform/contract/linux.md); every other public item
+keeps its Rust name, arguments and error cases.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `error`, `format`, `queue`, `timing`, `owner`, `host` | Types and services every part shares |
+| `sys/` | C calls, C memory helpers, runtime library loading |
+| `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
+| `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
+
+## Conventions
+
+- A function that touches the system says `needs { Host }`, or the narrower services it uses. Only a
+  root opens `provide { std.Unsafe } { provide { Host } { .. } }`. Nothing else may need `std.Unsafe`,
+  because Blood does not let a thread capture it.
+- C memory is read and written with the generated `T.load(address)`, `x.store(address)` and
+  `x.put(mut scratch)`, and `sys.load_u32` and friends. Rerun `tools/memgen.py` after adding an
+  `@repr(C)` struct. Every field needs a default.
+- Vulkan, VA-API, ALSA, PipeWire, Opus, CUDA and FFmpeg are opened with `dlopen` and called through
+  `@indirect` extern services, which belong in `Host`.
+- Anything C must free is a `linear struct` with a `release`. A decoded frame holds its native memory
+  through `FrameOwner`.
+- Queue calls that can discard an item take a `drop` function for it.
+
+## Differences from the Rust crate
+
+- `cfg` features do not exist: every backend is always built, and a missing library is reported at
+  runtime as `Unavailable`.
+- `BoundedQueue` and `FrameOwner` handles are shared with `share()` and given up with `release()`,
+  where Rust cloned and dropped an `Arc`.
+- `DmaBufFrame.retain_owner` and `VulkanVideoFrame.retain_owner` are the public `owner` field.

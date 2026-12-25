@@ -1,0 +1,234 @@
+/// The bounded queues between the session's callers, its workers and Qt.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum QueuePush { Added, DroppedOldest, Full, Closed }
+
+pub enum QueuePop<T> { Item(T), TimedOut, Closed }
+
+/// A ring of `slots.len()` places. `T` may be linear, so every slot is taken, never copied.
+priv struct QueueState<T> {
+    slots: Vec<Option<T>>
+    head: u64
+    len: u64
+    closed: bool
+}
+
+priv fn QueueState.take_at<T: ?Discard + std.Portable + std.Storable>(mut s: QueueState<T>, index: u64) -> Option<T> {
+    let at = (s.head + index) % s.slots.len_linear()
+    std.mem.take(mut s.slots[at])
+}
+
+priv fn QueueState.pop_front<T: ?Discard + std.Portable + std.Storable>(mut s: QueueState<T>) -> Option<T> {
+    if s.len == 0 { return .None }
+    let item = s.take_at(0)
+    s.head = (s.head + 1) % s.slots.len_linear()
+    s.len -= 1
+    move item
+}
+
+priv fn QueueState.push_back<T: ?Discard + std.Portable + std.Storable>(mut s: QueueState<T>, move item: Option<T>) {
+    let places = s.slots.len_linear()
+    let at = (s.head + s.len) % places
+    let previous = std.mem.replace(mut s.slots[at], move item)
+    if move previous is .Some(kept) { s.slots.push_linear(.Some(move kept)) }
+    // Only a push into a full ring finds an item in the slot, and every caller makes room first.
+    assert s.slots.len_linear() == places
+    s.len += 1
+}
+
+/// Drops every item `matches` accepts, keeps the rest in order, and returns how many went.
+priv fn QueueState.remove<T: ?Discard + std.Portable + std.Storable>(mut s: QueueState<T>, matches: T -> bool, drop: (move T) -> ()) -> u64 {
+    let before = s.len
+    for _ in 0..before {
+        if s.pop_front() is .Some(item) {
+            if matches(item) { drop(move item) } else { s.push_back(.Some(move item)) }
+        }
+    }
+    before - s.len
+}
+
+/// A handle to a bounded queue. Any thread may push; items it evicts go to the `drop` each call
+/// takes. `bell` holds a permit after a change a waiting consumer cares about.
+pub linear struct BoundedQueue<T> {
+    priv state: Shared<Mutex<QueueState<T>>>
+    priv bell: Shared<std.sync.Semaphore>
+    priv output: Option<std.sync.Sink<()>>
+}
+
+pub fn BoundedQueue.new<T: ?Discard + std.Portable + std.Storable>(capacity: u64) -> BoundedQueue<T> requires capacity > 0 {
+    BoundedQueue.with_output_notification<T>(capacity, .None)
+}
+
+/// `output` gets one message when the queue stops being empty, and one when it closes.
+pub fn BoundedQueue.with_output_notification<T: ?Discard + std.Portable + std.Storable>(capacity: u64, move output: Option<std.sync.Sink<()>>) -> BoundedQueue<T> requires capacity > 0 {
+    let slots = Vec.new_linear<Option<T>>()
+    for _ in 0..capacity { slots.push_linear(.None) }
+    BoundedQueue<T> {
+        state: Shared.new_mutex(QueueState<T> { slots: move slots, head: 0, len: 0, closed: false })
+        bell: Shared.new(std.sync.Semaphore.new(0))
+        output: move output
+    }
+}
+
+pub fn BoundedQueue.share<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) -> BoundedQueue<T> {
+    let output: Option<std.sync.Sink<()>> = if q.output is .Some(sink) { .Some(sink.share()) } else { .None }
+    BoundedQueue<T> { state: q.state.share(), bell: q.bell.share(), output: move output }
+}
+
+/// Gives up this handle. The last one drops what is still queued.
+pub fn BoundedQueue.release<T: ?Discard + std.Portable + std.Storable>(move q: BoundedQueue<T>, drop: (move T) -> ()) {
+    let BoundedQueue { state, bell, output } = move q
+    Shared.release_mutex_with(move state) { move s =>
+        let QueueState { slots, .. } = move s
+        Vec.drain_with(move slots) { move slot => if move slot is .Some(item) { drop(move item) } }
+    }
+    bell.release()
+    if move output is .Some(sink) { sink.release() }
+}
+
+pub fn BoundedQueue.notify_output<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) {
+    if q.output is .Some(sink) { let _ = sink.try_send(()) }
+}
+
+priv fn BoundedQueue.ring<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) {
+    q.bell.with { bell => if bell.available_permits() == 0 { bell.release(1) } }
+}
+
+priv fn BoundedQueue.pushed<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, len: u64) {
+    q.ring()
+    if len == 1 { q.notify_output() }
+}
+
+/// What a push may drop to fit.
+@derive(Copy, Eq)
+priv enum Evict { Nothing, OldestWhenFull, Matching }
+
+priv fn QueueState.make_room<T: ?Discard + std.Portable + std.Storable>(mut s: QueueState<T>, evict: Evict, matches: T -> bool, drop: (move T) -> ()) -> QueuePush {
+    if s.closed { return .Closed }
+    let capacity = s.slots.len_linear()
+    let removed = match evict {
+        .Nothing => 0u64,
+        .Matching => s.remove(matches, drop),
+        .OldestWhenFull => {
+            let full = s.len == capacity
+            if full { if s.pop_front() is .Some(oldest) { drop(move oldest) } }
+            if full { 1u64 } else { 0u64 }
+        },
+    }
+    if s.len == capacity { .Full } else if removed == 0 { .Added } else { .DroppedOldest }
+}
+
+priv fn BoundedQueue.insert<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, move item: T, evict: Evict, matches: T -> bool, drop: (move T) -> ()) -> QueuePush {
+    let incoming: Option<T> = .Some(move item)
+    let (outcome, len) = q.state.with_mutex { mut s =>
+        let outcome = s.make_room(evict, matches, drop)
+        if outcome is .Added | .DroppedOldest { s.push_back(std.mem.take(mut incoming)) }
+        (outcome, s.len)
+    }
+    match move incoming {
+        .Some(refused) => drop(move refused),
+        .None => q.pushed(len),
+    }
+    outcome
+}
+
+/// Adds `item`, dropping the oldest one when full.
+pub fn BoundedQueue.push_latest<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, move item: T, drop: (move T) -> ()) -> QueuePush {
+    q.insert(move item, .OldestWhenFull, { _ => false }, drop)
+}
+
+/// Adds `item`, or refuses it when full.
+pub fn BoundedQueue.push<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, move item: T, drop: (move T) -> ()) -> QueuePush {
+    q.insert(move item, .Nothing, { _ => false }, drop)
+}
+
+/// Drops everything queued and adds `item`.
+pub fn BoundedQueue.replace<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, move item: T, drop: (move T) -> ()) -> QueuePush {
+    q.insert(move item, .Matching, { _ => true }, drop)
+}
+
+/// Drops the queued items `matches` accepts and adds `item`, or refuses it when still full.
+pub fn BoundedQueue.replace_where<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, move item: T, matches: T -> bool, drop: (move T) -> ()) -> QueuePush {
+    q.insert(move item, .Matching, matches, drop)
+}
+
+/// Drops the queued items `matches` accepts and returns how many went.
+pub fn BoundedQueue.remove_where<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, matches: T -> bool, drop: (move T) -> ()) -> u64 {
+    q.state.with_mutex { mut s => s.remove(matches, drop) }
+}
+
+pub fn BoundedQueue.try_pop<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) -> Option<T> {
+    q.state.with_mutex { mut s => s.pop_front() }
+}
+
+/// The newest item and how many older ones were dropped for it.
+pub fn BoundedQueue.try_pop_latest<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, drop: (move T) -> ()) -> Option<(T, u64)> {
+    q.state.with_mutex { mut s =>
+        if s.len == 0 { return Option<(T, u64)>.None }
+        let skipped = s.len - 1
+        for _ in 0..skipped { if s.pop_front() is .Some(stale) { drop(move stale) } }
+        match s.pop_front() {
+            .Some(latest) => .Some((move latest, skipped)),
+            .None => .None,
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` for an item.
+pub fn BoundedQueue.wait_pop<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, timeout_ns: u64) -> QueuePop<T> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        let (item, closed) = q.state.with_mutex { mut s => (s.pop_front(), s.closed) }
+        if move item is .Some(found) { return .Item(move found) }
+        if closed {
+            q.ring()
+            return .Closed
+        }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= timeout_ns { return .TimedOut }
+        let _ = q.bell.with { bell => bell.acquire_timeout(1, std.time.nanos(timeout_ns - elapsed)) }
+    }
+}
+
+pub fn BoundedQueue.pop_timeout<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, timeout_ns: u64) -> Option<T> needs { std.sys.Clock } {
+    match q.wait_pop(timeout_ns) {
+        .Item(item) => .Some(move item),
+        .TimedOut | .Closed => .None,
+    }
+}
+
+pub fn BoundedQueue.clear<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, drop: (move T) -> ()) {
+    let _ = q.remove_where({ _ => true }, drop)
+}
+
+pub fn BoundedQueue.is_closed<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) -> bool {
+    q.state.with_mutex { mut s => s.closed }
+}
+
+/// Waits up to `timeout_ns` for `close`, ignoring items, and says whether it came.
+pub fn BoundedQueue.wait_for_close<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let closed = loop {
+        if q.is_closed() { break true }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= timeout_ns { break false }
+        let _ = q.bell.with { bell => bell.acquire_timeout(1, std.time.nanos(timeout_ns - elapsed)) }
+    }
+    q.ring()
+    closed
+}
+
+/// Drops what is queued, refuses later pushes and wakes the consumer.
+pub fn BoundedQueue.close<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>, drop: (move T) -> ()) {
+    q.state.with_mutex { mut s =>
+        s.closed = true
+        let _ = s.remove({ _ => true }, drop)
+    }
+    q.ring()
+    q.notify_output()
+}
+
+pub fn BoundedQueue.len<T: ?Discard + std.Portable + std.Storable>(q: BoundedQueue<T>) -> u64 {
+    q.state.with_mutex { mut s => s.len }
+}
