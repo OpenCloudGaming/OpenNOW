@@ -10,6 +10,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clo
         match args[0] {
             "dtls" => webrtc.parity.dtls.run(args[1..].to_vec()),
             "rtp" => webrtc.parity.rtp.run(args[1..].to_vec()),
+            "sdp" => webrtc.parity.sdp.run(),
             _ => usage(),
         }
     }
