@@ -1,0 +1,359 @@
+/// Matching catalog titles against NVIDIA's DLSS games list, from `gfn/dlss_support.rs`.
+///
+/// The GeForce NOW catalog has no per-game DLSS key. NVIDIA's RTX games page loads its table from a
+/// public JSON list, so the core matches catalog titles against that list. The list only decorates
+/// catalog responses: when it is missing, oversized or invalid, no game carries a `dlss` key and a
+/// later catalog request tries again.
+namespace core_gfn.gfn.dlss_support
+
+const SOURCE: str = "nvidia-rtx-games-list"
+const MAX_LIST_BYTES: u64 = 4194304
+const MAX_ROWS: u64 = 5000
+const MAX_NAME_BYTES: u64 = 512
+const MAX_CELL_BYTES: u64 = 64
+const MAX_ANNOTATION_DEPTH: u64 = 10
+
+/// The list's column of each `Row` cell.
+const COLUMNS: [str; 5] = [
+    "dlss super resolution"
+    "dlss frame generation"
+    "dlss multi frame generation"
+    "dlss ray reconstruction"
+    "dlaa"
+]
+
+/// Trailing title words that name an edition of the same game. "Remastered" is absent on purpose:
+/// remasters are listed separately and differ in support.
+const EDITION_SUFFIXES: [str; 11] = [
+    "game of year"
+    "goty"
+    "definitive"
+    "enhanced"
+    "complete"
+    "deluxe"
+    "standard"
+    "ultimate"
+    "directors cut"
+    "director s cut"
+    "anniversary"
+]
+
+/// A game of the list and its five cells, in the order of `COLUMNS`.
+@derive(Eq, Show)
+pub struct Row {
+    pub name: str
+    pub cells: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Support {
+    Native
+    Override
+}
+
+priv fn support_from_cell(cell: str) -> Option<Support> {
+    if std.text.eq_ignore_ascii_case(cell, "yes") { .Some(.Native) }
+    else if cell.starts_with("NV") { .Some(.Override) }
+    else { .None }
+}
+
+/// The multiplier of the first word such as `4X`, when it is 2 to 16.
+priv fn multiplier_from_cell(cell: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < cell.len() {
+        let to = from
+        while to < cell.len() && is_ascii_alphanumeric(cell.byte(to)) { to += 1 }
+        if to > from + 1 && std.text.ascii_lower(cell.byte(to - 1)) == 'x' {
+            if small_number(cell[from..to - 1]) is .Some(multiplier) {
+                return if multiplier >= 2 && multiplier <= 16 { .Some(multiplier) } else { .None }
+            }
+        }
+        from = to + 1
+    }
+    .None
+}
+
+/// Digits that fit a `u8`.
+priv fn small_number(digits: str) -> Option<u64> {
+    let number: u64 = 0
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None }
+        number = number * 10 + (digits.byte(i) - '0').to_u64()
+        if number > 255 { return .None }
+    }
+    .Some(number)
+}
+
+priv fn is_ascii_alphanumeric(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+@derive(Copy, Eq, Show)
+pub struct DlssSupport {
+    pub super_resolution: Option<Support>
+    pub frame_generation: Option<Support>
+    /// The highest multi frame generation multiplier.
+    pub multi_frame_generation: Option<u64>
+    pub ray_reconstruction: Option<Support>
+    pub dlaa: Option<Support>
+}
+
+/// `None` when the row lists no DLSS technology, for example ray tracing only.
+priv fn support_from_cells(cells: Vec<str>) -> Option<DlssSupport> {
+    let support = DlssSupport {
+        super_resolution: support_from_cell(cells[0])
+        frame_generation: support_from_cell(cells[1])
+        multi_frame_generation: multiplier_from_cell(cells[2])
+        ray_reconstruction: support_from_cell(cells[3])
+        dlaa: support_from_cell(cells[4])
+    }
+    let listed = support.super_resolution.is_some() || support.frame_generation.is_some()
+        || support.multi_frame_generation.is_some() || support.ray_reconstruction.is_some()
+        || support.dlaa.is_some()
+    if listed { .Some(support) } else { .None }
+}
+
+pub fn DlssSupport.to_json(support: DlssSupport) -> core_app.json.Value {
+    let multi: core_app.json.Value = match support.multi_frame_generation {
+        .Some(multiplier) => core_app.json.Object.new().with("maxMultiplier", core_app.json.u64(multiplier)).into_value()
+        .None => .Null
+    }
+    core_app.json.Object.new()
+        .with("dlaa", support_value(support.dlaa))
+        .with("frameGeneration", support_value(support.frame_generation))
+        .with("multiFrameGeneration", move multi)
+        .with("rayReconstruction", support_value(support.ray_reconstruction))
+        .with("source", core_app.json.string(SOURCE))
+        .with("superResolution", support_value(support.super_resolution))
+        .into_value()
+}
+
+priv fn support_value(support: Option<Support>) -> core_app.json.Value {
+    match support {
+        .Some(.Native) => core_app.json.string("native")
+        .Some(.Override) => core_app.json.string("override")
+        .None => .Null
+    }
+}
+
+priv fn invalid_list(message: str) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("invalid_upstream_response", "DLSS games list rejected: $message")
+}
+
+/// NVIDIA's list as bounded game rows. Apps and malformed rows are skipped; an oversized or
+/// structurally invalid document is rejected as a whole.
+pub fn parse_list(bytes: [u8]) -> Vec<Row> fails { core_gfn.gfn.ServiceError } {
+    if bytes.len() > MAX_LIST_BYTES { fail invalid_list("larger than 4 MiB") }
+    let .Ok(document) = try core_app.json.parse(bytes) else { fail invalid_list("not valid JSON") }
+    let data = document.index("data")
+    if !data.is_array() { fail invalid_list("no data array") }
+    if data.len() > MAX_ROWS { fail invalid_list("more than 5,000 rows") }
+    let rows: Vec<Row> = []
+    for i in 0..data.len() {
+        let row = data.index_at(i)
+        if !row.index("type").is_str("Game") { continue }
+        let label = row.index("name")
+        let name = if label.is_string() { core_services.text.trim(label.str_or("")).to_owned() }
+            else if label.is_number() { label.to_value().to_text() }
+            else { "" }
+        if name.is_empty() || name.len() > MAX_NAME_BYTES { continue }
+        let cells: Vec<str> = Vec.with_capacity(COLUMNS.len())
+        for column in COLUMNS {
+            let cell = core_services.text.trim(row.index(column).str_or("")).to_owned()
+            cells.push(if cell.len() <= MAX_CELL_BYTES { move cell } else { "" })
+        }
+        rows.push(Row { name: move name, cells: move cells })
+    }
+    rows
+}
+
+/// Rows as the cache stores them: `[name, [five cells]]`.
+pub fn rows_to_value(rows: Vec<Row>) -> core_app.json.Value {
+    let items: Vec<core_app.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        items.push(core_app.json.array([core_app.json.string(row.name), core_app.json.strings(row.cells)]))
+    }
+    core_app.json.array(move items)
+}
+
+/// Rows read back from the cache; `None` when any of them has another shape.
+pub fn rows_from_value(value: core_app.json.Ref) -> Option<Vec<Row>> {
+    if !value.is_array() { return .None }
+    let rows: Vec<Row> = Vec.with_capacity(value.len())
+    for i in 0..value.len() {
+        let row = value.index_at(i)
+        let listed = row.index_at(1)
+        if !row.is_array() || row.len() != 2 || !row.index_at(0).is_string() { return .None }
+        if !listed.is_array() || listed.len() != COLUMNS.len() { return .None }
+        let cells: Vec<str> = Vec.with_capacity(COLUMNS.len())
+        for c in 0..listed.len() {
+            if !listed.index_at(c).is_string() { return .None }
+            cells.push(listed.index_at(c).str_or(""))
+        }
+        rows.push(Row { name: row.index_at(0).str_or(""), cells: move cells })
+    }
+    .Some(rows)
+}
+
+/// Lowercase ASCII words: trademark and zero-width characters removed, NFKD folded, "&" spelled
+/// "and", and every other non-alphanumeric run collapsed to one space.
+pub fn normalize_title(title: str) -> str {
+    let out = ""
+    let gap = false
+    let at: u64 = 0
+    while at < title.len() {
+        let b = title.byte(at)
+        if b < 128 {
+            push_folded(mut out, mut gap, b)
+            at += 1
+            continue
+        }
+        let decoded = std.text.decode_char(title, at)
+        at += decoded.len
+        // The trademark sign decomposes to letters, so it has to go before folding.
+        if decoded.c == 0x2122 { continue }
+        match letter_of(decoded.c) {
+            .Some(letter) => push_folded(mut out, mut gap, letter)
+            .None => push_letters(mut out, mut gap, decoded.c)
+        }
+    }
+    out
+}
+
+/// Appends one ASCII character; `gap` holds a separator until another word starts.
+priv fn push_folded(mut out: str, mut gap: bool, b: u8) {
+    if b == '&' {
+        if !out.is_empty() { out.push(" ") }
+        out.push("and")
+        gap = true
+        return
+    }
+    if !is_ascii_alphanumeric(b) {
+        gap = true
+        return
+    }
+    if gap && !out.is_empty() { out.push(" ") }
+    gap = false
+    out.push(std.text.from_scalar(std.text.ascii_lower(b).to_u32()))
+}
+
+/// The one ASCII character that NFKD leaves of `c`.
+priv fn letter_of(c: u32) -> Option<u8> {
+    let low: u64 = 0
+    let high = ONE_LETTER.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if (ONE_LETTER[middle] >> 7) < c { low = middle + 1 } else { high = middle }
+    }
+    if low < ONE_LETTER.len() && (ONE_LETTER[low] >> 7) == c { .Some((ONE_LETTER[low] & 127).to_u8()) } else { .None }
+}
+
+/// Appends the ASCII characters that NFKD leaves of `c`, when there is more than one.
+priv fn push_letters(mut out: str, mut gap: bool, c: u32) {
+    let low: u64 = 0
+    let high = SEVERAL_LETTERS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if SEVERAL_LETTERS[middle] < c { low = middle + 1 } else { high = middle }
+    }
+    if low == SEVERAL_LETTERS.len() || SEVERAL_LETTERS[low] != c { return }
+    for i in SEVERAL_STARTS[low].to_u64()..SEVERAL_STARTS[low + 1].to_u64() { push_folded(mut out, mut gap, SEVERAL_TEXT.byte(i)) }
+}
+
+/// A normalized title without "the" and "tm", and without trailing edition words.
+pub fn loose_title(normalized: str) -> str {
+    let title = ""
+    for word in normalized.split(" ") {
+        if word.is_empty() || word == "the" || word == "tm" { continue }
+        if !title.is_empty() { title.push(" ") }
+        title.push(word)
+    }
+    loop {
+        let before = title.len()
+        for word in ["edition", "pc"] {
+            if ends_with_words(title, word) {
+                title = title[0..title.len() - word.len() - 1].clone()
+                break
+            }
+        }
+        for suffix in EDITION_SUFFIXES {
+            if ends_with_words(title, suffix) {
+                title = title[0..title.len() - suffix.len() - 1].clone()
+                break
+            }
+        }
+        if title.len() == before { return title }
+    }
+}
+
+/// Whether `title` ends in the words of `suffix` and has a word before them.
+priv fn ends_with_words(title: str, suffix: str) -> bool {
+    title.len() > suffix.len() && title.ends_with(suffix) && title.byte(title.len() - suffix.len() - 1) == ' '
+}
+
+pub struct DlssIndex {
+    priv exact: std.BTreeMap<str, Option<DlssSupport>>
+    priv loose: std.BTreeMap<str, Option<DlssSupport>>
+}
+
+/// Every game row is indexed, including rows without DLSS, so an exact title without DLSS never
+/// falls through to a loosely matching edition that has it.
+pub fn DlssIndex.from_rows(rows: Vec<Row>) -> DlssIndex {
+    let index = DlssIndex { exact: std.BTreeMap.new(), loose: std.BTreeMap.new() }
+    for row in rows {
+        let exact = normalize_title(row.name)
+        if exact.is_empty() { continue }
+        let support = support_from_cells(row.cells)
+        let loose = loose_title(exact)
+        if !index.loose.contains(loose) { index.loose.insert(move loose, support) }
+        if !index.exact.contains(exact) { index.exact.insert(move exact, support) }
+    }
+    index
+}
+
+pub fn DlssIndex.lookup(index: DlssIndex, title: str) -> Option<DlssSupport> {
+    let exact = normalize_title(title)
+    if exact.is_empty() { return .None }
+    match index.exact.get_cloned(exact) {
+        .Some(support) => support
+        .None => index.loose.get_cloned(loose_title(exact)) ?? .None
+    }
+}
+
+/// Sets `dlss` on every catalog game in a response, or removes it when there is no index. A game
+/// is an object with a string `title`, a `variants` array and a `launchAppId` key, the shape both
+/// catalog mappers produce. Games are never nested inside games.
+pub fn annotate(mut value: core_app.json.Value, index: Option<view DlssIndex>) { visit(mut value, index, 0) }
+
+priv fn visit(mut value: core_app.json.Value, index: Option<view DlssIndex>, depth: u64) {
+    if depth > MAX_ANNOTATION_DEPTH { return }
+    if value.is_array() {
+        match move std.mem.replace(mut value, .Null).into_array() {
+            .Some(items) => {
+                for item in mut items { visit(mut item, index, depth + 1) }
+                value = core_app.json.array(move items)
+            }
+            .None => ()
+        }
+        return
+    }
+    if !value.is_object() { return }
+    if value.index("variants").is_array() && value.get("launchAppId").is_some() && value.index("title").is_string() {
+        match index {
+            .Some(list) => {
+                let dlss: core_app.json.Value = match list.lookup(value.index("title").str_or("")) {
+                    .Some(support) => support.to_json()
+                    .None => .Null
+                }
+                value.set("dlss", move dlss)
+            }
+            .None => { let _ = value.remove("dlss") }
+        }
+        return
+    }
+    for i in 0..value.len() {
+        let key = match value { .Object(members) => members.key_at(i).to_owned(), _ => "" }
+        let held: core_app.json.Value = .Null
+        let _ = value.update(key, { mut child => std.mem.swap(mut child, mut held) })
+        visit(mut held, index, depth + 1)
+        let _ = value.update(key, { mut child => std.mem.swap(mut child, mut held) })
+    }
+}
