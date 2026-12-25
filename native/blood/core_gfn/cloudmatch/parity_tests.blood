@@ -3,7 +3,7 @@ namespace core_gfn.cloudmatch
 /// Each line of the fixture file is `{"f": function, "a": arguments, "r": what the Rust function
 /// answered}`. `CLOUDMATCH_PARITY` names another file, for a larger run.
 test "every recorded answer matches the Rust function's" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let path = std.sys.Env.var("CLOUDMATCH_PARITY") ?? "core_gfn/cloudmatch/testdata/parity.jsonl"
         let bad: u64 = 0
         let seen: u64 = 0
@@ -72,7 +72,7 @@ priv fn auth_of(v: core_app.json.Value) -> core_gfn.gfn.AuthSession {
     }
 }
 
-priv fn answer(f: str, a: core_app.json.Value) -> str needs { base.crypto.Native, std.sys.Clock } {
+priv fn answer(f: str, a: core_app.json.Value) -> str needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     let first = a.index_at(0).to_value()
     let second = a.index_at(1).to_value()
     let text = first.str_or("")

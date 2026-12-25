@@ -23,7 +23,7 @@ priv fn default_light(body: core_app.json.Value) {
 }
 
 test "launched variant without HDR requests SDR for that session only" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let on = json(r#"{"codec":"auto","enableHdr":true,"colorQuality":"8bit_420"}"#)
         let saved = on.clone()
         let capabilities = json(WINDOWS_HDR)
@@ -54,7 +54,7 @@ test "launched variant without HDR requests SDR for that session only" {
 }
 
 test "HDR 4:4:4 request and accepted session preserve wire chroma" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let capabilities = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["10bit_444"],"hdrColorQualities":["10bit_444"]}]}]}"#
         for color in ["8bit_444", "10bit_444"] {
             let settings = resolved(filled(r#"{"codec":"h265","enableHdr":true,"colorQuality":"@"}"#, [color]), json(capabilities))?
@@ -75,7 +75,7 @@ test "HDR 4:4:4 request and accepted session preserve wire chroma" {
 }
 
 test "HDR request requires resolved runtime opt in and uses CloudMatch enums" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let capabilities = json(r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#)
         let hdr = body_for("{}", resolved(json(r#"{"enableHdr":true}"#), capabilities)?)
         assert at(hdr, "/sessionRequestData/sdrHdrMode") == "1"
@@ -100,7 +100,7 @@ test "HDR request requires resolved runtime opt in and uses CloudMatch enums" {
 }
 
 test "validated display luminance replaces requested content defaults" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let hdr = body_for("{}", resolved(json(r#"{"enableHdr":true}"#), linux_hdr(.Some(r#"{"minimumNits":0.005,"maximumNits":620}"#)))?)
         assert at(hdr, "$DISPLAY/desiredContentMaxLuminance") == "620.0"
         assert at(hdr, "$DISPLAY/desiredContentMinLuminance") == "50"
@@ -111,7 +111,7 @@ test "validated display luminance replaces requested content defaults" {
 }
 
 test "measured monitor metadata survives resolution and uses wire units" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for (peak, full_frame) in [("400", "320"), ("620", "620"), ("1068", "988")] {
             let display = filled(r#"{"minimumNits":0.005,"maximumNits":@,"maximumFullFrameNits":@,"redX":0.64,"redY":0.33,"greenX":0.30,"greenY":0.60,"blueX":0.15,"blueY":0.06,"whiteX":0.3127,"whiteY":0.329}"#, [peak, full_frame])
             let shown = display.to_text()
@@ -135,7 +135,7 @@ test "measured monitor metadata survives resolution and uses wire units" {
 }
 
 test "incomplete or invalid monitor metadata keeps only valid luminance" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let settings = filled(r#"{"codec":"h265","enableHdr":true,"nativeHdrDisplay":@}"#, [FULL_DISPLAY])
         for patch in [
             r#"{"maximumFullFrameNits":0.005}"#, r#"{"maximumFullFrameNits":621}"#, r#"{"maximumFullFrameNits":null}"#, r#"{"redX":1.1}"#, r#"{"redY":-0.1}"#
@@ -160,7 +160,7 @@ test "incomplete or invalid monitor metadata keeps only valid luminance" {
 }
 
 test "malformed display luminance keeps documented defaults" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for display in [
             r#"{"minimumNits":600.0,"maximumNits":400.0}"#, r#"{"minimumNits":-1.0,"maximumNits":400.0}"#, r#"{"minimumNits":0.0,"maximumNits":10001.0}"#
             r#"{"minimumNits":0.0}"#, r#"{"minimumNits":"0","maximumNits":400.0}"#, "[0.0,400.0]"
@@ -181,7 +181,7 @@ test "native HDR display capability requires a validated pair" {
 }
 
 test "stale display snapshot is dropped across output transitions" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let previous = json(r#"{"enableHdr":true,"nativeHdrSupported":true,"codec":"h265","nativeHdrDisplay":{"minimumNits":0.005,"maximumNits":620}}"#)
         let dropped = resolved(previous, linux_hdr(.None))?
         assert !has(dropped, "/nativeHdrDisplay")
@@ -201,7 +201,7 @@ test "stale display snapshot is dropped across output transitions" {
 }
 
 test "resolved capability fallbacks reach the request unchanged" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let capabilities = json(r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[
             {"codec":"h264","available":true,"colorQualities":["8bit_420"]},
             {"codec":"h265","available":true,"hdrSupported":false,"colorQualities":["8bit_420","10bit_420","10bit_444"]},

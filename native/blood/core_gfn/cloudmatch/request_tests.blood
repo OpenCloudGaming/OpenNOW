@@ -1,7 +1,7 @@
 namespace core_gfn.cloudmatch
 
 test "in-game settings persistence defaults on and follows user toggle only" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for preference in ["null", "false", "true"] {
             for support in ["null", "false", "true"] {
                 let params = json("{}")
@@ -18,7 +18,7 @@ test "in-game settings persistence defaults on and follows user toggle only" {
 }
 
 test "resume preserves in-game settings persistence despite preference changes" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for (enabled, preference) in [("false", "true"), ("true", "false")] {
             let original = filled(r#"{"sessionRequestData":{"enablePersistingInGameSettings":@}}"#, [enabled])
             let resumed = build_resume_body("123", original, filled(r#"{"enablePersistingInGameSettings":@}"#, [preference]), "stable-device")
@@ -28,7 +28,7 @@ test "resume preserves in-game settings persistence despite preference changes" 
 }
 
 test "resume does not renegotiate allocated video parameters" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let resumed = resume(r#"{"sessionRequestData":{"appLaunchMode":2,"enablePersistingInGameSettings":true,"clientPlatformName":"windows"}}"#, r#"{"resolution":"3840x2160","fps":240,"codec":"av1"}"#)
         assert at(resumed, "/action") == "2"
         assert at(resumed, "/data") == "\"RESUME\""
@@ -43,14 +43,14 @@ test "resume does not renegotiate allocated video parameters" {
 }
 
 test "session DPI uses reported screen DPI" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         assert at(body(r#"{"screenDpi":254,"devicePixelRatio":2.0}"#, r#"{"resolution":"3456x2160","fps":120}"#), "$MONITOR/dpi") == "254"
         assert at(body(r#"{"devicePixelRatio":2.0}"#, r#"{"resolution":"2560x1600","fps":120}"#), "$MONITOR/dpi") == "192"
     }
 }
 
 test "builds a stable official session shape" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let body = body(
             r#"{"supportsInGameSettingsPersistence":true,"title":"Portal 2","accountLinked":true,"appLaunchMode":"gamepadFriendly"}"#,
             r#"{"resolution":"2560x1440","fps":120,"maxBitrateMbps":80,"codec":"av1","colorQuality":"10bit_420","transportMode":"webrtc","enableCloudGsync":true,"enableL4S":true,"enablePersistingInGameSettings":true}"#,
@@ -68,7 +68,7 @@ test "builds a stable official session shape" {
 }
 
 test "launch mode defaults to normal and maps explicit requests" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for (mode, expected) in [("null", "1"), ("\"default\"", "1"), ("\"gamepadFriendly\"", "2"), ("\"touchFriendly\"", "3"), ("\"unknown\"", "1")] {
             let body = build_create_body("12345", filled(r#"{"appLaunchMode":@}"#, [mode]), json(r#"{"controllerMode":true,"launchInConsoleMode":true}"#), "device-id")
             assert at(body, "/sessionRequestData/appLaunchMode") == expected
@@ -77,7 +77,7 @@ test "launch mode defaults to normal and maps explicit requests" {
 }
 
 test "native session requests use the current local timezone in milliseconds" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let before = client_timezone_offset_ms(local_offset_seconds())
         let offsets = [at(body("{}", "{}"), "/sessionRequestData/clientTimezoneOffset"), at(resume("{}", "{}"), "/sessionRequestData/clientTimezoneOffset")]
         let after = client_timezone_offset_ms(local_offset_seconds())
@@ -93,7 +93,7 @@ test "client timezone offset is local minus UTC in milliseconds" {
 }
 
 test "session metadata matches the official pair set" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let body = body("{}", "{}")
         assert at(body, "/sessionRequestData/metaData/1/key") == "\"SubSessionId\""
         assert at(body, "/sessionRequestData/metaData/1/value").len() == 38
@@ -102,7 +102,7 @@ test "session metadata matches the official pair set" {
 }
 
 test "session metadata contains only owned values" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let body = body(
             r#"{"zone":"eu-netherlands-north.cloudmatchbeta.nvidiagrid.net","networkType":"Ethernet","ClientImeSupport":"1","latency@eu-netherlands-north.cloudmatchbeta.nvidiagrid.net":12}"#,
             r#"{"resolution":"2560x1440","windowWidth":2560,"windowHeight":1440,"nativeHdrDisplay":{"minimumNits":0.005,"maximumNits":620}}"#,
@@ -119,7 +119,7 @@ test "automatic codec delegates selection to CloudMatch" {
 }
 
 test "create request carries DLSS overrides like the official client" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let plain = json(r#"{"srMode":0,"srModel":0,"srScale":100,"rrModel":0,"fgMode":0,"fgModel":0}"#).to_text()
         assert at(body("{}", "{}"), "$FEATURES/dlssOverrides") == plain
         let chosen = json(r#"{"srMode":2,"srModel":1,"srScale":58,"rrModel":1,"fgMode":1,"fgModel":1,"fgMultiplier":4}"#).to_text()
@@ -128,7 +128,7 @@ test "create request carries DLSS overrides like the official client" {
 }
 
 test "native request preserves stream quality and bandwidth" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let body = body(r#"{"title":"Portal 2"}"#, r#"{"resolution":"2560x1440","fps":120,"maxBitrateMbps":75,"codec":"auto","colorQuality":"10bit_444","transportMode":"nvst"}"#)
         assert at(body, "$FEATURES/bitDepth") == "1" && at(body, "$FEATURES/chromaFormat") == "1"
         for key in ["codec", "maxBitrateKbps", "dynamicStreamingMode", "audioChannelCount", "vsync", "qosPolicy", "touchSupport"] { assert !has(body, "$FEATURES/$key") }
@@ -138,13 +138,13 @@ test "native request preserves stream quality and bandwidth" {
 const HARDWARE: str = r#"{"protocolVersion":8,"videoBackends":[{"backend":"vaapi","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420"]}]}]}"#
 const SOFTWARE: str = r#"{"protocolVersion":8,"videoBackends":[{"backend":"software","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420"]}]}]}"#
 
-priv fn requested_fps(resolution: str, fps: str, capabilities: str, entitled: str) -> str needs { base.crypto.Native, std.sys.Clock } {
+priv fn requested_fps(resolution: str, fps: str, capabilities: str, entitled: str) -> str needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     let params = filled(r#"{"title":"Portal 2","runtimeCapabilities":@,"maxEntitledFps":@}"#, [capabilities, entitled])
     at(build_create_body("12345", params, filled(r#"{"resolution":"@","fps":@,"codec":"h265"}"#, [resolution, fps]), "device-id"), "$MONITOR/framesPerSecond")
 }
 
 test "session create requests the documented frame rate ceiling" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         assert requested_fps("1920x1080", "360", HARDWARE, "360") == "360"
         assert requested_fps("1920x1200", "360", HARDWARE, "360") == "360"
         for resolution in ["2560x1440", "2560x1600", "3440x1440", "3840x2160", "3840x1080"] {
@@ -165,7 +165,7 @@ test "session create requests the documented frame rate ceiling" {
 }
 
 test "manual codecs keep native NVST and constrain unsupported color" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         // Rust: manual_av1_uses_native_nvst_even_with_a_legacy_transport_value,
         // manual_av1_preserves_ten_bit_but_constrains_unsupported_444_chroma,
         // manual_h265_preserves_ten_bit_color_on_native_nvst and
@@ -186,7 +186,7 @@ test "manual codecs keep native NVST and constrain unsupported color" {
 }
 
 test "bandwidth saving stays client side and out of the CloudMatch request" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for saved in ["", r#","saveBandwidth":false"#, r#","saveBandwidth":true"#] {
             let settings = filled(r#"{"resolution":"1920x1080","fps":60,"maxBitrateMbps":75@}"#, [saved])
             assert !has(body_for(r#"{"title":"Portal 2"}"#, settings), "$FEATURES/dynamicStreamingMode")

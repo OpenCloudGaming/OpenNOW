@@ -1,7 +1,7 @@
 namespace core_gfn.cloudmatch
 
 test "allocation uses CloudMatch bit depth enum for both transports" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for mode in ["auto", "on", "off"] {
             for (color, depth) in [("8bit_420", "0"), ("10bit_420", "1")] {
                 let requested = filled(r#"{"webrtcCompatibilityMode":"@","codec":"h265","colorQuality":"@","resolution":"1920x1200","fps":60}"#, [mode, color])
@@ -14,7 +14,7 @@ test "allocation uses CloudMatch bit depth enum for both transports" {
 }
 
 test "WebRTC HEVC allocation preserves requested output" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for codec in ["h265", "HEVC"] {
             for (color, depth) in [("8bit_420", "0"), ("10bit_420", "1")] {
                 let requested = filled(r#"{"webrtcCompatibilityMode":"auto","codec":"@","colorQuality":"@","resolution":"1920x1200","fps":60,"maxBitrateMbps":200,"enableHdr":false}"#, [codec, color])
@@ -63,7 +63,7 @@ test "WebRTC profile requires explicit opt in" {
 }
 
 test "alliance WebRTC request changes allocation without changing native headers" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let settings = allocation_settings(json(r#"{"allianceWebrtcCompatibility":true,"codec":"h265","enableHdr":true,"nativeHdrSupported":true}"#), test_auth("NVIDIA"))
         let body = body_for("{}", settings)
         for (key, value) in [("streamerVersion", "1"), ("sdkVersion", "\"1.0\""), ("enhancedStreamMode", "1"), ("secureRTSPSupported", "false"), ("sdrHdrMode", "0"), ("remoteControllersBitmap", "1")] {
@@ -163,7 +163,7 @@ test "explicit WebRTC endpoint wins over legacy descriptors" {
 }
 
 test "automatic and explicit modes never convert an existing session" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         for mode in ["auto", "on", "off"] {
             for (webrtc, secure, streamer) in [(true, "false", "WebRTC"), (false, "true", "native")] {
                 let session = filled(r#"{"sessionRequestData":{"secureRTSPSupported":@,"metaData":[{"key":"GSStreamerType","value":"@"}]}}"#, [secure, streamer])
@@ -177,7 +177,7 @@ test "automatic and explicit modes never convert an existing session" {
 }
 
 test "alliance WebRTC resume uses existing allocation, not current preference" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let native = resume(r#"{"sessionRequestData":{"secureRTSPSupported":true}}"#, r#"{"allianceWebrtcCompatibility":true,"transportMode":"webrtc"}"#)
         assert at(native, "/sessionRequestData/secureRTSPSupported") == "true"
         assert !reported_webrtc_session(native)

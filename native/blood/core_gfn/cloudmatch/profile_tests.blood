@@ -10,7 +10,7 @@ priv fn prepared(session: core_app.json.Value, capabilities: str, settings: str)
 const MAC_HDR: str = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["10bit_420"],"hdrColorQualities":["10bit_420"]}]}]}"#
 
 test "same seat partial finalized color preserves components, not preferences" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let capabilities = r#"{"protocolVersion":8,"videoBackends":[{"backend":"vaapi","platform":"linux","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420","10bit_444"]}]}]}"#
         for (color, depth, chroma, bits) in [("8bit_420", "0", "0", "8"), ("10bit_420", "1", "0", "10"), ("10bit_444", "1", "1", "10")] {
             let body = body_for("{}", filled(r#"{"codec":"h265","colorQuality":"@"}"#, [color]))
@@ -54,7 +54,7 @@ test "HDR downgrade follows the same session through polls and resume" {
 }
 
 test "accepted HDR mode survives resume and explicit SDR fallback wins" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         let session = json(r#"{"sessionId":"hdr-seat","status":2,"sessionRequestData":{"sdrHdrMode":1,"clientRequestMonitorSettings":[{"sdrHdrMode":1}]},"finalizedStreamingFeatures":{"codec":2,"bitDepth":1,"chromaFormat":0}}"#)
         for (mode, settings) in [("1", r#"{"enableHdr":false}"#), ("0", r#"{"enableHdr":true,"nativeHdrSupported":true}"#)] {
             if mode == "0" { session.set("sdrHdrMode", core_app.json.i64(0)) }
@@ -138,7 +138,7 @@ test "negotiated profile carries the session dynamic quality policy" {
 }
 
 test "omitted codec keeps the client-selected codec through HDR preparation" {
-    provide { std.sys.Host, base.crypto.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
         assert !has(body("{}", r#"{"codec":"h265","colorQuality":"10bit_420","enableHdr":true,"nativeHdrSupported":true}"#), "$FEATURES/codec")
         let initial = info(r#"{"sessionId":"omitted-codec","status":1,"sdrHdrMode":1}"#)?
         assert at(initial, "$PROFILE/codec") == "null"

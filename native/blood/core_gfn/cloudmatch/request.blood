@@ -24,9 +24,7 @@ priv fn app_launch_mode(params: core_app.json.Value) -> i64 {
 priv fn client_timezone_offset_ms(offset_seconds: i64) -> i64 { offset_seconds * 1000 }
 
 /// UTC when the system cannot name its zone, as chrono falls back.
-priv fn local_offset_seconds() -> i64 needs { std.sys.Clock } {
-    std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-}
+priv fn local_offset_seconds() -> i64 needs { std.sys.Clock, base.net.SystemSettings } { base.net.local_offset() ?? 0 }
 
 priv fn random_uuid() -> str needs { base.crypto.Native } {
     let bytes = base.crypto.random_bytes(16)
@@ -137,7 +135,7 @@ priv fn streaming_features(settings: core_app.json.Value, fps: i64, bit_depth: i
 
 /// `enablePersistingInGameSettings` honors the person's toggle only. Gating it on the catalog's
 /// support flag reset settings each session in games the official client persisted.
-priv fn build_create_body(app_id: str, params: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, std.sys.Clock } {
+priv fn build_create_body(app_id: str, params: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     let (width, height) = parse_resolution(setting_string(settings, "resolution", "1920x1080"))
     let fps = core_gfn.frame_rate.request_frame_rate(settings, params, width, height)
     let codec = codec_wire(setting_string(settings, "codec", "auto"))
@@ -210,7 +208,7 @@ const RESUME_KEYS: [str; 17] = [
     "clientIdentification", "parentSessionId", "streamerVersion", "secureRTSPSupported",
 ]
 
-priv fn build_resume_body(app_id: str, session: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, std.sys.Clock } {
+priv fn build_resume_body(app_id: str, session: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     let webrtc = reported_webrtc_session(session) || session.index("transportMode").is_str("webrtc")
     let resume_settings = settings.clone()
     resume_settings.set("allianceWebrtcCompatibility", core_app.json.bool(webrtc))

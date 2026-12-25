@@ -35,13 +35,13 @@ priv fn test_auth(code: str) -> core_gfn.gfn.AuthSession {
         "user":{"userId":"test-user","displayName":"Test","membershipTier":""}}"#, [code, DEFAULT_STREAMING_BASE]))
 }
 
-priv fn body_for(params: str, settings: core_app.json.Value) -> core_app.json.Value needs { base.crypto.Native, std.sys.Clock } {
+priv fn body_for(params: str, settings: core_app.json.Value) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     build_create_body("12345", json(params), settings, "device-id")
 }
 
-priv fn body(params: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, std.sys.Clock } { body_for(params, json(settings)) }
+priv fn body(params: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } { body_for(params, json(settings)) }
 
-priv fn resume(session: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, std.sys.Clock } {
+priv fn resume(session: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
     build_resume_body("123", json(session), json(settings), "device")
 }
 
