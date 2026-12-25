@@ -1,0 +1,64 @@
+/// What a live acceptance run reports about the shell, checked before it is trusted.
+namespace core_app.rpc
+
+const GUIDE_PAGES: [str; 4] = ["guide-controls", "guide-media", "guide-session", "guide-shortcuts"]
+const MAXIMUM_RECOVERIES: u64 = 100
+
+pub fn acceptance_window_system(params: core_app.json.Value) -> str fails { core_gfn.gfn.ServiceError } {
+    let named: str = params.index("windowSystem").str_or("")
+    let value = std.text.ascii_lower_str(core_app.text.trimmed(named))
+    let valid = if std.os.linux() { value == "xcb" || value == "wayland" }
+        else if std.os.windows() { value == "windows" }
+        else { std.os.macos() && value == "cocoa" }
+    if !valid { fail refusal("acceptance_platform_invalid", "Live acceptance requires the native X11, Wayland, Win32, or AppKit platform") }
+    value
+}
+
+pub fn acceptance_shell_evidence(params: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let source = params.index("shell")
+    if !source.is_object() { fail refusal("acceptance_shell_invalid", "Live acceptance requires bounded shell recovery and guide evidence") }
+    let streamer_recoveries = recovery_count(source, "streamerRecoveryCount")?
+    let session_recoveries = recovery_count(source, "sessionRecoveryCount")?
+    let .Some(pages) = source.index("guidePagesVisited").as_array() else {
+        fail refusal("acceptance_shell_invalid", "Live acceptance requires the visited guide page list")
+    }
+    let visited: Vec<core_app.json.Value> = []
+    for page in GUIDE_PAGES {
+        let seen = false
+        for named in pages.view_of() { if named.is_str(page) { seen = true } }
+        if seen { visited.push(core_app.json.string(page)) }
+    }
+    let complete = visited.len() == GUIDE_PAGES.len()
+    core_app.json.Object.new()
+        .with("streamerRecoveryCount", core_app.json.u64(streamer_recoveries))
+        .with("sessionRecoveryCount", core_app.json.u64(session_recoveries))
+        .with("guidePagesVisited", core_app.json.array(move visited))
+        .with("allGuidePagesVisited", core_app.json.bool(complete))
+        .into_value()
+}
+
+priv fn recovery_count(source: core_app.json.Ref, key: str) -> u64 fails { core_gfn.gfn.ServiceError } {
+    match source.index(key).as_u64() {
+        .Some(count) if count <= MAXIMUM_RECOVERIES => count
+        _ => fail refusal("acceptance_shell_invalid", "Live acceptance shell field $key is missing or out of range")
+    }
+}
+
+/// Whether nothing would be interrupted by replacing the application now.
+pub fn update_session_idle(session: core_app.json.Value, streamer: core_app.json.Value) -> bool {
+    let status = streamer.index("streamer").index("status")
+    session.get("session") is .Some(.Null) && (status.is_str("stopped") || status.is_str("error"))
+}
+
+/// The HTTP status in a message such as `Subscription request failed (404 Not Found)`.
+pub fn upstream_http_status(message: str) -> Option<u64> {
+    let .Ok(at) = try message.find(" (") else { return .None }
+    let detail = std.bytes.of_str(message)[at + 2..]
+    if detail.len() < 4 || (detail[3] != ' ' && detail[3] != ')') { return .None }
+    let status: u64 = 0
+    for i in 0..3 {
+        if detail[i] < '0' || detail[i] > '9' { return .None }
+        status = status * 10 + (detail[i] - '0').to_u64()
+    }
+    if status >= 100 && status <= 599 { .Some(status) } else { .None }
+}

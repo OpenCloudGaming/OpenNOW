@@ -1,0 +1,44 @@
+namespace core_app.rpc
+
+priv fn j(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+test "request diagnostics keep only the upstream HTTP status" {
+    assert upstream_http_status("Subscription request failed (404 Not Found)") is .Some(404)
+    assert upstream_http_status("Session polling failed (500 Internal Server Error): INTERNAL_ERROR_STATUS C2EC1025") is .Some(500)
+    assert upstream_http_status("Server info failed (408)") is .Some(408)
+    assert upstream_http_status("Server info failed: error sending request (dns)") is .None
+    assert upstream_http_status("Subscription request failed (4040 x)") is .None
+    assert upstream_http_status("Subscription request failed (099 x)") is .None
+    assert upstream_http_status("Membership details could not be confirmed.") is .None
+    assert upstream_http_status("Failed (é00 x)") is .None
+    assert upstream_http_status("Failed (40") is .None
+}
+
+priv fn streamer_at(status: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("streamer", core_app.json.Object.new().with("status", core_app.json.string(status)).into_value()).into_value()
+}
+
+test "updates require no session and a finished streamer" {
+    let idle = j(r#"{"session":null}"#)
+    for status in ["stopped", "error"] { assert update_session_idle(idle, streamer_at(status)) }
+    for status in ["starting", "streaming", "recovering", "negotiating", "unknown"] {
+        assert !update_session_idle(idle, streamer_at(status))
+    }
+    for session in ["{}", r#"{"session":{"phase":"queued"}}"#, r#"{"session":{"phase":"ready"}}"#] {
+        assert !update_session_idle(j(session), j(r#"{"streamer":{"status":"stopped"}}"#))
+    }
+}
+
+test "shell acceptance evidence is bounded, normalized and complete" {
+    let evidence = acceptance_shell_evidence(j(r#"{"shell":{"streamerRecoveryCount":1,"sessionRecoveryCount":2,"guidePagesVisited":["guide-shortcuts","unknown","guide-session","guide-controls","guide-media","guide-session"]}}"#))?
+    assert evidence == j(r#"{"streamerRecoveryCount":1,"sessionRecoveryCount":2,"allGuidePagesVisited":true,"guidePagesVisited":["guide-controls","guide-media","guide-session","guide-shortcuts"]}"#)
+    assert (try acceptance_shell_evidence(j(r#"{"shell":{"streamerRecoveryCount":101,"sessionRecoveryCount":0,"guidePagesVisited":[]}}"#))).is_err()
+    assert (try acceptance_shell_evidence(j(r#"{"shell":{"streamerRecoveryCount":1,"sessionRecoveryCount":0}}"#))).is_err()
+    assert (try acceptance_shell_evidence(j("{}"))).is_err()
+}
+
+test "the acceptance platform rejects headless runs and accepts only the native plugin" {
+    assert (try acceptance_window_system(j(r#"{"windowSystem":"offscreen"}"#))).is_err()
+    let expected = if std.os.windows() { "windows" } else if std.os.macos() { "cocoa" } else { "wayland" }
+    assert acceptance_window_system(core_app.json.Object.new().with("windowSystem", core_app.json.string(" ${std.text.ascii_upper_str(expected)} ")).into_value())? == expected
+}

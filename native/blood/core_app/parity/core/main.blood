@@ -92,6 +92,8 @@ priv fn vault(line: str) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, 
     let request = core_app.json.literal(line)
     if !request.index("service").is_null() { return keyring(line) }
     let dir: str = request.index("dir").str_or("")
+    let store = core_app.credential_vault.open_for_parity(dir)
+    defer store.release()
     if request.index("op").str_or("") == "device" {
         let legacy: str = request.index("legacy").str_or("")
         return match try core_app.device_identity.load(dir, { => legacy.clone() }) {
@@ -99,8 +101,6 @@ priv fn vault(line: str) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, 
             .Err(e) => "err ${e.message} []"
         }
     }
-    let store = core_app.credential_vault.open_for_parity(dir)
-    defer store.release()
     let answered: str = answer(try use_vault(store, request))
     "$answered ${core_app.json.strings(store.warnings()).to_text()}"
 }

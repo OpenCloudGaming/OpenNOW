@@ -145,6 +145,16 @@ def run(program, requests, environment):
     return done.stdout.split("\n")[:-1]
 
 
+def comparable(step, answer, created):
+    """The part of an answer that both builds must give alike."""
+    if step["op"] == "device" and created != "a" * 64 and answer == f'ok "{created}" []':
+        return "ok, the new random id in device-identity.json"
+    # With two damaged files, the message names whichever the file system lists first; Blood sorts them.
+    if step["op"] == "remove_all" and answer.startswith("err ") and "; " not in answer.replace("recovered; secure", ""):
+        return "err " + answer[answer.rindex(" [") :]
+    return answer
+
+
 def item(op, service, user, **more):
     return dict(op=op, service=service, account=f"session:{user}", **more)
 
@@ -172,9 +182,8 @@ for case in range(CASES):
         answers = run(writer, steps, offline if unavailable else environment)
         after = left(files)
         identity = after.pop("device-identity.json", None)
-        fresh = any(s["op"] == "device" for s in steps) and not any(n in after for n in ("accounts.json", "auth-state.json", "sessions"))
-        if identity and fresh:
-            answers = [a if s["op"] != "device" else "ok fresh" if a.startswith("ok ") else a for a, s in zip(answers, steps)]
+        created = json.loads(identity[1])["id"] if identity and identity[1] else None
+        answers = [comparable(step, answer, created) for step, answer in zip(steps, answers)]
         kept = run(RUST, [item("get", SESSIONS, user) for user in USERS] + [item("get", KEYS, user) for user in USERS], environment)
         kept = kept[: len(USERS)] + [k if (KEYS, u) in items else str(len(k)) for k, u in zip(kept[len(USERS):], USERS)]
         results.append((answers, after, kept, run(reader, reads, environment)))
