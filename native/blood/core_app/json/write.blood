@@ -1,0 +1,200 @@
+namespace core_app.json
+
+/// `serde_json::to_string`: compact text.
+pub fn Value.to_text(v: Value) -> str { text_of(v.to_vec()) }
+
+/// `serde_json::to_vec`.
+pub fn Value.to_vec(v: Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    v.write_to(mut out)
+    out.into_vec()
+}
+
+/// `serde_json::to_vec_pretty`: two-space indent, `[]` and `{}` for empty containers.
+pub fn Value.to_vec_pretty(v: Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_pretty(v, mut out, 0)
+    out.into_vec()
+}
+
+pub fn Value.to_text_pretty(v: Value) -> str { text_of(v.to_vec_pretty()) }
+
+/// Appends the compact text.
+pub fn Value.write_to(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Number(n) => write_number(n, mut out)
+        .String(s) => write_string(s, mut out)
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                items[i].write_to(mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            out.push_byte('{')
+            for i in 0..o.keys.len() {
+                if i > 0 { out.push_byte(',') }
+                write_string(o.keys[i], mut out)
+                out.push_byte(':')
+                o.values[i].write_to(mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+impl std.Show for Value {
+    fn show(x: Self, mut out: str) { out.push(x.to_text()) }
+}
+
+/// Every byte written is UTF-8: text comes from `str`, the rest is ASCII.
+priv fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+priv fn write_pretty(v: Value, mut out: std.bytes.Bytes, depth: u64) {
+    match v {
+        .Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                new_line(mut out, depth + 1)
+                write_pretty(items[i], mut out, depth + 1)
+            }
+            new_line(mut out, depth)
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            if o.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            for i in 0..o.keys.len() {
+                if i > 0 { out.push_byte(',') }
+                new_line(mut out, depth + 1)
+                write_string(o.keys[i], mut out)
+                out.push_str(": ")
+                write_pretty(o.values[i], mut out, depth + 1)
+            }
+            new_line(mut out, depth)
+            out.push_byte('}')
+        }
+        _ => v.write_to(mut out)
+    }
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+priv fn write_string(s: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = s
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push_bytes(bytes[from..i])
+        from = i + 1
+        out.push_byte('\\')
+        if c == '"' || c == '\\' {
+            out.push_byte(c)
+        } else if c == 8 {
+            out.push_byte('b')
+        } else if c == 12 {
+            out.push_byte('f')
+        } else if c == '\n' {
+            out.push_byte('n')
+        } else if c == '\r' {
+            out.push_byte('r')
+        } else if c == '\t' {
+            out.push_byte('t')
+        } else {
+            out.push_str("u00")
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    out.push_bytes(bytes[from..])
+    out.push_byte('"')
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }
+
+priv fn write_number(n: Number, mut out: std.bytes.Bytes) {
+    match n {
+        .PosInt(x) => out.push_u64(x)
+        .NegInt(x) => out.push_i64(x)
+        .Float(x) => write_float(x, mut out)
+    }
+}
+
+/// serde_json's float layout: the shortest digits that read back, in plain form while the leading
+/// digit's power of ten is within `-5..=15`, else as `1.5e16`.
+priv fn write_float(x: f64, mut out: std.bytes.Bytes) {
+    let shown: str = "$x"
+    let text: [u8] = shown
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = -1
+    let shift: i64 = 0
+    let at: u64 = 0
+    if text[0] == '-' {
+        out.push_byte('-')
+        at = 1
+    }
+    while at < text.len() {
+        let c = text[at]
+        if c == 'e' {
+            shift = std.num.parse_i64(shown[at + 1..]) ?? 0
+            break
+        }
+        if c == '.' { point = digits.len().to_i64() } else { digits.push_byte(c) }
+        at += 1
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let first: u64 = 0
+    let last: u64 = digits.len()
+    let all = digits.view_of()
+    while first < last && all[first] == '0' { first += 1 }
+    while last > first && all[last - 1] == '0' { last -= 1 }
+    if first == last {
+        out.push_str("0.0")
+        return
+    }
+    let body = all[first..last]
+    let exponent = point - first.to_i64() - 1 + shift
+    if exponent < -5 || exponent > 15 {
+        out.push_byte(body[0])
+        if body.len() > 1 {
+            out.push_byte('.')
+            out.push_bytes(body[1..])
+        }
+        out.push_byte('e')
+        out.push_i64(exponent)
+        return
+    }
+    if exponent < 0 {
+        out.push_str("0.")
+        for _ in 0..(-exponent - 1).to_u64() { out.push_byte('0') }
+        out.push_bytes(body)
+        return
+    }
+    let whole = exponent.to_u64() + 1
+    if body.len() <= whole {
+        out.push_bytes(body)
+        for _ in 0..whole - body.len() { out.push_byte('0') }
+        out.push_str(".0")
+    } else {
+        out.push_bytes(body[..whole])
+        out.push_byte('.')
+        out.push_bytes(body[whole..])
+    }
+}
