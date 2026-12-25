@@ -1,0 +1,112 @@
+/// Which hosts may receive an account token, and how a session's endpoints become URLs.
+namespace core_gfn.cloudmatch
+
+/// The HTTPS origin of a CloudMatch endpoint, refusing credentials, other ports and private hosts.
+pub fn trusted_cloudmatch_base(raw: str) -> std.url.Url fails { core_gfn.gfn.ServiceError } {
+    let url = std.url.parse(core_services.text.trim(raw)) catch { std.Malformed { .. } => fail invalid("Invalid CloudMatch endpoint") }
+    let other_port = match url.port { .Some(port) => port != 443, .None => false }
+    if url.scheme != "https" || !url.userinfo.is_empty() || other_port || !public_session_host(url.host) {
+        fail invalid("Untrusted CloudMatch endpoint")
+    }
+    std.url.Url {
+        text: "https://${url.host}/"
+        scheme: "https"
+        userinfo: ""
+        host: url.host.clone()
+        port: .None
+        path: "/"
+        query: .None
+        fragment: .None
+    }
+}
+
+priv fn trusted_base(raw: str) -> Option<std.url.Url> { (try trusted_cloudmatch_base(raw)).ok() }
+
+/// The origin of a server a session response named, by host, address or URL.
+priv fn trusted_learned_server_base(server: str) -> Option<std.url.Url> {
+    if server.starts_with("https://") { return trusted_base(server) }
+    if server.contains(":") && parse_ip(server).is_some() { return trusted_base("https://[$server]") }
+    trusted_base("https://$server")
+}
+
+priv fn trusted_server(server: core_app.json.Ref) -> Option<std.url.Url> {
+    match server.as_str() { .Some(host) => trusted_learned_server_base(host), .None => .None }
+}
+
+/// `str::parse::<IpAddr>`.
+priv fn parse_ip(text: str) -> Option<std.sys.IpAddr> { (try std.sys.IpAddr.parse(text)).ok() }
+
+/// `host` is a serialized URL host, so an address in it is already canonical.
+priv fn public_session_host(host: str) -> bool {
+    let literal: view str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host }
+    match parse_ip(literal) {
+        .Some(.V4(address)) => public_session_ipv4(address.octets())
+        .Some(.V6(address)) => public_session_ipv6(address.octets())
+        .None => host.contains(".") && !host.ends_with(".local")
+    }
+}
+
+priv fn public_session_ipv6(a: [u8; 16]) -> bool {
+    let zeros: u64 = 0
+    while zeros < 16 && a[zeros] == 0 { zeros += 1 }
+    if zeros == 10 && a[10] == 0xff && a[11] == 0xff { return public_session_ipv4([a[12], a[13], a[14], a[15]]) }
+    let unspecified = zeros == 16
+    let loopback = zeros == 15 && a[15] == 1
+    let link_local = a[0] == 0xfe && (a[1] & 0xc0) == 0x80
+    let unique_local = (a[0] & 0xfe) == 0xfc
+    !unspecified && !loopback && !link_local && !unique_local && a[0] != 0xff
+}
+
+priv fn public_session_ipv4(a: [u8; 4]) -> bool {
+    let private = a[0] == 10 || (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 192 && a[1] == 168)
+    let shared = a[0] == 100 && a[1] >= 64 && a[1] <= 127
+    let link_local = a[0] == 169 && a[1] == 254
+    !private && !shared && !link_local && a[0] != 0 && a[0] != 127 && a[0] < 224
+}
+
+priv fn host_from_resource(resource: str) -> Option<str> {
+    let translated = replace_first(resource, "rtsps://", "https://")
+    parse_host(replace_first(translated, "rtsp://", "http://"))
+}
+
+/// `str::replacen(from, to, 1)`.
+priv fn replace_first(text: str, from: str, to: str) -> str {
+    let at = text.find(from) ?? text.len()
+    if at == text.len() { return text.clone() }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn parse_host(text: str) -> Option<str> {
+    match try std.url.parse(text) {
+        .Ok(url) => if url.host.is_empty() { .None } else { .Some(url.host.clone()) }
+        .Err(_) => .None
+    }
+}
+
+/// The CloudMatch regions a server-info answer lists, the local one first, each once.
+priv fn regional_bases(payload: core_app.json.Value) -> Vec<std.url.Url> {
+    let metadata = payload.index("metaData")
+    let names: Vec<str> = []
+    if metadata_value(metadata, "local-region") is .Some(local) { names.push(local) }
+    if metadata_value(metadata, "gfn-regions") is .Some(regions) {
+        for part in regions.split(",") {
+            let name = core_services.text.trim(part)
+            if !name.is_empty() { names.push(name.to_owned()) }
+        }
+    }
+    let out: Vec<std.url.Url> = []
+    for name in names {
+        let .Some(raw) = metadata_value(metadata, name) else { continue }
+        if trusted_base(raw) is .Some(base) { if !out.contains(base) { out.push(base.clone()) } }
+    }
+    out
+}
+
+/// The first text value stored under `key`.
+priv fn metadata_value(metadata: core_app.json.Ref, key: str) -> Option<str> {
+    for i in 0..(if metadata.is_array() { metadata.len() } else { 0 }) {
+        let entry = metadata.index_at(i)
+        if entry.index("key").is_str(key) && entry.index("value").is_string() { return .Some(entry.index("value").str_or("")) }
+    }
+    .None
+}
