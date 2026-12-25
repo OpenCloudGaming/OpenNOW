@@ -237,8 +237,8 @@ test "a sound device that is gone or doubled is refused" {
     assert (try require_one_device("speakers", [device.clone(), device.clone()])) == .Err(refused.clone())
 }
 
-test "the streamer's own program describes the machine and says it has no window" {
-    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+test "the streamer's own program describes the machine and refuses HDR" {
+    provide { std.sys.Host, std.Unsafe } { provide { StreamHost } {
         let device = protocol.AudioOutputDevice.new("")?
         let created = match move (try create_runtime()) {
             .Ok(pair) => pair,
@@ -259,14 +259,12 @@ test "the streamer's own program describes the machine and says it has no window
         defer feedback.release()
         let to_feedback = feedback.sink()
         defer to_feedback.release()
-        for (stream, reason) in [(MediaStreamConfig.new(), "cannot open its own stream window yet"), (colored(.H265, .TenBit420, true), "color-managed embedded Qt stream view")] {
-            match move (try runtime.start_with_audio_device(to_feedback, stream, "auto", device)) {
-                .Ok(session) => {
-                    session.stop()
-                    assert false
-                }
-                .Err(e) => assert e.message.contains(reason),
+        match move (try runtime.start_with_audio_device(to_feedback, colored(.H265, .TenBit420, true), "auto", device)) {
+            .Ok(session) => {
+                session.stop()
+                assert false
             }
+            .Err(e) => assert e.message.contains("color-managed embedded Qt stream view"),
         }
         // The program's main thread works off what the protocol thread asked, and ends when told.
         let microphone = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: 0 }) }

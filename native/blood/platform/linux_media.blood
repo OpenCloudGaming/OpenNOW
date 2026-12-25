@@ -41,6 +41,18 @@ fn LinuxMedia.set_paused(m: LinuxMedia, paused: bool) needs { MediaHost } {
     m.session.with_mutex { session => if session.len() != 0 { let _ = try session[0].set_paused(paused) } }
 }
 
+/// Every picture and event the decoder has made since the last call.
+fn LinuxMedia.take_output(m: LinuxMedia) -> (Vec<platform_linux.DecodedVideoFrame>, Vec<platform_linux.BackendEvent>) needs { MediaHost } {
+    let pictures = Vec.new_linear<platform_linux.DecodedVideoFrame>()
+    let events: Vec<platform_linux.BackendEvent> = []
+    m.session.with_mutex { session =>
+        if session.len() == 0 { return }
+        while session[0].try_recv_frame() is .Some(picture) { pictures.push_linear(move picture) }
+        while session[0].try_recv_event() is .Some(event) { events.push(event) }
+    }
+    (move pictures, events)
+}
+
 priv fn LinuxMedia.submit_video(m: LinuxMedia, move frame: platform_linux.EncodedVideoFrame) -> platform_linux.PushOutcome needs { MediaHost } fails { platform_linux.Error } {
     let pushed = m.session.with_mutex { session => if session.len() == 0 { stopped() } else { try session[0].submit_video(move frame) } }
     pushed?
@@ -97,38 +109,45 @@ fn LinuxFeed.release(move f: LinuxFeed) needs { MediaHost } {
     media.release()
 }
 
+/// What became of a frame. The other two say why the decoder did not take it.
+enum LinuxOffer { Taken(platform_linux.PushOutcome), Unframed(str), Refused(str) }
+
+fn LinuxFeed.offer(f: LinuxFeed, move frame: EncodedFrame) -> LinuxOffer needs { MediaHost } {
+    let EncodedFrame { mid: name, data, timestamp, clock_rate_hz, keyframe, .. } = move frame
+    f.media.mid.with_mutex { mut mid => mid = name }
+    let encoded = match try platform_linux.EncodedVideoFrame.new(move data, media_timestamp_us(timestamp, clock_rate_hz), keyframe) {
+        .Ok(encoded) => encoded,
+        .Err(e) => return .Unframed(e.message()),
+    }
+    match try f.media.submit_video(move encoded) { .Ok(outcome) => .Taken(outcome), .Err(e) => .Refused(e.message()) }
+}
+
 fn LinuxFeed.run_video(f: LinuxFeed) needs { MediaHost } {
     let p = f.pipeline
     let keyframe_wait: Option<std.time.Instant> = .None
     while p.video.pop() is .Some(frame) {
         if p.is_paused() { continue }
-        f.media.mid.with_mutex { mut mid => mid = frame.mid.clone() }
         let accepted = frame.accepted()
         let keyframe = frame.keyframe
-        let EncodedFrame { data, timestamp, clock_rate_hz, .. } = move frame
-        let encoded = match try platform_linux.EncodedVideoFrame.new(move data, media_timestamp_us(timestamp, clock_rate_hz), keyframe) {
-            .Ok(encoded) => encoded,
-            .Err(e) => {
-                p.report(.DecoderError { codec: p.stream.codec.label(), message: e.message() })
-                p.request_linux_keyframe(f.media, "Linux decoder rejected encoded video framing")
-                continue
-            }
-        }
-        match try f.media.submit_video(move encoded) {
-            .Ok(.Queued) => {
+        match f.offer(move frame) {
+            .Taken(.Queued) => {
                 p.report(accepted)
                 if keyframe {
                     p.allow_keyframe_request()
                     keyframe_wait = .None
                 }
             }
-            .Ok(.DroppedOldest) => {
+            .Taken(.DroppedOldest) => {
                 if keyframe_retry_due(mut keyframe_wait, std.time.Instant { ns: std.sys.Clock.now() }) { p.allow_keyframe_request() }
                 p.request_linux_keyframe(f.media, "embedded Linux decoder queue overflow")
             }
-            .Ok(.Paused | .AudioDisabled) => (),
-            .Err(e) => {
-                p.report(.DecoderError { codec: p.stream.codec.label(), message: e.message() })
+            .Taken(.Paused | .AudioDisabled) => (),
+            .Unframed(message) => {
+                p.report(.DecoderError { codec: p.stream.codec.label(), message: message.clone() })
+                p.request_linux_keyframe(f.media, "Linux decoder rejected encoded video framing")
+            }
+            .Refused(message) => {
+                p.report(.DecoderError { codec: p.stream.codec.label(), message: message.clone() })
                 p.request_linux_keyframe(f.media, "embedded Linux video submission failed")
             }
         }
@@ -245,7 +264,7 @@ fn LinuxFeed.handle_event(f: LinuxFeed, move event: platform_linux.BackendEvent,
         .NeedKeyframe => p.request_linux_keyframe(f.media, "Linux decoder requires a fresh keyframe"),
         .QueueOverflow { media, count } => p.report(.QueueDropped { media, count }),
         .DeviceLost { subsystem, reason } => {
-            p.report(.DeviceLost { subsystem: subsystem_name(subsystem), recovered: false, message: .Some(reason) })
+            f.report_lost_device(subsystem, reason)
             p.request_linux_keyframe(f.media, "Linux decoder device was lost")
         }
         .Error { message } => return f.fail_session(message),
@@ -266,6 +285,10 @@ fn LinuxFeed.handle_event(f: LinuxFeed, move event: platform_linux.BackendEvent,
         .StateChanged { .. } | .DecoderSelected { .. } | .AudioSelected { .. } => (),
     }
     true
+}
+
+fn LinuxFeed.report_lost_device(f: LinuxFeed, subsystem: platform_linux.Subsystem, reason: str) {
+    f.pipeline.report(.DeviceLost { subsystem: subsystem_name(subsystem), recovered: false, message: .Some(reason.clone()) })
 }
 
 priv fn LinuxFeed.fail_session(f: LinuxFeed, move message: str) -> bool needs { MediaHost } {

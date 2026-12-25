@@ -21,6 +21,8 @@ linear enum HostCommand {
     AudioDevices { reply: std.sync.Sink<Result<Vec<protocol.AudioDevice>, MediaError>>, pending: Shared<std.sync.Atomic<bool>> }
     Pause { paused: bool }
     Cursor(CursorUpdate)
+    /// Only for the `opennow-streamer` program.
+    Window(WindowCommand)
     Stop
     Shutdown
 }
@@ -33,6 +35,7 @@ fn HostCommand.release(move c: HostCommand) {
             std.sync.Sink.release(move reply)
         }
         .AudioDevices { reply, pending } => finish_query(move reply, move pending),
+        .Window(asked) => asked.release(),
         .Pause { .. } | .Cursor(_) | .Stop | .Shutdown => (),
     }
 }
@@ -80,15 +83,15 @@ pub fn MediaRuntimeHost.join(move h: MediaRuntimeHost) needs { std.sys.Threads }
 }
 
 /// What `opennow-streamer` runs on its main thread until the runtime shuts down.
-pub linear struct MainThreadHost { priv host: HostLoop }
+pub linear struct MainThreadHost { priv window: WindowLoop }
 
-pub fn MainThreadHost.run(move h: MainThreadHost) needs { Host } {
-    let MainThreadHost { host } = move h
-    host.run()
-    host.release()
+pub fn MainThreadHost.run(move h: MainThreadHost) needs { Host, StreamWindowCalls } {
+    let MainThreadHost { window } = move h
+    window.run()
+    window.release()
 }
 
-priv linear struct HostLoop {
+linear struct HostLoop {
     commands: std.sync.Channel<HostCommand>
     output: OutputBuffers
     cursors: Option<std.sync.Sink<CursorUpdate>>
@@ -97,7 +100,7 @@ priv linear struct HostLoop {
     window_hardware: bool
 }
 
-priv fn HostLoop.release(move h: HostLoop) {
+fn HostLoop.release(move h: HostLoop) {
     let HostLoop { commands, output, cursors, .. } = move h
     std.sync.Channel.close_drain(move commands) { move command => command.release() }
     output.stop_microphone()
@@ -105,12 +108,13 @@ priv fn HostLoop.release(move h: HostLoop) {
     match move cursors { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
 }
 
-priv linear enum HostStep { Command(HostCommand), Idle, Closed }
+linear enum HostStep { Command(HostCommand), Idle, Closed }
 
-/// Waits for the next command, or only until an open microphone needs another look.
-priv fn HostLoop.next(h: HostLoop, polling: bool) -> HostStep {
-    if !polling { return match move (try h.commands.recv()) { .Ok(command) => .Command(move command), .Err(_) => .Closed } }
-    match move h.commands.recv_timeout(MICROPHONE_POLL_NS) {
+/// Waits for the next command, at most `wait`, and no longer than an open microphone can go without a look.
+fn HostLoop.next(h: HostLoop, microphone_open: bool, wait: Option<u64>) -> HostStep {
+    let limit: Option<u64> = if microphone_open { .Some(std.num.min(wait ?? MICROPHONE_POLL_NS, MICROPHONE_POLL_NS)) } else { wait }
+    let .Some(longest) = limit else { return match move (try h.commands.recv()) { .Ok(command) => .Command(move command), .Err(_) => .Closed } }
+    match move h.commands.recv_timeout(longest) {
         .Ok(command) => .Command(move command),
         .Err(why) => if why == .Timeout { .Idle } else { .Closed },
     }
@@ -119,7 +123,7 @@ priv fn HostLoop.next(h: HostLoop, polling: bool) -> HostStep {
 priv fn HostLoop.run(h: HostLoop) needs { Host } {
     let devices = HostDevices.new()
     loop {
-        match move h.next(devices.microphone.len() != 0) {
+        match move h.next(devices.microphone.len() != 0, .None) {
             .Closed => break,
             .Idle => (),
             .Command(command) => if !h.apply(mut devices, move command) { break },
@@ -131,9 +135,10 @@ priv fn HostLoop.run(h: HostLoop) needs { Host } {
 }
 
 /// False when the thread should end.
-priv fn HostLoop.apply(h: HostLoop, mut devices: HostDevices, move command: HostCommand) -> bool needs { Host } {
+fn HostLoop.apply(h: HostLoop, mut devices: HostDevices, move command: HostCommand) -> bool needs { Host } {
     match move command {
         .Shutdown => return false,
+        .Window(asked) => asked.release(),
         .Cursor(update) => match h.cursors { .Some(sink) => { let _ = sink.try_send(update) }, .None => () },
         .StartPlayback { device_name, reply } => {
             let started = try devices.open_playback(h.output, device_name)
@@ -229,7 +234,7 @@ pub fn create_embedded_runtime(move frames: GraphicsFramePublisher, move capture
 }
 
 /// The runtime of the `opennow-streamer` program. Create it on the main thread and give that thread to `run`.
-/// It answers what this machine decodes and plays. Its window is not ported, so starting a session fails.
+/// Its sessions show in a window of that program.
 pub fn create_runtime() -> (MainThreadHost, MediaRuntime) needs { Host, std.sys.Env } fails { MediaError } {
     if std.os.target() is .MacOs && (try platform_macos.require_main_thread()) is .Err(_) {
         fail MediaError { message: "the macOS native media host must be created and run on the process main thread" }
@@ -242,7 +247,7 @@ pub fn create_runtime() -> (MainThreadHost, MediaRuntime) needs { Host, std.sys.
         runtime.release()
         fail MediaError { message: reason }
     }
-    (MainThreadHost { host: move host }, move runtime)
+    (MainThreadHost { window: WindowLoop.new(move host, WindowSettings.read(), runtime.probes.share(), runtime.frames.share()) }, move runtime)
 }
 
 /// Why a build without software decoding cannot open a window here.
@@ -395,8 +400,8 @@ pub fn MediaRuntime.start_with_audio_device(r: MediaRuntime, feedback: std.sync.
 
 priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig, requested: str, audio_device: protocol.AudioOutputDevice) -> MediaSession needs { Host } fails { MediaError } {
     if r.mode == .Test { return r.start_test(feedback, stream)? }
-    if r.mode == .Standalone { fail MediaError { message: "the Blood backend cannot open its own stream window yet" } }
     let device = (audio_device.device_name() ?? "").to_owned()
+    if r.mode == .Standalone { return r.start_in_window(feedback, stream, device)? }
     if std.os.target() is .MacOs && device != "" { require_one_device(device, r.audio_devices()?)? }
     if std.os.target() is .Linux {
         let selection = select_embedded_path(requested, r.probes.policy, shares_vulkan(r.vulkan, stream), stream, r.video_backends())
@@ -408,6 +413,43 @@ priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaF
         return MediaSession.start_embedded_windows(r.output, feedback, r.commands, r.replay_bytes, stream, r.frames)?
     }
     fail MediaError { message: "embedded video is not available on this system" }
+}
+
+/// The program's main thread opens the window and starts the session's threads.
+priv fn MediaRuntime.start_in_window(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig, device: str) -> MediaSession needs { Host } fails { MediaError } {
+    let reply = std.sync.Channel.new<Result<MediaSession, MediaError>>(1)
+    defer std.sync.Channel.close_drain(move reply) { move late => match move late { .Ok(session) => session.stop(), .Err(_) => () } }
+    let start = WindowStart {
+        commands: r.commands.share(), feedback: feedback.share(), replay_bytes: r.replay_bytes.share(), stream: stream.clone(), device: device.clone(), reply: reply.sink()
+    }
+    if !ask_host(r.commands, .Window(.Start(move start))) { fail MediaError { message: "native media host is no longer running" } }
+    match move reply.recv_timeout(START_TIMEOUT_NS) {
+        .Ok(started) => match move started { .Ok(session) => session, .Err(e) => fail e },
+        .Err(_) => fail MediaError { message: "native media host did not start on the UI thread" },
+    }
+}
+
+/// Asks the window for something and waits for it. A runtime without a window has nothing to do.
+priv fn MediaRuntime.ask_window(r: MediaRuntime, late: str, command: (move std.sync.Sink<Result<(), MediaError>>) -> WindowCommand) fails { MediaError } {
+    if r.mode != .Standalone { return }
+    let reply = std.sync.Channel.new<Result<(), MediaError>>(1)
+    defer reply.release()
+    if !ask_host(r.commands, .Window(command(reply.sink()))) { fail MediaError { message: "native media host is no longer running" } }
+    match reply.recv_timeout(CONTROL_TIMEOUT_NS) {
+        .Ok(.Ok(_)) => (),
+        .Ok(.Err(e)) => fail e,
+        .Err(_) => fail MediaError { message: late.clone() },
+    }
+}
+
+/// Moves, shows or hides the `opennow-streamer` program's window. Inside Qt it does nothing.
+pub fn MediaRuntime.update_surface(r: MediaRuntime, surface: protocol.RenderSurface) fails { MediaError } {
+    r.ask_window("native media host did not apply the shell surface update", { move reply => .Surface { surface: surface.clone(), reply: move reply } })?
+}
+
+/// Gives the mouse to the game in that window, or takes it back. Inside Qt it does nothing.
+pub fn MediaRuntime.toggle_pointer_lock(r: MediaRuntime) fails { MediaError } {
+    r.ask_window("native media host did not apply the runtime control", { move reply => .TogglePointerLock { reply: move reply } })?
 }
 
 /// macOS would play on the default device when the chosen one is gone.

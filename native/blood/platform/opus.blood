@@ -122,6 +122,29 @@ fn MediaPipeline.run_opus(p: MediaPipeline, opus: OpusLibrary, move first: OpusD
     }
 }
 
+/// Starts the thread that decodes the sound, or answers why it could not start.
+fn MediaSession.start_opus(mut s: MediaSession, name: str, opus: OpusLibrary, move decoder: OpusDecoder) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let spawned = std.sys.Thread.spawn<(MediaPipeline, OpusLibrary, OpusDecoder), ()>((s.pipeline.share(), opus, move decoder), options) { move job =>
+        let (pipeline, library, first) = move job
+        pipeline.run_opus(library, move first)
+        pipeline.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (pipeline, _, unused) = move arg
+            pipeline.release()
+            unused.release()
+            .Some("failed to start $name: $error")
+        }
+    }
+}
+
 /// False when there is no decoder for `channels`; the one before it then stays.
 priv fn MediaPipeline.set_channels(p: MediaPipeline, opus: OpusLibrary, mut decoder: Vec<OpusDecoder>, channels: u8) -> bool needs { NativeLoader, OpusCalls } {
     if channels.to_u64() == decoder[0].channels { return true }

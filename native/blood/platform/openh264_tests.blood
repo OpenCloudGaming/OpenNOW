@@ -14,7 +14,7 @@ priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
 }
 
 /// None, with a note, where this machine has no OpenH264 library.
-priv fn openh264_library() -> Option<OpenH264Library> needs { NativeLoader, platform_linux.sys.C } {
+fn openh264_library() -> Option<OpenH264Library> needs { NativeLoader, platform_linux.sys.C } {
     match try OpenH264Library.open() {
         .Ok(found) => .Some(found),
         .Err(e) => {

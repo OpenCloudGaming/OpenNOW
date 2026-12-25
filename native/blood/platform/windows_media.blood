@@ -153,7 +153,7 @@ fn MediaSession.start_embedded_windows(
     let session = MediaSession { pipeline: move pipeline, frames: frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
     let failed = session.start_windows_worker("opennow-embedded-d3d11-publish", .Publish(D3d11Publisher { notifier: notifier.share(), ready: move ready }))
     if failed.is_none() { failed = session.start_windows_worker("opennow-embedded-d3d11-submit", .Submit(notifier.share())) }
-    if failed.is_none() { failed = session.start_windows_worker("opennow-embedded-opus-decode", .Sound { pipeline: session.pipeline.share(), opus, decoder: move decoder }) } else { decoder.release() }
+    if failed.is_none() { failed = session.start_opus("opennow-embedded-opus-decode", opus, move decoder) } else { decoder.release() }
     notifier.release()
     if failed is .Some(message) {
         session.stop()
@@ -165,17 +165,12 @@ fn MediaSession.start_embedded_windows(
 linear enum WindowsWork {
     Publish(D3d11Publisher)
     Submit(D3d11Notifier)
-    Sound { pipeline: MediaPipeline, opus: OpusLibrary, decoder: OpusDecoder }
 }
 
 priv fn WindowsWork.release(move w: WindowsWork) needs { MediaHost } {
     match move w {
         .Publish(publisher) => publisher.release(),
         .Submit(notifier) => notifier.release(),
-        .Sound { pipeline, decoder, .. } => {
-            pipeline.release()
-            decoder.release()
-        }
     }
 }
 
@@ -188,10 +183,6 @@ priv fn WindowsWork.run(move w: WindowsWork) needs { MediaHost } {
         .Submit(notifier) => {
             notifier.run_video()
             notifier.release()
-        }
-        .Sound { pipeline, opus, decoder } => {
-            pipeline.run_opus(opus, move decoder)
-            pipeline.release()
         }
     }
 }

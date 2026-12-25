@@ -1,0 +1,168 @@
+/// Sessions in the streamer's own window. The test's thread is the program's main thread, and another one asks.
+namespace platform
+
+bundle SessionBench = { StreamHost, SdlProbe }
+
+linear struct Asker {
+    runtime: MediaRuntime
+    feedback: std.sync.Channel<MediaFeedback>
+    to_feedback: std.sync.Sink<MediaFeedback>
+    stream: MediaStreamConfig
+}
+
+priv fn Asker.release(move a: Asker) needs { Host } {
+    let Asker { runtime, feedback, to_feedback, .. } = move a
+    runtime.shutdown()
+    runtime.release()
+    feedback.release()
+    to_feedback.release()
+}
+
+priv const EXTERNAL: protocol.RenderSurfaceRect = protocol.RenderSurfaceRect { x: 10, y: 20, width: 320, height: 240 }
+
+/// How the session showed pictures, in order, and what else was said on the way.
+struct Showing { backends: Vec<str>, notes: Vec<str>, problems: Vec<str> }
+
+priv fn Showing.require(mut s: Showing, what: str, done: Result<(), MediaError>) { if done is .Err(e) { s.problems.push("$what: ${e.message}") } }
+
+/// Feeds the clip until the window shows a picture, or for ten seconds.
+priv fn Asker.play(a: Asker, sink: MediaSink, mut showing: Showing) needs { Host } {
+    let index = 0u64
+    for _ in 0..100 {
+        if index < CLIP.len() {
+            let unit: Vec<u8> = []
+            if (try unit.push_hex_decoded(CLIP[index])).is_ok() { let _ = sink.push(frame_of(.H264, index.to_u32() + 1, unit, true)) }
+            index += 1
+        }
+        while a.feedback.recv_timeout(100_000_000) is .Ok(report) {
+            match report {
+                .PlaybackStarted { backend } => return showing.backends.push(backend)
+                .BackendFallback { from, to, reason } => showing.notes.push("$from -> $to: $reason")
+                .OutputError { message } => showing.problems.push("output: $message")
+                .DecoderError { codec, message } => showing.problems.push("$codec: $message")
+                _ => ()
+            }
+        }
+    }
+    showing.problems.push("no picture")
+}
+
+/// One session, using all that a player can use. `breaks` makes its Linux decoder fail half way.
+priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
+    let showing = Showing { backends: [], notes: [], problems: [] }
+    if (try a.runtime.toggle_pointer_lock()) != .Err(MediaError { message: "native media output is not active" }) { showing.problems.push("locked the mouse without a window") }
+    let surface = protocol.RenderSurface { rect: .Some(protocol.RenderSurfaceRect { x: 10, y: 20, width: 320, height: 240 }), visible: true }
+    showing.require("early surface", try a.runtime.update_surface(surface))
+    let device = match try protocol.AudioOutputDevice.new("") { .Ok(any) => any, .Err(_) => return showing }
+    let session = match move (try a.runtime.start_with_audio_device(a.to_feedback, a.stream, "auto", device)) {
+        .Ok(session) => session
+        .Err(e) => {
+            showing.problems.push(e.message.clone())
+            return showing
+        }
+    }
+    let sink = session.sink()
+    a.play(sink, mut showing)
+    if breaks {
+        let _ = sink.push(frame_of(.H264, 9, [], true))
+        a.play(sink, mut showing)
+    }
+    let control = session.control()
+    control.update_cursor("start", [0u8, 0])
+    showing.require("pointer lock", try a.runtime.toggle_pointer_lock())
+    session.set_paused(true)
+    session.set_paused(false)
+    showing.require("hiding", try a.runtime.update_surface(protocol.RenderSurface {}))
+    showing.require("showing again", try a.runtime.update_surface(surface))
+    while a.feedback.try_recv().is_ok() { () }
+    let unit: Vec<u8> = []
+    if (try unit.push_hex_decoded(CLIP[0])).is_ok() { let _ = sink.push(frame_of(.H264, 20, unit, true)) }
+    if next_of(a.feedback, { report => report is .VideoFrameAccepted { frame_index: .Some(20), .. } }).is_none() { showing.problems.push("nothing decoded after the pause") }
+    control.release()
+    sink.release()
+    session.stop()
+    if (try a.runtime.toggle_pointer_lock()).is_ok() { showing.problems.push("the window outlived its session") }
+    showing
+}
+
+/// Runs a session on SDL's `driver`, or says why this machine cannot.
+priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, breaks: bool) -> Option<Showing> needs { SessionBench, std.sys.Env } fails { MediaError } {
+    let .Some(_) = probe(driver) else { return .None }
+    if openh264_library().is_none() { return .None }
+    let created = match move (try create_runtime()) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            // The tests' thread is not the main one.
+            if std.os.target() is .MacOs { return .None }
+            fail e
+        }
+    }
+    let (host, runtime) = move created
+    host.window.settings = WindowSettings { external: true, takes_input: true }
+    host.window.selection = .Some(selection.clone())
+    let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+    let asker = Asker { runtime: move runtime, to_feedback: feedback.sink(), feedback: move feedback, stream: MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() } }
+    let spawned = std.sys.Thread.spawn<(Asker, bool), Showing>((move asker, breaks), std.sys.Thread.Options { name: .Some("asker") }) { move job =>
+        let (asking, breaking) = move job
+        let showing = asking.watch(breaking)
+        asking.release()
+        showing
+    }
+    match move spawned {
+        .Ok(thread) => {
+            host.run()
+            .Some(std.sys.Thread.join(move thread))
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (unused, _) = move arg
+            unused.release()
+            host.run()
+            fail MediaError { message: "$error" }
+        }
+    }
+}
+
+priv fn log_showing(s: Showing) needs { platform_linux.sys.C } {
+    platform_linux.sys.log("BACKENDS ${std.text.join(s.backends, " | ")} NOTES ${std.text.join(s.notes, " | ")} PROBLEMS ${std.text.join(s.problems, " | ")}")
+}
+
+test "a session decodes in software and shows in a window of its own" {
+    provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
+        let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Software, use_vulkan_output: false, fallback_reason: .None }, false)? else { return }
+        log_showing(s)
+        assert s.problems.is_empty() && s.backends == ["OpenH264/SDL"] && s.notes.is_empty()
+    } }
+}
+
+@target(os: "linux")
+test "a session's Linux decoder may fail to start, or half way, and software goes on" {
+    provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
+        for (preference, breaks) in [(platform_linux.DecoderPreference.VaApiOnly, false), (.SoftwareOnly, true)] {
+            let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Hardware(preference), use_vulkan_output: false, fallback_reason: .None }, breaks)? else { return }
+            log_showing(s)
+            assert s.problems.is_empty() && s.notes.len() == 1
+            if breaks {
+                assert s.backends == ["Linux decoder/SDL NV12", "OpenH264/SDL"]
+                assert s.notes[0] == "Linux decoder pipeline -> OpenH264/SDL: Linux decoder rejected encoded video framing: invalid media format: video access unit is empty"
+            } else {
+                assert s.backends == ["OpenH264/SDL"]
+                assert s.notes[0].starts_with("Linux decoder pipeline -> OpenH264/SDL: Linux hardware media startup failed: ")
+            }
+        }
+    } }
+}
+
+@target(os: "linux")
+test "a session shows on a real X server, through Vulkan where it can" {
+    provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
+        if std.sys.Env.var_non_empty("DISPLAY").is_none() {
+            platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
+            return
+        }
+        let .Some(s) = show_session(c"x11", LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: true, fallback_reason: .None }, false)? else { return }
+        log_showing(s)
+        // Without a Vulkan driver SDL draws instead, and the session says so.
+        assert s.problems.is_empty() && (s.backends == ["Linux decoder/Vulkan"] && s.notes.is_empty() || s.backends == ["Linux decoder/SDL NV12"] && s.notes.len() == 1)
+    } }
+}

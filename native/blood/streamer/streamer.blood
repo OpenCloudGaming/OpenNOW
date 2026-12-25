@@ -6,14 +6,14 @@ pub bundle Host = { engine.Host, std.sys.Stdio }
 
 priv const READ_AT_ONCE: u64 = 65_536
 
-pub fn main() -> u8 { provide { std.sys.Host, std.Unsafe } { provide { engine.Host, Commands } { run() } } }
+pub fn main() -> u8 { provide { std.sys.Host, std.Unsafe } { provide { engine.Host, platform.StreamWindowCalls, Commands } { run() } } }
 
 /// The way into [[serve]]. Only an exported function can give another thread the environment.
 priv shareable extern service Commands {
     fn serve(runtime: u64) -> i32 = "opennow_streamer_serve";
 }
 
-priv fn run() -> u8 needs { Host, Commands, std.sys.Env } {
+priv fn run() -> u8 needs { Host, platform.StreamWindowCalls, Commands, std.sys.Env } {
     // The core has no other way to see this program's log.
     if std.sys.Env.var("OPENNOW_STREAMER_LOG_FILE") is .Some(path) { let _ = try protocol.log.set_log_file(path) }
     let created = match move (try platform.create_runtime()) {

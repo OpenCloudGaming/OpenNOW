@@ -82,7 +82,7 @@ test "the decoding thread plays mono on both sides, fills gaps and leaves nothin
             pipeline: MediaPipeline.new(output.share(), b.to_feedback.share(), b.runtime.commands.share(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Absent)
             frames: b.runtime.frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>()
         }
-        assert session.start_windows_worker("sound-test", .Sound { pipeline: session.pipeline.share(), opus, decoder: move decoder }).is_none()
+        assert session.start_opus("sound-test", opus, move decoder).is_none()
         for (channels, contiguous, plays) in [(1u8, true, 960u64), (1, false, 1920), (2, true, 960), (2, false, 1920)] {
             output.clear()
             assert session.pipeline.audio.push(EncodedFrame { contiguous, ..frame_of(.Opus { channels }, 1, mono, false) }) == .Queued

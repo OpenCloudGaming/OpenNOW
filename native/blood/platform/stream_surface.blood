@@ -1,0 +1,118 @@
+/// The streamer's window with its place on the screen and the thread that reads its mouse.
+namespace platform
+
+linear struct StreamSurface {
+    window: StreamWindow
+    /// Its place in the shell's window. A window of its own has none.
+    shell: Option<ShellSurface>
+    /// Why the shell cannot take the window in.
+    no_shell: str
+    /// Linux with X11 only.
+    mouse: Vec<LinuxXInputController>
+    visible: bool = false
+}
+
+/// The calls that only the `opennow-streamer` program makes. The library inside Qt gets none of them.
+pub bundle StreamWindowCalls = { SdlWindowCalls, XWindowCalls, ShellWindowCalls, ShellAppKit, XCalls, XSymbols, OpenH264Calls }
+
+bundle StreamHost = { Host, StreamWindowCalls }
+
+/// Takes `sdl` over, and stops it when that fails. The window starts out hidden.
+fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, shortcuts: StreamShortcutBindings, captured: CapturedInputQueue) -> StreamSurface needs { StreamHost } fails { MediaError } {
+    let takes_input = settings.external && settings.takes_input && !(std.os.target() is .MacOs)
+    let mouse = Vec.new_linear<LinuxXInputController>()
+    if std.os.target() is .Linux && takes_input && sdl.driver_name() == "x11" {
+        match move (try LinuxXInputController.start(captured.share())) {
+            .Ok(controller) => mouse.push_linear(move controller)
+            .Err(e) => protocol.log.log_async("WARN", "raw-mouse", "Dedicated Linux XInput2 unavailable; retaining SDL raw motion: ${e.message}")
+        }
+    }
+    let owner: MouseOwner = if mouse.is_empty_linear() { .Sdl } else { .XInputWhileLocked }
+    let input = WindowInput.new(takes_input, owner, shortcuts.clone(), std.time.Instant { ns: std.sys.Clock.now() })
+    let window = match move (try StreamWindow.open(sdl, settings, if settings.external { flags } else { flags | WINDOW_BORDERLESS }, input)) {
+        .Ok(window) => window
+        .Err(e) => {
+            stop_mouse(move mouse)
+            fail e
+        }
+    }
+    let shell: Option<ShellSurface> = .None
+    let no_shell = ""
+    if !settings.external { match try ShellSurface.of(window) { .Ok(found) => { shell = .Some(found) }, .Err(e) => { no_shell = e.message } } }
+    StreamSurface { window: move window, shell, no_shell, mouse: move mouse }
+}
+
+priv fn stop_mouse(move mouse: Vec<LinuxXInputController>) needs { StreamHost } {
+    mouse.drain_with { move controller => if std.os.target() is .Linux { controller.stop() } else { foreign(move controller) } }
+}
+
+fn StreamSurface.release(move s: StreamSurface) needs { StreamHost } {
+    s.hide()
+    let StreamSurface { window, mouse, .. } = move s
+    stop_mouse(move mouse)
+    window.release()
+}
+
+/// Shows the window where `surface` says, or hides it. Answers where it is now.
+fn StreamSurface.place(mut s: StreamSurface, surface: protocol.RenderSurface) -> Option<protocol.RenderSurfaceRect> needs { StreamHost } fails { MediaError } {
+    let wanted: Option<protocol.RenderSurfaceRect> = if surface.visible { surface.rect } else { .None }
+    let .Some(rect) = wanted else {
+        s.hide()
+        return .None
+    }
+    if s.window.settings.external {
+        s.window.move_to(surface.screen_rect ?? rect)
+        s.window.show()
+        if !s.visible { s.window.raise() }
+    } else {
+        let .Some(shell) = s.shell else { fail MediaError { message: s.no_shell.clone() } }
+        let place = shell
+        let attached = try place.attach(s.window, surface, rect)
+        s.shell = .Some(place)
+        attached?
+    }
+    s.visible = true
+    .Some(rect)
+}
+
+fn StreamSurface.hide(mut s: StreamSurface) needs { StreamHost } {
+    s.window.release_input()
+    s.follow_mouse(false)
+    if s.shell is .Some(shell) {
+        let place = shell
+        if (try place.hide(s.window)) is .Err(e) { protocol.log.log_async("WARN", "stream-window", e.message) }
+        s.shell = .Some(place)
+    }
+    if s.window.settings.external { s.window.hide() }
+    s.visible = false
+}
+
+/// Lets the mouse thread report, but only while the game has the mouse.
+priv fn StreamSurface.follow_mouse(s: StreamSurface, on: bool) needs { StreamHost } {
+    if std.os.target() is .Linux && !s.mouse.is_empty_linear() { s.mouse[0].set_enabled(on) }
+}
+
+/// Handles what happened to the window and passes the player's input on. `stream` is the picture's own size.
+fn StreamSurface.pump(mut s: StreamSurface, stream: Extent, output: OutputBuffers) needs { StreamHost } {
+    if s.shell is .Some(shell) {
+        let place = shell
+        place.refresh(s.window)
+        s.shell = .Some(place)
+    }
+    while s.window.poll() is .Some(event) { if event is .Quit { s.hide() } else { s.window.handle(event, stream) } }
+    let input = s.window.input
+    s.follow_mouse(s.visible && input.focused && input.raw_thread_captures())
+    // Before anything is drawn, because drawing may wait for the display.
+    s.window.forward_input(output)
+}
+
+fn StreamSurface.set_paused(mut s: StreamSurface, paused: bool) needs { StreamHost } {
+    if !paused { return s.window.resume_input() }
+    s.window.pause_input()
+    s.follow_mouse(false)
+}
+
+/// Inside the shell, the shell draws the cursor.
+fn StreamSurface.update_cursor(mut s: StreamSurface, message: [u8], stream: Extent) needs { StreamHost } {
+    if s.window.settings.external { s.window.apply_cursor(message, stream) }
+}

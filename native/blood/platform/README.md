@@ -2,8 +2,9 @@
 
 Port of `native/opennow-streamer/crates/opennow-streamer-platform`. Names, limits and messages match
 the Rust crate. It covers what the Qt application uses inside its own process, and what the separate
-`opennow-streamer` program needs to describe the machine. That program's SDL window is not ported yet, so
-starting a session in it fails with a message.
+`opennow-streamer` program needs: to describe the machine, and to show sessions in a window of its own. That
+window works with software H.264 and, on Linux, with the hardware decoders. The Direct3D window of Windows and
+the VideoToolbox window of macOS are not ported yet: there it decodes H.264 in software and refuses other codecs.
 
 ## Libraries to ship
 
@@ -52,8 +53,10 @@ missing one, except that Linux then tries the system's own SDL2 and Opus.
   long as the channel is used: a Blood channel closes for good when its last sink is released.
 - **`set_paused` cannot fail.** It decides whether the next session starts paused. Pause a running
   session with `MediaSession.set_paused`.
-- **`update_surface` and `control` are not here.** They only act on the separate program's window. In
-  Rust they do nothing and succeed for an embedded runtime.
+- **`update_surface` and `toggle_pointer_lock` act on the separate program's window.** For an embedded
+  runtime they do nothing and succeed, as in Rust. `toggle_pointer_lock` is Rust's `control(PointerLock)`.
+- **The window's main thread starts its sessions,** and needs `platform.StreamWindowCalls` besides
+  `platform.Host`. Nothing else leads to the window or to OpenH264, so the library inside Qt has neither.
 - **Pasted text** reaches the engine as `CapturedInput.Text { paste }`, a number. Collect the text with
   `CapturedInputQueue.take_text`.
 - **On macOS the server's cursor updates go nowhere,** as in Rust: its embedded session ignores them.
@@ -72,7 +75,8 @@ Some tests need more than the package, and say `SKIPPED` without it:
 - The live macOS session needs a Mac with a hardware H.264 decoder. Its decisions are tested on every system.
 - The sound tests need the libraries above where the system finds libraries, and `SDL_AUDIODRIVER=dummy`
   on a machine without sound devices.
-- The X11 mouse test needs an X server, for example through `xvfb-run`.
+- The X11 mouse test and some window tests need an X server, for example through `xvfb-run`. The Vulkan window
+  test draws with SDL instead where there is no Vulkan driver.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust
 crate, byte for byte:
