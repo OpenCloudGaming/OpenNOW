@@ -133,3 +133,46 @@ pub fn AesBlock.release(move c: AesBlock) needs { Native } {
     let AesBlock { ctx } = move c
     Native.cipher_free(ctx)
 }
+
+/// The ciphertext is not whole blocks, or its padding is wrong.
+@derive(Copy, Eq, Show) pub struct InvalidPadding {}
+
+/// AES-CBC with PKCS#7 padding; the key's length picks AES-128 or AES-256. It does not detect changes to
+/// the ciphertext, so use it only where a protocol fixes it, and [[AesGcm]] otherwise.
+pub fn aes_cbc_encrypt(key: [u8], iv: [u8; 16], plain: [u8]) -> Vec<u8> needs { Native } fails { InvalidKey } {
+    let ctx = gcm_ctx(cbc_kind(key)?, key, 1)
+    defer Native.cipher_free(ctx)
+    cbc_run(ctx, iv, plain, 1) ?? []
+}
+
+pub fn aes_cbc_decrypt(key: [u8], iv: [u8; 16], sealed: [u8]) -> Vec<u8> needs { Native } fails { InvalidKey, InvalidPadding } {
+    let ctx = gcm_ctx(cbc_kind(key)?, key, 0)
+    defer Native.cipher_free(ctx)
+    if sealed.len() == 0 || sealed.len() % 16 != 0 { fail InvalidPadding {} }
+    cbc_run(ctx, iv, sealed, 0)?
+}
+
+priv fn cbc_kind(key: [u8]) -> CipherKind needs { Native } fails { InvalidKey } {
+    match key.len() {
+        16 => Native.aes_128_cbc()
+        32 => Native.aes_256_cbc()
+        _ => fail InvalidKey {}
+    }
+}
+
+priv fn cbc_run(ctx: CipherCtx, iv: [u8], data: [u8], encrypt: i32) -> Vec<u8> needs { Native } fails { InvalidPadding } {
+    assert Native.cipher_init(ctx, .None, .None, .None, .Some(iv), encrypt) == 1
+    let out = Vec.filled<u8>(data.len() + 16, 0)
+    let n: i32 = 0
+    if data.len() > 0 { assert Native.cipher_update(ctx, mut out, mut n, data, c_len(data.len())) == 1 }
+    let last: [u8; 32] = [0u8; 32]
+    let more: i32 = 0
+    if Native.cipher_final(ctx, mut last, mut more) != 1 {
+        clear_errors()
+        fail InvalidPadding {}
+    }
+    let whole = n.to_u64()
+    for i in 0..more.to_u64() { out[whole + i] = last[i] }
+    out.truncate(whole + more.to_u64())
+    out
+}

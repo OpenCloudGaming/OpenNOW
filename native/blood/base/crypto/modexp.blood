@@ -1,0 +1,27 @@
+namespace base.crypto
+
+/// `base^exponent mod modulus` on big-endian numbers, for finite-field Diffie-Hellman. The result is as
+/// long as `modulus`, with leading zeros kept. Time does not depend on the exponent's value. The modulus
+/// must be odd and above 1, which every Diffie-Hellman prime is.
+pub fn mod_exp(base: [u8], exponent: [u8], modulus: [u8]) -> Vec<u8> needs { Native } {
+    let b = Native.bn_new()
+    defer Native.bn_free(b)
+    let e = Native.bn_new()
+    defer Native.bn_free(e)
+    let m = Native.bn_new()
+    defer Native.bn_free(m)
+    let r = Native.bn_new()
+    defer Native.bn_free(r)
+    let ctx = Native.bn_ctx_new()
+    defer Native.bn_ctx_free(ctx)
+    let _ = Native.bn_decode(base, c_len(base.len()), b)
+    let _ = Native.bn_decode(exponent, c_len(exponent.len()), e)
+    let _ = Native.bn_decode(modulus, c_len(modulus.len()), m)
+    assert modulus.len() > 0 && modulus[modulus.len() - 1] & 1 == 1
+    assert Native.bn_mod(.None, b, b, m, ctx) == 1
+    assert Native.bn_mod_exp(r, b, e, m, ctx, .None) == 1
+    let width = c_len(modulus.len())
+    let out = Vec.filled<u8>(modulus.len(), 0)
+    assert Native.bn_encode(r, mut out, width) == width
+    out
+}

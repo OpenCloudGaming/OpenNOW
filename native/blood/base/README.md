@@ -16,6 +16,8 @@ once at the root: `provide { base.crypto.Native } { .. }`. It works from any thr
 | `Hkdf`, `scrypt` | `hkdf`, `hkdf_extract`, `hkdf_expand`, `scrypt` |
 | `Aes128Gcm`, `Aes256Gcm` | `AesGcm` (the key's length picks the cipher) |
 | AES-CTR, one AES block | `AesCtr`, `AesBlock` |
+| `cbc::Encryptor`, `Decryptor` with PKCS#7 | `aes_cbc_encrypt`, `aes_cbc_decrypt` |
+| `BigUint::modpow` on secrets | `mod_exp(base, exponent, modulus)`, as long as the modulus |
 | `p256` ECDH | `p256_generate`, `p256_public`, `p256_ecdh` |
 | `ed25519_dalek` `verify_strict`, `sign` | `ed25519_verify_strict`, `ed25519_sign`, `ed25519_public` |
 | `subtle::ConstantTimeEq` | `constant_time_eq` |

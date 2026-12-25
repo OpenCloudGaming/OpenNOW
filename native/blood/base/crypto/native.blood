@@ -14,6 +14,7 @@ namespace base.crypto
 @repr(transparent) @derive(Copy) pub struct EcGroup { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct EcPoint { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct BigNum { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct BnCtx { priv raw: u64 }
 
 const NID_P256: i32 = 415
 const PKEY_HKDF: i32 = 1036
@@ -53,6 +54,8 @@ pub shareable extern service Native {
     fn aes_256_ctr() -> CipherKind = "EVP_aes_256_ctr";
     fn aes_128_ecb() -> CipherKind = "EVP_aes_128_ecb";
     fn aes_256_ecb() -> CipherKind = "EVP_aes_256_ecb";
+    fn aes_128_cbc() -> CipherKind = "EVP_aes_128_cbc";
+    fn aes_256_cbc() -> CipherKind = "EVP_aes_256_cbc";
     fn cipher_new() -> CipherCtx = "EVP_CIPHER_CTX_new";
     fn cipher_free(ctx: CipherCtx) = "EVP_CIPHER_CTX_free";
     fn cipher_init(ctx: CipherCtx, kind: Option<CipherKind>, engine: Option<Unused>, @ptr key: Option<[u8]>, @ptr iv: Option<[u8]>, encrypt: i32) -> i32 = "EVP_CipherInit_ex";
@@ -100,6 +103,10 @@ pub shareable extern service Native {
     fn bn_constant_time(n: BigNum, flag: i32) = "BN_set_flags";
     fn bn_is_zero(n: BigNum) -> i32 = "BN_is_zero";
     fn bn_cmp(a: BigNum, b: BigNum) -> i32 = "BN_cmp";
+    fn bn_ctx_new() -> BnCtx = "BN_CTX_new";
+    fn bn_ctx_free(ctx: BnCtx) = "BN_CTX_free";
+    fn bn_mod(none: Option<Unused>, out: BigNum, n: BigNum, modulus: BigNum, ctx: BnCtx) -> i32 = "BN_div";
+    fn bn_mod_exp(out: BigNum, base: BigNum, exponent: BigNum, modulus: BigNum, ctx: BnCtx, none: Option<Unused>) -> i32 = "BN_mod_exp_mont_consttime";
 }
 
 priv fn c_len(n: u64) -> i32 {

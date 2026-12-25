@@ -153,3 +153,34 @@ test "comparison and random behave at the edges" {
         assert random_bytes(0).len() == 0 && random_bytes(33) != random_bytes(33)
     }
 }
+
+test "mod_exp matches a 1024-bit result from Python and keeps leading zeros" {
+    provide { Native } {
+        let prime = hex("ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff")
+        assert std.enc.hex_str(mod_exp([2u8], hex("a170b33839263059f28c105d1fb17c2390c192cfd3ac94af0f21ddb66cad4a268d116ece1738f7d93d9c172411e20b8f6b0d549b6f03675a1600a35a099950d836f675cc81e74ef5e8e25d940ed904759531985d5d9dc9f81818e811892f902bd23f0824128b2f330c5c7fd0a6a3a4506513270e269e0d37f2a74de452e6b438"), prime)) == "2abccedec482d6b4b5f9e4ad659d68ee553247e7d7343da3d0304feaea50a03fe212a4fb493b4993dba09297d079ec5e70de9f8e578a84fdc5ee2c97db9e694ceac13b1200b7ae1d515ed5fddd62c399daf6ca045b7cdf0923c54d9834939315530bb84093717c62fff08e37fa22e00c3682c14c369bb406f9b50cc912877d68"
+        assert mod_exp([2u8], [3u8], prime)[126..] == [0u8, 8]
+        assert mod_exp([9u8], [2u8], [0u8, 7]) == [0u8, 4] && mod_exp([5u8], [0u8], [7u8]) == [1u8]
+    }
+}
+
+test "AES-CBC matches the openssl program and refuses bad padding" {
+    provide { Native } {
+        let iv: [u8; 16] = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let short = hex("2b7e151628aed2a6abf7158809cf4f3c")
+        let long = hex("2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c")
+        assert std.enc.hex_str(aes_cbc_encrypt(short, iv, b"secret")?) == "49119a15e6eea54a0d69b118913ea29c"
+        assert std.enc.hex_str(aes_cbc_encrypt(short, iv, b"")?) == "c84af0b613435d5d9182801a9bd9320b"
+        assert std.enc.hex_str(aes_cbc_encrypt(long, iv, b"exactly sixteen!")?) == "86b3e7164479223992bd403ee9fed6134d9ad04069248644f540ddd9ac5a4053"
+        for text in ["", "secret", "exactly sixteen!", "more than one block of text"] {
+            for key in [short.clone(), long] { assert aes_cbc_decrypt(key, iv, aes_cbc_encrypt(key, iv, text)?)? == std.bytes.of_str(text) }
+        }
+        let sealed = aes_cbc_encrypt(short, iv, b"secret")?
+        iv[15] = iv[15] ^ 0x10
+        for bad in [sealed, Vec.new<u8>(), sealed[..15].to_vec()] {
+            let refused = false
+            try { let _ = aes_cbc_decrypt(short, iv, bad)? } catch { InvalidPadding {} => refused = true, InvalidKey {} => assert false }
+            assert refused
+        }
+        assert (try aes_cbc_encrypt(b"short", iv, b"")).is_err()
+    }
+}
