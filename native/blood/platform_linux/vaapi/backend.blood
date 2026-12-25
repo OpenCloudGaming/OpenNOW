@@ -36,7 +36,11 @@ priv struct Picture {
 }
 
 /// Both fields of a frame share one.
-priv linear struct Surface { id: u32, export: Option<Shared<Mutex<Export>>> }
+priv linear struct Surface { id: u32, size: platform_linux.h264.Resolution, export: Option<Shared<Mutex<Export>>> }
+
+/// Surfaces kept for later pictures, those still on screen included. More than a full queue and the pictures a
+/// presenter works on never wait here.
+const MOST_IDLE: u64 = 8
 
 pub linear struct Backend {
     priv display: Shared<Mutex<Display>>
@@ -46,6 +50,9 @@ pub linear struct Backend {
     priv old_contexts: Vec<u32>
     priv pictures: Vec<Picture>
     priv surfaces: Vec<Surface>
+    /// Surfaces no picture uses, oldest first. A new surface costs the kernel fresh memory, most of a 4K
+    /// picture's time, so the next picture takes one of these once nobody shows it.
+    priv idle: Vec<Surface>
     pub coded_size: platform_linux.h264.Resolution
     pub shown_size: platform_linux.h264.Resolution
 }
@@ -75,7 +82,7 @@ pub fn Backend.new(move display: Display) -> Backend needs { Raw, platform_linux
     match try start(va, size) {
         .Ok(context) => Backend {
             display: Shared.new_mutex(move display), va, context, old_contexts: [], pictures: []
-            surfaces: Vec.new_linear<Surface>(), coded_size: size, shown_size: size
+            surfaces: Vec.new_linear<Surface>(), idle: Vec.new_linear<Surface>(), coded_size: size, shown_size: size
         },
         .Err(e) => {
             display.release()
@@ -126,12 +133,13 @@ pub fn Backend.run(mut b: Backend, parser: platform_linux.h264.Parser, command: 
     match command {
         .NewSequence { sps } => b.new_sequence(sps)?,
         .NewPicture { picture, timestamp } => {
-            let made = try b.va.create_surface(allocation.width, allocation.height)
-            let id = match made {
-                .Ok(id) => id,
-                .Err(e) => fail VaError { message: "Failed to export video frame to vaapi picture!: $e" },
+            let id = match b.take_idle(allocation) {
+                .Some(id) => id,
+                .None => b.va.create_surface(allocation.width, allocation.height) catch {
+                    e => fail VaError { message: "Failed to export video frame to vaapi picture!: $e" }
+                },
             }
-            b.surfaces.push_linear(Surface { id, export: .None })
+            b.surfaces.push_linear(Surface { id, size: allocation, export: .None })
             b.add_picture(picture, timestamp, b.context, id)
         },
         .NewFieldPicture { picture, timestamp, first } => {
@@ -169,6 +177,23 @@ pub fn Backend.run(mut b: Backend, parser: platform_linux.h264.Parser, command: 
     }
 }
 
+/// The longest unused surface of `size` that nobody shows any more. Its descriptors go, because every decoded
+/// picture is exported anew.
+priv fn Backend.take_idle(mut b: Backend, size: platform_linux.h264.Resolution) -> Option<u32> needs { Raw, platform_linux.sys.C } {
+    let found = b.idle.find_index({ s =>
+        s.size == size && (match s.export { .Some(export) => export.strong_count() == 1, .None => true })
+    })
+    let .Some(at) = found else { return .None }
+    let Surface { id, export, .. } = b.idle.remove(at) catch { _ => return .None }
+    if move export is .Some(e) { release_export(move e) }
+    .Some(id)
+}
+
+priv fn Backend.drop_idle(mut b: Backend) needs { Raw, platform_linux.sys.C } {
+    let va = b.va
+    std.mem.replace(mut b.idle, Vec.new_linear<Surface>()).drain_with { move s => release_surface(va, move s) }
+}
+
 priv fn Backend.new_sequence(mut b: Backend, sps: platform_linux.h264.Sps) needs { Raw, platform_linux.sys.C } fails { VaError } {
     b.shown_size = sps.display_resolution()
     b.coded_size = sps.coded_resolution()
@@ -179,6 +204,7 @@ priv fn Backend.new_sequence(mut b: Backend, sps: platform_linux.h264.Sps) needs
     }
     b.old_contexts.push(b.context)
     b.context = context
+    b.drop_idle()
 }
 
 priv fn Backend.add_picture(mut b: Backend, number: u64, timestamp: u64, context: u32, surface: u32) {
@@ -242,7 +268,7 @@ priv fn dma_buf_layers(layers: Vec<PrimeLayer>) -> Vec<platform_linux.DmaBufLaye
     out
 }
 
-/// Frees what belongs only to pictures `decoder` no longer holds.
+/// Frees what belongs only to pictures `decoder` no longer holds, except for surfaces that can be used again.
 pub fn Backend.sweep(mut b: Backend, decoder: platform_linux.h264.Decoder) needs { Raw, platform_linux.sys.C } {
     let kept: Vec<Picture> = []
     let all = std.mem.take(mut b.pictures)
@@ -256,7 +282,10 @@ pub fn Backend.sweep(mut b: Backend, decoder: platform_linux.h264.Decoder) needs
     b.pictures = kept
     let surfaces = std.mem.replace(mut b.surfaces, Vec.new_linear<Surface>())
     surfaces.drain_with { move s =>
-        if b.pictures.view_of().any({ p => p.surface == s.id }) { b.surfaces.push_linear(move s) } else { release_surface(b.va, move s) }
+        if b.pictures.view_of().any({ p => p.surface == s.id }) { b.surfaces.push_linear(move s) } else { b.idle.push_linear(move s) }
+    }
+    while b.idle.len_linear() > MOST_IDLE {
+        if move (try b.idle.remove(0)) is .Ok(oldest) { release_surface(b.va, move oldest) }
     }
     let contexts = std.mem.take(mut b.old_contexts)
     for id in contexts {
@@ -265,7 +294,7 @@ pub fn Backend.sweep(mut b: Backend, decoder: platform_linux.h264.Decoder) needs
 }
 
 priv fn release_surface(va: Va, move s: Surface) needs { Raw, platform_linux.sys.C } {
-    let Surface { id, export } = move s
+    let Surface { id, export, .. } = move s
     va.destroy_surface(id)
     if move export is .Some(e) { release_export(move e) }
 }
@@ -273,8 +302,10 @@ priv fn release_surface(va: Va, move s: Surface) needs { Raw, platform_linux.sys
 /// Shown pictures stay valid.
 pub fn Backend.release(move b: Backend) needs { Raw, platform_linux.sys.C } {
     b.sweep(platform_linux.h264.Decoder.new())
-    let Backend { display, va, context, surfaces, .. } = move b
+    b.drop_idle()
+    let Backend { display, va, context, surfaces, idle, .. } = move b
     surfaces.drain_with { move s => release_surface(va, move s) }
+    idle.drain_with { move s => release_surface(va, move s) }
     va.destroy_context(context)
     release_display(move display)
 }

@@ -15,7 +15,12 @@ priv const SLOT_EXPORTS: u64 = 6
 /// Buffers that exist, and the most there were when a picture began.
 priv const SLOT_BUFFERS: u64 = 7
 priv const SLOT_MOST_BUFFERS: u64 = 8
-priv const SLOTS: u64 = 9
+/// Surfaces made in all, and pictures decoded into a surface that was still shown.
+priv const SLOT_SURFACES: u64 = 9
+priv const SLOT_OVERWRITTEN: u64 = 10
+/// One slot per surface number: the descriptor it was exported as, plus one.
+priv const SLOT_SHOWN: u64 = 11
+priv const SLOTS: u64 = 1011
 
 priv fn slot(state: u64, which: u64) -> u64 needs { sys.C } { sys.load_u64(state + 8 * which) }
 priv fn set_slot(state: u64, which: u64, value: u64) needs { sys.C } { sys.store_u64(state + 8 * which, value) }
@@ -106,7 +111,12 @@ priv fn fake_context(state: u64, _config: u32, width: i32, _height: i32, _flags:
 
 @target(os: "linux")
 @c_fn("opennow_linux_test_va_surfaces")
-priv fn fake_surfaces(state: u64, _format: u32, _width: u32, _height: u32, id: u64, _count: u32, _attributes: u64, _number: u32) -> i32 { provide { sys.C } { made(state, id) } }
+priv fn fake_surfaces(state: u64, _format: u32, _width: u32, _height: u32, id: u64, _count: u32, _attributes: u64, _number: u32) -> i32 {
+    provide { sys.C } {
+        set_slot(state, SLOT_SURFACES, slot(state, SLOT_SURFACES) + 1)
+        made(state, id)
+    }
+}
 
 @target(os: "linux")
 @c_fn("opennow_linux_test_va_buffer")
@@ -149,8 +159,11 @@ priv fn fake_on_id(state: u64, _id: u32) -> i32 { provide { sys.C } { outcome(st
 
 @target(os: "linux")
 @c_fn("opennow_linux_test_va_begin")
-priv fn fake_begin(state: u64, _context: u32, _surface: u32) -> i32 {
+priv fn fake_begin(state: u64, _context: u32, surface: u32) -> i32 {
     provide { sys.C } {
+        let shown = if surface < 1000 { slot(state, SLOT_SHOWN + surface.to_u64()) } else { 0 }
+        // Descriptor flags are only there while the descriptor is open.
+        if shown != 0 && sys.C.fcntl(shown.to_i32() - 1, 1, 0) != -1 { set_slot(state, SLOT_OVERWRITTEN, slot(state, SLOT_OVERWRITTEN) + 1) }
         set_slot(state, SLOT_MOST_BUFFERS, std.num.max(slot(state, SLOT_MOST_BUFFERS), slot(state, SLOT_BUFFERS)))
         outcome(state)
     }
@@ -163,13 +176,16 @@ priv fn fake_render(state: u64, _context: u32, _buffers: u64, _count: i32) -> i3
 /// Hands out a copy of standard input's descriptor.
 @target(os: "linux")
 @c_fn("opennow_linux_test_va_export")
-priv fn fake_export(state: u64, _surface: u32, _memory: u32, _flags: u32, to: u64) -> i32 {
+priv fn fake_export(state: u64, surface: u32, _memory: u32, _flags: u32, to: u64) -> i32 {
     provide { sys.C, vaapi.Memory } {
         let status = outcome(state)
         if status == 0 {
             set_slot(state, SLOT_EXPORTS, slot(state, SLOT_EXPORTS) + 1)
             let d = vaapi.PrimeDescriptor { num_objects: 1, num_layers: 1 }
-            d.objects[0] = vaapi.PrimeObject { fd: sys.C.fcntl(0, sys.F_DUPFD_CLOEXEC, 0), size: 6144 }
+            // A descriptor number of its own, so that nothing else opened later looks like this one.
+            let fd = sys.C.fcntl(0, sys.F_DUPFD_CLOEXEC, 200 + slot(state, SLOT_EXPORTS).to_i64())
+            if surface < 1000 { set_slot(state, SLOT_SHOWN + surface.to_u64(), (fd + 1).to_u64()) }
+            d.objects[0] = vaapi.PrimeObject { fd, size: 6144 }
             d.layers[0] = vaapi.PrimeLayer { drm_format: vaapi.FOURCC_NV12, num_planes: 2, offset: [0, 4096, 0, 0], pitch: [64, 64, 0, 0] }
             d.store(to)
         }
@@ -441,10 +457,38 @@ test "a picture's buffers are gone before the next one's are made" {
     let stream = provide { std.sys.Host } { test_stream()? }
     provide { std.Unsafe } { provide { Host, FakeVa } {
         let node = FakeNode.new(0, 0)
+        // The pictures keep the driver open, so they go first.
+        defer node.release()
         let decoded = try decode_all(node, stream)
         let most = slot(node.state, SLOT_MOST_BUFFERS)
-        node.release()
         release_frames(move decoded?)
         assert most == 4
+    } }
+}
+
+/// Decodes 30 pictures while `held` of them are on screen: the surfaces made, and the pictures overwritten.
+priv fn surfaces_for(held: u64) -> (u64, u64) needs { Host, FakeVa } fails { Error } {
+    let node = FakeNode.new(0, 0)
+    defer node.release()
+    let d = VaApiDecoder.open_on(fake_functions(), [node.path()], StreamFormat.video_default(64, 64)?)?
+    defer d.release()
+    let shown = Vec.new_linear<DecodedVideoFrame>()
+    defer release_frames(move shown)
+    for unit in small_stream_units() {
+        let frames = d.decode(EncodedVideoFrame { data: unit.0.clone(), timestamp_us: 1000, keyframe: unit.1 })?
+        frames.drain_with { move frame => shown.push_linear(move frame) }
+        while shown.len_linear() > held { if move (try shown.remove(0)) is .Ok(oldest) { oldest.release() } }
+    }
+    (slot(node.state, SLOT_SURFACES), slot(node.state, SLOT_OVERWRITTEN))
+}
+
+test "a surface is used again once its picture is off the screen, and not before" {
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let direct = surfaces_for(0)?
+        let queued = surfaces_for(6)?
+        let hoarded = surfaces_for(30)?
+        assert direct.0 <= 5 && direct.1 == 0
+        assert queued.0 <= direct.0 + 6 && queued.0 > direct.0 && queued.1 == 0
+        assert hoarded == (30, 0)
     } }
 }

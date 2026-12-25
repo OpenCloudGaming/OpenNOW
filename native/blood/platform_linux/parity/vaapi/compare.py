@@ -4,7 +4,8 @@
 Both programs load `mock_va.c`, which writes each call with a hash of its buffers. They print the pictures
 they get to the same output, so one trace holds everything in order. Calls and pictures must match line for
 line. Lines that free something may come at another time, but both must free the same things, and the mock
-says when anything is used after that or left over.
+says when anything is used after that or left over. The port uses surfaces again and Rust does not, so
+making and freeing them is left out, and the mock numbers a surface by the picture on it.
 
 The streams are those of `parity/h264`, cut into access units. Some runs also make one driver call fail, or
 change what the driver offers.
@@ -27,14 +28,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "h264"))
 from compare import ENCODED, VENDORED, Synthetic, damage, encode, units  # noqa: E402
 
-CALLS = ["SURFACES", "BUFFER", "BEGIN", "RENDER", "END", "SYNC", "EXPORT", "CONFIG", "CONTEXT"]
+CALLS = ["BUFFER", "BEGIN", "RENDER", "END", "SYNC", "EXPORT", "CONFIG", "CONTEXT"]
 DRIVERS = [
     {}, {"MOCK_NODES": "129"}, {"MOCK_NODES": ""}, {"MOCK_NO_PROFILE": "128"}, {"MOCK_NO_PROFILE": "128", "MOCK_NODES": "128"},
     {"MOCK_NO_DECODE": "128"}, {"MOCK_NO_DECODE": "128", "MOCK_NODES": "128"}, {"MOCK_NO_CONTEXT": "128"},
     {"MOCK_NO_CONTEXT": "128", "MOCK_NODES": "128"}, {"MOCK_DEAD": "128"}, {"MOCK_DEAD": "128", "MOCK_NODES": "128"},
     {"MOCK_SMALLEST": "16"}, {"MOCK_SMALLEST": "95"}, {"MOCK_SMALLEST": "128"}, {"MOCK_NO_VENDOR": "1"},
     {"MOCK_SHAPE": "1"}, {"MOCK_SHAPE": "2"}, {"MOCK_SHAPE": "3"},
-    {"MOCK_FAIL_PROFILES": "1"}, {"MOCK_FAIL_ENTRYPOINTS": "1"}, {"MOCK_FAIL_INITIALIZE": "1"},
+    {"MOCK_FAIL_SURFACES": "1"}, {"MOCK_FAIL_PROFILES": "1"}, {"MOCK_FAIL_ENTRYPOINTS": "1"}, {"MOCK_FAIL_INITIALIZE": "1"},
 ]
 
 
@@ -71,7 +72,7 @@ def split(lines):
     text = GUARD.sub("", text)
     # The port reports a refused surface as an error where Rust panics.
     text = re.sub(r'^panicked (Failed to export .*?): "(.*)"$', r"failed VaApi operation failed: \1: \2", text, flags=re.M)
-    lines = text.split("\n")[:-1]
+    lines = [line for line in text.split("\n")[:-1] if not line.startswith(("surfaces ", "- surface "))]
     return [line for line in lines if not line.startswith("- ")], collections.Counter(line for line in lines if line.startswith("- "))
 
 

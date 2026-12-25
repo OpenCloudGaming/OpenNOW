@@ -20,6 +20,7 @@ static const char *const names[] = {"config", "context", "surface", "buffer"};
 static unsigned char live[KINDS][MOST];
 static unsigned next_id[KINDS];
 static int node_of[1024], export_of[1024], exports, calls;
+static unsigned shown_by[1024];
 
 static void say(const char *format, ...) {
     char line[65536];
@@ -66,6 +67,11 @@ static VAStatus destroy(int kind, unsigned id) {
     say("- %s %u", names[kind], id);
     return VA_STATUS_SUCCESS;
 }
+
+/* The port uses surfaces again, where Rust makes one for every picture. So a trace calls a surface by the
+ * number of the picture last started on it. A surface used again too early then shows as a wrong reference. */
+static unsigned picture_on[MOST], pictures;
+static unsigned called(unsigned surface) { return surface < MOST ? picture_on[surface] : surface; }
 
 static int open_node(const char *path, int flags, int mode) {
     static int (*real)(const char *, int, ...);
@@ -199,12 +205,13 @@ static void put(const char *format, ...) {
 #define ONE(field) put(" " #field " %lld", (long long)p->field)
 
 static void picture(const VAPictureH264 *p) {
-    put(" [%u %u %u %d %d", p->picture_id, p->frame_idx, p->flags, p->TopFieldOrderCnt, p->BottomFieldOrderCnt);
+    put(" [%u %u %u %d %d", called(p->picture_id), p->frame_idx, p->flags, p->TopFieldOrderCnt, p->BottomFieldOrderCnt);
     LIST(va_reserved);
     put("]");
 }
 
 static void picture_parameters(const VAPictureParameterBufferH264 *p) {
+    if (p->CurrPic.picture_id < MOST) picture_on[p->CurrPic.picture_id] = ++pictures;
     picture(&p->CurrPic);
     for (int i = 0; i < 16; i++) picture(&p->ReferenceFrames[i]);
     ONE(picture_width_in_mbs_minus1); ONE(picture_height_in_mbs_minus1); ONE(bit_depth_luma_minus8);
@@ -260,7 +267,9 @@ VAStatus vaDestroyBuffer(VADisplay display, VABufferID id) { return destroy(BUFF
 VAStatus vaBeginPicture(VADisplay display, VAContextID context, VASurfaceID surface) {
     use(CONTEXT, context);
     use(SURFACE, surface);
-    say("begin %u %u", context, surface);
+    for (int fd = 0; fd < 1024; fd++)
+        if (export_of[fd] && shown_by[fd] == surface) say("BAD surface %u is still shown", surface);
+    say("begin %u %u", context, called(surface));
     return outcome("BEGIN");
 }
 
@@ -284,12 +293,12 @@ VAStatus vaEndPicture(VADisplay display, VAContextID context) {
 
 VAStatus vaSyncSurface(VADisplay display, VASurfaceID surface) {
     use(SURFACE, surface);
-    say("sync %u", surface);
+    say("sync %u", called(surface));
     return outcome("SYNC");
 }
 
 VAStatus vaQuerySurfaceStatus(VADisplay display, VASurfaceID surface, VASurfaceStatus *status) {
-    say("status %u", surface);
+    say("status %u", called(surface));
     *status = VASurfaceReady;
     return VA_STATUS_SUCCESS;
 }
@@ -297,7 +306,7 @@ VAStatus vaQuerySurfaceStatus(VADisplay display, VASurfaceID surface, VASurfaceS
 /* MOCK_SHAPE: 1 is two objects, 2 is two layers, 3 is an object without a size. */
 VAStatus vaExportSurfaceHandle(VADisplay display, VASurfaceID surface, uint32_t type, uint32_t flags, void *descriptor) {
     use(SURFACE, surface);
-    say("export %u %u %u", surface, type, flags);
+    say("export %u %u %u", called(surface), type, flags);
     VAStatus status = outcome("EXPORT");
     if (status) return status;
     VADRMPRIMESurfaceDescriptor *d = descriptor;
@@ -308,8 +317,9 @@ VAStatus vaExportSurfaceHandle(VADisplay display, VASurfaceID surface, uint32_t 
     for (unsigned i = 0; i < d->num_objects; i++) {
         int fd = memfd_create("surface", 0);
         export_of[fd] = ++exports;
+        shown_by[fd] = surface;
         d->objects[i].fd = fd;
-        d->objects[i].size = shape == 3 ? 0 : 100000 + surface;
+        d->objects[i].size = shape == 3 ? 0 : 100000 + called(surface);
         d->objects[i].drm_format_modifier = 0x0100000000000002 + i;
     }
     d->num_layers = shape == 2 ? 2 : 1;

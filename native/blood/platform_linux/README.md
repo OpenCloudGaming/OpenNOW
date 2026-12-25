@@ -87,6 +87,9 @@ keeps its Rust name, arguments and error cases.
 - H.264 over VA-API submits each picture at the end of its own access unit. Rust waits for the first slice of the
   next one, so it shows every picture one frame late and never shows the last. `parity/vaapi/one-picture-late.patch`
   is the same fix for Rust.
+- H.264 over VA-API decodes into surfaces it used before, once no picture needs them and nobody shows them. At most 8
+  wait for that. Rust makes a surface per picture, about 12 MB at 4K, which the kernel clears each time. A picture is
+  still exported anew each time, and its export is held until the GPU has read it, so that count says who shows it.
 - Stopping a session waits at most 3 seconds for a video thread that is stuck in its decoder, then leaves the thread
   behind and fails. A start that times out does not wait for it at all. Rust joins the thread without a limit.
 - When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
