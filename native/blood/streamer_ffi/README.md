@@ -52,6 +52,9 @@ A trap in a thread the engine started is raised again when the engine joins that
   The `webrtc` scenarios use `host/webrtc_seat.py` in its place: signaling over WebSocket, and `host/webrtc_peer`, a
   program on Rust's str0m that `seat.sh` builds with cargo. No scenario loses WebRTC packets: with 1 to 4% lost, both
   libraries now and then miss a repair, at random, so two runs never compare.
+  The `window` scenarios use `host/window.py`: the separate `opennow-streamer` programs beside the libraries, each on an X
+  server of its own from `xvfb-run`. The window must open, move, hide and come back where the shell says, show the moving
+  picture, lock and free the mouse on F8, and send a key to the seat. Without those programs, `seat.sh` leaves these out.
 
 Linux frames stand in for Rust's fake frames, and frames that are not ready or not supported are tested by status only.
 
