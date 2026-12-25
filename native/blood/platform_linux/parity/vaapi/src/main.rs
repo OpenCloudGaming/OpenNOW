@@ -33,8 +33,9 @@ fn describe(frame: &DecodedVideoFrame) -> String {
         .collect();
     let f = frame.format;
     format!(
-        "frame {} {}x{} PixelFormat.{:?} ChromaLocation.{:?} objects {} layers {}",
-        frame.timestamp_us, f.width, f.height, f.pixel_format, f.chroma_location,
+        "frame {} {}x{} PixelFormat.{:?} ColorRange.{:?} ColorMatrix.{:?} ColorTransfer.{:?} ColorPrimaries.{:?} ChromaLocation.{:?} objects {} layers {}",
+        frame.timestamp_us, f.width, f.height, f.pixel_format,
+        f.color_range, f.color_matrix, f.color_transfer, f.color_primaries, f.chroma_location,
         objects.join(","), layers.join(",")
     )
 }

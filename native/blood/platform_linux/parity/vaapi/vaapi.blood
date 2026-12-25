@@ -15,7 +15,7 @@ priv fn describe_frame(frame: DecodedVideoFrame) -> str {
         }
     }
     let f = frame.format
-    "frame ${frame.timestamp_us} ${f.width}x${f.height} ${f.pixel_format} ${f.chroma_location} objects ${std.text.join(objects, ",")} layers ${std.text.join(layers, ",")}"
+    "frame ${frame.timestamp_us} ${f.width}x${f.height} ${f.pixel_format} ${f.color_range} ${f.color_matrix} ${f.color_transfer} ${f.color_primaries} ${f.chroma_location} objects ${std.text.join(objects, ",")} layers ${std.text.join(layers, ",")}"
 }
 
 /// Keeps the last three pictures, as a presenter does.
