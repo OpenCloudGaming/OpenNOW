@@ -83,7 +83,7 @@ priv fn draw_in(w: StreamWindow, p: Probe, format: platform_linux.StreamFormat) 
     ]
     let frame = platform_linux.DecodedVideoFrame.from_planes(format, move planes, 0)
     let shown = try r.show_linux(w.sdl, frame)
-    frame.release()
+    release_picture(move frame)
     shown?
     assert looks_like(colours(p, r, 320, 240, [(160, 120)])[0], (0, 0, 255))
 }
