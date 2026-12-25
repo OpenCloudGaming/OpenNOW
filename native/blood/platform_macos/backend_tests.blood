@@ -73,8 +73,8 @@ test "the embedded backend decodes, pauses, reconfigures and stops" {
                 let sink = backend.sink()
                 let timing = FrameTiming.from_90khz(90_000, 1500)
                 assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Ok(.Accepted)
-                std.sys.Clock.sleep(std.time.millis(200))
-                assert ready.len() == 1 && sink.stats().video_decoded == 1
+                assert std.sync.Channel.recv_timeout(ready, 5_000_000_000).is_ok()
+                assert sink.stats().video_decoded == 1
                 assert (try backend.set_paused(true)).is_ok()
                 assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Ok(.Paused)
                 assert (try sink.submit_opus([1, 2, 3])) == .Ok(.Paused)
