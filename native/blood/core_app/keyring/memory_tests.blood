@@ -1,0 +1,24 @@
+namespace core_app.keyring
+
+test "the memory store keeps services and accounts apart and follows its faults" {
+    let memory = Memory.new()
+    defer memory.release()
+    provide { Keyring.Memory(memory) } {
+        Keyring.set("a", "user", "one")?
+        Keyring.set("b", "user", "two")?
+        Keyring.set("a", "user", "three")?
+        assert Keyring.get("a", "user")? == .Some("three") && Keyring.get("b", "user")? == .Some("two")
+        assert Keyring.get("a", "other")? == .None
+        Keyring.delete("a", "user")?
+        Keyring.delete("a", "user")?
+        assert Keyring.get_unlocked("a", "user")? == .None
+        memory.fail_with(Faults { unavailable: true })
+        assert (try Keyring.get("b", "user")) == .Err(.Unavailable)
+        assert (try Keyring.set("b", "user", "x")) == .Err(.Unavailable)
+        assert (try Keyring.delete_unlocked("b", "user")) == .Err(.Unavailable)
+        memory.fail_with(Faults { limit_bytes: .Some(8), discard_writes: true })
+        assert (try Keyring.set("b", "user", "12345")) == .Err(.Unavailable)
+        Keyring.set("b", "user", "1234")?
+        assert memory.peek("b", "user") == .Some("two")
+    }
+}

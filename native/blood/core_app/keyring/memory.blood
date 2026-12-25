@@ -1,0 +1,118 @@
+/// A credential store in memory, for tests of code that keeps secrets.
+namespace core_app.keyring
+
+priv struct Item {
+    service: str
+    account: str
+    secret: str
+}
+
+priv struct Contents {
+    items: Vec<Item>
+    faults: Faults
+}
+
+/// How the store misbehaves.
+@derive(Eq)
+pub struct Faults {
+    /// Every call fails, as a locked or missing store does.
+    pub unavailable: bool = false
+    /// Calls for this account fail.
+    pub fail_account: Option<str> = .None
+    /// `set` fails for this service.
+    pub fail_set: Option<str> = .None
+    /// `set` reports success and saves nothing.
+    pub discard_writes: bool = false
+    /// `set` fails for a secret longer than this in UTF-16, as Windows does past 2560 bytes.
+    pub limit_bytes: Option<u64> = .None
+}
+
+pub struct Memory {
+    priv contents: Mutex<Contents>
+}
+
+pub fn Memory.new() -> Memory { Memory { contents: Mutex.new(Contents { items: [], faults: Faults {} }) } }
+
+pub fn Memory.release(move m: Memory) {
+    let Memory { contents } = move m
+    let _ = Mutex.into_inner(move contents)
+}
+
+/// Replaces the store's faults; `Faults {}` makes it work again.
+pub fn Memory.fail_with(m: Memory, faults: Faults) {
+    m.contents.with { mut c => c.faults = faults.clone() }
+}
+
+/// What is saved, whatever the faults are.
+pub fn Memory.peek(m: Memory, service: str, account: str) -> Option<str> {
+    m.contents.with { mut c => find(c.items, service, account) }
+}
+
+/// Saves a secret, whatever the faults are.
+pub fn Memory.put(m: Memory, service: str, account: str, secret: str) {
+    m.contents.with { mut c => store(mut c.items, service, account, secret) }
+}
+
+priv fn find(items: Vec<Item>, service: str, account: str) -> Option<str> {
+    for item in items { if item.service == service && item.account == account { return .Some(item.secret.clone()) } }
+    .None
+}
+
+priv fn remove(mut items: Vec<Item>, service: str, account: str) {
+    items.retain { item => !(item.service == service && item.account == account) }
+}
+
+priv fn store(mut items: Vec<Item>, service: str, account: str, secret: str) {
+    remove(mut items, service, account)
+    items.push(Item { service: service.clone(), account: account.clone(), secret: secret.clone() })
+}
+
+priv fn check(faults: Faults, account: str) -> () fails { Error } {
+    if faults.unavailable { fail .Unavailable }
+    if faults.fail_account is .Some(failing) { if failing == account { fail .Unavailable } }
+}
+
+priv fn check_set(faults: Faults, service: str, secret: str) -> () fails { Error } {
+    if faults.fail_set is .Some(failing) { if failing == service { fail .Unavailable } }
+    if faults.limit_bytes is .Some(limit) { if utf16_bytes(secret) > limit { fail .Unavailable } }
+}
+
+priv fn utf16_bytes(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xFFFF { 4 } else { 2 } }
+    n
+}
+
+pub layer Keyring.Memory(memory: view Memory): Keyring {
+    fn get(service: str, account: str) -> Option<str> fails { Error } {
+        memory.contents.with { mut c =>
+            check(c.faults, account)?
+            find(c.items, service, account)
+        }
+    }
+    fn set(service: str, account: str, secret: str) fails { Error } {
+        memory.contents.with { mut c =>
+            check(c.faults, account)?
+            check_set(c.faults, service, secret)?
+            if !c.faults.discard_writes { store(mut c.items, service, account, secret) }
+        }
+    }
+    fn delete(service: str, account: str) fails { Error } {
+        memory.contents.with { mut c =>
+            check(c.faults, account)?
+            remove(mut c.items, service, account)
+        }
+    }
+    fn get_unlocked(service: str, account: str) -> Option<str> fails { Error } {
+        memory.contents.with { mut c =>
+            check(c.faults, account)?
+            find(c.items, service, account)
+        }
+    }
+    fn delete_unlocked(service: str, account: str) fails { Error } {
+        memory.contents.with { mut c =>
+            check(c.faults, account)?
+            remove(mut c.items, service, account)
+        }
+    }
+}
