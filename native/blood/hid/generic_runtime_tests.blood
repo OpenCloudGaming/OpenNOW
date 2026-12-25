@@ -283,3 +283,14 @@ test "replaced endpoint clears generic queues and stale endpoint cannot close ne
     assert t_submit(runtime.generic, t_report(0, 1)) == .Some(.Unbound)
     HidRuntime.release(move runtime)
 }
+
+test "a drain that empties the queues leaves the turn where it was" {
+    let runtime = t_generic()
+    assert t_replace(runtime, [t_device(0, 1), t_device(1, 2)]) == .None
+    for _ in 0..2 {
+        assert t_submit(runtime, t_report(1, 2)) == .None
+        assert t_submit(runtime, t_report(0, 1)) == .None
+        assert runtime.drain(100) == [GenericIngress.Report(t_report(0, 1)), GenericIngress.Report(t_report(1, 2))]
+    }
+    GenericRuntime.release(move runtime)
+}

@@ -16,3 +16,14 @@ Rust crate. These differences matter to callers:
 
 `runtime.blood` holds the lock order: a `HidRuntime` call may take the generic queue's lock while it
 holds its own, never the reverse.
+
+## Parity
+
+`parity/` drives the Rust crate and this package with the same random scripts and compares every
+answer and every stderr line. A run fails if its scripts miss a queue error or an inventory refusal.
+
+```sh
+(cd hid/parity && cargo build --release)
+BLOOD_CPU=generic blood build hid.parity.main -o /tmp/hid-blood
+python3 hid/parity/compare.py hid/parity/target/release/hid-parity /tmp/hid-blood --seed 1
+```

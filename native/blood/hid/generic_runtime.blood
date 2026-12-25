@@ -185,17 +185,22 @@ pub fn GenericRuntime.drain(r: GenericRuntime, limit: u64) -> Vec<GenericIngress
                 result.push(.Release { slot: slot.to_u8(), incarnation })
             }
         }
-        let idle: u64 = 0
-        while result.len() < limit && idle < MAX_GENERIC_SOURCES {
-            let slot = state.next_source
-            state.next_source = (slot + 1) % MAX_GENERIC_SOURCES
-            match move state.lanes[slot].reports.pop_front() {
-                .Some(report) => {
-                    state.lanes[slot].bytes -= report.bytes.len()
-                    result.push(.Report(report))
-                    idle = 0
+        // Whole rounds only: an emptied queue must leave the turn where this drain found it.
+        let progressed = true
+        while result.len() < limit && progressed {
+            progressed = false
+            for _ in 0..MAX_GENERIC_SOURCES {
+                if result.len() == limit { break }
+                let slot = state.next_source
+                state.next_source = (slot + 1) % MAX_GENERIC_SOURCES
+                match move state.lanes[slot].reports.pop_front() {
+                    .Some(report) => {
+                        state.lanes[slot].bytes -= report.bytes.len()
+                        result.push(.Report(report))
+                        progressed = true
+                    }
+                    .None => {}
                 }
-                .None => { idle += 1 }
             }
         }
         result
