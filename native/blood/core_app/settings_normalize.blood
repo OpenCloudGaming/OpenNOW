@@ -121,8 +121,10 @@ priv fn names_windows_path(path: str, on_share: bool) -> bool {
     if (try std.text.from_utf8_slice(core_app.network.percent_decode(path))).is_err() { return false }
     if on_share { return true }
     let bytes: [u8] = path
-    if bytes.len() < 3 || bytes[0] != '/' || !std.text.is_ascii_alpha(bytes[1]) { return false }
-    let rest = path[2..]
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] == '/' { at += 1 }
+    if at == bytes.len() || !std.text.is_ascii_alpha(bytes[at]) { return false }
+    let rest = path[at + 1..]
     let end = rest.find("/") ?? rest.len()
     rest[..end] == ":" || rest[..end].lower() == "%3a"
 }

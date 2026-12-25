@@ -232,7 +232,9 @@ for case in range(CASES):
         created = json.loads(identity[1])["id"] if identity and identity[1] else None
         answers = [comparable(step, answer, created) for step, answer in zip(steps, answers)]
         kept = run(RUST, [item("get", SESSIONS, user) for user in USERS] + [item("get", KEYS, user) for user in USERS], environment)
-        kept = kept[: len(USERS)] + [k if (KEYS, u) in items else str(len(k)) for k, u in zip(kept[len(USERS):], USERS)]
+        # A key the case did not start with is random, so only its size counts.
+        seeded = ["ok " + json.dumps(secret) for (service, _), secret in items.items() if service == KEYS]
+        kept = kept[: len(USERS)] + [k if k in seeded else str(len(k)) for k in kept[len(USERS) :]]
         if any(step["op"] == "remove_all" for step in steps):
             after = unordered(after)
         results.append((answers, after, kept, [without_byte(answer) for answer in run(reader, reads, environment)]))

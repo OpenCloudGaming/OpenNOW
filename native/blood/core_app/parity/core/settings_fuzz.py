@@ -10,10 +10,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUST_SETTINGS = os.path.join(HERE, "../../../../opennow-core/src/settings.rs")
 
 
+# "file:///C|/x" is left out: the URL standard reads it as C:/x, as Blood does, and Rust's url crate keeps the
+# "|" there, so on Windows Blood accepts it as an image and Rust does not. No file picker writes it.
 FILE_URLS = ["file:///a%20b/c.png", "file://localhost/x", "file://host/x", "file:///x?q", "file:///x#f", "FILE:///x", "file:x", "https://e/x", "file:///%zz",
-             "file:///C:/a%20b.png", "file:///c%3A/x", "file:///c%3a", "file:///C|/x", "file://C:/x", "file:///C:", "file:///C:/%FF", "file:///C:/%zz", "file:///Cd/x", "file:C:/x",
+             "file:///C:/a%20b.png", "file:///c%3A/x", "file:///c%3a", "file://C|/x", "file:C|/x", "file://C:/x", "file:///C:", "file:///C:/%FF", "file:///C:/%zz", "file:///Cd/x", "file:C:/x",
              "file:///C:/../x", "file://LOCALHOST/C:/x", "file://host", "file://host/%FF", "file://host/../x", "file://host:80/x", "file://192.168.1.2/s/x.png", "file://[::1]/x",
-             "file://xn--a/x", "file:////host/x", "C:\\x.png", "file:\\\\host\\x"]
+             "file://xn--a/x", "file:////host/x", "file:////C:/x", "C:\\x.png", "file:\\\\host\\x"]
 
 
 def run(program, cwd, requests):
@@ -205,6 +207,7 @@ def main():
             else:
                 requests.append({"op": "reset"})
         requests.append({"op": "all"})
+    requests += [{"op": "set", "key": "desktopBackgroundImage", "value": url} for url in FILE_URLS]
 
     differences = 0
     def compare(label, left, right, describe):

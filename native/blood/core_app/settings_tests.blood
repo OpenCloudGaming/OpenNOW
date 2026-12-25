@@ -773,7 +773,7 @@ test "custom background preferences are bounded and persisted" {
 }
 
 test "a Windows background path has a drive or a host, and is UTF-8" {
-    for path in ["/C:/a%20b.png", "/c%3A/x", "/c%3a", "/C:", "/C:/%zz", "/C:/%E5%86%99"] { assert names_windows_path(path, false) }
+    for path in ["/C:/a%20b.png", "/c%3A/x", "/c%3a", "/C:", "/C:/%zz", "/C:/%E5%86%99", "//C:/x"] { assert names_windows_path(path, false) }
     for path in ["/", "/x", "/image.png", "/Cd/x", "/1:/x", "/C%3B/x", "/C:x/y", "/C:/%FF"] { assert !names_windows_path(path, false) }
     assert names_windows_path("/", true) && names_windows_path("/share/a.png", true) && !names_windows_path("/share/%FF", true)
 }
