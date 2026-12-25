@@ -35,8 +35,7 @@ pub fn GfnService.catalog_mutate(s: GfnService, method: str, params: core_app.js
     if params.index("scope").to_value() != account_scope(view.session, view.generation) { fail stale("The catalog update belongs to a different account context.") }
     let permit = s.admit_catalog_action(view.session, app_id)?
     defer s.finish_catalog_action(move permit)
-    let asked = core_app.json.Object.new().with("appId", core_app.json.string(app_id)).into_value()
-    let before = s.catalog_game(asked, settings)?.index("game").to_value()
+    let before = s.catalog_game(app_named(app_id), settings)?.index("game").to_value()
     s.accounts.check_scope(view)?
     if !mutation.favorite() && core_gfn.gfn.catalog_actions.selected_variant(before, variant_id).is_none() { fail ServiceError.invalid("The selected variant does not belong to this game") }
     if mutation == .SelectOwned && !core_gfn.gfn.catalog_actions.Mutation.AddOwned.confirmed(before, variant_id) { fail ServiceError.invalid("Only an owned store version can be selected for play") }
@@ -50,7 +49,7 @@ pub fn GfnService.catalog_mutate(s: GfnService, method: str, params: core_app.js
     let sent = send_mutation(s, client, request, mutation, app_id)
     let invalidated = try s.invalidate_catalog()
     s.accounts.check_scope(view)?
-    let fresh = try s.catalog_game(asked, settings)
+    let fresh = try s.catalog_game(app_named(app_id), settings)
     s.accounts.check_scope(view)?
     let confirmed = invalidated.is_ok() && match fresh { .Ok(read) => mutation.confirmed(read.index("game").to_value(), variant_id), .Err(_) => false }
     let failure = core_app.json.Object.new()

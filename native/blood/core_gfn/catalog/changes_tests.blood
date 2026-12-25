@@ -35,12 +35,12 @@ test "every mutation uses exact wire identity and fresh reconciliation" {
             let sent = sent_json(requests[2])
             let favorite = method.starts_with("catalog.favorites.")
             assert sent.index("variables").to_value() == js(if favorite { r#"{"appId":"parent-app","locale":"en_US"}"# } else { r#"{"cmsId":"123","locale":"en_US"}"# })
-            assert query_of(requests[2]).contains(root) && query_of(requests[2]).starts_with("mutation ")
+            assert query_of(requests[2]).contains("$root(language: $$locale,") && query_of(requests[2]).starts_with("mutation ")
             assert results[0].index("outcome").is_str("acknowledged")
             assert results[0].index("reconciliation").is_str("confirmed")
             assert results[0].index("operation").is_str(method)
             assert results[0].index("error").index("code").is_null()
-            assert rig.s.catalog_revision.load(.Acquire) > before
+            assert results[0].index("catalogRevision").as_u64() == .Some(before + 2)
         }
     }
 }
