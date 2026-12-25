@@ -36,7 +36,8 @@ URLS = ["https://img.nvidiagrid.net/apps/a/ZZ/KEY_ART.jpg", "https://img.nvidiag
         "HTTPS://IMG.NVIDIAGRID.NET:443/a/../b;x=1;w;f=;q", "https://u:p@img.nvidiagrid.net:8443/a;;w=1", "http://img.nvidiagrid.net",
         "https://img.nvidiagrid.net/a\u00e9 b/\u4e16;w=2;k=\u00e9", "https://img.nvidiagrid.net\\a\\b;w=3", "foo://img.nvidiagrid.net",
         "foo://img.nvidiagrid.net/a;w=1", "https://img.example/a;w=1", "https://img.nvidiagrid.net/;w=1/;h=2", "not a url", "//img.nvidiagrid.net/a",
-        "https://img.nvidiagrid.net/%2e%2e/a;w=1", "https://img.nvidiagrid.net/a?x;w=1", "img.nvidiagrid.net/a", "https://img.nvidiagrid.net./a"]
+        "https://img.nvidiagrid.net/%2e%2e/a;w=1", "https://img.nvidiagrid.net/a?x;w=1", "img.nvidiagrid.net/a", "https://img.nvidiagrid.net./a",
+        "https://img.nvidiagrid.net/x/a|/../..//%2e%2E/b?a|/../c", "https://img.nvidiagrid.net\\\\c:\\..\\y/..", "foo://img.nvidiagrid.net/a|/../b\\c:/../d"]
 
 
 class Generator:
@@ -59,7 +60,7 @@ class Generator:
         text = self.random.choice(URLS)
         if self.chance(0.4):
             at = self.random.randint(0, len(text))
-            text = text[:at] + self.one(";", "/", "=", "%", "w=3", "?", "#", " ", "\\", "..", "\u00e9", "\t", ";dpr=2;", "[", "|") + text[at:]
+            text = text[:at] + self.one(";", "/", "=", "%", "w=3", "?", "#", " ", "\\", "..", "/../", "a|", "/c:/", "\u00e9", "\t", ";dpr=2;", "[", "|") + text[at:]
         return self.one("", " ") + text
 
     def pick(self, **fields):

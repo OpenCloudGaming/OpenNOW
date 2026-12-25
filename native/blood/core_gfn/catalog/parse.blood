@@ -115,6 +115,7 @@ pub fn first_image(images: core_app.json.Ref, keys: [str], width: u64) -> Option
 pub fn sized_artwork_url(source: view str, width: u64) -> str {
     let .Ok(url) = try std.url.parse(source) else { return source.to_owned() }
     if url.host != "img.nvidiagrid.net" { return source.to_owned() }
+    if with_drive_letters(source) is .Some(kept) { url = std.url.parse(kept) ?? url }
     let file_at = url.path.len()
     while file_at > 0 && url.path.byte(file_at - 1) != '/' { file_at -= 1 }
     if file_at == 0 { return source.to_owned() }
@@ -142,6 +143,67 @@ pub fn sized_artwork_url(source: view str, width: u64) -> str {
     out.push(";f=jpg;w=$width")
     out.push(url.text[before + url.path.len()..])
     out
+}
+
+/// Rust's `url` never lets `..` remove a segment that looks like a Windows drive letter, such as
+/// `c:` or `a|`, and `std.url` does. The source with each such `..` turned into `.`, or `None` when
+/// it has none.
+priv fn with_drive_letters(source: view str) -> Option<str> {
+    let text = source.to_owned()
+    for space in ["\t", "\n", "\r"] { text = text.replace(space, "").clone() }
+    let at = (text.find(":") ?? return .None) + 1
+    let scheme: view str = text[0..at - 1]
+    let special = false
+    for name in ["http", "https", "ws", "wss", "ftp"] { special = special || std.text.eq_ignore_ascii_case(scheme, name) }
+    while at < text.len() && is_separator(text.byte(at), special) { at += 1 }
+    while at < text.len() && !is_separator(text.byte(at), special) {
+        if text.byte(at) == '?' || text.byte(at) == '#' { return .None }
+        at += 1
+    }
+    let out: str = text[0..at].clone()
+    let drives: Vec<bool> = []
+    let changed = false
+    while at < text.len() && is_separator(text.byte(at), special) {
+        let from = at + 1
+        let to = from
+        while to < text.len() && !is_separator(text.byte(to), special) && text.byte(to) != '?' && text.byte(to) != '#' { to += 1 }
+        let segment: view str = text[from..to]
+        let dots = dot_count(segment)
+        out.push(text[at..from])
+        if dots == 2 && !drives.is_empty() && drives[drives.len() - 1] {
+            out.push(".")
+            changed = true
+        } else {
+            out.push(segment)
+            if dots == 2 { let _ = try drives.pop() }
+            else if dots != 1 { drives.push(is_drive_letter(segment)) }
+        }
+        at = to
+    }
+    if !changed { return .None }
+    out.push(text[at..])
+    .Some(out)
+}
+
+/// How many dots a segment made only of dots has, plain or as `%2e`; 0 for any other segment.
+priv fn dot_count(segment: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < segment.len() {
+        if segment.byte(at) == '.' { at += 1 }
+        else if at + 3 <= segment.len() && std.text.eq_ignore_ascii_case(segment[at..at + 3], "%2e") { at += 3 }
+        else { return 0 }
+        count += 1
+    }
+    count
+}
+
+priv fn is_separator(byte: u8, special: bool) -> bool { byte == '/' || (special && byte == '\\') }
+
+priv fn is_drive_letter(segment: str) -> bool {
+    if segment.len() != 2 { return false }
+    let letter = std.text.ascii_lower(segment.byte(0))
+    letter >= 'a' && letter <= 'z' && (segment.byte(1) == ':' || segment.byte(1) == '|')
 }
 
 priv fn is_size_modifier(part: str) -> bool {
