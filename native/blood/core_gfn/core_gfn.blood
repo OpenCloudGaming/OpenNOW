@@ -1,0 +1,2 @@
+/// GFN sessions, CloudMatch, catalog and store services for opennow-core.
+namespace core_gfn

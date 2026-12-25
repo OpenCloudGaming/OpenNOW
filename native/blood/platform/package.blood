@@ -1,0 +1,10 @@
+/// Port of opennow-streamer-platform.
+Package {
+    name: "platform"
+    deps: [
+        Dep { name: "platform_linux" }
+        Dep { name: "platform_macos" }
+        Dep { name: "platform_windows" }
+        Dep { name: "protocol" }
+    ]
+}

@@ -1,0 +1,7 @@
+/// Port of opennow-streamer-platform-macos.
+Package {
+    name: "platform_macos"
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}

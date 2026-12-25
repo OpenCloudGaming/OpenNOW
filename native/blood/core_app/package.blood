@@ -1,0 +1,9 @@
+/// The opennow-core executable: JSON protocol, settings, credentials, network, updates and helper programs.
+Package {
+    name: "core_app"
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "core_gfn" }
+        Dep { name: "core_services" }
+    ]
+}

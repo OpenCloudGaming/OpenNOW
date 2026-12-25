@@ -1,0 +1,9 @@
+/// Port of the standalone opennow-streamer program.
+Package {
+    name: "streamer"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "platform" }
+        Dep { name: "protocol" }
+    ]
+}

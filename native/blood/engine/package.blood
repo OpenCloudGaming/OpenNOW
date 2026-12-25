@@ -1,0 +1,12 @@
+/// Port of opennow-streamer-core.
+Package {
+    name: "engine"
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "hid" }
+        Dep { name: "platform" }
+        Dep { name: "protocol" }
+        Dep { name: "transport" }
+        Dep { name: "webrtc" }
+    ]
+}

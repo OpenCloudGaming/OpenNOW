@@ -1,0 +1,4 @@
+/// Shared OpenSSL 3 bindings, HTTP client and WebSocket client for every OpenNOW Blood package.
+Package {
+    name: "base"
+}

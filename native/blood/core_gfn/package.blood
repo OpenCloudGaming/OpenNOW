@@ -1,0 +1,9 @@
+/// GFN sessions, CloudMatch, catalog and store services for opennow-core.
+Package {
+    name: "core_gfn"
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "core_app" }
+        Dep { name: "core_services" }
+    ]
+}

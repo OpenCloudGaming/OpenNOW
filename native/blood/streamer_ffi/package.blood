@@ -1,0 +1,10 @@
+/// Port of opennow-streamer-ffi: the C ABI Qt links.
+Package {
+    name: "streamer_ffi"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "hid" }
+        Dep { name: "platform" }
+        Dep { name: "protocol" }
+    ]
+}

@@ -1,0 +1,10 @@
+/// Port of opennow-streamer-transport.
+Package {
+    name: "transport"
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "hid" }
+        Dep { name: "protocol" }
+        Dep { name: "webrtc" }
+    ]
+}

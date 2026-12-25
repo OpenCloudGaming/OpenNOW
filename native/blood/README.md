@@ -1,0 +1,49 @@
+# OpenNOW backend in Blood
+
+A port of `native/opennow-core` and `native/opennow-streamer` to [Blood](https://github.com/anomalyco/blood),
+pinned to 0.0.23. Rust is still the default backend; nothing here ships until a build asks for it.
+
+## Setup
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+sh install.sh --version 0.0.23
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+You also need Clang 16 or newer and OpenSSL 3 headers (`libssl-dev`).
+
+## Work on a package
+
+Run these from `native/blood`:
+
+```sh
+blood check                 # every package
+blood test base             # one package
+blood lint base
+BLOOD_CPU=generic blood build core_app.main -o out/opennow-core
+```
+
+Always build what ships with `BLOOD_CPU=generic`: Blood's default needs AVX2, and Rust's does not.
+
+## Packages
+
+| Package | Replaces |
+|---|---|
+| `base` | OpenSSL 3 bindings, the HTTP client and the WebSocket client that other packages share |
+| `core_app` | the `opennow-core` program, its settings, credentials, network code, updater and helper programs |
+| `core_gfn` | CloudMatch, GFN sessions, catalog and store services |
+| `core_services` | push, Discord, diagnostics, analytics, reports and community services |
+| `webrtc` | the parts of str0m the streamer uses |
+| `protocol`, `hid`, `transport` | the streamer crates of the same name |
+| `platform`, `platform_linux`, `platform_windows`, `platform_macos` | the streamer platform crates |
+| `engine`, `streamer_ffi`, `streamer` | `opennow-streamer-core`, `-ffi` and the standalone program |
+| `awdl_helper` | `opennow-awdl-helper` |
+| `parity` | compares a Rust and a Blood program on the same inputs |
+
+A package's namespace is its folder name. Its `package.blood` belongs to that package's owner: add
+the `deps`, `ffi`, `entry` and `batches` it needs there. The three core packages may depend on each
+other, as the Rust modules they replace do. `workspace.blood` belongs to the foundation owner.
+
+TLS and cryptography come from OpenSSL 3 through `base`. Do not use `std.crypto`, `pkg/tls`,
+`pkg/http/tls` or `pkg/jwt`; Blood's docs mark them as unaudited.

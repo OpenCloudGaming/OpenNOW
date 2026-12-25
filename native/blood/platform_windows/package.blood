@@ -1,0 +1,7 @@
+/// Port of opennow-streamer-platform-windows.
+Package {
+    name: "platform_windows"
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}
