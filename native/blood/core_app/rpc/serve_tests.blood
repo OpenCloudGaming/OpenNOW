@@ -1,6 +1,19 @@
 /// The protocol over a real core. `parity/core/cli_tests.sh` also runs the Rust program tests on the built program.
 namespace core_app.rpc
 
+/// What `main` provides.
+priv bundle Program = {
+    std.sys.Host,
+    base.net.WithHost,
+    std.tasks.PoolTasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    core_app.update_apply.Sys,
+    core_app.dbus.Sockets,
+    core_app.keyring.Credentials,
+    core_app.keyring.Keychain,
+}
+
 const LIMIT_NS: u64 = 10_000_000_000
 
 priv struct Bench {
@@ -33,12 +46,18 @@ priv fn Bench.line(mut b: Bench, text: str) -> Option<str> needs { Machine } {
     match try accept(b.core, b.output, mut b.workers, text) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
 }
 
+/// Waits until every request has ended, with its events.
+priv fn Bench.settle(mut b: Bench) {
+    let running = std.mem.replace(mut b.workers, Workers.new())
+    running.join()
+}
+
 priv fn Bench.next(b: Bench) -> core_app.json.Value {
     match move b.messages.recv_timeout(LIMIT_NS) { .Ok(message) => message, .Err(_) => .Null }
 }
 
 test "a message the core cannot place ends the program" {
-    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys, core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain } {
+    provide { Program } {
         let bench = Bench.open()?
         assert bench.line("not json") is .Some("malformed JSON protocol message")
         assert bench.line("") is .Some("malformed JSON protocol message")
@@ -52,10 +71,10 @@ test "a message the core cannot place ends the program" {
 }
 
 test "only shells of the same protocol version are let in" {
-    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys, core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain } {
+    provide { Program } {
         let bench = Bench.open()?
-        for version in ["3", "4", "5", "7", "\"6\"", "null"] {
-            assert bench.line("{\"type\":\"request\",\"id\":\"hello\",\"method\":\"core.hello\",\"params\":{\"protocolVersion\":$version}}").is_none()
+        for version in ["3", "4", "5", "7", "6.5", "null"] {
+            assert bench.line("{\"type\":\"request\",\"id\":\"hello $version\",\"method\":\"core.hello\",\"params\":{\"protocolVersion\":$version}}").is_none()
             let refused = bench.next()
             assert !refused.index("ok").is_true() && refused.get("result").is_none()
             assert refused.index("error").index("code").is_str("incompatible_protocol")
@@ -69,7 +88,7 @@ test "only shells of the same protocol version are let in" {
 }
 
 test "a settings change reaches the shell once, before its answer, and each request is logged" {
-    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys, core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain } {
+    provide { Program } {
         let bench = Bench.open()?
         assert bench.line(r#"{"type":"request","id":"1","method":"settings.set","params":{"key":"launchInConsoleMode","value":false}}"#).is_none()
         let event = bench.next()
@@ -82,5 +101,88 @@ test "a settings change reaches the shell once, before its answer, and each requ
         let log = bench.core.with { c => c.diagnostics.snapshot().to_text() }
         assert log.contains("settings.set") && log.contains("outcome=method_not_found")
         bench.close()
+    }
+}
+
+/// Names of the events waiting to be sent, and whether every one of them is anonymous.
+priv fn Bench.queued(b: Bench) -> (Vec<str>, bool) {
+    b.core.with { c =>
+        let (batches, _) = c.analytics.take_batches()
+        let names: Vec<str> = []
+        let anonymous = true
+        for batch in batches {
+            if !batch.index("account").is_null() { anonymous = false }
+            let events = batch.index("events")
+            for i in 0..events.len() { names.push(events.index_at(i).index("event").str_or("")) }
+        }
+        (names, anonymous)
+    }
+}
+
+priv fn Bench.choose(mut b: Bench, choice: str) needs { Machine } {
+    let text = "{\"type\":\"request\",\"id\":\"$choice\",\"method\":\"settings.set\",\"params\":{\"key\":\"automaticBugReports\",\"value\":\"$choice\"}}"
+    assert b.line(text).is_none()
+    b.settle()
+}
+
+priv fn Bench.track(b: Bench) -> str needs { Machine } {
+    b.core.with { c => c.track("app_opened", core_app.json.empty_object()).to_text() }
+}
+
+test "nothing is queued while reporting is off, and events are queued while the choice is unset or on" {
+    provide { Program } {
+        let bench = Bench.open()?
+        assert bench.track() == r#"{"accepted":true}"#
+        let (unset, _) = bench.queued()
+        assert unset == ["app_opened"]
+        bench.choose("disabled")
+        let _ = bench.queued()
+        assert bench.track() == r#"{"accepted":false,"reason":"disabled"}"#
+        assert bench.line(r#"{"type":"request","id":"launch","method":"streamer.start"}"#).is_none()
+        bench.settle()
+        let (off, _) = bench.queued()
+        assert off.is_empty()
+        bench.choose("enabled")
+        let _ = bench.queued()
+        assert bench.track() == r#"{"accepted":true}"#
+        let (on, _) = bench.queued()
+        assert on == ["app_opened"]
+        bench.close()
+    }
+}
+
+test "turning reporting off drops what waits and reports only the choice, without an account" {
+    provide { Program } {
+        let bench = Bench.open()?
+        let _ = bench.track()
+        bench.choose("disabled")
+        let (off, off_anonymous) = bench.queued()
+        assert off == ["consent_changed"] && off_anonymous
+        bench.choose("enabled")
+        let _ = bench.track()
+        bench.choose("enabled")
+        let (on, _) = bench.queued()
+        assert on == ["consent_changed", "app_opened", "consent_changed"]
+        let _ = bench.track()
+        bench.choose("unset")
+        let (unset, _) = bench.queued()
+        assert unset == ["app_opened"]
+        bench.close()
+    }
+}
+
+test "a start with reporting off forgets saved events and reports, and any other start keeps them" {
+    provide { Program } {
+        for choice in ["unset", "enabled", "disabled"] {
+            let bench = Bench.open()?
+            bench.choose(choice)
+            let events = std.path.join(bench.dir, "analytics")
+            assert (try std.sys.Fs.make_dir_all(events)).is_ok()
+            let saved = std.path.join(events, "spool.jsonl")
+            assert (try std.sys.Fs.write(saved, std.bytes.of_str("{}\n"))).is_ok()
+            bench.core.with { c => c.honour_consent() }
+            assert core_app.files.exists(saved) == (choice != "disabled")
+            bench.close()
+        }
     }
 }

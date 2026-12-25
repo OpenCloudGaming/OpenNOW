@@ -44,8 +44,9 @@ const CAPABILITIES: [str; 38] = [
     "social.capabilitySurface"
 ]
 
-/// One request, and where to send events while it runs.
+/// One request, and what it needs to send events and to start work that outlives it.
 pub struct Request {
+    pub core: Shared<Core>
     pub id: str
     pub method: str
     pub params: core_app.json.Value
@@ -88,9 +89,9 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
     if method.starts_with("session.") { return c.answer_session(method, params)? }
     if method.starts_with("streamer.") { return c.answer_streamer(method, params)? }
     if method.starts_with("account.connections.") { return Answer.of(c.answer_connections(method, params)?) }
+    if method.starts_with("catalog.") { return Answer.of(c.answer_catalog(method, params)?) }
     if method.starts_with("diagnostics.") { return c.answer_diagnostics(method, params)? }
     match method {
-        "catalog.public.list" => Answer.of(c.gfn.public_catalog(params, c.settings_now())?)
         "network.regions.list" => Answer.of(c.gfn.regions(c.settings_now())?)
         "network.regions.ping" => Answer.of(core_app.network.ping_regions(params, c.settings_now()) catch {
             core_app.Failure { message } => fail refusal("region_ping_failed", message)
@@ -100,6 +101,10 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
         "account.storage.locations" => Answer.of(c.gfn.persistent_storage_locations(params)?)
         "account.storage.reset" => Answer.of(c.gfn.reset_persistent_storage(params)?)
         "cache.delete" => Answer { value: c.gfn.clear_cache(), event: .Some(Event { name: "cache.changed", payload: core_app.json.empty_object() }) }
+        "analytics.track" => Answer.of(c.track_shell_event(params)?)
+        "feedback.submit" => Answer.of(c.submit_feedback(params)?)
+        "bug_report.submit" => Answer.of(c.submit_bug_report(params)?)
+        "bug_report.incident" => Answer.of(c.report_shell_incident(request)?)
         "updater.startup.ack" => {
             let acknowledged = core_app.update_apply.acknowledge_startup_from_env(core_app.version.APPLICATION_VERSION) catch {
                 core_app.Failure { message } => fail refusal("update_startup_ack_failed", message)
@@ -194,6 +199,47 @@ priv fn answer_auth(accounts: core_gfn.gfn.Accounts, method: str, params: core_a
     }
 }
 
+priv fn Core.answer_catalog(c: Core, method: str, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let settings = c.settings_now()
+    match method {
+        "catalog.public.list" => c.gfn.public_catalog(params, settings)?
+        "catalog.library.list" => c.gfn.library_catalog(params, settings)?
+        "catalog.game.get" => c.gfn.catalog_game(params, settings)?
+        "catalog.launch.inspect" => c.gfn.catalog_launch_inspect(params, settings)?
+        "catalog.launch.store.inspect" => c.gfn.store_launch_inspect(params, .None, settings)?
+        "catalog.favorites.list" => c.gfn.catalog_favorites(settings)?
+        "catalog.favorites.add" | "catalog.favorites.remove" | "catalog.ownership.add" | "catalog.ownership.remove" | "catalog.ownership.select" =>
+            c.gfn.catalog_mutate(method, params, settings)?
+        "catalog.definitions.get" => c.gfn.catalog_definitions(params, settings)?
+        "catalog.languages.get" => c.gfn.catalog_languages(params, settings)?
+        "catalog.store.local" => c.gfn.store_local_catalog(params, settings)?
+        "catalog.store.list" => c.gfn.store_catalog(params, settings)?
+        "catalog.store.presentation" => c.gfn.store_presentation(params, settings)?
+        _ => fail unknown(method)
+    }
+}
+
+/// Asks for a cloud session with the stream profile this device can play.
+priv fn Core.create_session(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let account = c.gfn.accounts.authenticated(.ServiceId, false)?
+    let settings = core_gfn.cloudmatch.allocation_settings(c.settings_now(), account.session)
+    let runtime = params.index("runtimeCapabilities").to_value()
+    c.gfn.create_session(params, settings, { wanted =>
+        if runtime.is_null() {
+            match try core_gfn.streamer.StreamerService.validate_codec(wanted) { .Ok(_) => .Ok(wanted.clone()), .Err(e) => .Err(streamer_refusal(e)) }
+        } else {
+            match move (try core_gfn.streamer.StreamerService.resolve_embedded_session(wanted, runtime)) {
+                .Ok(found) => {
+                    let (resolved, fallbacks) = move found
+                    for fallback in fallbacks { c.diagnostics.record("streamer", "stream_profile_fallback", fallback) }
+                    .Ok(move resolved)
+                }
+                .Err(e) => .Err(streamer_refusal(e))
+            }
+        }
+    })?
+}
+
 priv fn Core.answer_connections(c: Core, method: str, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
     let settings = c.settings_now()
     match method {
@@ -214,6 +260,7 @@ priv fn Core.answer_connections(c: Core, method: str, params: core_app.json.Valu
 priv fn Core.answer_session(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
     let changed = "session.changed"
     match method {
+        "session.create" => Answer.announced(c.create_session(params)?, changed)
         "session.poll" => {
             let value = c.gfn.poll_session(params)?
             if params.index("recoveryMode").is_true() { Answer.of(move value) } else { Answer.announced(move value, changed) }

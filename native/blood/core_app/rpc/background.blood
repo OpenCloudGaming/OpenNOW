@@ -1,0 +1,55 @@
+/// Work that outlives the request that started it.
+namespace core_app.rpc
+
+pub enum Task {
+    /// Sends the reports an earlier run could not deliver.
+    RetryReports
+    SendReport(AutomaticReport)
+}
+
+priv struct BackgroundJob {
+    core: Shared<Core>
+    output: Output
+    task: Task
+}
+
+priv fn BackgroundJob.release(move j: BackgroundJob) needs { base.net.Online } {
+    let BackgroundJob { core, output, .. } = move j
+    output.release()
+    Shared.release_with(move core) { move last => last.release() }
+}
+
+priv fn run_background(move job: BackgroundJob) needs { Machine } {
+    job.core.with { c =>
+        match job.task {
+            .RetryReports => for (report, taken) in c.reports.retry_pending(core_services.now_ms()) { c.record_sent(report, taken) }
+            .SendReport(sending) => c.send_automatic_report(job.output, sending)
+        }
+    }
+    job.release()
+}
+
+/// Runs `task` on its own thread; false when none could be started.
+pub fn Core.start_background(c: Core, request: Request, name: str, move task: Task) -> bool needs { Machine } {
+    let job = BackgroundJob { core: request.core.share(), output: request.output.share(), task: move task }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()) }, { move started => run_background(move started) }) {
+        .Ok(thread) => {
+            c.background.with { mut running =>
+                running.reap()
+                running.threads.push_linear(move thread)
+            }
+            true
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            false
+        }
+    }
+}
+
+/// Waits for background work. Do this before releasing the last handle to the core.
+pub fn Core.join_background(c: Core) {
+    let running = c.background.with { mut held => std.mem.replace(mut held, Workers.new()) }
+    running.join()
+}

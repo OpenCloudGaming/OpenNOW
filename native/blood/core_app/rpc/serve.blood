@@ -15,7 +15,7 @@ priv struct Job {
 
 /// The threads that still run, or have ended since the last look.
 pub struct Workers {
-    priv threads: Vec<std.sys.Thread<()>>
+    pub threads: Vec<std.sys.Thread<()>>
 }
 
 pub fn Workers.new() -> Workers { Workers { threads: Vec.new_linear<std.sys.Thread<()>>() } }
@@ -26,7 +26,8 @@ pub fn Workers.join(move w: Workers) {
     Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
 }
 
-priv fn Workers.reap(mut w: Workers) {
+/// Lets go of the threads that have ended.
+pub fn Workers.reap(mut w: Workers) {
     let i: u64 = 0
     while i < w.threads.len() {
         if std.sys.Thread.is_finished(w.threads[i]) {
@@ -101,7 +102,7 @@ priv fn run_request(move job: Job) needs { Machine } {
 }
 
 priv fn run_job(c: Core, job: Job) needs { Machine } {
-    let request = Request { id: job.id.clone(), method: job.method.clone(), params: job.params.clone(), output: job.output.share() }
+    let request = Request { core: job.core.share(), id: job.id.clone(), method: job.method.clone(), params: job.params.clone(), output: job.output.share() }
     provide { std.sys.Env.Fixed(c.environment.clone()) } {
         provide { core_app.keyring.Keyring.System(c.bus), core_app.requests.Current.Of(job.permit.token) } {
             c.run(move request, job.permit.token)
@@ -115,7 +116,9 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
     let result = try c.dispatch_live(request)
     let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
     c.diagnostics.record("rpc", request.method, "${outcome_text(request, result)} durationMs=$elapsed_ms")
-    let Request { id, method, output, .. } = move request
+    c.observe_reporting(request, result)
+    let Request { core, id, method, output, .. } = move request
+    defer Shared.release_with(move core) { move last => last.release() }
     let published = is_settings_method(method) && result.is_ok()
     if method == "session.create" {
         complete_session_create(id, token, move result, output, { session_id, accepted =>
@@ -134,7 +137,7 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
 priv fn Core.dispatch_live(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
     core_app.requests.check()?
     let answer = c.dispatch(request)?
-    if request.method.starts_with("catalog.") { c.gfn.dlss_games.annotate(mut answer.value, c.settings_now()) }
+    if request.method.starts_with("catalog.") { c.gfn.annotate_dlss(mut answer.value, c.settings_now()) }
     answer
 }
 
