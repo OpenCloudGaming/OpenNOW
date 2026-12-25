@@ -228,6 +228,46 @@ test "an HDR session records SDR, PQ and SDR frames without relabeling them" {
     }
 }
 
+@target(os: "macos")
+test "a decoded frame survives losing its graphics resources before the GPU runs" {
+    provide { Cf, Media, Toolbox, DecoderSymbols, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        let queue = must(Metal.new_queue(device))
+        let format = h264_test_format()?
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let mailbox: LatestMailbox<DecodedFrame> = LatestMailbox.new()
+        defer LatestMailbox.release(move mailbox)
+        let producer = EmbeddedFrameProducer.new(mailbox.share(), telemetry.share())
+        defer EmbeddedFrameProducer.release(move producer)
+        let decoder = VideoDecoder.new(format, move DecodedFrameOutput.EmbeddedMailbox { mailbox: mailbox.share(), frame_ready: .None }, telemetry.share(), 3)?
+        defer VideoDecoder.release(move decoder)
+        for _ in 0..3u64 {
+            assert decoder.submit(PROOF_AVCC[0..27], FrameTiming.from_90khz(90_000, 1500))?
+            assert decoder.wait() == 0
+            let .Some(frame) = producer.acquire_latest() else {
+                assert false
+                return
+            }
+            assert frame.width() == 64 && frame.height() == 64 && frame.presentation_time_ns() == 1_000_000_000
+            let command = must(Metal.command_buffer(queue))
+            let outcome: Result<MetalRecordedFrame, BackendError> = try frame.record(adopt(device, command), 0)
+            producer.release_graphics_resources()
+            MetalFrame.release(move frame)
+            let recorded = outcome?
+            assert recorded.texture != 0 && recorded.width == 64 && recorded.height == 64
+            Metal.commit(command)
+            Metal.wait(command)
+            assert Metal.status(command) == COMMAND_COMPLETED
+        }
+        let stats = telemetry.stats()
+        assert stats.video_metal_completed == 3 && stats.video_present_errors == 0
+        assert telemetry.failures.fatal_failure().is_none()
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}
+
 /// Records one frame and lets the command buffer go, run or not. Returns the frame's retain count
 /// while the command buffer still held it.
 priv fn record_and_drop(mut state: MetalState, queue: Ref, frame: DecodedFrame, run: bool) -> i64 needs { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Stdio } {
