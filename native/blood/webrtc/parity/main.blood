@@ -12,6 +12,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clo
             "rtp" => webrtc.parity.rtp.run(args[1..].to_vec()),
             "sctp" => webrtc.parity.sctp.run(args[1..].to_vec()),
             "sdp" => webrtc.parity.sdp.run(),
+            "ice" => webrtc.parity.ice.run(args[1..].to_vec()),
             _ => usage(),
         }
     }
