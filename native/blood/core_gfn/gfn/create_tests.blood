@@ -1,0 +1,445 @@
+namespace core_gfn.gfn
+
+const FRESH: str = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":1,"sessionControlInfo":{"ip":"seat.nvidiagrid.net","port":443}}}"#
+
+priv fn launch_params(id: str) -> core_app.json.Value needs { std.sys.Clock } {
+    let params = js("{\"appId\":\"$id\",\"variantId\":\"$id\",\"catalogAppId\":\"launch-fixture\"}")
+    params.set("scope", account_scope(auth_fixture("account-a"), 7))
+    params
+}
+
+/// What the services answer while a launch is checked: the server's region, the game, the stores,
+/// genres and subscriptions, and the account's linked stores. `features` belong to the variant.
+priv fn launch_metadata_with(features: str) -> Vec<(u16, str)> {
+    [
+        (200, r#"{"requestStatus":{"serverId":"fixture-vpc"}}"#)
+        (200, "{\"data\":{\"apps\":{\"items\":[{\"id\":\"launch-fixture\",\"title\":\"Launch fixture\",\"gfn\":{\"playabilityState\":\"PLAYABLE\"},\"variants\":[{\"id\":\"123\",\"appStore\":\"STEAM\",\"gfn\":{$features\"status\":\"AVAILABLE\",\"library\":{\"status\":\"MANUAL\",\"selected\":true,\"playStatus\":\"PLAYABLE\"}}}]}]}}}")
+        (200, r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[],"accountLinkingMetadata":{"isRequired":false}}]}}"#)
+        (200, r#"{"data":{"genreDefinitions":[]}}"#)
+        (200, r#"{"data":{"subscriptionDefinitions":[]}}"#)
+        (200, r#"{"data":{"userAccount":{"storesData":[],"subscriptions":[]}}}"#)
+    ]
+}
+
+priv fn launch_metadata() -> Vec<(u16, str)> { launch_metadata_with("") }
+
+/// Creates a session for the store version `id` with settings no machine has to resolve.
+priv fn created(s: GfnService, id: str, settings: str) -> Result<core_app.json.Value, ServiceError> needs { ServiceWork } {
+    try s.create_session(launch_params(id), js(settings), { profile => Result<core_app.json.Value, ServiceError>.Ok(profile.clone()) })
+}
+
+/// Why a program started over the files of `rig` may not allocate, or "ok".
+priv fn restart_code(rig: Rig) -> str needs { ServiceWork } {
+    let restarted = core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(rig.s.client.share(), std.path.join(rig.temp.path(), "pending-session-cleanup.json"))
+    defer core_gfn.cloudmatch.CloudMatchService.release(move restarted)
+    match move (try restarted.admit_create()) {
+        .Ok(admission) => {
+            core_gfn.cloudmatch.CreateAdmission.release(move admission)
+            "ok"
+        }
+        .Err(e) => e.code.clone()
+    }
+}
+
+priv fn allocation_file(rig: Rig) -> str { std.path.join(rig.temp.path(), "unresolved-allocation.json") }
+
+priv fn active_id(s: GfnService) -> str { running(s).index("sessionId").str_or("") }
+
+priv fn owned_by_a(s: GfnService, id: str) -> bool needs { std.sys.Clock } {
+    s.routing.with { mut routing => match routing.active_owner { .Some(owner) => owns(owner, auth_fixture("account-a"), id), .None => false } }
+}
+
+/// Starts "ended-seat" and returns the message its stream sends when the server ends it.
+priv fn created_native_session(rig: Rig) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    let replies = launch_metadata()
+    replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"ended-seat","status":3}}"#))
+    let (sent, results) = serve(rig.server, replies) { => [settled(created(rig.s, "123", "{}"))] }
+    assert sent.len() == 7 && sent[6].starts_with("POST /v2/session?")
+    for request in sent { assert !request.starts_with("DELETE ") }
+    let session = results[0].index("session")
+    core_app.json.Object.new().with("sessionId", session.index("sessionId").to_value()).with("ownerScope", session.index("ownerScope").to_value()).into_value()
+}
+
+test "fresh create provenance failure keeps public owner and durable cleanup" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for stop in [false, true] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies = launch_metadata()
+            replies.push((200, FRESH))
+            replies.push((204, "{}"))
+            std.sys.Fs.make_dir_all(std.path.join(rig.temp.path(), "webrtc-session.json"))?
+            let recovery = allocation_file(rig)
+            let (sent, _) = serve(rig.server, replies) { =>
+                assert code_of(created(rig.s, "123", r#"{"webrtcCompatibilityMode":"on"}"#)) == "session_provenance_unavailable"
+                assert settled(try rig.s.active_session()).index("session").index("sessionId").is_str("fresh-seat")
+                assert owned_by_a(rig.s, "fresh-seat")
+                assert restart_code(rig) == "session_allocation_recovery_required"
+                let record = core_app.json.parse(std.sys.Fs.read(recovery) ?? []) ?? core_app.json.null()
+                assert record.index("sessionId").is_str("fresh-seat")
+                if stop { assert settled(try rig.s.stop_session(seat_named("fresh-seat"), js("{}"))).index("stopped").is_true() } else { assert (try rig.s.finish_session_create("fresh-seat", false)).is_ok() }
+                []
+            }
+            assert sent.len() == 8
+            assert sent[6].starts_with("POST /v2/session?") && sent[7].starts_with("DELETE /v2/session/fresh-seat ")
+            assert rig.s.active_session()?.index("session").is_null()
+            assert admits(rig.s)
+            assert !std.sys.Fs.exists(recovery)?
+        }
+    }
+}
+
+test "fresh create write ahead record survives handoff and acceptance until stop" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies = launch_metadata()
+        replies.push((200, FRESH))
+        replies.push((204, "{}"))
+        replies.push((204, "{}"))
+        let recovery = allocation_file(rig)
+        let (sent, _) = serve(rig.server, replies) { =>
+            assert created(rig.s, "123", "{}").is_ok()
+            for accepted in [false, true] {
+                if accepted { assert (try rig.s.finish_session_create("fresh-seat", true)).is_ok() }
+                assert restart_code(rig) == "session_allocation_recovery_required"
+                assert restart_finish_code(rig) == "session_allocation_unresolved"
+            }
+            assert code_of(try rig.s.cloudmatch.stop(seat_named("fresh-seat"), js("{}"), auth_fixture("account-b"), rig.s.accounts.device_id())) == "session_allocation_unresolved"
+            rig.s.cloudmatch.seed_discovered_sessions([js("{\"sessionId\":\"other-seat\",\"streamingBaseUrl\":\"$DEFAULT_STREAMING_URL\"}")])
+            own_discovery(rig.s)
+            assert settled(try rig.s.stop_session(seat_named("other-seat"), js("{}"))).index("code").is_null()
+            assert std.sys.Fs.exists(recovery) ?? false
+            assert settled(try rig.s.active_session()).index("session").index("sessionId").is_str("fresh-seat")
+            assert settled(try rig.s.stop_session(seat_named("fresh-seat"), js("{}"))).index("stopped").is_true()
+            []
+        }
+        assert sent.len() == 9
+        assert sent[7].starts_with("DELETE /v2/session/other-seat ") && sent[8].starts_with("DELETE /v2/session/fresh-seat ")
+        assert !std.sys.Fs.exists(recovery)?
+        assert admits(rig.s)
+    }
+}
+
+test "failed fresh seat identification keeps original write ahead and exact cleanup" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies = launch_metadata()
+        replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":1}}"#))
+        replies.push((204, "{}"))
+        let recovery = allocation_file(rig)
+        let blocked = std.path.join(rig.temp.path(), "unresolved-allocation.tmp")
+        let (sent, _) = serve_after(rig.server, replies, { i => if i == 6 { assert (try std.sys.Fs.make_dir_all(blocked)).is_ok() } }) { =>
+            assert code_of(created(rig.s, "123", "{}")) == "session_allocation_unresolved"
+            assert settled(try rig.s.active_session()).index("session").is_null()
+            let record = core_app.json.parse(std.sys.Fs.read(recovery) ?? []) ?? core_app.json.bool(false)
+            assert record.is_object() && record.index("sessionId").is_null()
+            assert restart_code(rig) == "session_allocation_recovery_required"
+            assert (try rig.s.finish_session_create("fresh-seat", false)).is_ok()
+            []
+        }
+        assert sent.len() == 8
+        assert sent[6].starts_with("POST /v2/session?") && sent[7].starts_with("DELETE /v2/session/fresh-seat ")
+        assert !std.sys.Fs.exists(recovery)?
+        assert admits(rig.s)
+    }
+}
+
+test "unrelated terminal poll preserves the durable allocation obligation" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies = launch_metadata()
+        replies.push((200, FRESH))
+        replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"other-seat","status":7}}"#))
+        replies.push((204, "{}"))
+        let recovery = allocation_file(rig)
+        let (sent, _) = serve(rig.server, replies) { =>
+            assert created(rig.s, "123", "{}").is_ok()
+            assert (try rig.s.finish_session_create("fresh-seat", true)).is_ok()
+            assert code_of(try rig.s.poll_session(seat_named("fresh-seat"))) == "upstream_error"
+            assert settled(try rig.s.active_session()).index("session").index("sessionId").is_str("fresh-seat")
+            assert std.sys.Fs.exists(recovery) ?? false
+            assert restart_code(rig) == "session_allocation_recovery_required"
+            assert settled(try rig.s.stop_session(seat_named("fresh-seat"), js("{}"))).index("code").is_null()
+            []
+        }
+        assert sent.len() == 9
+        assert sent[7].starts_with("GET /v2/session/fresh-seat ") && sent[8].starts_with("DELETE /v2/session/fresh-seat ")
+        assert !std.sys.Fs.exists(recovery)?
+    }
+}
+
+test "accepted fresh seat authoritative termination clears durable obligation" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for status in [200u16, 404] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies = launch_metadata()
+            replies.push((200, FRESH))
+            replies.push((status, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":7}}"#))
+            let (sent, _) = serve(rig.server, replies) { =>
+                assert created(rig.s, "123", "{}").is_ok()
+                assert (try rig.s.finish_session_create("fresh-seat", true)).is_ok()
+                assert settled(try rig.s.poll_session(seat_named("fresh-seat"))).index("code").is_null()
+                []
+            }
+            assert sent.len() == 8 && sent[7].starts_with("GET /v2/session/fresh-seat ")
+            assert rig.s.active_session()?.index("session").is_null()
+            assert !std.sys.Fs.exists(allocation_file(rig))?
+            assert admits(rig.s)
+        }
+    }
+}
+
+test "create uses the launched variant hdr metadata without saving settings" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let directory = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let store = core_app.settings.SettingsStore.load(directory.path())?
+        let _ = store.set("enableHdr", core_app.json.bool(true))?
+        let _ = store.set("webrtcCompatibilityMode", core_app.json.string("off"))?
+        let saved = store.all()
+        let capabilities = js(r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"],"hdrColorQualities":["10bit_420"]}]}]}"#)
+        for (features, mode, downgrade) in [
+            (r#""features":[{"key":"RTX_ENABLED","value":"true"}],"#, 0u64, core_app.json.string("game-unsupported")),
+            (r#""features":[{"key":"SUPPORTED_HDR_VERSION","values":["HDR"]}],"#, 1, core_app.json.null()),
+            (r#""features":null,"#, 1, core_app.json.null()),
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies = launch_metadata_with(features)
+            replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"hdr-seat","status":1}}"#))
+            let params = launch_params("123")
+            params.set("runtimeCapabilities", capabilities.clone())
+            let settings = core_gfn.cloudmatch.allocation_settings(store.all(), auth_fixture("account-a"))
+            let (sent, results) = serve(rig.server, replies) { =>
+                [settled(try rig.s.create_session(params, settings, { profile => match move (try core_gfn.streamer.StreamerService.embedded_session_settings(profile, capabilities)) { .Ok(value) => Result<core_app.json.Value, ServiceError>.Ok(value), .Err(e) => Result<core_app.json.Value, ServiceError>.Err(ServiceError.new(e.code, e.message)) } }))]
+            }
+            assert sent.len() == 7
+            let asked = js(base.fixture.body_of(sent[6])).index("sessionRequestData").to_value()
+            assert asked.index("sdrHdrMode").as_u64() == .Some(mode)
+            assert asked.index("clientRequestMonitorSettings").index_at(0).index("sdrHdrMode").as_u64() == .Some(mode)
+            let session = results[0].index("session")
+            assert session.index("hdrDowngrade").to_value() == downgrade
+            assert session.index("catalogAppId").is_str("launch-fixture") && session.index("appId").is_str("123")
+            assert running(rig.s).index("catalogAppId").is_str("launch-fixture")
+            assert running(rig.s).index("hdrDowngrade").to_value() == downgrade
+        }
+        assert store.all() == saved
+        assert core_app.settings.SettingsStore.load(directory.path())?.all() == saved
+    }
+}
+
+test "native session end releases owned seat before next allocation" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        own_seat(rig.s, auth_fixture("account-a"), js(r#"{"sessionId":"ended-seat","status":3}"#))?
+        let ended = js("{\"sessionId\":\"ended-seat\",\"ownerScope\":{\"userId\":\"account-a\",\"providerIdpId\":\"$DEFAULT_IDP_ID\",\"generation\":7}}")
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").is_true()
+        assert running(rig.s).is_null() && !owner_known(rig.s)
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").as_bool() == .Some(false)
+        let replies = launch_metadata()
+        replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"replacement-seat","status":1}}"#))
+        let (sent, results) = serve(rig.server, replies) { => [settled(created(rig.s, "123", "{}"))] }
+        assert sent.len() == 7 && sent[6].starts_with("POST /v2/session?")
+        for request in sent { assert !request.starts_with("DELETE ") }
+        assert results[0].index("session").index("sessionId").is_str("replacement-seat")
+        assert rig.s.finish_session_create("replacement-seat", true)? == .HandedOff
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").as_bool() == .Some(false)
+        assert active_id(rig.s) == "replacement-seat"
+    }
+}
+
+test "native session end releases created obligation across restart" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let ended = created_native_session(rig)
+        assert rig.s.finish_session_create("ended-seat", true)? == .HandedOff
+        assert std.sys.Fs.exists(allocation_file(rig))?
+        assert restart_code(rig) == "session_allocation_recovery_required"
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").is_true()
+        assert running(rig.s).is_null() && !owner_known(rig.s)
+        assert admits(rig.s)
+        assert !std.sys.Fs.exists(allocation_file(rig))?
+        assert restart_code(rig) == "ok"
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").as_bool() == .Some(false)
+    }
+}
+
+test "native session end preserves created obligation for foreign notifications" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let ended = created_native_session(rig)
+        let _ = rig.s.finish_session_create("ended-seat", true)?
+        let record = std.sys.Fs.read(allocation_file(rig))?
+        for key in ["sessionId", "userId", "providerIdpId"] {
+            let other = ended.clone()
+            if key == "sessionId" { other.set(key, core_app.json.string("other-seat")) } else { let _ = other.update("ownerScope", { owned => owned.set(key, core_app.json.string("other-owner")) }) }
+            assert rig.s.acknowledge_session_end(other)?.index("cleared").as_bool() == .Some(false)
+            assert active_id(rig.s) == "ended-seat" && owner_known(rig.s)
+            assert std.sys.Fs.read(allocation_file(rig))? == record
+            assert !admits(rig.s)
+        }
+        let _ = rig.s.acknowledge_session_end(ended)?
+    }
+}
+
+test "native session end preserves created obligation during handoff" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let ended = created_native_session(rig)
+        assert code_of(try rig.s.acknowledge_session_end(ended)) == "session_update_busy"
+        assert active_id(rig.s) == "ended-seat"
+        assert std.sys.Fs.exists(allocation_file(rig))?
+        assert !admits(rig.s)
+        assert rig.s.finish_session_create("ended-seat", true)? == .HandedOff
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").is_true()
+    }
+}
+
+test "native session end preserves owner until durable cleanup succeeds" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let ended = created_native_session(rig)
+        let _ = rig.s.finish_session_create("ended-seat", true)?
+        let recovery = allocation_file(rig)
+        let retained = std.path.join(rig.temp.path(), "unresolved-allocation.saved")
+        std.sys.Fs.rename(recovery, retained)?
+        std.sys.Fs.make_dir_all(recovery)?
+        assert code_of(try rig.s.acknowledge_session_end(ended)) == "session_allocation_unresolved"
+        assert std.sys.Fs.list(recovery)?.is_empty()
+        assert active_id(rig.s) == "ended-seat" && owned_by_a(rig.s, "ended-seat")
+        assert !admits(rig.s)
+        std.sys.Fs.remove(recovery)?
+        std.sys.Fs.rename(retained, recovery)?
+        assert rig.s.acknowledge_session_end(ended)?.index("cleared").is_true()
+        assert running(rig.s).is_null() && !owner_known(rig.s)
+        assert !std.sys.Fs.exists(recovery)?
+        assert admits(rig.s)
+    }
+}
+
+test "durable seat republication does not renew allocation receipt authority" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies = launch_metadata()
+        replies.push((200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":1}}"#))
+        replies.push((204, "{}"))
+        let (sent, _) = serve(rig.server, replies) { =>
+            assert created(rig.s, "123", "{}").is_ok()
+            let _ = rig.s.clear_cache()
+            assert settled(try rig.s.active_session()).index("scope").index("generation").as_u64() == .Some(8)
+            let allocated: Option<u64> = rig.s.routing.with { mut routing => match routing.active_owner { .Some(owner) => owner.allocation_generation, .None => .None } }
+            assert allocated == .Some(7)
+            assert (try rig.s.finish_session_create("fresh-seat", true)) == .Ok(.Cleaned)
+            []
+        }
+        assert sent.len() == 8 && sent[7].starts_with("DELETE /v2/session/fresh-seat ")
+        assert running(rig.s).is_null() && !owner_known(rig.s)
+    }
+}
+
+test "concurrent rpc create is rejected before cancelled provider preflight finishes" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("service")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let s = service_at(server.url(), temp.path())?
+        defer GfnService.release(move s)
+        s.accounts.state.with { a =>
+            a.providers_expire_ns = .None
+            a.providers_retry_ns = .None
+        }
+        let replies: Vec<(u16, str)> = [(503, "{}")]
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let .Some(permit) = requests.admit("first-create", "session.create") else { assert false; return }
+        let last = replies.len() - 1
+        let second: Mutex<str> = Mutex.new("")
+        let (sent, results) = serve_after(server, replies, { i => if i == last {
+            let refused = code_of(created(s, "456", "{}"))
+            second.with { code => code = refused }
+            requests.cancel("first-create")
+        } }) { => provide { core_app.requests.Current.Of(permit.token) } { [settled(created(s, "123", "{}"))] } }
+        requests.finish(move permit)
+        assert sent.len() == last + 1
+        assert sent[0].starts_with("GET /providers ")
+        assert Mutex.into_inner(move second) == "session_update_busy"
+        assert failed_with(results[0], "cancelled")
+        assert running(s).is_null()
+        assert admits(s)
+    }
+}
+
+test "concurrent rpc create is rejected before failed allocation post finishes" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let temp = std.r#test.TempDir.with_prefix("service")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let s = service_at(server.url(), temp.path())?
+        defer GfnService.release(move s)
+        let replies = launch_metadata()
+        replies.push((503, "{}"))
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let .Some(permit) = requests.admit("first-create", "session.create") else { assert false; return }
+        let last = replies.len() - 1
+        let second: Mutex<str> = Mutex.new("")
+        let (sent, results) = serve_after(server, replies, { i => if i == last {
+            let refused = code_of(created(s, "456", "{}"))
+            second.with { code => code = refused }
+        } }) { => provide { core_app.requests.Current.Of(permit.token) } { [settled(created(s, "123", "{}"))] } }
+        requests.finish(move permit)
+        assert sent.len() == last + 1
+        assert sent[6].starts_with("POST /v2/session?") && js(base.fixture.body_of(sent[6])).index("sessionRequestData").index("accountLinked").is_true()
+        assert Mutex.into_inner(move second) == "session_update_busy"
+        assert failed_with(results[0], "session_allocation_unresolved")
+        assert running(s).is_null()
+        assert code_of(created(s, "123", "{}")) == "session_allocation_recovery_required"
+    }
+}
+
+/// What a program started over the files of `rig` answers when asked to settle "fresh-seat".
+priv fn restart_finish_code(rig: Rig) -> str needs { ServiceWork } {
+    let restarted = core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(rig.s.client.share(), std.path.join(rig.temp.path(), "pending-session-cleanup.json"))
+    defer core_gfn.cloudmatch.CloudMatchService.release(move restarted)
+    match try restarted.finish_create("fresh-seat", false) { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+}

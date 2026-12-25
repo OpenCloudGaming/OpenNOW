@@ -74,7 +74,9 @@ priv fn create_step(s: CloudMatchService, params: core_app.json.Value, settings:
 }
 
 priv fn admitted_step(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
-    CreateAdmission.create(move s.admit_create()?, params, settings, auth, device)?
+    let admission = s.admit_create()?
+    defer CreateAdmission.release(move admission)
+    admission.create(params, settings, auth, device)?
 }
 
 priv fn network_test_step(client: base.http.Client, url: str, device: str, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {

@@ -493,7 +493,7 @@ priv fn ad_report(extra: str) -> core_app.json.Value {
     js("{\"sessionId\":\"seat-a\",\"streamingBaseUrl\":\"https://forged.nvidiagrid.net/\",\"adId\":\"ad-a\",\"clientTimestamp\":123456,\"adReportIdentity\":{\"sessionId\":\"forged-seat\",\"adId\":\"forged-ad\"},\"pausedTimeInMs\":250,$extra}")
 }
 
-/// What @server@ received and the status the service's own client saw when sent on to @elsewhere@.
+/// What `server` received and the status the service's own client saw when sent on to `elsewhere`.
 priv fn redirected(server: base.fixture.Server, s: GfnService, elsewhere: str) -> (Vec<str>, u16) needs { ServiceWork, std.tasks.Tasks } {
     let request = base.http.Request.get("${server.url()}/original")
     request.header("authorization", "GFNJWT secret-for-test")

@@ -116,7 +116,10 @@ priv fn read_record(path: str) -> Option<core_app.json.Value> needs { std.sys.Fs
 /// Replaces the record so that a crash leaves either the old one or the new one.
 priv fn save_record(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     if parent_of(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
-    std.sys.Fs.write_durable(path, text, .Stable)?
+    let temporary = std.path.with_extension(path, "tmp") ?? path
+    core_app.files.write_synced(temporary, 0o666, std.bytes.of_str(text))?
+    std.sys.Fs.rename(temporary, path)?
+    if parent_of(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
 }
 
 /// Removes the record for good; one that is already gone is fine.

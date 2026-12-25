@@ -1,8 +1,8 @@
 namespace core_gfn.cloudmatch
 
 /// The right to allocate one session. Only one exists at a time, so a second create is refused before
-/// it reaches the network. Use it with [[CreateAdmission.create]], or give it back with
-/// [[CreateAdmission.release]].
+/// it reaches the network. Use it with [[CreateAdmission.create]], and give it back with
+/// [[CreateAdmission.release]] afterwards.
 pub linear struct CreateAdmission { priv service: view CloudMatchService }
 
 /// Takes the right to allocate, unless an allocation is running or an earlier one is unsettled.
@@ -48,9 +48,8 @@ priv fn needs_cleanup(fresh: Option<FreshAllocation>) -> Option<bool> {
 }
 
 /// Allocates a session. The shell then settles it with [[CloudMatchService.finish_create]].
-pub fn CreateAdmission.create(move admission: CreateAdmission, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
-    let CreateAdmission { service } = move admission
-    defer end_allocation(service)
+pub fn CreateAdmission.create(admission: CreateAdmission, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let service = admission.service
     create_admitted(service, params, settings, auth, device_id, { => try create_connection(service, params, settings, auth, device_id) })?
 }
 

@@ -6,11 +6,10 @@ arguments, error codes and texts except where listed here.
 
 ## Where it differs from Rust
 
-- **`admit_create` answers a `CreateAdmission` that has to be used or given back.** Rust holds a mutex
-  guard in it; a Blood mutex is only held for the length of a closure. `CreateAdmission.create(move
-  admission, ..)` uses it up. A caller that gives up in between must call
-  `CreateAdmission.release(move admission)`, or no other session can be allocated. A second create is still
-  refused before any network call.
+- **`admit_create` answers a `CreateAdmission` that has to be given back** with
+  `CreateAdmission.release(move admission)`, after `admission.create(..)` or without it. Until then no
+  other session can be allocated: a second create is refused before any network call. Rust holds a mutex
+  guard in it; a Blood mutex is only held for the length of a closure.
 - **`remote_sessions` needs `std.tasks.Tasks`** besides `Online`: it asks the regions on worker threads, as
   Rust does. Provide `std.tasks.PoolTasks`.
 - **`release`.** `CloudMatchService` holds connections, so it is released at the end of the program.

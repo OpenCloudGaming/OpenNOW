@@ -146,7 +146,7 @@ priv fn reconciliation_discovery() -> Vec<(u16, str)> {
 
 const DEFAULT_SESSION_BASE: str = "https://prod.cloudmatchbeta.nvidiagrid.net"
 
-/// As [[serve]], running @before@ with the position of each request before it is answered.
+/// As [[serve]], running `before` with the position of each request before it is answered.
 @inline
 priv fn serve_after(server: base.fixture.Server, replies: Vec<(u16, str)>, before: (u64) -> (), work: () -> Vec<core_app.json.Value>) -> (Vec<str>, Vec<core_app.json.Value>) needs { ServiceWork, std.tasks.Tasks } {
     scope {
@@ -165,7 +165,7 @@ priv fn serve_after(server: base.fixture.Server, replies: Vec<(u16, str)>, befor
     }
 }
 
-/// Makes @seat@ the running session, owned by @owner@ since generation 7.
+/// Makes `seat` the running session, owned by `owner` since generation 7.
 priv fn own_seat(s: GfnService, owner: AuthSession, seat: core_app.json.Value) -> () needs { base.net.Online } fails { ServiceError } {
     s.cloudmatch.seed_owned_session(seat)?
     let captured = capture_owner(owner, 7, seat, .None)?
