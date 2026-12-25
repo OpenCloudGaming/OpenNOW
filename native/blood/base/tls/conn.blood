@@ -38,6 +38,7 @@ priv fn conn_new(config: Config, client: bool) -> Conn needs { Native } {
     let input = Native.bio_new(Native.bio_mem())
     let output = Native.bio_new(Native.bio_mem())
     Native.set_bio(ssl, input, output)
+    if (config.held.with { h => h.webpki }) { assert Native.ssl_ctrl_store(ssl, CTRL_VERIFY_STORE, 1, webpki_store()) == 1 }
     if client { Native.set_connect(ssl) } else { Native.set_accept(ssl) }
     Conn { ssl, input, output, denied: config.held.with { h => h.denied.clone() }, client }
 }

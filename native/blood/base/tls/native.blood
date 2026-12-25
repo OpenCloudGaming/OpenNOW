@@ -17,6 +17,7 @@ namespace base.tls
 const CTRL_MIN_VERSION: i32 = 123
 const CTRL_MAX_VERSION: i32 = 124
 const CTRL_SERVER_NAME: i32 = 55
+const CTRL_VERIFY_STORE: i32 = 106
 pub const TLS1_2: i64 = 0x0303
 pub const TLS1_3: i64 = 0x0304
 const VERIFY_PEER: i32 = 1
@@ -37,7 +38,11 @@ pub shareable extern service Native {
     fn ctx_store(ctx: Ctx) -> CertStore = "SSL_CTX_get_cert_store";
     fn ctx_use_cert(ctx: Ctx, cert: Cert) -> i32 = "SSL_CTX_use_certificate";
     fn ctx_use_key(ctx: Ctx, key: Key) -> i32 = "SSL_CTX_use_PrivateKey";
+    fn store_new() -> CertStore = "X509_STORE_new";
+    fn store_free(store: CertStore) = "X509_STORE_free";
     fn store_add(store: CertStore, cert: Cert) -> i32 = "X509_STORE_add_cert";
+    fn global_store(name: std.ffi.CStr, kind: i32) -> Option<CertStore> = "OBJ_NAME_get";
+    fn set_global_store(name: std.ffi.CStr, kind: i32, store: CertStore) -> i32 = "OBJ_NAME_add";
     fn cert_free(cert: Cert) = "X509_free";
     fn cert_fingerprint(cert: Cert, md: Unused, @ptr mut out: [u8], mut len: u32) -> i32 = "X509_digest";
     fn sha256() -> Unused = "EVP_sha256";
@@ -51,6 +56,7 @@ pub shareable extern service Native {
     fn set_connect(ssl: Ssl) = "SSL_set_connect_state";
     fn set_accept(ssl: Ssl) = "SSL_set_accept_state";
     fn ssl_ctrl_text(ssl: Ssl, op: i32, arg: i64, text: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn ssl_ctrl_store(ssl: Ssl, op: i32, arg: i64, store: CertStore) -> i64 = "SSL_ctrl";
     fn set_alpn(ssl: Ssl, @ptr protocols: [u8], len: u32) -> i32 = "SSL_set_alpn_protos";
     fn param(ssl: Ssl) -> VerifyParam = "SSL_get0_param";
     fn param_host_flags(param: VerifyParam, flags: u32) = "X509_VERIFY_PARAM_set_hostflags";
@@ -109,6 +115,8 @@ pub struct Config { priv held: Shared<Held> }
 
 priv struct Held {
     ctx: Ctx
+    /// Connections check against [[webpki_store]] instead of the certificates in `ctx`.
+    webpki: bool
     /// SHA-256 of certificates the system explicitly distrusts.
     denied: Vec<str>
 }
@@ -121,13 +129,13 @@ pub fn Config.client(roots: Roots) -> Config needs { Native, std.sys.TlsRoots } 
     let store = Native.ctx_store(ctx)
     let denied: Vec<str> = []
     let added = match roots {
-        .Webpki => add_webpki(store)
+        .Webpki => return Config { held: Shared.new(Held { ctx, webpki: true, denied: [] }) }
         .Pem(text) => add_pem(store, text)
         .System => add_system(store, mut denied)?
     }
     Native.err_clear()
     if added == 0 { fail Error { reason: "no trusted root certificates" } }
-    Config { held: Shared.new(Held { ctx, denied: move denied }) }
+    Config { held: Shared.new(Held { ctx, webpki: false, denied: move denied }) }
 }
 
 /// A server with one certificate and its key, both in PEM. For tests and local peers.
@@ -144,7 +152,7 @@ pub fn Config.server(cert_pem: str, key_pem: str) -> Config needs { Native } fai
     let .Some(key) = Native.bio_read_pem_key(keys, .None, .None, .None) else { fail last_error("bad private key") }
     defer Native.key_free(key)
     if Native.ctx_use_cert(ctx, cert) != 1 || Native.ctx_use_key(ctx, key) != 1 { fail last_error("bad key pair") }
-    Config { held: Shared.new(Held { ctx, denied: [] }) }
+    Config { held: Shared.new(Held { ctx, webpki: false, denied: [] }) }
 }
 
 /// Limits the protocol versions, for tests that need one of them.
@@ -196,6 +204,21 @@ priv fn add_pem(store: CertStore, text: [u8]) -> u64 needs { Native } {
     let bio = bio_of(text)
     defer drop_bio(bio)
     add_from(store, bio)
+}
+
+/// Mozilla's certificates, decoded when the first connection needs them and kept for the life of the process.
+/// Decoding takes longer than the rest of the core's start. OpenSSL's table of names holds the store, because
+/// Blood has no variables that outlive a call. Two threads that come first together may each decode the list;
+/// both stores stay valid.
+priv fn webpki_store() -> CertStore needs { Native } {
+    let name = c"opennow-webpki-roots"
+    if Native.global_store(name, 0) is .Some(store) { return store }
+    let store = Native.store_new()
+    assert add_webpki(store) > 0
+    Native.err_clear()
+    if Native.global_store(name, 0) is .Some(earlier) { Native.store_free(store); return earlier }
+    assert Native.set_global_store(name, 0, store) == 1
+    store
 }
 
 priv fn add_webpki(store: CertStore) -> u64 needs { Native } {

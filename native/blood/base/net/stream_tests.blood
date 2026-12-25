@@ -110,9 +110,11 @@ test "the compiled-in and system roots load" {
     provide { Live } {
         for roots in [base.tls.Roots.Webpki, base.tls.Roots.System] {
             let c = base.tls.Config.client(roots)?
+            defer base.tls.Config.release(move c)
             let d = c.share()
-            base.tls.Config.release(move c)
-            base.tls.Config.release(move d)
+            defer base.tls.Config.release(move d)
+            base.tls.Conn.release(base.tls.Conn.client(c, "opennow.invalid", [])?)
+            base.tls.Conn.release(base.tls.Conn.client(d, "opennow.invalid", [])?)
         }
         match try base.tls.Config.client(.Pem("nothing")) {
             .Ok(c) => { base.tls.Config.release(move c); assert false }
