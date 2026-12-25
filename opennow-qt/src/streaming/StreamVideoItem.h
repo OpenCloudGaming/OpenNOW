@@ -144,6 +144,7 @@ public:
                                                         const QSize &videoSize,
                                                         const QSizeF &itemSize);
     [[nodiscard]] static RemoteCursorMetadata remoteCursorMetadata(const QByteArray &bytes);
+    [[nodiscard]] static QImage remoteCursorBitmap(const QByteArray &bytes);
     [[nodiscard]] static QPoint mapRemoteCursorPosition(const QPoint &normalizedPosition,
                                                         const QSize &videoSize,
                                                         const QSizeF &itemSize);

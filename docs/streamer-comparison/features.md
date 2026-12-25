@@ -45,7 +45,7 @@ on   08 03 01 00 01
 ```
 
 Activation sends **on**. OpenNOW requests **off** after the first cursor notification,
-including native bitmap notifications whose pixel layout is not decoded. If the host
+including native bitmap notifications. If the host
 publishes no cursor notification, a three-second watchdog requests **off** instead.
 Tracking stays enabled so notifications keep arriving. Startup capture/tracking retries
 are limited to eight attempts including activation, paced at 250 ms; disabling uses a
@@ -66,18 +66,17 @@ notifications must contain at least their eight-byte header; dedicated cursor-ch
 messages must have a supported normalized type and complete MIME/image/optional-position
 framing before they can trigger handoff or be forwarded as a shape.
 
-Composition is independent of cursor shape, visibility, and relative-input mode. Native
-bitmap notifications change composition only: they do not synthesize a system cursor,
-unhide a previously hidden cursor, or change its mode. Existing cursor callbacks retain
+Composition is independent of cursor shape, visibility, and relative-input mode. Except on
+Windows, native bitmap notifications change composition only: they do not synthesize a
+system cursor, unhide a previously hidden cursor, or change its mode. Existing cursor callbacks retain
 their wire format and the predefined system cursor ID 0 hidden/relative rule. When local
 composition starts without a known shape, Qt may use its Arrow fallback without replacing
-known hidden/relative state. No cursor ABI change is required.
+known hidden/relative state.
 
 The composition/visibility split and three-second silent-host fallback follow
 OpenNOW-Mac revision `666bd4a3391e13b074b37eecfd61d568e9231d34`
 (`NativeWebRTCStreamViewCursorVisibility.swift`, `NvstBifrostFreeCursorWatchdog.swift`,
-and `NvstRemoteCursor.swift`). OpenNOW retains its existing system-ID mode mapping;
-the reference does not provide a verified native bitmap pixel layout.
+and `NvstRemoteCursor.swift`). OpenNOW retains its existing system-ID mode mapping.
 
 Qt hides its local stream cursor only while input capture is active and either the
 server is compositing or relative input is active; manual unlock retains its local
@@ -89,14 +88,40 @@ signals are attached for an existing parent window as well as later window chang
 
 ### `0x030d` track remote cursor image
 
-NVB type 8. Same one-byte payload.
+NVB type 8. One payload byte, a level rather than a switch:
 
 ```
-off  0d 03 01 00 00
-on   0d 03 01 00 01
+off                       0d 03 01 00 00
+system shapes only        0d 03 01 00 01
+system shapes and bitmaps 0d 03 01 00 02
 ```
 
-Activation sends **on** and leaves it on.
+Official Windows sends level 2. Activation sends level 2 on Windows and level 1 elsewhere,
+and leaves it on.
+
+With level 1 the host answers a game's own bitmap pointer with system cursor ID 0 (hidden)
+and draws the pointer into the video, where it lags by the full stream delay and the client
+switches to relative input. With level 2 it sends `0x0110` and the video has no pointer.
+Measured on one running World of Warcraft session, changing only this byte between
+reconnects; the `0x0308` value (1 or 3) made no difference.
+
+### `0x0110` bitmap cursor (host to client)
+
+| Field | Size | Notes |
+|---|---|---|
+| ID | u32 LE | |
+| image length | u16 LE | 0 = show the image sent earlier with this ID; the next four fields are then absent |
+| unknown | u16 LE | |
+| hotspot x, y | u16 LE each | |
+| image | image length | BMP file, 32-bit with alpha |
+| position x, y | u16 LE each | optional, normalized to the video |
+| visibility | u8 | `ff` without a position |
+| image scale | u16 LE | percent |
+
+`NvstCursorBitmaps` turns this into the cursor-channel message Qt already reads and keeps the
+images of the session, up to 8 MiB. An image it cannot use becomes an arrow, because the video
+no longer contains a pointer. That includes images above 49,149 bytes (about 110x110 pixels):
+their base64 text does not fit the cursor-channel message's 16-bit length. Only Windows decodes bitmaps (`BITMAP_CURSORS`).
 
 ### Type 6 haptics enable
 
@@ -159,7 +184,7 @@ No capture exists yet. If one disagrees with the serializer-derived frame above,
 | 1. enable input false | `0x020b` | `0b 02 0c 00 00 00 00 00 01 00 00 00 00 00 00 00` |
 | 2. device descriptor index 2 | `0x020d` | `0d 02 30 00 23 00 00 00 00 01 32 bc 31 22 0c 00 00 00 1a 00 00 00 02 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55 00 00 00 00 00 00 00 00 00 00 00 00` |
 | 3. cursor capture on | `0x0308` | `08 03 01 00 01` |
-| 4. track cursor on | `0x030d` | `0d 03 01 00 01` |
+| 4. track cursor on | `0x030d` | `0d 03 01 00 02` on Windows, `0d 03 01 00 01` elsewhere |
 | 5. window state 19 | `0x0320` | `20 03 0c 00 00 00 00 00 13 00 00 00 00 00 00 00` |
 | 6. system state 0 | `0x0321` | `21 03 0c 00 00 00 00 00 00 00 00 00 00 00 00 00` |
 | 7. enable input true | `0x020b` | `0b 02 0c 00 00 00 00 00 01 00 00 00 01 00 00 00` |
@@ -285,7 +310,6 @@ exercise these boundaries without a live session.
 ## What is missing on purpose
 
 - A captured feature type 10 frame. OpenNOW's encoding is serializer-derived.
-- Official encoding of type 0 and type 8. OpenNOW’s `0x0308` / `0x030d` match the comments and the session behavior. They are not proven equal to Geronimo’s on-wire feature blob until a capture says so.
 - Recovery-mode `0x0312` fields and capture-time offsets in the canonical GS frame header. The mounted audit identifies the message length and the timestamp width, but not the complete layouts needed to implement them safely.
 
 When you have a capture, compare it with the type 10 frame above and update the test if they differ.
