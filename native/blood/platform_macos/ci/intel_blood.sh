@@ -3,7 +3,7 @@
 # Usage: intel_blood.sh VERSION OUTPUT_DIR, on an Apple silicon Mac with that Blood version on PATH.
 # OUTPUT_DIR gets a whole toolchain folder: `blood` and the standard library beside it.
 # Only CI uses the result. Its traps do not name their function: clang refuses those records for Intel,
-# and merging all units at link time, as os/cc.sh does, needs too much memory for the compiler itself.
+# and merging all units at link time, as os/env.sh asks for, needs too much memory for the compiler itself.
 set -euo pipefail
 
 if [ "${INTEL_BLOOD_CLANG:-}" ]; then
@@ -11,7 +11,7 @@ if [ "${INTEL_BLOOD_CLANG:-}" ]; then
     for arg in "$@"; do
         case $arg in
             *.ll)
-                sed -E 's/i32 trunc \(i64 sub \(i64 ptrtoint \(ptr @[^ ]+ to i64\), i64 ptrtoint \(ptr @\.site_[^ ]+ to i64\)\) to i32\)/i32 0/' "$arg" > "$arg.intel.ll"
+                sed -E 's/i32 trunc \(i64 sub \(i64 ptrtoint \(ptr @[^ ]+ to i64\), i64 ptrtoint \(ptr @\.l?site_[^ ]+ to i64\)\) to i32\)/i32 0/' "$arg" > "$arg.intel.ll"
                 arg=$arg.intel.ll ;;
         esac
         args+=("$arg")

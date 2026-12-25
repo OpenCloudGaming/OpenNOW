@@ -3,7 +3,7 @@
 # silicon Mac from the workspace root, once base/openssl and platform_macos/opus are built for ARCH.
 # Usage: platform_macos/build.sh ENTRY exe|cdylib arm64|x86_64 OUTPUT
 #
-# Blood 0.0.23 alone stops at macOS 14.4 and cannot link for Intel. os/cc.sh, which Blood runs in
+# Blood 0.0.23 alone stops at macOS 14.4 and cannot link for Intel. os/clang, which Blood runs in
 # place of clang, fixes both.
 set -euo pipefail
 exec 1>&2

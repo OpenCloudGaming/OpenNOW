@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The compiler Blood runs for build.sh: clang, with three changes.
+# The compiler Blood runs for build.sh: Apple's clang, with three changes.
 # - Everything targets OPENNOW_MACOS_TARGET instead of the oldest macOS Blood accepts.
 # - Every link gets os_sync.c, which stands in for calls that macOS 14.4 added.
-# - For Intel, Blood's LLVM IR stays bitcode until the link. Its trap records subtract symbols from
-#   other units, which clang refuses for Intel, and the linker sees all units as one.
+# - C sources find the OpenSSL headers in base/vendor, since Blood hides CPATH from its compiler.
+# It has to be named clang: Blood links Mac libraries with /usr/bin/clang when BLOOD_CC is anything else.
 set -euo pipefail
 
 linking= ir=
@@ -18,12 +18,10 @@ for arg in "$@"; do
     args+=("$arg")
 done
 
-lto=()
-case $OPENNOW_MACOS_TARGET in x86_64-*) lto=(-flto=full) ;; esac
 if [ "$linking" = yes ]; then
     # shellcheck disable=SC2086
-    exec "$OPENNOW_CLANG" $OPENNOW_LINK_FLAGS "${args[@]}" ${lto[@]+"${lto[@]}"} \
+    exec "$OPENNOW_CLANG" $OPENNOW_LINK_FLAGS "${args[@]}" \
         ${OPENNOW_OS_SYNC_PRIVATE:+-DOPENNOW_OS_SYNC_PRIVATE} -O2 "$(dirname "$0")/os_sync.c" --target="$OPENNOW_MACOS_TARGET"
 fi
-if [ "$ir" = yes ]; then exec "$OPENNOW_CLANG" ${lto[@]+"${lto[@]}"} "${args[@]}"; fi
+if [ "$linking" = no ] && [ "$ir" != yes ]; then exec "$OPENNOW_CLANG" -I"$OPENNOW_INCLUDE" "${args[@]}"; fi
 exec "$OPENNOW_CLANG" "${args[@]}"

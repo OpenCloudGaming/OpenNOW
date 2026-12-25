@@ -9,7 +9,6 @@ cd "$(dirname "$0")/../.."
 export ARCH=$arch MACOSX_DEPLOYMENT_TARGET=13.0
 base/openssl/build.sh "darwin64-$arch-cc" >/dev/null
 platform_macos/opus/build_opus.sh 2>/dev/null
-export CPATH=$PWD/base/vendor/include
 blood pkg fetch
 
 failed=0

@@ -29,6 +29,6 @@ macOS 13.0 on both, from an Apple silicon Mac:
 platform_macos/build.sh streamer.main exe x86_64 out/opennow-streamer    # from the workspace root
 ```
 
-It runs `blood build` with `os/cc.sh` in place of clang. `os/os_sync.c` stands in for the waiting calls
+It runs `blood build` with `os/clang` in place of clang. `os/os_sync.c` stands in for the waiting calls
 macOS 14.4 added: it uses Apple's public ones where they exist, and private ones on older systems. The
 `blood-macos-13` workflow runs the results on macOS 15 only, once with each kind of waiting call.

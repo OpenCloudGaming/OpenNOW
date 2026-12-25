@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
       - name: Install Blood
         run: |
-          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build the probe and the AWDL helper
@@ -114,7 +114,7 @@ jobs:
       - name: Build it
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           PATH="$HOME/.blood/bin:$PATH" bash native/blood/platform_macos/ci/intel_blood.sh "$BLOOD_VERSION" "$RUNNER_TEMP/intel-blood"
           tar -czf "$RUNNER_TEMP/intel-blood.tar.gz" -C "$RUNNER_TEMP/intel-blood" .
