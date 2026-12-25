@@ -40,8 +40,7 @@ priv fn current_store_games(s: GfnService, view: AccountView, settings: core_app
     let client = s.client_for(settings)?
     defer base.http.Client.release(move client)
     let vpc = s.vpc_id(client, view, settings, true)?
-    let variables = core_app.json.Object.new().with("locale", core_app.json.string("en_US")).with("vpcId", core_app.json.string(vpc)).into_value()
-    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.store_launch.STORE_GAME_QUERY, move variables)?
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.store_launch.STORE_GAME_QUERY, core_gfn.gfn.catalog.store_games_variables(vpc))?
     let games = core_gfn.gfn.catalog.complete_games(payload.index("data").index("apps").index("items"))?
     s.accounts.check_scope(view)?
     s.check_catalog_revision(revision)?
