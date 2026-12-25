@@ -181,7 +181,7 @@ priv fn kill_group(group: u32) needs { Sys } fails { core_app.Failure } {
     } }
 }
 
-priv fn captured_identity(pid: u32) -> ProcessIdentity needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+fn captured_identity(pid: u32) -> ProcessIdentity needs { std.sys.Fs, Sys } fails { core_app.Failure } {
     capture(pid)? ?? fail core_app.Failure.new("Process $pid is not running")
 }
 

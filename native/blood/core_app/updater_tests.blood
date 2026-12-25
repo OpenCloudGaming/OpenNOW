@@ -1,0 +1,704 @@
+namespace core_app.updater
+
+priv bundle Machine = {
+    std.tasks.PoolTasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys, base.net.WithHost
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+priv fn status_of(s: UpdaterService) -> str needs { Host } { s.state().index("status").str_or("") }
+
+priv fn is_true(value: core_app.json.Value, field: str) -> bool { value.index(field).is_true() }
+
+priv fn outcome_json(version: str, status: core_app.update_apply.OutcomeStatus, message: str, process: Option<core_app.update_apply.ProcessIdentity>) -> str {
+    core_app.update_apply.UpdateOutcome {
+        schema_version: 1, version: version.clone(), status, message: message.clone(), installed_version: .None, restarted_process: process.clone()
+    }.to_json().to_text()
+}
+
+priv fn prepared_in(root: str) -> core_app.update_apply.PreparedUpdate {
+    core_app.update_apply.PreparedUpdate {
+        plan_path: core_app.update_apply.join(root, "plan.json")
+        outcome_path: core_app.update_apply.join(root, "outcome.json")
+        version: "1.1.0"
+    }
+}
+
+@target(os: "linux")
+test "flatpak updates are external even with cached native updates" {
+    provide { Machine } {
+        let environment = std.sys.EnvPatch.new()
+        environment = environment.set("FLATPAK_ID", "io.github.opencloudgaming.OpenNOW")?
+        environment = environment.set("APPIMAGE", "/host/OpenNOW.AppImage")?
+        provide { std.sys.Env.Overlay(move environment) } {
+            let directory = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            let updates = "$root/updates"
+            std.sys.Fs.create_dir(updates)?
+            put("$updates/active-apply.json", "partial host update transaction")?
+            let updater = UpdaterService.new(root)?
+            defer UpdaterService.release(move updater)
+            let message = core_app.update_apply.external_update_message() ?? ""
+            assert message.contains("flatpak update io.github.opencloudgaming.OpenNOW")
+            assert !updater.installation_pending()
+            for state in [updater.state(), updater.check(core_app.json.empty_object())?] {
+                assert state.index("status").is_str("unsupported")
+                assert state.index("updateSource").is_str("flatpak")
+                assert state.index("message").is_str(message)
+                for capability in ["canCheck", "canDownload", "canInstall", "exitRequired"] { assert state.index(capability).as_bool() == .Some(false) }
+                assert state.index("installVersion").is_null()
+            }
+            updater.request_failed("A generic failure must not replace the update instruction")
+            assert updater.state().index("message").is_str(message)
+            assert (try updater.download({ _ => () })) is .Err(e) && e.message == message
+            assert (try updater.install(core_app.json.literal(r#"{"confirmed":true}"#))) is .Err(e) && e.message == message
+            assert std.sys.Fs.read_text("$updates/active-apply.json")? == "partial host update transaction"
+            assert std.sys.Fs.list(updates)?.len() == 1
+            assert (try core_app.update_apply.compatible_package_extension()) is .Err(e) && e.message == message
+            for (name, kind) in [("OpenNOW.AppImage", core_app.update_apply.InstallKind.AppImage), ("OpenNOW.deb", core_app.update_apply.InstallKind.DebianPackage)] {
+                assert (try core_app.update_apply.detect_install_kind("$root/OpenNOW", "$root/$name")) is .Err(e) && e.message == message
+                let request = core_app.update_apply.PrepareRequest {
+                    package: "$root/$name", expected_version: "1.2.3", application_executable: "$root/OpenNOW"
+                    application_pid: std.sys.Process.pid(), core_pid: std.sys.Process.pid(), kind, data_dir: root.clone()
+                }
+                assert (try core_app.update_apply.prepare_update(request)) is .Err(e) && e.message == message
+            }
+            let prepared = prepared_in(root)
+            assert (try core_app.update_apply.launch_prepared_update(prepared)) is .Err(e) && e.message == message
+            assert (try core_app.update_apply.run_helper(prepared.plan_path)) is .Err(e) && e.message == message
+            assert !core_app.files.exists("$root/apply.lock")
+        }
+    }
+}
+
+/// A handed-over native package update whose installer was `installer`.
+priv fn persist_managed(root: str, status: core_app.update_apply.OutcomeStatus, installer: Option<core_app.update_apply.ProcessIdentity>) -> core_app.update_apply.PreparedUpdate needs { Host } fails { core_app.Failure, std.sys.IoError } {
+    let updates = core_app.update_apply.join(root, "updates")
+    core_app.update_apply.create_dir_all(updates)?
+    let prepared = prepared_in(root)
+    save_prepared_update(updates, prepared)?
+    let msi = status is .RebootRequired || std.os.target() is .Windows
+    let identity = core_app.json.Object.new()
+        .with("package", core_app.json.string(if std.os.target() is .Windows { "{00000000-0000-0000-0000-000000000000}" } else { "opennow-recovery-test-missing" }))
+        .with("version", core_app.json.string("1.1.0"))
+        .with("architecture", core_app.json.string("amd64"))
+        .with("installed_product", core_app.json.string("opennow-recovery-test-missing"))
+        .into_value()
+    let plan = core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("version", core_app.json.string(prepared.version))
+        .with("kind", core_app.json.string(if msi { "windowsMsi" } else { "debianPackage" }))
+        .with("package", core_app.json.string(core_app.update_apply.join(root, "update-package")))
+        .with("target", core_app.json.string(core_app.update_apply.join(root, "installed")))
+        .with("applicationExecutable", core_app.json.string(core_app.update_apply.join(root, "installed/OpenNOW")))
+        .with("dataDir", core_app.json.string(core_app.update_apply.join(root, "data")))
+        .with("processes", core_app.json.empty_array())
+        .with("nonce", core_app.json.string("a".repeat(64)))
+        .with("managedIdentity", move identity)
+        .into_value()
+    put(prepared.plan_path, plan.to_text())?
+    put(prepared.outcome_path, outcome_json("1.1.0", status, "Native installation completion is pending", installer))?
+    prepared
+}
+
+/// This test's own process, or what a later process with its pid would look like.
+priv fn installer_process(is_running: bool) -> core_app.update_apply.ProcessIdentity needs { Host } fails { core_app.Failure } {
+    let process = core_app.update_apply.captured_identity(std.sys.Process.pid())?
+    if !is_running { process.started += 1 }
+    process
+}
+
+test "a live native installer keeps persisted updates blocking" {
+    provide { Machine } {
+        for status in [core_app.update_apply.OutcomeStatus.ManagedPending, core_app.update_apply.OutcomeStatus.RebootRequired] {
+            let directory = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let _ = persist_managed(directory.path(), status, .Some(installer_process(true)?))?
+            let updater = UpdaterService.new(directory.path())?
+            defer UpdaterService.release(move updater)
+            assert status_of(updater) == "managed-pending"
+            assert !is_true(updater.state(), "canCheck")
+            assert updater.installation_pending()
+            assert core_app.files.exists(transaction_file("${directory.path()}/updates"))
+        }
+    }
+}
+
+test "a live helper keeps native recovery blocking" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let _ = persist_managed(root, .ManagedPending, .Some(installer_process(false)?))?
+        let updater = UpdaterService.new(root)?
+        defer UpdaterService.release(move updater)
+        let .Some(held) = move core_app.update_apply.hold(root)? else { assert false }
+        let blocked = updater.installation_pending() && !is_true(updater.state(), "canCheck")
+        core_app.update_apply.TransactionLock.release(move held)
+        assert blocked
+        assert !updater.installation_pending()
+        assert is_true(updater.state(), "canCheck")
+    }
+}
+
+test "a finished native installer that cannot be verified unblocks and clears persistence" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let prepared = persist_managed(root, .ManagedPending, .Some(installer_process(false)?))?
+        let updater = UpdaterService.new(root)?
+        defer UpdaterService.release(move updater)
+        assert status_of(updater) == "failed"
+        assert is_true(updater.state(), "canCheck")
+        assert !updater.installation_pending()
+        updater.begin_operation()?
+        updater.end_operation()
+        assert !core_app.files.exists(transaction_file("$root/updates"))
+        assert core_app.update_apply.read_outcome(prepared.outcome_path)? is .Some(outcome) && outcome.status is .Failed
+        let restarted = UpdaterService.new(root)?
+        defer UpdaterService.release(move restarted)
+        assert !restarted.installation_pending()
+        assert is_true(restarted.state(), "canCheck")
+    }
+}
+
+@target(os: "linux", os: "windows")
+test "a missing native installer identity requires a proven reboot before recovery" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let _ = persist_managed(root, .ManagedPending, .None)?
+        let updater = UpdaterService.new(root)?
+        defer UpdaterService.release(move updater)
+        assert updater.installation_pending()
+        assert !is_true(updater.state(), "canCheck")
+        assert updater.state().index("message").str_or("").contains("Restart your system")
+        assert core_app.files.exists(transaction_file("$root/updates"))
+        assert core_app.files.exists("$root/install-boot.json")
+        put("$root/install-boot.json", r#"{"schemaVersion":1,"bootId":"previous-boot"}"#)?
+        let restarted = UpdaterService.new(root)?
+        defer UpdaterService.release(move restarted)
+        assert !restarted.installation_pending()
+        assert status_of(restarted) == "failed"
+        assert is_true(restarted.state(), "canCheck")
+        assert !core_app.files.exists(transaction_file("$root/updates"))
+    }
+}
+
+@target(os: "linux", os: "windows")
+test "a reboot warning allows sessions but blocks update operations until the boot changes" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let _ = persist_managed(root, .RebootRequired, .None)?
+        let updater = UpdaterService.new(root)?
+        defer UpdaterService.release(move updater)
+        assert status_of(updater) == "reboot-required"
+        assert !is_true(updater.state(), "canCheck")
+        assert !updater.installation_pending()
+        assert (try updater.begin_operation()) is .Err(e) && e.message.contains("Restart your system")
+        assert core_app.files.exists(transaction_file("$root/updates"))
+        put("$root/install-boot.json", r#"{"schemaVersion":1,"bootId":"previous-boot"}"#)?
+        let restarted = UpdaterService.new(root)?
+        defer UpdaterService.release(move restarted)
+        assert status_of(restarted) == "failed"
+        assert !restarted.installation_pending()
+        assert is_true(restarted.state(), "canCheck")
+        assert !core_app.files.exists(transaction_file("$root/updates"))
+    }
+}
+
+test "persisted apply outcomes require a live helper before quitting" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let updates = "$root/updates"
+        std.sys.Fs.create_dir(updates)?
+        let prepared = prepared_in(root)
+        save_prepared_update(updates, prepared)?
+        assert read_prepared_update(updates)? is .Some(read) && read == prepared
+        for status in [
+            core_app.update_apply.OutcomeStatus.Prepared, core_app.update_apply.OutcomeStatus.WaitingForExit
+            core_app.update_apply.OutcomeStatus.BackingUp, core_app.update_apply.OutcomeStatus.Installing
+            core_app.update_apply.OutcomeStatus.AwaitingStartup
+        ] {
+            save_prepared_update(updates, prepared)?
+            put(prepared.outcome_path, outcome_json("1.1.0", status, "A stale helper snapshot", .None))?
+            let updater = UpdaterService.new(root)?
+            defer UpdaterService.release(move updater)
+            assert status_of(updater) == "failed"
+            assert !is_true(updater.state(), "exitRequired")
+            assert !updater.installation_pending()
+            assert !core_app.files.exists(transaction_file(updates))
+        }
+    }
+}
+
+test "terminal helper outcomes are reported once and then cleared" {
+    provide { Machine } {
+        for (outcome, expected) in [
+            (core_app.update_apply.OutcomeStatus.Failed, "failed")
+            (core_app.update_apply.OutcomeStatus.RolledBack, "rolled-back")
+            (core_app.update_apply.OutcomeStatus.Completed, "succeeded")
+        ] {
+            let directory = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            let updates = "$root/updates"
+            std.sys.Fs.create_dir(updates)?
+            let prepared = prepared_in(root)
+            save_prepared_update(updates, prepared)?
+            put(prepared.outcome_path, outcome_json("1.1.0", outcome, "Terminal helper result", .None))?
+            let updater = UpdaterService.new(root)?
+            defer UpdaterService.release(move updater)
+            assert status_of(updater) == expected
+            assert !updater.installation_pending()
+            assert !core_app.files.exists(transaction_file(updates))
+            let restarted = UpdaterService.new(root)?
+            defer UpdaterService.release(move restarted)
+            assert status_of(restarted) == "idle"
+            assert is_true(restarted.state(), "canCheck")
+            assert !restarted.installation_pending()
+        }
+    }
+}
+
+test "a corrupt update status does not prevent the core from starting" {
+    provide { Machine } {
+        for text in ["partial JSON", " ".repeat(65_537), r#"{"planPath":"/a/plan.json","outcomePath":"/b/outcome.json","version":"1.0.0"}"#] {
+            let directory = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            std.sys.Fs.create_dir("$root/updates")?
+            put("$root/updates/active-apply.json", text)?
+            let updater = UpdaterService.new(root)?
+            defer UpdaterService.release(move updater)
+            assert status_of(updater) == "failed"
+            assert !is_true(updater.state(), "exitRequired")
+            assert is_true(updater.state(), "canCheck")
+            assert !core_app.files.exists("$root/updates/active-apply.json")
+            let restarted = UpdaterService.new(root)?
+            defer UpdaterService.release(move restarted)
+            assert status_of(restarted) == "idle"
+        }
+    }
+}
+
+test "checks and errors preserve the capability to install a verified update" {
+    let state = State.new("not-available", "")
+    state.downloaded = .Some(DownloadedUpdate {
+        version: "1.1.0", asset_name: "OpenNOW-Qt-linux-x64.AppImage", path: "/not-read-by-state", size: 123, sha256: "ab".repeat(32)
+    })
+    for status in ["available", "not-available", "error"] {
+        state.status = status.clone()
+        assert is_true(state_json(state), "canInstall")
+        restore_downloaded_status(mut state)
+        assert state.status == "downloaded"
+        assert state_json(state).index("downloadedVersion").is_str("1.1.0")
+    }
+    for status in ["checking", "downloading", "installing"] {
+        state.status = status.clone()
+        assert !is_true(state_json(state), "canInstall")
+    }
+}
+
+test "installing requires consent before packages are touched" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let updater = UpdaterService.new(directory.path())?
+        defer UpdaterService.release(move updater)
+        for params in ["{}", r#"{"confirmed":false}"#, r#"{"confirmed":"true"}"#] {
+            assert (try updater.install(core_app.json.literal(params))) is .Err(e) && e.message == "Update installation requires explicit confirmation"
+        }
+        assert (try updater.install(core_app.json.literal(r#"{"confirmed":true}"#))) is .Err(e) && e.message == "No verified update has been downloaded"
+    }
+}
+
+/// What checking, downloading and installing answer.
+priv fn refusals(updater: UpdaterService) -> Vec<str> needs { Host } {
+    [
+        match try updater.check(core_app.json.literal(r#"{"channel":"invalid"}"#)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        match try updater.download({ _ => () }) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        match try updater.install(core_app.json.literal(r#"{"confirmed":true}"#)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    ]
+}
+
+test "overlapping update operations are rejected without mutating the state" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let updater = UpdaterService.new(directory.path())?
+        defer UpdaterService.release(move updater)
+        updater.begin_operation()?
+        let before = updater.state().to_text()
+        for refusal in refusals(updater) { assert refusal == "An update operation is already in progress" }
+        assert updater.state().to_text() == before
+        updater.end_operation()
+        updater.begin_operation()?
+        updater.end_operation()
+        updater.state.with { mut state => state.status = "installing" }
+        for refusal in refusals(updater) { assert refusal == "Update installation is already in progress" }
+        updater.state.with { mut state => state.status = "idle" }
+        assert refusals(updater)[0] == "Unsupported update channel"
+    }
+}
+
+priv fn release(version: str, prerelease: bool) -> Release {
+    Release {
+        tag_name: version.clone(), html_url: "https://github.com/OpenCloudGaming/OpenNOW/releases/tag/$version"
+        body: .None, draft: false, prerelease, assets: []
+    }
+}
+
+/// An asset of 123 bytes published with `tag`.
+priv fn asset(tag: str, name: str) -> Asset {
+    Asset { name: name.clone(), browser_download_url: "${RELEASE_ASSET_PREFIX}$tag/$name", size: 123 }
+}
+
+priv fn signed_release(version: str, prerelease: bool) -> Release {
+    let out = release(version, prerelease)
+    let architecture = if core_app.version.arch_name() == "aarch64" { "arm64" } else { "x64" }
+    let system = match std.os.target() { .Windows => "Windows", .MacOs => "Darwin", _ => "Linux" }
+    let name = "OpenNOW-Qt-${version[1..]}-$system-$architecture.pkg"
+    out.assets = [asset(version, name), asset(version, "$name.manifest.json")]
+    out
+}
+
+priv fn tag(release: Option<Release>) -> str { match release { .Some(found) => found.tag_name.clone(), .None => "none" } }
+
+priv fn version(text: str) -> semver.Version { parse_version(text) ?? semver.Version.new(0, 0, 0) }
+
+test "incomplete releases do not hide a compatible signed update" {
+    let releases: Vec<Release> = [signed_release("v1.1.0", false), signed_release("v1.2.0", false)]
+    releases[1].assets.truncate(1)
+    let extension: Option<str> = .Some("pkg")
+    assert tag(select_installable_release(releases, "stable", version("1.0.0"), extension)) == "v1.1.0"
+    assert tag(select_installable_release(releases, "stable", version("1.1.0"), extension)) == "none"
+    assert tag(select_installable_release(releases, "stable", version("1.0.0"), .None)) == "none"
+    releases.push(signed_release("v1.3.0-nightly.1.1", true))
+    assert tag(select_installable_release(releases, "nightly", version("1.0.0"), extension)) == "v1.3.0-nightly.1.1"
+    assert tag(select_installable_release(releases, "stable", version("1.0.0"), extension)) == "v1.1.0"
+    releases[2].draft = true
+    assert tag(select_installable_release(releases, "nightly", version("1.0.0"), extension)) == "v1.1.0"
+}
+
+test "manifests must belong to the selected release and be bounded" {
+    let found = signed_release("v1.1.0", false)
+    assert manifest_asset(found, found.assets[0]).is_some()
+    for size in [0u64, core_app.update_apply.MAXIMUM_MANIFEST_BYTES + 1] {
+        found.assets[1].size = size
+        assert manifest_asset(found, found.assets[0]).is_none()
+    }
+    found.assets[1].size = 128
+    found.assets[1].browser_download_url = "${RELEASE_ASSET_PREFIX}v1.0.0/${found.assets[1].name}"
+    assert manifest_asset(found, found.assets[0]).is_none()
+}
+
+priv fn metadata(version: str, prerelease: bool) -> str {
+    core_app.json.Object.new()
+        .with("id", core_app.json.u64(7))
+        .with("tag_name", core_app.json.string(version))
+        .with("html_url", core_app.json.string("$RELEASES_PAGE/tag/$version"))
+        .with("body", core_app.json.null())
+        .with("draft", core_app.json.bool(false))
+        .with("author", core_app.json.literal(r#"{"login":["x"]}"#))
+        .with("prerelease", core_app.json.bool(prerelease))
+        .with("assets", core_app.json.empty_array())
+        .into_value()
+        .to_text()
+}
+
+test "release discovery reaches a stable release beyond the nightly window" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let updater = UpdaterService.new(directory.path())?
+        defer UpdaterService.release(move updater)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let nightlies: Vec<str> = []
+        for run in 1..101u64 { nightlies.push(metadata("v1.2.0-nightly.$run.1", true)) }
+        let list = "[${std.text.join(nightlies, ",")}]"
+        let (found, requests) = scope {
+            let serving = fork {
+                server.answer(2) { request =>
+                    base.fixture.response(200, "connection: close\r\n", if request.starts_with("GET /releases/latest ") { metadata("v1.1.0", false) } else { list })
+                }
+            }
+            let found = try updater.fetch_releases("${server.url()}/releases")
+            (found, std.tasks.Task.join_ok(move serving))
+        }
+        let releases = found?
+        assert requests[0].starts_with("GET /releases?per_page=100 HTTP/1.1\r\n") && requests[1].starts_with("GET /releases/latest HTTP/1.1\r\n")
+        for request in requests {
+            assert request.contains("user-agent: OpenNOW-Qt/1.0.0\r\n") && request.contains("accept: application/vnd.github+json\r\n")
+        }
+        assert releases.len() == 101
+        assert tag(select_release(releases, "stable", version("1.0.0"))) == "v1.1.0"
+        assert tag(select_release(releases, "nightly", version("1.0.0"))) == "v1.2.0-nightly.100.1"
+    }
+}
+
+test "versions and channels are selected without lexical ordering" {
+    let releases: Vec<Release> = [release("v0.9.0", false), release("v0.10.0-beta", true)]
+    assert tag(select_release(releases, "stable", version("0.8.0"))) == "v0.9.0"
+    assert tag(select_release(releases, "nightly", version("0.8.0"))) == "v0.10.0-beta"
+    assert parse_version("v10.2.3-beta.1") is .Some(parsed) && parsed.major == 10 && "${parsed.pre}" == "beta.1"
+    assert tag(select_release(releases, "stable", version("0.9.0"))) == "none"
+    assert tag(select_release(releases, "nightly", version("0.10.0"))) == "none"
+}
+
+test "nightly runs and attempts are ordered numerically" {
+    let releases: Vec<Release> = [release("v1.0.0-nightly.10.2", true), release("v1.0.0-nightly.9.10", true), release("v1.0.0-nightly.10.10", true)]
+    for current in ["1.0.0-nightly.9.10", "1.0.0-nightly.10.2"] {
+        assert tag(select_release(releases, "nightly", version(current))) == "v1.0.0-nightly.10.10"
+    }
+    for current in ["1.0.0-nightly.10.10", "1.0.0-nightly.11.1", "1.0.0"] {
+        assert tag(select_release(releases, "nightly", version(current))) == "none"
+    }
+}
+
+test "a stable release promotes the nightly of the same base on both channels" {
+    let releases: Vec<Release> = [release("v1.0.0", false), release("v1.0.0-nightly.999.1", true)]
+    for channel in ["stable", "nightly"] {
+        assert tag(select_release(releases, channel, version("1.0.0-nightly.999.1"))) == "v1.0.0"
+        assert tag(select_release(releases, channel, version("1.0.0"))) == "none"
+    }
+    assert tag(select_latest_release([release("v1.1.0-nightly.1.1", false)], "stable")) == "none"
+}
+
+test "build metadata does not offer an update" {
+    assert tag(select_release([release("v1.0.0-nightly.10.1+z", true)], "nightly", version("1.0.0-nightly.10.1+a"))) == "none"
+}
+
+test "invalid version suffixes and prefixes are rejected" {
+    for text in ["1.0.0-nightly.01.1", "1.0.0-nightly..1", "1.0.0-", "1.0.0+", "01.0.0", "vv1.0.0", "1.0.0\n"] {
+        assert parse_version(text).is_none()
+    }
+}
+
+priv fn manifest_for(version: str, name: str) -> core_app.update_apply.UpdateManifest {
+    core_app.update_apply.UpdateManifest { schema_version: 1, version: version.clone(), asset: name.clone(), size: 123, sha256: "ab".repeat(32), signature: "" }
+}
+
+test "manifest identity preserves prerelease and build metadata" {
+    let name = "OpenNOW-Qt-1.0.0-nightly.10.2-Linux-x64.deb"
+    let available = AvailableUpdate { version: "1.0.0-nightly.10.2+build", asset: asset("", name), manifest_url: "" }
+    assert manifest_matches_release(manifest_for("v1.0.0-nightly.10.2+build", name), available)
+    for version in ["1.0.0-nightly.10.1+build", "1.0.0-nightly.10.2+other", "1.0.0-nightly.10.2", "1.0.0", "invalid"] {
+        assert !manifest_matches_release(manifest_for(version, name), available)
+    }
+}
+
+priv fn test_key(byte: u8) -> core_app.update_apply.VerifyingKey needs { base.crypto.Native } fails { core_app.Failure, base.crypto.InvalidPoint } {
+    core_app.update_apply.decode_verifying_key(std.enc.base64_str(base.crypto.ed25519_public(Vec.filled(32, byte))?, .Standard))?
+}
+
+priv fn sign(mut manifest: core_app.update_apply.UpdateManifest, byte: u8) needs { base.crypto.Native } fails { base.crypto.InvalidPoint } {
+    let signature = base.crypto.ed25519_sign(Vec.filled(32, byte), core_app.update_apply.signature_payload(manifest))?
+    manifest.signature = std.enc.base64_str(signature, .Standard)
+}
+
+priv fn is_signed(manifest: core_app.update_apply.UpdateManifest, key: core_app.update_apply.VerifyingKey) -> bool needs { base.crypto.Native } {
+    (try core_app.update_apply.verify_manifest(manifest, key)).is_ok()
+}
+
+test "nightly manifests require valid signatures" {
+    provide { base.crypto.Native } {
+        let manifest = manifest_for("1.0.0-nightly.10.2", "OpenNOW-Qt-1.0.0-nightly.10.2-Linux-x64.deb")
+        let key = test_key(7)?
+        assert !is_signed(manifest, key)
+        sign(mut manifest, 7)?
+        assert is_signed(manifest, key)
+        assert !is_signed(manifest, test_key(8)?)
+        for version in ["1.0.0-nightly.10.3", "1.0.0"] {
+            manifest.version = version.clone()
+            assert !is_signed(manifest, key)
+        }
+    }
+}
+
+test "builds without a pinned key cannot download updates" {
+    if !core_app.build_identity.UPDATE_PUBLIC_KEY.is_empty() { return }
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let updater = UpdaterService.new(directory.path())?
+        defer UpdaterService.release(move updater)
+        updater.state.with { mut state =>
+            state.available = .Some(AvailableUpdate { version: "1.0.0-nightly.10.2", asset: asset("", "OpenNOW-Qt-1.0.0-nightly.10.2-Linux-x64.deb"), manifest_url: "" })
+            state.status = "available"
+        }
+        assert !is_true(updater.state(), "canDownload")
+        assert updater.state().index("signaturePolicy").is_str("unconfigured-fail-closed")
+        assert (try updater.download({ _ => () })) is .Err(e) && e.message == "This build has no pinned update signing key"
+        assert updater.state().index("downloadedVersion").is_null()
+    }
+}
+
+@target(os: "linux")
+test "the nightly debian package matches the platform" {
+    let arch = if core_app.version.arch_name() == "aarch64" { "arm64" } else { "x64" }
+    let name = "OpenNOW-Qt-1.0.0-nightly.10.2-Linux-$arch.deb"
+    assert compatible_asset([asset("v1.0.0-nightly.10.2", name)], .Some("deb")).is_some()
+}
+
+test "darwin updates select only the matching architecture and package format" {
+    let assets: Vec<Asset> = []
+    for suffix in ["arm64.zip", "x64.zip", "arm64.dmg", "x64.dmg"] { assets.push(asset("v1.0.0", "OpenNOW-Qt-1.0.0-Darwin-$suffix")) }
+    for (architecture, expected, other) in [("x86_64", "x64", "arm64"), ("aarch64", "arm64", "x64")] {
+        assert compatible_asset_for_target(assets, "macos", architecture, "dmg") is .Some(found) && found.name == "OpenNOW-Qt-1.0.0-Darwin-$expected.dmg"
+        let wrong = assets.clone()
+        wrong.retain { asset => asset.name.contains(other) }
+        assert compatible_asset_for_target(wrong, "macos", architecture, "dmg").is_none()
+    }
+}
+
+test "darwin zip assets are not windows updates" {
+    for (architecture, package) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+        let darwin = asset("v1.0.0", "OpenNOW-Qt-1.0.0-Darwin-$package.zip")
+        let windows = asset("v1.0.0", "OpenNOW-Qt-1.0.0-Windows-$package.zip")
+        assert compatible_asset_for_target([darwin.clone(), windows.clone()], "windows", architecture, "zip") == .Some(windows)
+        assert compatible_asset_for_target([darwin], "windows", architecture, "zip").is_none()
+    }
+}
+
+test "freebsd assets are never selected for native updates" {
+    assert compatible_asset_for_target([asset("v1.0.0", "OpenNOW-Qt-1.0.0-FreeBSD-x64.txz")], "freebsd", "x86_64", "txz").is_none()
+}
+
+test "darwin manifests bind the exact architecture" {
+    provide { base.crypto.Native } {
+        let key = test_key(7)?
+        for (architecture, other) in [("x64", "arm64"), ("arm64", "x64")] {
+            let name = "OpenNOW-Qt-1.0.0-Darwin-$architecture.dmg"
+            let found = release("v1.0.0", false)
+            found.assets = [asset("v1.0.0", name), asset("v1.0.0", "$name.manifest.json")]
+            let available = AvailableUpdate { version: "1.0.0", asset: found.assets[0].clone(), manifest_url: found.assets[1].browser_download_url.clone() }
+            assert manifest_asset(found, available.asset).is_some()
+            let manifest = manifest_for("1.0.0", name)
+            sign(mut manifest, 7)?
+            assert is_signed(manifest, key) && manifest_matches_release(manifest, available)
+            manifest.asset = "OpenNOW-Qt-1.0.0-Darwin-$other.dmg"
+            assert !is_signed(manifest, key) && !manifest_matches_release(manifest, available)
+            found.assets[1] = asset("v1.0.0", "${manifest.asset}.manifest.json")
+            assert manifest_asset(found, available.asset).is_none()
+        }
+    }
+}
+
+test "current and ahead builds keep published notes without offering a downgrade" {
+    let published = release("v0.5.4", false)
+    published.body = .Some("# Changes\n\n- **Fixed** release notes")
+    let releases: Vec<Release> = [published.clone()]
+    for current in ["0.5.4", "1.0.0"] {
+        assert tag(select_release(releases, "stable", version(current))) == "none"
+        let state = State.new("not-available", "")
+        update_highlights(mut state, select_latest_release(releases, "stable"))
+        assert state.notes_version == .Some("0.5.4")
+        assert state.notes == published.body
+        assert state.release_url == .Some(published.html_url.clone())
+        assert state_json(state).index("availableVersion").is_null()
+        assert !is_true(state_json(state), "canDownload")
+    }
+}
+
+test "notes follow the channel and ignore drafts and invalid versions" {
+    let draft = release("v99.0.0", false)
+    draft.draft = true
+    let releases: Vec<Release> = [release("v1.0.0", false), release("v1.1.0-beta", true), draft, release("not-a-version", false)]
+    let state = State.new("not-available", "")
+    update_highlights(mut state, select_latest_release(releases, "nightly"))
+    assert state.notes_version == .Some("1.1.0-beta")
+    update_highlights(mut state, select_latest_release(releases, "stable"))
+    assert state.notes_version == .Some("1.0.0")
+    assert tag(select_release(releases, "stable", version("0.9.0"))) == "v1.0.0"
+}
+
+test "missing bodies and empty channels replace stale notes with feedback" {
+    let state = State.new("not-available", "")
+    let bodies: Vec<Option<str>> = [.None, .Some(" \n\t")]
+    for body in bodies {
+        let published = release("v1.0.0", false)
+        published.body = body.clone()
+        update_highlights(mut state, .Some(published))
+        assert state.notes == .Some("No release notes were published for this release.")
+    }
+    update_highlights(mut state, .None)
+    assert state.notes_version.is_none()
+    assert state.notes == .Some("No published releases were found for this update channel.")
+    assert state.release_url == .Some(RELEASES_PAGE)
+}
+
+test "update urls, assets and names are strictly scoped" {
+    assert trusted_release_url("https://github.com/OpenCloudGaming/OpenNOW/releases/tag/v1.0.0")
+    assert !trusted_release_url("https://example.com/releases/tag/v1")
+    assert core_app.update_apply.safe_asset_name("OpenNOW-Qt-linux-x64.AppImage")
+    assert !core_app.update_apply.safe_asset_name("../OpenNOW.AppImage")
+    let name = "OpenNOW-Qt-linux-x64.AppImage"
+    let malicious = Asset { name: name.clone(), browser_download_url: "https://example.com/update", size: 1 }
+    assert compatible_asset_for_target([malicious], "linux", "x86_64", "appimage").is_none()
+    assert compatible_asset_for_target([asset("v1.0.0", name)], "linux", "x86_64", "appimage").is_some()
+}
+
+test "signed manifests verify canonical fields and reject tampering" {
+    provide { base.crypto.Native } {
+        let manifest = manifest_for("0.6.0", "OpenNOW-Qt-linux-x64.AppImage")
+        sign(mut manifest, 7)?
+        let key = test_key(7)?
+        assert is_signed(manifest, key)
+        manifest.size += 1
+        assert !is_signed(manifest, key)
+    }
+}
+
+/// Stages `payload` in parts of 100,000 bytes for a manifest that promises `size` bytes; answers the outcome and progress.
+priv fn stage(root: str, payload: str, size: u64) -> (str, Vec<u64>) needs { std.sys.Fs, base.crypto.Native } {
+    let manifest = core_app.update_apply.UpdateManifest { size, sha256: base.crypto.sha256_hex(payload), ..manifest_for("1.0.0", "OpenNOW-Qt-1.0.0-Linux-x64.AppImage") }
+    let sent: u64 = 0
+    let reported: Vec<u64> = []
+    let written = try write_verified_asset("$root/asset.part", manifest, { mut buffer =>
+        let end = std.num.min(payload.len(), sent + 100_000)
+        buffer.push_str(payload[sent..end])
+        let count = end - sent
+        sent = end
+        .Some(count)
+    }, { received => reported.push(received) })
+    (match written { .Ok(_) => "ok", .Err(e) => e.message.clone() }, reported)
+}
+
+test "verified downloads report monotonic byte progress" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let payload = "7".repeat(300 * 1024)
+        let (outcome, reported) = stage(directory.path(), payload, payload.len())
+        assert outcome == "ok"
+        assert reported == [100_000u64, 200_000, 300_000, 307_200]
+        assert std.sys.Fs.read_text("${directory.path()}/asset.part")? == payload
+        assert stage(directory.path(), payload, 250_000).0 == "Update download exceeded its signed size"
+        assert stage(directory.path(), payload, payload.len() + 1).0 == "Update package hash or size did not match signed metadata"
+        assert download_percent(0, 307_200) == 0
+        assert download_percent(153_600, 307_200) == 50
+        assert download_percent(614_400, 307_200) == 100
+        assert download_percent(10, 0) == 0
+    }
+}
+
+test "download progress is reported only while downloading" {
+    provide { Machine } {
+        let directory = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let updater = UpdaterService.new(directory.path())?
+        defer UpdaterService.release(move updater)
+        assert updater.state().index("downloadProgress").is_null()
+        updater.state.with { mut state => state.download_progress = .Some(DownloadProgress { received_bytes: 40_500_000, total_bytes: 96_487_928 }) }
+        assert updater.state().index("downloadProgress").to_value().to_text() == r#"{"receivedBytes":40500000,"totalBytes":96487928}"#
+    }
+}

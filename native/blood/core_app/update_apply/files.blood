@@ -17,7 +17,7 @@ priv fn create_dir(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
 }
 
 /// Rust's `create_dir_all`, which reports what the deepest failing `mkdir` said.
-priv fn create_dir_all(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+fn create_dir_all(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
     match try std.sys.Fs.create_dir(path) {
         .Ok(_) => return
         .Err(e) => {

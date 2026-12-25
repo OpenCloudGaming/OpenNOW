@@ -171,7 +171,7 @@ priv fn installation_target(kind: InstallKind, executable: str) -> str needs { s
 priv fn is_named(path: str, name: str) -> bool { (file_name(path) ?? "") == name }
 
 /// A path in a variable. One `std` cannot hold as text is refused, since falling back would name another file.
-priv fn environment_path(name: str) -> Option<str> needs { std.sys.Env } fails { core_app.Failure } {
+fn environment_path(name: str) -> Option<str> needs { std.sys.Env } fails { core_app.Failure } {
     if std.sys.Env.var_bytes(name) is .None { return .None }
     .Some(std.sys.Env.var(name) ?? fail core_app.Failure.new("$name is not valid Unicode"))
 }

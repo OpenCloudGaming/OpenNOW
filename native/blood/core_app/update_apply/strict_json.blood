@@ -128,6 +128,14 @@ pub fn read_string(bytes: [u8], mut at: u64, expected: str) -> str fails { Typed
 }
 
 /// Whether the value is `null`, which it then consumes.
+pub fn read_bool(bytes: [u8], mut at: u64) -> bool fails { TypedError } {
+    start_value(bytes, mut at)?
+    if bytes[at] != 't' && bytes[at] != 'f' { fail wrong_type(bytes, mut at, "a boolean") }
+    let value = bytes[at] == 't'
+    parse_ident(bytes, mut at, if value { "true" } else { "false" }) catch { e => fail syntax(e) }
+    value
+}
+
 pub fn read_null(bytes: [u8], mut at: u64) -> bool fails { TypedError } {
     at = skip_ws(bytes, at)
     if peek_or_null(bytes, at) != 'n' { return false }
@@ -188,6 +196,30 @@ pub fn read_struct(
     optional: u64,
     read: (mut u64, u64) -> () fails E,
 ) -> () fails { TypedError, E } {
+    read_fields(bytes, mut at, name, fields, optional, true, read)?
+}
+
+/// As [[read_struct]], passing over fields it does not know.
+pub fn read_open_struct(
+    bytes: [u8],
+    mut at: u64,
+    name: str,
+    fields: [str],
+    optional: u64,
+    read: (mut u64, u64) -> () fails E,
+) -> () fails { TypedError, E } {
+    read_fields(bytes, mut at, name, fields, optional, false, read)?
+}
+
+priv fn read_fields(
+    bytes: [u8],
+    mut at: u64,
+    name: str,
+    fields: [str],
+    optional: u64,
+    closed: bool,
+    read: (mut u64, u64) -> () fails E,
+) -> () fails { TypedError, E } {
     start_value(bytes, mut at)?
     let c = bytes[at]
     if c != '{' && c != '[' { fail wrong_type(bytes, mut at, "struct $name") }
@@ -195,8 +227,9 @@ pub fn read_struct(
     let problem: Option<TypedError> = .None
     if c == '{' {
         let seen: u64 = 0
+        let first = true
         loop {
-            match try next_key(bytes, mut at, seen == 0) {
+            match try next_key(bytes, mut at, first) {
                 .Err(e) => {
                     problem = .Some(e.clone())
                     break
@@ -211,7 +244,14 @@ pub fn read_struct(
                     break
                 }
                 .Ok(.Some(key)) => {
-                    let .Some(index) = position(fields, key) else {
+                    first = false
+                    let known = position(fields, key)
+                    if known.is_none() && !closed {
+                        read_colon(bytes, mut at)?
+                        let _ = parse_value(bytes, mut at, 0) catch { e => fail syntax(e) }
+                        continue
+                    }
+                    let .Some(index) = known else {
                         problem = .Some(shapeless(unknown("field", key, fields)))
                         break
                     }

@@ -23,7 +23,7 @@ priv fn components(path: str) -> Vec<str> {
 priv fn is_separator(c: u8, windows: bool) -> bool { c == '/' || (windows && c == '\\') }
 
 /// `a == b` for Rust paths.
-priv fn same_path(a: str, b: str) -> bool { components(a) == components(b) }
+fn same_path(a: str, b: str) -> bool { components(a) == components(b) }
 
 /// `path.starts_with(base)` for Rust paths: whole parts only.
 priv fn is_within(path: str, base: str) -> bool {
@@ -46,13 +46,13 @@ priv fn relative_to(path: str, base: str) -> str fails { core_app.Failure } {
     out
 }
 
-priv fn file_name(path: str) -> Option<str> {
+fn file_name(path: str) -> Option<str> {
     let .Some(name) = std.path.file_name_view_in(std.path.host_flavor(), path) else { return .None }
     if name.is_empty() || name == "." || name == ".." { return .None }
     .Some(name.to_owned())
 }
 
-priv fn parent(path: str, missing: str) -> str fails { core_app.Failure } {
+fn parent(path: str, missing: str) -> str fails { core_app.Failure } {
     std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound => fail core_app.Failure.new(missing) }
 }
 
@@ -67,6 +67,6 @@ priv fn extension(path: str) -> str {
     ""
 }
 
-priv fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
 
-priv fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }

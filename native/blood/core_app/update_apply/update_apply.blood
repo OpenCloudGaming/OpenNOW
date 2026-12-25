@@ -18,6 +18,15 @@ priv fn is_flatpak_installation(has_flatpak_id: bool, info_path: str) -> bool ne
     has_flatpak_id || core_app.files.exists(info_path)
 }
 
+/// Why Windows Installer, which registered this installation, has to replace it first.
+pub fn windows_installer_replacement_message() -> Option<str> needs { Host } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return .None }
+    let .Ok(.Some(path)) = try environment_path("OPENNOW_APP_EXECUTABLE") else { return .None }
+    let .Ok(executable) = try canonical_file(path) else { return .None }
+    let .Ok(root) = try installation_target(.WindowsMsi, executable) else { return .None }
+    if windows_managed(root)? { .Some(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) } else { .None }
+}
+
 priv fn require_native_updates() -> () needs { std.sys.Env, std.sys.Fs } fails { core_app.Failure } {
     if external_update_message() is .Some(message) { fail core_app.Failure.new(message) }
 }

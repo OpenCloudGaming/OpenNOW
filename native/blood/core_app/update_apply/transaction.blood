@@ -195,6 +195,22 @@ pub fn read_prepared(bytes: [u8], mut at: u64) -> PreparedUpdate fails { core_ap
     out
 }
 
+fn parse_prepared(bytes: [u8]) -> PreparedUpdate fails { core_app.json.TypedError } {
+    let at: u64 = 0
+    let out = read_prepared(bytes, mut at)?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+/// Whether both paths are absolute and name the two files of one transaction directory.
+fn is_transaction(prepared: PreparedUpdate) -> bool {
+    let plan = try parent(prepared.plan_path, "")
+    let outcome = try parent(prepared.outcome_path, "")
+    is_absolute(prepared.plan_path) && is_absolute(prepared.outcome_path)
+        && file_name(prepared.plan_path) == .Some("plan.json") && file_name(prepared.outcome_path) == .Some("outcome.json")
+        && plan is .Ok(a) && outcome is .Ok(b) && same_path(a, b)
+}
+
 pub fn read_outcome_value(bytes: [u8], mut at: u64) -> UpdateOutcome fails { core_app.json.TypedError } {
     let out = UpdateOutcome {
         schema_version: 0, version: "", status: .Prepared, message: "", installed_version: .None, restarted_process: .None

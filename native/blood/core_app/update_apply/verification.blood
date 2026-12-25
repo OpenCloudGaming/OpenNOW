@@ -88,7 +88,7 @@ pub fn signature_payload(manifest: UpdateManifest) -> str {
 }
 
 /// Rust's `trim_start_matches('v')`, which drops every leading `v`.
-priv fn without_v(version: str) -> str {
+fn without_v(version: str) -> str {
     let at: u64 = 0
     while at < version.len() && version.byte(at) == 'v' { at += 1 }
     version[at..].clone()
@@ -194,6 +194,6 @@ priv fn hash_file(fd: std.os.Fd, maximum: u64) -> (u64, str) needs { std.sys.Fs,
     (total, base.crypto.Hasher.finish_hex(move hasher))
 }
 
-priv fn discard_hasher(move hasher: base.crypto.Hasher) needs { base.crypto.Native } {
+fn discard_hasher(move hasher: base.crypto.Hasher) needs { base.crypto.Native } {
     let _ = base.crypto.Hasher.finish(move hasher)
 }

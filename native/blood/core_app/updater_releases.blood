@@ -1,0 +1,172 @@
+/// Which published release fits this installation.
+namespace core_app.updater
+
+const RELEASES_PAGE: str = "https://github.com/OpenCloudGaming/OpenNOW/releases"
+const RELEASE_ASSET_PREFIX: str = "https://github.com/OpenCloudGaming/OpenNOW/releases/download/"
+const MAXIMUM_NOTES: u64 = 20_000
+
+/// A GitHub release, as far as the updater reads it.
+priv struct Release {
+    tag_name: str
+    html_url: str
+    body: Option<str>
+    draft: bool
+    prerelease: bool
+    assets: Vec<Asset>
+}
+
+@derive(Eq)
+priv struct Asset {
+    name: str
+    browser_download_url: str
+    size: u64
+}
+
+const RELEASE_FIELDS: [str; 6] = ["tag_name", "html_url", "body", "draft", "prerelease", "assets"]
+const ASSET_FIELDS: [str; 3] = ["name", "browser_download_url", "size"]
+
+priv fn read_release(bytes: [u8], mut at: u64) -> Release fails { core_app.json.TypedError } {
+    let out = Release { tag_name: "", html_url: "", body: .None, draft: false, prerelease: false, assets: [] }
+    core_app.json.read_open_struct(bytes, mut at, "Release", RELEASE_FIELDS, 0b100) { at, field =>
+        match field {
+            0 => out.tag_name = core_app.json.read_string(bytes, mut at, "a string")?
+            1 => out.html_url = core_app.json.read_string(bytes, mut at, "a string")?
+            2 => if !core_app.json.read_null(bytes, mut at)? { out.body = .Some(core_app.json.read_string(bytes, mut at, "a string")?) }
+            3 => out.draft = core_app.json.read_bool(bytes, mut at)?
+            4 => out.prerelease = core_app.json.read_bool(bytes, mut at)?
+            _ => core_app.json.read_array(bytes, mut at) { at => out.assets.push(read_asset(bytes, mut at)?) }?
+        }
+    }?
+    out
+}
+
+priv fn read_asset(bytes: [u8], mut at: u64) -> Asset fails { core_app.json.TypedError } {
+    let out = Asset { name: "", browser_download_url: "", size: 0 }
+    core_app.json.read_open_struct(bytes, mut at, "Asset", ASSET_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.name = core_app.json.read_string(bytes, mut at, "a string")?
+            1 => out.browser_download_url = core_app.json.read_string(bytes, mut at, "a string")?
+            _ => out.size = core_app.json.read_u64(bytes, mut at)?
+        }
+    }?
+    out
+}
+
+priv fn parse_release(bytes: [u8]) -> Release fails { core_app.json.TypedError } {
+    let at: u64 = 0
+    let out = read_release(bytes, mut at)?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+priv fn parse_releases(bytes: [u8]) -> Vec<Release> fails { core_app.json.TypedError } {
+    let at: u64 = 0
+    let out: Vec<Release> = []
+    core_app.json.read_array(bytes, mut at) { at => out.push(read_release(bytes, mut at)?) }?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+priv fn parse_version(value: str) -> Option<semver.Version> {
+    let digits: str = if value.starts_with("v") { value[1..].clone() } else { value.clone() }
+    (try semver.Version.parse(digits)).ok()
+}
+
+/// The newest release of the channel that `accepts` agrees to; the last of equals, as `max_by` picks.
+priv fn newest(releases: Vec<Release>, channel: str, accepts: (Release, semver.Version) -> bool) -> Option<Release> {
+    let nightly = channel == "nightly"
+    let best: Option<(u64, semver.Version)> = .None
+    for i in 0..releases.len() {
+        let release = releases[i]
+        if release.draft || (release.prerelease && !nightly) { continue }
+        let .Some(version) = parse_version(release.tag_name) else { continue }
+        if !nightly && version.is_prerelease() { continue }
+        if !accepts(release, version) { continue }
+        if best is .Some((_, leader)) && version.cmp_precedence(leader) is .Less { continue }
+        best = .Some((i, version))
+    }
+    match best { .Some((i, _)) => .Some(releases[i].clone()), .None => .None }
+}
+
+priv fn select_latest_release(releases: Vec<Release>, channel: str) -> Option<Release> {
+    newest(releases, channel) { _, _ => true }
+}
+
+/// The latest release of the channel, if it is newer than `current`.
+priv fn select_release(releases: Vec<Release>, channel: str, current: semver.Version) -> Option<Release> {
+    let .Some(release) = select_latest_release(releases, channel) else { return .None }
+    let .Some(version) = parse_version(release.tag_name) else { return .None }
+    if version.cmp_precedence(current) is .Greater { .Some(release) } else { .None }
+}
+
+/// The latest newer release that has a signed package of this kind for this machine.
+priv fn select_installable_release(releases: Vec<Release>, channel: str, current: semver.Version, extension: Option<str>) -> Option<Release> {
+    newest(releases, channel) { release, version =>
+        version.cmp_precedence(current) is .Greater
+            && compatible_asset(release.assets, extension) is .Some(asset)
+            && manifest_asset(release, asset).is_some()
+    }
+}
+
+/// The signed manifest published next to `asset`.
+priv fn manifest_asset(release: Release, asset: Asset) -> Option<Asset> {
+    let name = "${asset.name}.manifest.json"
+    let url = "${asset.browser_download_url}.manifest.json"
+    for found in release.assets {
+        if found.name == name && found.browser_download_url == url && found.size > 0 && found.size <= core_app.update_apply.MAXIMUM_MANIFEST_BYTES {
+            return .Some(found.clone())
+        }
+    }
+    .None
+}
+
+/// The package for this machine. `extension` is `None` when this installation does not update itself.
+priv fn compatible_asset(assets: Vec<Asset>, extension: Option<str>) -> Option<Asset> {
+    let .Some(package) = extension else { return .None }
+    let os = match std.os.target() { .Windows => "windows", .MacOs => "macos", .Linux => "linux", _ => "" }
+    compatible_asset_for_target(assets, os, core_app.version.arch_name(), package)
+}
+
+priv fn compatible_asset_for_target(assets: Vec<Asset>, os: str, architecture: str, extension: str) -> Option<Asset> {
+    let systems: Vec<str> = match os {
+        "windows" => ["win", "windows"]
+        "macos" => ["mac", "macos", "darwin"]
+        "linux" => ["linux"]
+        _ => return .None
+    }
+    let processors: Vec<str> = match architecture {
+        "aarch64" => ["arm64", "aarch64"]
+        "x86_64" => ["x64", "x86_64", "amd64"]
+        _ => return .None
+    }
+    for asset in assets {
+        let name = std.text.ascii_lower_str(asset.name)
+        if trusted_asset_url(asset) && core_app.update_apply.safe_asset_name(asset.name) && name.contains("qt") && names_one_of(name, systems)
+            && processors.any({ processor => name.contains(processor) }) && name.ends_with(".$extension")
+            && asset.size > 0 && asset.size <= core_app.update_apply.MAXIMUM_UPDATE_BYTES {
+            return .Some(asset.clone())
+        }
+    }
+    .None
+}
+
+/// Whether one of the words is a whole part of `name` between `-`, `_` and `.`.
+priv fn names_one_of(name: str, words: Vec<str>) -> bool {
+    let start: u64 = 0
+    for i in 0..name.len() + 1 {
+        if i < name.len() && name.byte(i) != '-' && name.byte(i) != '_' && name.byte(i) != '.' { continue }
+        let part: view str = name[start..i]
+        if words.any({ word => part == word }) { return true }
+        start = i + 1
+    }
+    false
+}
+
+priv fn trusted_asset_url(asset: Asset) -> bool {
+    asset.browser_download_url.starts_with(RELEASE_ASSET_PREFIX) && asset.browser_download_url.len() > RELEASE_ASSET_PREFIX.len()
+}
+
+priv fn trusted_release_url(value: str) -> bool {
+    let prefix = "https://github.com/OpenCloudGaming/OpenNOW/releases/"
+    value.starts_with(prefix) && value.len() > prefix.len()
+}
