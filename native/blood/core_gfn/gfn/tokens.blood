@@ -182,6 +182,14 @@ pub fn refresh_failure(errors: Vec<ServiceError>) -> ServiceError {
     ServiceError.new(if revoked { "session_revoked" } else { "session_refresh_failed" }, std.text.join(messages, " | "))
 }
 
+/// The error for a request that got no usable answer. It names the network step that failed and
+/// never the URL.
+pub fn ServiceError.network(context: str, e: base.http.Error) -> ServiceError {
+    let message = "$context: ${e.message()}"
+    if e.failed_step() is .Some(step) { message.push(" ($step)") }
+    ServiceError { code: "network_error", message }
+}
+
 /// The error for an unsuccessful HTTP answer. Its body may echo credentials, so only the known
 /// OAuth error names are quoted from it.
 pub fn ServiceError.response(context: str, status: u16, body: [u8]) -> ServiceError {

@@ -1,0 +1,85 @@
+namespace core_gfn.store_requests
+
+const DEFAULT_COOLDOWN_MS: u64 = 60_000
+const MAX_COOLDOWN_MS: u64 = 100 * 366 * 86_400_000
+
+/// When the next request may go out, on the monotonic clock.
+priv struct Schedule {
+    next_request_ns: u64
+    cooldown_ns: u64
+}
+
+/// Sends Store requests at least 50 ms apart, and none at all while the service's rate limit lasts.
+pub struct StoreRequests {
+    priv schedule: Mutex<Schedule>
+}
+
+pub fn StoreRequests.new() -> StoreRequests { StoreRequests { schedule: Mutex.new(Schedule { next_request_ns: 0, cooldown_ns: 0 }) } }
+
+pub fn StoreRequests.release(move r: StoreRequests) {
+    let StoreRequests { schedule } = move r
+    let _ = Mutex.into_inner(move schedule)
+}
+
+priv enum Turn {
+    Go
+    Wait(u64)
+    Limited(u64)
+}
+
+priv fn rate_limited(remaining_ns: u64) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("rate_limited", "The Store is rate limited. Try again in ${remaining_ns / 1_000_000_000 + 1} seconds.")
+}
+
+priv fn take_turn(mut s: Schedule, now: u64) -> Turn {
+    if s.cooldown_ns > now { return .Limited(s.cooldown_ns - now) }
+    if s.next_request_ns > now { return .Wait(s.next_request_ns - now) }
+    s.next_request_ns = now + REQUEST_INTERVAL_NS
+    .Go
+}
+
+pub fn StoreRequests.send(
+    r: StoreRequests
+    client: base.http.Client
+    request: base.http.Request
+    context: str
+) -> base.http.Response needs { base.net.Online, core_app.requests.Current, std.sys.Clock } fails { core_gfn.gfn.ServiceError } {
+    try { r.exchange(client, request)? } catch {
+        base.http.Error { stage, cause } => fail core_gfn.gfn.ServiceError.network(context, base.http.Error { stage, cause: cause.clone() })
+        _ => ?
+    }
+}
+
+/// `send` for callers with their own error for a request that got no answer.
+pub fn StoreRequests.exchange(
+    r: StoreRequests
+    client: base.http.Client
+    request: base.http.Request
+) -> base.http.Response needs { base.net.Online, core_app.requests.Current, std.sys.Clock } fails { core_gfn.gfn.ServiceError, base.http.Error } {
+    loop {
+        match lock(r.schedule, { s => take_turn(mut s, std.sys.Clock.now()) })? {
+            .Go => break
+            .Limited(remaining) => fail rate_limited(remaining)
+            .Wait(remaining) => core_app.requests.Current.pause(std.num.min(remaining, REQUEST_INTERVAL_NS))
+        }
+    }
+    let answer = try client.send(request)
+    let paced = try lock(r.schedule, { s => s.next_request_ns = std.sys.Clock.now() + REQUEST_INTERVAL_NS })
+    let response = match move answer {
+        .Ok(response) => response
+        .Err(e) => {
+            if paced is .Err(cancelled) { fail cancelled.clone() }
+            fail e.clone()
+        }
+    }
+    if paced is .Err(cancelled) {
+        base.http.Response.release(move response)
+        fail cancelled.clone()
+    }
+    if response.status != 429 { return response }
+    let asked = core_gfn.gfn.retry_after_ms(response.header("retry-after") ?? "", core_gfn.gfn.now_ms()) ?? DEFAULT_COOLDOWN_MS
+    base.http.Response.release(move response)
+    let delay_ns = std.num.max(if asked > MAX_COOLDOWN_MS { DEFAULT_COOLDOWN_MS } else { asked } * 1_000_000, REQUEST_INTERVAL_NS)
+    lock(r.schedule, { s => s.cooldown_ns = std.sys.Clock.now() + delay_ns })?
+    fail rate_limited(delay_ns)
+}

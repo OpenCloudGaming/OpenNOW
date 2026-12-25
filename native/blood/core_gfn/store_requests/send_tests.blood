@@ -1,0 +1,135 @@
+namespace core_gfn.store_requests
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn dispose<T>(move mutex: Mutex<T>) { let _ = Mutex.into_inner(move mutex) }
+
+priv fn direct() -> base.http.Client needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    base.http.Client.new(base.http.Options { proxy: .Direct })?
+}
+
+/// Sends one request and answers with `ok` or the error's code.
+priv fn outcome(r: StoreRequests, client: base.http.Client, url: str) -> str needs { base.net.Online, core_app.requests.Current, std.sys.Clock } {
+    match move (try r.send(client, base.http.Request.get(url), "test")) {
+        .Ok(response) => {
+            base.http.Response.release(move response)
+            "ok"
+        }
+        .Err(e) => e.code
+    }
+}
+
+test "in flight network does not hold the scheduler lock" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = StoreRequests.new()
+        defer StoreRequests.release(move requests)
+        let unlocked = Mutex.new(false)
+        defer dispose(move unlocked)
+        scope {
+            let serving = fork {
+                server.answer(1) { _ =>
+                    let free = requests.schedule.try_with({ _ => true }) ?? false
+                    unlocked.with { seen => seen = free }
+                    base.fixture.response(200, "", "{}")
+                }
+            }
+            let sent = outcome(requests, client, server.url())
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert sent == "ok"
+        }
+        assert unlocked.with { seen => seen }
+    }
+}
+
+test "concurrent store requests are paced" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = StoreRequests.new()
+        defer StoreRequests.release(move requests)
+        let arrivals: Mutex<Vec<u64>> = Mutex.new([])
+        defer dispose(move arrivals)
+        scope {
+            let serving = fork {
+                server.answer(4) { _ =>
+                    let now = std.sys.Clock.now()
+                    arrivals.with { seen => seen.push(now) }
+                    base.fixture.response(200, "connection: close\r\n", "")
+                }
+            }
+            let one = fork { outcome(requests, client, server.url()) }
+            let two = fork { outcome(requests, client, server.url()) }
+            let three = fork { outcome(requests, client, server.url()) }
+            assert outcome(requests, client, server.url()) == "ok"
+            assert std.tasks.Task.join_ok(move one) == "ok"
+            assert std.tasks.Task.join_ok(move two) == "ok"
+            assert std.tasks.Task.join_ok(move three) == "ok"
+            let _ = std.tasks.Task.join_ok(move serving)
+        }
+        let times = arrivals.with { seen => seen.clone() }
+        assert times.len() == 4
+        for i in 1..times.len() { assert times[i] - times[i - 1] >= REQUEST_INTERVAL_NS }
+    }
+}
+
+priv fn cooldown_after(header: str) -> u64 needs { base.net.Online, std.sys.Env, core_app.requests.Current, std.sys.Clock, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError } {
+    let server = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move server)
+    let client = direct()?
+    defer base.http.Client.release(move client)
+    let requests = StoreRequests.new()
+    defer StoreRequests.release(move requests)
+    scope {
+        let serving = fork { server.answer(1) { _ => base.fixture.response(429, "${header}connection: close\r\n", "") } }
+        let refused = outcome(requests, client, server.url())
+        let _ = std.tasks.Task.join_ok(move serving)
+        assert refused == "rate_limited"
+    }
+    for _ in 0..100u64 { assert outcome(requests, client, server.url()) == "rate_limited" }
+    requests.schedule.with { s => s.cooldown_ns } - std.sys.Clock.now()
+}
+
+test "rate limits stop subsequent requests including retries" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let later = std.time.utc(std.time.Timestamp { ns: std.sys.Clock.wall().ns + 120 * 1_000_000_000 })
+        assert cooldown_after("retry-after: 120\r\n")? >= 118 * SECOND
+        assert cooldown_after("retry-after: ${std.time.format_civil(later, "%a, %d %b %Y %H:%M:%S GMT")}\r\n")? >= 118 * SECOND
+        let invalid = cooldown_after("retry-after: invalid\r\n")?
+        assert invalid >= 58 * SECOND && invalid <= 60 * SECOND
+        let missing = cooldown_after("")?
+        assert missing >= 58 * SECOND && missing <= 60 * SECOND
+    }
+}
+
+test "cooldown expires and cancelled waiters never send" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = StoreRequests.new()
+        defer StoreRequests.release(move requests)
+        requests.schedule.with { s => s.cooldown_ns = std.sys.Clock.now() - 1 }
+        scope {
+            let serving = fork { server.answer(1) { _ => base.fixture.response(200, "connection: close\r\n", "") } }
+            let sent = provide { core_app.requests.Current.Detached } { outcome(requests, client, server.url()) }
+            assert std.tasks.Task.join_ok(move serving).len() == 1
+            assert sent == "ok"
+        }
+        let active = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move active)
+        let .Some(permit) = active.admit("cancelled", "catalog.store.local") else { assert false; return }
+        active.cancel("cancelled")
+        requests.schedule.with { s => s.next_request_ns = 0 }
+        let code = provide { core_app.requests.Current.Of(permit.token) } { outcome(requests, client, server.url()) }
+        active.finish(move permit)
+        assert code == "cancelled"
+        assert requests.schedule.with { s => s.next_request_ns } == 0
+    }
+}

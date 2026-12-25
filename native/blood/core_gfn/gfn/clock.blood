@@ -83,15 +83,18 @@ pub fn clock_skew_error(skew_ms: i64) -> Option<ServiceError> {
     ))
 }
 
+/// The wait a `Retry-After` header asks for, as seconds or as a date still to come.
+pub fn retry_after_ms(value: str, now_ms: u64) -> Option<u64> {
+    let digits: view str = if value.starts_with("+") { value[1..] } else { value }
+    let stated: Option<u64> = if digits.starts_with("+") { .None } else { try std.num.parse_u64(digits) }
+    if stated is .Some(seconds) { return .Some(seconds_to_ms(seconds) ?? std.u64.MAX) }
+    let .Some(seconds) = parse_http_date(value) else { return .None }
+    if seconds * 1000 < now_ms { .None } else { .Some(seconds * 1000 - now_ms) }
+}
+
 /// How long to wait before asking for providers again after a 429, from its `Retry-After` header.
 pub fn discovery_retry_ms(retry_after: str, now_ms: u64) -> u64 {
-    let digits: view str = if retry_after.starts_with("+") { retry_after[1..] } else { retry_after }
-    let asked: u64 = MIN_DISCOVERY_RETRY_S * 1000
-    let stated: Option<u64> = if digits.starts_with("+") { .None } else { try std.num.parse_u64(digits) }
-    if stated is .Some(seconds) {
-        asked = std.num.min(seconds, MAX_DISCOVERY_RETRY_S) * 1000
-    } else if parse_http_date(retry_after) is .Some(seconds) {
-        if seconds * 1000 >= now_ms { asked = seconds * 1000 - now_ms }
-    }
-    std.num.clamp(asked, MIN_DISCOVERY_RETRY_S * 1000, MAX_DISCOVERY_RETRY_S * 1000)
+    std.num.clamp(retry_after_ms(retry_after, now_ms) ?? 0, MIN_DISCOVERY_RETRY_S * 1000, MAX_DISCOVERY_RETRY_S * 1000)
 }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
