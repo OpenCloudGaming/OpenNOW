@@ -9,6 +9,7 @@ Package {
         symbols: [
             "@indirect"
             "memcpy"
+            "wcslen"
             "on_windows_*"
             "LoadLibraryExW"
             "GetProcAddress"

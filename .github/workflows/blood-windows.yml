@@ -81,7 +81,7 @@ jobs:
           blood pkg fetch
           blood check platform_windows
           blood lint platform_windows
-          blood test platform_windows
+          blood test platform_windows --show-output
 
       - name: Build the proof DLL
         if: ${{ !cancelled() }}
