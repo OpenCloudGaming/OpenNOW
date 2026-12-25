@@ -24,6 +24,8 @@ test "structs have the sizes the Windows SDK gives them" {
     assert std.mem.size_of<OutputStreamInfo>() == 12
     assert std.mem.size_of<OutputDataBuffer>() == 32
     assert std.mem.size_of<WaveFormat>() == 20
+    assert std.mem.size_of<WindowClass>() == 72
+    assert std.mem.size_of<WindowMessage>() == 48
 }
 
 test "an identifier splits into the halves ARM64 passes" {

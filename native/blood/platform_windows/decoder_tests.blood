@@ -321,10 +321,6 @@ test "the display area handles padding, defaults, precedence and bad offsets" {
     } }
 }
 
-fn failure<T>(result: Result<T, win.WinError>) -> str {
-    if result is .Err(e) { e.message.clone() } else { "" }
-}
-
 test "hardware profiles keep codec, depth and chroma apart" {
     let old_gpu: Vec<win.Guid> = [win.D3D11_DECODER_PROFILE_H264_VLD_NOFGT, win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN]
     assert hardware_profiles(.H264, .Nv12).any({ p => old_gpu.contains(p) })

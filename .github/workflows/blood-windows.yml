@@ -5,6 +5,7 @@ on:
     branches: [capy/blood-backend]
     paths:
       - "native/blood/platform_windows/**"
+      - "native/blood/platform/**"
       - ".github/workflows/blood-windows.yml"
   workflow_dispatch:
 
@@ -82,6 +83,16 @@ jobs:
           blood check platform_windows
           blood lint platform_windows
           blood test platform_windows --show-output
+
+      - name: Check and test the platform package
+        if: ${{ !cancelled() }}
+        working-directory: native/blood
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          blood check platform
+          blood test platform --show-output
 
       - name: Build the proof DLL
         if: ${{ !cancelled() }}

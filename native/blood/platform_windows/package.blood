@@ -16,6 +16,7 @@ Package {
             "GetModuleHandleW"
             "GetLastError"
             "FormatMessageW"
+            "CloseHandle"
             "WaitForSingleObject"
             "GetCurrentThread"
             "GetCurrentThreadId"
@@ -34,6 +35,17 @@ Package {
             "D3D11On12CreateDevice"
             "CreateDXGIFactory1"
             "D3DCompile"
+            "RegisterClassW"
+            "CreateWindowExW"
+            "DestroyWindow"
+            "IsWindow"
+            "GetClientRect"
+            "SetWindowPos"
+            "PeekMessageW"
+            "TranslateMessage"
+            "DispatchMessageW"
+            "SendMessageW"
+            "DefWindowProcW"
         ]
         windows: Link {
             c_sources: ["c/state.c"]

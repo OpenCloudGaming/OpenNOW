@@ -37,3 +37,20 @@ pub fn create_device(adapter: u64, driver: u32, flags: u32) -> (Com<ID3D11Device
     errdefer Com.release(move owned)
     (owned, Com.adopt<ID3D11DeviceContext>(context)?)
 }
+
+/// A D3D11 device that runs on a D3D12 device and queue.
+pub fn create_device_on_12(device: Com<ID3D12Device>, queue: Com<ID3D12CommandQueue>)
+    -> (Com<ID3D11Device>, Com<ID3D11DeviceContext>) needs { Calls, Graphics } fails { ComError } {
+    let levels: [u32; 2] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+    let unknown = Com.query<ID3D12CommandQueue, IUnknown>(queue, IID_IUNKNOWN)?
+    defer Com.release(move unknown)
+    let d3d11: u64 = 0
+    let context: u64 = 0
+    check(Graphics.d3d11_on_12_create_device(
+        device.raw(), flags, levels, 2, Pointer { address: unknown.raw() }, 1, 0, mut d3d11, mut context, 0,
+    ))?
+    let owned = Com.adopt<ID3D11Device>(d3d11)?
+    errdefer Com.release(move owned)
+    (owned, Com.adopt<ID3D11DeviceContext>(context)?)
+}

@@ -10,6 +10,7 @@ pub shareable extern service Kernel {
         flags: u32, source: u64, code: u32, language: u32, @ptr mut text: [u16], capacity: u32, arguments: u64,
     ) -> u32 = "FormatMessageW";
     fn wide_length(text: u64) -> u64 = "wcslen";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
     fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
     fn current_thread() -> u64 = "GetCurrentThread";
     fn yield_thread() -> i32 = "SwitchToThread";
@@ -66,7 +67,7 @@ pub shareable extern service MediaCalls {
 }
 
 /// Everything the Windows backend calls.
-pub bundle System = { Memory, Methods, Unknown, Kernel, Ole, Graphics, MediaCalls }
+pub bundle System = { Memory, Methods, Unknown, Kernel, Ole, Graphics, MediaCalls, User, Procedures }
 
 /// Null-terminated UTF-16.
 pub fn wide(text: str) -> Vec<u16> {

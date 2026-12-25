@@ -1,0 +1,172 @@
+namespace platform_windows
+
+const HIDDEN_WINDOW: OwnedWindow = OwnedWindow {
+    parent: .None, bounds: Bounds { x: 0, y: 0, width: 64, height: 64 }, visible: false,
+}
+
+fn presented_format(pixel_format: VideoPixelFormat) -> VideoFormat {
+    VideoFormat { pixel_format, chroma_format: chroma_format(pixel_format), average_bitrate: 100_000_000, ..sdr_stream(.H265) }
+}
+
+/// Whether the failure is only that this machine has no GPU with video interfaces.
+fn is_missing_hardware_video_support(error: str) -> bool { error.contains("0x80004002") || error.contains("0x887A0004") }
+
+test "the standalone presenter refuses HDR instead of labelling it SDR" {
+    let format = presented_format(.P010)
+    assert (try validate_standalone_color(format)) is .Ok(_)
+    let transfers: [VideoTransferFunction; 2] = [.Pq, .Hlg]
+    for transfer_function in transfers {
+        let hdr = VideoFormat { transfer_function, color_primaries: .Bt2020, color_matrix: .Bt2020, ..format }
+        assert (try validate_standalone_color(hdr)) is .Err(_)
+    }
+}
+
+test "swap chain formats match NVIDIA's Windows client" {
+    assert swap_chain_format(presented_format(.Nv12), true) == win.DXGI_FORMAT_R8G8B8A8_UNORM
+    assert swap_chain_format(presented_format(.P010), true) == win.DXGI_FORMAT_R10G10B10A2_UNORM
+    assert swap_chain_format(presented_format(.P010), false) == win.DXGI_FORMAT_R8G8B8A8_UNORM
+}
+
+test "a wide picture gets bars above and below" {
+    assert fit_rect(1920, 1080, 1024, 1024) == win.Rect { left: 0, top: 224, right: 1024, bottom: 800 }
+    assert fit_rect(1080, 1080, 1920, 1080) == win.Rect { left: 420, top: 0, right: 1500, bottom: 1080 }
+}
+
+test "an owned child window takes no focus and no input" {
+    let (style, extended) = owned_window_styles(true)
+    assert style & win.WS_CHILD != 0
+    assert style & win.WS_POPUP == 0
+    assert extended & win.WS_EX_NOACTIVATE != 0
+    assert extended & win.WS_EX_TRANSPARENT != 0
+}
+
+test "an owned top-level window is its own app window and takes no focus" {
+    let (style, extended) = owned_window_styles(false)
+    assert style & win.WS_OVERLAPPEDWINDOW != 0
+    assert style & (win.WS_POPUP | win.WS_CHILD) == 0
+    assert extended & win.WS_EX_APPWINDOW != 0
+    assert extended & win.WS_EX_NOACTIVATE != 0
+    assert extended & win.WS_EX_TRANSPARENT != 0
+}
+
+test "the stream window refuses hits and activation" {
+    assert win.stream_window_answer(win.WM_NCHITTEST) == .Some(-1)
+    assert win.stream_window_answer(win.WM_MOUSEACTIVATE) == .Some(3)
+    assert win.stream_window_answer(0) == .None
+}
+
+test "every probed format has a sample" {
+    let codecs: [VideoCodec; 2] = [.H265, .Av1]
+    for codec in codecs { for hdr in [false, true] { assert probe_sample(codec, .P010, hdr) is .Some(_) } }
+    assert probe_sample(.H265, .Ayuv, false) is .Some(_)
+    assert probe_sample(.H265, .Y410, false) is .Some(_) && probe_sample(.H265, .Y410, true) is .Some(_)
+    assert probe_sample(.H264, .P010, true) is .None
+    let .Some(sample) = probe_sample(.H265, .P010, false) else { assert false; return }
+    assert sample.len() == 665 && sample[..4] == [0, 0, 0, 1]
+}
+
+test "an owned window opens, moves and answers through Blood's procedure" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let window = RenderWindow.new(.Owned { window: HIDDEN_WINDOW })?
+        defer RenderWindow.release(move window)
+        assert win.User.send_message(window.handle, win.WM_NCHITTEST, 0, 0) == -1
+        assert win.User.send_message(window.handle, win.WM_MOUSEACTIVATE, 0, 0) == 3
+        let before = window.client_size()?
+        let moved = OwnedWindow { bounds: Bounds { x: 10, y: 10, width: 640, height: 480 }, ..HIDDEN_WINDOW }
+        assert window.can_update(.Owned { window: moved })
+        window.update(.Owned { window: moved })?
+        let after = window.client_size()?
+        assert after.0 > before.0 && after.1 > before.1 && after.0 <= 640 && !window.visible
+        let .Some(hwnd) = WindowHandle.new(window.handle.to_i64()) else { assert false; return }
+        let child = RenderWindow.new(.Owned { window: OwnedWindow { parent: .Some(hwnd), ..HIDDEN_WINDOW } })?
+        assert !child.can_update(.Owned { window: HIDDEN_WINDOW })
+        RenderWindow.release(move child)
+        let existing = RenderWindow.new(.Existing { window: ExistingWindow { hwnd } })?
+        defer RenderWindow.release(move existing)
+        assert existing.client_size()? == after && !existing.can_update(.Owned { window: HIDDEN_WINDOW })
+        assert win.User.is_window(window.handle) != 0
+        pump_window_messages()
+    } }
+}
+
+test "a swap chain presents, paces and resizes on the software device" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let (device, context) = win.create_device(0, DRIVER_WARP, win.D3D11_CREATE_DEVICE_BGRA_SUPPORT)?
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        let (window, swap_chain, size) = open_window(device, .Owned { window: HIDDEN_WINDOW }, win.DXGI_FORMAT_R8G8B8A8_UNORM)?
+        defer RenderWindow.release(move window)
+        defer SwapChain.release(move swap_chain)
+        for _ in 0..3 {
+            assert win.Kernel.wait(swap_chain.ready, 1000) == win.WAIT_OBJECT_0
+            win.swap_chain_present(swap_chain.chain, 0, 0)?
+        }
+        win.resize_buffers(swap_chain.chain, 2, 320, 200, win.DXGI_FORMAT_R10G10B10A2_UNORM, swap_chain.flags)?
+        set_sdr_color_space(swap_chain.chain)?
+        let buffer = win.swap_chain_buffer(swap_chain.chain, 0)?
+        defer win.Com.release(move buffer)
+        let desc = win.texture_desc(buffer)
+        assert (desc.width, desc.height, desc.format) == (320, 200, win.DXGI_FORMAT_R10G10B10A2_UNORM)
+        assert size == window.client_size()?
+    } }
+}
+
+test "a chosen adapter that is gone never falls back to the default one" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        match move try resolve_adapter(WindowsAdapterLuid.new(0xffff_fffe_1122_3344)) {
+            .Ok(found) => {
+                if move found is .Some(adapter) { win.Com.release(move adapter) }
+                assert false
+            }
+            .Err(e) => assert e.message.starts_with("selected adapter LUID 0xfffffffe11223344 is unavailable: ")
+        }
+        match move resolve_adapter(.None)? {
+            .Some(adapter) => {
+                win.Com.release(move adapter)
+                assert false
+            }
+            .None => {}
+        }
+    } }
+}
+
+test "10-bit frames reach the screen, or the hardware cannot do it" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert with_video_device("P010 presentation", { media, _ => failure(try present_p010(media)) }) == ""
+    } }
+}
+
+fn present_p010(media: win.MediaFoundation) needs { Host } fails { win.WinError } {
+    let presenter = Presenter.new(media, .D3d11, .None, .Owned { window: HIDDEN_WINDOW }, presented_format(.P010))?
+    defer Presenter.release(move presenter)
+    let desc = win.Texture2dDesc {
+        width: 64, height: 64, format: win.DXGI_FORMAT_P010, usage: win.D3D11_USAGE_DEFAULT
+        bind_flags: win.D3D11_BIND_DECODER | win.D3D11_BIND_SHADER_RESOURCE
+    }
+    let texture = win.create_texture_2d(presenter.device.device, desc, 0) catch { e => fail e.at("P010 texture") }
+    defer win.Com.release(move texture)
+    presenter.present(texture, 0)?
+    let known: Vec<u32> = [win.DXGI_FORMAT_R10G10B10A2_UNORM, win.DXGI_FORMAT_R8G8B8A8_UNORM]
+    if !presenter.has_presented || !known.contains(presenter.swap_format) {
+        fail win.WinError { message: "wrong scan-out format ${presenter.swap_format}" }
+    }
+}
+
+test "D3D11 on D3D12 offers video processing, or the hardware cannot do it" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer MediaRuntime.stop(move runtime)
+        match move try Presenter.probe(runtime.media(), .D3d12, .None) {
+            .Ok(presenter) => Presenter.release(move presenter)
+            .Err(e) => {
+                protocol.log.LogSink.stderr("SKIP D3D11 on D3D12: ${e.message}")
+                assert is_missing_hardware_video_support(e.message)
+            }
+        }
+    } }
+}

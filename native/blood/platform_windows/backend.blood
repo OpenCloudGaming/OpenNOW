@@ -1,0 +1,264 @@
+/// The standalone backend: decoding, a window and audio output on one thread of its own.
+namespace platform_windows
+
+/// What the caller asks of the media thread, carried out in order.
+@derive(Copy)
+enum Control {
+    ReconfigureVideo { format: VideoFormat }
+    ReconfigureAudio { format: AudioFormat }
+    SetSurface { surface: SurfaceTarget }
+    SetPaused { paused: bool }
+    Stop
+}
+
+/// More waiting requests than a caller makes while the media thread recovers a device.
+const CONTROL_CAPACITY: u64 = 256
+
+/// What recovery reads when it starts over, so it always uses the newest request.
+@derive(Copy)
+struct BackendSettings { video: VideoFormat, audio: AudioFormat, surface: SurfaceTarget }
+
+/// What the callers and the media thread share. Each holds its own handle.
+linear struct BackendLink {
+    video: BoundedQueue<EncodedVideoFrame>
+    audio: BoundedQueue<PcmFrame>
+    controls: BoundedQueue<Control>
+    events: BoundedQueue<BackendEvent>
+    settings: std.sync.Shared<std.sync.Mutex<BackendSettings>>
+    state: std.sync.Shared<std.sync.Atomic<u8>>
+    paused: std.sync.Shared<std.sync.Atomic<bool>>
+    presented: std.sync.Shared<std.sync.Atomic<u64>>
+    audio_muted: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn BackendLink.new(config: BackendConfig, move audio_muted: std.sync.Shared<std.sync.Atomic<bool>>) -> BackendLink {
+    BackendLink {
+        video: BoundedQueue.new<EncodedVideoFrame>(config.video_queue_capacity)
+        audio: BoundedQueue.new<PcmFrame>(config.audio_queue_capacity)
+        controls: BoundedQueue.new<Control>(CONTROL_CAPACITY)
+        events: BoundedQueue.new<BackendEvent>(64)
+        settings: std.sync.Shared.new_mutex(BackendSettings { video: config.video, audio: config.audio, surface: config.surface })
+        state: std.sync.Shared.new_atomic(LifecycleState.Starting.to_raw())
+        paused: std.sync.Shared.new_atomic(false)
+        presented: std.sync.Shared.new_atomic(0u64)
+        audio_muted
+    }
+}
+
+fn BackendLink.share(l: BackendLink) -> BackendLink {
+    BackendLink {
+        video: l.video.share(), audio: l.audio.share(), controls: l.controls.share(), events: l.events.share()
+        settings: l.settings.share(), state: l.state.share(), paused: l.paused.share(), presented: l.presented.share()
+        audio_muted: l.audio_muted.share()
+    }
+}
+
+fn BackendLink.release(move l: BackendLink) {
+    let BackendLink { video, audio, controls, events, settings, state, paused, presented, audio_muted } = move l
+    BoundedQueue.release(move video)
+    BoundedQueue.release(move audio)
+    BoundedQueue.release(move controls)
+    BoundedQueue.release(move events)
+    std.sync.Shared.release_mutex(move settings)
+    std.sync.Shared.release_atomic(move state)
+    std.sync.Shared.release_atomic(move paused)
+    std.sync.Shared.release_atomic(move presented)
+    std.sync.Shared.release_atomic(move audio_muted)
+}
+
+fn BackendLink.state(l: BackendLink) -> LifecycleState {
+    LifecycleState.from_raw(l.state.with { state => state.load(.Acquire) })
+}
+
+fn BackendLink.set_state(l: BackendLink, state: LifecycleState) {
+    l.state.with { current => current.store(state.to_raw(), .Release) }
+    l.notify(.StateChanged { state })
+}
+
+fn BackendLink.notify(l: BackendLink, event: BackendEvent) { let _ = l.events.push(event.clone()) }
+
+fn BackendLink.is_paused(l: BackendLink) -> bool { l.paused.with { flag => flag.load(.Acquire) } }
+
+fn BackendLink.is_muted(l: BackendLink) -> bool { l.audio_muted.with { flag => flag.load(.Acquire) } }
+
+fn BackendLink.settings(l: BackendLink) -> BackendSettings { l.settings.with_mutex { mut settings => settings } }
+
+/// Changes the settings under their lock.
+fn BackendLink.set_video(l: BackendLink, format: VideoFormat) {
+    l.settings.with_mutex { mut settings => settings.set_video(format) }
+}
+
+fn BackendSettings.set_video(mut s: BackendSettings, format: VideoFormat) { s.video = format }
+fn BackendSettings.set_audio(mut s: BackendSettings, format: AudioFormat) { s.audio = format }
+fn BackendSettings.set_surface(mut s: BackendSettings, surface: SurfaceTarget) { s.surface = surface }
+
+/// The media thread closes `controls` when it ends.
+fn BackendLink.send(l: BackendLink, control: Control) fails { BackendError } {
+    if l.controls.push(control) is .None { fail .WorkerDisconnected }
+}
+
+fn BackendLink.close_media(l: BackendLink) {
+    l.video.close()
+    l.audio.close()
+}
+
+/// A running backend. Every handle controls the same one, and the last release stops it.
+pub linear struct WindowsBackend {
+    priv link: BackendLink
+    priv worker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<()>>>>
+}
+
+pub fn WindowsBackend.probe_for(api: WindowsGraphicsApi, adapter_luid: Option<WindowsAdapterLuid>) -> CapabilityProbe
+    needs { Host } {
+    if !(std.os.target() is .Windows) {
+        return CapabilityProbe { reason: .Some("the current target is not Windows") }
+    }
+    probe_capabilities(api, adapter_luid)
+}
+
+/// Starts decoding for `config`'s window, and returns once the first devices are open.
+pub fn WindowsBackend.start_for_mode(
+    api: WindowsGraphicsApi, mode: WindowsDecoderMode, config: BackendConfig,
+    move audio_muted: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> WindowsBackend needs { Host } fails { BackendError } {
+    errdefer std.sync.Shared.release_atomic(move audio_muted)
+    config.validate()?
+    if !(std.os.target() is .Windows) {
+        protocol.log.log_line("WARN", "decode", "windows backend requested on non-windows build")
+        fail .UnsupportedPlatform
+    }
+    let video = config.video
+    let fps = video.frame_rate_numerator.to_f64() / video.frame_rate_denominator.to_f64()
+    protocol.log.log_line("INFO", "decode", "windows backend starting (api=$api decoder=$mode codec=${video.codec.label()} ${video.width}x${video.height} ${std.text.fmt_f64_fixed_ties_even(fps, 0)}fps ${video.average_bitrate}kbps pixel=${video.pixel_format} chroma=${video.chroma_format} full_range=${video.full_range})")
+    let link = BackendLink.new(config, audio_muted.share())
+    errdefer BackendLink.release(move link)
+    let worker = start_media_thread(link, api, mode, config) catch {
+        e => {
+            protocol.log.log_line("WARN", "decode", "windows backend spawn failed: ${e.message()}")
+            fail e
+        }
+    }
+    std.sync.Shared.release_atomic(move audio_muted)
+    protocol.log.log_line("INFO", "decode", "windows backend worker spawned")
+    WindowsBackend { link, worker: std.sync.Shared.new_mutex(Option.Some(move worker)) }
+}
+
+pub fn WindowsBackend.share(b: WindowsBackend) -> WindowsBackend {
+    WindowsBackend { link: b.link.share(), worker: b.worker.share() }
+}
+
+pub fn WindowsBackend.release(move b: WindowsBackend) needs { Host } {
+    let WindowsBackend { link, worker } = move b
+    std.sync.Shared.release_mutex_with(move worker) { move last => link.finish(move last) }
+    BackendLink.release(move link)
+}
+
+pub fn WindowsBackend.state(b: WindowsBackend) -> LifecycleState { b.link.state() }
+
+pub fn WindowsBackend.presented_frames(b: WindowsBackend) -> u64 { b.link.presented.with { count => count.load(.Relaxed) } }
+
+pub fn WindowsBackend.submit_video(b: WindowsBackend, move frame: EncodedVideoFrame) -> PushOutcome
+    needs { Host } fails { BackendError } {
+    let l = b.link
+    try { frame.validate()?; l.ensure_media_accepting()? } catch {
+        e => {
+            protocol.log.log_throttled("submit-video-reject", "WARN", "decode", "video frame rejected: ${e.message()}")
+            fail e
+        }
+    }
+    if l.is_paused() { return .Paused }
+    let key_frame = frame.key_frame
+    let pushed = l.video.push_or_clear_on_overflow(move frame, key_frame, { queued => queued.key_frame })
+    let .Some(outcome) = pushed else { fail .NotRunning { state: l.state() } }
+    if outcome == .DroppedOldest {
+        l.notify(.QueueOverflow { subsystem: .VideoDecode })
+        protocol.log.log_throttled("submit-video-overflow", "WARN", "decode", "video queue overflow, oldest frame dropped")
+    }
+    outcome
+}
+
+pub fn WindowsBackend.submit_audio(b: WindowsBackend, move frame: PcmFrame) -> PushOutcome
+    needs { Host } fails { BackendError } {
+    let l = b.link
+    frame.validate()?
+    l.ensure_media_accepting()?
+    if l.is_paused() { return .Paused }
+    let expected = l.settings().audio
+    if frame.format != expected {
+        fail .InvalidFrame { message: "PCM packet format ${frame.format} does not match active format $expected" }
+    }
+    let .Some(outcome) = l.audio.push(move frame) else { fail .NotRunning { state: l.state() } }
+    if outcome == .DroppedOldest { l.notify(.QueueOverflow { subsystem: .Audio }) }
+    outcome
+}
+
+pub fn WindowsBackend.reconfigure_video(b: WindowsBackend, format: VideoFormat) needs { Host } fails { BackendError } {
+    format.validate()?
+    let l = b.link
+    l.ensure_controllable()?
+    l.video.clear()
+    l.set_video(format)
+    l.set_state(.Reconfiguring)
+    l.send(.ReconfigureVideo { format })?
+}
+
+pub fn WindowsBackend.reconfigure_audio(b: WindowsBackend, format: AudioFormat) needs { Host } fails { BackendError } {
+    format.validate()?
+    let l = b.link
+    l.ensure_controllable()?
+    l.audio.clear()
+    l.settings.with_mutex { mut settings => settings.set_audio(format) }
+    l.set_state(.Reconfiguring)
+    l.send(.ReconfigureAudio { format })?
+}
+
+pub fn WindowsBackend.set_surface(b: WindowsBackend, surface: SurfaceTarget) needs { Host } fails { BackendError } {
+    surface.validate()?
+    let l = b.link
+    l.ensure_controllable()?
+    l.settings.with_mutex { mut settings => settings.set_surface(surface) }
+    l.set_state(.Reconfiguring)
+    l.send(.SetSurface { surface })?
+}
+
+pub fn WindowsBackend.set_paused(b: WindowsBackend, paused: bool) needs { Host } fails { BackendError } {
+    let l = b.link
+    l.ensure_controllable()?
+    let previous = l.paused.with { flag => flag.swap(paused, .AcqRel) }
+    if previous == paused { return }
+    l.video.clear()
+    l.audio.clear()
+    l.send(.SetPaused { paused })?
+}
+
+pub fn WindowsBackend.try_event(b: WindowsBackend) -> Option<BackendEvent> { b.link.events.try_pop() }
+
+/// Stops the media thread and waits for it. A failed backend stays failed.
+pub fn WindowsBackend.stop(b: WindowsBackend) needs { Host } {
+    if b.link.state() is .Stopped | .Stopping { return }
+    let worker = b.worker.with_mutex { mut slot => slot.take() }
+    b.link.finish(move worker)
+}
+
+/// Tells the media thread to stop and joins it, unless that has already happened.
+fn BackendLink.finish(l: BackendLink, move worker: Option<std.sys.Thread<()>>) needs { Host } {
+    let state = l.state()
+    let ended = state is .Stopped | .Stopping
+    if !ended {
+        if state != .Failed { l.set_state(.Stopping) }
+        l.close_media()
+        let _ = l.controls.push(.Stop)
+    }
+    if move worker is .Some(thread) { std.sys.Thread.join(move thread) }
+    if !ended && state != .Failed && l.state() != .Failed { l.set_state(.Stopped) }
+}
+
+fn BackendLink.ensure_media_accepting(l: BackendLink) fails { BackendError } {
+    let state = l.state()
+    if !(state is .Running | .Reconfiguring) { fail .NotRunning { state } }
+}
+
+fn BackendLink.ensure_controllable(l: BackendLink) fails { BackendError } {
+    let state = l.state()
+    if !(state is .Running | .Reconfiguring | .Recovering) { fail .NotRunning { state } }
+}

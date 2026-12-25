@@ -74,6 +74,12 @@ pub fn Com.borrow_from<I>(raw: u64) -> Com<I> needs { Calls } fails { ComError }
 
 pub fn Com.raw<I>(c: Com<I>) -> u64 { c.raw }
 
+/// The address, with the reference still counted. `Com.adopt` takes it back.
+pub fn Com.into_raw<I>(move c: Com<I>) -> u64 {
+    let Com { raw } = move c
+    raw
+}
+
 pub fn Com.share<I>(c: Com<I>) -> Com<I> needs { Calls } {
     let _ = Unknown.count(method(c.raw, 1), c.raw)
     Com<I> { raw: c.raw }

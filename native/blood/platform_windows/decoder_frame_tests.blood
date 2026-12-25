@@ -21,8 +21,8 @@ const TWO_TONE_H264: [u8; 251] = [
 ]
 
 /// Runs a check that needs Media Foundation and a D3D11 device with video interfaces. Windows without a
-/// GPU may offer D3D11 without them; only that is a skip.
-fn with_video_device(name: str, check: (win.MediaFoundation, AdoptedD3d11Context) -> str) needs { Host } {
+/// GPU may offer D3D11 without them; only that is a skip. Returns what went wrong, or empty text.
+fn with_video_device(name: str, check: (win.MediaFoundation, AdoptedD3d11Context) -> str) -> str needs { Host } {
     let problem = ""
     try {
         let runtime = MediaRuntime.start() catch { e => fail win.WinError { message: e.message() } }
@@ -39,13 +39,13 @@ fn with_video_device(name: str, check: (win.MediaFoundation, AdoptedD3d11Context
         }
     } catch { win.WinError { message } => { problem = message.clone() } }
     if !problem.is_empty() { protocol.log.LogSink.stderr("$name: $problem") }
-    assert problem.is_empty()
+    problem
 }
 
 test "the software decoder writes an H.264 frame to a D3D11 texture" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        with_video_device("software decode", { media, adopted => failure(try decode_two_tone(media, adopted)) })
+        assert with_video_device("software decode", { media, adopted => failure(try decode_two_tone(media, adopted)) }) == ""
     } }
 }
 
@@ -75,9 +75,10 @@ test "the producer decodes on its own thread and converts to RGB" {
         for _ in 0..4 { acquire_decoder_worker()? }
         assert (try acquire_decoder_worker()) is .Err(_)
         for _ in 0..4 { win.State.release_worker() }
-        with_video_device("frame producer", { _, adopted =>
+        let problem = with_video_device("frame producer", { _, adopted =>
             match try produce_two_tone(adopted) { .Ok(_) => "", .Err(e) => e.message() }
         })
+        assert problem == ""
     } }
 }
 

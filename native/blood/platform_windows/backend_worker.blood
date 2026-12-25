@@ -1,0 +1,434 @@
+/// The media thread of the standalone backend.
+namespace platform_windows
+
+const RECOVERY_TIMEOUT_NS: u64 = 5_000_000_000
+const RECOVERY_RETRY_NS: u64 = 100_000_000
+const AUDIO_RETRY_NS: u64 = 250_000_000
+const AUDIO_LOG_NS: u64 = 5_000_000_000
+/// Windows' scheduler is too coarse for the end of an 8.33 ms frame, so the thread spins that long. It
+/// costs less than four percent of one core at 120 Hz.
+const SPIN_NS: u64 = 300_000
+const IDLE_NS: u64 = 1_000_000
+
+/// An output device that is gone. Video goes on without it.
+struct AudioRecovery { reason: str, next_attempt: u64, next_log: u64 }
+
+linear struct BackendWorker {
+    link: BackendLink
+    api: WindowsGraphicsApi
+    mode: WindowsDecoderMode
+    format: VideoFormat
+    runtime: MediaRuntime
+    presenter: Presenter
+    decoder: Decoder
+    frames: DecodedFrames
+    clock: PresentationClock
+    first_frame_presented: bool = false
+    audio: Option<AudioRenderer>
+    recovery: Option<AudioRecovery> = .None
+}
+
+/// What the thread starts with.
+linear struct WorkerOrder {
+    link: BackendLink
+    api: WindowsGraphicsApi
+    mode: WindowsDecoderMode
+    config: BackendConfig
+    /// Gets None once the devices are open, or the reason they are not.
+    ready: std.sync.Sink<Option<BackendError>>
+}
+
+/// Starts the thread and waits until its devices are open.
+fn start_media_thread(link: BackendLink, api: WindowsGraphicsApi, mode: WindowsDecoderMode, config: BackendConfig)
+    -> std.sys.Thread<()> needs { Host } fails { BackendError } {
+    let ready = std.sync.Channel.new<Option<BackendError>>(1)
+    defer std.sync.Channel.release(move ready)
+    let order = WorkerOrder { link: link.share(), api, mode, config, ready: ready.sink() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-windows-media") }
+    let thread = match move std.sys.Thread.spawn(move order, options, { move o => run_media_thread(move o) }) {
+        .Ok(started) => move started
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let WorkerOrder { link: unused, ready: sink, .. } = move arg
+            BackendLink.release(move unused)
+            std.sync.Sink.release(move sink)
+            fail .Startup { message: "failed to spawn media thread: $error" }
+        }
+    }
+    let answer = ready.recv() catch {
+        _ => Option.Some(BackendError.Startup { message: "media thread exited during initialization" })
+    }
+    if answer is .Some(problem) {
+        std.sys.Thread.join(move thread)
+        fail problem.clone()
+    }
+    thread
+}
+
+fn run_media_thread(move order: WorkerOrder) needs { Host } {
+    let WorkerOrder { link, api, mode, config, ready } = move order
+    match move try BackendWorker.new(link, api, mode, config) {
+        .Ok(worker) => {
+            link.set_state(.Running)
+            let _ = ready.send(.None)
+            worker.run()
+            BackendWorker.release(move worker)
+        }
+        .Err(e) => { let _ = ready.send(.Some(e.clone())) }
+    }
+    link.controls.close()
+    BackendLink.release(move link)
+    std.sync.Sink.release(move ready)
+}
+
+fn BackendWorker.new(link: BackendLink, api: WindowsGraphicsApi, mode: WindowsDecoderMode, config: BackendConfig)
+    -> BackendWorker needs { Host } fails { BackendError } {
+    let runtime = MediaRuntime.start()?
+    errdefer MediaRuntime.stop(move runtime)
+    let media = runtime.media()
+    let presenter = Presenter.new(media, api, .None, config.surface, config.video) catch {
+        win.WinError { message } => fail .Startup { message: "$api presentation: $message" }
+    }
+    errdefer Presenter.release(move presenter)
+    let decoder = open_decoder(media, presenter, config.video, mode) catch {
+        win.WinError { message } => {
+            let kind = match mode { .Hardware => "hardware", .Software => "software" }
+            fail .Startup { message: "Media Foundation $kind ${config.video.codec.label()} decoder: $message" }
+        }
+    }
+    errdefer Decoder.release(move decoder)
+    let audio = AudioRenderer.new(config.audio) catch {
+        win.WinError { message } => fail .Startup { message: "WASAPI: $message" }
+    }
+    BackendWorker {
+        link: link.share(), api, mode, format: config.video, runtime, presenter, decoder, frames: DecodedFrames.new()
+        clock: PresentationClock.new(config.video.frame_duration_100ns(), std.sys.Clock.now()), audio: .Some(move audio)
+    }
+}
+
+fn open_decoder(media: win.MediaFoundation, presenter: Presenter, format: VideoFormat, mode: WindowsDecoderMode) -> Decoder
+    needs { Host } fails { win.WinError } {
+    Decoder.new(media, presenter.decoder_target()?, format, mode)?
+}
+
+fn BackendWorker.release(move w: BackendWorker) needs { Host } {
+    let BackendWorker { link, runtime, presenter, decoder, frames, audio, .. } = move w
+    if move audio is .Some(output) { AudioRenderer.release(move output) }
+    DecodedFrames.release(move frames)
+    Decoder.release(move decoder)
+    Presenter.release(move presenter)
+    MediaRuntime.stop(move runtime)
+    BackendLink.release(move link)
+}
+
+/// Runs until the backend stops or cannot go on.
+fn BackendWorker.run(mut w: BackendWorker) needs { Host } {
+    // Without the 1 ms timer and the priority, a short sleep now and then lasts several frames.
+    let precise = win.Kernel.time_begin_period(1) == win.TIMERR_NOERROR
+    let _ = win.Kernel.set_thread_priority(win.Kernel.current_thread(), win.THREAD_PRIORITY_ABOVE_NORMAL.to_i32())
+    defer { if precise { let _ = win.Kernel.time_end_period(1) } }
+    w.run_steps() catch {
+        e => {
+            w.link.set_state(.Failed)
+            w.link.notify(.Fatal { error: e.clone() })
+            w.link.close_media()
+        }
+    }
+}
+
+fn BackendWorker.run_steps(mut w: BackendWorker) needs { Host } fails { BackendError } {
+    loop {
+        pump_window_messages()
+        let (stopping, controlled) = w.obey_controls()?
+        if stopping { return }
+        w.watch_audio_device()
+        w.retry_audio()
+        if w.link.is_paused() {
+            std.time.sleep(std.time.nanos(IDLE_NS))
+            continue
+        }
+        let produced = w.collect_frames() catch {
+            win.WinError { message } => {
+                w.rebuild_video(.VideoDecode, message)?
+                continue
+            }
+        }
+        if !w.follow_decoder_format()? { continue }
+        let fed = w.feed_decoder()?
+        let presented = w.present_due() catch {
+            win.WinError { message } => {
+                w.recover_video(.VideoPresentation, message)?
+                continue
+            }
+        }
+        let overflowed = w.render_audio()
+        w.wait_for_work(controlled || produced || fed || presented || overflowed)
+    }
+}
+
+/// Carries out the waiting requests, and says whether to stop and whether there were any.
+fn BackendWorker.obey_controls(mut w: BackendWorker) -> (bool, bool) needs { Host } fails { BackendError } {
+    let any = false
+    loop {
+        let .Some(control) = w.link.controls.try_pop() else { return (false, any) }
+        any = true
+        match control {
+            .Stop => return (true, true)
+            .ReconfigureVideo(format) => {
+                w.format = format
+                w.rebuild_video(.VideoDecode, "video reconfiguration")?
+            }
+            .ReconfigureAudio(_) => w.lose_audio("audio reconfiguration")
+            .SetSurface(surface) => w.move_surface(surface)?
+            .SetPaused(paused) => w.pause(paused)?
+        }
+    }
+}
+
+fn BackendWorker.move_surface(mut w: BackendWorker, surface: SurfaceTarget) needs { Host } fails { BackendError } {
+    w.forget_frames()
+    let format = w.format
+    match try w.presenter.set_surface(surface, format) {
+        .Ok(_) => w.link.set_state(.Running)
+        .Err(e) => w.recover_video(.VideoPresentation, "surface reconfiguration failed: ${e.message}")?
+    }
+}
+
+fn BackendWorker.pause(mut w: BackendWorker, paused: bool) needs { Host } fails { BackendError } {
+    w.forget_frames()
+    let problem = ""
+    if w.audio.take() is .Some(output) {
+        problem = failure(try output.set_paused(paused))
+        w.keep_audio(move output)
+    }
+    if !problem.is_empty() { w.lose_audio("audio ${if paused { "pause" } else { "resume" }} failed: $problem") }
+    if !paused { w.rebuild_video(.VideoDecode, "video resume")? }
+}
+
+/// Drops decoded frames and starts the presentation clock again.
+fn BackendWorker.forget_frames(mut w: BackendWorker) needs { Host } {
+    DecodedFrames.release(std.mem.replace(mut w.frames, DecodedFrames.new()))
+    let duration = w.format.frame_duration_100ns()
+    w.clock.reset(duration, std.sys.Clock.now())
+    w.first_frame_presented = false
+}
+
+fn BackendWorker.collect_frames(mut w: BackendWorker) -> bool needs { Host } fails { win.WinError } {
+    let produced = w.decoder.poll_output(mut w.frames, w.link.events)?
+    if produced > 0 { w.clock.observe_decoded_frame(std.sys.Clock.now()) }
+    produced > 0
+}
+
+/// Presents in the format the decoder reports. False means the devices were just replaced.
+fn BackendWorker.follow_decoder_format(mut w: BackendWorker) -> bool needs { Host } fails { BackendError } {
+    let format = w.decoder.format
+    if format == w.format { return true }
+    if (try w.presenter.reconfigure(format)) is .Err(e) {
+        w.recover_video(.VideoPresentation, e.message)?
+        return false
+    }
+    w.format = format
+    w.clock.reset(format.frame_duration_100ns(), std.sys.Clock.now())
+    w.link.set_video(format)
+    true
+}
+
+/// Gives the decoder as much input as it asks for, and says whether there was any.
+fn BackendWorker.feed_decoder(mut w: BackendWorker) -> bool needs { Host } fails { BackendError } {
+    let fed = false
+    while w.decoder.wants_input() {
+        let .Some(frame) = w.link.video.try_pop() else { break }
+        fed = true
+        if frame.reset_decoder {
+            if (try w.reset_decoder()) is .Err(e) {
+                // The rebuilt decoder starts at the keyframe it asks for, not at this one.
+                w.rebuild_video(.VideoDecode, e.message)?
+                continue
+            }
+        }
+        if (try w.decoder.submit(frame)) is .Err(e) { w.rebuild_video(.VideoDecode, e.message)? }
+    }
+    fed
+}
+
+/// Shows the oldest decoded frame when it is time and the display can take one.
+///
+/// No frame is dropped for being old: how long GeForce NOW says a frame lasts describes the game, not
+/// whether a newer one should replace it. The clock drains bursts, and the queue's bound limits delay.
+fn BackendWorker.present_due(mut w: BackendWorker) -> bool needs { Host } fails { win.WinError } {
+    if w.frames.len() == 0 || !w.clock.is_due(std.sys.Clock.now()) || !w.presenter.is_ready()? { return false }
+    let .Some(frame) = w.frames.pop_front() else { return false }
+    defer DecodedVideoFrame.release(move frame)
+    w.presenter.present(frame.texture, frame.subresource)?
+    let _ = w.link.presented.with { count => count.fetch_add(1, .Relaxed) }
+    let waiting = w.frames.len()
+    if w.clock.mark_presented(std.sys.Clock.now(), waiting) is .Some(report) { protocol.log.LogSink.stderr(report) }
+    if !w.first_frame_presented && w.presenter.window.visible {
+        w.first_frame_presented = true
+        w.link.notify(.FirstFramePresented)
+    }
+    true
+}
+
+/// Sleeps until the next frame is near, or for a moment when nothing happened.
+fn BackendWorker.wait_for_work(w: BackendWorker, worked: bool) needs { Host } {
+    let remaining = if w.frames.len() == 0 { 0 } else { w.clock.time_until_due(std.sys.Clock.now()) }
+    if remaining > SPIN_NS {
+        std.time.sleep(std.time.nanos(std.num.min(remaining - SPIN_NS, IDLE_NS)))
+    } else if remaining > 0 {
+        while !w.clock.is_due(std.sys.Clock.now()) {}
+    } else if worked {
+        let _ = win.Kernel.yield_thread()
+    } else {
+        std.time.sleep(std.time.nanos(IDLE_NS))
+    }
+}
+
+/// Opens every video device again after one was lost, for up to five seconds.
+fn BackendWorker.recover_video(mut w: BackendWorker, subsystem: Subsystem, message: str)
+    needs { Host } fails { BackendError } {
+    w.link.notify(.DeviceLost { subsystem, message: message.clone() })
+    w.link.set_state(.Recovering)
+    w.link.video.clear()
+    w.forget_frames()
+    let started = std.sys.Clock.now()
+    while w.link.state() != .Stopping {
+        let settings = w.link.settings()
+        w.format = settings.video
+        match move try open_video(w.runtime.media(), w.api, settings, w.mode) {
+            .Ok(opened) => {
+                let (presenter, decoder) = move opened
+                Presenter.release(std.mem.replace(mut w.presenter, move presenter))
+                Decoder.release(std.mem.replace(mut w.decoder, move decoder))
+                w.link.notify(.DeviceRecovered { subsystem })
+                w.link.notify(.KeyFrameRequired)
+                w.link.set_state(.Running)
+                return
+            }
+            .Err(e) => {
+                if std.sys.Clock.now() - started >= RECOVERY_TIMEOUT_NS {
+                    fail .DeviceLost { subsystem, message: "$message; recovery timed out: ${e.message}" }
+                }
+            }
+        }
+        std.time.sleep(std.time.nanos(RECOVERY_RETRY_NS))
+    }
+}
+
+fn open_video(media: win.MediaFoundation, api: WindowsGraphicsApi, settings: BackendSettings, mode: WindowsDecoderMode)
+    -> (Presenter, Decoder) needs { Host } fails { win.WinError } {
+    let presenter = Presenter.new(media, api, .None, settings.surface, settings.video)?
+    errdefer Presenter.release(move presenter)
+    let decoder = open_decoder(media, presenter, settings.video, mode)?
+    (presenter, decoder)
+}
+
+/// Replaces the decoder on the same graphics device and asks for a keyframe.
+fn BackendWorker.rebuild_video(mut w: BackendWorker, subsystem: Subsystem, message: str)
+    needs { Host } fails { BackendError } {
+    w.link.video.clear()
+    w.decoder.stop()
+    w.forget_frames()
+    if (try w.replace_decoder()) is .Err(e) {
+        w.recover_video(subsystem, "$message: ${e.message}")?
+        return
+    }
+    let format = w.format
+    w.presenter.reconfigure(format) catch {
+        win.WinError { message: problem } => fail .Reconfigure { message: "D3D11 presenter: $problem" }
+    }
+    w.link.notify(.KeyFrameRequired)
+    w.link.set_state(.Running)
+}
+
+/// Starts over at a recovery keyframe, which the caller submits next.
+fn BackendWorker.reset_decoder(mut w: BackendWorker) needs { Host } fails { win.WinError } {
+    w.decoder.stop()
+    w.forget_frames()
+    w.replace_decoder() catch {
+        win.WinError { message } => fail win.WinError { message: "recovery-keyframe decoder reset failed: $message" }
+    }
+    let format = w.format
+    w.presenter.reconfigure(format) catch {
+        win.WinError { message } => fail win.WinError { message: "recovery-keyframe presenter reset failed: $message" }
+    }
+}
+
+fn BackendWorker.replace_decoder(mut w: BackendWorker) needs { Host } fails { win.WinError } {
+    let decoder = open_decoder(w.runtime.media(), w.presenter, w.format, w.mode)?
+    Decoder.release(std.mem.replace(mut w.decoder, move decoder))
+}
+
+fn BackendWorker.watch_audio_device(mut w: BackendWorker) needs { Host } {
+    let problem = ""
+    if w.audio.take() is .Some(output) {
+        match try output.default_endpoint_changed() {
+            .Ok(changed) => { if changed { problem = "default audio endpoint changed" } }
+            .Err(e) => { problem = "default audio endpoint check failed: ${e.message}" }
+        }
+        w.keep_audio(move output)
+    }
+    if !problem.is_empty() { w.lose_audio(problem) }
+}
+
+/// Plays what is queued, and says whether samples were dropped.
+fn BackendWorker.render_audio(mut w: BackendWorker) -> bool needs { Host } {
+    let problem = ""
+    let dropped = false
+    let muted = w.link.is_muted()
+    if w.audio.take() is .Some(output) {
+        match try output.render(w.link.audio, muted) {
+            .Ok(d) => { dropped = d }
+            .Err(e) => { problem = e.message.clone() }
+        }
+        w.keep_audio(move output)
+    } else {
+        // Old sound must not play late, or fill the queue, once a device is back.
+        w.link.audio.clear()
+    }
+    if !problem.is_empty() { w.lose_audio(problem) }
+    if dropped { w.link.notify(.QueueOverflow { subsystem: .Audio }) }
+    dropped
+}
+
+fn BackendWorker.keep_audio(mut w: BackendWorker, move output: AudioRenderer) needs { Host } {
+    if std.mem.replace(mut w.audio, .Some(move output)) is .Some(old) { AudioRenderer.release(move old) }
+}
+
+/// Closes the output device and tries for a new one from now on.
+fn BackendWorker.lose_audio(mut w: BackendWorker, reason: str) needs { Host } {
+    if w.recovery is .None { w.link.notify(.DeviceLost { subsystem: .Audio, message: reason.clone() }) }
+    w.link.audio.clear()
+    if w.audio.take() is .Some(output) { AudioRenderer.release(move output) }
+    let now = std.sys.Clock.now()
+    w.recovery = .Some(AudioRecovery { reason: reason.clone(), next_attempt: now, next_log: now + AUDIO_LOG_NS })
+}
+
+fn BackendWorker.retry_audio(mut w: BackendWorker) needs { Host } {
+    let .Some(recovery) = w.recovery.take() else { return }
+    let now = std.sys.Clock.now()
+    if now >= recovery.next_attempt {
+        match move try open_audio(w.link.settings().audio, w.link.is_paused()) {
+            .Ok(output) => {
+                w.keep_audio(move output)
+                w.link.notify(.DeviceRecovered { subsystem: .Audio })
+                return
+            }
+            .Err(e) => {
+                recovery.next_attempt = now + AUDIO_RETRY_NS
+                if now >= recovery.next_log {
+                    protocol.log.LogSink.stderr("WASAPI endpoint still unavailable after ${recovery.reason}: ${e.message}; video remains active")
+                    recovery.next_log = now + AUDIO_LOG_NS
+                }
+            }
+        }
+    }
+    w.recovery = .Some(move recovery)
+}
+
+fn open_audio(format: AudioFormat, paused: bool) -> AudioRenderer needs { Host } fails { win.WinError } {
+    let output = AudioRenderer.new(format)?
+    errdefer AudioRenderer.release(move output)
+    if paused { output.set_paused(true)? }
+    output
+}
