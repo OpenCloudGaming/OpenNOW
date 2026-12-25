@@ -10,6 +10,8 @@ keeps its Rust name, arguments and error cases.
 | Path | Holds |
 |---|---|
 | `error`, `format`, `queue`, `timing`, `owner`, `host` | Types and services every part shares |
+| `session`, `video_worker`, `video` | The session, its video thread, and which decoder it opens |
+| `presentation` | The window presenter; `capability` reports what works here |
 | `sys/` | C calls, C memory helpers, runtime library loading |
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
 | `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
@@ -38,4 +40,7 @@ keeps its Rust name, arguments and error cases.
   runtime as `Unavailable`.
 - `BoundedQueue` and `FrameOwner` handles are shared with `share()` and given up with `release()`,
   where Rust cloned and dropped an `Arc`.
+- The decoders sit in one linear enum, `VideoDecoder`, because Blood has no trait objects.
+- Rust caught a decoder panic and moved to the next decoder. Blood cannot catch a trap: the worker dies,
+  the process and the other thread live on, and the next `submit_video` fails the session.
 - `DmaBufFrame.retain_owner` and `VulkanVideoFrame.retain_owner` are the public `owner` field.

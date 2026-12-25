@@ -120,7 +120,7 @@ pub fn DecodeTimings.has_observable_state(t: DecodeTimings) -> bool
 
 pub linear struct LinuxSession
 pub fn LinuxSession.start(move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, move audio_muted: Option<Shared<std.sync.Atomic<bool>>>) -> LinuxSession needs { Host } fails { Error }
-pub fn LinuxSession.start_with_output_notifications(move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, move audio_muted: Option<Shared<std.sync.Atomic<bool>>>) -> (LinuxSession, std.sync.Receiver<()>) needs { Host } fails { Error }
+pub fn LinuxSession.start_with_output_notifications(move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, move audio_muted: Option<Shared<std.sync.Atomic<bool>>>) -> (LinuxSession, std.sync.Channel<()>) needs { Host } fails { Error }
 pub fn LinuxSession.decode_timings(s: LinuxSession) -> DecodeTimings needs { Host }
 pub fn LinuxSession.submit_video(s: LinuxSession, move frame: EncodedVideoFrame) -> PushOutcome needs { Host } fails { Error }
 pub fn LinuxSession.submit_audio(s: LinuxSession, move packet: AudioPacket) -> PushOutcome needs { Host } fails { Error }
@@ -197,3 +197,8 @@ Notes:
 - `LinuxSession` is used from the submit and publisher threads behind one mutex in `platform`, so it
   must be `Portable`. `stop` consumes it.
 - `Drop` for `LinuxSession` is `stop`; there is no separate `release`.
+- `start_with_output_notifications` returns the `Channel` itself, where Rust returned the receiver. In
+  Blood a `Receiver` stops working once its `Channel` is released, so the caller must own the channel.
+  Wait with `recv_timeout`, and `release` it after `stop`.
+- A trap in a decoder cannot be caught. `submit_video` notices the dead worker, reports
+  `worker thread panicked: video` and fails the session, where Rust moved to the next decoder.

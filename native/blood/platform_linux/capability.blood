@@ -1,0 +1,96 @@
+/// Which decoders, outputs and window systems work on this machine.
+namespace platform_linux
+
+@derive(Eq, Show)
+pub struct BackendCapability {
+    pub name: str
+    pub available: bool
+    pub detail: str
+    pub max_decode_dimensions: Option<(u32, u32)>
+}
+
+priv fn probed(move name: str, move result: Result<str, ProbeError>) -> BackendCapability {
+    match move result {
+        .Ok(detail) => BackendCapability { name, available: true, detail, max_decode_dimensions: .None },
+        .Err(e) => BackendCapability { name, available: false, detail: e.message, max_decode_dimensions: .None },
+    }
+}
+
+@derive(Eq, Show)
+pub struct PresentationCapability {
+    pub available: bool
+    pub api: str
+    pub window_systems: Vec<str>
+    pub detail: str
+}
+
+pub struct CapabilityReport {
+    pub architecture: str
+    pub video_decoders: Vec<BackendCapability>
+    pub presentation: PresentationCapability
+    pub audio_outputs: Vec<BackendCapability>
+}
+
+priv fn probe_v4l2() -> str needs { Host } fails { ProbeError } {
+    let devices: Vec<str> = [device.description() for device in probe_v4l2_devices()]
+    if devices.is_empty() { fail ProbeError { message: "no usable stateful H.264 M2M node under /dev/video*" } }
+    std.text.join(devices, ", ")
+}
+
+/// Request-API decode needs both a media device that takes 1080p and an FFmpeg that can drive it.
+priv fn probe_v4l2_request(move name: str, codec: VideoCodec) -> BackendCapability needs { Host } {
+    let device = match try probe_v4l2_request_device(codec, 1920, 1080) {
+        .Ok(device) => device,
+        .Err(e) => return probed(name, .Err(e)),
+    }
+    let decoder = match try FfmpegDecoder.probe(codec, .V4l2Request) {
+        .Ok(detail) => detail,
+        .Err(e) => return probed(name, .Err(e)),
+    }
+    BackendCapability { name, available: true, detail: "${device.detail}; $decoder", max_decode_dimensions: device.max_dimensions }
+}
+
+priv fn probe_software(codec: VideoCodec) -> str needs { Host } fails { ProbeError } {
+    if HARDWARE_ONLY { fail ProbeError { message: "hardware-only build forbids software video decoding" } }
+    FfmpegDecoder.probe(codec, .Software)?
+}
+
+priv fn probe_presentation() -> PresentationCapability needs { Host } {
+    match probe_vulkan() {
+        .Ok(found) => PresentationCapability { available: true, api: "vulkan", window_systems: found.0, detail: found.1 },
+        .Err(detail) => PresentationCapability { available: false, api: "vulkan", window_systems: [], detail },
+    }
+}
+
+pub fn probe_video_capabilities() -> (Vec<BackendCapability>, PresentationCapability) needs { Host } {
+    let decoders: Vec<BackendCapability> = [
+        probed("vaapi-h264", try probe_vaapi()),
+        probed("v4l2-h264", try probe_v4l2()),
+        probe_v4l2_request("v4l2-request-h264", .H264),
+        probe_v4l2_request("v4l2-request-h265", .H265),
+        probe_v4l2_request("v4l2-request-av1", .Av1),
+        probed("vulkan-video-h264", try FfmpegDecoder.probe(.H264, .Vulkan)),
+        probed("vulkan-video-h265", try FfmpegDecoder.probe(.H265, .Vulkan)),
+        probed("vulkan-video-av1", try FfmpegDecoder.probe(.Av1, .Vulkan)),
+        probed("cuda-h264", try FfmpegDecoder.probe(.H264, .Cuda)),
+        probed("cuda-h265", try FfmpegDecoder.probe(.H265, .Cuda)),
+        probed("cuda-av1", try FfmpegDecoder.probe(.Av1, .Cuda)),
+        probed("ffmpeg-software-h264", try probe_software(.H264)),
+        probed("ffmpeg-software-h265", try probe_software(.H265)),
+        probed("ffmpeg-software-av1", try probe_software(.Av1)),
+    ]
+    (decoders, probe_presentation())
+}
+
+pub fn probe_capabilities() -> CapabilityReport needs { Host } {
+    let (video_decoders, presentation) = probe_video_capabilities()
+    CapabilityReport {
+        architecture: match std.os.host_cpu() { .X86_64 => "x86_64", .Aarch64 => "aarch64" }
+        video_decoders
+        presentation
+        audio_outputs: [
+            probed("pipewire", try probe_audio_backend(.PipeWire)),
+            probed("alsa", try probe_audio_backend(.Alsa)),
+        ]
+    }
+}

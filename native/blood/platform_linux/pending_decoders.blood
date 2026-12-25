@@ -1,0 +1,31 @@
+/// Decoders still being ported. Opening one fails, so a session falls through to the next. Each part is
+/// deleted by the commit that adds the real decoder.
+namespace platform_linux
+
+priv fn not_ported(subsystem: Subsystem) -> Error { Error.unavailable(subsystem, "this decoder is not ported to Blood yet") }
+
+@derive(Copy, Eq, Show)
+pub enum FfmpegMode { Software, Vulkan, Cuda, Vaapi, V4l2Request }
+
+pub linear struct FfmpegDecoder { priv never: u64 }
+pub fn FfmpegDecoder.open(_codec: VideoCodec, _format: StreamFormat, _mode: FfmpegMode) -> FfmpegDecoder needs { Host } fails { Error } { fail not_ported(.Ffmpeg) }
+pub fn FfmpegDecoder.open_shared(_codec: VideoCodec, _format: StreamFormat, move device: SharedVulkanDevice) -> FfmpegDecoder needs { Host } fails { Error } {
+    device.release()
+    fail not_ported(.Ffmpeg)
+}
+pub fn FfmpegDecoder.probe(_codec: VideoCodec, _mode: FfmpegMode) -> str needs { Host } fails { ProbeError } { fail ProbeError { message: not_ported(.Ffmpeg).message() } }
+pub fn FfmpegDecoder.reset_in_place(mut _d: FfmpegDecoder) -> bool needs { Host } { false }
+
+pub linear struct VaApiDecoder { priv never: u64 }
+pub fn VaApiDecoder.open(_format: StreamFormat) -> VaApiDecoder needs { Host } fails { Error } { fail not_ported(.VaApi) }
+pub fn probe_vaapi() -> str needs { Host } fails { ProbeError } { fail ProbeError { message: not_ported(.VaApi).message() } }
+
+pub fn FfmpegDecoder.decode(mut _d: FfmpegDecoder, _frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } { fail not_ported(.Ffmpeg) }
+pub fn FfmpegDecoder.flush(mut _d: FfmpegDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } { fail not_ported(.Ffmpeg) }
+pub fn FfmpegDecoder.take_format_change(mut _d: FfmpegDecoder) -> Option<StreamFormat> needs { Host } { .None }
+pub fn FfmpegDecoder.release(move d: FfmpegDecoder) needs { Host } { let FfmpegDecoder { .. } = move d }
+
+pub fn VaApiDecoder.decode(mut _d: VaApiDecoder, _frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } { fail not_ported(.VaApi) }
+pub fn VaApiDecoder.flush(mut _d: VaApiDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } { fail not_ported(.VaApi) }
+pub fn VaApiDecoder.take_format_change(mut _d: VaApiDecoder) -> Option<StreamFormat> needs { Host } { .None }
+pub fn VaApiDecoder.release(move d: VaApiDecoder) needs { Host } { let VaApiDecoder { .. } = move d }

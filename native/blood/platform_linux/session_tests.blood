@@ -1,0 +1,261 @@
+namespace platform_linux
+
+priv fn format_2x2() -> StreamFormat fails { Error } { StreamFormat.video_default(2, 2)? }
+
+priv fn unit(timestamp_us: u64, keyframe: bool) -> EncodedVideoFrame {
+    EncodedVideoFrame { data: [timestamp_us.to_u8() + 1], timestamp_us, keyframe }
+}
+
+test "hardware-only policy controls every software fallback order" {
+    provide { std.Unsafe } { provide { Host } {
+        for preference in [DecoderPreference.Automatic, .VaApiThenV4l2, .V4l2ThenVaApi, .SoftwareOnly] {
+            assert decoder_order(preference).contains(.Ffmpeg) != HARDWARE_ONLY
+        }
+        let config = SessionConfig.new(StreamFormat.video_default(64, 64)?)
+        config.decoder_preference = .SoftwareOnly
+        assert (try config.validate()) is .Err(_) == HARDWARE_ONLY
+    } }
+}
+
+test "MediaCodec needs explicit selection and idle polling" {
+    provide { std.Unsafe } { provide { Host } {
+        assert decoder_order(.MediaCodecOnly) == [DecoderBackend.MediaCodec]
+        for preference in [DecoderPreference.Automatic, .HardwareOnly] {
+            assert !decoder_order(preference).contains(.MediaCodec)
+        }
+        assert decoder_needs_poll(.MediaCodec, .H264)
+        validate_decoder_presentation(.MediaCodec)?
+        let format = format_2x2()?
+        let config = SessionConfig.new(format)
+        config.decoder_preference = .MediaCodecOnly
+        let last = next_opened(config, format, .MediaCodec)
+        assert last == "Session is unavailable: no fallback decoder opened: "
+    } }
+}
+
+/// Which decoder `open_preferred_decoder` opens without a shared device, or why none did.
+priv fn first_opened(config: SessionConfig, format: StreamFormat) -> str needs { Host } {
+    let device: Option<SharedVulkanDevice> = .None
+    let opened = try open_preferred_decoder(config, device, format)
+    if move device is .Some(d) { d.release() }
+    open_error(move opened)
+}
+
+/// The same for `open_fallback_decoder`.
+priv fn next_opened(config: SessionConfig, format: StreamFormat, current: DecoderBackend) -> str needs { Host } {
+    let device: Option<SharedVulkanDevice> = .None
+    let opened = try open_fallback_decoder(config, device, format, current)
+    if move device is .Some(d) { d.release() }
+    open_error(move opened)
+}
+
+priv fn open_error(move opened: Result<(DecoderBackend, VideoDecoder), Error>) -> str needs { Host } {
+    match move opened {
+        .Ok(pair) => {
+            let (backend, decoder) = move pair
+            decoder.release()
+            "$backend"
+        },
+        .Err(e) => e.message(),
+    }
+}
+
+test "reference loss recovery is bounded until decoded output" {
+    let recovery = ReferenceRecovery {}
+    for _ in 0..3 { assert recovery.try_recover() }
+    assert !recovery.try_recover()
+    recovery.decoded_output()
+    assert recovery.try_recover()
+}
+
+priv fn test_link() -> VideoLink {
+    VideoLink {
+        state: Shared.new_mutex(LifecycleState.Starting)
+        commands: BoundedQueue.new<VideoCommand>(2)
+        decoded: BoundedQueue.new<DecodedVideoFrame>(2)
+        events: BoundedQueue.new<BackendEvent>(8)
+        timings: DecodeTimingProbe.new()
+    }
+}
+
+/// What finishing a drain leaves behind: the queued picture's timestamp, or 0, and the event count.
+priv fn drained(move result: Result<Vec<DecodedVideoFrame>, Error>, phase: str) -> (u64, u64) needs { Host } {
+    let link = test_link()
+    finish_decoder_drain(move result, link, phase)
+    let timestamp = match link.decoded.try_pop() {
+        .Some(frame) => {
+            let at = frame.timestamp_us
+            frame.release()
+            at
+        },
+        .None => 0,
+    }
+    let events = link.events.len()
+    link.release()
+    (timestamp, events)
+}
+
+test "incomplete transition drains do not emit fatal events" {
+    provide { std.Unsafe } { provide { Host } {
+        for phase in ["reconfigure", "shutdown"] {
+            assert drained(.Err(Error.backend(.V4l2, "decoder drain timed out")), phase) == (0, 0)
+            let format = format_2x2()?
+            let frames = Vec.new_linear<DecodedVideoFrame>()
+            frames.push_linear(DecodedVideoFrame { format, planes: [], dmabuf: .None, vulkan: .None, timestamp_us: 1234 })
+            assert drained(.Ok(move frames), phase) == (1234, 0)
+        }
+    } }
+}
+
+test "an embedded Vulkan rejection keeps the configured fallback policy" {
+    provide { std.Unsafe } { provide { Host } {
+        let format = format_2x2()?
+        let config = SessionConfig.new(format)
+        assert !config.embedded_presentation
+        config.embedded_presentation = true
+        config.decoder_preference = .VulkanOnly
+        let refused = first_opened(config, format)
+        assert refused.contains("independent device")
+        let last = next_opened(config, format, .Vulkan)
+        assert last == "Session is unavailable: no fallback decoder opened: "
+        for backend in [DecoderBackend.Cuda, .VaApi, .Ffmpeg] { validate_decoder_presentation(backend)? }
+        assert !decoder_order(.HardwareOnly).contains(.Ffmpeg)
+    } }
+}
+
+test "the lifecycle allows reconfiguring and an orderly stop, and no restart" {
+    assert LifecycleState.Starting.can_transition_to(.Running)
+    assert LifecycleState.Running.can_transition_to(.Reconfiguring)
+    assert LifecycleState.Reconfiguring.can_transition_to(.Running)
+    assert LifecycleState.Running.can_transition_to(.Stopping)
+    assert LifecycleState.Stopping.can_transition_to(.Stopped)
+    assert !LifecycleState.Stopped.can_transition_to(.Running)
+    assert !LifecycleState.Failed.can_transition_to(.Running)
+    assert !LifecycleState.Running.can_transition_to(.Starting)
+    // A worker can fail while the session stops.
+    assert LifecycleState.Stopping.can_transition_to(.Failed)
+    assert LifecycleState.Failed.can_transition_to(.Stopping)
+}
+
+test "video readiness is published only after running" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(LifecycleState.Starting)
+        let events = BoundedQueue.new<BackendEvent>(8)
+        let started = std.sync.Channel.new<Option<Error>>(1)
+        let (selected, silent) = state.with_mutex { mut held =>
+            // The worker cannot pass `Running` while this holds the state.
+            let selected = held == .Starting
+            (selected, started.try_recv() is .Err(.Empty))
+        }
+        let sink = started.sink()
+        publish_video_readiness(state, events, .Ffmpeg, sink)
+        sink.release()
+        let first = events.try_pop()
+        let second = events.try_pop()
+        let running = state.with_mutex { mut s => s == .Running }
+        let told = started.try_recv() is .Ok(.None)
+        started.release()
+        events.release() { move _ => () }
+        state.release_mutex()
+        assert selected && silent && running && told
+        assert first == .Some(.DecoderSelected { backend: .Ffmpeg })
+        assert second == .Some(.StateChanged { state: .Running })
+    } }
+}
+
+/// The parts of a session that queueing a frame touches.
+priv linear struct Submitter {
+    commands: BoundedQueue<VideoCommand>
+    events: BoundedQueue<BackendEvent>
+    generation: std.sync.Atomic<u64>
+    needs_keyframe: std.sync.Atomic<bool>
+}
+
+priv fn Submitter.new(depth: u64) -> Submitter {
+    Submitter {
+        commands: BoundedQueue.new<VideoCommand>(depth), events: BoundedQueue.new<BackendEvent>(8)
+        generation: std.sync.Atomic.new(0), needs_keyframe: std.sync.Atomic.new(false)
+    }
+}
+
+priv fn Submitter.submit(s: Submitter, timestamp_us: u64, keyframe: bool) -> PushOutcome fails { Error } {
+    queue_video_command(s.commands, s.events, s.generation, s.needs_keyframe, unit(timestamp_us, keyframe))?
+}
+
+/// The next queued frame's (timestamp, generation, reset).
+priv fn Submitter.next(s: Submitter) -> Option<(u64, u64, bool)> {
+    match s.commands.try_pop() {
+        .Some(.Decode { frame, generation, reset }) => .Some((frame.timestamp_us, generation, reset)),
+        _ => .None,
+    }
+}
+
+priv fn Submitter.release(move s: Submitter) {
+    let Submitter { commands, events, generation, needs_keyframe } = move s
+    commands.release() { move _ => () }
+    events.release() { move _ => () }
+    let _ = std.sync.Atomic.into_inner(move generation)
+    let _ = std.sync.Atomic.into_inner(move needs_keyframe)
+}
+
+test "a keyframe at the overflow boundary reports itself queued" {
+    let s = Submitter.new(1)
+    defer s.release()
+    assert s.submit(0, false)? == .Queued
+    assert s.submit(1, true)? == .Queued
+    assert !s.needs_keyframe.load(.Acquire)
+}
+
+test "overflow keeps the recovery keyframe and rejects inter-frames until it arrives" {
+    let s = Submitter.new(2)
+    defer s.release()
+    assert s.submit(0, false)? == .Queued
+    assert s.submit(1, false)? == .Queued
+    assert s.submit(2, false)? == .DroppedOldest
+    assert s.needs_keyframe.load(.Acquire)
+    assert s.events.try_pop() == .Some(.QueueOverflow { media: "video", count: 1 })
+    assert s.events.try_pop() == .Some(.NeedKeyframe)
+
+    // This inter-frame is dropped instead of pushing out queued recovery work.
+    assert s.submit(3, false)? == .DroppedOldest
+    assert s.commands.len() == 2
+
+    // The keyframe replaces stale decode work, and the inter-frame after it shares its generation.
+    assert s.submit(4, true)? == .Queued
+    assert !s.needs_keyframe.load(.Acquire)
+    assert s.submit(5, false)? == .Queued
+    assert s.next() == .Some((4, 1, true))
+    assert s.next() == .Some((5, 1, false))
+}
+
+test "recovery keeps a queued reconfigure" {
+    let s = Submitter.new(1)
+    defer s.release()
+    let _ = s.commands.push(.Reconfigure { format: format_2x2()?, generation: 7 }) { move _ => () }
+    assert s.submit(0, true)? == .DroppedOldest
+    assert s.needs_keyframe.load(.Acquire)
+    assert s.commands.try_pop() is .Some(.Reconfigure { generation: 7, .. })
+    s.commands.close() { move _ => () }
+    assert (try s.submit(1, true)) is .Err(.QueueClosed)
+}
+
+priv fn queued_decode(generation: u64, keyframe: bool) -> VideoCommand {
+    .Decode { frame: unit(42, keyframe), generation, reset: keyframe }
+}
+
+test "dropping a stale backlog keeps a newer generation's recovery" {
+    let commands = BoundedQueue.new<VideoCommand>(8)
+    defer commands.release() { move _ => () }
+    for command in [queued_decode(1, false), queued_decode(1, false), queued_decode(2, true), queued_decode(2, false)] {
+        assert commands.push(command.clone(), { move _ => () }) == .Added
+    }
+    let backlog = drop_stale_backlog(commands, 1)
+    assert backlog.dropped == 2 && backlog.recovery_queued
+    assert commands.len() == 2
+    assert commands.try_pop() is .Some(.Decode { generation: 2, reset: true, .. })
+
+    commands.clear() { move _ => () }
+    assert commands.push(queued_decode(1, false), { move _ => () }) == .Added
+    let lone = drop_stale_backlog(commands, 1)
+    assert lone.dropped == 1 && !lone.recovery_queued
+}

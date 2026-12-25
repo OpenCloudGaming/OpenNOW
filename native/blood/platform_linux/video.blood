@@ -1,0 +1,191 @@
+/// The decoders a session can use, and the order it tries them in.
+namespace platform_linux
+
+pub linear enum VideoDecoder {
+    MediaCodec(MediaCodecDecoder)
+    Ffmpeg(FfmpegDecoder)
+    VaApi(VaApiDecoder)
+    V4l2(V4l2Decoder)
+}
+
+priv fn no_frames() -> Result<Vec<DecodedVideoFrame>, Error> { .Ok(Vec.new_linear<DecodedVideoFrame>()) }
+
+/// Feeds one access unit, or with `.None` collects output that arrived without one. Blood cannot change
+/// a value inside an enum, so this takes the decoder and gives it back.
+fn VideoDecoder.decode(move d: VideoDecoder, frame: Option<EncodedVideoFrame>) -> (VideoDecoder, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+    match move d {
+        .MediaCodec(x) => {
+            let result = match frame { .Some(unit) => try x.decode(unit), .None => try x.poll() }
+            (.MediaCodec(move x), move result)
+        },
+        .V4l2(x) => {
+            let result = match frame { .Some(unit) => try x.decode(unit), .None => try x.poll() }
+            (.V4l2(move x), move result)
+        },
+        .Ffmpeg(x) => {
+            let result = match frame { .Some(unit) => try x.decode(unit), .None => no_frames() }
+            (.Ffmpeg(move x), move result)
+        },
+        .VaApi(x) => {
+            let result = match frame { .Some(unit) => try x.decode(unit), .None => no_frames() }
+            (.VaApi(move x), move result)
+        },
+    }
+}
+
+fn VideoDecoder.flush(move d: VideoDecoder) -> (VideoDecoder, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+    match move d {
+        .MediaCodec(x) => { let result = try x.flush(); (.MediaCodec(move x), move result) },
+        .V4l2(x) => { let result = try x.flush(); (.V4l2(move x), move result) },
+        .Ffmpeg(x) => { let result = try x.flush(); (.Ffmpeg(move x), move result) },
+        .VaApi(x) => { let result = try x.flush(); (.VaApi(move x), move result) },
+    }
+}
+
+/// Drops the decoder's state so the next keyframe starts clean. False when only a reopen will do.
+fn VideoDecoder.reset_in_place(move d: VideoDecoder) -> (VideoDecoder, bool) needs { Host } {
+    match move d {
+        .Ffmpeg(x) => { let reset = x.reset_in_place(); (.Ffmpeg(move x), reset) },
+        other => (move other, false),
+    }
+}
+
+fn VideoDecoder.take_format_change(move d: VideoDecoder) -> (VideoDecoder, Option<StreamFormat>) needs { Host } {
+    match move d {
+        .MediaCodec(x) => { let format = x.take_format_change(); (.MediaCodec(move x), format) },
+        .V4l2(x) => { let format = x.take_format_change(); (.V4l2(move x), format) },
+        .Ffmpeg(x) => { let format = x.take_format_change(); (.Ffmpeg(move x), format) },
+        .VaApi(x) => { let format = x.take_format_change(); (.VaApi(move x), format) },
+    }
+}
+
+/// Closes and frees the decoder. Only MediaCodec has a peer that can refuse.
+fn VideoDecoder.close(move d: VideoDecoder) needs { Host } fails { Error } {
+    match move d {
+        .MediaCodec(x) => {
+            let closed = try x.close()
+            x.release()
+            closed?
+        },
+        .Ffmpeg(x) => x.release(),
+        .VaApi(x) => x.release(),
+        .V4l2(x) => x.release(),
+    }
+}
+
+fn VideoDecoder.release(move d: VideoDecoder) needs { Host } {
+    match move d {
+        .MediaCodec(x) => x.release(),
+        .Ffmpeg(x) => x.release(),
+        .VaApi(x) => x.release(),
+        .V4l2(x) => x.release(),
+    }
+}
+
+/// Whether output can arrive without new input, so an idle worker must ask for it.
+fn decoder_needs_poll(backend: DecoderBackend, codec: VideoCodec) -> bool {
+    backend == .MediaCodec || (backend == .V4l2 && codec == .H264)
+}
+
+fn decoder_order(preference: DecoderPreference) -> Vec<DecoderBackend> {
+    let order: Vec<DecoderBackend> = match preference {
+        .MediaCodecOnly => [.MediaCodec],
+        .Automatic => [.Vulkan, .Cuda, .VaApi, .V4l2, .Ffmpeg],
+        .HardwareOnly => [.Vulkan, .Cuda, .VaApi, .V4l2],
+        .VulkanOnly => [.Vulkan],
+        .CudaOnly => [.Cuda],
+        .VaApiThenV4l2 => [.VaApi, .V4l2, .Ffmpeg],
+        .V4l2ThenVaApi => [.V4l2, .VaApi, .Ffmpeg],
+        .VaApiOnly => [.VaApi],
+        .V4l2Only => [.V4l2],
+        .SoftwareOnly => [.Ffmpeg],
+    }
+    if !HARDWARE_ONLY { return order }
+    [backend for backend in order if backend != .Ffmpeg]
+}
+
+/// The first decoder in the configured order that opens.
+fn open_preferred_decoder(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat) -> (DecoderBackend, VideoDecoder) needs { Host } fails { Error } {
+    match open_first(config, vulkan_device, format, decoder_order(config.decoder_preference)) {
+        .Ok(opened) => opened,
+        .Err(failures) => fail Error.unavailable(.Session, "no requested ${config.codec.label()} decoder opened: $failures"),
+    }
+}
+
+/// The first decoder after `current` in the configured order that opens.
+fn open_fallback_decoder(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, current: DecoderBackend) -> (DecoderBackend, VideoDecoder) needs { Host } fails { Error } {
+    let order = decoder_order(config.decoder_preference)
+    for i in 0..order.len() {
+        if order[i] != current { continue }
+        match open_first(config, vulkan_device, format, order[(i + 1)..order.len()]) {
+            .Ok(opened) => return opened,
+            .Err(failures) => fail Error.unavailable(.Session, "no fallback decoder opened: $failures"),
+        }
+    }
+    fail Error.unavailable(.Session, "active decoder is outside the configured fallback order")
+}
+
+/// Every failure, joined, when none of `backends` opens.
+priv fn open_first(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backends: [DecoderBackend]) -> Result<(DecoderBackend, VideoDecoder), str> needs { Host } {
+    let failures: Vec<str> = []
+    for backend in backends {
+        match try open_decoder(config, vulkan_device, format, backend) {
+            .Ok(decoder) => return .Ok((backend, move decoder)),
+            .Err(e) => failures.push(e.message()),
+        }
+    }
+    .Err(std.text.join(failures, "; "))
+}
+
+fn open_decoder(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backend: DecoderBackend) -> VideoDecoder needs { Host } fails { Error } {
+    if HARDWARE_ONLY && backend == .Ffmpeg {
+        fail Error.unavailable(.Ffmpeg, "hardware-only build forbids software video decoding")
+    }
+    if config.embedded_presentation && vulkan_device is .None { validate_decoder_presentation(backend)? }
+    match backend {
+        .MediaCodec => .MediaCodec(MediaCodecDecoder.open(config.codec, format, config.mediacodec_socket)?),
+        .Vulkan => {
+            if !config.embedded_presentation { return .Ffmpeg(FfmpegDecoder.open(config.codec, format, .Vulkan)?) }
+            match vulkan_device {
+                .Some(device) => .Ffmpeg(FfmpegDecoder.open_shared(config.codec, format, device.share())?),
+                .None => fail Error.unavailable(.Vulkan, "embedded Vulkan requires the shared device"),
+            }
+        },
+        .Cuda => .Ffmpeg(FfmpegDecoder.open(config.codec, format, .Cuda)?),
+        .Ffmpeg => .Ffmpeg(FfmpegDecoder.open(config.codec, format, .Software)?),
+        .V4l2 => open_v4l2_decoder(config, format)?,
+        .VaApi => {
+            // The native VA-API decoder is 8-bit SDR H.264 only.
+            if config.codec != .H264 || format.pixel_format == .P010 || format.color_transfer != .Sdr {
+                .Ffmpeg(FfmpegDecoder.open(config.codec, format, .Vaapi)?)
+            } else {
+                .VaApi(VaApiDecoder.open(format)?)
+            }
+        },
+    }
+}
+
+/// The stateful H.264 decoder, then request-API decode through FFmpeg.
+priv fn open_v4l2_decoder(config: SessionConfig, format: StreamFormat) -> VideoDecoder needs { Host } fails { Error } {
+    if config.codec != .H264 { return open_v4l2_request_decoder(config, format)? }
+    let stateful = match try V4l2Decoder.open(format, config.v4l2_device) {
+        .Ok(decoder) => return .V4l2(move decoder),
+        .Err(e) => e,
+    }
+    if config.v4l2_device is .Some(_) { fail stateful }
+    match try open_v4l2_request_decoder(config, format) {
+        .Ok(decoder) => decoder,
+        .Err(request) => fail Error.unavailable(.V4l2, "stateful: ${stateful.message()}; request: ${request.message()}"),
+    }
+}
+
+priv fn open_v4l2_request_decoder(config: SessionConfig, format: StreamFormat) -> VideoDecoder needs { Host } fails { Error } {
+    if !config.embedded_presentation || config.v4l2_device is .Some(_) {
+        fail Error.unavailable(.V4l2, "V4L2 request decode requires embedded Vulkan presentation and automatic media-device selection")
+    }
+    .Ffmpeg(FfmpegDecoder.open(config.codec, format, .V4l2Request)?)
+}
+
+fn validate_decoder_presentation(backend: DecoderBackend) fails { Error } {
+    if backend.embedded_presentation_error() is .Some(reason) { fail Error.unavailable(.Vulkan, reason.clone()) }
+}
