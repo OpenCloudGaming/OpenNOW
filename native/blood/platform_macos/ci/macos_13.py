@@ -71,7 +71,7 @@ def start(work):
                  "-device", f"isa-applesmc,osk={key}", "-smbios", "type=2", "-device", "ich9-ahci,id=sata",
                  "-drive", "if=pflash,format=raw,readonly=on,file=OVMF_CODE_4M.fd", "-drive", "if=pflash,format=raw,file=OVMF_VARS-1920x1080.fd",
                  "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0", "-device", "vmware-svga", "-display", "none",
-                 "-no-reboot", "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait"]
+                 "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait"]
     for slot, (name, form, file, snapshot) in enumerate(disks, 2):
         arguments += ["-drive", f"id={name},if=none,format={form},snapshot={snapshot},file={file}", "-device", f"ide-hd,bus=sata.{slot},drive={name}"]
     return subprocess.Popen(["qemu-system-x86_64", *arguments], cwd=vm)
@@ -91,7 +91,7 @@ class Screen:
         time.sleep(1.5)
         header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data := file.read_bytes())
         self.width, self.pixels = int(header.group(1)), data[header.end():]
-        subprocess.run(["sips", "-s", "format", "png", file, "--out", file.with_suffix(".png")], stdout=subprocess.DEVNULL)
+        self.save = lambda name: subprocess.run(["sips", "-s", "format", "png", file, "--out", work / "screens" / f"{name}.png"], stdout=subprocess.DEVNULL)
 
     def is_gray(self, level, *points):
         """Whether these places of the 1280 by 800 screen have this shade of gray."""
@@ -100,11 +100,16 @@ class Screen:
 
 def drive(machine, work):
     """Presses the keys that lead from the boot menu to a Terminal running run.sh, until the machine powers off."""
+    (work / "screens").mkdir()
     begin = time.time()
+    before = b""
     while time.time() - begin < 30 * 60:
         time.sleep(5)
         try:
             screen = Screen(work)
+            if screen.pixels != before:
+                before = screen.pixels
+                screen.save(f"{time.time() - begin:04.0f}")
             if screen.is_gray(128, (500, 325)):  # The boot menu, with the loader's own disk selected.
                 tell("sendkey 2")
             elif screen.is_gray(128, (652, 325)):  # The boot menu, with macOS selected.
@@ -129,6 +134,8 @@ def compare(work):
     mount = work / "mounted"
     mount.mkdir()
     run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage", "-mountpoint", mount, work / "test.cdr")
+    if not (mount / "got").exists():
+        sys.exit(f"macOS 13 never ran run.sh; {work}/screens shows what it did")
     shutil.copytree(mount / "got", work / "got")
     print((work / "got/log").read_text())
     same = True
@@ -152,7 +159,7 @@ def main():
         make_disk(programs, packages, work, port)
         machine = start(work)
         if not drive(machine, work):
-            sys.exit(f"macOS 13 did not finish; {work}/screen.png shows where it was")
+            sys.exit(f"macOS 13 did not finish; {work}/screens shows where it was")
     finally:
         http.kill()
     sys.exit(not compare(work))

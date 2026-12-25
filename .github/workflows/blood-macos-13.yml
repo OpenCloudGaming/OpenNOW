@@ -122,7 +122,7 @@ jobs:
           name: macos-13-machine
           path: |
             ${{ runner.temp }}/work/got
-            ${{ runner.temp }}/work/screen.png
+            ${{ runner.temp }}/work/screens
 
   intel-blood:
     name: Blood compiler for Intel
