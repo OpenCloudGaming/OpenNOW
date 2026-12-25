@@ -69,6 +69,9 @@ def compare(programs, directory, arguments, environment):
         shutil.copytree(kept, directory, symlinks=True)
         run = subprocess.run([program, *arguments], cwd=directory, env={**os.environ, **environment}, capture_output=True, timeout=120)
         errors = re.sub(rb": [^:]*\(os error \d+\)", b": system error", run.stderr) if os.name == "nt" else run.stderr
+        if sys.platform == "darwin":
+            # core_app.files.remove_file words its refusal of a directory as Linux does.
+            errors = errors.replace(b"Operation not permitted (os error 1)", b"Is a directory (os error 21)")
         answers.append((run.returncode, run.stdout, errors, tree(directory)))
     return answers
 
@@ -314,6 +317,8 @@ def real_licenses(programs):
     rust, blood = compare(programs, directory, [base, "report.txt", *manifests], {})
     size = len(rust[3]["report.txt"][1]) if "report.txt" in rust[3] else 0
     print(f"license-report: real dependency graphs, {size} bytes, {'same' if rust == blood else 'DIFFERENT'}, exit code {rust[0]} {rust[2][:300]!r}")
+    if rust != blood:
+        print(f"  blood: exit code {blood[0]} {blood[2][:300]!r}")
     return rust != blood or not size
 
 

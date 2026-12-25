@@ -399,7 +399,7 @@ fn file_evidence(path: str) -> core_app.json.Value needs { std.sys.Fs, base.cryp
 
 priv fn write_new_json(path: str, value: core_app.json.Value) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
     if core_app.files.exists(path) { fail core_app.Failure.new("Output already exists; choose a new path: $path") }
-    let .Some(parent) = core_app.files.parent(path) else { fail core_app.Failure.new("Output has no parent directory") }
+    let .Some(parent) = core_app.update_apply.directory_of(path) else { fail core_app.Failure.new("Output has no parent directory") }
     std.sys.Fs.make_dir_all(parent) catch { e => fail core_app.Failure.new("Could not create output directory: ${core_app.io_text(e)}") }
     let name = core_app.update_apply.file_name(path) ?? "acceptance"
     let temporary = core_app.update_apply.join(parent, ".$name.${std.sys.Process.pid()}.${std.sys.Clock.now()}.tmp")

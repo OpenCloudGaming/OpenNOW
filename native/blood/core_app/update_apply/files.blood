@@ -1,11 +1,13 @@
 namespace core_app.update_apply
 
-/// What `path` names once links are followed. Unlike `Fs.resolve` it must exist.
+/// What `path` names once links are followed. Unlike `Fs.resolve` it must exist, and Windows paths keep the
+/// `\\?\` that Rust writes into plans and acknowledgements, where it compares them with its own.
 priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
-    try {
+    let real = try {
         let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
         std.sys.Fs.resolve(path)?
     } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if std.os.windows() { verbatim(real) } else { real }
 }
 
 priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {

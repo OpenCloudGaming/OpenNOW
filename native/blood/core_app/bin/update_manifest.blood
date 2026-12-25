@@ -35,7 +35,7 @@ fn write_signed_manifest() -> str needs { std.sys.Env, std.sys.Fs, base.crypto.N
     let output = if arguments.len() == 3 {
         arguments[2].clone()
     } else {
-        core_app.files.join(core_app.files.parent(asset) ?? "", "$name.manifest.json")
+        core_app.update_apply.join(core_app.update_apply.directory_of(asset) ?? "", "$name.manifest.json")
     }
     let seed = signing_seed(variable(PRIVATE_KEY)?)?
     let key = verifying_key(variable(PUBLIC_KEY)?)?

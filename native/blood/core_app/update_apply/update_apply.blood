@@ -1,6 +1,5 @@
 namespace core_app.update_apply
 
-const FREEBSD_MESSAGE: str = "OpenNOW is managed by the FreeBSD package system. Update it with `pkg upgrade` or by rebuilding the port, then restart OpenNOW."
 const FLATPAK_MESSAGE: str = "OpenNOW is managed by Flatpak. Update it through your software manager or run `flatpak update io.github.opencloudgaming.OpenNOW` on the host, then restart OpenNOW."
 
 /// Why something else updates this installation, or `None` when OpenNOW updates itself.

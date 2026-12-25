@@ -136,3 +136,24 @@ test "windows refuses to replace a busy file without losing the original" {
         assert !core_app.files.exists(join(root, "previous"))
     }
 }
+
+@target(os: "windows")
+test "windows canonical paths have Rust's form and still open after a join" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        put(join(directory.path(), "bin/OpenNOW.exe"), "program")?
+        let root = canonical(directory.path())?
+        assert root.starts_with("\\\\?\\")
+        let program = join(root, "bin/OpenNOW.exe")
+        assert program.ends_with("\\bin\\OpenNOW.exe")
+        assert canonical_file(program)? == program
+        assert text_at(program) == "program"
+    }
+}
+
+test "windows network shares keep their server in the long form" {
+    assert verbatim("C:\\OpenNOW") == "\\\\?\\C:\\OpenNOW"
+    assert verbatim("\\\\server\\share\\OpenNOW") == "\\\\?\\UNC\\server\\share\\OpenNOW"
+    assert verbatim("\\\\?\\C:\\OpenNOW") == "\\\\?\\C:\\OpenNOW"
+}

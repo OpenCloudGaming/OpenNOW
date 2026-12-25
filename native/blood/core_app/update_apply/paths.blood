@@ -76,6 +76,26 @@ fn with_extension(path: str, new: str) -> str {
     "$stem.$new"
 }
 
-fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+/// `Path::join`. After `\\?\` Windows splits a path at `\` alone, so there Rust rewrites the child's `/`.
+fn join(base: str, child: str) -> str {
+    if std.os.windows() && std.path.win_is_verbatim_path(base) {
+        return std.path.join_in(.Windows, base, child.replace("/", "\\"))
+    }
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// `Path::parent`: an empty path for a bare name, and `None` for a root or an empty path.
+fn directory_of(path: str) -> Option<str> {
+    match try std.path.parent_in(std.path.host_flavor(), path) {
+        .Ok(directory) => .Some(directory)
+        .Err(_) => if path.is_empty() || is_separator(path.byte(path.len() - 1), std.os.windows()) { .None } else { .Some("") }
+    }
+}
+
+/// An absolute Windows path in the `\\?\` form of Rust's `fs::canonicalize`.
+priv fn verbatim(path: str) -> str {
+    if std.path.win_is_verbatim_path(path) { return path.clone() }
+    if path.starts_with("\\\\") { "\\\\?\\UNC${path[1..]}" } else { "\\\\?\\$path" }
+}
 
 fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }

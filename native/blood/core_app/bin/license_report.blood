@@ -72,7 +72,7 @@ fn packages_in(metadata: core_app.json.Value) -> Vec<Package> fails { core_app.F
         let .Some(manifest) = value.index("manifest_path").as_str() else {
             fail core_app.Failure.new("package $name has no manifest path")
         }
-        let .Some(directory) = core_app.files.parent(manifest) else {
+        let .Some(directory) = core_app.update_apply.directory_of(manifest) else {
             fail core_app.Failure.new("package $name has an invalid manifest path")
         }
         let source = value.index("source").str_or("resolved local source")
@@ -178,7 +178,7 @@ priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { core_app.Failur
 }
 
 priv fn publish(output: str, report: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
-    let .Some(parent) = core_app.files.parent(output) else { fail core_app.Failure.new("output path has no parent directory") }
+    let .Some(parent) = core_app.update_apply.directory_of(output) else { fail core_app.Failure.new("output path has no parent directory") }
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { e => fail core_app.Failure.new("could not create $parent: ${core_app.io_text(e)}") }
     }
