@@ -1,0 +1,105 @@
+/// Game language and keyboard layout identifiers, and the query parameters a session request sends.
+namespace core_app.language
+
+priv struct Keyboard {
+    id: str
+    label: str
+    aliases: Vec<str>
+}
+
+priv fn keyboard(id: str, label: str, aliases: [str]) -> Keyboard {
+    Keyboard { id: id.clone(), label: label.clone(), aliases: aliases.to_vec() }
+}
+
+priv fn keyboards() -> Vec<Keyboard> {
+    [
+        keyboard("en-US", "English (US)", [])
+        keyboard("en-GB", "English (UK)", [])
+        keyboard("tr-TR", "Turkish Q", [])
+        keyboard("de-DE", "German", [])
+        keyboard("fr-FR", "French", [])
+        keyboard("es-ES_tradnl", "Spanish (traditional)", ["es-ES"])
+        keyboard("es-MX", "Spanish (Latin America)", [])
+        keyboard("it-IT", "Italian", [])
+        keyboard("pt-PT", "Portuguese (Portugal)", [])
+        keyboard("pt-BR", "Portuguese (Brazil)", [])
+        keyboard("pl-PL", "Polish", [])
+        keyboard("da-DK", "Danish", [])
+        keyboard("nb-NO", "Norwegian", [])
+        keyboard("sv-SE", "Swedish", [])
+        keyboard("fi-FI", "Finnish", [])
+        keyboard("ru-RU", "Russian", [])
+        keyboard("uk-UA", "Ukrainian", [])
+        keyboard("ja-106", "Japanese 106", ["ja-JP", "Japanese106"])
+        keyboard("ko-KR", "Korean", [])
+        keyboard("zh-CN", "Chinese (Simplified)", [])
+        keyboard("zh-TW", "Chinese (Traditional)", [])
+    ]
+}
+
+pub fn valid_game_language(value: str) -> bool {
+    if value.len() > 64 || value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("system") {
+        return false
+    }
+    let bytes: [u8] = value
+    let start: u64 = 0
+    let first = true
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && bytes[i] != '-' && bytes[i] != '_' { continue }
+        let part = bytes[start..i]
+        if part.len() > 8 || part.len() < (if first { 2u64 } else { 1u64 }) { return false }
+        for c in part {
+            let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if !letter && (first || c < '0' || c > '9') { return false }
+        }
+        first = false
+        start = i + 1
+    }
+    true
+}
+
+priv fn keyboard_wire_id(value: str) -> Option<str> {
+    for k in keyboards() {
+        if k.id == value || k.aliases.contains(value) { return .Some(k.id.clone()) }
+    }
+    .None
+}
+
+pub fn validate_setting(key: str, value: core_app.json.Value) -> () fails { core_app.Failure } {
+    let valid = match value.as_str() {
+        .Some(text) => {
+            if key == "gameLanguage" { valid_game_language(text) }
+            else if key == "keyboardLayout" { keyboard_wire_id(text).is_some() }
+            else { true }
+        }
+        .None => false
+    }
+    if !valid { fail core_app.Failure.new("Invalid $key identifier") }
+}
+
+pub fn keyboard_choices() -> core_app.json.Value {
+    let out: Vec<core_app.json.Value> = []
+    for k in keyboards() {
+        out.push(core_app.json.Object.new()
+            .with("value", core_app.json.string(k.id))
+            .with("label", core_app.json.string(k.label))
+            .with("aliases", core_app.json.strings(k.aliases))
+            .into_value())
+    }
+    core_app.json.array(move out)
+}
+
+pub fn session_keyboard_layout(settings: core_app.json.Value) -> str {
+    match settings.index("keyboardLayout").as_str() {
+        .Some(value) => keyboard_wire_id(value) ?? "en-US"
+        .None => "en-US"
+    }
+}
+
+/// Adds `keyboardLayout` and `languageCode` to the query of a session URL.
+pub fn append_session_preferences(mut url: std.url.Url, settings: core_app.json.Value) {
+    let language = settings.index("gameLanguage").str_or("en_US")
+    if !valid_game_language(language) { language = "en_US" }
+    core_app.network.append_pair(mut url, "keyboardLayout", session_keyboard_layout(settings))
+    core_app.network.append_pair(mut url, "languageCode", language)
+}
