@@ -219,7 +219,7 @@ fn frame_stage_timings(timings: Option<transport.FrameStageTimings>) -> std.json
     out.finish()
 }
 
-priv fn decode_timings(t: platform.DecodeTimingsReport) -> std.json.Value {
+fn decode_timings(t: platform.DecodeTimingsReport) -> std.json.Value {
     let out = engine.json.Object.new()
     for (key, stage) in [("call", t.call), ("residence", t.residence)] {
         out.set(key, match stage {

@@ -1,0 +1,263 @@
+/// Recordings and saved clips, each written by its own thread.
+namespace engine
+
+pub bundle RecordingHost = { platform.MediaHost, std.sys.SystemFs, std.os.Libc, platform.Rename, platform.DiskFiles }
+
+priv linear struct RecordingWorker {
+    request_id: str
+    thread: std.sys.Thread<Result<platform.ManualRecordingSummary, platform.RecordingError>>
+    /// Set before the shell hears of the result, so that it may start the next recording at once.
+    completed: Shared<std.sync.Atomic<bool>>
+}
+
+/// Both writers of an engine. The session they read from may end before they do.
+linear struct Recorder {
+    worker: Option<RecordingWorker> = .None
+    /// How the last recording ended. A stop repeats it, because the event may have been lost.
+    terminal: Option<std.json.Value> = .None
+    clip: Option<std.sys.Thread<()>> = .None
+    clip_cancelled: Shared<std.sync.Atomic<bool>>
+}
+
+fn Recorder.new() -> Recorder { Recorder { clip_cancelled: Shared.new_atomic<bool>(false) } }
+
+/// Waits for both writers. The media session must have ended, or its recording never does.
+fn Recorder.release(move r: Recorder) {
+    r.cancel_clip()
+    let Recorder { worker, clip, clip_cancelled, .. } = move r
+    if move worker is .Some(running) { let _ = running.finish() }
+    if move clip is .Some(thread) { std.sys.Thread.join(move thread) }
+    Shared.release_atomic(move clip_cancelled)
+}
+
+priv fn RecordingWorker.finish(move w: RecordingWorker) -> std.json.Value {
+    let RecordingWorker { request_id, thread, completed } = move w
+    let result = std.sys.Thread.join(move thread)
+    Shared.release_atomic(move completed)
+    recording_result(request_id, result)
+}
+
+/// How a recording ended, as the event and the reply to a stop both say it.
+fn recording_result(request_id: str, result: Result<platform.ManualRecordingSummary, platform.RecordingError>) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_str("requestId", request_id)
+    match result {
+        .Ok(summary) => {
+            out.set_str("state", "saved")
+            out.set_str("path", summary.media.path)
+            out.set_u64("videoPackets", summary.media.video_packets)
+            out.set_u64("audioPackets", summary.media.audio_packets)
+            out.set("completion", completion_value(summary.completion))
+        }
+        .Err(e) => {
+            out.set_str("state", "failed")
+            out.set_str("message", e.message)
+            out.set("completion", match e.completion { .Some(c) => completion_value(c), .None => .Null })
+        }
+    }
+    out.finish()
+}
+
+priv fn completion_value(c: protocol.RecordingCompletion) -> std.json.Value {
+    let out = engine.json.Object.new()
+    match c {
+        .Complete => out.set_str("kind", "complete")
+        .Cut { reason } => {
+            out.set_str("kind", "cut")
+            out.set_str("reason", match reason { .Discontinuity => "discontinuity", .QueueOverflow => "queue-overflow", .Interrupted => "interrupted" })
+        }
+    }
+    out.finish()
+}
+
+/// The path of a file the shell may ask for, or nothing.
+priv fn matroska_path(path: Option<str>) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    let flavor = std.path.host_flavor()
+    let absolute = if flavor is .Windows { std.path.is_fully_qualified_win(p) } else { std.path.is_abs_in(flavor, p) }
+    if absolute && std.path.extension_view_in(flavor, p) == .Some("mkv") { .Some(p.clone()) } else { .None }
+}
+
+priv linear struct RecordingJob {
+    path: str
+    stream: platform.MediaStreamConfig
+    receiver: platform.RecordingReceiver
+    request_id: str
+    events: EventSender
+    completed: Shared<std.sync.Atomic<bool>>
+}
+
+priv fn RecordingJob.release(move j: RecordingJob) {
+    let RecordingJob { receiver, events, completed, .. } = move j
+    receiver.release()
+    events.release()
+    Shared.release_atomic(move completed)
+}
+
+priv fn RecordingJob.run(move j: RecordingJob) -> Result<platform.ManualRecordingSummary, platform.RecordingError> needs { platform.RecordingFiles, std.sys.Fs } {
+    let RecordingJob { path, stream, receiver, request_id, events, completed } = move j
+    let result = try platform.record_matroska(path, stream, move receiver)
+    completed.with { c => c.store(true, .Release) }
+    let _ = events.send(protocol.event("recording-state", recording_result(request_id, result)))
+    events.release()
+    Shared.release_atomic(move completed)
+    result
+}
+
+/// Starts writing what `media` receives, and gives the reply.
+fn Recorder.start(mut r: Recorder, id: str, path: Option<str>, media: Option<platform.MediaControl>, events: EventSender) -> std.json.Value needs { RecordingHost } fails { Refused } {
+    let over = match r.worker { .Some(w) => w.completed.with({ c => c.load(.Acquire) }) || w.thread.is_finished(), .None => false }
+    if over { let _ = r.stop(media) }
+    if r.worker.is_some() { fail refused(id, "recording-already-active", "A native stream recording is already active") }
+    let .Some(output) = matroska_path(path) else { fail refused(id, "invalid-recording-output", "Native recording requires an absolute .mkv output path") }
+    let .Some(control) = media else { fail refused(id, "media-output-unavailable", "Native recording requires an active media session") }
+    let source = match move try control.subscribe_recording() {
+        .Ok(found) => move found
+        .Err(e) => fail refused(id, "recording-start-failed", e.message)
+    }
+    let (stream, receiver) = move source
+    let completed = Shared.new_atomic<bool>(false)
+    let job = RecordingJob { path: output.clone(), stream, receiver: move receiver, request_id: id.clone(), events: events.share(), completed: completed.share() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-matroska-recording") }
+    match move std.sys.Thread.spawn<RecordingJob, Result<platform.ManualRecordingSummary, platform.RecordingError>>(move job, options, { move j => j.run() }) {
+        .Ok(thread) => {
+            r.terminal = .None
+            let worker = RecordingWorker { request_id: id.clone(), thread: move thread, completed: move completed }
+            match move std.mem.replace(mut r.worker, .Some(move worker)) { .Some(earlier) => { let _ = earlier.finish() }, .None => () }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.release()
+            Shared.release_atomic(move completed)
+            control.unsubscribe_recording()
+            fail refused(id, "recording-worker-failed", "$error")
+        }
+    }
+    reply(id, "recording-started", output)
+}
+
+priv fn reply(id: str, kind: str, path: str) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_str("id", id)
+    out.set_str("type", kind)
+    out.set_str("path", path)
+    out.finish()
+}
+
+/// Ends the recording, waits for its file and says how it went. Nothing when none was running.
+fn Recorder.stop(mut r: Recorder, media: Option<platform.MediaControl>) -> Option<std.json.Value> {
+    let .Some(worker) = std.mem.replace(mut r.worker, .None) else { return .None }
+    if media is .Some(control) { control.unsubscribe_recording() }
+    let terminal = worker.finish()
+    r.terminal = .Some(terminal.clone())
+    .Some(terminal)
+}
+
+/// The reply to `recording-stop`.
+fn Recorder.stop_reply(mut r: Recorder, id: str, media: Option<platform.MediaControl>) -> std.json.Value fails { Refused } {
+    let .Some(result) = r.stop(media) else { return protocol.response(id, "recording-not-active") }
+    let failed = engine.json.str_at(result, "state") == .Some("failed")
+    let marked = engine.json.with_member(result, "id", engine.json.text(id))
+    if failed {
+        let coded = engine.json.with_member(move marked, "code", engine.json.text("recording-failed"))
+        fail Refused { reply: engine.json.with_member(move coded, "type", engine.json.text("error")) }
+    }
+    engine.json.with_member(move marked, "type", engine.json.text("recording-stopped"))
+}
+
+fn Recorder.cancel_clip(r: Recorder) { r.clip_cancelled.with { c => c.store(true, .Release) } }
+
+priv linear struct ClipJob {
+    path: str
+    stream: platform.MediaStreamConfig
+    snapshot: platform.ReplaySnapshot
+    cancelled: Shared<std.sync.Atomic<bool>>
+    request_id: str
+    scope: engine.session.SessionScope
+}
+
+priv fn ClipJob.release(move j: ClipJob) {
+    let ClipJob { snapshot, cancelled, scope, .. } = move j
+    snapshot.release()
+    Shared.release_atomic(move cancelled)
+    scope.release()
+}
+
+priv fn ClipJob.run(move j: ClipJob) needs { platform.RecordingFiles, std.sys.Fs, std.sys.Clock } {
+    let ClipJob { path, stream, snapshot, cancelled, request_id, scope } = move j
+    let result = try platform.record_replay_matroska(path, stream, move snapshot, cancelled)
+    let out = engine.json.Object.new()
+    out.set_str("requestId", request_id)
+    match result {
+        .Ok(summary) => {
+            out.set_str("state", "saved")
+            out.set_str("path", summary.path)
+            out.set_str("message", "Clip saved")
+            out.set_u64("videoPackets", summary.video_packets)
+            out.set_u64("audioPackets", summary.audio_packets)
+        }
+        .Err(e) => {
+            out.set_str("state", "failed")
+            out.set_str("path", path)
+            out.set_str("message", e.message)
+        }
+    }
+    let done = protocol.event("clip-state", out.finish())
+    loop {
+        // A clip nobody can hear about any more is not left behind.
+        let told = scope.tell_connected(done, { => !cancelled.with({ c => c.load(.Acquire) }) })
+        if told is .Gone && result is .Ok(_) { let _ = try std.sys.Fs.remove(path) }
+        if !(told is .Full) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Shared.release_atomic(move cancelled)
+    scope.release()
+}
+
+/// Starts saving the replay buffer to `path`, and gives the reply.
+fn Recorder.save_clip(
+    mut r: Recorder, id: str, path: Option<str>, media: Option<platform.MediaControl>, move scope: engine.session.SessionScope,
+) -> std.json.Value needs { RecordingHost } fails { Refused } {
+    let busy = match r.clip { .Some(thread) => !thread.is_finished(), .None => false }
+    let source = if busy { Result<ClipSource, Refused>.Err(refused(id, "clip-already-saving", "A clip export is already in progress")) } else {
+        if std.mem.replace(mut r.clip, .None) is .Some(thread) { std.sys.Thread.join(move thread) }
+        try clip_source(id, path, media)
+    }
+    let found = match move source {
+        .Ok(found) => move found
+        .Err(e) => {
+            scope.release()
+            fail e
+        }
+    }
+    let ClipSource { path: output, stream, snapshot } = move found
+    let cancelled = Shared.new_atomic<bool>(false)
+    Shared.release_atomic(std.mem.replace(mut r.clip_cancelled, cancelled.share()))
+    let job = ClipJob { path: output.clone(), stream, snapshot: move snapshot, cancelled: move cancelled, request_id: id.clone(), scope: move scope }
+    match move std.sys.Thread.spawn<ClipJob, ()>(move job, std.sys.Thread.Options { name: .Some("opennow-replay-export") }, { move j => j.run() }) {
+        .Ok(thread) => match move std.mem.replace(mut r.clip, .Some(move thread)) { .Some(earlier) => std.sys.Thread.join(move earlier), .None => () }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.release()
+            fail refused(id, "clip-worker-failed", "$error")
+        }
+    }
+    reply(id, "clip-saving", output)
+}
+
+priv linear struct ClipSource { path: str, stream: platform.MediaStreamConfig, snapshot: platform.ReplaySnapshot }
+
+priv fn clip_source(id: str, path: Option<str>, media: Option<platform.MediaControl>) -> ClipSource needs { platform.MediaHost } fails { Refused } {
+    let .Some(output) = matroska_path(path) else { fail refused(id, "invalid-clip-output", "Clips require an absolute .mkv output path") }
+    let .Some(control) = media else { fail refused(id, "replay-not-enabled", "Replay requires an enabled active session") }
+    let taken = match move try control.replay_snapshot() {
+        .Ok(found) => move found
+        .Err(why) => fail refused(id, why.code(), match why {
+            .NotEnabled => "Enable replay buffering before starting a session to save clips"
+            .NotReady => "Waiting for a source video keyframe; previous replay history may have expired"
+            .AlreadySaving => "Another clip export is already in progress"
+        })
+    }
+    let (stream, snapshot) = move taken
+    ClipSource { path: output, stream, snapshot: move snapshot }
+}

@@ -10,4 +10,5 @@ Package {
         Dep { name: "transport", allow_ffi: true }
         Dep { name: "webrtc", allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

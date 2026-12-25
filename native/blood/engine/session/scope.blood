@@ -7,6 +7,10 @@ pub linear struct SessionScope {
     pub generation: u64
 }
 
+pub fn SessionScope.new(move output: engine.EventSender, move lifecycle: SharedLifecycle, generation: u64) -> SessionScope {
+    SessionScope { output: move output, lifecycle: move lifecycle, generation }
+}
+
 pub fn SessionScope.share(s: SessionScope) -> SessionScope {
     SessionScope { output: s.output.share(), lifecycle: s.lifecycle.share(), generation: s.generation }
 }
@@ -35,6 +39,18 @@ fn SessionScope.log(s: SessionScope, level: str, message: str) {
 priv fn SessionScope.settle(s: SessionScope, kind: str, move fields: engine.json.Object) -> bool {
     let event = protocol.event(kind, fields.finish())
     s.lifecycle.with({ mut current => !current.holds(s.generation) || s.output.send(event.clone()) })
+}
+
+/// Whether the shell was told, or could not be yet, or may not be any more.
+@derive(Copy)
+enum Told { Sent, Full, Gone }
+
+/// Tells the shell only while this session is connected and `wanted` holds, both checked under the lock
+/// that a stop takes.
+fn SessionScope.tell_connected(s: SessionScope, event: std.json.Value, wanted: || -> bool) -> Told {
+    s.lifecycle.with({ mut current =>
+        if current.generation != s.generation || current.state != .Connected || !wanted() { Told.Gone } else if s.output.send(event.clone()) { Told.Sent } else { Told.Full }
+    })
 }
 
 /// Ends the session once: a second cause, or one from a replaced session, changes nothing.

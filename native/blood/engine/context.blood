@@ -1,0 +1,66 @@
+/// Reads the session a start command carries and refuses one the streamer cannot play as accepted.
+namespace engine
+
+/// A refusal, as the reply the shell gets.
+@derive(Eq, Show)
+pub struct Refused { pub reply: std.json.Value }
+
+pub fn refused(id: str, code: str, message: str) -> Refused { Refused { reply: protocol.error(.Some(id.clone()), code, message) } }
+
+pub fn parse_context(move context: Option<std.json.Value>, id: str) -> protocol.SessionContext fails { Refused } {
+    let .Some(value) = move context else { fail refused(id, "missing-context", "Command requires session context") }
+    match try protocol.SessionContext.from_value(move value) {
+        .Ok(parsed) => parsed
+        .Err(e) => fail refused(id, "invalid-context", "Invalid session context: $e")
+    }
+}
+
+pub fn validate_context(context: protocol.SessionContext, id: str) fails { Refused } {
+    if (try protocol.AudioOutputDevice.from_settings(context.settings)) is .Err(e) { fail refused(id, "invalid-context", e.message) }
+    if engine.text.trim(context.session.session_id).is_empty() {
+        fail refused(id, "invalid-context", "Session context requires a non-empty sessionId")
+    }
+    if engine.text.trim(context.session.server_ip).is_empty() {
+        fail refused(id, "invalid-context", "Session context requires a non-empty serverIp endpoint")
+    }
+    if !(context.settings is .Object { .. }) || !(context.shortcuts is .Object { .. }) {
+        fail refused(id, "invalid-context", "Session context settings and shortcuts must be objects")
+    }
+    if accepted_profile(context) is .Some(profile) { validate_profile(profile, id)? }
+    // The codec is the client's own choice, which CloudMatch never sees, so HDR is checked against the
+    // stream we will open and not against the profile alone.
+    let stream = media_stream_config(context)
+    let ten_bit = match stream.codec {
+        .H265 => stream.color_quality == .TenBit420 || stream.color_quality == .TenBit444
+        .Av1 => stream.color_quality == .TenBit420
+        .H264 => false
+    }
+    if stream.hdr && !ten_bit {
+        fail refused(id, "invalid-context", "HDR requires an accepted HEVC/AV1 10-bit profile with supported chroma")
+    }
+    if context.session.media_connection_info is .Some(endpoint) {
+        if engine.text.trim(endpoint.ip).is_empty() || endpoint.port == 0 || endpoint.port > 65535 {
+            fail refused(id, "invalid-context", "mediaConnectionInfo requires a hostname and a port in 1..=65535")
+        }
+    }
+}
+
+/// Playing a lesser profile than the one accepted would hide the loss, so it is refused.
+priv fn validate_profile(profile: std.json.Value, id: str) fails { Refused } {
+    let color = engine.json.str_at(profile, "colorQuality")
+    let reported = false
+    for key in ["bitDepthSource", "chromaFormatSource"] {
+        let source = engine.json.str_at(profile, key) ?? ""
+        if source == "request" || source == "finalized" || source == "server" { reported = true }
+    }
+    let hdr_known = match profile.get_view("enableHdr") { .Some(v) => v.as_bool().is_some(), .None => false }
+    if (reported && color.is_none()) || (engine.json.str_at(profile, "enableHdrSource") == .Some("server") && !hdr_known) {
+        fail refused(id, "invalid-context", "The accepted color or HDR profile is incomplete or unsupported")
+    }
+    let codec = std.text.ascii_upper_str(engine.text.trim(engine.json.str_at(profile, "codec") ?? ""))
+    let quality = std.text.ascii_lower_str(engine.text.trim(color ?? ""))
+    let deep_chroma = quality == "8bit_444" || quality == "10bit_444"
+    if (codec == "H264" && (deep_chroma || quality == "10bit_420")) || (codec == "AV1" && deep_chroma) {
+        fail refused(id, "invalid-context", "The accepted codec and color profile cannot be preserved by the streamer")
+    }
+}
