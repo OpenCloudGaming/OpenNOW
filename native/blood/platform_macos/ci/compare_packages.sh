@@ -14,7 +14,10 @@ for package in base:reqprobe core_services:core-services-parity hid:hid-parity p
     name=${package%%:*}
     echo "== $name"
     if check cargo build --quiet --release --manifest-path "$name/parity/Cargo.toml" --target-dir "$work/$name"; then
-        check python3 "$name/parity/compare.py" "$work/$name/release/${package#*:}" "$blood/$name"
+        # core_services hashes PINs slowly on purpose; all of its cases take most of an hour on Intel.
+        few=()
+        if [ $name = core_services ]; then few=(--cases 5000); fi
+        check python3 "$name/parity/compare.py" "$work/$name/release/${package#*:}" "$blood/$name" ${few[@]+"${few[@]}"}
     fi
 done
 echo "== opennow-core"
