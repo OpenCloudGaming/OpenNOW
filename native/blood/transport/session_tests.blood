@@ -188,10 +188,18 @@ fn lasting_failures() -> Vec<UdpError> {
     ]
 }
 
-/// Whether the pings were at least `interval` nanoseconds apart.
-fn well_spaced(times: [u64], interval: u64) -> bool {
-    for i in 1..times.len() { if times[i] - times[i - 1] < interval { return false } }
-    times.len() > 1
+/// Whether no ping came right after another, given the shortest time between them. Half of it is allowed:
+/// the schedule starts before the packets that go out ahead of a ping, and the time is taken after them.
+fn well_spaced(times: [u64], interval: u64) -> bool needs { protocol.log.LogSink } {
+    let gaps: Vec<u64> = []
+    for i in 1..times.len() { gaps.push(times[i] - times[i - 1]) }
+    for gap in gaps {
+        if gap < interval / 2 {
+            protocol.log.LogSink.stderr("pings too close, in ns: $gaps")
+            return false
+        }
+    }
+    gaps.len() > 0
 }
 
 fn all_of(channel: std.sync.Channel<u64>) -> Vec<u64> {

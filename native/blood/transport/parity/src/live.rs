@@ -314,7 +314,7 @@ impl Server {
 
     fn serve(&mut self) {
         let mut packet = [0_u8; 65_536];
-        let received = self.socket.recv_from(&mut packet);
+        let received = crate::receive(&self.socket, &mut packet);
         self.ask("poll");
         if self.deaf {
             return;

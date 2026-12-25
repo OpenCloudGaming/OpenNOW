@@ -68,3 +68,6 @@ damaged, and eighteen kinds of whole session.
 
 `.github/workflows/blood-transport.yml` runs the tests and one seed of each comparison on Linux, Windows and
 macOS. Route and VPN detection are not compared.
+
+On Windows the Rust client loses an audio packet now and then and Blood does not. A receive that times out
+there can lose the datagram that arrives at that moment; Rust waits that way, and Blood polls first.

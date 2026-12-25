@@ -53,6 +53,21 @@ fn trace_now() -> Instant {
     trace_at(CLOCK.with(|clock| clock.get().1))
 }
 
+/// Receives for the server. A receive that times out on Windows can lose the datagram that arrives at that
+/// moment, so the server waits first there. The Rust client does not, because the shipped crate does not.
+fn receive(socket: &std::net::UdpSocket, buffer: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+        let mut poll = WSAPOLLFD { fd: socket.as_raw_socket() as _, events: POLLRDNORM, revents: 0 };
+        if unsafe { WSAPoll(&mut poll, 1, 1) } == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+    }
+    socket.recv_from(buffer)
+}
+
 #[cfg(feature = "count-allocations")]
 mod counting {
     use std::alloc::{GlobalAlloc, Layout, System};
