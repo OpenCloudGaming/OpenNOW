@@ -1,0 +1,42 @@
+/// Answers the same requests as `parity/src/main.rs`, which runs the Rust sources, so a script can
+/// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
+namespace core_services.parity
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let redactor = core_services.diagnostics.Redactor.new()
+        let out = std.bytes.Bytes.new()
+        for line in input.lines() {
+            let space = line.find(" ")?
+            let text = std.text.from_utf8(std.text.from_hex(line[space + 1..])?)?
+            let .Some(answer) = answer(line[..space], text, mut redactor) else {
+                std.sys.Stdio.eprintln("unknown operation in $line")
+                return 1
+            }
+            out.push_str(std.text.to_hex(std.bytes.of_str(answer)))
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2
+        std.Malformed { .. } => 3
+        NotFound { .. } => 4
+    }
+}
+
+priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str> {
+    if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
+    if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
+    if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
+    if operation == "failure-reason" { return .Some(redactor.failure_reason(input)) }
+    if operation == "clean-48" { return .Some(core_services.text.without_controls(input, 48)) }
+    if operation == "timestamp" {
+        return .Some(match core_services.diagnostics.trace_timestamp(input) {
+            .Some(at) => "Some($at)"
+            .None => "None"
+        })
+    }
+    .None
+}

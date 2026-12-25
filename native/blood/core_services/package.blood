@@ -1,9 +1,11 @@
 /// Push, Discord, diagnostics, analytics, reports and community services for opennow-core.
 Package {
     name: "core_services"
+    entry: "core_services.parity.main"
     deps: [
         Dep { name: "base" }
         Dep { name: "core_app" }
         Dep { name: "core_gfn" }
+        Dep { name: "regex", source: .Blood }
     ]
 }

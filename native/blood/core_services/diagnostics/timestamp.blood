@@ -1,0 +1,102 @@
+/// Reads the timestamp that starts a diagnostics log line.
+namespace core_services.diagnostics
+
+/// Milliseconds since the Unix epoch, written as an integer or as `%Y-%m-%dT%H:%M:%S%.f` with an
+/// optional `Z`. Accepts exactly what `str::parse::<i64>` and chrono accept.
+pub fn trace_timestamp(value: str) -> Option<i64> {
+    if parse_integer(value) is .Some(number) { return .Some(number) }
+    let end = if value.ends_with("Z") { value.len() - 1 } else { value.len() }
+    let r = Fields { text: value, end }
+    let year = r.year()?
+    let month = r.number(2, "-")?
+    let day = r.number(2, "-")?
+    let hour = r.number(2, "T")?
+    let minute = r.number(2, ":")?
+    let second = r.number(2, ":")?
+    let nanos = r.fraction()?
+    if r.at != end || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60 {
+        return .None
+    }
+    let civil_month = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), civil_month).to_i64() { return .None }
+    let date = std.time.Date { year: year.to_i32(), month: civil_month, day: std.time.Day(day.to_u8()) }
+    let minutes = (std.time.days_from_civil(date) * 24 + hour) * 60 + minute
+    // Second 60 is a leap second: chrono keeps it as 59 seconds and one more second of nanoseconds.
+    .Some((minutes * 60 + second) * 1000 + nanos / 1_000_000)
+}
+
+/// `str::parse::<i64>`.
+priv fn parse_integer(value: str) -> Option<i64> {
+    let digits: view str = if value.starts_with("+") { value[1..] } else { value }
+    if digits.starts_with("+") || (digits.len() < value.len() && digits.starts_with("-")) { return .None }
+    let bare: view str = if digits.starts_with("-") { digits[1..] } else { digits }
+    if bare.is_empty() { return .None }
+    let bytes: [u8] = bare
+    for b in bytes { if !std.text.is_ascii_digit(b) { return .None } }
+    try { .Some(std.num.parse_i64(digits)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+@derive(Copy)
+priv struct Fields {
+    text: view str
+    end: u64
+    at: u64 = 0
+}
+
+priv fn Fields.skip_space(mut r: Fields) {
+    while r.at < r.end {
+        let decoded = std.text.decode_char(r.text, r.at)
+        if !core_services.text.is_whitespace(decoded.c) { break }
+        r.at += decoded.len
+    }
+}
+
+priv fn Fields.take(mut r: Fields, literal: str) -> bool {
+    if r.at >= r.end || r.text.byte(r.at) != literal.byte(0) { return false }
+    r.at += 1
+    true
+}
+
+/// At least one digit and at most `width`, or `.None` when nothing fits.
+priv fn Fields.digits(mut r: Fields, width: u64) -> Option<i64> {
+    let from = r.at
+    let value: i64 = 0
+    while r.at < r.end && r.at - from < width && std.text.is_ascii_digit(r.text.byte(r.at)) {
+        if value > 922_337_203_685_477_579 { return .None }
+        value = value * 10 + (r.text.byte(r.at) - '0').to_i64()
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(value) }
+}
+
+priv fn Fields.number(mut r: Fields, width: u64, before: str) -> Option<i64> {
+    if !r.take(before) { return .None }
+    r.skip_space()
+    r.digits(width)
+}
+
+/// Four digits, or any number of them after a sign, within chrono's range of years.
+priv fn Fields.year(mut r: Fields) -> Option<i64> {
+    r.skip_space()
+    let year = if r.take("-") { 0 - r.digits(std.u64.MAX)? }
+        else if r.take("+") { r.digits(std.u64.MAX)? }
+        else { r.digits(4)? }
+    if year < -262_143 || year > 262_142 { .None } else { .Some(year) }
+}
+
+/// Nanoseconds after an optional `.`; digits past the ninth are ignored.
+priv fn Fields.fraction(mut r: Fields) -> Option<i64> {
+    if !r.take(".") { return .Some(0) }
+    let from = r.at
+    let value = r.digits(9)?
+    let used = r.at - from
+    while used < 9 {
+        value *= 10
+        used += 1
+    }
+    while r.at < r.end && std.text.is_ascii_digit(r.text.byte(r.at)) { r.at += 1 }
+    .Some(value)
+}

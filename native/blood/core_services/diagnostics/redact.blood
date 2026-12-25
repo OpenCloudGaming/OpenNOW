@@ -1,0 +1,105 @@
+/// Redaction shared by every diagnostics surface: log lines, exports, snapshots and bug reports.
+namespace core_services.diagnostics
+
+/// The credential, URL and home-path pattern of `redact_trace` in `diagnostics.rs`, unchanged.
+const SENSITIVE: str = r#"(?i)(?:https?://|wss://|/home/|/users/|[a-z]:\\+users\\+)\S+|\b(?:bearer|gfnjwt)\s+[^\s,;]+|\b[a-z_]*(?:token|authorization|password|secret)[a-z_]*["']?\s*[:=]\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|(?:(?:bearer|gfnjwt|basic)\s+)?[^\s,;]+)"#
+
+const REDACTED: str = "[redacted]"
+
+/// The compiled pattern with its scratch space, so a log refresh compiles it once.
+pub struct Redactor {
+    priv pattern: regex.Pike
+    priv work: regex.PikeWork
+}
+
+pub fn Redactor.new() -> Redactor {
+    let compiled = try regex.pike_unicode(SENSITIVE)
+    let .Ok(pattern) = move compiled else {
+        assert false
+        return Redactor.new()
+    }
+    let work = pattern.work()
+    Redactor { pattern: move pattern, work: move work }
+}
+
+/// Replaces control characters with spaces, then removes credentials, URLs, home paths and
+/// addresses, and stops at `limit` bytes.
+pub fn Redactor.redact_trace(mut r: Redactor, value: str, limit: u64) -> str {
+    let clean = without_controls(value)
+    let hits = regex.find_all_first_bytes(r.pattern, mut r.work, clean)
+    if hits.len() == 0 { return redact(clean, limit) }
+    let out = std.text.with_capacity(clean.len())
+    let at: u64 = 0
+    for i in 0..hits.len() {
+        let hit = hits.get(i)
+        out.push(clean[at..hit.lo])
+        out.push(REDACTED)
+        at = hit.hi
+    }
+    out.push(clean[at..])
+    redact(out, limit)
+}
+
+priv fn without_controls(value: str) -> str {
+    let out = std.text.with_capacity(value.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let decoded = std.text.decode_char(value, at)
+        if core_services.text.is_control(decoded.c) {
+            out.push(value[from..at])
+            out.push(" ")
+            from = at + decoded.len
+        }
+        at += decoded.len
+    }
+    out.push(value[from..])
+    out
+}
+
+/// Joins the words of `value` with single spaces, hiding every sensitive one, and ends with `…`
+/// at the first word that would pass `limit` bytes.
+pub fn redact(value: str, limit: u64) -> str {
+    let out = std.text.with_capacity(std.num.min(value.len(), limit))
+    let at: u64 = 0
+    while core_services.text.next_word(value, mut at) is .Some(word) {
+        let token: view str = value[word.0..word.1]
+        let hidden = is_sensitive(token)
+        let size = if hidden { REDACTED.len() } else { token.len() }
+        if !out.is_empty() { out.push(" ") }
+        if out.len() > limit || size > limit - out.len() {
+            out.push("…")
+            break
+        }
+        if hidden { out.push(REDACTED) } else { out.push(token) }
+    }
+    out
+}
+
+const SENSITIVE_WORDS: [str; 4] = ["token", "authorization", "password", "secret"]
+const SENSITIVE_PREFIXES: [str; 7] = [
+    "http://", "https://", "wss://", "/home/", "/users/", "c:\\users\\", "c:\\\\users\\\\",
+]
+
+priv fn is_sensitive(token: str) -> bool {
+    let from: u64 = 0
+    while from < token.len() && is_opening(token.byte(from)) { from += 1 }
+    for word in SENSITIVE_WORDS { if core_services.text.contains_fold(token, word, from) { return true } }
+    for prefix in SENSITIVE_PREFIXES { if core_services.text.matches_fold(token, from, prefix) { return true } }
+    std.text.contains(token, "@")
+}
+
+priv fn is_opening(b: u8) -> bool {
+    b == '"' || b == '\'' || b == '{' || b == '[' || b == '(' || b == ',' || b == ':'
+}
+
+/// A probe or runtime failure message, bounded and redacted for reports and exports.
+pub fn runtime_failure_reason(value: str) -> str {
+    let r = Redactor.new()
+    r.failure_reason(value)
+}
+
+/// `runtime_failure_reason` for a caller that redacts many messages.
+pub fn Redactor.failure_reason(mut r: Redactor, value: str) -> str {
+    r.redact_trace(core_services.text.take_chars(value, 4096), 480)
+}

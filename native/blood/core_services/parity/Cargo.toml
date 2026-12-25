@@ -1,0 +1,13 @@
+[package]
+name = "core-services-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+regex = "1"
+serde_json = "1"
+url = "2"

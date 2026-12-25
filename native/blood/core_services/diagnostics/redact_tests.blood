@@ -1,0 +1,18 @@
+namespace core_services.diagnostics
+
+test "bearer values and quoted credentials are redacted" {
+    let r = Redactor.new()
+    for reason in [
+        "probe failed Bearer private-value",
+        r#"probe failed {"Authorization": "Bearer private-value"}"#,
+        r#"probe failed access_token: "private-value""#,
+        r#"probe failed authorization=GFNJWT private-value"#,
+        r#"probe failed password="unrelated private-value""#,
+        r"probe failed device=C:\Users\Alice\video path=/Users/Alice/video",
+    ] {
+        let redacted = r.redact_trace(reason, 480)
+        assert redacted.starts_with("probe failed")
+        assert !redacted.contains("private-value")
+        assert !redacted.contains("Alice")
+    }
+}
