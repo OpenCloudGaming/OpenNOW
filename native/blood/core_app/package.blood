@@ -37,6 +37,7 @@ Package {
             "OpenProcess"
             "QueryFullProcessImageNameW"
             "QueryInformationJobObject"
+            "Reg*"
             "SecKeychain*"
             "SetNamedSecurityInfoW"
             "TerminateJobObject"

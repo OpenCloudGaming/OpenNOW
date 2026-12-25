@@ -29,6 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
           - label: windows-x64
             os: blacksmith-8vcpu-windows-2025
           - label: macos-arm64
@@ -80,14 +82,15 @@ jobs:
           security default-keychain -d user -s "$keychain"
           security default-keychain -d user
 
+      # On Linux the stores and vaults need a desktop keyring. keyring_compare.py says how to run both there.
       - name: Compare the credential stores
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && steps.build.outcome == 'success' }}
         run: |
           "$PYTHON" native/blood/core_app/parity/core/keyring_items.py "$RUST_CORE" "$BLOOD_CORE"
 
       # The cases with an unreachable store run on Linux alone: only a session bus can be pointed elsewhere.
       - name: Compare the vaults
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && steps.build.outcome == 'success' }}
         run: |
           "$PYTHON" native/blood/core_app/parity/core/vault_fuzz.py "$RUST_CORE" "$BLOOD_CORE" "$RUNNER_TEMP/vault" 100
 
@@ -96,9 +99,20 @@ jobs:
         run: |
           "$PYTHON" native/blood/core_app/parity/core/settings_fuzz.py "$RUST_CORE" "$BLOOD_CORE" "$RUNNER_TEMP/settings" 1000
 
-      # Tests marked `@target` run on the systems they name. On Windows that leaves out what Rust also tests
-      # on Unix alone (settings file modes and links, bundle links and permissions) and the update tests that
-      # start programs or copy profiles, because applying updates is not ported to Windows yet.
+      - name: Close the pipe the programs write to
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: native/blood
+        run: |
+          programs=()
+          for name in opennow_core update_helper update_manifest license_report acceptance_verify; do
+            blood build "core_app.$name.main" -o "$RUNNER_TEMP/core/$name.exe"
+            programs+=("$RUNNER_TEMP/core/$name.exe")
+          done
+          "$PYTHON" core_app/parity/core/closed_pipe.py "${programs[@]}"
+
+      # Tests marked `@target` run on the systems they name, and the log lists the ones left out. Windows
+      # leaves out tests of Unix file modes, links and process groups, most of which Rust has on Unix alone.
+      # Only Windows runs the test that reads a proxy from the registry.
       - name: Check and test the package
         if: ${{ !cancelled() }}
         working-directory: native/blood
