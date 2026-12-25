@@ -24,6 +24,9 @@ priv fn pipewire_test_sink(script: str, lead: u64) -> PipeWireSink needs { Host 
     }
 }
 
+/// More than any pipe holds: one page after `F_SETPIPE_SZ`, 16 pages otherwise, and a page can be 64 KiB.
+priv const STALLING_SAMPLES: u64 = 300_000
+
 priv fn child_pid(sink: PipeWireSink) -> i32 {
     if sink.child is .Some(child) { child.pid } else { -1 }
 }
@@ -43,7 +46,7 @@ test "a stalled child is reaped before its replacement starts and on shutdown" {
     provide { std.Unsafe } { provide { Host } {
         let sink = pipewire_test_sink("exec sleep 30", 0)?
         let old_pid = child_pid(sink)
-        let pcm = Vec.filled<f32>(1920, 0.25)
+        let pcm = Vec.filled<f32>(STALLING_SAMPLES, 0.25)
         assert failure_of(try sink.write(pcm, { => false })) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
         sink.command = shell_command("exec cat > /dev/null")
         assert failure_of(try sink.restart()) == ""
@@ -87,7 +90,7 @@ test "a persistent stall cannot respawn continuously" {
     provide { std.Unsafe } { provide { Host } {
         let sink = pipewire_test_sink("exec sleep 30", 0)?
         defer sink.release()
-        let pcm = Vec.filled<f32>(48_000, 0.25)
+        let pcm = Vec.filled<f32>(STALLING_SAMPLES, 0.25)
         for first in [true, false] {
             assert failure_of(try sink.write(pcm, { => false })) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
             let pid = child_pid(sink)
@@ -108,7 +111,7 @@ test "a write to a stalled child observes shutdown" {
         let sink = pipewire_test_sink("exec sleep 30", 0)?
         let pid = child_pid(sink)
         let start = std.sys.Clock.now()
-        assert failure_of(try sink.write(Vec.filled<f32>(1920, 0.25), { => std.sys.Clock.now() - start >= 20_000_000 })) == "queue is closed"
+        assert failure_of(try sink.write(Vec.filled<f32>(STALLING_SAMPLES, 0.25), { => std.sys.Clock.now() - start >= 20_000_000 })) == "queue is closed"
         assert std.sys.Clock.now() - start < 200_000_000
         sink.release()
         assert is_reaped(pid)
@@ -263,7 +266,7 @@ test "restarting recovers a real pw-cat that stopped" {
         let pid = child_pid(sink)
         assert sys.Process.kill(pid, 19) == 0
         let start = std.sys.Clock.now()
-        let written = try sink.write(Vec.filled<f32>(48_000, 0.25), { => std.sys.Clock.now() - start >= 2_000_000_000 })
+        let written = try sink.write(Vec.filled<f32>(STALLING_SAMPLES, 0.25), { => std.sys.Clock.now() - start >= 2_000_000_000 })
         assert written is .Err(.OutputStalled { .. })
         sink.restart()?
         assert is_reaped(pid)

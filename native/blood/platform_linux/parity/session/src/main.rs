@@ -110,7 +110,8 @@ fn main() {
     let mut input = Input { bytes: Vec::new(), at: 0 };
     std::io::stdin().read_to_end(&mut input.bytes).unwrap();
     let codec = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1][input.number(1) as usize];
-    let preference = PREFERENCES[input.number(1) as usize];
+    let choice = input.number(1) as usize;
+    let preference = PREFERENCES[choice & 127];
     let format = StreamFormat::video_default(input.number(4) as u32, input.number(4) as u32);
     let mut config = match format {
         Ok(format) => SessionConfig::new(format),
@@ -118,6 +119,7 @@ fn main() {
     };
     config.codec = codec;
     config.decoder_preference = preference;
+    config.embedded_presentation = choice & 128 != 0;
     config.decoded_queue_depth = 16;
     config.audio = None;
     let mut session = match LinuxSession::start(config) {

@@ -2,10 +2,12 @@
 """Plays the same streams through whole Rust and Blood sessions and compares every picture, event, answer and
 timing count.
 
-usage: run.py [--decoder NAME] [--seed N] [--damaged N]
+usage: run.py [--decoder NAME] [--embedded] [--seed N] [--damaged N]
 
-NAME is a decoder preference, `software` unless given. The others check a machine's own hardware: a session
-that decodes nothing still compares equal, so read the counts at the end. DMA-BUF pictures are compared by
+NAME is a decoder preference, `software` unless given. The others check a machine's own hardware, and
+the run fails when they give no pictures. `automatic` may fall back to software: the counts at the end name the
+decoders. --embedded asks for pictures the app can show, as the app does; `v4l2` implies it, because its request
+API decoder refuses anything else, and `vulkan` cannot have it, because that needs Qt's device. DMA-BUF pictures are compared by
 layout, not by pixel.
 
 Needs cargo, blood, and an ffmpeg program with libx264 and libx265. LD_LIBRARY_PATH must hold the FFmpeg
@@ -131,6 +133,7 @@ def play(name, script):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--decoder", choices=DECODERS, default="software")
+    parser.add_argument("--embedded", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--damaged", type=int, default=100)
     options = parser.parse_args()
@@ -142,12 +145,12 @@ def main():
     rng = random.Random(options.seed)
     streams = {codec: encode(codec, "320x180") for codec in CODERS}
     scripts = [*whole(streams), *((f"damaged {i}", damage(rng, streams)) for i in range(options.damaged))]
-    decoder = bytes([DECODERS.index(options.decoder)])
+    decoder = bytes([DECODERS.index(options.decoder) | (options.embedded or options.decoder == "v4l2") << 7])
     scripts = [(title, script[:1] + decoder + script[2:]) for title, script in scripts]
     kinds, different, retried = collections.Counter(), 0, 0
     for title, script in scripts:
         want, got = play("rust", script), play("blood", script)
-        kinds.update(" ".join(line.split()[:2 if line.startswith(("event", "command")) else 1]) for line in want)
+        kinds.update(" ".join(line.split()[:3 if line.startswith("event selected") else 2 if line.startswith(("event", "command")) else 1]) for line in want)
         if want != got:
             # A step that takes longer than usual answers late, and FFmpeg's concealment varies by itself.
             retried += 1
@@ -160,6 +163,8 @@ def main():
             (out / "different.bin").write_bytes(script)
     print(", ".join(f"{kind} {count}" for kind, count in sorted(kinds.items())))
     print(f"{len(scripts)} sessions, {different} different, {retried - different} equal only when repeated")
+    if not kinds["picture"]:
+        sys.exit(f"The {options.decoder} decoder gave no pictures, so this compared nothing but refusals.")
     sys.exit(different != 0)
 
 

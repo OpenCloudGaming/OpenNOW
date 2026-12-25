@@ -187,6 +187,11 @@ test "a Vulkan frame is copied to images of its own, which the pool reuses and l
             sys.store_i32(c + av.AVHWFRAMESCONTEXT_WIDTH, 64)
             sys.store_i32(c + av.AVHWFRAMESCONTEXT_HEIGHT, 48)
             let ready = av.Calls.on(ff_symbol(c"av_hwframe_ctx_init"), pool)
+            if ready != 0 && !software {
+                sys.log("SKIPPED a Vulkan snapshot test: FFmpeg cannot make frames here: ${l.error_text(ready)}")
+                av.dispose(l.buffer_unref, pool)
+                return
+            }
             assert ready == 0
             let frame = l.new_frame()
             defer frame.release()

@@ -3,9 +3,9 @@ namespace platform_linux
 
 priv fn clamp_byte(x: f32) -> i32 { std.num.clamp((x + 0.5).to_i32(), 0, 255) }
 
-priv fn within_one(got: u8, wanted: i32) -> bool {
+priv fn within_two(got: u8, wanted: i32) -> bool {
     let off = got.to_i32() - wanted
-    off >= -1 && off <= 1
+    off >= -2 && off <= 2
 }
 
 /// Full-range BT.709 to RGB, as the shader should do it.
@@ -16,12 +16,13 @@ priv fn bt709(y: u8, u: u8, v: u8) -> [i32; 3] {
     [clamp_byte(luma + 1.5748 * cr), clamp_byte(luma - 0.187324 * cb - 0.468124 * cr), clamp_byte(luma + 1.8556 * cb)]
 }
 
-/// How many RGBA pixels differ by more than 1 from `luma` with one chroma value everywhere.
+/// How many RGBA pixels differ by more than 2 from `luma` with one chroma value everywhere. Most GPUs stay within
+/// 1; the Raspberry Pi 5 computes with less precision, in the Rust renderer too.
 priv fn wrong_pixels(rgba: [u8], luma: [u8], u: u8, v: u8) -> u64 {
     let wrong: u64 = 0
     for i in 0..luma.len() {
         let want = bt709(luma[i], u, v)
-        let good = within_one(rgba[i * 4], want[0]) && within_one(rgba[i * 4 + 1], want[1]) && within_one(rgba[i * 4 + 2], want[2]) && rgba[i * 4 + 3] == 255
+        let good = within_two(rgba[i * 4], want[0]) && within_two(rgba[i * 4 + 1], want[1]) && within_two(rgba[i * 4 + 2], want[2]) && rgba[i * 4 + 3] == 255
         if !good { wrong += 1 }
     }
     wrong
@@ -281,7 +282,7 @@ test "a chroma impulse lands where left, center and top-left siting put it" {
                 b.finish()?
                 let rgba = b.read(readback, 256)?
                 let share: f32 = if pixel_format.is_444() { 1.0 } else { weight }
-                assert within_one(rgba[(2 * 8 + 2) * 4 + 2], clamp_byte(128.0 + 1.8556 * 64.0 * share))
+                assert within_two(rgba[(2 * 8 + 2) * 4 + 2], clamp_byte(128.0 + 1.8556 * 64.0 * share))
                 converted.push(rgba)
             }
             assert (converted[0] == converted[1]) == pixel_format.is_444()

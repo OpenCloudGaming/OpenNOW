@@ -125,7 +125,9 @@ priv fn command(mut input: Input, session: platform_linux.LinuxSession) -> str n
 
 priv fn play(mut input: Input, fault: Option<platform_linux.DecoderFault>) needs { platform_linux.Host, std.sys.Stdio } {
     let codec = [platform_linux.VideoCodec.H264, .H265, .Av1][input.number(1)]
-    let preference = PREFERENCES[input.number(1)]
+    // The high bit asks for a session that shows its pictures in the app.
+    let choice = input.number(1)
+    let preference = PREFERENCES[choice & 127]
     let format = match try input.format() {
         .Ok(format) => format,
         .Err(e) => { say("format ${e.message()}"); return },
@@ -133,6 +135,7 @@ priv fn play(mut input: Input, fault: Option<platform_linux.DecoderFault>) needs
     let config = platform_linux.SessionConfig.new(format)
     config.codec = codec
     config.decoder_preference = preference
+    config.embedded_presentation = choice & 128 != 0
     config.decoded_queue_depth = 16
     config.audio = .None
     config.fault = fault

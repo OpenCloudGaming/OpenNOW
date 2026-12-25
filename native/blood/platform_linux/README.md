@@ -213,8 +213,8 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 ```
 
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
-machine's own hardware. A decoder that is missing fails both sessions the same way and counts as equal, so
-check that the summary counts pictures. DMA-BUF pictures are compared by layout only.
+machine's own hardware, and fails when that gives no pictures. `--embedded` asks for pictures the app can show, as the
+app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only.
 
 ## Staged crashes
 
