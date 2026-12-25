@@ -105,20 +105,26 @@ priv fn clear_oversized(mut values: core_app.json.Object, key: str, maximum: u64
 /// A `file:` URL that names a path on this machine, with no query or fragment.
 priv fn is_local_file_url(text: str) -> bool {
     if text.contains("?") || text.contains("#") { return false }
-    match try std.url.parse(text) {
+    match try core_app.network.parse_url(text) {
         .Ok(url) => {
-            if url.scheme != "file" || !(url.host.is_empty() || url.host == "localhost") { return false }
-            !std.os.windows() || has_drive(url.path)
+            let on_share = !url.host.is_empty() && url.host != "localhost"
+            if url.scheme != "file" { return false }
+            if std.os.windows() { names_windows_path(url.path, on_share) } else { !on_share }
         }
         .Err(_) => false
     }
 }
 
-/// Whether a URL path starts with a drive, as `/C:/`; Windows has no path without one.
-priv fn has_drive(path: str) -> bool {
+/// Whether Windows has a path for a URL path: UTF-8, and either on a host's share or starting with a drive,
+/// as `/C:/` or `/C%3A/`.
+priv fn names_windows_path(path: str, on_share: bool) -> bool {
+    if (try std.text.from_utf8_slice(core_app.network.percent_decode(path))).is_err() { return false }
+    if on_share { return true }
     let bytes: [u8] = path
     if bytes.len() < 3 || bytes[0] != '/' || !std.text.is_ascii_alpha(bytes[1]) { return false }
-    bytes[2] == ':' && (bytes.len() == 3 || bytes[3] == '/')
+    let rest = path[2..]
+    let end = rest.find("/") ?? rest.len()
+    rest[..end] == ":" || rest[..end].lower() == "%3a"
 }
 
 priv fn normalize_resolution(mut values: core_app.json.Object) {

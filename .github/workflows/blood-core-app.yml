@@ -51,6 +51,12 @@ jobs:
         if: runner.os == 'Windows'
         run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV"
 
+      - name: Install what Rust's credential store links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
       - name: Build both programs
         id: build
         working-directory: native/blood

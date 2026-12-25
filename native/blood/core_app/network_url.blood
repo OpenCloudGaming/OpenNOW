@@ -70,14 +70,16 @@ pub fn query_value(url: std.url.Url, key: str) -> Option<str> {
     .None
 }
 
-priv fn decode_form(text: str) -> str {
+priv fn decode_form(text: str) -> str { std.text.from_utf8_lossy(percent_decode(std.text.replace(text, "+", " "))) }
+
+/// `percent_encoding::percent_decode_str`: a `%` without two hex digits after it stays.
+pub fn percent_decode(text: str) -> std.bytes.Bytes {
     let bytes: [u8] = text
     let out = std.bytes.Bytes.with_capacity(bytes.len())
     let i: u64 = 0
     while i < bytes.len() {
         let c = bytes[i]
-        if c == '+' { out.push_byte(' ') }
-        else if c == '%' && i + 2 < bytes.len() && hex_value(bytes[i + 1]) is .Some(high) {
+        if c == '%' && i + 2 < bytes.len() && hex_value(bytes[i + 1]) is .Some(high) {
             if hex_value(bytes[i + 2]) is .Some(low) {
                 out.push_byte(high * 16 + low)
                 i += 2
@@ -85,7 +87,7 @@ priv fn decode_form(text: str) -> str {
         } else { out.push_byte(c) }
         i += 1
     }
-    std.text.from_utf8_lossy(out)
+    out
 }
 
 priv fn hex_value(c: u8) -> Option<u8> {

@@ -114,7 +114,9 @@ def starting_items():
         key = base64.b64encode(bytes(rng.randrange(256) for _ in range(32))).decode()
         out[(KEYS, rng.choice(USERS))] = rng.choice([key, key[:-1], "short", "!" * 44, key.rstrip("=") + "A"])
     if sys.platform == "win32":
-        out = {name: secret for name, secret in out.items() if len(secret.encode("utf-16-le")) <= WINDOWS_LIMIT}
+        # It also ignores case in names, so "u1" and "U1" share an item. Both stay in the requests.
+        one_each = {(service, user.lower()): ((service, user), secret) for (service, user), secret in out.items()}
+        out = {name: secret for name, secret in one_each.values() if len(secret.encode("utf-16-le")) <= WINDOWS_LIMIT}
     return out
 
 

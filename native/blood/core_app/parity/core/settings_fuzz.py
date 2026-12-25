@@ -10,6 +10,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUST_SETTINGS = os.path.join(HERE, "../../../../opennow-core/src/settings.rs")
 
 
+FILE_URLS = ["file:///a%20b/c.png", "file://localhost/x", "file://host/x", "file:///x?q", "file:///x#f", "FILE:///x", "file:x", "https://e/x", "file:///%zz",
+             "file:///C:/a%20b.png", "file:///c%3A/x", "file:///c%3a", "file:///C|/x", "file://C:/x", "file:///C:", "file:///C:/%FF", "file:///C:/%zz", "file:///Cd/x", "file:C:/x",
+             "file:///C:/../x", "file://LOCALHOST/C:/x", "file://host", "file://host/%FF", "file://host/../x", "file://host:80/x", "file://192.168.1.2/s/x.png", "file://[::1]/x",
+             "file://xn--a/x", "file:////host/x", "C:\\x.png", "file:\\\\host\\x"]
+
+
 def run(program, cwd, requests):
     text = "".join(json.dumps(r) + "\n" for r in requests)
     done = subprocess.run([os.path.abspath(program), "settings"], cwd=cwd, input=text.encode(), capture_output=True)
@@ -48,7 +54,7 @@ class Values:
             lambda: f"{r.choice([0, 640, 641, 1920, 7680, 7682, 99999, '+1920', ' 640'])}x{r.choice([480, 1080, 4320, 4322, 1, ''])}",
             lambda: "+".join(r.sample(["Ctrl", "ctrl ", "Shift", "Alt", "Meta", "cmd", "F11", "G", "g", "F3", "Space"], r.randint(1, 4))),
             lambda: r.choice(["user:p%40ss@Proxy.Example:8080", "socks5://h:1", "http://[::1]:80", "https://a.b", "ftp://x:21", "h:0", "h:65536"]),
-            lambda: r.choice(["file:///a%20b/c.png", "file://localhost/x", "file://host/x", "file:///x?q", "file:///x#f", "FILE:///x", "file:x", "https://e/x", "file:///%zz"]),
+            lambda: r.choice(FILE_URLS),
         ])()
 
     def number(self):
@@ -112,6 +118,8 @@ class Values:
             return self.collections()
         if key in ("controllerProfiles", "frameGenerationProfiles") and r.random() < 0.8:
             return self.profiles()
+        if key == "desktopBackgroundImage" and r.random() < 0.8:
+            return r.choice(FILE_URLS)
         default = self.defaults.get(key)
         if r.random() < 0.25:
             return self.any()
