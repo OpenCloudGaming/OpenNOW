@@ -2,7 +2,7 @@
 /// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
 namespace core_services.parity
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     try {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let redactor = core_services.diagnostics.Redactor.new()
@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         for line in input.lines() {
             let space = line.find(" ")?
             let text = std.text.from_utf8(std.text.from_hex(line[space + 1..])?)?
-            let .Some(answer) = answer(line[..space], text, mut redactor) else {
+            let .Some(answer) = answer(line[..space], text, mut redactor)? else {
                 std.sys.Stdio.eprintln("unknown operation in $line")
                 return 1
             }
@@ -26,7 +26,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str> {
+priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -38,5 +39,72 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
             .None => "None"
         })
     }
+    let value = core_app.json.literal(input)
+    if operation == "endpoint-evidence" { return .Some(core_services.diagnostics.stream_endpoint_evidence(value).to_text()) }
+    if operation == "profile-evidence" { return .Some(core_services.diagnostics.stream_profile_evidence(value).to_text()) }
+    if operation == "runtime-evidence" { return .Some(core_services.diagnostics.native_runtime_evidence(value).to_text()) }
+    if operation == "drop-evidence" { return .Some(core_services.diagnostics.embedded_drop_evidence(value).to_text()) }
+    if operation == "log-files" { return .Some(log_files(value)?) }
     .None
+}
+
+/// Runs the steps against a service in the working directory and describes what each left behind.
+priv fn log_files(input: core_app.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let root = input.index("root").str_or("")
+    let directory = "$root/diagnostics"
+    std.sys.Fs.make_dir_all(directory)?
+    let service = core_services.diagnostics.DiagnosticsService.new(root)?
+    defer service.close()
+    let out = ""
+    let steps = input.index("steps")
+    for i in 0..steps.len() {
+        let step = steps.index_at(i)
+        let name = step.index("name").str_or("")
+        let action = step.index("do").str_or("")
+        let path = "$directory/$name"
+        if action == "write" || action == "append" {
+            let fd = std.sys.Fs.open(path, if action == "write" { .Truncate } else { .Append })?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.text.from_hex(step.index("hex").str_or(""))?.view_of())?
+        } else if action == "size" {
+            let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, step.index("size").as_u64() ?? 0)?
+        } else if action == "rename" {
+            let _ = try std.sys.Fs.rename(path, "$directory/${step.index("to").str_or("")}")
+        } else if action == "restart" {
+            let fresh = core_services.diagnostics.DiagnosticsService.new(root)?
+            std.mem.replace(mut service, move fresh).close()
+        } else if action == "record" {
+            service.record(name, step.index("event").str_or(""), step.index("detail").str_or(""))
+            let log = std.text.from_utf8_lossy(std.sys.Fs.read("$directory/current.log")?)
+            let end = log.len() - 1
+            let start = end
+            while start > 0 && log.byte(start - 1) != '\n' { start -= 1 }
+            let line: view str = log[start..end]
+            out.push(line[line.find(" ")? + 1..])
+        } else if action == "refresh" {
+            out.push(std.sys.Fs.read_text(service.refresh_master_log()?)?)
+        } else if action == "snapshot" {
+            out.push(service.snapshot().to_text())
+        } else if action == "export" {
+            push_export(mut out, service.export_with_runtime(.Some(step.index("runtime").to_value()))?)?
+        } else if action == "acceptance" {
+            try { push_export(mut out, service.export_acceptance(step.index("runtime").to_value())?)? } catch {
+                core_app.Failure { message } => out.push(message)
+                _ => ?
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The exported file, then the answer without its path, which holds the time.
+priv fn push_export(mut out: str, exported: core_app.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    out.push(std.sys.Fs.read_text(exported.index("path").str_or(""))?)
+    let shown = exported.clone()
+    shown.set("path", .Null)
+    out.push(shown.to_text())
 }

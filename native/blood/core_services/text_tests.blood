@@ -12,6 +12,5 @@ test "trim and words use Unicode white space" {
 
 test "limits count characters, not bytes" {
     assert take_chars("\u{e9}\u{1f3ae}x", 2) == "\u{e9}\u{1f3ae}"
-    assert char_count("\u{e9}\u{1f3ae}x") == 3
     assert without_controls("a\u{85}b\nc", 2) == "ab"
 }

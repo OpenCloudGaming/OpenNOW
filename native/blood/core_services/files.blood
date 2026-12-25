@@ -1,0 +1,37 @@
+/// The `std::fs` and `std::path` calls that the ported modules share.
+namespace core_services.files
+
+/// `Path::join`, with this platform's separator.
+pub fn join(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+
+/// `fs::metadata`: follows symbolic links and needs no read access.
+pub fn metadata(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// `Path::is_file`.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { metadata(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Copies the file open as `from`, starting at `at`, to the end of `to`.
+pub fn copy_from(from: std.os.Fd, at: u64, to: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(COPY_BYTES)
+    let next = at
+    loop {
+        buffer.clear()
+        let count = std.sys.Fs.read_at(from, next, COPY_BYTES, mut buffer)?
+        if count == 0 { return }
+        std.sys.Fs.write_all(to, buffer.view_of())?
+        next += count
+    }
+}
+
+const COPY_BYTES: u64 = 64 * 1024
+
+/// `fs::write`: replaces the file in place.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}

@@ -60,14 +60,6 @@ pub fn take_chars(s: str, limit: u64) -> str {
     s[0..at].clone()
 }
 
-/// `s.chars().count()`.
-pub fn char_count(s: str) -> u64 {
-    let count: u64 = 0
-    let bytes: [u8] = s
-    for b in bytes { if b & 0xC0 != 0x80 { count += 1 } }
-    count
-}
-
 /// Whether ASCII-lowercase `needle` stands at byte `at` of `s`, ignoring ASCII case in `s`.
 pub fn matches_fold(s: str, at: u64, needle: str) -> bool {
     if at > s.len() || needle.len() > s.len() - at { return false }

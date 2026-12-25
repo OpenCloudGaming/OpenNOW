@@ -4,9 +4,11 @@
 usage: compare.py RUST_PROGRAM BLOOD_PROGRAM [--seed N] [--cases N]
 """
 import argparse
+import json
 import random
 import subprocess
 import sys
+import tempfile
 
 WORDS = ["token", "Token", "TOKEN", "to\u212aen", "pa\u017f\u017fword", "password", "secret", "Authorization",
          "authorization", "Bearer", "bearer", "GFNJWT", "gfnjwt", "basic", "http://", "https://", "HTTPS://x.y/z",
@@ -42,7 +44,117 @@ def arbitrary(rng):
     return "".join(chr(point) for point in points if not 0xD800 <= point <= 0xDFFF)
 
 
+FIELDS = {
+    "endpoint-evidence": ["connectionInfo", "transportMode", "signalingUrl", "reportedNativeTransport", "usage",
+                          "appLevelProtocol", "protocol", "port", "resourcePath", "ip"],
+    "profile-evidence": ["negotiatedStreamProfile", "codec", "codecSource", "colorQuality", "enableHdr",
+                         "requestedStreamingFeatures", "finalizedStreamingFeatures", "bitDepth", "chromaFormat"],
+    "runtime-evidence": ["supportsVideoDecode", "supportsVideoPresent", "nativeHdrSupported", "protocolVersion",
+                         "videoBackends", "graphicsAdapters", "backend", "platform", "available", "reason", "codecs",
+                         "codec", "hdrSupported", "name", "active", "h265Main10"],
+    "drop-evidence": ["embeddedStream", "lastSessionReport", "drops", "videoDropCount", "audioDiscardedMs",
+                      "audioPacketDropCount", "callbackDropCount", "otherQueueDropCount"],
+}
+LISTS = {"connectionInfo", "videoBackends", "graphicsAdapters", "codecs"}
+GROUPS = LISTS | {"negotiatedStreamProfile", "requestedStreamingFeatures", "finalizedStreamingFeatures",
+                  "embeddedStream", "lastSessionReport", "drops"}
+SCALARS = [None, True, False, 0, 1, 7, -1, -0.0, 1.5, 50.0, 1e100, 65535, 65536, 4294967295, 4294967296, 2**53 - 1, 2**53,
+           2**63, 2**64 - 1, "", "0", "+7", "-7", "65536", " 1", "nvst", "webrtc", "NVST", "H264", "H265", "HEVC", "AV1",
+           "request", "server", "unreported", "8bit_420", "10bit_444", "vulkan", "v4l2", "software", "d3d11", "linux",
+           "cross-platform", "h264", "h265", "av1", "hevc"]
+URLS = ["/relative", "rtsps://u:p@host:48322/x", "RTSP://h", "https://h:443/", "https://h:0", "http://[::1]:81/", "wss://",
+        "wss://h/?token=a", "ws://h", "ftp://h", "rtsp:", "https:h", "wss:/h", "mailto:a", "h:80", " https://h", "https://a b",
+        "https://\u00e9.example:8443", "http://h:65536", "http://h:", "file:///x", "unknown://h:5", "\\\\h\\x", "wss://1.2.3.999"]
+
+
+def document(rng, fields, depth=0):
+    out = {}
+    for field in fields:
+        chance = rng.random()
+        if chance < 0.35:
+            continue
+        if field in GROUPS and chance > 0.45 and depth < 4:
+            if field in LISTS:
+                size = rng.choice([0, 1, 1, 2, 3, 5, 9, 17]) if depth == 0 else rng.choice([0, 1, 2, 5, 9])
+                out[field] = [rng.choice(SCALARS) if rng.random() < 0.15 or field == "codecs" and rng.random() < 0.5
+                              else document(rng, fields, depth + 1 + (size > 3)) for _ in range(size)]
+            else:
+                out[field] = document(rng, fields, depth + 1)
+        elif field in ("signalingUrl", "resourcePath"):
+            out[field] = rng.choice(URLS)
+        elif field in ("reason", "name"):
+            out[field] = line(rng)
+        else:
+            out[field] = rng.choice(SCALARS)
+    return out
+
+
+LOGS = ["previous.log", "current.log", "qt-native.log.previous", "qt-native.log", "native-streamer.log.previous",
+        "native-streamer.previous.log", "native-streamer.log", "core-process.log.previous", "core-process.log"]
+
+
+def log_bytes(rng):
+    out = b""
+    for _ in range(rng.choice([0, 1, 1, 2, 5, 90])):
+        stamp = rng.choice(["", "", timestamp(rng), str(rng.randint(-5, 60)), str(rng.randint(-5, 60)),
+                            f"1970-01-01T00:00:00.{rng.randint(0, 99):03}Z"])
+        out += (stamp + rng.choice([" ", " ", ""]) + line(rng)).encode()
+        out += rng.choice([b"\n", b"\n", b"\n", b"\r\n", b"", b"\xff\n", b"\xe2\x82\n", b"\xf0\x9f\x8e \xc0\xaf\n"])
+    return out
+
+
+def log_files(rng, number):
+    steps = []
+    for _ in range(rng.randint(2, 14)):
+        action = rng.choice(["write", "write", "append", "append", "append", "rename", "restart", "record", "refresh",
+                             "refresh", "refresh", "snapshot", "export", "acceptance"])
+        step = {"do": action, "name": rng.choice(LOGS)}
+        if action in ("write", "append"):
+            step["hex"] = log_bytes(rng).hex()
+        elif action == "rename":
+            step["to"] = rng.choice(LOGS + ["master.log"])
+        elif action == "record":
+            # The time of a recorded entry differs between the programs, so it goes to a log that is then removed.
+            step.update(name=line(rng), event=line(rng), detail=line(rng) * rng.choice([1, 1, 40, 900]))
+            empty = {"do": "write", "name": "current.log", "hex": ""}
+            steps += [empty, step, {"do": "restart"}, empty]
+            continue
+        elif action in ("export", "acceptance"):
+            runtime = document(rng, rng.choice(list(FIELDS.values())))
+            if action == "acceptance":
+                runtime.update(schemaVersion=rng.choice([1, 1, 1, 2, "1", 1.0]), kind="opennow.live-acceptance")
+                runtime.pop("signalingUrl", None)
+            else:
+                runtime[rng.choice(["accessToken", "Password_1", "note"])] = [line(rng), {line(rng): line(rng)}]
+            step["runtime"] = runtime
+        steps.append(step)
+    return {"root": f"case-{number}", "steps": steps}
+
+
+def large_logs():
+    """Files at the rotation, merge and tail limits."""
+    rotation, merge, tail = 5 * 1024 * 1024, 16 * 1024 * 1024, 262_144
+    number = 0
+    for limit, name in ((rotation, "current.log"), (merge, "qt-native.log"), (tail, "core-process.log")):
+        for size in (limit - 1, limit, limit + 1, limit + 20):
+            for end in (b"", b"\n", b"\n12 last\n", b"\n12 a\n" + b"x" * 19 + b"\n"):
+                number += 1
+                yield {"root": f"large-{number}", "steps": [
+                    {"do": "write", "name": name, "hex": b"11 first\n".hex()},
+                    {"do": "size", "name": name, "size": size - len(end)},
+                    {"do": "append", "name": name, "hex": end.hex()},
+                    {"do": "restart"}, {"do": "snapshot"}, {"do": "refresh"},
+                    {"do": "append", "name": name, "hex": b"13 more\n".hex()}, {"do": "refresh"}]}
+
+
 def cases(rng, count):
+    for operation, fields in FIELDS.items():
+        for _ in range(count // 4):
+            yield operation, json.dumps(document(rng, fields))
+    for number in range(count // 10):
+        yield "log-files", json.dumps(log_files(rng, number))
+    for request in large_logs():
+        yield "log-files", json.dumps(request)
     for _ in range(count):
         text = rng.choice((line, line, line, arbitrary))(rng)
         for operation in ("redact-trace", "redact-480", "redact-20", "clean-48"):
@@ -64,7 +176,8 @@ def main():
     data = "".join(f"{operation} {text.encode().hex()}\n" for operation, text in requests).encode()
     answers = []
     for program in (options.rust, options.blood):
-        run = subprocess.run([program], input=data, capture_output=True)
+        with tempfile.TemporaryDirectory() as folder:
+            run = subprocess.run([program], input=data, capture_output=True, cwd=folder)
         if run.returncode != 0:
             sys.exit(f"{program} exited {run.returncode}: {run.stderr.decode()[:2000]}")
         answers.append(run.stdout.decode().split("\n")[:-1])
@@ -80,8 +193,10 @@ def main():
         print(f"{operation}: {total - len(failures.get(operation, []))}/{total} equal")
     for operation, found in failures.items():
         for text, expected, actual in sorted(found, key=lambda item: len(item[0]))[:4]:
-            print(f"{operation} {text!r}\n  rust  {bytes.fromhex(expected).decode()!r}"
-                  f"\n  blood {bytes.fromhex(actual).decode()!r}")
+            expected, actual = bytes.fromhex(expected).decode(), bytes.fromhex(actual).decode()
+            at = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]), 0)
+            show = slice(max(at - 80, 0), at + 200)
+            print(f"{operation} {text[:1500]!r}\n  differs at {at}\n  rust  {expected[show]!r}\n  blood {actual[show]!r}")
     sys.exit(1 if failures else 0)
 
 

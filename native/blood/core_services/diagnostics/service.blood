@@ -1,0 +1,371 @@
+/// Records events, keeps the logs bounded, and builds the in-app snapshot and the exports.
+namespace core_services.diagnostics
+
+const ENTRY_LIMIT: u64 = 1_200
+const ENTRY_SUMMARY_BYTES: u64 = 480
+const ENTRY_LOG_BYTES: u64 = 16 * 1024
+const LOG_LIMIT_BYTES: u64 = 5 * 1024 * 1024
+const SNAPSHOT_ENTRIES: u64 = 200
+const TAIL_BYTES: u64 = 262_144
+const TAIL_LINES: u64 = 60
+const REFRESH_NS: u64 = 5_000_000_000
+
+priv struct Entry {
+    at_ms: u64
+    area: str
+    event: str
+    detail: str
+}
+
+/// The recent entries; the lock around it also orders writes to `current.log`.
+priv struct Journal {
+    entries: std.VecDeque<Entry>
+    redactor: Redactor
+}
+
+priv struct Master {
+    log: MasterLog
+    redactor: Redactor
+}
+
+pub struct DiagnosticsService {
+    priv directory: str
+    priv current_path: str
+    priv previous_path: str
+    priv journal: Mutex<Journal>
+    priv master: Mutex<Master>
+}
+
+pub fn DiagnosticsService.new(data_dir: str) -> DiagnosticsService needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = core_services.files.join(data_dir, "diagnostics")
+    std.sys.Fs.make_dir_all(directory)?
+    let current_path = core_services.files.join(directory, "current.log")
+    let previous_path = core_services.files.join(directory, "previous.log")
+    rotate_log(current_path, previous_path, 0)?
+    DiagnosticsService {
+        directory
+        current_path
+        previous_path
+        journal: Mutex.new(Journal { entries: std.VecDeque.new(), redactor: Redactor.new() })
+        master: Mutex.new(Master { log: MasterLog {}, redactor: Redactor.new() })
+    }
+}
+
+pub fn DiagnosticsService.close(move d: DiagnosticsService) {
+    let DiagnosticsService { directory: _, current_path: _, previous_path: _, journal, master } = move d
+    let _ = Mutex.into_inner(move journal)
+    let _ = Mutex.into_inner(move master)
+}
+
+/// Refreshes `master.log` every five seconds until `stop` is set, then once more.
+pub fn DiagnosticsService.watch_master_log(d: DiagnosticsService, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
+    loop {
+        let _ = try d.refresh_master_log()
+        if stop.wait_timeout(REFRESH_NS) { break }
+    }
+    let _ = try d.refresh_master_log()
+}
+
+pub fn DiagnosticsService.refresh_master_log(d: DiagnosticsService) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    d.master.with { mut m => m.log.refresh(d.directory, mut m.redactor)? }
+}
+
+/// Moves `current.log` to `previous.log` when `incoming_bytes` more would pass the limit.
+priv fn rotate_log(current: str, previous: str, incoming_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = try { core_services.files.metadata(current)?.len } catch {
+        error => {
+            if error.kind is .NotFound { return }
+            fail error
+        }
+    }
+    if size + incoming_bytes <= LOG_LIMIT_BYTES { return }
+    try { core_app.files.remove_file(previous)? } catch {
+        error => if !(error.kind is .NotFound) { fail error }
+    }
+    if size <= LOG_LIMIT_BYTES {
+        std.sys.Fs.rename(current, previous)?
+        return
+    }
+    keep_tail(current, previous, size - LOG_LIMIT_BYTES)?
+    let fd = std.sys.Fs.open(current, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+}
+
+/// Copies `current` from the first whole line after `start` into `previous`.
+priv fn keep_tail(current: str, previous: str, start: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.sys.Fs.open(current, .Read)?
+    defer std.sys.Fs.close_quiet(move from)
+    let at = start
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let count = std.sys.Fs.read_at(from, at, 64 * 1024, mut block)?
+        if std.bytes.find_byte_opt(block.view_of(), '\n') is .Some(newline) {
+            at += newline + 1
+            break
+        }
+        at += count
+        if count == 0 { break }
+    }
+    let to = std.sys.Fs.open(previous, .Truncate)?
+    defer std.sys.Fs.close_quiet(move to)
+    core_services.files.copy_from(from, at, to)?
+}
+
+/// Adds one redacted event to memory and to `current.log`. A disk failure loses only the disk copy.
+pub fn DiagnosticsService.record(d: DiagnosticsService, area: str, event: str, detail: str) needs { std.sys.Fs, std.sys.Clock } {
+    let at_ms = now_ms()
+    d.journal.with { mut j =>
+        let full = j.redactor.redact_trace(detail, ENTRY_LOG_BYTES)
+        if j.entries.len() == ENTRY_LIMIT { let _ = j.entries.pop_front() }
+        let entry = Entry {
+            at_ms
+            area: core_services.text.without_controls(area, 48)
+            event: core_services.text.without_controls(event, 72)
+            detail: redact(full, ENTRY_SUMMARY_BYTES)
+        }
+        let line = "$at_ms [${entry.area}] ${entry.event}: $full\n"
+        j.entries.push_back(move entry)
+        let _ = try append_line(d.current_path, d.previous_path, line)
+    }
+}
+
+priv fn append_line(current: str, previous: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rotate_log(current, previous, line.len())?
+    let fd = std.sys.Fs.open(current, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+}
+
+priv struct Shown {
+    at_ms: u64
+    value: core_app.json.Value
+}
+
+/// `at` is the time as written, which for a trace can be negative; those sort last.
+priv fn shown(entry: Entry, at: str) -> Shown {
+    let value = core_app.json.Object.new()
+        .with("atMs", core_app.json.string(at))
+        .with("area", core_app.json.string(entry.area))
+        .with("event", core_app.json.string(entry.event))
+        .with("detail", core_app.json.string(entry.detail))
+        .into_value()
+    Shown { at_ms: entry.at_ms, value: move value }
+}
+
+/// The newest 200 events, for the in-app diagnostics screen.
+pub fn DiagnosticsService.snapshot(d: DiagnosticsService) -> core_app.json.Value needs { std.sys.Fs } {
+    let found = d.journal.with { mut j =>
+        let recent: Vec<Shown> = []
+        let count = j.entries.len()
+        for i in 0..std.num.min(count, SNAPSHOT_ENTRIES) {
+            let .Some(entry) = j.entries.get(count - 1 - i) else { break }
+            recent.push(shown(entry, "${entry.at_ms}"))
+        }
+        recent
+    }
+    // The in-app diagnostics screen uses this same bounded entry contract.
+    // Read adjacent embedded-runtime traces only on an explicit snapshot request.
+    for name in ["qt-native.log", "native-streamer.log", "core-process.log"] {
+        let read = try log_tail(core_services.files.join(d.directory, name), TAIL_BYTES)
+        if read is .Ok(tail) { push_tail(mut found, name, tail) }
+    }
+    found.sort_by_key { entry => std.u64.MAX - entry.at_ms }
+    found.truncate(SNAPSHOT_ENTRIES)
+    let entries: Vec<core_app.json.Value> = []
+    for entry in found { entries.push(entry.value.clone()) }
+    let current_bytes = try { core_services.files.metadata(d.current_path)?.len } catch { std.sys.IoError { .. } => 0 }
+    core_app.json.Object.new()
+        .with("entries", core_app.json.array(move entries))
+        .with("persistent", core_app.json.bool(true))
+        .with("redacted", core_app.json.bool(true))
+        .with("currentBytes", core_app.json.u64(current_bytes))
+        .with("previousRunAvailable", core_app.json.bool(core_services.files.is_file(d.previous_path)))
+        .into_value()
+}
+
+/// Adds the dated lines among the last 60 of `tail`, newest first.
+priv fn push_tail(mut found: Vec<Shown>, name: str, tail: str) {
+    let end = if tail.ends_with("\n") { tail.len() - 1 } else { tail.len() }
+    if tail.is_empty() { return }
+    for _ in 0..TAIL_LINES {
+        let start = end
+        while start > 0 && tail.byte(start - 1) != '\n' { start -= 1 }
+        let line: view str = tail[start..end]
+        if std.bytes.find_byte_opt(line, ' ') is .Some(space) {
+            if trace_timestamp(line[0..space]) is .Some(at) {
+                // A `\r` before the newline is white space, which `redact` drops.
+                let entry = Entry {
+                    at_ms: if at < 0 { 0 } else { at.to_u64() }
+                    area: name.clone()
+                    event: "trace"
+                    detail: redact(line[space + 1..], ENTRY_SUMMARY_BYTES)
+                }
+                found.push(shown(entry, "$at"))
+            }
+        }
+        if start == 0 { return }
+        end = start - 1
+    }
+}
+
+/// The whole lines within the last `limit` bytes of a file.
+priv fn log_tail(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let cut = size > limit
+    let bytes = std.bytes.Bytes.new()
+    // One byte early, so that a cut on a line boundary keeps the whole next line.
+    let _ = std.sys.Fs.read_at(fd, if cut { size - limit - 1 } else { 0 }, if cut { limit + 1 } else { limit }, mut bytes)?
+    let content: [u8] = bytes.view_of()
+    if !cut { return std.text.from_utf8_lossy(content) }
+    match std.bytes.find_byte_opt(content, '\n') {
+        .Some(newline) => std.text.from_utf8_lossy(content[newline + 1..])
+        .None => ""
+    }
+}
+
+const EXPORT_HEADER: str = "OpenNOW Qt/Rust diagnostics\nSecrets, URLs, tokens, e-mail addresses and local user paths are redacted.\n\n"
+const RUNTIME_HEADER: str = "\nStructured runtime snapshot\n---------------------------\n"
+
+/// Writes the whole merged log, and `runtime` redacted, to a new file in the diagnostics folder.
+pub fn DiagnosticsService.export_with_runtime(d: DiagnosticsService, runtime: Option<view core_app.json.Value>) -> core_app.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(d.directory)?
+    // Serialize export with the live master writer so the copy sees one
+    // complete snapshot, including any source appends since the last tick.
+    d.master.with { mut m =>
+        let master_path = m.log.refresh(d.directory, mut m.redactor)?
+        let timestamp = now_ms()
+        while !claim_export(d.directory, timestamp)? { timestamp += 1 }
+        let path = export_path(d.directory, timestamp)
+        let temporary = "$path.tmp"
+        let size = write_export(temporary, master_path, runtime, mut m.redactor)?
+        std.sys.Fs.rename(temporary, path)?
+        core_app.json.Object.new()
+            .with("path", core_app.json.string(path))
+            .with("sizeBytes", core_app.json.u64(size))
+            .with("redacted", core_app.json.bool(true))
+            .with("runtimeSnapshotIncluded", core_app.json.bool(runtime.is_some()))
+            .with("masterLogPath", core_app.json.string(master_path))
+            .into_value()
+    }
+}
+
+priv fn export_path(directory: str, timestamp: u64) -> str {
+    core_services.files.join(directory, "opennow-diagnostics-$timestamp.txt")
+}
+
+/// Creates the temporary file for the export named by `timestamp`, unless that name is taken.
+priv fn claim_export(directory: str, timestamp: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = export_path(directory, timestamp)
+    if std.sys.Fs.exists(path)? { return false }
+    try {
+        let fd = std.sys.Fs.open("$path.tmp", .CreateNew)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        error => {
+            if error.kind is .Exists { return false }
+            fail error
+        }
+    }
+}
+
+priv fn write_export(path: str, master_path: str, runtime: Option<view core_app.json.Value>, mut redactor: Redactor) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move to)
+    std.sys.Fs.write_all(to, std.bytes.of_str(EXPORT_HEADER).view_of())?
+    {
+        let master = std.sys.Fs.open(master_path, .Read)?
+        defer std.sys.Fs.close_quiet(move master)
+        core_services.files.copy_from(master, 0, to)?
+    }
+    if runtime is .Some(value) {
+        std.sys.Fs.write_all(to, std.bytes.of_str(RUNTIME_HEADER).view_of())?
+        std.sys.Fs.write_all(to, redact_snapshot(value, mut redactor).to_vec_pretty().view_of())?
+        std.sys.Fs.write_all(to, std.bytes.of_str("\n").view_of())?
+    }
+    std.sys.Fs.size(to)?
+}
+
+/// Writes a live-acceptance manifest, refusing one of the wrong kind or with sensitive values.
+pub fn DiagnosticsService.export_acceptance(d: DiagnosticsService, manifest: core_app.json.Value) -> core_app.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, core_app.Failure } {
+    if manifest.index("schemaVersion").as_u64() != .Some(1)
+        || !manifest.index("kind").is_str("opennow.live-acceptance")
+        || !acceptance_value_is_safe(manifest) {
+        fail core_app.Failure.new("Acceptance manifest is invalid or contains sensitive values")
+    }
+    std.sys.Fs.make_dir_all(d.directory)?
+    let path = core_services.files.join(d.directory, "opennow-live-acceptance-${now_ms()}.json")
+    let temporary = "$path.tmp"
+    let bytes = manifest.to_vec_pretty()
+    bytes.push('\n')
+    core_services.files.write(temporary, bytes.view_of())?
+    std.sys.Fs.rename(temporary, path)?
+    core_app.json.Object.new()
+        .with("path", core_app.json.string(path))
+        .with("sizeBytes", core_app.json.u64(bytes.len()))
+        .with("redacted", core_app.json.bool(true))
+        .with("schemaVersion", core_app.json.u64(1))
+        .into_value()
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    if wall < 0 { 0 } else { (wall / 1_000_000).to_u64() }
+}
+
+/// A copy of `value` with every text redacted and every member with a sensitive name hidden.
+priv fn redact_snapshot(value: core_app.json.Value, mut redactor: Redactor) -> core_app.json.Value {
+    match value {
+        .Object(fields) => {
+            let out = core_app.json.Object.new()
+            for i in 0..fields.len() {
+                let key = fields.key_at(i).to_owned()
+                let hidden = false
+                for word in SENSITIVE_WORDS { if core_services.text.contains_fold(key, word, 0) { hidden = true } }
+                let next = if hidden { core_app.json.string(REDACTED) } else { redact_snapshot(fields.value_at(i), mut redactor) }
+                let _ = out.insert(key, move next)
+            }
+            out.into_value()
+        }
+        .Array(items) => {
+            let out: Vec<core_app.json.Value> = []
+            for i in 0..items.len() { out.push(redact_snapshot(items[i], mut redactor)) }
+            core_app.json.array(move out)
+        }
+        .String(text) => core_app.json.string(redactor.redact_trace(text, std.u64.MAX))
+        _ => value.clone()
+    }
+}
+
+const UNSAFE_KEYS: [str; 9] = [
+    "token", "authorization", "password", "secret", "sessionid", "processid", "executable", "filepath", "url",
+]
+const UNSAFE_PREFIXES: [str; 6] = ["http://", "https://", "wss://", "/home/", "/users/", "c:\\users\\"]
+
+priv fn acceptance_value_is_safe(value: core_app.json.Value) -> bool {
+    match value {
+        .Object(fields) => {
+            for i in 0..fields.len() {
+                for word in UNSAFE_KEYS { if core_services.text.contains_fold(fields.key_at(i), word, 0) { return false } }
+                if !acceptance_value_is_safe(fields.value_at(i)) { return false }
+            }
+            true
+        }
+        .Array(items) => {
+            for i in 0..items.len() { if !acceptance_value_is_safe(items[i]) { return false } }
+            true
+        }
+        .String(text) => {
+            for prefix in UNSAFE_PREFIXES { if core_services.text.matches_fold(text, 0, prefix) { return false } }
+            !std.text.contains(text, "@") && !core_services.text.contains_fold(text, "c:\\\\users\\\\", 0)
+        }
+        _ => true
+    }
+}
