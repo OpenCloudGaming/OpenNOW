@@ -1,0 +1,253 @@
+/// The parts of `linux/videodev2.h` and `linux/media.h` the V4L2 backends use. Names follow the
+/// headers, and `tools/v4l2_layout.py` checks every value and field against them.
+namespace platform_linux.v4l2
+
+pub const V4L2_CAP_VIDEO_M2M_MPLANE: u32 = 0x4000
+pub const V4L2_CAP_VIDEO_M2M: u32 = 0x8000
+pub const V4L2_CAP_STREAMING: u32 = 0x0400_0000
+pub const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000
+pub const V4L2_EVENT_SOURCE_CHANGE: u32 = 5
+pub const V4L2_EVENT_SRC_CH_RESOLUTION: u32 = 1
+pub const V4L2_DEC_CMD_STOP: u32 = 1
+pub const V4L2_BUF_FLAG_ERROR: u32 = 0x40
+pub const V4L2_BUF_FLAG_LAST: u32 = 0x10_0000
+pub const V4L2_SEL_TGT_COMPOSE: u32 = 0x100
+pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1
+pub const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2
+pub const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9
+pub const V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10
+pub const V4L2_MEMORY_MMAP: u32 = 1
+pub const V4L2_FIELD_NONE: u32 = 1
+pub const V4L2_COLORSPACE_DEFAULT: u32 = 0
+pub const V4L2_COLORSPACE_SMPTE170M: u32 = 1
+pub const V4L2_COLORSPACE_SMPTE240M: u32 = 2
+pub const V4L2_COLORSPACE_REC709: u32 = 3
+pub const V4L2_COLORSPACE_JPEG: u32 = 7
+pub const V4L2_COLORSPACE_BT2020: u32 = 10
+pub const V4L2_COLORSPACE_DCI_P3: u32 = 12
+pub const V4L2_YCBCR_ENC_DEFAULT: u32 = 0
+pub const V4L2_YCBCR_ENC_601: u32 = 1
+pub const V4L2_YCBCR_ENC_709: u32 = 2
+pub const V4L2_YCBCR_ENC_SYCC: u32 = 5
+pub const V4L2_YCBCR_ENC_BT2020: u32 = 6
+pub const V4L2_YCBCR_ENC_SMPTE240M: u32 = 8
+pub const V4L2_QUANTIZATION_DEFAULT: u32 = 0
+pub const V4L2_QUANTIZATION_FULL_RANGE: u32 = 1
+pub const V4L2_QUANTIZATION_LIM_RANGE: u32 = 2
+pub const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1
+pub const VIDEO_MAX_PLANES: u32 = 8
+pub const MEDIA_INTF_T_V4L_VIDEO: u32 = 0x200
+
+pub const VIDIOC_QUERYCAP: u64 = 0x8068_5600
+pub const VIDIOC_ENUM_FMT: u64 = 0xc040_5602
+pub const VIDIOC_G_FMT: u64 = 0xc0d0_5604
+pub const VIDIOC_S_FMT: u64 = 0xc0d0_5605
+pub const VIDIOC_REQBUFS: u64 = 0xc014_5608
+pub const VIDIOC_QUERYBUF: u64 = 0xc058_5609
+pub const VIDIOC_QBUF: u64 = 0xc058_560f
+pub const VIDIOC_DQBUF: u64 = 0xc058_5611
+pub const VIDIOC_STREAMON: u64 = 0x4004_5612
+pub const VIDIOC_STREAMOFF: u64 = 0x4004_5613
+pub const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc02c_564a
+pub const VIDIOC_DQEVENT: u64 = 0x8088_5659
+pub const VIDIOC_SUBSCRIBE_EVENT: u64 = 0x4020_565a
+pub const VIDIOC_G_SELECTION: u64 = 0xc040_565e
+pub const VIDIOC_DECODER_CMD: u64 = 0xc048_5660
+pub const MEDIA_IOC_G_TOPOLOGY: u64 = 0xc048_7c04
+pub const MEDIA_IOC_REQUEST_ALLOC: u64 = 0x8004_7c05
+
+@repr(C) @derive(Copy)
+pub struct Capability {
+    pub driver: [u8; 16] = [0; 16]
+    pub card: [u8; 32] = [0; 32]
+    pub bus_info: [u8; 32] = [0; 32]
+    pub version: u32 = 0
+    pub capabilities: u32 = 0
+    pub device_caps: u32 = 0
+    pub reserved: [u32; 3] = [0; 3]
+}
+
+@repr(C) @derive(Copy)
+pub struct FormatDescription {
+    pub index: u32 = 0
+    pub kind: u32 = 0
+    pub flags: u32 = 0
+    pub description: [u8; 32] = [0; 32]
+    pub pixelformat: u32 = 0
+    pub mbus_code: u32 = 0
+    pub reserved: [u32; 3] = [0; 3]
+}
+
+/// `struct v4l2_format` holds a `PixFormat` or a `PixFormatMplane` this far in.
+pub const FORMAT_PIXEL: u64 = 8
+pub const FORMAT_BYTES: u64 = 208
+
+@repr(C) @derive(Copy)
+pub struct PixFormat {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pixelformat: u32 = 0
+    pub field: u32 = 0
+    pub bytesperline: u32 = 0
+    pub sizeimage: u32 = 0
+    pub colorspace: u32 = 0
+    pub private: u32 = 0
+    pub flags: u32 = 0
+    pub ycbcr_enc: u32 = 0
+    pub quantization: u32 = 0
+    pub xfer_func: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct PlanePixFormat {
+    pub sizeimage: u32 = 0
+    pub bytesperline: u32 = 0
+    pub reserved: [u16; 6] = [0; 6]
+}
+
+@repr(C) @derive(Copy)
+pub struct PixFormatMplane {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pixelformat: u32 = 0
+    pub field: u32 = 0
+    pub colorspace: u32 = 0
+    pub plane_fmt: [PlanePixFormat; 8] = [PlanePixFormat {}; 8]
+    pub num_planes: u8 = 0
+    pub flags: u8 = 0
+    pub ycbcr_enc: u8 = 0
+    pub quantization: u8 = 0
+    pub xfer_func: u8 = 0
+    pub reserved: [u8; 7] = [0; 7]
+}
+
+@repr(C) @derive(Copy)
+pub struct RequestBuffers {
+    pub count: u32 = 0
+    pub kind: u32 = 0
+    pub memory: u32 = 0
+    pub capabilities: u32 = 0
+    pub flags: u8 = 0
+    pub reserved: [u8; 3] = [0; 3]
+}
+
+/// `m` is a union in C. Its 32-bit members are the low half: every target is little-endian.
+@repr(C) @derive(Copy)
+pub struct Plane {
+    pub bytesused: u32 = 0
+    pub length: u32 = 0
+    pub m: u64 = 0
+    pub data_offset: u32 = 0
+    pub reserved: [u32; 11] = [0; 11]
+}
+
+@repr(C) @derive(Copy)
+pub struct Timecode {
+    pub kind: u32 = 0
+    pub flags: u32 = 0
+    pub frames: u8 = 0
+    pub seconds: u8 = 0
+    pub minutes: u8 = 0
+    pub hours: u8 = 0
+    pub userbits: [u8; 4] = [0; 4]
+}
+
+/// `m` is a union in C, as in `Plane`: an MMAP offset, or the address of the planes.
+@repr(C) @derive(Copy)
+pub struct Buffer {
+    pub index: u32 = 0
+    pub kind: u32 = 0
+    pub bytesused: u32 = 0
+    pub flags: u32 = 0
+    pub field: u32 = 0
+    pub seconds: i64 = 0
+    pub microseconds: i64 = 0
+    pub timecode: Timecode = Timecode {}
+    pub sequence: u32 = 0
+    pub memory: u32 = 0
+    pub m: u64 = 0
+    pub length: u32 = 0
+    pub reserved2: u32 = 0
+    pub request_fd: i32 = 0
+}
+
+/// `changes` belongs to `V4L2_EVENT_SOURCE_CHANGE`; other events use the same bytes for their own data.
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u32 = 0
+    pub padding: u32 = 0
+    pub changes: u32 = 0
+    pub data: [u32; 15] = [0; 15]
+    pub pending: u32 = 0
+    pub sequence: u32 = 0
+    pub seconds: i64 = 0
+    pub nanoseconds: i64 = 0
+    pub id: u32 = 0
+    pub reserved: [u32; 8] = [0; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct EventSubscription {
+    pub kind: u32 = 0
+    pub id: u32 = 0
+    pub flags: u32 = 0
+    pub reserved: [u32; 5] = [0; 5]
+}
+
+@repr(C) @derive(Copy)
+pub struct DecoderCommand {
+    pub cmd: u32 = 0
+    pub flags: u32 = 0
+    pub raw: [u64; 8] = [0; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct Selection {
+    pub kind: u32 = 0
+    pub target: u32 = 0
+    pub flags: u32 = 0
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub reserved: [u32; 9] = [0; 9]
+}
+
+/// `sizes` is one width and height for a discrete size, or minimum, maximum and step of each.
+@repr(C) @derive(Copy)
+pub struct FrameSizeEnum {
+    pub index: u32 = 0
+    pub pixel_format: u32 = 0
+    pub kind: u32 = 0
+    pub sizes: [u32; 6] = [0; 6]
+    pub reserved: [u32; 2] = [0; 2]
+}
+
+@repr(C) @derive(Copy)
+pub struct MediaTopology {
+    pub topology_version: u64 = 0
+    pub num_entities: u32 = 0
+    pub reserved1: u32 = 0
+    pub ptr_entities: u64 = 0
+    pub num_interfaces: u32 = 0
+    pub reserved2: u32 = 0
+    pub ptr_interfaces: u64 = 0
+    pub num_pads: u32 = 0
+    pub reserved3: u32 = 0
+    pub ptr_pads: u64 = 0
+    pub num_links: u32 = 0
+    pub reserved4: u32 = 0
+    pub ptr_links: u64 = 0
+}
+
+/// `major` and `minor` name the device node; the rest of the C union follows them.
+@repr(C) @derive(Copy)
+pub struct MediaInterface {
+    pub id: u32 = 0
+    pub intf_type: u32 = 0
+    pub flags: u32 = 0
+    pub reserved: [u32; 9] = [0; 9]
+    pub major: u32 = 0
+    pub minor: u32 = 0
+    pub raw: [u32; 14] = [0; 14]
+}

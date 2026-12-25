@@ -77,3 +77,11 @@ pub fn Error.io(subsystem: Subsystem, code: i32) -> Error needs { sys.C } {
 pub fn Error.last_os(subsystem: Subsystem) -> Error needs { sys.C } {
     Error.io(subsystem, sys.errno())
 }
+
+/// Why a decoder probe found nothing usable, in the words capability reports show.
+@derive(Eq)
+pub struct ProbeError { pub message: str }
+
+impl std.Show for ProbeError {
+    fn show(e: ProbeError, mut s: str) { s.push(e.message) }
+}

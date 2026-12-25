@@ -248,6 +248,11 @@ pub fn DecodedVideoFrame.release(move f: DecodedVideoFrame) needs { Host } {
     if move vulkan is .Some(frame) { frame.release() }
 }
 
+/// Releases decoded pictures nobody will show.
+pub fn release_frames(move frames: Vec<DecodedVideoFrame>) needs { Host } {
+    frames.drain_with { move frame => frame.release() }
+}
+
 pub fn DecodedVideoFrame.validate(f: DecodedVideoFrame) fails { Error } {
     f.format.validate()?
     if f.vulkan is .Some(vulkan) {
