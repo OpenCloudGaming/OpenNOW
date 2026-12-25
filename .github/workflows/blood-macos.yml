@@ -19,6 +19,8 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.23"
+  # The oldest macOS this Blood release can target; anything lower is ignored and becomes 15.0.
+  MACOSX_DEPLOYMENT_TARGET: "14.4"
 
 jobs:
   packages:

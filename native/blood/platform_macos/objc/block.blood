@@ -29,13 +29,13 @@ pub const BLOCK_ONCE_DONE: i32 = 2
 @derive(Copy)
 priv struct BlockRuntimeSeal {}
 
-pub extern service BlockSys {
+pub shareable extern service BlockSys {
     fn copy_raw(blk: BlockRaw) -> Option<BlockRaw> = "_Block_copy";
     fn release_raw(blk: BlockRaw) = "_Block_release";
 }
 
 /// Sealed Objective-C block runtime service.
-pub service BlockRuntime {
+pub shareable service BlockRuntime {
     priv fn _block_seal() -> BlockRuntimeSeal;
     fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw>;
     fn release_ptr(move blk: BlockRaw);

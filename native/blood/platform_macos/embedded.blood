@@ -265,8 +265,8 @@ pub linear struct MetalFrame {
     priv sequence: u64
 }
 
-pub fn MetalFrame.width(f: MetalFrame) -> u32 needs { Media } { clamp_u32(Media.plane_width(f.frame.image, 0), 0) }
-pub fn MetalFrame.height(f: MetalFrame) -> u32 needs { Media } { clamp_u32(Media.plane_height(f.frame.image, 0), 0) }
+pub fn MetalFrame.width(f: MetalFrame) -> u32 { f.frame.width }
+pub fn MetalFrame.height(f: MetalFrame) -> u32 { f.frame.height }
 pub fn MetalFrame.sequence(f: MetalFrame) -> u64 { f.sequence }
 
 pub fn MetalFrame.presentation_time_ns(f: MetalFrame) -> u64 {
@@ -275,7 +275,7 @@ pub fn MetalFrame.presentation_time_ns(f: MetalFrame) -> u64 {
     if units > std.u64.MAX / 100 { std.u64.MAX } else { units * 100 }
 }
 
-priv fn clamp_u32(value: u64, fallback: u32) -> u32 { if value > 0xffff_ffff { fallback } else { value.to_u32() } }
+fn clamp_u32(value: u64, fallback: u32) -> u32 { if value > 0xffff_ffff { fallback } else { value.to_u32() } }
 
 pub fn MetalFrame.release(move f: MetalFrame) needs { Cf, Metal } {
     let MetalFrame { frame, state, telemetry, sequence: _ } = move f

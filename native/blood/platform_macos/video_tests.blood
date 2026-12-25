@@ -68,7 +68,7 @@ test "refuses formats this output cannot show" {
     assert deep == .Err(.Format(.UnsupportedVideoBitDepth(12)))
 }
 
-priv fn h264_test_format() -> VideoFormat fails { FormatError } {
+fn h264_test_format() -> VideoFormat fails { FormatError } {
     .H264(H264Format.new(H264ParameterSets.new(PROOF_SPS[0..23], PROOF_PPS[0..5])?, .Bt709))
 }
 

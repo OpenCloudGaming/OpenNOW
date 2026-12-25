@@ -63,7 +63,7 @@ priv fn color_frame(attachments: [(Ref, Ref)]) -> DecodedFrame needs { Cf, Media
     Cf.release(surface)
     let buffer = must(image)
     for (key, value) in attachments { Lab.set_attachment(buffer, key, value, 1) }
-    DecodedFrame { image: buffer, color_space: .Bt2020, transfer: .Pq, minimum_frame_duration_seconds: 1.0 / 120.0, timestamp_100ns: 10_000_000 }
+    DecodedFrame { image: buffer, width: 64, height: 64, color_space: .Bt2020, transfer: .Pq, minimum_frame_duration_seconds: 1.0 / 120.0, timestamp_100ns: 10_000_000 }
 }
 
 priv fn frame_transfer(frame: DecodedFrame) -> VideoTransfer needs { Cf, ColorKeys } fails { BackendError } {

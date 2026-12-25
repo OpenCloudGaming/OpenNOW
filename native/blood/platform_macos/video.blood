@@ -7,7 +7,7 @@ pub const PIXEL_FORMAT_X420: u32 = 0x78343230
 pub const PIXEL_FORMAT_XF20: u32 = 0x78663230
 pub const PIXEL_FORMAT_X444: u32 = 0x78343434
 pub const PIXEL_FORMAT_XF44: u32 = 0x78663434
-priv const CODEC_AV1: u32 = 0x61763031
+const CODEC_AV1: u32 = 0x61763031
 priv const CF_NUMBER_SINT32: i64 = 3
 priv const CF_STRING_UTF8: u32 = 0x0800_0100
 priv const DECODE_ASYNCHRONOUSLY: u32 = 1
@@ -16,6 +16,8 @@ priv const DECODE_ASYNCHRONOUSLY: u32 = 1
 /// holds the frame last calls `DecodedFrame.release`.
 pub struct DecodedFrame {
     pub image: Ref
+    pub width: u32
+    pub height: u32
     pub color_space: VideoColorSpace
     pub transfer: VideoTransfer
     pub minimum_frame_duration_seconds: f64
@@ -145,7 +147,7 @@ pub linear struct VideoDecoder {
     priv in_flight: Shared<InFlight>
 }
 
-extern service DecoderSymbols {
+shareable extern service DecoderSymbols {
     @c_symbol("opennow_blood_macos_decoded")
     fn decoded() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>;
 }
@@ -181,6 +183,8 @@ priv fn accept(context: CallbackContext, status: i32, image: Option<Ref>, presen
     let _ = Cf.retain(buffer)
     let frame = DecodedFrame {
         image: buffer
+        width: clamp_u32(Media.plane_width(buffer, 0), 0)
+        height: clamp_u32(Media.plane_height(buffer, 0), 0)
         color_space: context.color_space
         transfer: context.transfer
         minimum_frame_duration_seconds: frame_duration_seconds(duration)

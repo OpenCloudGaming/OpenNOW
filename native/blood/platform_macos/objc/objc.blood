@@ -15,7 +15,7 @@ priv struct AutoreleasePoolSeal {}
 
 priv fn objc_check(ok: bool) requires ok {}
 
-pub extern service Runtime {
+pub shareable extern service Runtime {
     priv fn pool_push() -> Option<PoolToken> = "objc_autoreleasePoolPush";
     priv fn pool_pop(token: PoolToken) = "objc_autoreleasePoolPop";
     fn sel_register(name: std.ffi.CStr) -> ObjcSel = "sel_registerName";
@@ -43,7 +43,7 @@ priv fn pop_pool(move token: PoolToken) needs { Runtime } {
 /// Sealed autorelease pool capability. External namespaces cannot implement this service or
 /// push/pop `PoolToken` handles directly; live code binds `DarwinAutoreleasePool` (requiring
 /// `Runtime`) and enters pools via `with_autorelease_pool`.
-pub service AutoreleasePool {
+pub shareable service AutoreleasePool {
     priv fn _pool_seal() -> AutoreleasePoolSeal;
     priv fn push() -> PoolToken from {};
     priv fn pop(move token: PoolToken);

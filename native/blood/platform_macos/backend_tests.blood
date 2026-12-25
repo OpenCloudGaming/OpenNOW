@@ -1,0 +1,131 @@
+namespace platform_macos
+
+test "aspect fit letterboxes without distortion" {
+    let wide = aspect_fit_viewport(1920.0, 1080.0, 1024.0, 768.0)
+    assert wide.width == 1024.0 && wide.height == 576.0 && wide.y == 96.0
+    let tall = aspect_fit_viewport(1080.0, 1920.0, 1024.0, 768.0)
+    assert tall.height == 768.0 && tall.width == 432.0 && tall.x == 296.0
+}
+
+test "shell screen rectangles are measured from the top and AppKit's from the bottom" {
+    let primary = CgRect { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 }
+    assert screen_frame_in(primary, ScreenRect { x: 100.0, y: 50.0, width: 640.0, height: 360.0 }) == CgRect { x: 100.0, y: 572.0, width: 640.0, height: 360.0 }
+    assert screen_frame_in(primary, ScreenRect { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 }).y == -98.0
+}
+
+test "scanout timing keeps the last frame time and counts skipped refreshes" {
+    let telemetry = Telemetry.new()
+    defer Telemetry.release(move telemetry)
+    let report = PresentationReport.new(telemetry)
+    defer PresentationReport.release(move report)
+    for time in [1.0f64, 1.25, 1.5, 2.25, 0.0] { report.record(time, 0.25) }
+    let timing = report.take_timing()
+    assert timing.interval_samples == 3 && timing.maximum_interval_seconds == 0.75 && timing.missed_refreshes == 2
+    assert timing.average_seconds() == 1.25 / 3.0
+    report.record(2.5, 0.25)
+    let next = report.take_timing()
+    assert next.interval_samples == 1 && next.maximum_interval_seconds == 0.25 && next.missed_refreshes == 0
+    let stats = telemetry.stats()
+    assert stats.video_presented == 5 && stats.video_scanout_skipped == 1 && stats.video_frames_dropped == 1
+}
+
+test "the diagnostics line keeps the text the Rust backend logged" {
+    let before = Counters.new().snapshot()
+    let now = BackendStats { video_submitted: 120, video_decoded: 119, video_presented: 118, video_backpressured: 1, ..before }
+    let earlier = BackendStats { video_submitted: 60, video_decoded: 60, video_presented: 60, ..before }
+    let timing = PresentationTiming { interval_samples: 2, interval_sum_seconds: 0.025, maximum_interval_seconds: 0.0125, missed_refreshes: 3 }
+    assert pipeline_line(now, earlier, timing) == "macOS video pipeline: encodedSubmitted=120 (+60) decoded=119 (+59) decodedQueueDropped=0 (+0) metalSubmitted=0 (+0) displayed=118 (+58) displayUnderflows=0 (+0) scanoutSkipped=0 (+0) totalDropped=0 (+0) backpressured=1 decodeErrors=0 presentErrors=0 scanoutAverageMs=12.500 scanoutMaximumMs=12.500 missedRefreshes=3"
+}
+
+test "missed refreshes count as one and stopping wakes the presenter" {
+    let context = RefreshContext { refreshes: Shared.new(Refreshes { generation: Atomic.new(0), stopped: Atomic.new(false) }), ready: Shared.new(std.sync.Semaphore.new(0)) }
+    defer RefreshContext.release(move context)
+    let seen: u64 = 0
+    for _ in 0..3 { context.tick() }
+    assert context.wait_next(mut seen) && seen == 3
+    context.tick()
+    assert context.wait_next(mut seen) && seen == 4
+    let woken: Atomic<u64> = Atomic.new(0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for([0u64, 1]) { side =>
+            let mine: u64 = 4
+            if side == 0 { context.stop() } else if !context.wait_next(mut mine) { let _ = woken.fetch_add(1, .Relaxed) }
+        }
+    }
+    assert woken.load(.Relaxed) == 1
+}
+
+priv fn embedded_config() -> EmbeddedBackendConfig fails { FormatError } {
+    EmbeddedBackendConfig { video: h264_test_format()?, audio: AudioFormat { sample_rate: 48_000, channels: 2 }, audio_output_device: .None, queues: QueueLimits.default() }
+}
+
+@target(os: "macos")
+test "the embedded backend decodes, pauses, reconfigures and stops" {
+    provide { Host } {
+        let config = embedded_config()?
+        let other = H264Format.new(H264ParameterSets.new(PROOF_SPS[0..23], PROOF_PPS[0..5])?, .Bt601)
+        let muted = Shared.new_atomic(true)
+        let ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready)
+        let opened: Result<MacOsBackend, BackendError> = try MacOsBackend.start_embedded(move config, move muted, ready.sink())
+        match move opened {
+            .Ok(backend) => {
+                let sink = backend.sink()
+                let timing = FrameTiming.from_90khz(90_000, 1500)
+                assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Ok(.Accepted)
+                std.sys.Clock.sleep(std.time.millis(200))
+                assert ready.len() == 1 && sink.stats().video_decoded == 1
+                assert (try backend.set_paused(true)).is_ok()
+                assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Ok(.Paused)
+                assert (try sink.submit_opus([1, 2, 3])) == .Ok(.Paused)
+                assert sink.stats().video_frames_dropped == 1
+                assert (try backend.set_paused(false)).is_ok()
+                assert (try sink.reconfigure_h264(move other)).is_ok()
+                assert (try sink.reconfigure_audio(AudioFormat { sample_rate: 24_000, channels: 1 })).is_ok()
+                assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Ok(.Accepted)
+                assert (try sink.submit_opus([])) == .Err(.EmptyOpusPacket)
+                assert backend.native_surface().is_none() && backend.fatal_failure().is_none()
+                MacOsBackend.stop(move backend)
+                assert sink.state() == .Stopped
+                assert (try sink.submit_h264(PROOF_AVCC[0..27], .Avcc, timing)) == .Err(.Stopped)
+                assert sink.stats().video_submitted == 2 && sink.stats().video_decoded == 2
+                StreamSink.release(move sink)
+            }
+            .Err(error) => {
+                std.sys.Stdio.eprintln("embedded backend did not start: ${error.message()}")
+                assert false
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "reports which video profiles this Mac decodes and imports" {
+    provide { Host } {
+        std.sys.Stdio.eprintln("hardware decode: H.264 ${probe_h264_hardware()}, H.265 ${probe_h265_hardware()}, AV1 ${probe_av1_hardware()}")
+        std.sys.Stdio.eprintln("H.265 profiles: 4:4:4 ten-bit ${probe_h265_444_ten_bit_hardware()}, HDR ${probe_h265_hdr_hardware()}, HDR 4:4:4 ${probe_h265_hdr_444_hardware()}")
+        assert probe_h264_hardware()
+    }
+}
+
+@target(os: "macos")
+test "an overlay window attaches, moves and closes on the main thread and is refused elsewhere" {
+    provide { Host } {
+        let target = SurfaceTarget.OwnedOverlay(OwnedOverlayConfig { screen_rect: ScreenRect { x: 10.0, y: 20.0, width: 320.0, height: 180.0 }, visible: false })
+        let attached: Result<SurfaceOwner, BackendError> = try SurfaceOwner.attach(target)
+        match move attached {
+            .Ok(surface) => {
+                assert AppKit.on_main_thread() != 0
+                assert surface.native_handle().ns_window.is_some()
+                assert (try surface.update_owned_overlay(ScreenRect { x: 30.0, y: 40.0, width: 640.0, height: 360.0 }, false)).is_ok()
+                assert AppKit.bounds(surface.view).width == 640.0
+                assert (try surface.update_window_child(RendererRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, true)) == .Err(.NotWindowSurface)
+                SurfaceOwner.release(move surface)
+            }
+            .Err(error) => {
+                std.sys.Stdio.eprintln("overlay not attached: ${error.message()}")
+                assert error == .MainThreadRequired && AppKit.on_main_thread() == 0
+            }
+        }
+    }
+}
