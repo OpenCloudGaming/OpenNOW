@@ -259,3 +259,156 @@ test "dropping a stale backlog keeps a newer generation's recovery" {
     let lone = drop_stale_backlog(commands, 1)
     assert lone.dropped == 1 && !lone.recovery_queued
 }
+
+/// A session that decodes through the bridge at `path`, without audio.
+priv fn bridge_session(path: str) -> (LinuxSession, std.sync.Channel<()>) needs { Host } fails { Error } {
+    let config = SessionConfig.new(format_2x2()?)
+    config.audio = .None
+    config.decoder_preference = .MediaCodecOnly
+    config.mediacodec_socket = .Some(path.clone())
+    LinuxSession.start_with_output_notifications(move config, .None, .None)?
+}
+
+/// A bridge that opens, answers every submission with a picture stamped `timestamp`, and drains.
+priv fn picture_script(timestamp: u64) -> Vec<mediacodec.Reply> {
+    [bridge_opened(), .Always { submit: bridge_results(0, [timestamp]), poll: bridge_results(0, []), drain: bridge_results(1, []) }]
+}
+
+priv fn keyframe(timestamp_us: u64) -> EncodedVideoFrame { EncodedVideoFrame { data: b"\x00\x00\x00\x01\x65", timestamp_us, keyframe: true } }
+
+/// The timestamp of the next decoded picture, or 0 when none comes in three seconds.
+priv fn next_picture(session: LinuxSession) -> u64 needs { Host } {
+    match session.recv_frame_timeout(std.time.seconds(3)) {
+        .Some(frame) => {
+            let at = frame.timestamp_us
+            frame.release()
+            at
+        },
+        .None => 0,
+    }
+}
+
+priv fn waiting_events(session: LinuxSession) -> Vec<BackendEvent> needs { Host } {
+    let seen: Vec<BackendEvent> = []
+    loop {
+        match session.try_recv_event() {
+            .Some(event) => seen.push(event),
+            .None => return seen,
+        }
+    }
+}
+
+priv fn count_kind(log: Vec<mediacodec.Request>, kind: u32) -> u64 {
+    let requests: Vec<u32> = [k for k in request_kinds(log) if k == kind]
+    requests.len()
+}
+
+test "a keyframe queued behind a reconfigure uses the decoder it opened" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let seen: u64 = 0
+        let logs = mediacodec.with_bridge<Error>([picture_script(42), picture_script(42)]) { path =>
+            let format = format_2x2()?
+            let (session, output) = bridge_session(path)?
+            // The worker cannot announce the reconfigure while this holds the state, so both commands wait.
+            let queued = session.video.state.with_mutex { mut _ =>
+                session.video_needs_keyframe.store(true, .Release)
+                let generation = session.video_generation.fetch_add(1, .AcqRel) + 1
+                let _ = session.video.commands.replace(.Reconfigure { format, generation }) { move _ => () }
+                try queue_video_command(session.video.commands, session.video.events, session.video_generation, session.video_needs_keyframe, keyframe(42))
+            }
+            seen = next_picture(session)
+            let stopped = try session.stop()
+            output.release()
+            assert queued == .Ok(.Queued) && stopped is .Ok(_)
+        }?
+        assert seen == 42
+        assert logs.len() == 2
+        assert count_kind(logs[0], mediacodec.SUBMIT) == 0 && count_kind(logs[1], mediacodec.SUBMIT) == 1
+    } } }
+}
+
+test "a session reports its start, decodes, pauses, resumes and stops" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([picture_script(7), picture_script(9)]) { path =>
+            let format = format_2x2()?
+            let (session, output) = bridge_session(path)?
+            let notified = output.recv_timeout(3_000_000_000) is .Ok(_)
+            let started = session.state() == .Running
+            // An inter-frame before the first keyframe never reaches the decoder.
+            let early = try session.submit_video(unit(1, false))
+            let first = try session.submit_video(keyframe(7))
+            let picture = next_picture(session)
+            let timings = session.decode_timings()
+
+            let paused = try session.set_paused(true)
+            let refused = try session.submit_video(keyframe(8))
+            let resumed = try session.set_paused(false)
+            let again = try session.submit_video(keyframe(9))
+            let later = next_picture(session)
+            let audio = try session.submit_audio(AudioPacket { data: [8], rtp_timestamp: 0, clock_rate_hz: 48_000, ssrc: 1 })
+            let events = waiting_events(session)
+            let stopped = try session.stop()
+            // The session gave up its last sink, so nobody waits for another message.
+            let ended = output.is_closed()
+            output.release()
+
+            assert notified && started && ended
+            assert early == .Ok(.Queued) && first == .Ok(.Queued) && picture == 7
+            assert timings.outputs_total == 1 && timings.in_flight == 0
+            assert paused is .Ok(_) && refused == .Ok(.Paused) && resumed is .Ok(_)
+            assert again == .Ok(.Queued) && later == 9
+            assert audio is .Err(e) && e.message() == "Session is unavailable: audio is disabled for this session"
+            assert stopped is .Ok(_)
+            let expected: Vec<BackendEvent> = [
+                .DecoderSelected { backend: .MediaCodec }, .StateChanged { state: .Running }, .NeedKeyframe,
+                .StateChanged { state: .Reconfiguring }, .FormatChanged { format }, .NeedKeyframe, .StateChanged { state: .Running },
+            ]
+            assert events == expected
+        }?
+        assert logs.len() == 2
+    } } }
+}
+
+test "a lost reference reopens the decoder and asks for a keyframe" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_error(2, "reference lost"), bridge_closed()], picture_script(5)]) { path =>
+            let (session, output) = bridge_session(path)?
+            let _ = try session.submit_video(keyframe(4))
+            // Submissions race the reopening, as they do in a stream, so keep offering keyframes.
+            let picture: u64 = 0
+            for _ in 0..30 {
+                let _ = try session.submit_video(keyframe(5))
+                match session.recv_frame_timeout(std.time.millis(100)) {
+                    .Some(frame) => {
+                        picture = frame.timestamp_us
+                        frame.release()
+                        break
+                    },
+                    .None => {},
+                }
+            }
+            let running = session.state() == .Running
+            let stopped = try session.stop()
+            output.release()
+            assert picture == 5 && running && stopped is .Ok(_)
+        }?
+        assert logs.len() == 2
+    } } }
+}
+
+test "a decoder that cannot open fails the start with its reason" {
+    provide { std.Unsafe } { provide { Host } {
+        let config = SessionConfig.new(format_2x2()?)
+        config.audio = .None
+        config.decoder_preference = .MediaCodecOnly
+        config.mediacodec_socket = .Some("/nonexistent/bridge")
+        let message = match try LinuxSession.start(move config, .None, .None) {
+            .Ok(session) => {
+                let _ = try session.stop()
+                "started"
+            },
+            .Err(e) => e.message(),
+        }
+        assert message == "Session is unavailable: no requested h264 decoder opened: MediaCodec I/O failed: No such file or directory (os error 2)"
+    } }
+}

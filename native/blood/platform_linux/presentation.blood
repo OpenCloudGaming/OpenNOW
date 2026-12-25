@@ -295,7 +295,7 @@ pub fn VulkanPresenter.present(mut p: VulkanPresenter, frame: DecodedVideoFrame)
     validate_standalone_color(frame.format)?
     let gpu = frame.vulkan is .Some(_) || frame.dmabuf is .Some(_)
     if frame.format.pixel_format != .Nv12 || (!gpu && frame.planes.len() != 2) {
-        fail Error.invalid("GPU presentation requires two-plane NV12, received ${frame.format.pixel_format}")
+        fail Error.invalid("GPU presentation requires two-plane NV12, received ${debug_name(frame.format.pixel_format)}")
     }
     if p.needs_reconfigure {
         fail Error.backend(.Vulkan, "presentation synchronization is invalid; call VulkanPresenter::reconfigure")
