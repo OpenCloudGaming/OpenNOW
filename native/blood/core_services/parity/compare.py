@@ -291,7 +291,7 @@ def media(rng, number):
     ends = [".png", ".PNG", ".jpg", ".webp", ".mkv", ".mp4", ".MKV", ".txt", "", ".", "-thumb.jpg", ".mkv.part"]
     name = lambda: (rng.choice(stems) + rng.choice(ends)) or "x"
     files = sorted({f"{rng.choice(['Screenshots', 'Recordings'])}/{name()}" for _ in range(rng.randint(0, 9))} - {"Screenshots/.", "Recordings/."})
-    paths = ["ROOT/" + rng.choice(["Recordings/", "Recordings/../Recordings/", "Screenshots/", "", "./Recordings//", "missing/"])
+    paths = ["ROOT/" + rng.choice(["Recordings/", "Recordings/../Recordings/", "Screenshots/", "", "./Recordings//", "missing/", "missing/deep/"])
              + rng.choice(["OpenNOW-new.mkv", "OpenNOW-game-1.mkv", "OpenNOW-a..b.mkv", "new.mkv", "OpenNOW-new.mp4", "OpenNOW-new.mkv/", "OpenNOW-", "OpenNOW-.mkv", ""]) for _ in range(3)]
     ids = [rng.choice([file.split("/")[1] for file in files] * 2 + ["", "..", ".", "a/b", "/x", "x/", "missing.png", None, 1]) for _ in range(6)]
     return {"root": f"media-{number}", "files": files, "paths": paths + rng.choice([[], ["OpenNOW-x.mkv"], [""], ["/OpenNOW-x.mkv"]]), "ids": ids,

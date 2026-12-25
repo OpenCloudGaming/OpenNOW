@@ -117,7 +117,9 @@ class Servers:
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http.daemon_threads = True
-        self.listener = socket.create_server(("127.0.0.1", 0))
+        # `localhost` is `::1` first, and Windows takes two seconds to refuse a closed port.
+        both = socket.has_dualstack_ipv6()
+        self.listener = socket.create_server(("", 0) if both else ("127.0.0.1", 0), family=socket.AF_INET6 if both else socket.AF_INET, dualstack_ipv6=both)
         self.listener.settimeout(0.02)
         self.threads = [threading.Thread(target=self.http.serve_forever, args=(0.02,)), threading.Thread(target=self.accept)]
         for thread in self.threads:

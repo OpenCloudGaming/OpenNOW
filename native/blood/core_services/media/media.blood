@@ -63,7 +63,7 @@ pub fn MediaService.validate_recording_target(m: MediaService, params: core_app.
     }
     let parent = core_services.files.parent(path) ?? fail core_app.Failure.new("Recording output has no parent directory")
     let actual = core_services.files.canonicalize(parent) catch {
-        e => fail core_app.Failure.new("Could not validate recording output directory: ${core_app.io_text(e)}")
+        e => fail core_app.Failure.new("Could not validate recording output directory: ${missing_text(parent, e)}")
     }
     if actual != expected { fail core_app.Failure.new("Recording output is outside the OpenNOW recordings directory") }
     if core_app.files.exists(core_services.files.join(recordings, ".$name.part")) {
@@ -297,6 +297,15 @@ priv fn allowed_extension(kind: Kind, name: str) -> bool {
         (.Recording, "mp4" | "webm" | "mkv" | "mov" | "avi") => true
         _ => false
     }
+}
+
+/// `e` for `path`. Windows says so when even the directory that would hold `path` is missing.
+priv fn missing_text(path: str, e: std.sys.IoError) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows && e.kind is .NotFound {
+        let holder = core_services.files.parent(path)
+        if !(holder is .Some(found) && (found.is_empty() || core_app.files.exists(found))) { return "The system cannot find the path specified. (os error 3)" }
+    }
+    core_app.io_text(e)
 }
 
 /// Lowercase letters and digits, with a dash for every other character but none at the ends.
