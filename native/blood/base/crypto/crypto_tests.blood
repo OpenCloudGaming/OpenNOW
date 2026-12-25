@@ -172,7 +172,7 @@ test "AES-CBC matches the openssl program and refuses bad padding" {
         assert std.enc.hex_str(aes_cbc_encrypt(short, iv, b"")?) == "c84af0b613435d5d9182801a9bd9320b"
         assert std.enc.hex_str(aes_cbc_encrypt(long, iv, b"exactly sixteen!")?) == "86b3e7164479223992bd403ee9fed6134d9ad04069248644f540ddd9ac5a4053"
         for text in ["", "secret", "exactly sixteen!", "more than one block of text"] {
-            for key in [short.clone(), long] { assert aes_cbc_decrypt(key, iv, aes_cbc_encrypt(key, iv, text)?)? == std.bytes.of_str(text) }
+            for key in [short.clone(), long.clone()] { assert aes_cbc_decrypt(key, iv, aes_cbc_encrypt(key, iv, text)?)? == std.bytes.of_str(text) }
         }
         let sealed = aes_cbc_encrypt(short, iv, b"secret")?
         iv[15] = iv[15] ^ 0x10
