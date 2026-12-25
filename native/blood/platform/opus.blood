@@ -107,19 +107,32 @@ fn OpusEncoder.encode(e: OpusEncoder, samples: [i16]) -> Vec<u8> needs { NativeL
 
 /// Decodes the stream's sound into the buffer the sound device plays from.
 fn MediaPipeline.run_opus(p: MediaPipeline, opus: OpusLibrary, move first: OpusDecoder) needs { NativeLoader, OpusCalls } {
+    p.decode_sound(opus, move first, .None, { samples => p.buffer_sound(samples) })
+}
+
+fn MediaPipeline.buffer_sound(p: MediaPipeline, samples: [f32]) {
+    let dropped = p.output.push_audio(samples)
+    if dropped != 0 { p.report(.QueueDropped { media: "audio-output", count: dropped }) }
+}
+
+/// Decodes `pending` and then the queue, and gives `play` stereo sound.
+fn MediaPipeline.decode_sound(p: MediaPipeline, opus: OpusLibrary, move first: OpusDecoder, pending: Option<EncodedFrame>, play: [f32] -> ()) needs { NativeLoader, OpusCalls } {
     let decoder = Vec.new_linear<OpusDecoder>()
     decoder.push_linear(move first)
     defer decoder.drain_with { move last => last.release() }
-    while p.audio.pop() is .Some(frame) {
-        let .Opus { channels: sent } = frame.codec else { continue }
-        if p.is_paused() || !p.set_channels(opus, mut decoder, std.num.clamp(sent, 1, 2)) { continue }
-        if !frame.contiguous {
-            let concealed = try decoder[0].conceal()
-            p.play(decoder[0], "opus-plc", concealed)
-        }
-        let decoded = try decoder[0].decode(frame.data)
-        p.play(decoder[0], "opus", decoded)
+    if pending is .Some(frame) { p.decode_packet(opus, mut decoder, frame, play) }
+    while p.audio.pop() is .Some(frame) { p.decode_packet(opus, mut decoder, frame, play) }
+}
+
+priv fn MediaPipeline.decode_packet(p: MediaPipeline, opus: OpusLibrary, mut decoder: Vec<OpusDecoder>, frame: EncodedFrame, play: [f32] -> ()) needs { NativeLoader, OpusCalls } {
+    let .Opus { channels: sent } = frame.codec else { return }
+    if p.is_paused() || !p.set_channels(opus, mut decoder, std.num.clamp(sent, 1, 2)) { return }
+    if !frame.contiguous {
+        let concealed = try decoder[0].conceal()
+        p.play(decoder[0], "opus-plc", concealed, play)
     }
+    let decoded = try decoder[0].decode(frame.data)
+    p.play(decoder[0], "opus", decoded, play)
 }
 
 /// Starts the thread that decodes the sound, or answers why it could not start.
@@ -161,7 +174,7 @@ priv fn MediaPipeline.set_channels(p: MediaPipeline, opus: OpusLibrary, mut deco
     }
 }
 
-priv fn MediaPipeline.play(p: MediaPipeline, decoder: OpusDecoder, step: str, decoded: Result<u64, MediaError>) {
+priv fn MediaPipeline.play(p: MediaPipeline, decoder: OpusDecoder, step: str, decoded: Result<u64, MediaError>, play: [f32] -> ()) {
     let count = match decoded {
         .Ok(count) => count,
         .Err(e) => {
@@ -170,13 +183,11 @@ priv fn MediaPipeline.play(p: MediaPipeline, decoder: OpusDecoder, step: str, de
         }
     }
     let samples = decoder.pcm[..count]
-    let dropped = if decoder.channels == 2 { p.output.push_audio(samples) } else {
-        let both: Vec<f32> = Vec.with_capacity(count * 2)
-        for sample in samples {
-            both.push(sample)
-            both.push(sample)
-        }
-        p.output.push_audio(both)
+    if decoder.channels == 2 { return play(samples) }
+    let both: Vec<f32> = Vec.with_capacity(count * 2)
+    for sample in samples {
+        both.push(sample)
+        both.push(sample)
     }
-    if dropped != 0 { p.report(.QueueDropped { media: "audio-output", count: dropped }) }
+    play(both)
 }

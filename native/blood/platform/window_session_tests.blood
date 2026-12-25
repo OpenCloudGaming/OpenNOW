@@ -100,6 +100,8 @@ priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, break
     let (host, runtime) = move created
     host.window.settings = WindowSettings { external: true, takes_input: true }
     host.window.selection = .Some(selection.clone())
+    // The decoders of Windows and macOS draw in real windows only.
+    host.window.host.window_hardware = false
     let feedback = std.sync.Channel.unbounded<MediaFeedback>()
     let asker = Asker { runtime: move runtime, to_feedback: feedback.sink(), feedback: move feedback, stream: MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() } }
     let spawned = std.sys.Thread.spawn<(Asker, bool), Showing>((move asker, breaks), std.sys.Thread.Options { name: .Some("asker") }) { move job =>

@@ -279,5 +279,8 @@ priv fn answer_script() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, platform.Rename, platform.DiskFiles } { answer_script() }
+    provide { std.sys.Host, std.Unsafe } {
+        if std.os.args().contains("window") { return provide { platform.Host, platform.StreamWindowCalls } { check_window() } }
+        provide { std.os.Libc, platform.Rename, platform.DiskFiles } { answer_script() }
+    }
 }

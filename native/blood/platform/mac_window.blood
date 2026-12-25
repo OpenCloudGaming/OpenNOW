@@ -1,0 +1,141 @@
+/// The streamer's window on macOS. VideoToolbox decodes, Metal draws and CoreAudio plays; this hands them the
+/// stream's format and the window. Only AppKit's main thread uses it.
+namespace platform
+
+priv const OVERLAY_ORDERING_NS: u64 = 100_000_000
+
+linear struct MacOutput {
+    output: OutputBuffers
+    device: str
+    /// At most one, started when the stream first describes its format.
+    backend: Vec<platform_macos.MacOsBackend>
+    /// SDL's window, only when the environment asks for one. Otherwise the backend lays its own over the shell's.
+    surface: Vec<StreamSurface>
+    stream: Extent
+    screen: platform_macos.ScreenRect
+    visible: bool = false
+    paused: bool = false
+    last_ordering: u64
+}
+
+fn MacOutput.open(output: OutputBuffers, settings: WindowSettings, stream: MediaStreamConfig, device: str) -> MacOutput needs { StreamHost } fails { MediaError } {
+    let surface = open_system_window(settings, WINDOW_HIGH_DPI, stream.shortcuts, output.captured_input, "external macOS stream window")?
+    // Fail now, and not at the first keyframe.
+    if !surface.is_empty_linear() && surface[0].window.metal_view == 0 {
+        surface.drain_with { move old => old.release() }
+        fail MediaError { message: "SDL did not create an AppKit stream window" }
+    }
+    MacOutput {
+        output: output.share(), device: device.clone(), backend: Vec.new_linear<platform_macos.MacOsBackend>(), surface: move surface
+        stream: Extent { width: std.num.max(stream.width, 1), height: std.num.max(stream.height, 1) }
+        screen: platform_macos.ScreenRect { x: 0.0, y: 0.0, width: 2.0, height: 2.0 }, last_ordering: std.sys.Clock.now()
+    }
+}
+
+fn MacOutput.release(move o: MacOutput) needs { StreamHost } {
+    let MacOutput { output, backend, surface, .. } = move o
+    // It draws in a layer of SDL's window, so it ends first.
+    backend.drain_with { move old => if std.os.target() is .MacOs { old.stop() } else { foreign(move old) } }
+    surface.drain_with { move old =>
+        old.hide()
+        old.window.forward_input(output)
+        old.release()
+    }
+    output.release()
+}
+
+/// Starts the decoder for the stream's first `format`.
+fn MacOutput.start_decoder(mut o: MacOutput, format: platform_macos.VideoFormat) -> platform_macos.StreamSink needs { StreamHost } fails { MediaError } {
+    if !(std.os.target() is .MacOs) { fail MediaError { message: "VideoToolbox is not the selected media backend" } }
+    if !o.backend.is_empty_linear() { fail MediaError { message: "macOS VideoToolbox backend is already configured" } }
+    let word = match format { .H264(_) => "", .H265(_) => "HEVC ", .Av1(_) => "AV1 " }
+    let surface = o.target()?
+    let backend = platform_macos.MacOsBackend.start(platform_macos.BackendConfig {
+        surface, video: format.clone(), audio: platform_macos.AudioFormat { sample_rate: 48_000, channels: 2 }
+        audio_output_device: if o.device.is_empty() { .None } else { .Some(o.device.clone()) }, queues: platform_macos.QueueLimits.default()
+    }, o.output.muted.share()) catch { e => fail MediaError { message: "VideoToolbox ${word}backend initialization failed: ${e.message()}" } }
+    if (try backend.set_paused(o.paused)) is .Err(e) {
+        backend.stop()
+        fail MediaError { message: "VideoToolbox pause state failed: ${e.message()}" }
+    }
+    let sink = backend.sink()
+    o.backend.push_linear(move backend)
+    sink
+}
+
+priv fn MacOutput.target(o: MacOutput) -> platform_macos.SurfaceTarget fails { MediaError } {
+    if o.surface.is_empty_linear() { return .OwnedOverlay(o.overlay()) }
+    let .Some(view) = platform_macos.BorrowedNsView.from_raw(o.surface[0].window.metal_view) else { fail MediaError { message: "SDL did not create an AppKit stream window" } }
+    .NsView(view)
+}
+
+priv fn MacOutput.overlay(o: MacOutput) -> platform_macos.OwnedOverlayConfig { platform_macos.OwnedOverlayConfig { screen_rect: o.screen, visible: o.visible && !o.paused } }
+
+/// Screen bounds in SDL's units, from the shell's pixels.
+fn mac_window_bounds(bounds: protocol.RenderSurfaceRect, scale: f32) -> protocol.RenderSurfaceRect {
+    let by = std.num.clamp(scale, 0.5, 8.0)
+    protocol.RenderSurfaceRect {
+        x: (bounds.x.to_f32() / by).round().to_i32(), y: (bounds.y.to_f32() / by).round().to_i32()
+        width: std.num.max((bounds.width.to_f32() / by).round().to_u32(), 2), height: std.num.max((bounds.height.to_f32() / by).round().to_u32(), 2)
+    }
+}
+
+fn MacOutput.place(mut o: MacOutput, surface: protocol.RenderSurface) needs { StreamHost } fails { MediaError } {
+    if !o.surface.is_empty_linear() {
+        o.visible = surface.visible
+        if surface.visible {
+            let .Some(bounds) = surface.screen_rect else { fail MediaError { message: "visible external macOS surface is missing screen bounds" } }
+            o.surface[0].window.move_to(mac_window_bounds(bounds, surface.device_scale_factor))
+        }
+        o.show_window()
+        return
+    }
+    if surface.visible {
+        let .Some(bounds) = surface.screen_rect else { fail MediaError { message: "visible macOS overlay is missing absolute screen bounds" } }
+        o.screen = platform_macos.ScreenRect { x: bounds.x.to_f64(), y: bounds.y.to_f64(), width: bounds.width.to_f64(), height: bounds.height.to_f64() }
+    }
+    o.visible = surface.visible
+    o.move_overlay("update")?
+}
+
+priv fn MacOutput.move_overlay(mut o: MacOutput, step: str) needs { StreamHost } fails { MediaError } {
+    if !(std.os.target() is .MacOs) || o.backend.is_empty_linear() { return }
+    let place = o.overlay()
+    o.backend[0].update_owned_overlay(place) catch { e => fail MediaError { message: "macOS overlay $step failed: ${e.message()}" } }
+}
+
+/// Shows SDL's window while there is something to see, and gives the program the menu bar.
+priv fn MacOutput.show_window(mut o: MacOutput) needs { StreamHost } {
+    if !o.visible || o.paused { return o.surface[0].hide() }
+    if std.os.target() is .MacOs { platform_macos.activate_stream_application() }
+    o.surface[0].show()
+}
+
+fn MacOutput.set_paused(mut o: MacOutput, paused: bool) needs { StreamHost } fails { MediaError } {
+    o.paused = paused
+    if !o.surface.is_empty_linear() {
+        o.surface[0].set_paused(paused)
+        o.show_window()
+    }
+    if !(std.os.target() is .MacOs) || o.backend.is_empty_linear() { return }
+    o.backend[0].set_paused(paused) catch { e => fail MediaError { message: "macOS media pause failed: ${e.message()}" } }
+    if o.surface.is_empty_linear() { o.move_overlay("pause")? }
+}
+
+/// Handles the window's events. The video thread reports the pictures.
+fn MacOutput.pump(mut o: MacOutput) -> WindowEvent needs { StreamHost } {
+    if !o.surface.is_empty_linear() { o.surface[0].pump(o.stream, o.output) }
+    if o.backend.is_empty_linear() { return .Quiet }
+    if o.backend[0].fatal_failure() is .Some(failure) { return .HardwareFailed("${failure.subsystem.name()} backend failed: ${failure.message}") }
+    let now = std.sys.Clock.now()
+    if !(std.os.target() is .MacOs) || !o.surface.is_empty_linear() || now.saturating_sub(o.last_ordering) < OVERLAY_ORDERING_NS { return .Quiet }
+    o.last_ordering = now
+    match try o.backend[0].refresh_overlay_ordering() { .Ok(_) => .Quiet, .Err(e) => .HardwareFailed("macOS overlay ordering refresh failed: ${e.message()}") }
+}
+
+fn MacOutput.update_cursor(mut o: MacOutput, message: [u8]) needs { StreamHost } { if !o.surface.is_empty_linear() { o.surface[0].update_cursor(message, o.stream) } }
+
+fn MacOutput.toggle_pointer_lock(mut o: MacOutput) needs { StreamHost } fails { MediaError } {
+    if o.surface.is_empty_linear() { fail MediaError { message: NO_WINDOW_CONTROL.clone() } }
+    o.surface[0].toggle_pointer_lock()
+}

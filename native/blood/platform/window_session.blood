@@ -47,18 +47,23 @@ linear struct LiveWindow {
     stream: MediaStreamConfig
     device: str
     pictures: WindowPictures
+    bridge: WindowsBridge
+    /// What the session's video thread asks of the macOS decoder, which only this thread may own.
+    mac_commands: std.sync.Channel<MacCommand>
     /// One, except while it is being replaced.
-    output: Vec<DrawnOutput>
+    output: Vec<WindowOutput>
     playing: bool = false
 }
 
 priv fn LiveWindow.close_output(mut l: LiveWindow) needs { StreamHost } {
-    std.mem.replace(mut l.output, Vec.new_linear<DrawnOutput>()).drain_with { move old => old.release() }
+    std.mem.replace(mut l.output, Vec.new_linear<WindowOutput>()).drain_with { move old => old.release() }
 }
 
 priv fn LiveWindow.release(move l: LiveWindow) needs { StreamHost } {
     l.close_output()
-    let LiveWindow { feedback, pictures, output, .. } = move l
+    let LiveWindow { feedback, pictures, bridge, mac_commands, output, .. } = move l
+    std.sync.Channel.close_drain(move mac_commands) { move command => command.release() }
+    bridge.release()
     std.sync.Sink.release(move feedback)
     pictures.release()
     output.drain_with { move none => none.release() }
@@ -127,8 +132,8 @@ priv fn WindowLoop.apply(mut w: WindowLoop, move command: HostCommand) -> bool n
         .Window(asked) => w.apply_window(move asked)
         .Cursor(update) => if !w.live.is_empty_linear() { w.live[0].output[0].update_cursor(update.bytes) }
         .Pause { paused } => {
-            w.paused = paused
-            if !w.live.is_empty_linear() { w.live[0].output[0].set_paused(paused) }
+            let done = w.live.is_empty_linear() || (try w.live[0].output[0].set_paused(paused)).is_ok()
+            if done { w.paused = paused }
         }
         .Stop => {
             w.close()
@@ -162,9 +167,8 @@ priv fn WindowLoop.apply_window(mut w: WindowLoop, move asked: WindowCommand) ne
             std.sync.Sink.release(move reply)
         }
         .TogglePointerLock { reply } => {
-            let active = !w.live.is_empty_linear()
-            if active { w.live[0].output[0].toggle_pointer_lock() }
-            let _ = reply.try_send(if active { .Ok(()) } else { .Err(MediaError { message: "native media output is not active" }) })
+            let toggled: Result<(), MediaError> = if w.live.is_empty_linear() { .Err(MediaError { message: "native media output is not active" }) } else { try w.live[0].output[0].toggle_pointer_lock() }
+            let _ = reply.try_send(toggled)
             std.sync.Sink.release(move reply)
         }
         .FallBack { reason } => w.fall_back(reason)
@@ -172,28 +176,56 @@ priv fn WindowLoop.apply_window(mut w: WindowLoop, move asked: WindowCommand) ne
 }
 
 /// Opens an output for the live session, where the shell wants it.
-priv fn WindowLoop.open_output(mut w: WindowLoop, with_vulkan: bool) needs { StreamHost } fails { MediaError } {
+priv fn WindowLoop.open_output(mut w: WindowLoop, kind: OutputKind) needs { StreamHost } fails { MediaError } {
     w.live[0].close_output()
-    let opened = DrawnOutput.open(w.host.output, w.settings, w.live[0].stream, w.live[0].device, w.live[0].pictures, with_vulkan)?
-    let placed: Result<(), MediaError> = if w.surface is .Some(surface) { try opened.place(surface) } else { .Ok(()) }
-    if placed is .Err(e) {
+    let opened = WindowOutput.open(kind, w.host.output, w.settings, w.probes, w.live[0].stream, w.live[0].device, w.live[0].pictures, w.live[0].bridge)?
+    let ready: Result<(), MediaError> = try {
+        if w.surface is .Some(surface) { opened.place(surface)? }
+        opened.set_paused(w.paused)?
+    }
+    if ready is .Err(e) {
         opened.release()
         fail e
     }
-    opened.set_paused(w.paused)
     w.live[0].output.push_linear(move opened)
+}
+
+/// How Windows and macOS show `codec`: with their own decoder until that has failed.
+priv fn WindowLoop.system_kind(w: WindowLoop, codec: MediaVideoCodec) -> OutputKind {
+    match std.os.target() {
+        .MacOs => if w.host.window_hardware { .Mac } else { .Sdl }
+        .Windows => if w.host.window_hardware { .Windows { mode: .Hardware } } else if codec != .H264 { .Windows { mode: .Software } } else { .Sdl }
+        _ => .Sdl
+    }
 }
 
 /// Draws the rest of the session with SDL, unless this build forbids it.
 priv fn WindowLoop.replace_output(mut w: WindowLoop, hardware_error: str) needs { StreamHost } fails { MediaError } {
     if platform_linux.HARDWARE_ONLY { fail MediaError { message: hardware_error.clone() } }
-    w.open_output(false)?
+    w.open_output(.Sdl)?
     w.live[0].playing = false
 }
 
 priv fn WindowLoop.fail_session(mut w: WindowLoop, move message: str) needs { StreamHost } {
     w.live[0].report(.OutputError { message })
     w.close()
+}
+
+/// Goes on in software after the decoder of Windows or macOS failed.
+priv fn WindowLoop.leave_hardware(mut w: WindowLoop, move reason: str) needs { StreamHost } {
+    let windows = std.os.target() is .Windows
+    let codec = w.live[0].stream.codec
+    w.host.window_hardware = false
+    if !windows { w.probes.turn_off_mac(.None) } else if codec == .H264 { w.live[0].bridge.go_on_in_software() }
+    match try w.open_output(w.system_kind(codec)) {
+        .Ok(_) => {
+            w.live[0].playing = false
+            let from = if windows { "Media Foundation/D3D11/WASAPI" } else { "VideoToolbox/Metal/CoreAudio" }
+            w.live[0].report(.BackendFallback { from, to: software_name(codec), reason })
+            if windows { w.live[0].report(.RequestKeyframe { mid: w.live[0].bridge.mid(), reason: "D3D11 device recovery failed" }) }
+        }
+        .Err(e) => w.fail_session("${if windows { "D3D11" } else { "macOS hardware" }} output failed ($reason); software fallback failed: ${e.message}")
+    }
 }
 
 /// Goes on in software after the Linux decoder failed. The video thread changes over by itself.
@@ -226,13 +258,16 @@ priv fn WindowLoop.place(mut w: WindowLoop, surface: protocol.RenderSurface) -> 
 
 /// Keeps the window going. It reports the first picture of each way of drawing.
 priv fn WindowLoop.pump(mut w: WindowLoop) needs { StreamHost } {
+    w.answer_mac_session()
     if w.live.is_empty_linear() { return }
     match try w.live[0].output[0].pump() {
-        .Ok(.None) => ()
-        .Ok(.Some(backend)) => if !w.live[0].playing {
+        .Ok(.Quiet) => ()
+        .Ok(.Shown(backend)) => if !w.live[0].playing {
             w.live[0].playing = true
             w.live[0].report(.PlaybackStarted { backend })
         }
+        .Ok(.Report(feedback)) => w.live[0].report(feedback)
+        .Ok(.HardwareFailed(reason)) => w.leave_hardware(reason)
         .Err(e) => {
             if w.live[0].output[0].uses_vulkan() && (try w.replace_output(e.message)).is_ok() {
                 w.live[0].report(.BackendFallback { from: "Linux decoder/Vulkan", to: "Linux decoder/SDL NV12", reason: "Linux Vulkan presentation failed: ${e.message}" })
@@ -243,6 +278,50 @@ priv fn WindowLoop.pump(mut w: WindowLoop) needs { StreamHost } {
     }
 }
 
+/// Starts the macOS decoder when the session's video thread asks. Pausing and stopping reach the window by themselves.
+priv fn WindowLoop.answer_mac_session(mut w: WindowLoop) needs { StreamHost } {
+    while !w.live.is_empty_linear() {
+        match move w.live[0].mac_commands.try_recv() {
+            .Ok(command) => match move command {
+                .Start { format, reply } => {
+                    let started = try w.start_mac_decoder(format)
+                    match move reply.try_send(move started) {
+                        .Ok(_) => ()
+                        .Err(refused) => {
+                            let late = match move refused { .Full { item } => item, .Closed { item } => item }
+                            match move late { .Ok(sink) => if std.os.target() is .MacOs { sink.release() } else { foreign(move sink) }, .Err(_) => () }
+                        }
+                    }
+                    std.sync.Sink.release(move reply)
+                }
+                .Pause { .. } | .Stop => ()
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+/// H.264 goes on in software when the decoder does not start. The other codecs cannot.
+priv fn WindowLoop.start_mac_decoder(mut w: WindowLoop, format: platform_macos.VideoFormat) -> platform_macos.StreamSink needs { StreamHost } fails { MacRefusal } {
+    if w.live[0].output[0].mac.is_empty_linear() { fail MacRefusal { message: "VideoToolbox is not the selected media backend" } }
+    let refused = match move (try w.live[0].output[0].mac[0].start_decoder(format)) { .Ok(sink) => return sink, .Err(e) => e }
+    let codec = w.live[0].stream.codec
+    if codec != .H264 {
+        w.probes.turn_off_mac(.Some(codec))
+        fail MacRefusal { message: refused.message }
+    }
+    w.probes.turn_off_mac(.None)
+    w.host.window_hardware = false
+    if (try w.open_output(.Sdl)) is .Err(e) {
+        w.close()
+        fail MacRefusal { message: "VideoToolbox startup failed (${refused.message}); software output fallback also failed: ${e.message}" }
+    }
+    fail MacRefusal { message: refused.message, software: true }
+}
+
+/// How reports name the software that takes over.
+priv fn software_name(codec: MediaVideoCodec) -> str { if std.os.target() is .Windows && codec != .H264 { "Media Foundation software/D3D11/WASAPI" } else { "OpenH264/SDL" } }
+
 /// Opens the window, then starts the threads that decode for it.
 priv fn WindowLoop.start(mut w: WindowLoop, start: WindowStart) -> MediaSession needs { StreamHost } fails { MediaError } {
     w.close()
@@ -252,14 +331,20 @@ priv fn WindowLoop.start(mut w: WindowLoop, start: WindowStart) -> MediaSession 
     let decoder: Option<platform_linux.DecoderPreference> = .None
     if selection.path is .Hardware(preference) && !w.gave_up.with({ flag => flag.load(.Acquire) }) { decoder = .Some(preference) }
     w.live.push_linear(LiveWindow {
-        feedback: start.feedback.share(), stream: start.stream.clone(), device: start.device.clone(), pictures: WindowPictures.new(), output: Vec.new_linear<DrawnOutput>()
+        feedback: start.feedback.share(), stream: start.stream.clone(), device: start.device.clone(), pictures: WindowPictures.new()
+        bridge: WindowsBridge.new(), mac_commands: std.sync.Channel.unbounded<MacCommand>(), output: Vec.new_linear<WindowOutput>()
     })
-    let with_vulkan = decoder.is_some() && selection.use_vulkan_output
-    if (try w.open_output(with_vulkan)) is .Err(e) {
-        if !with_vulkan { fail e }
-        w.replace_output(e.message)?
-        w.live[0].report(.BackendFallback { from: "Linux decoder/Vulkan", to: "Linux decoder/SDL NV12", reason: e.message })
+    let codec = start.stream.codec
+    let kind: OutputKind = if decoder.is_some() && selection.use_vulkan_output { .Vulkan } else { w.system_kind(codec) }
+    if (try w.open_output(kind)) is .Err(e) {
+        let .Some(from) = kind.hardware_name() else { fail e }
+        if platform_linux.HARDWARE_ONLY { fail e }
+        w.host.window_hardware = false
+        w.open_output(w.system_kind(codec))?
+        w.live[0].report(.BackendFallback { from, to: if kind == .Vulkan { "Linux decoder/SDL NV12" } else { software_name(codec) }, reason: e.message })
     }
+    if !w.live[0].output[0].windows.is_empty_linear() { return w.start_windows(start)? }
+    if !w.live[0].output[0].mac.is_empty_linear() { return w.start_mac(start)? }
     if selection.fallback_reason is .Some(reason) {
         let to = if selection.path is .Hardware(_) { "Linux decoder/SDL NV12" } else { "OpenH264/SDL" }
         w.live[0].report(.BackendFallback { from: "Linux Vulkan presentation", to, reason })
@@ -312,9 +397,38 @@ priv fn WindowLoop.start_software(w: WindowLoop, start: WindowStart) -> MediaSes
 priv fn MediaSession.finish_window(move s: MediaSession, move failed: Option<str>, opus: OpusLibrary, move sound: OpusDecoder) -> MediaSession needs { StreamHost } fails { MediaError } {
     let problem = failed
     if problem.is_none() { problem = s.start_opus("opennow-opus-decode", opus, move sound) } else { sound.release() }
-    if problem is .Some(message) {
+    s.unless(problem)?
+}
+
+priv fn WindowLoop.start_windows(w: WindowLoop, start: WindowStart) -> MediaSession needs { StreamHost } fails { MediaError } {
+    let opus = OpusLibrary.open()?
+    let sound = OpusDecoder.open(opus, 2)?
+    let bridge = w.live[0].bridge
+    let session = w.session(start, .WindowsWindow { desynced: bridge.desynced.share() })
+    let feed = WindowsFeed { pipeline: session.pipeline.share(), bridge: bridge.share() }
+    let failed = session.start_window_worker("opennow-${start.stream.codec.label()}-decode", .Windows { feed: move feed, pictures: w.live[0].pictures.share() })
+    if failed.is_none() {
+        let listener = WindowsFeed { pipeline: session.pipeline.share(), bridge: bridge.share() }
+        failed = session.start_window_worker("opennow-opus-decode", .WindowsSound { feed: move listener, opus, decoder: move sound })
+    } else { sound.release() }
+    session.unless(failed)?
+}
+
+priv fn WindowLoop.start_mac(w: WindowLoop, start: WindowStart) -> MediaSession needs { StreamHost } fails { MediaError } {
+    let media = MacMedia.new(w.live[0].mac_commands.sink(), true)
+    let session = w.session(start, .Mac(media.share()))
+    let feed = MacFeed { pipeline: session.pipeline.share(), media: media.share() }
+    let failed = session.start_window_worker("opennow-videotoolbox-${start.stream.codec.label()}-submit", .Mac { feed: move feed, pictures: w.live[0].pictures.share() })
+    if failed.is_none() { failed = session.start_window_worker("opennow-coreaudio-submit", .MacSound(MacFeed { pipeline: session.pipeline.share(), media: media.share() })) }
+    media.release()
+    session.unless(failed)?
+}
+
+/// The session, or its end when a thread `failed` to start.
+priv fn MediaSession.unless(move s: MediaSession, failed: Option<str>) -> MediaSession needs { StreamHost } fails { MediaError } {
+    if failed is .Some(message) {
         s.stop()
-        fail MediaError { message }
+        fail MediaError { message: message.clone() }
     }
     s
 }
@@ -385,7 +499,7 @@ fn WindowFeed.give_up(f: WindowFeed, move reason: str) {
 fn WindowFeed.run_video(f: WindowFeed) needs { MediaHost, OpenH264Calls } {
     let p = f.feed.pipeline
     while p.video.pop() is .Some(frame) {
-        if f.has_given_up() { return f.run_software(frame) }
+        if f.has_given_up() { return p.run_software(f.pictures, frame) }
         if p.is_paused() { continue }
         let (accepted, keyframe) = (frame.accepted(), frame.keyframe)
         match move f.feed.offer(move frame) {
@@ -402,16 +516,24 @@ fn WindowFeed.run_video(f: WindowFeed) needs { MediaHost, OpenH264Calls } {
 }
 
 /// Decodes the rest of the session with OpenH264, from `pending` on.
-priv fn WindowFeed.run_software(f: WindowFeed, pending: EncodedFrame) needs { MediaHost, OpenH264Calls } {
-    let p = f.feed.pipeline
+priv fn MediaPipeline.run_software(p: MediaPipeline, pictures: WindowPictures, pending: EncodedFrame) needs { MediaHost, OpenH264Calls } {
     match move (try open_software()) {
         .Err(e) => p.report(.DecoderError { codec: "h264", message: e.message })
         .Ok(decoder) => {
-            let worker = SoftwareWorker.new(move decoder, f.pictures.software.share())
+            let worker = SoftwareWorker.new(move decoder, pictures.software.share())
             if !p.is_paused() { worker.decode(p, pending) }
             worker.run(p)
             worker.release()
         }
+    }
+}
+
+/// Decodes the rest of the sound with Opus, from `pending` on.
+priv fn MediaPipeline.run_own_opus(p: MediaPipeline, pending: EncodedFrame) needs { MediaHost } {
+    let opus = OpusLibrary.open() catch { e => return p.report(.DecoderError { codec: "opus", message: e.message }) }
+    match move (try OpusDecoder.open(opus, 2)) {
+        .Ok(decoder) => p.decode_sound(opus, move decoder, .Some(pending.clone()), { samples => p.buffer_sound(samples) })
+        .Err(e) => p.report(.DecoderError { codec: "opus", message: e.message })
     }
 }
 
@@ -454,6 +576,10 @@ linear enum WindowWork {
     Software { pipeline: MediaPipeline, worker: SoftwareWorker }
     Feed(WindowFeed)
     Watch { feed: WindowFeed, ready: std.sync.Channel<()> }
+    Windows { feed: WindowsFeed, pictures: WindowPictures }
+    WindowsSound { feed: WindowsFeed, opus: OpusLibrary, decoder: OpusDecoder }
+    Mac { feed: MacFeed, pictures: WindowPictures }
+    MacSound(MacFeed)
 }
 
 /// Runs to the end of the session, or only lets go when `runs` is false.
@@ -472,6 +598,24 @@ priv fn WindowWork.finish(move w: WindowWork, runs: bool) needs { MediaHost, Ope
             if runs { feed.watch(ready) }
             feed.release()
             ready.release()
+        }
+        .Windows { feed, pictures } => {
+            if std.os.target() is .Windows && runs && feed.run_video() is .Some(rest) { feed.pipeline.run_software(pictures, rest) }
+            feed.release()
+            pictures.release()
+        }
+        .WindowsSound { feed, opus, decoder } => {
+            if std.os.target() is .Windows && runs { feed.run_sound(opus, move decoder) } else { decoder.release() }
+            feed.release()
+        }
+        .Mac { feed, pictures } => {
+            if std.os.target() is .MacOs && runs && feed.run_video() is .Some(rest) { feed.pipeline.run_software(pictures, rest) }
+            feed.release()
+            pictures.release()
+        }
+        .MacSound(feed) => {
+            if std.os.target() is .MacOs && runs && feed.run_audio() is .Some(rest) { feed.pipeline.run_own_opus(rest) }
+            feed.release()
         }
     }
 }

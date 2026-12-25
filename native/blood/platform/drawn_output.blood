@@ -131,14 +131,14 @@ linear struct DrawnOutput {
 
 fn DrawnOutput.open(output: OutputBuffers, settings: WindowSettings, stream: MediaStreamConfig, device: str, pictures: WindowPictures, with_vulkan: bool) -> DrawnOutput needs { StreamHost } fails { MediaError } {
     if !with_vulkan && platform_linux.HARDWARE_ONLY { fail MediaError { message: HARDWARE_ONLY_ERROR.clone() } }
-    let sdl = SdlVideo.start(settings)?
+    let sdl = SdlVideo.start(settings, .Ours)?
     if with_vulkan && vulkan_refusal(sdl.driver_name(), settings.external) is .Some(message) {
         sdl.stop()
         fail MediaError { message }
     }
     let flags = if with_vulkan { WINDOW_VULKAN | WINDOW_HIGH_DPI } else if settings.external && std.os.target() is .Linux { WINDOW_HIGH_DPI } else { 0 }
     let what = if with_vulkan { "native Vulkan window" } else { "native video window" }
-    let surface = match move (try StreamSurface.open(sdl, settings, flags, stream.shortcuts, output.captured_input)) {
+    let surface = match move (try StreamSurface.open(sdl, settings, .Ours, flags, stream.shortcuts, output.captured_input)) {
         .Ok(surface) => surface
         .Err(e) => fail MediaError { message: "$what creation failed: ${e.message}" }
     }
@@ -256,4 +256,4 @@ fn DrawnOutput.update_cursor(mut o: DrawnOutput, message: [u8]) needs { StreamHo
     o.surface.update_cursor(message, stream)
 }
 
-fn DrawnOutput.toggle_pointer_lock(mut o: DrawnOutput) needs { StreamHost } { o.surface.window.toggle_pointer_lock() }
+fn DrawnOutput.toggle_pointer_lock(mut o: DrawnOutput) needs { StreamHost } { o.surface.toggle_pointer_lock() }

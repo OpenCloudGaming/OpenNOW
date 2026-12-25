@@ -53,6 +53,19 @@ fn VideoProbes.mac_decoders(p: VideoProbes) -> MacDecoders needs { Host } {
     }
 }
 
+/// Turns off the decoder of `codec`, or without one all of them, after it failed.
+fn VideoProbes.turn_off_mac(p: VideoProbes, codec: Option<MediaVideoCodec>) {
+    p.mac.with_mutex { mut known =>
+        let found = known ?? MacDecoders { h264: false, h265: false, av1: false }
+        known = .Some(match codec {
+            .None => MacDecoders { h264: false, h265: false, av1: false }
+            .Some(.H264) => MacDecoders { h264: false, ..found }
+            .Some(.H265) => MacDecoders { h265: false, ..found }
+            .Some(.Av1) => MacDecoders { av1: false, ..found }
+        })
+    }
+}
+
 /// Whether the streamer's own window would show and play through the system's hardware path rather than SDL.
 fn VideoProbes.window_hardware(p: VideoProbes) -> bool needs { Host } {
     match std.os.target() {

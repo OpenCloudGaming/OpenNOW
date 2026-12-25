@@ -127,8 +127,17 @@ linear struct StreamWindow {
 bundle WindowHost = { MediaHost, SdlWindowCalls }
 
 /// Starts SDL's video before there is a window, because the kind of window depends on the video driver.
-fn SdlVideo.start(settings: WindowSettings) -> SdlVideo needs { WindowHost } fails { MediaError } {
+fn SdlVideo.start(settings: WindowSettings, painter: Painter) -> SdlVideo needs { WindowHost } fails { MediaError } {
     let sdl = SdlVideo.open() catch { e => fail MediaError { message: "SDL initialization failed: ${e.message}" } }
+    if painter == .System {
+        // Moving the mouse back to the middle for relative motion rounds it, which shows in fast games.
+        let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_MOUSE_RELATIVE_MODE_WARP", c"0")
+        let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_MOUSE_RELATIVE_SCALING", c"0")
+        if std.os.target() is .Windows {
+            let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_WINDOWS_DPI_AWARENESS", c"permonitorv2")
+            let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_WINDOWS_DPI_SCALING", c"1")
+        }
+    }
     if settings.prefers_x11 { let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_VIDEODRIVER", c"x11") }
     if SdlCalls.init(sdl.init, SDL_VIDEO) != 0 { fail MediaError { message: "SDL video initialization failed: ${sdl.last_error()}" } }
     sdl

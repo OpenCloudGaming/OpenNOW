@@ -2,7 +2,7 @@
 namespace platform
 
 /// A session without threads or a decoder, and the far ends of its channels.
-priv linear struct Rig {
+linear struct Rig {
     session: MediaSession
     media: LinuxMedia
     graphics: RenderThreadGraphics
@@ -10,7 +10,7 @@ priv linear struct Rig {
     commands: std.sync.Channel<HostCommand>
 }
 
-priv fn Rig.new(stream: MediaStreamConfig) -> Rig needs { std.sys.Clock } {
+fn Rig.new(stream: MediaStreamConfig) -> Rig needs { std.sys.Clock } {
     let feedback = std.sync.Channel.unbounded<MediaFeedback>()
     let commands = std.sync.Channel.unbounded<HostCommand>()
     let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
@@ -22,7 +22,7 @@ priv fn Rig.new(stream: MediaStreamConfig) -> Rig needs { std.sys.Clock } {
     Rig { session: move session, media: move media, graphics: move graphics, feedback: move feedback, commands: move commands }
 }
 
-priv fn Rig.release(move r: Rig) needs { MediaHost } {
+fn Rig.release(move r: Rig) needs { MediaHost } {
     let Rig { session, media, graphics, feedback, commands } = move r
     session.stop()
     media.release()
@@ -46,7 +46,7 @@ priv fn Rig.command(r: Rig) -> str {
     }
 }
 
-priv fn Rig.next(r: Rig) -> Option<MediaFeedback> { match r.feedback.try_recv() { .Ok(found) => .Some(found), .Err(_) => .None } }
+fn Rig.next(r: Rig) -> Option<MediaFeedback> { match r.feedback.try_recv() { .Ok(found) => .Some(found), .Err(_) => .None } }
 
 priv fn next_of(feedback: std.sync.Channel<MediaFeedback>, wanted: MediaFeedback -> bool) -> Option<MediaFeedback> {
     for _ in 0..200 {

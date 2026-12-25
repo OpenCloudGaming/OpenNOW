@@ -1,0 +1,104 @@
+/// The ways the streamer's window can show and play a session. The window loop uses whichever one is open.
+namespace platform
+
+@derive(Copy, Eq, Show)
+enum OutputKind {
+    Sdl
+    /// Linux.
+    Vulkan
+    /// Media Foundation and Direct3D.
+    Windows { mode: platform_windows.WindowsDecoderMode }
+    /// VideoToolbox and Metal.
+    Mac
+}
+
+/// How this system's hardware path is named in a report that it did not start.
+fn OutputKind.hardware_name(k: OutputKind) -> Option<str> {
+    match k {
+        .Vulkan => .Some("Linux decoder/Vulkan"), .Windows { mode: .Hardware } => .Some("Media Foundation/Direct3D/WASAPI"), .Mac => .Some("VideoToolbox/Metal/CoreAudio")
+        .Sdl | .Windows { mode: .Software } => .None
+    }
+}
+
+/// What happened in the window since the last look.
+@derive(Eq)
+enum WindowEvent {
+    Quiet
+    /// Showed a picture, and how.
+    Shown(str)
+    Report(MediaFeedback)
+    /// The hardware path of Windows or macOS is gone. Software may go on.
+    HardwareFailed(str)
+}
+
+/// One of these is there.
+linear struct WindowOutput {
+    drawn: Vec<DrawnOutput>
+    windows: Vec<WindowsOutput>
+    mac: Vec<MacOutput>
+}
+
+fn WindowOutput.open(
+    kind: OutputKind, output: OutputBuffers, settings: WindowSettings, probes: VideoProbes, stream: MediaStreamConfig, device: str, pictures: WindowPictures, bridge: WindowsBridge,
+) -> WindowOutput needs { StreamHost } fails { MediaError } {
+    let (drawn, windows, mac) = (Vec.new_linear<DrawnOutput>(), Vec.new_linear<WindowsOutput>(), Vec.new_linear<MacOutput>())
+    let opened: Result<(), MediaError> = try {
+        match kind {
+            .Sdl | .Vulkan => drawn.push_linear(DrawnOutput.open(output, settings, stream, device, pictures, kind == .Vulkan)?)
+            .Windows { mode } => windows.push_linear(WindowsOutput.open(output, settings, stream, device, bridge, probes.windows_api(stream.codec, mode), mode)?)
+            .Mac => mac.push_linear(MacOutput.open(output, settings, stream, device)?)
+        }
+    }
+    let made = WindowOutput { drawn: move drawn, windows: move windows, mac: move mac }
+    if opened is .Err(e) {
+        made.release()
+        fail e
+    }
+    made
+}
+
+/// Media Foundation's software decoder has no Direct3D 12 path.
+priv fn VideoProbes.windows_api(p: VideoProbes, codec: MediaVideoCodec, mode: platform_windows.WindowsDecoderMode) -> platform_windows.WindowsGraphicsApi needs { Host } {
+    if mode == .Software { return .D3d11 }
+    let has_12 = platform_windows.WindowsBackend.probe_for(.D3d12, .None).bundled_backend_available()
+    windows_graphics_api(codec, policy_allows(p.policy, "d3d12"), policy_allows(p.policy, "d3d11"), has_12)
+}
+
+fn WindowOutput.release(move o: WindowOutput) needs { StreamHost } {
+    let WindowOutput { drawn, windows, mac } = move o
+    drawn.drain_with { move old => old.release() }
+    windows.drain_with { move old => old.release() }
+    mac.drain_with { move old => old.release() }
+}
+
+fn WindowOutput.uses_vulkan(o: WindowOutput) -> bool { !o.drawn.is_empty_linear() && o.drawn[0].uses_vulkan() }
+
+fn WindowOutput.place(mut o: WindowOutput, surface: protocol.RenderSurface) needs { StreamHost } fails { MediaError } {
+    if !o.windows.is_empty_linear() { return o.windows[0].place(surface)? }
+    if !o.mac.is_empty_linear() { return o.mac[0].place(surface)? }
+    o.drawn[0].place(surface)?
+}
+
+fn WindowOutput.set_paused(mut o: WindowOutput, paused: bool) needs { StreamHost } fails { MediaError } {
+    if !o.windows.is_empty_linear() { return o.windows[0].set_paused(paused)? }
+    if !o.mac.is_empty_linear() { return o.mac[0].set_paused(paused)? }
+    o.drawn[0].set_paused(paused)
+}
+
+fn WindowOutput.pump(mut o: WindowOutput) -> WindowEvent needs { StreamHost } fails { MediaError } {
+    if !o.windows.is_empty_linear() { return o.windows[0].pump()? }
+    if !o.mac.is_empty_linear() { return o.mac[0].pump() }
+    if o.drawn[0].pump()? is .Some(backend) { .Shown(backend) } else { .Quiet }
+}
+
+fn WindowOutput.update_cursor(mut o: WindowOutput, message: [u8]) needs { StreamHost } {
+    if !o.windows.is_empty_linear() { return o.windows[0].update_cursor(message) }
+    if !o.mac.is_empty_linear() { return o.mac[0].update_cursor(message) }
+    o.drawn[0].update_cursor(message)
+}
+
+fn WindowOutput.toggle_pointer_lock(mut o: WindowOutput) needs { StreamHost } fails { MediaError } {
+    if !o.windows.is_empty_linear() { return o.windows[0].toggle_pointer_lock()? }
+    if !o.mac.is_empty_linear() { return o.mac[0].toggle_pointer_lock()? }
+    o.drawn[0].toggle_pointer_lock()
+}

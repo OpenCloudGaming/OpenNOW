@@ -186,7 +186,7 @@ test "pausing and stopping a macOS session reach the thread that owns its decode
         defer std.sync.Channel.close_drain(move owner) { move command => command.release() }
         let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
         defer graphics.release()
-        let media = MacMedia.new(owner.sink())
+        let media = MacMedia.new(owner.sink(), false)
         defer media.release()
         let pipeline = MediaPipeline.new(OutputBuffers.new(CapturedInputQueue.new()), feedback.sink(), host.sink(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Mac(media.share()))
         let session = MediaSession { pipeline: move pipeline, frames: move frames, workers: Vec.new_linear<std.sys.Thread<()>>() }

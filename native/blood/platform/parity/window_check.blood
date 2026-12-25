@@ -1,0 +1,160 @@
+/// Plays a short H.264 clip in the streamer's real window and says how it was shown. This thread is the program's
+/// main one, which macOS insists on; another one asks for the session, as the streamer's protocol thread does.
+/// Set OPENNOW_NATIVE_EXTERNAL_RENDERER=1 for a window beside the shell's. Only Windows has a shell window here.
+namespace platform.parity
+
+/// Three grey 64x64 keyframes from x264.
+priv const CLIP: [str; 3] = [
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc80000016588843a26280c9c9c9d75d75d75d75d75d75e"
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc8000001658882032898a0006e4e4e4ebaebaebaebaebaebaf"
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc80000016588840ca2628001b939393aebaebaebaebaebaebc"
+]
+
+priv const FRAME_NS: u64 = 16_666_667
+priv const LONGEST_FRAMES: u32 = 600
+priv const WS_SHELL: u32 = 0x10cf_0000
+priv const SHELL_ENDS: u32 = 0x8000
+
+/// Asks for the session and feeds it.
+priv linear struct Player {
+    runtime: platform.MediaRuntime
+    feedback: std.sync.Channel<platform.MediaFeedback>
+    to_feedback: std.sync.Sink<platform.MediaFeedback>
+    /// The window that stands in for OpenNOW's, on Windows.
+    shell: u64
+}
+
+priv struct Seen {
+    index: u32 = 0
+    accepted: u32 = 0
+    shown: Vec<str> = []
+    problems: Vec<str> = []
+}
+
+priv fn Seen.note(mut s: Seen, report: platform.MediaFeedback) needs { std.sys.Stdio } {
+    match report {
+        .VideoFrameAccepted { .. } => s.accepted += 1
+        .PlaybackStarted { backend } => s.shown.push(backend.clone())
+        .OutputError { message } => s.problems.push("output: $message")
+        .DecoderError { codec, message } => s.problems.push("$codec: $message")
+        other => std.sys.Stdio.eprintln("report: $other")
+    }
+}
+
+/// Feeds the clip over and over until `enough`, at most for ten seconds.
+priv fn Player.feed(p: Player, sink: platform.MediaSink, mut seen: Seen, what: str, enough: Seen -> bool) needs { platform.Host } {
+    for _ in 0..LONGEST_FRAMES {
+        let picture = CLIP[(seen.index % 3).to_u64()]
+        seen.index += 1
+        let _ = sink.push(platform.EncodedFrame {
+            mid: "video", codec: .H264, data: std.enc.hex_decode_vec(picture) ?? [], frame_index: .Some(seen.index), timestamp: seen.index.to_u64() * 1500, clock_rate_hz: 90_000
+            keyframe: true, contiguous: true, ssrc: .None
+        })
+        std.sys.Clock.sleep(std.time.nanos(FRAME_NS))
+        while p.feedback.try_recv() is .Ok(report) { seen.note(report) }
+        if enough(seen) || !seen.problems.is_empty() { return }
+    }
+    seen.problems.push("$what: nothing happened for ten seconds")
+}
+
+priv fn Player.place(p: Player, x: i32, visible: bool) -> protocol.RenderSurface {
+    let rect = protocol.RenderSurfaceRect { x, y: 20, width: 640, height: 360 }
+    protocol.RenderSurface { rect: .Some(rect), screen_rect: .Some(rect), visible, window_handle: if p.shell == 0 { .None } else { .Some("${p.shell}") } }
+}
+
+priv fn Player.play(p: Player) -> Seen needs { platform.Host } {
+    let seen = Seen {}
+    let played: Result<(), platform.MediaError> = try p.play_session(mut seen)
+    if played is .Err(e) { seen.problems.push(e.message) }
+    seen
+}
+
+priv fn Player.play_session(p: Player, mut seen: Seen) needs { platform.Host } fails { platform.MediaError } {
+    let device = protocol.AudioOutputDevice.new("") catch { _ => fail platform.MediaError { message: "no default sound device" } }
+    p.runtime.update_surface(p.place(10, true))?
+    let stream = platform.MediaStreamConfig { width: 64, height: 64, ..platform.MediaStreamConfig.new() }
+    let session = p.runtime.start_with_audio_device(p.to_feedback, stream, "auto", device)?
+    let sink = session.sink()
+    p.feed(sink, mut seen, "first picture", { s => !s.shown.is_empty() })
+    let used: Result<(), platform.MediaError> = try {
+        p.runtime.update_surface(p.place(40, true))?
+        session.set_paused(true)
+        session.set_paused(false)
+        p.runtime.update_surface(p.place(40, false))?
+        p.runtime.update_surface(p.place(70, true))?
+    }
+    if used is .Err(e) { seen.problems.push(e.message) }
+    if seen.problems.is_empty() {
+        let before = seen.accepted
+        p.feed(sink, mut seen, "after pausing, hiding and moving", { s => s.accepted >= before + 30 })
+    }
+    sink.release()
+    session.stop()
+}
+
+priv fn Player.release(move p: Player) needs { platform.Host } {
+    let Player { runtime, feedback, to_feedback, .. } = move p
+    runtime.shutdown()
+    runtime.release()
+    feedback.release()
+    to_feedback.release()
+}
+
+/// A window for the picture to lie in, with its messages handled, as OpenNOW's would be.
+priv fn run_shell(ready: std.sync.Sink<u64>) needs { platform.RawInputCalls } {
+    if !(std.os.target() is .Windows) { return }
+    let window = platform.RawInputCalls.create_window(0, platform_windows.win.wide("STATIC"), platform_windows.win.wide("OpenNOW window check"), WS_SHELL, 40, 40, 900, 600, 0, 0, 0, 0)
+    let _ = ready.try_send(window)
+    let message = platform.WindowMessage {}
+    while window != 0 && platform.RawInputCalls.get_message(mut message, 0, 0, 0) > 0 && message.message != SHELL_ENDS {
+        let _ = platform.RawInputCalls.dispatch_message(message)
+    }
+    if window != 0 { let _ = platform.RawInputCalls.destroy_window(window) }
+}
+
+fn check_window() -> u8 needs { platform.Host, platform.StreamWindowCalls, std.sys.Env } {
+    let opened = std.sync.Channel.new<u64>(1)
+    let shell_thread = std.sys.Thread.spawn<std.sync.Sink<u64>, ()>(opened.sink(), std.sys.Thread.Options { name: .Some("shell") }) { move ready =>
+        run_shell(ready)
+        std.sync.Sink.release(move ready)
+    }
+    let shell = if std.os.target() is .Windows { opened.recv() ?? 0 } else { 0 }
+    opened.release()
+    let seen = show_clip(shell)
+    if std.os.target() is .Windows && shell != 0 { let _ = platform.RawInputCalls.post_message(shell, SHELL_ENDS, 0, 0) }
+    match move shell_thread {
+        .Ok(thread) => std.sys.Thread.join(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            std.sync.Sink.release(move arg)
+        }
+    }
+    let said = "shown: ${std.text.join(seen.shown, " | ")}\nframes: ${seen.accepted} of ${seen.index}\n"
+    for problem in seen.problems { said.push("problem: $problem\n") }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(said))
+    if seen.shown.is_empty() || !seen.problems.is_empty() { 1 } else { 0 }
+}
+
+priv fn show_clip(shell: u64) -> Seen needs { platform.Host, platform.StreamWindowCalls, std.sys.Env } {
+    let created = match move (try platform.create_runtime()) { .Ok(pair) => pair, .Err(e) => return Seen { problems: [e.message] } }
+    let (host, runtime) = move created
+    let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()
+    let player = Player { runtime: move runtime, to_feedback: feedback.sink(), feedback: move feedback, shell }
+    let spawned = std.sys.Thread.spawn<Player, Seen>(move player, std.sys.Thread.Options { name: .Some("player") }) { move p =>
+        let seen = p.play()
+        p.release()
+        seen
+    }
+    match move spawned {
+        .Ok(thread) => {
+            host.run()
+            std.sys.Thread.join(move thread)
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            host.run()
+            Seen { problems: ["$error"] }
+        }
+    }
+}

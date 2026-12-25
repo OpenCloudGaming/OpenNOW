@@ -77,6 +77,10 @@ fn D3d11Notifier.run_video(n: D3d11Notifier) needs { MediaHost } {
     }
 }
 
+fn MediaCodec.windows_codec(c: MediaCodec) -> Option<(platform_windows.VideoCodec, str)> {
+    match c { .H264 => .Some((.H264, "h264")), .H265 => .Some((.H265, "h265")), .Av1 => .Some((.Av1, "av1")), _ => .None }
+}
+
 /// Hands one access unit over. `deferred` says that a keyframe request waits until the decoder has taken the
 /// keyframe its queue still holds.
 fn D3d11Notifier.submit(n: D3d11Notifier, move packet: VideoPacket, mut clock: AdaptiveSampleClock, mut deferred: bool) needs { MediaHost } {
@@ -86,7 +90,7 @@ fn D3d11Notifier.submit(n: D3d11Notifier, move packet: VideoPacket, mut clock: A
     let EncodedFrame { mid, codec, data, timestamp, clock_rate_hz, keyframe, .. } = move frame
     let timestamp_100ns = media_timestamp_100ns(timestamp, clock_rate_hz)
     let duration_100ns = clock.observe(timestamp_100ns)
-    let (kind, name): (platform_windows.VideoCodec, str) = match codec { .H264 => (.H264, "h264"), .H265 => (.H265, "h265"), .Av1 => (.Av1, "av1"), _ => return }
+    let .Some((kind, name)) = codec.windows_codec() else { return }
     let encoded = platform_windows.EncodedVideoFrame { codec: kind, data: move data, timestamp_100ns, duration_100ns, key_frame: keyframe, reset_decoder }
     // Checked under the lock that publishes a loss, so no frame from before one slips through.
     let .Some(result) = p.video.submit_if_current(generation, move encoded, { move unit => try n.core.push(move unit) }) else { return }

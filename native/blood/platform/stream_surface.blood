@@ -1,6 +1,15 @@
 /// The streamer's window with its place on the screen and the thread that reads its mouse.
 namespace platform
 
+/// Who puts the picture in the window.
+@derive(Copy, Eq, Show)
+enum Painter {
+    /// SDL, or Vulkan on Linux.
+    Ours
+    /// The decoder of Windows or macOS. On Windows the window then always lies in the shell's.
+    System
+}
+
 linear struct StreamSurface {
     window: StreamWindow
     /// Its place in the shell's window. A window of its own has none.
@@ -9,17 +18,28 @@ linear struct StreamSurface {
     no_shell: str
     /// Linux with X11 only.
     mouse: Vec<LinuxXInputController>
+    /// The system's painter on Windows only.
+    raw_mouse: Vec<WindowsRawInputController>
+    /// A window of its own beside the shell.
+    beside_shell: bool
+    /// Takes no input while it is hidden.
+    rests_hidden: bool
     visible: bool = false
+    paused: bool = false
+    /// The shell has the player's input.
+    resting: bool = false
 }
 
 /// The calls that only the `opennow-streamer` program makes. The library inside Qt gets none of them.
-pub bundle StreamWindowCalls = { SdlWindowCalls, XWindowCalls, ShellWindowCalls, ShellAppKit, XCalls, XSymbols, OpenH264Calls }
+pub bundle StreamWindowCalls = { SdlWindowCalls, XWindowCalls, ShellWindowCalls, ShellAppKit, XCalls, XSymbols, RawInputCalls, RawInputSymbols, OpenH264Calls }
 
 bundle StreamHost = { Host, StreamWindowCalls }
 
 /// Takes `sdl` over, and stops it when that fails. The window starts out hidden.
-fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, shortcuts: StreamShortcutBindings, captured: CapturedInputQueue) -> StreamSurface needs { StreamHost } fails { MediaError } {
-    let takes_input = settings.external && settings.takes_input && !(std.os.target() is .MacOs)
+fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, painter: Painter, flags: u32, shortcuts: StreamShortcutBindings, captured: CapturedInputQueue) -> StreamSurface needs { StreamHost } fails { MediaError } {
+    let takes_input = settings.external && settings.takes_input && (painter == .System || !(std.os.target() is .MacOs))
+    let rests_hidden = painter == .System && std.os.target() is .Windows
+    let beside_shell = settings.external && !rests_hidden
     let mouse = Vec.new_linear<LinuxXInputController>()
     if std.os.target() is .Linux && takes_input && sdl.driver_name() == "x11" {
         match move (try LinuxXInputController.start(captured.share())) {
@@ -29,7 +49,7 @@ fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, short
     }
     let owner: MouseOwner = if mouse.is_empty_linear() { .Sdl } else { .XInputWhileLocked }
     let input = WindowInput.new(takes_input, owner, shortcuts, std.time.Instant { ns: std.sys.Clock.now() })
-    let window = match move (try StreamWindow.open(sdl, settings, if settings.external { flags } else { flags | WINDOW_BORDERLESS }, input)) {
+    let window = match move (try StreamWindow.open(sdl, settings, if beside_shell { flags } else { flags | WINDOW_BORDERLESS }, input)) {
         .Ok(window) => window
         .Err(e) => {
             stop_mouse(move mouse)
@@ -38,8 +58,30 @@ fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, short
     }
     let shell: Option<ShellSurface> = .None
     let no_shell = ""
-    if !settings.external { match try ShellSurface.of(window) { .Ok(found) => { shell = .Some(found) }, .Err(e) => { no_shell = e.message } } }
-    StreamSurface { window: move window, shell, no_shell, mouse: move mouse }
+    if !beside_shell { match try ShellSurface.of(window) { .Ok(found) => { shell = .Some(found) }, .Err(e) => { no_shell = e.message } } }
+    let raw_mouse = Vec.new_linear<WindowsRawInputController>()
+    if rests_hidden && takes_input && window.native() is .Windows { window: handle } {
+        match move (try WindowsRawInputController.start(handle, captured.share())) {
+            .Ok(controller) => {
+                raw_mouse.push_linear(move controller)
+                window.input.mouse_owner = .RawInput
+            }
+            .Err(e) => protocol.log.log_async("WARN", "raw-mouse", "Dedicated Windows Raw Input unavailable; retaining SDL motion: ${e.message}")
+        }
+    }
+    let surface = StreamSurface { window: move window, shell, no_shell, mouse: move mouse, raw_mouse: move raw_mouse, beside_shell, rests_hidden }
+    surface.share_input()
+    surface
+}
+
+/// SDL's window for the system's decoder to draw in, or none unless the environment asks for one.
+fn open_system_window(settings: WindowSettings, flags: u32, shortcuts: StreamShortcutBindings, captured: CapturedInputQueue, name: str) -> Vec<StreamSurface> needs { StreamHost } fails { MediaError } {
+    if !settings.external { return Vec.new_linear<StreamSurface>() }
+    let sdl = SdlVideo.start(settings, .System)?
+    let opened = StreamSurface.open(sdl, settings, .System, flags, shortcuts, captured) catch { e => fail MediaError { message: "$name creation failed: ${e.message}" } }
+    let only = Vec.new_linear<StreamSurface>()
+    only.push_linear(move opened)
+    only
 }
 
 priv fn stop_mouse(move mouse: Vec<LinuxXInputController>) needs { StreamHost } {
@@ -48,8 +90,9 @@ priv fn stop_mouse(move mouse: Vec<LinuxXInputController>) needs { StreamHost } 
 
 fn StreamSurface.release(move s: StreamSurface) needs { StreamHost } {
     s.hide()
-    let StreamSurface { window, mouse, .. } = move s
+    let StreamSurface { window, mouse, raw_mouse, .. } = move s
     stop_mouse(move mouse)
+    raw_mouse.drain_with { move controller => if std.os.target() is .Windows { controller.stop() } else { foreign(move controller) } }
     window.release()
 }
 
@@ -60,36 +103,57 @@ fn StreamSurface.place(mut s: StreamSurface, surface: protocol.RenderSurface) ->
         s.hide()
         return .None
     }
-    if s.window.settings.external {
+    if s.beside_shell {
         s.window.move_to(surface.screen_rect ?? rect)
-        s.window.show()
-        if !s.visible { s.window.raise() }
+        s.show()
     } else {
         let .Some(shell) = s.shell else { fail MediaError { message: s.no_shell.clone() } }
         let place = shell
         let attached = try place.attach(s.window, surface, rect)
         s.shell = .Some(place)
         attached?
+        if std.os.target() is .Windows && !s.raw_mouse.is_empty_linear() { s.raw_mouse[0].set_foreground_owner(parse_window_handle(surface.window_handle ?? "")?) }
     }
     s.visible = true
+    s.share_input()
     .Some(rect)
+}
+
+/// Shows a window beside the shell where it is, and brings it to the front when it was hidden.
+fn StreamSurface.show(mut s: StreamSurface) needs { StreamHost } {
+    s.window.show()
+    if !s.visible { s.window.raise() }
+    s.visible = true
 }
 
 fn StreamSurface.hide(mut s: StreamSurface) needs { StreamHost } {
     s.window.release_input()
-    s.follow_mouse(false)
+    s.visible = false
+    s.share_input()
     if s.shell is .Some(shell) {
         let place = shell
         if (try place.hide(s.window)) is .Err(e) { protocol.log.log_async("WARN", "stream-window", e.message) }
         s.shell = .Some(place)
     }
-    if s.window.settings.external { s.window.hide() }
-    s.visible = false
+    if s.beside_shell { s.window.hide() }
 }
 
-/// Lets the mouse thread report, but only while the game has the mouse.
-priv fn StreamSurface.follow_mouse(s: StreamSurface, on: bool) needs { StreamHost } {
-    if std.os.target() is .Linux && !s.mouse.is_empty_linear() { s.mouse[0].set_enabled(on) }
+/// Lets the mouse threads report what the game should get. SDL takes the raw mouse of Windows for itself whenever
+/// it locks or frees the mouse, so this also takes it back.
+priv fn StreamSurface.follow_mouse(s: StreamSurface) needs { StreamHost } {
+    let input = s.window.input
+    if std.os.target() is .Linux && !s.mouse.is_empty_linear() { s.mouse[0].set_enabled(s.visible && input.focused && input.raw_thread_captures()) }
+    if std.os.target() is .Windows && !s.raw_mouse.is_empty_linear() { s.raw_mouse[0].set_capture(s.visible && input.enabled, input.relative_mouse) }
+}
+
+/// Gives the player's input to the game, or back to the shell.
+priv fn StreamSurface.share_input(mut s: StreamSurface) needs { StreamHost } {
+    let rests = s.paused || s.rests_hidden && !s.visible
+    if rests != s.resting {
+        s.resting = rests
+        if rests { s.window.pause_input() } else { s.window.resume_input() }
+    }
+    s.follow_mouse()
 }
 
 /// Handles what happened to the window and passes the player's input on. `stream` is the picture's own size.
@@ -99,20 +163,28 @@ fn StreamSurface.pump(mut s: StreamSurface, stream: Extent, output: OutputBuffer
         place.refresh(s.window)
         s.shell = .Some(place)
     }
-    while s.window.poll() is .Some(event) { if event is .Quit { s.hide() } else { s.window.handle(event, stream) } }
-    let input = s.window.input
-    s.follow_mouse(s.visible && input.focused && input.raw_thread_captures())
+    while s.window.poll() is .Some(event) {
+        if event is .Quit { s.hide() } else { s.window.handle(event, stream) }
+        if std.os.target() is .Windows && event is .FocusLost { .. } && !s.raw_mouse.is_empty_linear() { s.raw_mouse[0].release_buttons() }
+    }
+    s.follow_mouse()
     // Before anything is drawn, because drawing may wait for the display.
     s.window.forward_input(output)
 }
 
 fn StreamSurface.set_paused(mut s: StreamSurface, paused: bool) needs { StreamHost } {
-    if !paused { return s.window.resume_input() }
-    s.window.pause_input()
-    s.follow_mouse(false)
+    s.paused = paused
+    s.share_input()
+}
+
+fn StreamSurface.toggle_pointer_lock(mut s: StreamSurface) needs { StreamHost } {
+    s.window.toggle_pointer_lock()
+    s.follow_mouse()
 }
 
 /// Inside the shell, the shell draws the cursor.
 fn StreamSurface.update_cursor(mut s: StreamSurface, message: [u8], stream: Extent) needs { StreamHost } {
-    if s.window.settings.external { s.window.apply_cursor(message, stream) }
+    if !s.window.settings.external { return }
+    s.window.apply_cursor(message, stream)
+    s.follow_mouse()
 }

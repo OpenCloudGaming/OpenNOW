@@ -2,9 +2,9 @@
 
 Port of `native/opennow-streamer/crates/opennow-streamer-platform`. Names, limits and messages match
 the Rust crate. It covers what the Qt application uses inside its own process, and what the separate
-`opennow-streamer` program needs: to describe the machine, and to show sessions in a window of its own. That
-window works with software H.264 and, on Linux, with the hardware decoders. The Direct3D window of Windows and
-the VideoToolbox window of macOS are not ported yet: there it decodes H.264 in software and refuses other codecs.
+`opennow-streamer` program needs: to describe the machine, and to show sessions in a window of its own. The
+hardware decoders of Linux, Windows and macOS draw there, and where they fail, software takes over: OpenH264 for
+H.264, and Media Foundation's software decoders for H.265 and AV1 on Windows. The window has run on Linux only.
 
 ## Libraries to ship
 
@@ -59,7 +59,7 @@ missing one, except that Linux then tries the system's own SDL2 and Opus.
   `platform.Host`. Nothing else leads to the window or to OpenH264, so the library inside Qt has neither.
 - **Pasted text** reaches the engine as `CapturedInput.Text { paste }`, a number. Collect the text with
   `CapturedInputQueue.take_text`.
-- **On macOS the server's cursor updates go nowhere,** as in Rust: its embedded session ignores them.
+- **On macOS the server's cursor updates go nowhere inside Qt,** as in Rust: its embedded session ignores them.
 - **Errors use `fails`.** Runtime calls fail with `MediaError`, and its `message` has Rust's text.
 - **Only the host thread touches the microphone device.** Stopping a session drops new sound at once.
   The device closes shortly after.
@@ -77,6 +77,15 @@ Some tests need more than the package, and say `SKIPPED` without it:
   on a machine without sound devices.
 - The X11 mouse test and some window tests need an X server, for example through `xvfb-run`. The Vulkan window
   test draws with SDL instead where there is no Vulkan driver.
+
+The parity program also plays a short clip in the streamer's real window, to see how this machine shows it. It
+prints the decoders used, and ends with an error unless a picture appeared and pausing, hiding and moving worked:
+
+```sh
+OPENNOW_NATIVE_EXTERNAL_RENDERER=1 /tmp/platform-blood window
+```
+
+On Windows, leave the variable out to test the usual window, which lies inside another. macOS and Linux need it.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust
 crate, byte for byte:
