@@ -28,7 +28,7 @@ fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, short
         }
     }
     let owner: MouseOwner = if mouse.is_empty_linear() { .Sdl } else { .XInputWhileLocked }
-    let input = WindowInput.new(takes_input, owner, shortcuts.clone(), std.time.Instant { ns: std.sys.Clock.now() })
+    let input = WindowInput.new(takes_input, owner, shortcuts, std.time.Instant { ns: std.sys.Clock.now() })
     let window = match move (try StreamWindow.open(sdl, settings, if settings.external { flags } else { flags | WINDOW_BORDERLESS }, input)) {
         .Ok(window) => window
         .Err(e) => {

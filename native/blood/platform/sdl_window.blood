@@ -149,7 +149,8 @@ fn StreamWindow.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, move i
         fail MediaError { message: reason }
     }
     let has_pads = SdlCalls.init(sdl.init, SDL_CONTROLLERS) == 0
-    let metal_view = if std.os.target() is .MacOs { SdlWindowCalls.of(sdl.metal_view, window) } else { 0 }
+    // SDL's other video drivers have none, and calling it there ends the program.
+    let metal_view = if std.os.target() is .MacOs && sdl.driver_name() == "cocoa" { SdlWindowCalls.of(sdl.metal_view, window) } else { 0 }
     let w = StreamWindow { sdl, window, metal_view, settings, input: move input, cursors: [], has_pads, pads: [] }
     w.open_pads()
     w
