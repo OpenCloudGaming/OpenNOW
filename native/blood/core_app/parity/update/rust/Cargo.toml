@@ -1,0 +1,21 @@
+[package]
+name = "opennow-update-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2.2"
+curve25519-dalek = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+semver = "1"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+overflow-checks = true

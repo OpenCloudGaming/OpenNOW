@@ -1,0 +1,310 @@
+/// Typed reading as serde does it for a `deny_unknown_fields` struct: unknown, repeated and missing
+/// fields fail, and numbers must fit their type. `core_app.json.Value` keeps the last of two equal
+/// keys, which a signed manifest must not allow.
+namespace core_app.json
+
+/// A syntax error, or a value of the wrong shape, with serde_json's text and position.
+@derive(Eq)
+pub struct TypedError {
+    pub text: str
+    pub line: u64
+    pub column: u64
+}
+
+impl std.Show for TypedError {
+    fn show(x: Self, mut out: str) {
+        out.push(x.text)
+        if x.line != 0 { out.push(" at line ${x.line} column ${x.column}") }
+    }
+}
+
+priv fn syntax(e: Error) -> TypedError { TypedError { text: e.code.text(), line: e.line, column: e.column } }
+
+priv fn peeked(bytes: [u8], at: u64, code: ErrorCode) -> TypedError { syntax(peek_error(bytes, at, code)) }
+
+/// A shape error whose position the enclosing container fills in.
+priv fn shapeless(text: str) -> TypedError { TypedError { text: text.clone(), line: 0, column: 0 } }
+
+priv fn positioned(bytes: [u8], at: u64, e: TypedError) -> TypedError {
+    if e.line != 0 { return e.clone() }
+    let here = error_at(bytes, at, .InvalidNumber)
+    TypedError { text: e.text.clone(), line: here.line, column: here.column }
+}
+
+priv fn unexpected_number(n: Number) -> str {
+    match n {
+        .PosInt(v) => "integer `$v`"
+        .NegInt(v) => "integer `$v`"
+        .Float(_) => "floating point `${Value.Number(n).to_text()}`"
+    }
+}
+
+/// The error for the value at `at` where `expected` was wanted.
+priv fn wrong_type(bytes: [u8], mut at: u64, expected: str) -> TypedError {
+    try {
+        let c = peek_or_null(bytes, at)
+        let found: str = if c == 'n' {
+            parse_ident(bytes, mut at, "null")?
+            "null"
+        } else if c == 't' {
+            parse_ident(bytes, mut at, "true")?
+            "boolean `true`"
+        } else if c == 'f' {
+            parse_ident(bytes, mut at, "false")?
+            "boolean `false`"
+        } else if c == '-' {
+            at += 1
+            unexpected_number(parse_number(bytes, mut at, false)?)
+        } else if is_digit(c) {
+            unexpected_number(parse_number(bytes, mut at, true)?)
+        } else if c == '"' {
+            at += 1
+            let text = parse_string(bytes, mut at)?
+            "string ${debug_text(text)}"
+        } else if c == '[' {
+            "sequence"
+        } else if c == '{' {
+            "map"
+        } else {
+            fail peek_error(bytes, at, .ExpectedSomeValue)
+        }
+        positioned(bytes, at, shapeless("invalid type: $found, expected $expected"))
+    } catch {
+        Error { code, line, column } => syntax(Error { code, line, column })
+    }
+}
+
+/// Rust's `{:?}` of a string for the characters an update file can plausibly hold.
+priv fn debug_text(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if c < 32 || c == 127 { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+        else { std.text.push_char(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn start_value(bytes: [u8], mut at: u64) -> () fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingValue) }
+}
+
+pub fn read_u64(bytes: [u8], mut at: u64) -> u64 fails { TypedError } { read_unsigned(bytes, mut at, std.u64.MAX, "u64")? }
+
+pub fn read_u32(bytes: [u8], mut at: u64) -> u32 fails { TypedError } {
+    read_unsigned(bytes, mut at, 4294967295, "u32")?.to_u32()
+}
+
+priv fn read_unsigned(bytes: [u8], mut at: u64, maximum: u64, name: str) -> u64 fails { TypedError } {
+    start_value(bytes, mut at)?
+    let c = bytes[at]
+    if c != '-' && !is_digit(c) { fail wrong_type(bytes, mut at, name) }
+    if c == '-' { at += 1 }
+    let number = parse_number(bytes, mut at, c != '-') catch { e => fail syntax(e) }
+    let text = match number {
+        .PosInt(v) => {
+            if v <= maximum { return v }
+            "invalid value: ${unexpected_number(number)}, expected $name"
+        }
+        .NegInt(_) => "invalid value: ${unexpected_number(number)}, expected $name"
+        .Float(_) => "invalid type: ${unexpected_number(number)}, expected $name"
+    }
+    fail positioned(bytes, at, shapeless(text))
+}
+
+/// A string; `expected` names it in the error: `a string`, or `path string` for a path.
+pub fn read_string(bytes: [u8], mut at: u64, expected: str) -> str fails { TypedError } {
+    start_value(bytes, mut at)?
+    if bytes[at] != '"' { fail wrong_type(bytes, mut at, expected) }
+    at += 1
+    parse_string(bytes, mut at) catch { e => fail syntax(e) }
+}
+
+/// Whether the value is `null`, which it then consumes.
+pub fn read_null(bytes: [u8], mut at: u64) -> bool fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if peek_or_null(bytes, at) != 'n' { return false }
+    parse_ident(bytes, mut at, "null") catch { e => fail syntax(e) }
+    true
+}
+
+/// The index in `names` of a unit variant, written `"name"` or `{"name": null}`.
+pub fn read_variant(bytes: [u8], mut at: u64, names: [str]) -> u64 fails { TypedError } {
+    start_value(bytes, mut at)?
+    let wrapped = bytes[at] == '{'
+    if !wrapped && bytes[at] != '"' { fail peeked(bytes, at, .ExpectedSomeValue) }
+    if wrapped { at += 1 }
+    let name = read_string(bytes, mut at, "variant identifier")?
+    let .Some(index) = position(names, name) else { fail shapeless(unknown("variant", name, names)) }
+    if !wrapped { return index }
+    read_colon(bytes, mut at)?
+    if !read_null(bytes, mut at)? {
+        start_value(bytes, mut at)?
+        fail wrong_type(bytes, mut at, "unit")
+    }
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail syntax(error_at(bytes, at, .EofWhileParsingObject)) }
+    if bytes[at] != '}' { fail syntax(error_at(bytes, at, .ExpectedSomeValue)) }
+    at += 1
+    index
+}
+
+priv fn read_colon(bytes: [u8], mut at: u64) -> () fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingObject) }
+    if bytes[at] != ':' { fail peeked(bytes, at, .ExpectedColon) }
+    at += 1
+}
+
+priv fn position(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn unknown(what: str, name: str, names: [str]) -> str {
+    let out = "unknown $what `$name`, expected "
+    if names.len() > 2 { out.push("one of ") }
+    for i in 0..names.len() {
+        if i > 0 { out.push(if names.len() == 2 { " or " } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// Reads a struct. `read` consumes the value of the field with the given index. `optional` has one bit
+/// per field that may be left out of an object. Like serde, it also takes the fields as an array.
+pub fn read_struct(
+    bytes: [u8],
+    mut at: u64,
+    name: str,
+    fields: [str],
+    optional: u64,
+    read: (mut u64, u64) -> () fails E,
+) -> () fails { TypedError, E } {
+    start_value(bytes, mut at)?
+    let c = bytes[at]
+    if c != '{' && c != '[' { fail wrong_type(bytes, mut at, "struct $name") }
+    at += 1
+    let problem: Option<TypedError> = .None
+    if c == '{' {
+        let seen: u64 = 0
+        loop {
+            match try next_key(bytes, mut at, seen == 0) {
+                .Err(e) => {
+                    problem = .Some(e.clone())
+                    break
+                }
+                .Ok(.None) => {
+                    for i in 0..fields.len() {
+                        if (seen | optional) & (1u64 << i) == 0 {
+                            problem = .Some(shapeless("missing field `${fields[i]}`"))
+                            break
+                        }
+                    }
+                    break
+                }
+                .Ok(.Some(key)) => {
+                    let .Some(index) = position(fields, key) else {
+                        problem = .Some(shapeless(unknown("field", key, fields)))
+                        break
+                    }
+                    if seen & (1u64 << index) != 0 {
+                        problem = .Some(shapeless("duplicate field `$key`"))
+                        break
+                    }
+                    seen = seen | (1u64 << index)
+                    read_colon(bytes, mut at)?
+                    read(mut at, index)?
+                }
+            }
+            continue
+        }
+        let ended = try end_object(bytes, mut at)
+        if problem is .None && ended is .Err(e) { problem = .Some(e.clone()) }
+    } else {
+        for i in 0..fields.len() {
+            if !next_item(bytes, mut at, i == 0)? {
+                let plural: str = if fields.len() == 1 { "element" } else { "elements" }
+                problem = .Some(shapeless("invalid length $i, expected struct $name with ${fields.len()} $plural"))
+                break
+            }
+            read(mut at, i)?
+        }
+        let ended = try end_array(bytes, mut at)
+        if problem is .None && ended is .Err(e) { problem = .Some(e.clone()) }
+    }
+    if problem is .Some(e) { fail positioned(bytes, at, e) }
+}
+
+/// Reads an array, calling `read` for each item.
+pub fn read_array(bytes: [u8], mut at: u64, read: (mut u64) -> () fails E) -> () fails { TypedError, E } {
+    start_value(bytes, mut at)?
+    if bytes[at] != '[' { fail wrong_type(bytes, mut at, "a sequence") }
+    at += 1
+    let first = true
+    while next_item(bytes, mut at, first)? {
+        first = false
+        read(mut at)?
+    }
+    end_array(bytes, mut at)?
+}
+
+/// Fails when anything but white space follows the document.
+pub fn read_end(bytes: [u8], at: u64) -> () fails { TypedError } {
+    let end = skip_ws(bytes, at)
+    if end < bytes.len() { fail peeked(bytes, end, .TrailingCharacters) }
+}
+
+priv fn next_key(bytes: [u8], mut at: u64, first: bool) -> Option<str> fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingObject) }
+    if bytes[at] == '}' { return .None }
+    if !first {
+        if bytes[at] != ',' { fail peeked(bytes, at, .ExpectedObjectCommaOrEnd) }
+        at = skip_ws(bytes, at + 1)
+        if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingValue) }
+        if bytes[at] == '}' { fail peeked(bytes, at, .TrailingComma) }
+    }
+    if bytes[at] != '"' { fail peeked(bytes, at, .KeyMustBeAString) }
+    at += 1
+    .Some(parse_string(bytes, mut at) catch { e => fail syntax(e) })
+}
+
+priv fn next_item(bytes: [u8], mut at: u64, first: bool) -> bool fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingList) }
+    if bytes[at] == ']' { return false }
+    if first { return true }
+    if bytes[at] != ',' { fail peeked(bytes, at, .ExpectedListCommaOrEnd) }
+    at = skip_ws(bytes, at + 1)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingValue) }
+    if bytes[at] == ']' { fail peeked(bytes, at, .TrailingComma) }
+    true
+}
+
+priv fn end_object(bytes: [u8], mut at: u64) -> () fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingObject) }
+    if bytes[at] == ',' { fail peeked(bytes, at, .TrailingComma) }
+    if bytes[at] != '}' { fail peeked(bytes, at, .TrailingCharacters) }
+    at += 1
+}
+
+priv fn end_array(bytes: [u8], mut at: u64) -> () fails { TypedError } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peeked(bytes, at, .EofWhileParsingList) }
+    if bytes[at] == ',' {
+        at = skip_ws(bytes, at + 1)
+        if peek_or_null(bytes, at) == ']' { fail peeked(bytes, at, .TrailingComma) }
+        fail peeked(bytes, at, .TrailingCharacters)
+    }
+    if bytes[at] != ']' { fail peeked(bytes, at, .TrailingCharacters) }
+    at += 1
+}

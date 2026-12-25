@@ -1,0 +1,199 @@
+namespace core_app.update_apply
+
+pub const MAXIMUM_MANIFEST_BYTES: u64 = 65536
+pub const MAXIMUM_UPDATE_BYTES: u64 = 4294967296
+
+@derive(Eq)
+pub struct UpdateManifest {
+    pub schema_version: u32
+    pub version: str
+    pub asset: str
+    pub size: u64
+    pub sha256: str
+    pub signature: str
+}
+
+/// An Ed25519 public key that is a point on the curve.
+@derive(Eq)
+pub struct VerifyingKey {
+    priv bytes: Vec<u8>
+}
+
+const MANIFEST_FIELDS: [str; 6] = ["schemaVersion", "version", "asset", "size", "sha256", "signature"]
+
+/// The key this build trusts. A build without one refuses every update.
+pub fn embedded_update_key() -> VerifyingKey fails { core_app.Failure } {
+    pinned_key(core_app.build_identity.UPDATE_PUBLIC_KEY)?
+}
+
+priv fn pinned_key(encoded: str) -> VerifyingKey fails { core_app.Failure } {
+    let trimmed = encoded.trim()
+    if trimmed.is_empty() { fail core_app.Failure.new("This build has no pinned update signing key") }
+    decode_verifying_key(trimmed)?
+}
+
+pub fn decode_verifying_key(encoded: str) -> VerifyingKey fails { core_app.Failure } {
+    let .Some(bytes) = decode_base64(encoded) else {
+        fail core_app.Failure.new("Pinned update signing key is not valid base64")
+    }
+    if bytes.len() != 32 { fail core_app.Failure.new("Pinned update signing key has the wrong length") }
+    if !is_curve_point(bytes) { fail core_app.Failure.new("Pinned update signing key is invalid") }
+    VerifyingKey { bytes: move bytes }
+}
+
+/// The prime 2^255 - 19, and the curve constant `d`.
+const FIELD: str = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
+const CURVE_D: str = "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"
+
+/// Whether some `x` satisfies `-x^2 + y^2 = 1 + d x^2 y^2` for the encoded `y`. OpenSSL only finds out
+/// while it verifies; `VerifyingKey::from_bytes` refuses the key itself. The input is public.
+priv fn is_curve_point(bytes: [u8]) -> bool {
+    try {
+        let field = uint.U256.parse_hex(FIELD)?
+        let one = uint.U256.one()
+        let encoded = uint.U256.from_le_slice_exact(bytes)?.clear_bit(255)
+        let y = encoded.rem(field)?
+        let y2 = times(y, y, field)?
+        let u = y2.wrapping_add(field).wrapping_sub(one).rem(field)?
+        if u.is_zero() { return true }
+        let v = times(uint.U256.parse_hex(CURVE_D)?, y2, field)?.wrapping_add(one).rem(field)?
+        let base = times(u, v, field)?
+        let exponent = field.shr(1)
+        let power = one
+        for i in 0..255u64 {
+            power = times(power, power, field)?
+            if exponent.bit(254 - i) { power = times(power, base, field)? }
+        }
+        power.is_one()
+    } catch {
+        std.Malformed => false
+        std.Overflow => false
+        std.DivByZero => false
+    }
+}
+
+priv fn times(a: uint.U256, b: uint.U256, field: uint.U256) -> uint.U256 fails { std.DivByZero } {
+    uint.U256.mul_wide(a, b).rem(field.to_u512())?.low_u256()
+}
+
+/// Standard base64 with required padding and no stray bits, as the `base64` crate's `STANDARD` reads it.
+priv fn decode_base64(text: str) -> Option<Vec<u8>> {
+    (try std.enc.base64_decode_vec_with(text, .Standard, .Strict)).ok()
+}
+
+pub fn signature_payload(manifest: UpdateManifest) -> str {
+    let version = without_v(manifest.version)
+    let hash = std.text.ascii_lower_str(manifest.sha256)
+    "OpenNOW update manifest v1\nversion=$version\nasset=${manifest.asset}\nsize=${manifest.size}\nsha256=$hash\n"
+}
+
+/// Rust's `trim_start_matches('v')`, which drops every leading `v`.
+priv fn without_v(version: str) -> str {
+    let at: u64 = 0
+    while at < version.len() && version.byte(at) == 'v' { at += 1 }
+    version[at..].clone()
+}
+
+pub fn verify_manifest(manifest: UpdateManifest, key: VerifyingKey) -> () needs { base.crypto.Native } fails { core_app.Failure } {
+    let skipped: u64 = if manifest.version.starts_with("v") { 1 } else { 0 }
+    if manifest.schema_version != 1
+        || (try semver.Version.parse(manifest.version[skipped..].clone())).is_err()
+        || !safe_asset_name(manifest.asset)
+        || manifest.size == 0
+        || manifest.size > MAXIMUM_UPDATE_BYTES
+        || manifest.sha256.len() != 64
+        || !is_hex(manifest.sha256) {
+        fail core_app.Failure.new("Signed update metadata fields are invalid")
+    }
+    let .Some(signature) = decode_base64(manifest.signature) else {
+        fail core_app.Failure.new("Update signature is not valid base64")
+    }
+    if signature.len() != 64 { fail core_app.Failure.new("Update signature has the wrong length") }
+    if !base.crypto.ed25519_verify_strict(key.bytes, signature_payload(manifest), signature) {
+        fail core_app.Failure.new("Update manifest signature is invalid")
+    }
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn safe_asset_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 240 || value.contains("..") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !(plain || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+pub fn verify_signed_manifest(bytes: [u8]) -> UpdateManifest needs { base.crypto.Native } fails { core_app.Failure } {
+    verify_signed_manifest_with(bytes, core_app.build_identity.UPDATE_PUBLIC_KEY)?
+}
+
+priv fn verify_signed_manifest_with(bytes: [u8], encoded_key: str) -> UpdateManifest needs { base.crypto.Native } fails { core_app.Failure } {
+    if bytes.len() > MAXIMUM_MANIFEST_BYTES { fail core_app.Failure.new("Update manifest exceeds its size limit") }
+    let manifest = parse_manifest(bytes) catch { e => fail core_app.Failure.new("Invalid update manifest: $e") }
+    verify_manifest(manifest, pinned_key(encoded_key)?)?
+    manifest
+}
+
+pub fn parse_manifest(bytes: [u8]) -> UpdateManifest fails { core_app.json.TypedError } {
+    let out = UpdateManifest { schema_version: 0, version: "", asset: "", size: 0, sha256: "", signature: "" }
+    let at: u64 = 0
+    core_app.json.read_struct(bytes, mut at, "UpdateManifest", MANIFEST_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.schema_version = core_app.json.read_u32(bytes, mut at)?
+            1 => out.version = core_app.json.read_string(bytes, mut at, "a string")?
+            2 => out.asset = core_app.json.read_string(bytes, mut at, "a string")?
+            3 => out.size = core_app.json.read_u64(bytes, mut at)?
+            4 => out.sha256 = core_app.json.read_string(bytes, mut at, "a string")?
+            _ => out.signature = core_app.json.read_string(bytes, mut at, "a string")?
+        }
+    }?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+pub fn verify_package(path: str, manifest: UpdateManifest) -> () needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    if !((file_name(path) ?? "") == manifest.asset) {
+        fail core_app.Failure.new("Update package name does not match its signed manifest")
+    }
+    let stat = std.sys.Fs.lstat(path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if !(stat.kind is .File) || stat.len != manifest.size {
+        fail core_app.Failure.new("Update package size or file type does not match its signed manifest")
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, hash) = hash_file(fd, MAXIMUM_UPDATE_BYTES)?
+    if size != manifest.size || hash != std.text.ascii_lower_str(manifest.sha256) {
+        fail core_app.Failure.new("Update package SHA256 does not match its signed manifest")
+    }
+}
+
+/// The length and SHA-256 of what is left to read, refusing more than `maximum` bytes.
+priv fn hash_file(fd: std.os.Fd, maximum: u64) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let hasher = base.crypto.Hasher.new(.Sha256)
+    errdefer discard_hasher(move hasher)
+    let total: u64 = 0
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        buffer.clear()
+        let length = std.sys.Fs.read_some(fd, mut buffer) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+        if length == 0 { break }
+        total += length
+        if total > maximum { fail core_app.Failure.new("Update data exceeds its size limit") }
+        hasher.update(buffer)
+        continue
+    }
+    (total, base.crypto.Hasher.finish_hex(move hasher))
+}
+
+priv fn discard_hasher(move hasher: base.crypto.Hasher) needs { base.crypto.Native } {
+    let _ = base.crypto.Hasher.finish(move hasher)
+}

@@ -7,6 +7,7 @@ Package {
         Dep { name: "core_gfn", allow_ffi: true }
         Dep { name: "core_services", allow_ffi: true }
         Dep { name: "semver", source: .Blood }
+        Dep { name: "uint", source: .Blood }
     ]
     ffi: Ffi {
         symbols: [

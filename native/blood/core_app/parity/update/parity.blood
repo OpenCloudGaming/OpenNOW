@@ -1,0 +1,42 @@
+/// The Blood side of the update parity run: the same modes and output as `rust/src/main.rs`.
+namespace core_app.update_parity
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, base.crypto.Native } { run()? }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, base.crypto.Native } fails { std.sys.IoError } {
+    let arguments = std.os.args()
+    if arguments.len() < 2 || arguments[0] != "manifest" { return 2 }
+    let bytes = std.sys.Fs.read(arguments[1])?
+    std.sys.Stdio.write_out(manifests(bytes))?
+    0
+}
+
+priv fn manifests(bytes: [u8]) -> std.bytes.Bytes needs { base.crypto.Native } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let index: u64 = 0
+    while at < bytes.len() {
+        let key = next_record(bytes, mut at)
+        let text = next_record(bytes, mut at)
+        let result = manifest(std.text.from_utf8_lossy(key), text)
+        out.push_str("$index ${result.replace("\n", "\\n")}\n")
+        index += 1
+    }
+    out
+}
+
+priv fn next_record(bytes: [u8], mut at: u64) -> Vec<u8> {
+    let length = bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+    let start = at + 4
+    at = start + length
+    bytes[start..start + length].to_vec()
+}
+
+priv fn manifest(encoded_key: str, bytes: [u8]) -> str needs { base.crypto.Native } {
+    let key = core_app.update_apply.decode_verifying_key(encoded_key) catch { e => return "key: $e" }
+    let manifest = core_app.update_apply.parse_manifest(bytes) catch { e => return "parse: $e" }
+    core_app.update_apply.verify_manifest(manifest, key) catch { e => return "verify: $e" }
+    "ok: ${core_app.update_apply.signature_payload(manifest)}"
+}
