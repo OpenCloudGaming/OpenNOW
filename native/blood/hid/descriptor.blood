@@ -1,0 +1,298 @@
+/// A bounded HID report-descriptor parser. It learns where a report keeps its buttons and hats, so
+/// losing capture can let go of them without moving an axis or touching bits it does not know.
+namespace hid
+
+pub const MAX_DESCRIPTOR_BYTES: u64 = 4096
+pub const MAX_REPORT_BYTES: u64 = 256
+priv const MAX_REPORT_IDS: u64 = 64
+priv const MAX_FIELDS: u64 = 1024
+priv const MAX_USAGES: u64 = 1024
+priv const MAX_DEPTH: u64 = 32
+priv const HAT_USAGE: u32 = 0x0001_0039
+priv const BUTTON_PAGE: u32 = 9
+
+@derive(Copy, Eq)
+pub enum DescriptorError {
+    Malformed
+    Unsupported
+    Ambiguous
+    LimitExceeded
+    UnknownReportId(u8)
+    ShortReport
+    ReportTooLong
+}
+
+pub fn DescriptorError.message(e: DescriptorError) -> str {
+    match e {
+        .Malformed => "malformed HID descriptor"
+        .Unsupported => "unsupported HID descriptor item"
+        .Ambiguous => "ambiguous HID report layout"
+        .LimitExceeded => "HID descriptor exceeds bounded limits"
+        .UnknownReportId(id) => "unknown HID input report ID $id"
+        .ShortReport => "HID input report is too short"
+        .ReportTooLong => "HID input report exceeds 256 bytes"
+    }
+}
+
+impl Show for DescriptorError { fn show(e: Self, mut s: str) { s.push(e.message()) } }
+
+pub struct ReportDescriptor {
+    priv reports: Vec<ReportLayout>
+    priv numbered: bool
+}
+
+/// `bits` counts the input, output and feature bits of one report ID.
+priv struct ReportLayout {
+    id: u8
+    bits: [u64; 3] = [0, 0, 0]
+    release_fields: Vec<ReleaseField> = []
+}
+
+@derive(Copy)
+priv struct ReleaseField {
+    offset: u64
+    width: u64
+    value: u32
+}
+
+@derive(Copy)
+priv struct Globals {
+    usage_page: u16 = 0
+    logical_min: i64 = 0
+    logical_max: i64 = 0
+    size: u64 = 0
+    count: u64 = 0
+    report_id: u8 = 0
+}
+
+priv struct Locals {
+    usages: Vec<u32> = []
+    minimum: Option<u32> = .None
+}
+
+priv fn add_usage(mut l: Locals, usage: u32) fails { DescriptorError } {
+    if l.minimum.is_some() { fail DescriptorError.Ambiguous }
+    if l.usages.len() == MAX_USAGES { fail DescriptorError.LimitExceeded }
+    l.usages.push(usage)
+}
+
+priv fn add_usage_range(mut l: Locals, maximum: u32) fails { DescriptorError } {
+    let .Some(minimum) = l.minimum else { fail DescriptorError.Malformed }
+    l.minimum = .None
+    if minimum > maximum || minimum >> 16 != maximum >> 16 { fail DescriptorError.Malformed }
+    let count = (maximum - minimum).to_u64() + 1
+    if count > MAX_USAGES - l.usages.len() { fail DescriptorError.LimitExceeded }
+    for step in 0..count { l.usages.push(minimum + step.to_u32()) }
+}
+
+pub fn ReportDescriptor.parse(bytes: [u8]) -> ReportDescriptor fails { DescriptorError } {
+    if bytes.len() > MAX_DESCRIPTOR_BYTES { fail DescriptorError.LimitExceeded }
+    let descriptor = ReportDescriptor { reports: [], numbered: false }
+    let globals = Globals {}
+    let stack: Vec<Globals> = []
+    let locals = Locals {}
+    let depth: u64 = 0
+    let field_count: u64 = 0
+    let cursor: u64 = 0
+    while cursor < bytes.len() {
+        let prefix = bytes[cursor]
+        cursor += 1
+        if prefix == 0xfe { fail DescriptorError.Unsupported }
+        let short = (prefix & 3).to_u64()
+        let length: u64 = if short == 3 { 4 } else { short }
+        if length > bytes.len() - cursor { fail DescriptorError.Malformed }
+        let data = bytes[cursor..cursor + length]
+        cursor += length
+        let value = item_value(data)
+        let tag = prefix >> 4
+        match (prefix >> 2) & 3 {
+            0 => {
+                if locals.minimum.is_some() { fail DescriptorError.Malformed }
+                match tag {
+                    8 | 9 | 11 => {
+                        if length == 0 || depth == 0 { fail DescriptorError.Malformed }
+                        if value & ~0x1ff != 0 || value & 0x100 != 0 { fail DescriptorError.Unsupported }
+                        let kind: u64 = if tag == 8 { 0 } else if tag == 9 { 1 } else { 2 }
+                        add_fields(mut descriptor, globals, locals, kind, value, mut field_count)?
+                    }
+                    10 => {
+                        if length != 1 || value > 6 { fail DescriptorError.Unsupported }
+                        if depth == MAX_DEPTH { fail DescriptorError.LimitExceeded }
+                        depth += 1
+                    }
+                    12 => {
+                        if length != 0 || depth == 0 { fail DescriptorError.Malformed }
+                        depth -= 1
+                    }
+                    _ => fail DescriptorError.Unsupported
+                }
+                locals = Locals {}
+            }
+            1 => match tag {
+                10 => {
+                    if length != 0 { fail DescriptorError.Malformed }
+                    if stack.len() == MAX_DEPTH { fail DescriptorError.LimitExceeded }
+                    stack.push(globals)
+                }
+                11 => {
+                    if length != 0 { fail DescriptorError.Malformed }
+                    globals = stack.pop() catch { NotFound {} => fail DescriptorError.Malformed }
+                }
+                0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
+                    if length == 0 { fail DescriptorError.Malformed }
+                    match tag {
+                        0 => {
+                            if value > 0xffff { fail DescriptorError.Unsupported }
+                            globals.usage_page = value.to_u16()
+                        }
+                        1 => { globals.logical_min = signed_item_value(data) }
+                        2 => { globals.logical_max = if globals.logical_min < 0 { signed_item_value(data) } else { value.to_i64() } }
+                        7 => { globals.size = value.to_u64() }
+                        8 => {
+                            if length != 1 || value == 0 { fail DescriptorError.Malformed }
+                            globals.report_id = value.to_u8()
+                            descriptor.numbered = true
+                            let _ = layout_index(mut descriptor, globals.report_id)?
+                        }
+                        9 => { globals.count = value.to_u64() }
+                        _ => {}
+                    }
+                }
+                _ => fail DescriptorError.Unsupported
+            }
+            2 => {
+                if length == 0 { fail DescriptorError.Malformed }
+                let usage = if length == 4 { value } else { (globals.usage_page.to_u32() << 16) | value }
+                match tag {
+                    0 => add_usage(mut locals, usage)?
+                    1 => {
+                        if locals.minimum.is_some() { fail DescriptorError.Malformed }
+                        locals.minimum = .Some(usage)
+                    }
+                    2 => add_usage_range(mut locals, usage)?
+                    3 | 4 | 5 | 7 | 8 | 9 => {}
+                    _ => fail DescriptorError.Unsupported
+                }
+            }
+            _ => fail DescriptorError.Unsupported
+        }
+    }
+    if depth != 0 || !stack.is_empty() || locals.minimum.is_some() || !locals.usages.is_empty() { fail DescriptorError.Malformed }
+    if descriptor.numbered && find_layout(descriptor, 0).is_some() { fail DescriptorError.Ambiguous }
+    for report in descriptor.reports { if report.bits[0] != 0 { return descriptor } }
+    fail DescriptorError.Malformed
+}
+
+/// The ID of an input report this descriptor lays out in full.
+pub fn ReportDescriptor.report_id(d: ReportDescriptor, report: [u8]) -> u8 fails { DescriptorError } {
+    let at = input_layout(d, report)?
+    d.reports[at].id
+}
+
+/// `report` with every button up and every nullable hat centred.
+pub fn ReportDescriptor.release(d: ReportDescriptor, report: [u8]) -> Vec<u8> fails { DescriptorError } {
+    let at = input_layout(d, report)?
+    let released: Vec<u8> = report.to_vec()
+    let payload_offset: u64 = if d.numbered { 8 } else { 0 }
+    for field in d.reports[at].release_fields {
+        for bit in 0..field.width {
+            let offset = payload_offset + field.offset + bit
+            let one: u8 = 1
+            let mask = one << (offset % 8).to_u8()
+            if (field.value >> bit.to_u32()) & 1 != 0 { released[offset / 8] |= mask } else { released[offset / 8] &= ~mask }
+        }
+    }
+    released
+}
+
+priv fn input_layout(d: ReportDescriptor, report: [u8]) -> u64 fails { DescriptorError } {
+    if report.len() > MAX_REPORT_BYTES { fail DescriptorError.ReportTooLong }
+    let id: u8 = 0
+    if d.numbered {
+        if report.is_empty() { fail DescriptorError.ShortReport }
+        id = report[0]
+    }
+    let .Some(at) = find_layout(d, id) else { fail DescriptorError.UnknownReportId(id) }
+    let bits = d.reports[at].bits[0]
+    if bits == 0 { fail DescriptorError.UnknownReportId(id) }
+    if report.len() < report_bytes(bits, d.numbered) { fail DescriptorError.ShortReport }
+    at
+}
+
+priv fn report_bytes(bits: u64, numbered: bool) -> u64 { (bits + 7) / 8 + (if numbered { 1 } else { 0 }) }
+
+priv fn find_layout(d: ReportDescriptor, id: u8) -> Option<u64> {
+    for at in 0..d.reports.len() { if d.reports[at].id == id { return .Some(at) } }
+    .None
+}
+
+priv fn layout_index(mut d: ReportDescriptor, id: u8) -> u64 fails { DescriptorError } {
+    if find_layout(d, id) is .Some(at) { return at }
+    if d.reports.len() == MAX_REPORT_IDS { fail DescriptorError.LimitExceeded }
+    d.reports.push(ReportLayout { id })
+    d.reports.len() - 1
+}
+
+priv fn add_fields(mut d: ReportDescriptor, globals: Globals, locals: Locals, kind: u64, flags: u32, mut field_count: u64) fails { DescriptorError } {
+    if globals.size == 0 || globals.count == 0 { fail DescriptorError.Malformed }
+    if globals.size > 32 || globals.count > MAX_FIELDS - field_count { fail DescriptorError.LimitExceeded }
+    field_count += globals.count
+    let numbered = d.numbered || globals.report_id != 0
+    let at = layout_index(mut d, globals.report_id)?
+    let offset = d.reports[at].bits[kind]
+    let next = offset + globals.size * globals.count
+    if report_bytes(next, numbered) > MAX_REPORT_BYTES { fail DescriptorError.LimitExceeded }
+    d.reports[at].bits[kind] = next
+    if flags & 1 != 0 { return }
+    if locals.usages.is_empty() || globals.logical_min > globals.logical_max { fail DescriptorError.Malformed }
+    let (minimum, maximum) = field_range(globals.size, globals.logical_min < 0)
+    if globals.logical_min < minimum || globals.logical_max > maximum { fail DescriptorError.Malformed }
+    if kind != 0 { return }
+    let variable = flags & 2 != 0
+    if variable && locals.usages.len() > globals.count { fail DescriptorError.Ambiguous }
+    if !variable {
+        let buttons: u64 = 0
+        let hats: u64 = 0
+        for usage in locals.usages {
+            if usage >> 16 == BUTTON_PAGE { buttons += 1 }
+            if usage == HAT_USAGE { hats += 1 }
+        }
+        if hats != 0 || (buttons != 0 && buttons != locals.usages.len()) { fail DescriptorError.Ambiguous }
+    }
+    for index in 0..globals.count {
+        let usage = locals.usages[std.num.min(index, locals.usages.len() - 1)]
+        let field = ReleaseField { offset: offset + index * globals.size, width: globals.size, value: 0 }
+        if usage >> 16 == BUTTON_PAGE {
+            d.reports[at].release_fields.push(field)
+        } else if variable && usage == HAT_USAGE && flags & 0x40 != 0 {
+            let null = if globals.logical_max < maximum {
+                globals.logical_max + 1
+            } else if globals.logical_min > minimum {
+                globals.logical_min - 1
+            } else {
+                fail DescriptorError.Unsupported
+            }
+            d.reports[at].release_fields.push(ReleaseField { value: null.to_u32(), ..field })
+        }
+    }
+}
+
+priv fn item_value(data: [u8]) -> u32 {
+    let value: u32 = 0
+    for at in 0..data.len() { value |= data[at].to_u32() << (at * 8).to_u32() }
+    value
+}
+
+/// `data` is never empty here.
+priv fn signed_item_value(data: [u8]) -> i64 {
+    let value = item_value(data).to_i64()
+    let one: i64 = 1
+    let bits = data.len().to_i64() * 8
+    if value & (one << (bits - 1)) != 0 { value - (one << bits) } else { value }
+}
+
+priv fn field_range(width: u64, signed: bool) -> (i64, i64) {
+    let one: i64 = 1
+    let bits = width.to_i64()
+    if signed { (0 - (one << (bits - 1)), (one << (bits - 1)) - 1) } else { (0, (one << bits) - 1) }
+}

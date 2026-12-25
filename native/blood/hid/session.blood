@@ -1,0 +1,156 @@
+/// Which Sony pads one session has attached to the remote PC, and what it still owes each of them.
+/// A slot that has been given up stays closed until the next session.
+namespace hid
+
+pub const DS4_OUTPUT_REPORT_ID: u8 = 5
+pub const DS4_OUTPUT_ENABLE_BIT: u8 = 0x01
+pub const DS4_OUTPUT_MIN_BYTES: u64 = 6
+pub const DS4_OUTPUT_LOW_BYTE: u64 = 4
+pub const DS4_OUTPUT_HIGH_BYTE: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub struct SonyRumble {
+    pub slot: u8
+    pub incarnation: u64
+    pub low_frequency: u16
+    pub high_frequency: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum HidAttachment {
+    Attached
+    Removed
+    Refused
+}
+
+@derive(Copy, Eq)
+pub enum HidOutbound {
+    Attach(u8)
+    Report { low_id: u8, bytes: [u8; 64] }
+    Release { low_id: u8, bytes: [u8; 64] }
+    Removal(u8)
+}
+
+/// Raised when a claim is not a Sony pad at all.
+@derive(Copy, Eq, Show)
+pub enum HidSessionError { UnsupportedIdentity }
+
+pub fn HidSessionError.message(_e: HidSessionError) -> str { "identity is not an admitted Sony source" }
+
+pub struct HidSession {
+    priv capability: SonyCapability
+    /// The incarnation attached to each slot.
+    priv sources: [Option<u64>; 4]
+    priv tombstones: [Option<u64>; 4]
+    priv report_states: [Ds4ReportState; 4]
+}
+
+pub fn HidSession.new(capability: SonyCapability) -> HidSession {
+    let fresh = Ds4ReportState.new()
+    HidSession { capability, sources: [.None, .None, .None, .None], tombstones: [.None, .None, .None, .None], report_states: [fresh, fresh, fresh, fresh] }
+}
+
+pub fn HidSession.capability(s: HidSession) -> SonyCapability { s.capability }
+
+pub fn HidSession.set_server_mask(mut s: HidSession, server_mask: u32) { s.capability.server_mask = server_mask }
+
+pub fn HidSession.attached(s: HidSession, slot: u8) -> Option<u64> { if slot < MAX_SOURCES { s.sources[slot] } else { .None } }
+
+pub fn HidSession.is_tombstoned(s: HidSession, slot: u8) -> bool { slot < MAX_SOURCES && s.tombstones[slot].is_some() }
+
+pub fn HidSession.rich_slot_mask(s: HidSession) -> u16 {
+    let mask: u16 = 0
+    for slot in 0..MAX_SOURCES { if s.sources[slot].is_some() { mask |= slot_bit(slot) } }
+    mask
+}
+
+pub fn HidSession.reconcile(mut s: HidSession, inventory: InventoryView) -> Vec<HidOutbound> {
+    let outbound: Vec<HidOutbound> = []
+    for slot in 0u8..MAX_SOURCES.to_u8() {
+        let wanted = inventory.claim(slot)
+        if s.sources[slot] is .Some(current) {
+            if wanted is .Some(claim) && claim.incarnation == current { continue }
+            retire_slot(mut s, slot, mut outbound)
+        }
+        if wanted is .Some(claim) { let _ = admit(mut s, claim, mut outbound) }
+    }
+    outbound
+}
+
+priv fn admit(mut s: HidSession, claim: SdlDeviceClaim, mut outbound: Vec<HidOutbound>) -> HidAttachment {
+    if claim.incarnation == 0 { return .Refused }
+    let .Some(low_id) = low_id_for_slot(claim.slot) else { return .Refused }
+    let .Some((target, cross_synthesis)) = claim.sony_product() else { return .Refused }
+    if !s.capability.admits(target, cross_synthesis) || s.tombstones[claim.slot].is_some() { return .Refused }
+    s.sources[claim.slot] = .Some(claim.incarnation)
+    s.report_states[claim.slot] = Ds4ReportState.new()
+    outbound.push(.Attach(low_id))
+    .Attached
+}
+
+pub fn HidSession.retire(mut s: HidSession, slot: u8) -> Vec<HidOutbound> {
+    let outbound: Vec<HidOutbound> = []
+    retire_slot(mut s, slot, mut outbound)
+    outbound
+}
+
+pub fn HidSession.retire_all(mut s: HidSession) -> Vec<HidOutbound> {
+    let outbound: Vec<HidOutbound> = []
+    for slot in 0u8..MAX_SOURCES.to_u8() { retire_slot(mut s, slot, mut outbound) }
+    outbound
+}
+
+priv fn retire_slot(mut s: HidSession, slot: u8, mut outbound: Vec<HidOutbound>) {
+    let .Some(low_id) = low_id_for_slot(slot) else { return }
+    let .Some(incarnation) = s.sources[slot] else { return }
+    s.sources[slot] = .None
+    s.tombstones[slot] = .Some(incarnation)
+    let bytes = release_report(mut s, slot)
+    s.report_states[slot] = Ds4ReportState.new()
+    outbound.push(.Release { low_id, bytes })
+    outbound.push(.Removal(low_id))
+}
+
+/// Everything let go, with the contacts lifted where they last were.
+priv fn release_report(mut s: HidSession, slot: u8) -> [u8; 64] {
+    let release = SonySnapshot.neutral(slot, 1, s.report_states[slot].last_observed_at_us())
+    let previous = s.report_states[slot].contacts()
+    release.contacts = [SonyContact { active: false, ..previous[0] }, SonyContact { active: false, ..previous[1] }]
+    s.report_states[slot].build(release)
+}
+
+pub fn HidSession.observe_slot(mut s: HidSession, slot: u8, observed_at_us: u64) {
+    if slot < MAX_SOURCES { s.report_states[slot].observe(observed_at_us) }
+}
+
+pub fn HidSession.build_report(mut s: HidSession, snapshot: SonySnapshot) -> Option<(u8, [u8; 64])> {
+    let low_id = low_id_for_slot(snapshot.slot)?
+    let incarnation = s.sources[snapshot.slot]?
+    if incarnation != snapshot.incarnation { return .None }
+    .Some((low_id, s.report_states[snapshot.slot].build(snapshot)))
+}
+
+pub fn HidSession.release_snapshot(mut s: HidSession, slot: u8) -> Option<(u8, [u8; 64])> {
+    let low_id = low_id_for_slot(slot)?
+    if s.sources[slot].is_none() { return .None }
+    .Some((low_id, release_report(mut s, slot)))
+}
+
+/// Reads a rumble report the remote PC wrote to `low_id`.
+pub fn HidSession.take_output(s: HidSession, payload: [u8], low_id: u8) -> Option<SonyRumble> {
+    let slot = slot_for_low_id(low_id)?
+    let incarnation = s.sources[slot]?
+    if payload.len() < DS4_OUTPUT_MIN_BYTES || payload[0] != DS4_OUTPUT_REPORT_ID || payload[1] & DS4_OUTPUT_ENABLE_BIT == 0 { return .None }
+    .Some(SonyRumble {
+        slot
+        incarnation
+        low_frequency: payload[DS4_OUTPUT_LOW_BYTE].to_u16() << 8
+        high_frequency: payload[DS4_OUTPUT_HIGH_BYTE].to_u16() << 8
+    })
+}
+
+pub fn HidSession.adopt(mut s: HidSession, claim: SdlDeviceClaim) -> HidAttachment fails { HidSessionError } {
+    if claim.sony_product().is_none() { fail HidSessionError.UnsupportedIdentity }
+    let outbound: Vec<HidOutbound> = []
+    admit(mut s, claim, mut outbound)
+}

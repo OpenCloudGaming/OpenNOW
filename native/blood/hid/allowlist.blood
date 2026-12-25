@@ -1,0 +1,28 @@
+/// The wheels, sticks and panels that may be passed through as they are.
+namespace hid
+
+pub const GENERIC_HID_ALLOWLIST: [(u16, u16); 18] = [
+    (0x044f, 0x0402)
+    (0x044f, 0x0404)
+    (0x044f, 0xb67c)
+    (0x044f, 0xb687)
+    (0x044f, 0xb68d)
+    (0x044f, 0xb68f)
+    (0x044f, 0xb697)
+    (0x046d, 0xc24f)
+    (0x046d, 0xc262)
+    (0x046d, 0xc266)
+    (0x046d, 0xc268)
+    (0x046d, 0xc26e)
+    (0x046d, 0xc272)
+    (0x046d, 0xc276)
+    (0x06a3, 0x075c)
+    (0x06a3, 0x0762)
+    (0x0738, 0x2221)
+    (0x0738, 0xa221)
+]
+
+pub fn generic_hid_allowed(vendor: u16, product: u16) -> bool {
+    for entry in GENERIC_HID_ALLOWLIST { if entry.0 == vendor && entry.1 == product { return true } }
+    false
+}

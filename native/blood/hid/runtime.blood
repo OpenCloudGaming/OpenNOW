@@ -1,0 +1,319 @@
+/// Sony pad state on its way from the shell to the session. Each slot has its own bounded lane.
+/// Losing capture, or overflowing, empties the lane and leaves one release behind, so the remote PC
+/// never keeps a button down.
+namespace hid
+
+@derive(Copy, Eq, Show)
+pub struct ReleaseRequest {
+    pub slot: u8
+    pub incarnation: u64
+    pub observed_at_us: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaneFault { Overflow }
+
+@derive(Copy, Eq, Show)
+pub enum SourceMode {
+    Rich
+    OrdinaryFallback
+}
+
+@derive(Copy, Eq)
+pub struct EndpointToken { priv id: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum IngressItem {
+    Snapshot(SonySnapshot)
+    Release { slot: u8, incarnation: u64, observed_at_us: u64 }
+    Fault { slot: u8, incarnation: u64, observed_at_us: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionBinding { pub generation: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct InventoryUpdate {
+    pub outcome: InventoryOutcome
+    pub epoch: u64
+}
+
+priv struct SourceLane {
+    states: std.VecDeque<SonySnapshot>
+    release: Option<ReleaseRequest> = .None
+    fault: Option<LaneFault> = .None
+    last_observed_at_us: u64 = 0
+    dropped: u64 = 0
+}
+
+priv fn reset_lane(mut l: SourceLane) {
+    l.states.clear()
+    l.release = .None
+    l.fault = .None
+    l.last_observed_at_us = 0
+}
+
+priv fn arm_release(mut l: SourceLane, slot: u8, incarnation: u64) {
+    if l.release.is_none() { l.release = .Some(ReleaseRequest { slot, incarnation, observed_at_us: l.last_observed_at_us }) }
+}
+
+priv fn push_snapshot(mut l: SourceLane, snapshot: SonySnapshot) -> SnapshotAdmission {
+    if l.fault.is_some() {
+        l.dropped += 1
+        return .Faulted
+    }
+    if l.states.len() >= MAX_QUEUED_STATES || (l.states.len() + 1) * std.mem.size_of<SonySnapshot>() > MAX_QUEUED_STATE_BYTES {
+        l.states.clear()
+        l.fault = .Some(.Overflow)
+        l.dropped += 1
+        arm_release(mut l, snapshot.slot, snapshot.incarnation)
+        return .Overflow
+    }
+    l.states.push_back(snapshot)
+    .Admitted
+}
+
+priv struct RuntimeState {
+    binding: Option<u64>
+    capture_active: bool
+    inventory: InventoryView
+    inventory_epoch: u64
+    endpoint: Option<u64>
+    lanes: Vec<SourceLane>
+    session_evaluated_epoch: Option<u64>
+    session_admitted: u16
+}
+
+priv fn reset_session(mut s: RuntimeState) {
+    for slot in 0..MAX_SOURCES { reset_lane(mut s.lanes[slot]) }
+    s.session_evaluated_epoch = .None
+    s.session_admitted = 0
+}
+
+/// `None` until the session has judged the inventory as it is now.
+priv fn current_mode(s: RuntimeState, slot: u8) -> Option<SourceMode> {
+    if s.session_evaluated_epoch != .Some(s.inventory_epoch) || s.inventory.incarnation(slot).is_none() { return .None }
+    .Some(if s.session_admitted & slot_bit(slot.to_u64()) != 0 { .Rich } else { .OrdinaryFallback })
+}
+
+priv struct RuntimeCounters {
+    incarnation_source: Atomic<u64>
+    inventory_epoch: Atomic<u64>
+    endpoint_source: Atomic<u64>
+}
+
+/// A handle on the runtime the shell and the session share, standing in for Rust's
+/// `Arc<HidRuntime>`: `share` it for each thread and `release` every handle.
+///
+/// Its lock may be held while `generic`'s is taken, never the other way round.
+pub linear struct HidRuntime {
+    pub generic: GenericRuntime
+    priv state: Shared<Mutex<RuntimeState>>
+    priv counters: Shared<RuntimeCounters>
+}
+
+pub fn HidRuntime.new() -> HidRuntime {
+    let lanes: Vec<SourceLane> = []
+    for _ in 0..MAX_SOURCES { lanes.push(SourceLane { states: std.VecDeque.new() }) }
+    HidRuntime {
+        generic: GenericRuntime.new()
+        state: Shared.new_mutex(RuntimeState {
+            binding: .None
+            capture_active: false
+            inventory: InventoryView.new()
+            inventory_epoch: 0
+            endpoint: .None
+            lanes
+            session_evaluated_epoch: .None
+            session_admitted: 0
+        })
+        counters: Shared.new(RuntimeCounters { incarnation_source: Atomic.new(1), inventory_epoch: Atomic.new(0), endpoint_source: Atomic.new(1) })
+    }
+}
+
+pub fn HidRuntime.share(r: HidRuntime) -> HidRuntime {
+    HidRuntime { generic: r.generic.share(), state: r.state.share(), counters: r.counters.share() }
+}
+
+pub fn HidRuntime.release(move r: HidRuntime) {
+    let HidRuntime { generic, state, counters } = move r
+    GenericRuntime.release(move generic)
+    Shared.release_mutex(move state)
+    Shared.release(move counters)
+}
+
+pub fn HidRuntime.next_incarnation(r: HidRuntime) -> u64 { r.counters.with { c => c.incarnation_source.fetch_add(1, .AcqRel) } }
+
+pub fn HidRuntime.inventory_epoch(r: HidRuntime) -> u64 { r.counters.with { c => c.inventory_epoch.load(.Acquire) } }
+
+pub fn HidRuntime.inventory(r: HidRuntime) -> InventoryView { r.state.with_mutex { state => state.inventory } }
+
+pub fn HidRuntime.inventory_snapshot(r: HidRuntime) -> (InventoryView, u64) { r.state.with_mutex { state => (state.inventory, state.inventory_epoch) } }
+
+pub fn HidRuntime.replace_inventory(r: HidRuntime, claims: [Option<SdlDeviceClaim>]) -> InventoryUpdate {
+    r.state.with_mutex { mut state =>
+        let previous = state.inventory
+        let outcome = state.inventory.replace(claims)
+        if outcome != .Replaced { return InventoryUpdate { outcome, epoch: state.inventory_epoch } }
+        for slot in 0u8..MAX_SOURCES.to_u8() {
+            if previous.incarnation(slot) != state.inventory.incarnation(slot) { reset_lane(mut state.lanes[slot]) }
+        }
+        state.session_evaluated_epoch = .None
+        state.session_admitted = 0
+        state.inventory_epoch = state.inventory_epoch.wrapping_add(1)
+        let epoch = state.inventory_epoch
+        r.counters.with { c => c.inventory_epoch.store(epoch, .Release) }
+        InventoryUpdate { outcome, epoch }
+    }
+}
+
+/// Opens the input endpoint, taking it from whoever held it before.
+pub fn HidRuntime.open_endpoint(r: HidRuntime) -> EndpointToken {
+    r.state.with_mutex { mut state =>
+        if state.binding is .Some(generation) { r.generic.unbind_session(generation) }
+        let id = r.counters.with { c => c.endpoint_source.fetch_add(1, .AcqRel) }
+        reset_session(mut state)
+        state.endpoint = .Some(id)
+        EndpointToken { id }
+    }
+}
+
+/// Closes the endpoint, unless another has been opened since.
+pub fn HidRuntime.close_endpoint(r: HidRuntime, token: EndpointToken) {
+    r.state.with_mutex { mut state =>
+        if state.endpoint != .Some(token.id) { return }
+        if state.binding is .Some(generation) { r.generic.unbind_session(generation) }
+        state.endpoint = .None
+        state.binding = .None
+        reset_session(mut state)
+    }
+}
+
+pub fn HidRuntime.bind_session(r: HidRuntime, generation: u64) -> Option<SessionBinding> {
+    r.state.with_mutex { mut state =>
+        if state.endpoint.is_none() { return .None }
+        r.generic.bind_session(generation)
+        reset_session(mut state)
+        state.binding = .Some(generation)
+        .Some(SessionBinding { generation })
+    }
+}
+
+pub fn HidRuntime.unbind_session(r: HidRuntime, generation: u64) {
+    r.state.with_mutex { mut state =>
+        if state.binding is .Some(bound) && bound != generation { return }
+        r.generic.unbind_session(generation)
+        reset_session(mut state)
+        state.binding = .None
+    }
+}
+
+pub fn HidRuntime.session_generation(r: HidRuntime) -> Option<u64> { r.state.with_mutex { state => state.binding } }
+
+/// Records which slots the session took on, if it judged the inventory as it is now.
+pub fn HidRuntime.set_session_admission(r: HidRuntime, admitted: u16, epoch: u64) -> bool {
+    r.state.with_mutex { mut state =>
+        if epoch != state.inventory_epoch { return false }
+        state.session_evaluated_epoch = .Some(epoch)
+        state.session_admitted = admitted
+        true
+    }
+}
+
+pub fn HidRuntime.source_mode(r: HidRuntime, slot: u8) -> Option<SourceMode> { r.state.with_mutex { state => current_mode(state, slot) } }
+
+pub fn HidRuntime.set_active(r: HidRuntime, active: bool) {
+    r.state.with_mutex { mut state =>
+        r.generic.set_capture(active)
+        if state.capture_active == active { return }
+        state.capture_active = active
+        if active { return }
+        for slot in 0u8..MAX_SOURCES.to_u8() {
+            if state.inventory.incarnation(slot) is .Some(incarnation) {
+                state.lanes[slot].states.clear()
+                arm_release(mut state.lanes[slot], slot, incarnation)
+            }
+        }
+    }
+}
+
+pub fn HidRuntime.is_active(r: HidRuntime) -> bool { r.state.with_mutex { state => state.capture_active } }
+
+pub fn HidRuntime.output_admitted(r: HidRuntime, slot: u8) -> bool {
+    r.state.with_mutex { state =>
+        state.capture_active && state.binding.is_some() && state.inventory.incarnation(slot).is_some() && state.lanes[slot].fault.is_none()
+    }
+}
+
+/// Queues a pad's state. A slot the session left to ordinary input goes to `admit_ordinary`
+/// instead, with the gamepad bitmap, while the lock is still held.
+pub fn HidRuntime.submit_snapshot_with(r: HidRuntime, raw: SonySnapshot, admit_ordinary: (SonySnapshot, u16) -> ()) -> SnapshotAdmission {
+    let .Ok(snapshot) = (try raw.validate()) else { return .StaleSource }
+    r.state.with_mutex { mut state =>
+        if state.binding.is_none() { return .Unbound }
+        if state.inventory.incarnation(snapshot.slot) != .Some(snapshot.incarnation) { return .StaleSource }
+        let .Some(mode) = current_mode(state, snapshot.slot) else { return .StaleSource }
+        if mode == .OrdinaryFallback {
+            let bitmap: u16 = 0
+            for slot in 0u8..MAX_SOURCES.to_u8() {
+                if state.inventory.incarnation(slot).is_some() { bitmap |= slot_bit(slot.to_u64()) | slot_bit(slot.to_u64() + 8) }
+            }
+            admit_ordinary(snapshot, bitmap)
+            return .Admitted
+        }
+        let slot = snapshot.slot
+        state.lanes[slot].last_observed_at_us = std.num.max(state.lanes[slot].last_observed_at_us, snapshot.observed_at_us)
+        if !state.capture_active {
+            if snapshot.is_neutral() { arm_release(mut state.lanes[slot], slot, snapshot.incarnation) }
+            return .AdmittedInactive
+        }
+        push_snapshot(mut state.lanes[slot], snapshot)
+    }
+}
+
+pub fn HidRuntime.submit_snapshot(r: HidRuntime, snapshot: SonySnapshot) -> SnapshotAdmission { r.submit_snapshot_with(snapshot, { _, _ => {} }) }
+
+/// Takes up to `budget` items in slot order. A lane's release always comes before its newer state.
+pub fn HidRuntime.drain(r: HidRuntime, budget: u64) -> Vec<IngressItem> {
+    r.state.with_mutex { mut state =>
+        let drained = Vec.with_capacity<IngressItem>(std.num.min(budget, DRAIN_PER_ITERATION))
+        for lane in mut state.lanes {
+            if drained.len() >= budget { break }
+            if lane.release is .Some(release) {
+                let ReleaseRequest { slot, incarnation, observed_at_us } = release
+                drained.push(if lane.fault.is_some() { .Fault { slot, incarnation, observed_at_us } } else { .Release { slot, incarnation, observed_at_us } })
+                lane.release = .None
+                lane.fault = .None
+            }
+            while drained.len() < budget {
+                let .Some(snapshot) = lane.states.pop_front() else { break }
+                drained.push(.Snapshot(snapshot))
+            }
+        }
+        drained
+    }
+}
+
+pub fn HidRuntime.pending_states(r: HidRuntime) -> u64 {
+    r.state.with_mutex { state =>
+        let total: u64 = 0
+        for lane in state.lanes { total += lane.states.len() }
+        total
+    }
+}
+
+pub fn HidRuntime.dropped_states(r: HidRuntime) -> u64 {
+    r.state.with_mutex { state =>
+        let total: u64 = 0
+        for lane in state.lanes { total += lane.dropped }
+        total
+    }
+}
+
+pub fn HidRuntime.faulted_sources(r: HidRuntime) -> u16 {
+    r.state.with_mutex { state =>
+        let mask: u16 = 0
+        for slot in 0..MAX_SOURCES { if state.lanes[slot].fault.is_some() { mask |= slot_bit(slot) } }
+        mask
+    }
+}

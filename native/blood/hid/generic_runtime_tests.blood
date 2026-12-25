@@ -1,0 +1,285 @@
+namespace hid
+
+priv fn t_generic() -> GenericRuntime {
+    let runtime = GenericRuntime.new()
+    assert t_replace(runtime, [t_device(0, 1)]) == .None
+    runtime.bind_session(1)
+    runtime.set_capture(true)
+    runtime
+}
+
+priv fn t_error(move result: Result<(), GenericError>) -> Option<GenericError> { match result { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn t_replace(r: GenericRuntime, move devices: Vec<GenericDevice>) -> Option<GenericError> { t_error(try r.replace_inventory(devices)) }
+
+priv fn t_submit(r: GenericRuntime, move report: GenericReport) -> Option<GenericError> { t_error(try r.submit_report(report)) }
+
+priv fn t_push(r: GenericRuntime, move output: GenericOutput) -> Option<GenericError> { t_error(try r.push_output(output)) }
+
+priv fn t_status(r: GenericRuntime) -> Option<GenericAdmission> {
+    let rows = r.admissions_snapshot()
+    if rows.len() == 1 { .Some(rows[0].admission) } else { .None }
+}
+
+priv fn t_every_status(r: GenericRuntime, wanted: GenericAdmission) -> bool {
+    let rows = r.admissions_snapshot()
+    for row in rows { if row.admission != wanted { return false } }
+    rows.len() == 8
+}
+
+priv fn t_output() -> GenericOutput { GenericOutput { slot: 0, incarnation: 1, interface: 2, operation: 0, bytes: [1] } }
+
+priv fn t_inventory_is(r: GenericRuntime, devices: Vec<GenericDevice>) -> bool { r.inventory_snapshot().0 == devices }
+
+test "admission tracks verified responses and resets on detach or replacement" {
+    provide { std.sys.Stdio.Null } {
+        let runtime = t_generic()
+        assert t_replace(runtime, [t_opaque_device(0, 1)]) == .None
+        let session = GenericSession.new(1)
+        let actions = session.reconcile([t_opaque_device(0, 1)], true)
+        runtime.publish_admissions(session)
+        assert t_status(runtime) == .Some(.Pending)
+        session.handle_response(10, 1, 0, 22)
+        runtime.publish_admissions(session)
+        assert t_status(runtime) == .Some(.Pending)
+        session.sent(actions[0])
+        session.handle_response(10, 1, 0, 22)
+        runtime.publish_admissions(session)
+        assert t_status(runtime) == .Some(.Admitted)
+        let detach = session.set_capture(false)
+        runtime.publish_admissions(session)
+        assert t_status(runtime) == .Some(.Pending)
+        session.sent(detach[0])
+        let again = session.set_capture(true)
+        session.sent(again[0])
+        session.handle_response(11, 2, 0, 22)
+        runtime.publish_admissions(session)
+        assert t_status(runtime) == .Some(.Declined)
+        assert t_replace(runtime, [t_opaque_device(0, 2)]) == .None
+        runtime.publish_admissions(session)
+        assert runtime.admissions_snapshot() == [GenericAdmissionStatus { slot: 0, incarnation: 2, admission: .Pending }]
+        assert t_replace(runtime, []) == .None
+        assert runtime.admissions_snapshot().is_empty()
+        GenericRuntime.release(move runtime)
+    }
+}
+
+test "admission reset is session scoped and bounded" {
+    provide { std.sys.Stdio.Null } {
+        let runtime = t_generic()
+        let devices = [t_device(slot, slot.to_u64() + 1) for slot in 0u8..8]
+        assert t_replace(runtime, devices.clone()) == .None
+        let session = GenericSession.new(1)
+        let actions = session.reconcile(devices, true)
+        for action in actions { session.sent(action) }
+        for slot in 0u8..8 { session.handle_response(10 + slot, 1, 0, 30 + slot) }
+        runtime.publish_admissions(session)
+        assert t_every_status(runtime, .Admitted)
+        runtime.unbind_session(9)
+        assert t_every_status(runtime, .Admitted)
+        runtime.unbind_session(1)
+        runtime.publish_admissions(session)
+        assert t_every_status(runtime, .Pending)
+        runtime.bind_session(2)
+        runtime.publish_admissions(session)
+        assert t_every_status(runtime, .Pending)
+        GenericRuntime.release(move runtime)
+    }
+}
+
+test "invalid inventory does not mutate existing inventory" {
+    let runtime = t_generic()
+    let interface = GenericInterface { number: 2, descriptor: [] }
+    let many = [GenericInterface { number, descriptor: [] } for number in 0u8..=16]
+    assert t_replace(runtime, [GenericDevice { slot: 8, ..t_device(0, 1) }]) == .Some(.InvalidSlot)
+    assert t_replace(runtime, [t_device(0, 0)]) == .Some(.InvalidIncarnation)
+    assert t_replace(runtime, [GenericDevice { product: 1, ..t_device(0, 1) }]) == .Some(.NotAllowlisted)
+    assert t_replace(runtime, [t_device(0, 1), t_device(0, 2)]) == .Some(.DuplicateSlot)
+    assert t_replace(runtime, [GenericDevice { interfaces: [interface.clone(), interface], ..t_device(0, 1) }]) == .Some(.DuplicateInterface)
+    let long = GenericInterface { number: 2, descriptor: t_filled(0, 4097) }
+    assert t_replace(runtime, [GenericDevice { interfaces: [long], ..t_device(0, 1) }]) == .Some(.DescriptorTooLarge)
+    assert t_replace(runtime, [GenericDevice { interfaces: many, ..t_device(0, 1) }]) == .Some(.TooManyInterfaces)
+    let unknown = GenericInterface { number: 255, descriptor: [] }
+    assert t_replace(runtime, [GenericDevice { interfaces: [unknown], ..t_device(0, 1) }]) == .Some(.UnknownInterface)
+    assert t_inventory_is(runtime, [t_device(0, 1)])
+    assert runtime.inventory_snapshot().1 == 1
+    GenericRuntime.release(move runtime)
+}
+
+test "only error control replies can have empty payloads" {
+    let runtime = t_generic()
+    for operation in 0u8..=5 {
+        for error in [false, true] {
+            let accepted = t_submit(runtime, GenericReport { operation, error, bytes: [], ..t_report(0, 1) }).is_none()
+            assert accepted == (error && operation >= 1 && operation <= 4)
+        }
+    }
+    assert runtime.drain(32).len() == 4
+    GenericRuntime.release(move runtime)
+}
+
+test "inventory accepts all 128 interfaces and unreadable descriptors" {
+    let runtime = GenericRuntime.new()
+    let interfaces = [GenericInterface { number, descriptor: [] } for number in 0u8..16]
+    let devices = [GenericDevice { interfaces: interfaces.clone(), ..t_device(slot, slot.to_u64() + 1) } for slot in 0u8..8]
+    assert t_replace(runtime, devices.clone()) == .None
+    assert t_inventory_is(runtime, devices)
+    GenericRuntime.release(move runtime)
+}
+
+test "capture off on discards backlog but preserves release epoch" {
+    let runtime = t_generic()
+    assert t_submit(runtime, t_report(0, 1)) == .None
+    assert t_push(runtime, t_output()) == .None
+    runtime.set_capture(false)
+    assert t_submit(runtime, t_report(0, 1)) == .Some(.Inactive)
+    assert t_push(runtime, t_output()) == .Some(.Inactive)
+    runtime.set_capture(true)
+    assert runtime.capture_state() == (true, 1)
+    assert runtime.take_output().is_none()
+    assert runtime.drain(0).is_empty()
+    assert t_submit(runtime, t_report(0, 1)) == .None
+    assert runtime.drain(1) == [GenericIngress.Report(t_report(0, 1))]
+    runtime.set_capture(false)
+    runtime.set_capture(false)
+    assert runtime.capture_state() == (false, 2)
+    GenericRuntime.release(move runtime)
+}
+
+test "collapsed capture transition generates one descriptor release" {
+    provide { std.sys.Stdio.Null } {
+        let runtime = t_generic()
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 22)
+        assert t_submit(runtime, t_report(0, 1)) == .None
+        assert runtime.drain(1) == [GenericIngress.Report(t_report(0, 1))]
+        if session.report(t_report(0, 1)) is .Some(outgoing) { session.sent(outgoing) }
+        runtime.set_capture(false)
+        runtime.set_capture(true)
+        assert runtime.capture_state() == (true, 1)
+        let outbound = session.set_capture(false)
+        outbound.append_move(session.reconcile([t_device(0, 1)], true))
+        assert outbound.len() == 1
+        assert !t_released_bytes(outbound[0]).is_empty()
+        session.sent(outbound[0])
+        assert runtime.drain(8).is_empty()
+        assert session.reconcile([t_device(0, 1)], true).is_empty()
+        assert t_submit(runtime, t_report(0, 1)) == .None
+        assert runtime.drain(1) == [GenericIngress.Report(t_report(0, 1))]
+        assert session.report(t_report(0, 1)) is .Some(.Report { release: false, .. })
+        GenericRuntime.release(move runtime)
+    }
+}
+
+test "overflow drops backlog and fault is sticky across drain and capture" {
+    let runtime = t_generic()
+    for _ in 0..64 { assert t_submit(runtime, t_report(0, 1)) == .None }
+    assert t_submit(runtime, t_report(0, 1)) == .Some(.Overflow)
+    assert t_submit(runtime, t_report(0, 1)) == .Some(.Faulted)
+    runtime.set_capture(false)
+    runtime.set_capture(true)
+    assert runtime.drain(0).is_empty()
+    assert runtime.drain(1) == [GenericIngress.Fault { slot: 0, incarnation: 1 }]
+    assert runtime.drain(64).is_empty()
+    assert t_push(runtime, t_output()) == .Some(.Faulted)
+    assert t_submit(runtime, t_report(0, 1)) == .Some(.Faulted)
+    assert t_replace(runtime, [t_device(0, 2)]) == .None
+    assert t_submit(runtime, t_report(0, 2)) == .None
+    GenericRuntime.release(move runtime)
+}
+
+test "sources have independent 64 report and 16kib budgets" {
+    let runtime = t_generic()
+    assert t_replace(runtime, [t_device(0, 1), t_device(1, 2)]) == .None
+    let first = GenericReport { bytes: t_filled(1, 256), ..t_report(0, 1) }
+    for _ in 0..64 { assert t_submit(runtime, first.clone()) == .None }
+    assert t_submit(runtime, t_report(1, 2)) == .None
+    assert t_submit(runtime, first) == .Some(.Overflow)
+    assert runtime.drain(2) == [GenericIngress.Fault { slot: 0, incarnation: 1 }, GenericIngress.Report(t_report(1, 2))]
+    GenericRuntime.release(move runtime)
+}
+
+test "small drain budgets do not starve later sources" {
+    let runtime = t_generic()
+    assert t_replace(runtime, [t_device(0, 1), t_device(1, 2)]) == .None
+    for _ in 0..4 { assert t_submit(runtime, t_report(0, 1)) == .None }
+    assert t_submit(runtime, t_report(1, 2)) == .None
+    assert runtime.drain(1) == [GenericIngress.Report(t_report(0, 1))]
+    assert runtime.drain(1) == [GenericIngress.Report(t_report(1, 2))]
+    GenericRuntime.release(move runtime)
+}
+
+test "removal and restart reject stale reports and clear session queues" {
+    let runtime = t_generic()
+    assert t_submit(runtime, t_report(0, 1)) == .None
+    assert t_push(runtime, t_output()) == .None
+    assert t_replace(runtime, [t_device(0, 2)]) == .None
+    assert t_submit(runtime, t_report(0, 1)) == .Some(.StaleSource)
+    assert runtime.drain(1) == [GenericIngress.Release { slot: 0, incarnation: 1 }]
+    assert runtime.take_output().is_none()
+    assert t_submit(runtime, t_report(0, 2)) == .None
+    runtime.bind_session(2)
+    assert runtime.drain(8).is_empty()
+    assert t_inventory_is(runtime, [t_device(0, 2)])
+    runtime.unbind_session(1)
+    assert t_submit(runtime, t_report(0, 2)) == .None
+    runtime.unbind_session(2)
+    assert runtime.drain(8).is_empty()
+    assert t_submit(runtime, t_report(0, 2)) == .Some(.Unbound)
+    GenericRuntime.release(move runtime)
+}
+
+test "output queue is bounded and capture or session closure clears it" {
+    let runtime = t_generic()
+    let outgoing = GenericOutput { bytes: t_filled(1, 256), ..t_output() }
+    for _ in 0..32 { assert t_push(runtime, outgoing.clone()) == .None }
+    assert t_push(runtime, outgoing.clone()) == .Some(.Overflow)
+    assert runtime.take_output() == .Some(outgoing.clone())
+    assert t_push(runtime, outgoing) == .None
+    runtime.set_capture(false)
+    assert runtime.take_output().is_none()
+    runtime.set_capture(true)
+    assert t_push(runtime, t_output()) == .None
+    runtime.unbind_session(1)
+    assert runtime.take_output().is_none()
+    assert t_push(runtime, t_output()) == .Some(.Unbound)
+    GenericRuntime.release(move runtime)
+}
+
+test "hid runtime propagates session capture and endpoint closure" {
+    let runtime = HidRuntime.new()
+    assert t_replace(runtime.generic, [t_device(0, 1)]) == .None
+    let endpoint = runtime.open_endpoint()
+    assert runtime.bind_session(1).is_some()
+    runtime.set_active(true)
+    assert t_submit(runtime.generic, t_report(0, 1)) == .None
+    runtime.set_active(false)
+    runtime.set_active(true)
+    assert runtime.generic.capture_state() == (true, 1)
+    assert runtime.generic.drain(1).is_empty()
+    assert t_submit(runtime.generic, t_report(0, 1)) == .None
+    runtime.close_endpoint(endpoint)
+    assert runtime.generic.drain(1).is_empty()
+    assert t_submit(runtime.generic, t_report(0, 1)) == .Some(.Unbound)
+    assert t_inventory_is(runtime.generic, [t_device(0, 1)])
+    HidRuntime.release(move runtime)
+}
+
+test "replaced endpoint clears generic queues and stale endpoint cannot close new session" {
+    let runtime = HidRuntime.new()
+    assert t_replace(runtime.generic, [t_device(0, 1)]) == .None
+    let first = runtime.open_endpoint()
+    assert runtime.bind_session(1).is_some()
+    runtime.set_active(true)
+    assert t_submit(runtime.generic, t_report(0, 1)) == .None
+    let second = runtime.open_endpoint()
+    assert runtime.generic.drain(8).is_empty()
+    assert t_submit(runtime.generic, t_report(0, 1)) == .Some(.Unbound)
+    assert runtime.bind_session(2).is_some()
+    runtime.close_endpoint(first)
+    assert t_submit(runtime.generic, t_report(0, 1)) == .None
+    runtime.close_endpoint(second)
+    assert runtime.generic.drain(8).is_empty()
+    assert t_submit(runtime.generic, t_report(0, 1)) == .Some(.Unbound)
+    HidRuntime.release(move runtime)
+}
