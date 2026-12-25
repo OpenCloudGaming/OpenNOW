@@ -4,6 +4,18 @@
 cd "$(dirname "$0")" || exit 1
 mkdir got 2>/dev/null || exit 0
 url=${1:-$(cat in/url)}
+# Runs a program that reads INPUT and writes OUTPUT, for a minute at most.
+limited() {
+    local input=$1 output=$2 program watch
+    shift 2
+    "$@" < "$input" > "$output" &
+    program=$!
+    { sleep 60; kill -9 $program; } 2> /dev/null &
+    watch=$!
+    wait $program
+    echo "${1##*/}: exit $?"
+    kill $watch
+}
 export TMPDIR=$PWD/tmp HOME=$PWD/tmp/home
 mkdir -p "$HOME"
 {
@@ -19,6 +31,8 @@ mkdir -p "$HOME"
     echo "base: exit $?"
     { while read -r line; do echo "$line"; sleep 1; done < in/core; sleep 2; } | ./packages/opennow-core > got/core 2>&1
     echo "opennow-core: exit $?"
+    limited in/streamer got/streamer ./packages/opennow-streamer
+    limited /dev/null got/streamer-host ./packages/streamer-host run
     if [ -z "$1" ]; then
         ./programs/awdl_helper-awdl0-system & helper=$!
         sleep 3

@@ -46,6 +46,9 @@ def make_disk(programs, packages, work, port):
     sys.path.insert(0, str(HERE))
     from compare_core import lines
     (disk / "in/core").write_text("".join(line + "\n" for line in lines()))
+    # Sound devices belong to the machine, and the event that stats-toggle sends may come before or after its reply.
+    asked = [line for line in (HERE / "streamer_commands.jsonl").read_text().splitlines() if "audioDevices" not in line and "stats-toggle" not in line]
+    (disk / "in/streamer").write_text("\n".join(asked) + "\n")
     (disk / "in/url").write_text(f"http://10.0.2.2:{port}\n")
     shutil.copy(HERE / "macos_13_guest.sh", disk / "run.sh")
     run("bash", disk / "run.sh", f"http://127.0.0.1:{port}", cwd=disk)

@@ -9,8 +9,11 @@ cd "$(dirname "$0")/../.."
 failed=0
 # The version Rust's core reports, so that the two compare equal.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../opennow-core/Cargo.toml | head -n 1)
-python3 build.py opennow-core opennow-update-helper opennow-awdl-helper --arch "$arch" --version "$version" \
+python3 build.py opennow-core opennow-update-helper opennow-awdl-helper opennow-streamer opennow_streamer_ffi --arch "$arch" --version "$version" \
     --out "$out" --work "$(mktemp -d)" 2>&1 | grep -v 'warning:' || { echo "build.py failed"; failed=1; }
+
+clang -target "$arch-apple-macosx13.0" -std=gnu11 -O2 -I../opennow-streamer/crates/opennow-streamer-ffi/include streamer_ffi/host/host.c \
+    "$out/libopennow_streamer_ffi.dylib" -Wl,-rpath,@executable_path -o "$out/streamer-host" || { echo "streamer-host: not built"; failed=1; }
 
 export ARCH=$arch MACOSX_DEPLOYMENT_TARGET=13.0
 base/openssl/build.sh "darwin64-$arch-cc" >/dev/null

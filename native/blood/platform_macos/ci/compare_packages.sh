@@ -23,6 +23,22 @@ done
 echo "== opennow-core"
 check cargo build --quiet --release --manifest-path ../opennow-core/Cargo.toml --target-dir "$work/rust-core" --bin opennow-core
 check python3 platform_macos/ci/compare_core.py "$work/rust-core/release/opennow-core" "$blood/opennow-core"
+echo "== opennow-streamer"
+streamer=../opennow-streamer
+if check cargo build --quiet --release --manifest-path $streamer/Cargo.toml --target-dir "$work/streamer" -p opennow-streamer -p opennow-streamer-ffi; then
+    rust=$work/streamer/release
+    answers() { "$1" < platform_macos/ci/streamer_commands.jsonl | python3 -m json.tool --json-lines --sort-keys --no-indent | sort; } # Events come from a thread of their own.
+    answers "$rust/opennow-streamer" > "$work/rust-answers"
+    answers "$blood/opennow-streamer" > "$work/blood-answers"
+    wc -l "$work"/*-answers
+    check diff "$work/rust-answers" "$work/blood-answers"
+    echo "== opennow_streamer_ffi"
+    check clang -std=gnu11 -O2 -I$streamer/crates/opennow-streamer-ffi/include streamer_ffi/host/host.c "$rust/libopennow_streamer_ffi.dylib" -Wl,-rpath,"$rust" -o "$work/rust-host"
+    check "$work/rust-host" run > "$work/rust-host-output"
+    check "$blood/streamer-host" run > "$work/blood-host-output"
+    wc -l "$work"/*-host-output
+    check diff "$work/rust-host-output" "$work/blood-host-output"
+fi
 echo "== core_app"
 check core_app/parity/core/build_rust.sh "$work/core"
 check python3 core_app/parity/core/settings_fuzz.py "$work/core/rust-core-parity" "$blood/core_app" "$work/settings" 1000
