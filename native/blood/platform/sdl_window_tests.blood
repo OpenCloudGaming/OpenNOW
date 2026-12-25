@@ -1,17 +1,17 @@
 /// The streamer's window on SDL's dummy display, which draws into memory. With DISPLAY set, also on a real X server.
 namespace platform
 
-priv shareable extern service SdlProbe {
+shareable extern service SdlProbe {
     @indirect fn push(fp: u64, @ptr event: [u32]) -> i32;
     @indirect fn read_pixels(fp: u64, renderer: u64, area: u64, format: u32, @ptr mut pixels: [u8], pitch: i32) -> i32;
 }
 
-priv bundle WindowBench = { Host, SdlWindowCalls, SdlProbe }
+bundle WindowBench = { Host, SdlWindowCalls, SdlProbe }
 
-priv struct Probe { sdl: SdlVideo, push: u64, read_pixels: u64 }
+struct Probe { sdl: SdlVideo, push: u64, read_pixels: u64 }
 
 /// SDL on the video driver `driver`, or nothing where our SDL is not built.
-priv fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench } {
+fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench } {
     match try open_probe(driver) {
         .Ok(found) => .Some(found)
         .Err(e) => {
@@ -28,7 +28,7 @@ priv fn open_probe(driver: std.ffi.CStr) -> Probe needs { WindowBench } fails { 
     found
 }
 
-priv fn window_on(p: Probe, settings: WindowSettings, flags: u32) -> StreamWindow needs { WindowBench } fails { MediaError } {
+fn window_on(p: Probe, settings: WindowSettings, flags: u32) -> StreamWindow needs { WindowBench } fails { MediaError } {
     let sdl = SdlVideo.start(settings)?
     StreamWindow.open(sdl, settings, flags, WindowInput.new(true, .Sdl, StreamShortcutBindings.new(), std.time.Instant { ns: std.sys.Clock.now() }))?
 }
