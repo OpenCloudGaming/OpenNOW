@@ -1,0 +1,116 @@
+/// The QoS wire versions a server offers for video.
+namespace engine.rtsp
+
+@derive(Copy, Eq, Show)
+pub enum QosVersionOffer {
+    Missing
+    Malformed
+    Version(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoQosOffers {
+    pub feedback: QosVersionOffer = QosVersionOffer.Missing
+    pub timings: QosVersionOffer = QosVersionOffer.Missing
+    pub blob_stats: QosVersionOffer = QosVersionOffer.Missing
+}
+
+priv fn at_least(offer: QosVersionOffer, minimum: u8) -> bool {
+    match offer {
+        .Version(v) => v >= minimum
+        .Missing | .Malformed => false
+    }
+}
+
+pub fn VideoQosOffers.uses_v5_timings(o: VideoQosOffers) -> bool {
+    at_least(o.timings, 5) && at_least(o.blob_stats, 9)
+}
+
+/// Refuses a malformed version, and one older than the wire format this client writes.
+pub fn VideoQosOffers.validate(o: VideoQosOffers) fails { NvstRtspError } {
+    let checks: Vec<(QosVersionOffer, u8)> = [(o.feedback, 7), (o.timings, 5), (o.blob_stats, 9)]
+    for item in checks {
+        match item.0 {
+            .Malformed => fail NvstRtspError.new("nvst-qos-version-invalid", "Server advertised a malformed QoS version")
+            .Version(version) => if version < item.1 {
+                fail NvstRtspError.new(
+                    "nvst-qos-version-unsupported",
+                    "Server requires an older QoS wire format that is not implemented",
+                )
+            }
+            .Missing => ()
+        }
+    }
+}
+
+pub fn VideoQosOffers.pacing_feedback_mode(o: VideoQosOffers, sdp: str) -> u8 fails { NvstRtspError } {
+    let .Some(mode) = sdp_attribute(sdp, "video[0].framePacing.feedbackMode") else {
+        return if o.uses_v5_timings() { 0 } else { 1 }
+    }
+    if mode == "0" { return 0 }
+    if mode == "1" { return 1 }
+    fail NvstRtspError.new("nvst-qos-pacing-unsupported", "Server advertised an unsupported frame pacing feedback mode")
+}
+
+/// A version that repeats, or is not a plain number that fits a byte, is malformed.
+priv fn next_offer(current: QosVersionOffer, raw: str) -> QosVersionOffer {
+    if !(current is .Missing) || !engine.text.all_digits(raw) { return .Malformed }
+    match engine.text.parse_u8(raw) {
+        .Some(version) => .Version(version)
+        .None => .Malformed
+    }
+}
+
+pub fn VideoQosOffers.record(mut o: VideoQosOffers, parameter: str) {
+    let trimmed = engine.text.trim(parameter)
+    let body = engine.text.strip_prefix(trimmed, "a=") ?? trimmed.clone()
+    let (raw_name, raw_version) = engine.text.split_once_either(body, '=', ':') ?? (body.clone(), "")
+    let name = engine.text.trim(raw_name)
+    let version = engine.text.trim(raw_version)
+    if std.text.eq_ignore_ascii_case(name, "nv-video-qos-feedback-version") { o.feedback = next_offer(o.feedback, version) }
+    else if std.text.eq_ignore_ascii_case(name, "nv-video-qos-timings-version") { o.timings = next_offer(o.timings, version) }
+    else if std.text.eq_ignore_ascii_case(name, "nv-video-qos-blob-stats-version") { o.blob_stats = next_offer(o.blob_stats, version) }
+}
+
+pub fn VideoQosOffers.add_to_handoff(o: VideoQosOffers, mut handoff: engine.json.Object) {
+    if o.feedback is .Version(v) { handoff.set_u64("qosFeedbackVersion", v.to_u64()) }
+    if o.timings is .Version(v) { handoff.set_u64("qosTimingsVersion", v.to_u64()) }
+    if o.blob_stats is .Version(v) { handoff.set_u64("qosBlobStatsVersion", v.to_u64()) }
+}
+
+/// The offers in the first video section, from its attributes and the `fmtp` lines of its formats.
+pub fn video_qos_offers(sdp: str) -> VideoQosOffers {
+    let offers = VideoQosOffers {}
+    let formats: Vec<str> = []
+    let in_video = false
+    for line in engine.text.trimmed_lines(main_document(sdp)) {
+        if engine.text.strip_prefix(line, "m=") is .Some(media) {
+            if in_video { break }
+            let words = engine.text.words(media)
+            in_video = words.len() > 0 && std.text.eq_ignore_ascii_case(words[0], "video")
+            if in_video { for i in 3..words.len() { formats.push(words[i].clone()) } }
+            continue
+        }
+        if !in_video { continue }
+        if engine.text.strip_prefix(line, "a=fmtp:") is .Some(fmtp) {
+            let (format, parameters) = split_first_whitespace(fmtp)
+            if formats.contains(format) {
+                for parameter in std.text.split(parameters, ";") { offers.record(parameter) }
+            }
+        } else if line.starts_with("a=") {
+            offers.record(line)
+        }
+    }
+    offers
+}
+
+/// `splitn(2, char::is_whitespace)`: the text around the first whitespace character.
+priv fn split_first_whitespace(s: str) -> (str, str) {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) { return (engine.text.cut(s, 0, at), engine.text.cut(s, at + d.len, s.len())) }
+        at += d.len
+    }
+    (s.clone(), "")
+}

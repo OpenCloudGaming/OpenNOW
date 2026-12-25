@@ -1,0 +1,118 @@
+/// The Rust `str` rules this port keeps where `std.text` differs.
+namespace engine.text
+
+/// `str::trim`: drops Unicode whitespace, where `std.text.trim` drops ASCII only.
+pub fn trim(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    let to: u64 = s.len()
+    while to > from {
+        let start = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    cut(s, from, to)
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+/// `str::lines` with each line trimmed.
+pub fn trimmed_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(s) { out.push(trim(line)) }
+    out
+}
+
+/// `str::split_inclusive`: the pieces of `s`, each keeping its trailing `sep`.
+pub fn split_inclusive(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let to = match try std.text.find_from(s, sep, from) {
+            .Ok(at) => at + sep.len()
+            .Err(_) => s.len()
+        }
+        out.push(cut(s, from, to))
+        from = to
+    }
+    out
+}
+
+/// `str::split_whitespace`: the runs between Unicode whitespace, where `std.text` splits on ASCII only.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if at > from { out.push(cut(s, from, at)) }
+            from = at + d.len
+        }
+        at += d.len
+    }
+    if at > from { out.push(cut(s, from, at)) }
+    out
+}
+
+/// `str::strip_prefix`.
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(s, prefix) { .Some(cut(s, prefix.len(), s.len())) } else { .None }
+}
+
+/// `str::split_once`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match try std.text.split_once(s, sep) {
+        .Ok(pair) => .Some((pair.before.clone(), pair.after.clone()))
+        .Err(_) => .None
+    }
+}
+
+/// `str::split_once` at the first of two ASCII separators.
+pub fn split_once_either(s: str, a: u8, b: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == a || c == b { return .Some((cut(s, 0, i), cut(s, i + 1, s.len()))) }
+    }
+    .None
+}
+
+/// The text before the first `sep`, or all of `s`.
+pub fn before(s: str, sep: str) -> str {
+    match split_once(s, sep) {
+        .Some(pair) => pair.0.clone()
+        .None => s.clone()
+    }
+}
+
+/// Whether `s` is one or more ASCII digits.
+pub fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(std.text.byte(s, i)) { return false }
+    }
+    true
+}
+
+/// `s.parse::<u8>().ok()`.
+pub fn parse_u8(s: str) -> Option<u8> { (try std.num.parse_u8(s)).ok() }
+
+/// `s.parse::<u16>().ok()`.
+pub fn parse_u16(s: str) -> Option<u16> { (try std.num.parse_u16(s)).ok() }
+
+/// `s.parse::<u32>().ok()`.
+pub fn parse_u32(s: str) -> Option<u32> { (try std.num.parse_u32(s)).ok() }
+
+/// `s.parse::<u64>().ok()`.
+pub fn parse_u64(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// `s.parse::<i64>().ok()`.
+pub fn parse_i64(s: str) -> Option<i64> { (try std.num.parse_i64(s)).ok() }

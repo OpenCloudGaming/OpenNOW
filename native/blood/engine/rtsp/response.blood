@@ -1,0 +1,151 @@
+/// RTSP responses carried over the signaling WebSocket.
+namespace engine.rtsp
+
+pub const MAX_REQUEST_RESPONSE_BYTES: u64 = 4_194_304
+
+/// One response. Header names are lower case, and the last of a repeated header counts.
+pub struct RtspResponse {
+    pub status: u16
+    pub status_text: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn RtspResponse.header(r: RtspResponse, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    let i: u64 = r.headers.len()
+    while i > 0 {
+        i -= 1
+        if r.headers[i].0 == lower { return .Some(r.headers[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn failed(message: str) -> NvstRtspError { NvstRtspError.new("nvst-rtsp-failed", message) }
+
+/// The content length of a response head. The first readable header wins; none reads as 0.
+priv fn content_length(head: str) -> u64 {
+    for line in std.text.lines(head) {
+        if engine.text.split_once(line, ":") is .Some(pair) {
+            if !std.text.eq_ignore_ascii_case(pair.0, "content-length") { continue }
+            if engine.text.parse_u64(engine.text.trim(pair.1)) is .Some(length) { return length }
+        }
+    }
+    0
+}
+
+/// The status line for an error message, with anything but printable ASCII replaced.
+priv fn printable(line: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c in std.text.chars(line) {
+        if count == 120 { break }
+        if c >= 32 && c < 127 { out.push_char(c) } else { out.push("\u{fffd}") }
+        count += 1
+    }
+    out
+}
+
+priv fn optional_number(value: Option<u64>) -> str {
+    match value { .Some(n) => "$n", .None => "missing" }
+}
+
+/// Takes one whole response off the front of `buffer`, or nothing while it is incomplete.
+///
+/// Some seats put an extra blank CRLF block between responses. It is transport padding, so leading
+/// line separators are dropped while waiting for the next status line.
+pub fn take_rtsp_response(mut buffer: str, expected_cseq: u64) -> Option<RtspResponse> fails { NvstRtspError } {
+    let start = std.text.skip_bytes(buffer, 0, { b => b == '\r' || b == '\n' })
+    if start > 0 { buffer = engine.text.cut(buffer, start, buffer.len()) }
+    let crlf = (try std.text.find(buffer, "\r\n\r\n")).ok()
+    let found = if crlf is .Some(_) { crlf } else { (try std.text.find(buffer, "\n\n")).ok() }
+    let .Some(header_end) = found else { return .None }
+    let separator: u64 = if crlf is .Some(_) { 4 } else { 2 }
+    let head = engine.text.cut(buffer, 0, header_end)
+    let length = content_length(head)
+    if length > std.u64.MAX - header_end - separator { fail failed("Invalid RTSPS content length") }
+    let total = header_end + separator + length
+    if total > MAX_REQUEST_RESPONSE_BYTES {
+        fail failed("RTSPS response exceeds request buffer limit: $total bytes (limit $MAX_REQUEST_RESPONSE_BYTES)")
+    }
+    if buffer.len() < total { return .None }
+    if !std.text.is_char_boundary(buffer, total) { fail failed("Invalid RTSPS body encoding") }
+    let body = engine.text.cut(buffer, header_end + separator, total)
+    buffer = engine.text.cut(buffer, total, buffer.len())
+    let lines = std.text.lines(head)
+    let status_line = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let parts = std.text.splitn(status_line, " ", 3)
+    let status = if parts.len() > 1 { engine.text.parse_u16(parts[1]) } else { Option<u16>.None }
+    let .Some(code) = status else {
+        let quoted = std.text.fmt_quoted(printable(status_line))
+        fail failed("Invalid RTSPS status line: $quoted")
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        if engine.text.split_once(lines[i], ":") is .Some(pair) {
+            headers.push((std.text.ascii_lower_str(engine.text.trim(pair.0)), engine.text.trim(pair.1)))
+        }
+    }
+    let response = RtspResponse {
+        status: code
+        status_text: if parts.len() > 2 { engine.text.trim(parts[2]) } else { "" }
+        headers: move headers
+        body
+    }
+    let cseq_text = response.header("cseq")
+    let cseq = if cseq_text is .Some(v) { engine.text.parse_u64(v) } else { Option<u64>.None }
+    let request_id = if response.header("request-id") is .Some(v) { engine.text.parse_u64(v) } else { Option<u64>.None }
+    let sequence = if cseq_text is .Some(_) { cseq } else { request_id }
+    if sequence != Option<u64>.Some(expected_cseq) {
+        fail NvstRtspError.new(
+            "nvst-rtsp-sequence-mismatch",
+            "RTSPS response sequence mismatch: expected $expected_cseq, CSeq=${optional_number(cseq)}, Request-Id=${optional_number(request_id)}",
+        )
+    }
+    .Some(move response)
+}
+
+/// Fails unless `step` answered 200.
+pub fn ensure_rtsp_ok(step: str, response: RtspResponse, mut notes: Notes) fails { NvstRtspError } {
+    if response.status == 200 { return }
+    let code = if response.status == 503 { "nvst-service-unavailable" }
+        else if response.status == 401 || response.status == 403 { "nvst-signaling-forbidden" }
+        else { "nvst-rtsp-failed" }
+    let message = "$step failed: ${response.status} ${response.status_text}"
+    notes.add("WARN", "rtsp", message)
+    fail NvstRtspError.new(code, message)
+}
+
+/// The order a match is searched for within one line, as the Rust client has it.
+priv const SRTP_PROFILES: [str; 8] = [
+    "AEAD_AES_128_GCM_8", "AEAD_AES_256_GCM_8", "AEAD_AES_128_GCM", "AEAD_AES_256_GCM",
+    "AES_CM_128_HMAC_SHA1_32", "AES_CM_128_HMAC_SHA1_80", "AES_CM_256_HMAC_SHA1_32", "AES_CM_256_HMAC_SHA1_80",
+]
+
+/// The first SRTP profile named as a whole word in `line`.
+priv fn srtp_profile_in(line: str) -> Option<str> {
+    let upper = std.text.ascii_upper_str(line)
+    let words: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..upper.len() + 1 {
+        let inside = i < upper.len() && (std.text.is_ascii_alnum(std.text.byte(upper, i)) || std.text.byte(upper, i) == '_')
+        if inside { continue }
+        if i > from { words.push(engine.text.cut(upper, from, i)) }
+        from = i + 1
+    }
+    for profile in SRTP_PROFILES { if words.contains(profile) { return .Some(profile.clone()) } }
+    .None
+}
+
+/// The SRTP profile the server advertises in its SETUP headers, or else in DESCRIBE.
+pub fn advertised_srtp_profile(response: RtspResponse, sdp: str) -> Option<str> {
+    for entry in response.headers {
+        if entry.0 != "transport" && !entry.0.contains("srtp") && !entry.0.contains("crypto") { continue }
+        if (response.header(entry.0) ?? "") != entry.1 { continue }
+        if srtp_profile_in(entry.1) is .Some(profile) { return .Some(profile.clone()) }
+    }
+    for line in std.text.lines(sdp) {
+        if srtp_profile_in(line) is .Some(profile) { return .Some(profile.clone()) }
+    }
+    .None
+}

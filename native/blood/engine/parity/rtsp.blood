@@ -1,0 +1,165 @@
+/// Answers one JSON case per input line, to compare the RTSP port with the Rust client.
+namespace engine.parity.rtsp
+
+struct Case { items: std.json.Value }
+
+priv fn Case.text(c: Case, i: u64) -> str {
+    match c.items.at_view(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn Case.optional(c: Case, i: u64) -> Option<str> {
+    match c.items.at_view(i) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn Case.number(c: Case, i: u64) -> u64 {
+    match c.items.at_view(i) { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+}
+
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+priv fn text(value: Option<str>) -> std.json.Value {
+    match value { .Some(s) => engine.json.text(s), .None => .Null }
+}
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn wrap(name: str, move value: std.json.Value) -> std.json.Value {
+    let o = engine.json.Object.new()
+    o.set(name, move value)
+    o.finish()
+}
+
+priv fn refused(e: engine.rtsp.NvstRtspError) -> std.json.Value {
+    let o = engine.json.Object.new()
+    o.set_str("code", e.code)
+    o.set_str("message", e.message)
+    wrap("err", o.finish())
+}
+
+priv fn response_value(response: engine.rtsp.RtspResponse, mut notes: engine.rtsp.Notes) -> std.json.Value {
+    let accepted = match try engine.rtsp.ensure_rtsp_ok("STEP", response, mut notes) {
+        .Ok(_) => wrap("ok", .Null)
+        .Err(e) => refused(e)
+    }
+    list([
+        number(response.status.to_u64()), engine.json.text(response.status_text), engine.json.text(response.body),
+        text(response.header("Session")), move accepted,
+    ])
+}
+
+priv fn announce(c: Case) -> str {
+    let profile = std.json.Value.parse(c.text(1)) ?? .Null
+    let settings = std.json.Value.parse(c.text(2)) ?? .Null
+    let flags = c.number(3)
+    let accepted: Option<view std.json.Value> = .Some(profile)
+    let size = engine.rtsp.resolution(accepted, settings)
+    let stream = engine.rtsp.AnnounceStream {
+        width: size.0, height: size.1
+        fps: engine.rtsp.negotiated_fps(accepted, settings)
+        bitrate_kbps: engine.rtsp.advertised_bitrate_kbps(settings)
+        codec: engine.rtsp.negotiated_codec(accepted, settings)
+        dynamic_streaming_mode: engine.rtsp.negotiated_dynamic_streaming_mode(accepted, settings)
+        bit_depth: if flags & 1 != 0 { 10 } else { 8 }
+        is_444: flags & 2 != 0, hdr: flags & 4 != 0
+    }
+    engine.rtsp.build_announce(stream, engine.rtsp.AnnounceParams {
+        key: "KEY", key_id: 4294967295, port: 49006, address: "192.0.2.10", ufrag: "uf", password: "pw", fingerprint: "AA:BB"
+        video_port: 5004, video_packet_size: 1216, rtcp_on_sctp: flags & 8 != 0, microphone_available: flags & 16 != 0
+        qos_timings_v5: flags & 32 != 0, unified_socket: flags & 64 != 0
+    })
+}
+
+priv fn answer(c: Case, mut notes: engine.rtsp.Notes) -> std.json.Value {
+    let op = c.text(0)
+    let a = c.text(1)
+    if op == "attr" { return text(engine.rtsp.sdp_attribute(a, c.text(2))) }
+    if op == "control" { return text(engine.rtsp.media_control(a, "video")) }
+    if op == "shape" { return engine.json.text(engine.rtsp.describe_media_shape(a)) }
+    if op == "hid" { return number(engine.rtsp.parse_hid_device_mask(a).to_u64()) }
+    if op == "size" {
+        return match try engine.rtsp.qos_messages_size(a, 106, 1071) {
+            .Ok(.Some(n)) => wrap("ok", number(n))
+            .Ok(.None) => wrap("ok", .Null)
+            .Err(e) => refused(e)
+        }
+    }
+    if op == "candidates" {
+        let out: Vec<std.json.Value> = []
+        for item in engine.rtsp.video_setup_candidates(a, c.text(2)) { out.push(engine.json.text(item)) }
+        return list(move out)
+    }
+    if op == "peer" {
+        let .Some(peer) = engine.rtsp.parse_video_peer(a) else { return .Null }
+        return list([engine.json.text(peer.ip), number(peer.port.to_u64()), number(peer.port_end.to_u64())])
+    }
+    if op == "hex" { return text(engine.rtsp.increment_hex(a)) }
+    if op == "ufrag" { return text(engine.rtsp.resolve_remote_ufrag(c.optional(1), c.optional(2), c.optional(3), c.number(4).to_u8())) }
+    if op == "natt" { return text(engine.rtsp.bundle_natt_username(a)) }
+    if op == "key" {
+        let .Some(key) = engine.rtsp.runtime_key(a) else { return .Null }
+        return list([engine.json.text(key.key_hex), number(key.key_id.to_u64())])
+    }
+    if op == "qos" {
+        let offers = engine.rtsp.video_qos_offers(a)
+        let handoff = engine.json.Object.new()
+        offers.add_to_handoff(mut handoff)
+        let valid = match try offers.validate() { .Ok(_) => wrap("ok", .Null), .Err(e) => refused(e) }
+        let mode = match try offers.pacing_feedback_mode(a) { .Ok(m) => wrap("ok", number(m.to_u64())), .Err(e) => refused(e) }
+        return list([handoff.finish(), move valid, move mode, engine.json.boolean(offers.uses_v5_timings())])
+    }
+    if op == "negotiate" {
+        let describe = c.text(2)
+        let handoff = engine.json.Object.new()
+        let result = match try engine.rtsp.negotiated_announce(a, describe, mut handoff, mut notes) {
+            .Ok(sdp) => wrap("ok", list([engine.json.text(sdp), engine.json.text(engine.rtsp.omit_server_announce_attributes(sdp, describe))]))
+            .Err(e) => refused(e)
+        }
+        return list([move result, handoff.finish()])
+    }
+    if op == "srtp" {
+        return match try engine.rtsp.take_rtsp_response(mut a, 1) {
+            .Ok(.Some(response)) => text(engine.rtsp.advertised_srtp_profile(response, c.text(2)))
+            .Ok(.None) | .Err(_) => engine.json.text("bad")
+        }
+    }
+    if op == "response" {
+        let result = match try engine.rtsp.take_rtsp_response(mut a, c.number(2)) {
+            .Ok(.Some(response)) => wrap("ok", response_value(response, mut notes))
+            .Ok(.None) => wrap("ok", .Null)
+            .Err(e) => refused(e)
+        }
+        return list([move result, engine.json.text(a)])
+    }
+    if op == "url" {
+        return match try engine.rtsp.rtsp_endpoint_urls(a) {
+            .Ok(urls) => wrap("ok", list([engine.json.text(urls.websocket), engine.json.text(urls.target)]))
+            .Err(e) => refused(e)
+        }
+    }
+    if op == "announce" { return engine.json.text(announce(c)) }
+    engine.json.text("unknown")
+}
+
+priv fn answer_line(line: str) -> str fails { std.json.Bad } {
+    let notes = engine.rtsp.Notes.new()
+    let items: std.json.Value = std.json.Value.parse(line)?
+    let value = answer(Case { items }, mut notes)
+    let logs: Vec<std.json.Value> = []
+    for note in notes.lines { logs.push(engine.json.text("${note.level} ${note.area} ${note.message}")) }
+    list([move value, list(move logs)]).encode()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1_000_000_000)?
+    let all: str = input.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in std.text.lines(all) {
+        out.push_str(answer_line(line)?)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}

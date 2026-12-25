@@ -1,0 +1,76 @@
+/// JSON objects that encode with sorted keys, as `serde_json::Map` does.
+namespace engine.json
+
+/// One object under construction. Setting a key again replaces its value.
+pub struct Object {
+    priv keys: Vec<str>
+    priv values: Vec<std.json.Value>
+}
+
+pub fn Object.new() -> Object { Object { keys: [], values: [] } }
+
+pub fn Object.set(mut o: Object, key: str, move value: std.json.Value) {
+    let at: u64 = 0
+    while at < o.keys.len() {
+        match o.keys[at].cmp(key) {
+            .Less => at += 1
+            .Equal => {
+                o.values[at] = move value
+                return
+            }
+            .Greater => break
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move value)
+    let i: u64 = o.keys.len() - 1
+    while i > at {
+        o.keys.swap(i, i - 1)
+        o.values.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+pub fn Object.set_str(mut o: Object, key: str, value: str) { o.set(key, text(value)) }
+
+pub fn Object.set_u64(mut o: Object, key: str, value: u64) { o.set(key, std.json.Value.from_u64(value)) }
+
+pub fn Object.set_bool(mut o: Object, key: str, value: bool) { o.set(key, boolean(value)) }
+
+pub fn Object.set_f64(mut o: Object, key: str, value: f64) { o.set(key, std.json.Value.from_f64(value)) }
+
+pub fn Object.get_view(o: Object, key: str) -> Option<view std.json.Value> {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key { return o.values.get_view(i) }
+    }
+    .None
+}
+
+pub fn Object.is_empty(o: Object) -> bool { o.keys.len() == 0 }
+
+/// The members in key order.
+pub fn Object.finish(move o: Object) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..o.keys.len() { out.push(o.keys[i], o.values[i]) }
+    out.finish()
+}
+
+pub fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+pub fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+
+/// `value[key].as_u64()`.
+pub fn u64_at(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+/// `value[key].as_str()`.
+pub fn str_at(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
