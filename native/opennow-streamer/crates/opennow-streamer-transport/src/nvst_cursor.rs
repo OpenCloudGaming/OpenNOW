@@ -40,15 +40,25 @@ enum CaptureState {
         reason: &'static str,
     },
     Local,
+    /// The server keeps drawing the cursor into the video for this session.
+    Retained,
     Exhausted,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct NvstCursorCapture {
     state: CaptureState,
+    retain_server_cursor: bool,
 }
 
 impl NvstCursorCapture {
+    pub(crate) fn new(retain_server_cursor: bool) -> Self {
+        Self {
+            state: CaptureState::Inactive,
+            retain_server_cursor,
+        }
+    }
+
     pub(crate) fn activate(&mut self, now: Instant) {
         self.state = CaptureState::Waiting {
             deadline: now + SILENT_HOST_TIMEOUT,
@@ -63,12 +73,21 @@ impl NvstCursorCapture {
 
     pub(crate) fn notify(&mut self, now: Instant) {
         if matches!(self.state, CaptureState::Waiting { .. }) {
-            self.state = CaptureState::Disabling {
+            self.finish_waiting(now, "cursor-notification");
+        }
+    }
+
+    fn finish_waiting(&mut self, now: Instant, reason: &'static str) {
+        self.state = if self.retain_server_cursor {
+            eprintln!("NVST cursor capture retained: reason={reason}");
+            CaptureState::Retained
+        } else {
+            CaptureState::Disabling {
                 retry_at: now,
                 attempts: 0,
-                reason: "cursor-notification",
-            };
-        }
+                reason,
+            }
+        };
     }
 
     pub(crate) fn update(
@@ -79,11 +98,7 @@ impl NvstCursorCapture {
         if let CaptureState::Waiting { deadline, .. } = self.state
             && now >= deadline
         {
-            self.state = CaptureState::Disabling {
-                retry_at: now,
-                attempts: 0,
-                reason: "silent-host-timeout",
-            };
+            self.finish_waiting(now, "silent-host-timeout");
         }
         match &mut self.state {
             CaptureState::Waiting {
@@ -281,6 +296,31 @@ mod tests {
             assert_eq!(command, CursorCommand::Capture(false));
             true
         }));
+    }
+
+    #[test]
+    fn retained_server_cursor_never_hands_off_across_reactivation() {
+        let now = Instant::now();
+        let mut capture = NvstCursorCapture::new(true);
+        for notified in [true, false] {
+            capture.activate(now);
+            if notified {
+                capture.notify(now);
+            }
+            for tick in 0..20 {
+                let at = now + RETRY_INTERVAL * tick;
+                assert!(!capture.update(at, |command| {
+                    assert!(!notified, "a notification ends the enable retries");
+                    assert_ne!(command, CursorCommand::Capture(false));
+                    true
+                }));
+            }
+            capture.notify(now + SILENT_HOST_TIMEOUT * 2);
+            assert!(!capture.update(now + SILENT_HOST_TIMEOUT * 2, |_| {
+                panic!("retained capture must stay idle")
+            }));
+            capture.reset();
+        }
     }
 
     #[test]

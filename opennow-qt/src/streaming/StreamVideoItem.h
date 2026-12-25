@@ -46,6 +46,8 @@ class StreamVideoItem : public QQuickItem
                    NOTIFY relativeMouseChanged)
     Q_PROPERTY(bool macPointerLockEnabled READ macPointerLockEnabled WRITE setMacPointerLockEnabled
                    NOTIFY macPointerLockEnabledChanged)
+    Q_PROPERTY(bool nativeCursorOverlay READ nativeCursorOverlay WRITE setNativeCursorOverlay
+                   NOTIFY nativeCursorOverlayChanged)
     Q_PROPERTY(QVariantMap shortcutBindings READ shortcutBindings WRITE setShortcutBindings
                    NOTIFY shortcutBindingsChanged)
     Q_PROPERTY(bool frameGeneration READ frameGeneration WRITE setFrameGeneration
@@ -99,6 +101,8 @@ public:
     void setRelativeMouse(bool relative);
     [[nodiscard]] bool macPointerLockEnabled() const;
     void setMacPointerLockEnabled(bool enabled);
+    [[nodiscard]] bool nativeCursorOverlay() const;
+    void setNativeCursorOverlay(bool enabled);
     [[nodiscard]] QVariantMap shortcutBindings() const;
     void setShortcutBindings(const QVariantMap &bindings);
     [[nodiscard]] std::shared_ptr<StreamVideoRenderCallback> renderCallback() const;
@@ -167,6 +171,7 @@ signals:
     void inputCaptureErrorChanged();
     void relativeMouseChanged();
     void macPointerLockEnabledChanged();
+    void nativeCursorOverlayChanged();
     void shortcutBindingsChanged();
     void frameGenerationChanged();
     void generatedFramesOnlyChanged();
@@ -210,6 +215,7 @@ private:
     void setRemoteCursorShape(const QCursor &cursor);
     void updateLocalCursor();
     [[nodiscard]] bool macRelativeMouseForRemoteCursor() const;
+    [[nodiscard]] bool macServerCursorRetained() const;
     void refreshVideoSize();
     void syncCaptureState();
     void setNativeWindowMoveLoop(bool active);
@@ -276,6 +282,7 @@ private:
     bool m_captureActive = false;
     bool m_relativeMouse = false;
     bool m_macPointerLockEnabled = true;
+    bool m_nativeCursorOverlay = true;
     bool m_rawInputActive = false;
     bool m_cursorConfined = false;
     bool m_nativeWindowMoveLoop = false;

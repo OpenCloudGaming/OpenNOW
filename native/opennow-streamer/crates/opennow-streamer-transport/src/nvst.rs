@@ -1428,6 +1428,8 @@ pub struct NvstVideoConfig {
     /// The peer assigned RTCP feedback to the `rtcp1` SCTP data channel. When true, the
     /// dedicated Mjolnir socket must not send a second raw SRTCP Receiver Report.
     rtcp_on_sctp: bool,
+    /// Keep the server drawing its cursor into the video instead of handing it to the client.
+    retain_server_cursor: bool,
     qos_timings_v5: bool,
     frame_pacing_feedback: bool,
     presentation_estimator: Option<crate::presentation_timing::PresentationEstimatorConfig>,
@@ -1479,6 +1481,7 @@ impl fmt::Debug for NvstVideoConfig {
                 &self.remote_dtls_fingerprint.as_ref().map(String::len),
             )
             .field("rtcp_on_sctp", &self.rtcp_on_sctp)
+            .field("retain_server_cursor", &self.retain_server_cursor)
             .field("qos_timings_v5", &self.qos_timings_v5)
             .field("frame_pacing_feedback", &self.frame_pacing_feedback)
             .field("max_control_report_bytes", &self.max_control_report_bytes)
@@ -1745,6 +1748,7 @@ impl NvstVideoConfig {
         let remote_dtls_fingerprint =
             optional_string(object, "remoteDtlsFingerprint")?.map(str::to_owned);
         let rtcp_on_sctp = optional_bool(object, "rtcpOnSctp")?.unwrap_or(false);
+        let retain_server_cursor = optional_bool(object, "retainServerCursor")?.unwrap_or(false);
         let feedback_version = optional_u8(object, "qosFeedbackVersion")?;
         let timings_version = optional_u8(object, "qosTimingsVersion")?;
         let blob_version = optional_u8(object, "qosBlobStatsVersion")?;
@@ -1870,6 +1874,7 @@ impl NvstVideoConfig {
             stun_credentials,
             remote_dtls_fingerprint,
             rtcp_on_sctp,
+            retain_server_cursor,
             qos_timings_v5,
             frame_pacing_feedback,
             presentation_estimator: object
@@ -7631,6 +7636,7 @@ fn run_nvst_webrtc_bundle(
     let receive_destination = logical_ice_addr(physical_local, 1);
     let receive_source = logical_ice_addr(bundle_peer, 2);
     let max_control_report_bytes = config.max_control_report_bytes;
+    let retain_server_cursor = config.retain_server_cursor;
     let mut receiver = NvstVideoReceiver::new(config);
     let mut video_delivery_gap = false;
     let mut datagram = vec![0_u8; 65_536];
@@ -7678,7 +7684,7 @@ fn run_nvst_webrtc_bundle(
     let mut input_delivery = NvstInputDelivery::default();
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
-    let mut cursor_capture = NvstCursorCapture::default();
+    let mut cursor_capture = NvstCursorCapture::new(retain_server_cursor);
     let mut control_keepalive_at = next_control_keepalive(Instant::now());
     let mut control_keepalive_health = ControlKeepaliveHealth::default();
     let mut server_control_diagnostics = ServerControlDiagnostics::default();
@@ -10681,6 +10687,19 @@ mod tests {
         assert_eq!(config.recovery_policy.ref_pic_invalidation, Some(false));
         assert_eq!(config.recovery_policy.stream_recovery_type, Some(2));
         handoff["recoveryPolicy"] = json!({"refPicInvalidation":"1"});
+        assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+    }
+
+    #[test]
+    fn server_cursor_retention_handoff_is_optional_and_typed() {
+        assert!(!config().retain_server_cursor);
+        let mut handoff = legacy_handoff();
+        for retain in [false, true] {
+            handoff["retainServerCursor"] = json!(retain);
+            let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+            assert_eq!(config.retain_server_cursor, retain);
+        }
+        handoff["retainServerCursor"] = json!("true");
         assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
     }
 

@@ -1117,6 +1117,116 @@ private slots:
         QCOMPARE(preferenceChanges.count(), 3);
     }
 
+    void macServerCursorKeepsPointerLockWhileComposited_data()
+    {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::newRow("windowed") << false;
+        QTest::newRow("fullscreen") << true;
+    }
+
+    void macServerCursorKeepsPointerLockWhileComposited()
+    {
+        QFETCH(bool, fullscreen);
+        struct PointerState {
+            bool associated = true;
+            int hideCount = 0;
+            std::function<void(QPointF)> motion;
+        } pointer;
+        class Operations final : public MacPointerCapture::NativeOperations {
+        public:
+            explicit Operations(PointerState &state) : state(state) {}
+            QString associate(bool value) override { state.associated = value; return {}; }
+            QString center(QWindow *, const QRect &) override { return {}; }
+            QString setHidden(bool value) override { state.hideCount += value ? 1 : -1; return {}; }
+            QString startMotion(QWindow *, std::function<void(QPointF)> callback) override
+            { state.motion = std::move(callback); return {}; }
+            void stopMotion() override { state.motion = {}; }
+            PointerState &state;
+        };
+        CursorSession session;
+        QVERIFY(session.start(QStringLiteral("nvst")));
+        if (fullscreen) session.window.showFullScreen();
+        session.window.requestActivate();
+        QTRY_VERIFY(session.window.isActive());
+        StreamVideoItem item(
+            std::make_unique<MacPointerCapture>(std::make_unique<Operations>(pointer)),
+            true, session.window.contentItem());
+        QSignalSpy overlayChanges(&item, &StreamVideoItem::nativeCursorOverlayChanged);
+        QVERIFY(item.nativeCursorOverlay());
+        item.setNativeCursorOverlay(false);
+        item.setNativeCursorOverlay(false);
+        QCOMPARE(overlayChanges.count(), 1);
+        item.setRenderCallback({});
+        item.setSize(session.window.size());
+        item.forceActiveFocus();
+        QTRY_VERIFY(item.m_macPointer->locked());
+
+        // A visible game cursor (menus) must not end the lock: the server draws it.
+        for (const auto &cursor : {"0002", "0000", "000c"}) {
+            item.applyRemoteCursor(QByteArray::fromHex(cursor));
+            QVERIFY(item.relativeMouse());
+            QVERIFY(item.m_macPointer->locked());
+            QCOMPARE(pointer.hideCount, 1);
+            QCOMPARE(item.cursor().shape(), Qt::BlankCursor);
+        }
+        QVERIFY(pointer.motion);
+        const auto move = pointer.motion;
+        move(QPointF(-12, 34));
+        QCOMPARE(CursorSession::motions, QList<QPoint>{QPoint(-12, 34)});
+        QVERIFY(CursorSession::absoluteMotions.isEmpty());
+
+        QQuickItem overlay(session.window.contentItem());
+        overlay.forceActiveFocus();
+        QTRY_VERIFY(!item.captureActive());
+        QVERIFY(pointer.associated);
+        QCOMPARE(pointer.hideCount, 0);
+        QCOMPARE(item.cursor().shape(), Qt::ArrowCursor);
+        item.forceActiveFocus();
+        QTRY_VERIFY(item.m_macPointer->locked());
+
+        // Unlocked, the server still draws the cursor, so a local one would be a duplicate.
+        item.togglePointerLock();
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.m_macPointer->locked());
+        QVERIFY(pointer.associated);
+        QCOMPARE(item.cursor().shape(), Qt::BlankCursor);
+        item.togglePointerLock();
+        QVERIFY(item.m_macPointer->locked());
+
+        // Without server composition, a visible cursor must be drawn locally.
+        session.composition(false);
+        QTRY_VERIFY(!item.relativeMouse());
+        QCOMPARE(item.cursor().shape(), Qt::PointingHandCursor);
+        session.composition(true);
+        QTRY_VERIFY(item.m_macPointer->locked());
+        item.setNativeCursorOverlay(true);
+        QVERIFY(!item.m_macPointer->locked());
+        item.setNativeCursorOverlay(false);
+        QVERIFY(item.m_macPointer->locked());
+
+        const auto restart = [&](const QString &id, const QString &transport) {
+            QVERIFY(session.runtime.send({{QStringLiteral("type"), QStringLiteral("start")},
+                                          {QStringLiteral("id"), id}}));
+            QVERIFY(!item.captureActive());
+            QVERIFY(pointer.associated);
+            const auto ready = QJsonDocument(QJsonObject{
+                {QStringLiteral("id"), id}, {QStringLiteral("type"), QStringLiteral("ok")},
+                {QStringLiteral("transport"), transport}}).toJson(QJsonDocument::Compact);
+            CursorSession::callbacks.response_callback(
+                reinterpret_cast<const std::uint8_t *>(ready.constData()), ready.size(),
+                CursorSession::callbacks.user_data);
+            QTRY_VERIFY(item.captureActive());
+        };
+        restart(QStringLiteral("native-restart"), QStringLiteral("nvst"));
+        item.applyRemoteCursor(QByteArray::fromHex("0002"));
+        QVERIFY(item.m_macPointer->locked());
+        // WebRTC never reports composition, so it keeps following the remote cursor.
+        restart(QStringLiteral("webrtc-restart"), QStringLiteral("webrtc"));
+        item.applyRemoteCursor(QByteArray::fromHex("0002"));
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.m_macPointer->locked());
+    }
+
     void cursorOwnershipSurvivesOverlaysFullscreenAndRestart()
     {
         CursorSession session;

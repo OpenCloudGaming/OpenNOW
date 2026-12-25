@@ -116,6 +116,7 @@ Column {
             width: controlsRoot.availableWidth; paperStyle: true
             DesktopSettingsSection { text: qsTr("KEYBOARD & CURSOR") }
             DesktopSettingsRow { width: parent.width; paperStyle: true; glyph: "mouse"; title: qsTr("Cursor overlay"); showDivider: false
+                description: qsTr("On macOS, turn this off to keep the pointer locked while the stream draws the game cursor. Applies to the next session.")
                 DesktopSettingsToggle { checked: controlsRoot.settingsScreen.boolSetting("nativeCursorOverlay",true); onValueChangedByUser: value => controlsRoot.settingsScreen.setSetting("nativeCursorOverlay",value) }
             }
         }

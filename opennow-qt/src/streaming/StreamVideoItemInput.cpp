@@ -1175,8 +1175,9 @@ void StreamVideoItem::updateLocalCursor()
         unsetCursor();
         return;
     }
-    const bool manualAbsolute = m_usesMacPointerCapture ? !m_macPointerLockEnabled
-                                                       : m_manualRelativeMouse == false;
+    const bool manualAbsolute = m_usesMacPointerCapture
+        ? !m_macPointerLockEnabled && !macServerCursorRetained()
+        : m_manualRelativeMouse == false;
     if (m_relativeMouse || (m_serverCursorComposited && !manualAbsolute)) {
         setCursor(Qt::BlankCursor);
         return;
@@ -1200,7 +1201,33 @@ bool StreamVideoItem::macRelativeMouseForRemoteCursor() const
     // When the host hands off cursor drawing before sending a shape, keep a
     // local arrow available. A subsequent hidden cursor starts relative input.
     return m_macPointerLockEnabled
-        && (m_remoteCursorKnown ? !m_remoteCursorVisible : m_serverCursorComposited);
+        && (macServerCursorRetained()
+            || (m_remoteCursorKnown ? !m_remoteCursorVisible : m_serverCursorComposited));
+}
+
+bool StreamVideoItem::macServerCursorRetained() const
+{
+    // Requires actual server composition: when the setting changes after a local
+    // handoff, locking a visible cursor would leave no cursor on screen. WebRTC
+    // never reports composition, so it always follows the remote cursor.
+    return m_usesMacPointerCapture && !m_nativeCursorOverlay && m_serverCursorComposited
+        && s_nativeRuntime && !s_nativeRuntime->defaultRelativeMouse();
+}
+
+bool StreamVideoItem::nativeCursorOverlay() const
+{
+    return m_nativeCursorOverlay;
+}
+
+void StreamVideoItem::setNativeCursorOverlay(bool enabled)
+{
+    if (m_nativeCursorOverlay == enabled) return;
+    m_nativeCursorOverlay = enabled;
+    if (m_usesMacPointerCapture) {
+        setRelativeMouse(macRelativeMouseForRemoteCursor());
+        updateLocalCursor();
+    }
+    emit nativeCursorOverlayChanged();
 }
 
 bool StreamVideoItem::macPointerLockEnabled() const

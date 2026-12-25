@@ -82,7 +82,7 @@ From `geronimo.log` and `debug.log`:
 | `mouseSensitivity` | Qt env, 0.1–3, default 1. Console UI only | Not persisted |
 | `mouseAcceleration` | Env 1–150, default 1. No Qt slider | Not persisted |
 | `mouseMovementFlags` | Hardcoded 0 | Not in `customProfile` |
-| `nativeCursorOverlay` | Local show/hide | Official hides remote and draws local SDL cursor |
+| `nativeCursorOverlay` | On: local cursor after handoff. Off on macOS NVST: the server keeps drawing the cursor and pointer lock stays relative | Official hides remote and draws local SDL cursor |
 | `relativeMouseInput` | Acceptance attestation only | Not a setting |
 
 Desktop Qt copy says "Acceleration off · raw input". The streamer can still apply software accel if `mouseAcceleration > 1`.
