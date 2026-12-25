@@ -62,4 +62,5 @@ Linux frames stand in for Rust's fake frames, and frames that are not ready or n
 
 `host/run.sh` times the input calls with the queue full, which is their slowest case. Medians on one x86-64 machine with
 the generic build (2026-12-25), Blood against Rust: mouse move 0.32 and 0.07 µs, key 0.30 and 0.17 µs, gamepad 0.27 and
-0.21 µs. Most of the difference is taking and releasing the hold on the streamer.
+0.21 µs. Most of the difference is taking and releasing the hold on the streamer. On CI machines, Blood alone: about
+0.7 µs on ARM64 Linux and 1.6 µs on x64 Windows.
