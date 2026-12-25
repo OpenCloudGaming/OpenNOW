@@ -39,6 +39,7 @@ def scenarios():
 
 class Run:
     def __init__(self, program, requests):
+        self.program = program
         with tempfile.TemporaryDirectory() as home:
             env = {"HOME": home, "PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}
             process = subprocess.Popen(["unshare", "-rn", program], cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -108,7 +109,7 @@ class Run:
 
     def outcome(self):
         text = json.dumps({"replies": self.replies, "events": self.events, "files": self.files, "exit": self.exit})
-        return json.loads(re.sub(r"\b1[789]\d{11}\b", "1700000000000", text.replace(self.home, "HOME")))
+        return json.loads(re.sub(r"\b1[789]\d{11}\b", "1700000000000", text.replace(self.home, "HOME").replace(os.path.dirname(self.program), "PROGRAMS")))
 
 
 def differences(rust, again, blood, path=""):
@@ -143,17 +144,24 @@ def main():
     parser.add_argument("--only", default="", help="run scenarios whose name contains this")
     options = parser.parse_args()
     failed = total = 0
+    missing = []
     for name, requests in scenarios():
         if options.only not in name:
             continue
         rust, again, blood = (Run(p, requests).outcome() for p in (options.rust, options.rust, options.blood))
         found = list(differences(rust, again, blood))
         total += 1
+        if any("Unknown core method" in str(b) and "Unknown core method" not in str(a) for _, a, b in found):
+            missing.append(name)
+            failed += 1
+            continue
         failed += bool(found)
         if options.v or found:
             print(f"{'differs' if found else 'same'}: {name}", flush=True)
         for path, a, b in found[:10]:
             print(f"  {path}\n    rust  {json.dumps(a)[:300]}\n    blood {json.dumps(b)[:300]}")
+    if missing:
+        print(f"{len(missing)} methods Blood does not know yet: {', '.join(missing)}")
     print(f"{total} scenarios, {failed} differ")
     sys.exit(failed > 0)
 

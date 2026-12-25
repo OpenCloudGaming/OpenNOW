@@ -7,7 +7,7 @@ import argparse, os, pathlib, platform, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROGRAMS = {
-    "opennow-core": "core_app.main",
+    "opennow-core": "core_app.opennow_core.main",
     "opennow-update-helper": "core_app.update_helper.main",
     "opennow-streamer": "streamer.main",
     "opennow-awdl-helper": "awdl_helper.main",
