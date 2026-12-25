@@ -79,8 +79,9 @@ arbitrary; it is now `INITIAL_CONTEXT_SIZE` (64), which OpenNOW's probe shares.
 
 `cros-libva-extended` keeps the parameter and slice buffers of a `Picture` until
 it is dropped, which for a decoded picture was after `vaSyncSurface`. By then the
-next picture's buffers exist. Intel's iHD driver answers that sync with
-`VA_STATUS_ERROR_DECODING_ERROR` when a picture has several slices. The decoded
+next picture's buffers exist. With several slices per picture, Intel's iHD driver
+26.1.2 then fails a sync with `VA_STATUS_ERROR_DECODING_ERROR` at the second key
+frame of the same size (UHD 630); why it takes a second one is not known. The decoded
 handle in `src/backend/vaapi/decoder.rs` now drops the submitted picture right
 after `vaEndPicture`, as FFmpeg does, and keeps only its surface and timestamp.
 0.0.13-extended.2 was the latest `cros-libva-extended` when checked on

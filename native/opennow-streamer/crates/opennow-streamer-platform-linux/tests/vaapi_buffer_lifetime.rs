@@ -266,9 +266,11 @@ fn submitted_picture_buffers_are_destroyed_before_the_next_picture_is_built() {
     let mut remaining = BITSTREAM;
     let mut ready = 0;
     let mut event_retries = 0;
-    loop {
+    let mut flushed = false;
+    while !flushed {
         if remaining.is_empty() {
             decoder.flush().unwrap();
+            flushed = true;
         } else {
             match decoder.decode(0, remaining, &mut || Some(Frame)) {
                 Ok(consumed) => remaining = &remaining[consumed..],
@@ -288,10 +290,8 @@ fn submitted_picture_buffers_are_destroyed_before_the_next_picture_is_built() {
                 ready += 1;
             }
         }
-        if remaining.is_empty() && ready == PICTURES {
-            break;
-        }
     }
+    assert_eq!(ready, PICTURES);
     drop(decoder);
 
     let driver = driver();

@@ -84,9 +84,10 @@ pub(crate) trait VaStreamInfo {
 
 /// A submitted VA picture and whether its surface has been synced.
 ///
-/// Intel's driver fails pictures with several slices when their buffers are still alive while those
-/// of the next picture are created. `Picture` only destroys its buffers when it is dropped, so this
-/// drops the submitted picture and keeps a buffer-less one on the same surface.
+/// Intel's driver can fail streams with several slices per picture when a submitted picture's
+/// buffers are still alive while those of the next picture are created. `Picture` only destroys its
+/// buffers when it is dropped, so this drops the submitted picture and keeps a buffer-less one on
+/// the same surface.
 struct SubmittedPicture<M: SurfaceMemoryDescriptor> {
     picture: Picture<PictureNew, Surface<M>>,
     synced: bool,
