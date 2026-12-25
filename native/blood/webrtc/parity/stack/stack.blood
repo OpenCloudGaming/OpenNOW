@@ -1,0 +1,346 @@
+/// The Blood end of `run.py`: the whole stack connected to OpenNOW's str0m. Arguments: `sdp|direct`,
+/// `first|second`, directory for the offer and answer, own port, peer port. `src/main.rs` is its twin,
+/// and drops the packets.
+namespace webrtc.parity.stack
+
+priv const COUNT: u64 = 300
+
+/// Which of the `COUNT` items sent arrived, and how.
+priv struct Tally { seen: Vec<u64>, bad: u64 = 0, swapped: u64 = 0, last: u64 = 0 }
+
+priv fn Tally.new() -> Tally { Tally { seen: Vec.filled(COUNT, 0u64) } }
+
+priv fn Tally.add(mut t: Tally, n: u64, good: bool) {
+    if !good || n >= COUNT {
+        t.bad += 1
+        return
+    }
+    t.seen[n] += 1
+    if n < t.last { t.swapped += 1 }
+    t.last = n
+}
+
+priv fn Tally.total(t: Tally) -> u64 {
+    let n: u64 = 0
+    for x in t.seen { if x > 0 { n += 1 } }
+    n
+}
+
+priv fn Tally.print(t: Tally, name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let got = t.total()
+    let twice: u64 = 0
+    for n in t.seen { if n > 1 { twice += 1 } }
+    say("$name got $got twice $twice bad ${t.bad} swapped ${t.swapped}")?
+}
+
+priv fn number(bytes: [u8]) -> u64 {
+    if bytes.len() < 2 || bytes[0] == 0 || bytes[1] == 0 { return COUNT }
+    (bytes[0].to_u64() - 1) * 100 + bytes[1].to_u64() - 1
+}
+
+priv fn body(n: u64, len: u64) -> Vec<u8> {
+    let v = Vec.zeroed_u8(len)
+    for i in 0..len { v[i] = ((i * 7 + n) % 251 + 1).to_u8() }
+    v[0] = (n / 100 + 1).to_u8()
+    v[1] = (n % 100 + 1).to_u8()
+    v
+}
+
+priv fn video(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = [0, 0, 0, 1, if n % 100 == 0 { 0x65 } else { 0x41 }]
+    v.push_bytes(body(n, 200 + n * 37 % 4000))
+    v
+}
+
+priv fn audio(n: u64) -> Vec<u8> { body(n, 3 + n % 160) }
+priv fn message(n: u64) -> Vec<u8> { body(n, 2 + n * 53 % 3000) }
+
+/// Anything that ends the run early.
+priv struct Failed { what: str }
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs, webrtc.Native } {
+    try { start(args)?; 0 } catch {
+        Failed { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io $path $kind"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("malformed"); 3 }
+    }
+}
+
+priv fn failed(e: webrtc.RtcError) -> Failed { Failed { what: "$e" } }
+
+priv fn put(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(text))?
+}
+
+priv fn is_there(dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists("$dir/$name")? }
+
+/// Waits for the peer to write a file.
+priv fn wait_for(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    for _i in 0..10_000u64 {
+        if is_there(dir, name)? { return std.sys.Fs.read_text("$dir/$name")? }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Failed { what: "no $name" }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+
+priv fn host(addr: std.sys.SocketAddr) -> webrtc.Candidate fails { Failed } {
+    try { webrtc.Candidate.host(addr, .Udp)? } catch { e => { fail Failed { what: "$e" } } }
+}
+
+priv fn parse_offer(text: str) -> webrtc.change.SdpOffer fails { Failed } {
+    try { webrtc.change.SdpOffer.from_sdp_string(text)? } catch { e => { fail Failed { what: "$e" } } }
+}
+
+priv fn parse_answer(text: str) -> webrtc.change.SdpAnswer fails { Failed } {
+    try { webrtc.change.SdpAnswer.from_sdp_string(text)? } catch { e => { fail Failed { what: "$e" } } }
+}
+
+priv struct Side { direct: bool, first: bool, dir: str, own: std.sys.SocketAddr, peer: std.sys.SocketAddr }
+
+priv fn start(args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs, webrtc.Native } fails { std.sys.IoError, std.Malformed, Failed } {
+    let s = Side {
+        direct: args[0] == "direct", first: args[1] == "first", dir: args[2].clone()
+        own: std.sys.SocketAddr.parse("127.0.0.1:${args[3]}")?, peer: std.sys.SocketAddr.parse("127.0.0.1:${args[4]}")?
+    }
+    let socket = std.sys.bind_udp(s.own)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let config = webrtc.RtcConfig.new().set_rtp_mode(s.direct).set_stats_interval(.Some(500 * webrtc.NS_PER_MS))
+    let rtc = try { config.build(std.perf.now_ns())? } catch { e => { fail failed(e) } }
+    defer rtc.free()
+    let _ = rtc.add_local_candidate(host(s.own)?)
+    let mids = join(mut rtc, s)?
+    exchange(mut rtc, s, socket, mids)?
+}
+
+priv const VIDEO: webrtc.media.Mid = webrtc.media.Mid.from_str("v")
+priv const AUDIO: webrtc.media.Mid = webrtc.media.Mid.from_str("a")
+
+@derive(Copy)
+priv struct Mids { video: webrtc.media.Mid, audio: webrtc.media.Mid }
+
+/// Trades the offer and answer, or what NVST passes outside SDP, and starts connecting.
+priv fn join(mut rtc: webrtc.Rtc, s: Side) -> Mids needs { std.sys.Clock, std.sys.Fs, webrtc.Native } fails { std.sys.IoError, std.Malformed, Failed } {
+    let ordered = webrtc.channel.ChannelConfig { label: "ordered" }
+    let loose = webrtc.channel.ChannelConfig { label: "loose", ordered: false, reliability: .MaxRetransmits { retransmits: 0 } }
+    let mids = Mids { video: VIDEO, audio: AUDIO }
+    if s.direct {
+        rtc.add_remote_candidate(host(s.peer)?)
+        let creds = rtc.local_ice_credentials()
+        put(s.dir, if s.first { "first" } else { "second" }, "${creds.ufrag}\n${creds.pass}\n${rtc.local_dtls_fingerprint()}")?
+        let text = wait_for(s.dir, if s.first { "second" } else { "first" })?
+        let lines: Vec<str> = []
+        for l in text.split("\n") { lines.push(l.clone()) }
+        rtc.set_ice_controlling(s.first)
+        rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: lines[0].clone(), pass: lines[1].clone() })
+        rtc.set_remote_fingerprint(try { webrtc.crypto.Fingerprint.parse(lines[2])? } catch { e => { fail Failed { what: "$e" } } })
+        rtc.declare_media(VIDEO, .Video)
+        let (tx, rx): (u32, u32) = if s.first { (1000, 2000) } else { (2000, 1000) }
+        rtc.declare_stream_tx(webrtc.rtp.Ssrc.new(tx), .Some(webrtc.rtp.Ssrc.new(tx + 1)), VIDEO, .None)
+        rtc.expect_stream_rx(webrtc.rtp.Ssrc.new(rx), .Some(webrtc.rtp.Ssrc.new(rx + 1)), VIDEO, .None)
+        try {
+            rtc.start_dtls(s.first)?
+            rtc.start_sctp(s.first)?
+        } catch { e => { fail failed(e) } }
+        if s.first {
+            let _ = rtc.create_data_channel(move ordered)
+            let _ = rtc.create_data_channel(move loose)
+        }
+    } else if s.first {
+        let c = webrtc.change.SdpChange.new()
+        mids.audio = rtc.add_media(mut c, .Audio, .SendRecv, .None, .None)
+        mids.video = rtc.add_media(mut c, .Video, .SendRecv, .Some("s"), .Some("t"))
+        let _ = rtc.add_channel(mut c, move ordered)
+        let _ = rtc.add_channel(mut c, move loose)
+        let .Some((offer, pending)) = rtc.apply(move c) else { fail Failed { what: "no offer" } }
+        put(s.dir, "offer", offer.to_sdp_string())?
+        let answer = parse_answer(wait_for(s.dir, "answer")?)?
+        try { rtc.accept_answer(move pending, move answer)? } catch { e => { fail failed(e) } }
+        rtc.add_remote_candidate(host(s.peer)?)
+    } else {
+        let offer = parse_offer(wait_for(s.dir, "offer")?)?
+        let answer = try { rtc.accept_offer(move offer)? } catch { e => { fail failed(e) } }
+        put(s.dir, "answer", answer.to_sdp_string())?
+        rtc.add_remote_candidate(host(s.peer)?)
+    }
+    mids
+}
+
+/// What has happened so far.
+priv struct Seen {
+    mids: Mids
+    videos: Tally = Tally.new()
+    audios: Tally = Tally.new()
+    messages: Tally = Tally.new()
+    looses: Tally = Tally.new()
+    ordered: Option<webrtc.channel.ChannelId> = .None
+    loose: Option<webrtc.channel.ChannelId> = .None
+    connected: bool = false
+    reported: bool = false
+    keyframes: u64 = 0
+    changed: bool = false
+    closed: bool = false
+    /// Milliseconds until the last message on the ordered channel.
+    took: u64 = 0
+}
+
+priv fn Seen.take(mut s: Seen, e: webrtc.Event) {
+    match e {
+        .Connected => { s.connected = true }
+        .MediaAdded(m) => { if m.kind == .Video { s.mids.video = m.mid } else { s.mids.audio = m.mid } }
+        .MediaChanged(m) => { if m.mid == s.mids.audio && m.direction == .Inactive { s.changed = true } }
+        .ChannelOpen { id, label } => { if label == "ordered" { s.ordered = .Some(id) } else { s.loose = .Some(id) } }
+        .ChannelData(d) => {
+            let n = number(d.data)
+            if s.ordered == .Some(d.id) {
+                s.messages.add(n, d.data == message(n) && d.binary == (n % 2 == 0))
+            } else {
+                s.looses.add(n, d.data == body(n, 100))
+            }
+        }
+        .MediaData(d) => {
+            if d.mid == s.mids.video {
+                let n = if d.data.len() < 7 { COUNT } else { number(d.data[5..]) }
+                let ticks = d.time.rebase(webrtc.media.Frequency.NINETY_KHZ).numer() % (1 << 32)
+                s.videos.add(n, d.data == video(n) && d.is_keyframe() == (n % 100 == 0) && ticks == n * 900)
+            } else {
+                let n = number(d.data)
+                s.audios.add(n, d.data == audio(n))
+            }
+        }
+        .RtpPacket(p) => {
+            let n = number(p.payload)
+            let good = p.payload == body(n, 200 + n % 900) && p.seq_no.value == n + 65400
+            s.videos.add(n, good && p.header.timestamp == n.to_u32() * 900 && p.header.marker == (n % 3 == 0))
+        }
+        .KeyframeRequest(k) => { if k.mid == s.mids.video { s.keyframes += 1 } }
+        .MediaEgressStats(m) => { if m.mid == s.mids.video && m.remote.is_some() && m.rtt.is_some() { s.reported = true } }
+        .Closed => { s.closed = true }
+        _ => {}
+    }
+}
+
+priv fn pt_of(rtc: webrtc.Rtc, mid: webrtc.media.Mid, codec: webrtc.format.Codec) -> webrtc.media.Pt fails { Failed } {
+    for p in rtc.writer_params(mid) ?? [] { if p.spec.codec == codec { return p.pt } }
+    fail Failed { what: "no $codec for $mid" }
+}
+
+priv fn send_media(mut rtc: webrtc.Rtc, s: Side, mids: Mids, n: u64, now: u64) fails { webrtc.RtcError, Failed } {
+    if s.direct {
+        let w = webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(108), webrtc.rtp.SeqNo.new(n + 65400), n.to_u32() * 900, now, body(n, 200 + n % 900))
+        w.marker = n % 3 == 0
+        w.nackable = true
+        rtc.write_rtp(webrtc.rtp.Ssrc.new(if s.first { 1000 } else { 2000 }), move w)?
+        return
+    }
+    let pt = pt_of(rtc, mids.video, .H264)?
+    rtc.write_media(mids.video, .None, pt, now, webrtc.media.MediaTime.from_90khz(n * 900), video(n))?
+    let voice = pt_of(rtc, mids.audio, .Opus)?
+    rtc.write_media(mids.audio, .None, voice, now, webrtc.media.MediaTime.new(n * 480, webrtc.media.Frequency.FORTY_EIGHT_KHZ), audio(n))?
+    if n == 150 { rtc.request_keyframe(mids.video, .None, .Pli)? }
+}
+
+priv fn exchange(mut rtc: webrtc.Rtc, s: Side, socket: std.os.Fd, mids: Mids) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs, webrtc.Native } fails { std.sys.IoError, std.Malformed, Failed } {
+    let seen = Seen { mids }
+    let step = try { drive(mut rtc, s, socket, mut seen)? } catch {
+        Failed { what } => { fail Failed { what } }
+        std.sys.IoError { path, kind } => { fail std.sys.io(kind, path) }
+        std.Malformed { at } => { fail std.Malformed { at } }
+        e => { fail failed(e) }
+    }
+    seen.videos.print("video")?
+    seen.audios.print("audio")?
+    seen.messages.print("ordered")?
+    seen.looses.print("loose")?
+    say("connected ${seen.connected} reported ${seen.reported} keyframes ${seen.keyframes} changed ${seen.changed} closed ${seen.closed} step $step took ${seen.took}")?
+}
+
+/// Sends and receives until both ends are done, changes one direction, and closes.
+priv fn drive(mut rtc: webrtc.Rtc, s: Side, socket: std.os.Fd, mut seen: Seen) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, webrtc.Native } fails { std.sys.IoError, std.Malformed, Failed, webrtc.RtcError } {
+    let started = std.perf.now_ns()
+    let packet = std.bytes.Bytes.new()
+    let sent_media: u64 = 0
+    let sent_messages: u64 = 0
+    let step: u64 = 0
+    let began: Option<u64> = .None
+    let ended: Option<u64> = .None
+    let pending: Option<webrtc.change.SdpPendingOffer> = .None
+    let mine = if s.first { "first-done" } else { "second-done" }
+    let theirs = if s.first { "second-done" } else { "first-done" }
+    while webrtc.since(std.perf.now_ns(), started) < 100 * webrtc.NS_PER_SEC && rtc.is_alive() {
+        let next: u64 = 0
+        loop {
+            match move rtc.poll_output()? {
+                .Timeout(at) => {
+                    next = at
+                    break
+                }
+                .Transmit(t) => {
+                    if t.source != s.own || t.destination != s.peer { fail Failed { what: "sent to the wrong address" } }
+                    let _ = std.sys.Net.send_to(socket, s.peer, t.contents)?
+                }
+                .Event(e) => { seen.take(e) }
+            }
+        }
+        let now = std.perf.now_ns()
+        if next <= now { rtc.handle_timeout(now)? }
+
+        if began is .None && seen.connected && seen.ordered.is_some() && seen.loose.is_some() { began = .Some(now) }
+        if began is .Some(at) && seen.ordered is .Some(ordered) && seen.loose is .Some(loose) {
+            let due = (now - at) / (10 * webrtc.NS_PER_MS)
+            if sent_media < std.num.min(COUNT, due) {
+                send_media(mut rtc, s, seen.mids, sent_media, now)?
+                let _ = rtc.channel_write(loose, true, body(sent_media, 100))?
+                sent_media += 1
+            }
+            if sent_messages < std.num.min(COUNT, due) {
+                if rtc.channel_write(ordered, sent_messages % 2 == 0, message(sent_messages))? { sent_messages += 1 }
+            }
+            if seen.took == 0 && seen.messages.total() == COUNT { seen.took = (now - at) / webrtc.NS_PER_MS }
+            if step == 0 && due > COUNT + 200 && sent_messages == COUNT && seen.messages.total() == COUNT {
+                put(s.dir, mine, "")?
+                step = 1
+            }
+        }
+        if step == 1 && is_there(s.dir, theirs)? { step = if s.direct { 4 } else { 2 } }
+        if step == 2 && s.first {
+            let c = webrtc.change.SdpChange.new()
+            rtc.set_direction(mut c, seen.mids.audio, .Inactive)
+            let .Some((offer, p)) = rtc.apply(move c) else { fail Failed { what: "no second offer" } }
+            pending = .Some(move p)
+            put(s.dir, "offer2", offer.to_sdp_string())?
+            step = 3
+        }
+        if step == 3 && is_there(s.dir, "answer2")? {
+            let answer = parse_answer(wait_for(s.dir, "answer2")?)?
+            if pending.take() is .Some(p) { rtc.accept_answer(move p, move answer)? }
+            seen.changed = true
+            step = 4
+        }
+        if step == 2 && !s.first && is_there(s.dir, "offer2")? {
+            let answer = rtc.accept_offer(parse_offer(wait_for(s.dir, "offer2")?)?)?
+            put(s.dir, "answer2", answer.to_sdp_string())?
+            step = 4
+        }
+        if step == 4 {
+            ended = .Some(now)
+            step = 5
+        }
+        if ended is .Some(at) {
+            if step == 5 && s.first && now - at > 300 * webrtc.NS_PER_MS {
+                rtc.close()?
+                step = 6
+            }
+            if seen.closed || now - at > 3 * webrtc.NS_PER_SEC { break }
+        }
+
+        packet.clear()
+        let got = try { std.sys.Net.recv_from(socket, mut packet, 2048)?.len } catch { std.sys.IoError { .. } => 0 }
+        if got > 0 {
+            rtc.handle_receive(std.perf.now_ns(), webrtc.net.Receive { proto: .Udp, source: s.peer, destination: s.own, contents: packet.view_of().to_vec() })?
+        } else { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    step
+}

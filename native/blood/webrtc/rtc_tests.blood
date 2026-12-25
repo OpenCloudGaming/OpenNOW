@@ -34,14 +34,35 @@ priv fn TestPeer.poll(mut p: TestPeer, mut out: std.VecDeque<Vec<u8>>) needs { N
     }
 }
 
-/// `lose` drops every such large packet from `a` to `b`; 0 keeps them all.
-priv struct TestLink { now: u64 = T0, lose: u64 = 0, large: u64 = 0 }
+/// `lose` drops every such large packet from `a` to `b`; 0 keeps them all. `noise` sends a damaged copy
+/// ahead of every packet.
+priv struct TestLink { now: u64 = T0, lose: u64 = 0, large: u64 = 0, noise: Option<Rng> = .None }
+
+/// Changes a few bytes, and often cuts the packet short. An RTP packet keeps its SSRC: as in Rust, a new
+/// one with a known mid moves the stream before the packet is authenticated.
+priv fn damaged(contents: [u8], mut rng: Rng) -> Vec<u8> {
+    let bad = contents.to_vec()
+    if rng.next_u16() % 2 == 0 { bad.truncate(rng.next_u16().to_u64() % (bad.len() + 1)) }
+    if bad.is_empty() { return bad }
+    for _i in 0..rng.next_u16() % 4 + 1 {
+        let at = rng.next_u16().to_u64() % bad.len()
+        if bad[0] >> 6 == 2 && at >= 8 && at < 12 { at = 1 }
+        bad[at] ^= (rng.next_u16() % 255 + 1).to_u8()
+    }
+    bad
+}
 
 priv fn TestLink.deliver(mut l: TestLink, mut packets: std.VecDeque<Vec<u8>>, from: std.sys.SocketAddr, mut to: TestPeer, lossy: bool) needs { Native } fails { RtcError } {
     while packets.pop_front() is .Some(contents) {
         if lossy && l.lose > 0 && contents.len() > 500 {
             l.large += 1
             if l.large % l.lose == 0 { continue }
+        }
+        if l.noise is .Some(rng) {
+            let next = rng
+            let bad = damaged(contents, mut next)
+            l.noise = .Some(next)
+            to.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: to.addr, contents: bad })?
         }
         to.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: to.addr, contents })?
     }
@@ -325,5 +346,76 @@ test "an answer keeps the peer's codec order and drops what we lack" {
         assert answer.sdp.media_lines.len() == 1
         let params = answer.sdp.media_lines[0].rtp_params()
         assert params[0].spec.codec == .Vp8 && !params.any(|p| p.spec.codec == .Vp9)
+    }
+}
+
+/// Handshake messages carry no check of their own, so the noise starts once there are keys.
+test "damaged copies of every packet disturb nothing" {
+    provide { Native } {
+        for seed in 1..6u64 {
+            let a = TestPeer.new(RtcConfig.new(), 5015)?
+            defer a.free()
+            let b = TestPeer.new(RtcConfig.new(), 5016)?
+            defer b.free()
+            let link = TestLink {}
+            let c = webrtc.change.SdpChange.new()
+            let video = a.rtc.add_media(mut c, .Video, .SendOnly, .None, .None)
+            let channel = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "input" })
+            join_sdp(mut a, mut b, move c)?
+            link.run(mut a, mut b, NS_PER_SEC)?
+            assert a.rtc.is_connected() && b.rtc.is_connected() && a.rtc.has_channel(channel)
+            link.noise = .Some(Rng.new(seed))
+            let .Some(params) = a.rtc.writer_params(video) else { assert false }
+            let pt = params[0].pt
+            for p in params { if p.spec.codec is .H264 { pt = p.pt } }
+            for n in 0..30u64 {
+                a.rtc.write_media(video, .None, pt, link.now, webrtc.media.MediaTime.from_90khz(n * 1500), h264_frame(n, n == 0))?
+                assert a.rtc.channel_write(channel, true, [n.to_u8()])?
+                link.run(mut a, mut b, 20 * NS_PER_MS)?
+            }
+            link.run(mut a, mut b, NS_PER_SEC)?
+            let frames: u64 = 0
+            let messages: u64 = 0
+            for e in b.events {
+                match e {
+                    .MediaData(d) => {
+                        assert d.data == h264_frame(frames, frames == 0)
+                        frames += 1
+                    }
+                    .ChannelData(d) => {
+                        assert d.data == [messages.to_u8()]
+                        messages += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert frames == 30 && messages == 30
+        }
+    }
+}
+
+test "the peer's limit on message size holds, and none means no limit" {
+    provide { Native } {
+        for (line, size, fits) in [("98304", 98304u64, true), ("98304", 98305, false), ("0", 100_000, true), ("4294967296", 100_000, true)] {
+            let a = TestPeer.new(RtcConfig.new(), 5017)?
+            defer a.free()
+            let b = TestPeer.new(RtcConfig.new(), 5018)?
+            defer b.free()
+            let link = TestLink {}
+            let c = webrtc.change.SdpChange.new()
+            let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "big" })
+            let .Some((offer, pending)) = a.rtc.apply(move c) else { assert false }
+            let text = offer.to_sdp_string().replace("a=max-message-size:262144", "a=max-message-size:$line")
+            let answer = b.rtc.accept_offer(webrtc.change.SdpOffer.from_sdp_string(text)?)?
+            a.rtc.accept_answer(move pending, move answer)?
+            link.run(mut a, mut b, NS_PER_SEC)?
+            let id: Option<webrtc.channel.ChannelId> = .None
+            for e in b.events { if e is .ChannelOpen { id: open, label: _ } { id = .Some(open) } }
+            let .Some(open) = id else { assert false }
+            let sent = try b.rtc.channel_write(open, true, Vec.zeroed_u8(size))
+            assert sent.is_ok() == fits
+            link.run(mut a, mut b, 2 * NS_PER_SEC)?
+            assert a.count(|e| match e { .ChannelData(d) => d.data.len() == size, _ => false }) == (if fits { 1 } else { 0 })
+        }
     }
 }

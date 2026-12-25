@@ -53,3 +53,9 @@ Nothing OpenNOW reaches uses these: bandwidth estimation, the pacer and probes, 
 custom header extensions, SNAP, TCP candidate gathering, DTLS 1.3, and packetizers other than Opus,
 G.711, H264 and H265. VP8, VP9, AV1 and H266 still negotiate in SDP and pass through RTP mode; in
 frame mode they fail with `PacketError.UnsupportedCodec`.
+
+## Compared with Rust as a whole
+
+`python3 webrtc/parity/stack/run.py [SEEDS]` connects `Rtc` to OpenNOW's str0m in both roles, with SDP and
+without it as NVST does, on links that lose and reorder packets, next to str0m connected to itself. The
+parts have their own comparisons in the other folders of `parity`.
