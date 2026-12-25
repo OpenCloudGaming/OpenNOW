@@ -15,7 +15,7 @@ pub fn Library.open(names: [std.ffi.CStr]) -> Result<Library, str> needs { C } {
 /// The address of `name`. `.Err` carries what the loader said.
 pub fn Library.symbol(l: Library, name: std.ffi.CStr) -> Result<u64, str> needs { C } {
     let address = symbol(l.handle, name)
-    if address == 0 { return .Err(c_string(C.dlerror())) }
+    if address == 0 { return .Err(loader_error()) }
     .Ok(address)
 }
 

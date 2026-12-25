@@ -12,7 +12,9 @@ keeps its Rust name, arguments and error cases.
 | `error`, `format`, `queue`, `timing`, `owner`, `host` | Types and services every part shares |
 | `session`, `video_worker`, `video` | The session, its video thread, and which decoder it opens |
 | `presentation` | The window presenter; `capability` reports what works here |
-| `sys/` | C calls, C memory helpers, runtime library loading |
+| `audio*.blood` | Audio settings, the Opus decoder, the ALSA and PipeWire outputs, device listing and the audio thread |
+| `parity/` | Comparisons with the Rust code. `main.blood` is the package's one program and picks a part |
+| `sys/` | C calls, C memory helpers, runtime library loading, child processes |
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
 | `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
 | `frame_producer/` | Decoded frames as RGBA textures in Qt's command buffer. `producer` is what `platform` calls, `renderer` records, `direct`, `dmabuf` and `sand` bring each kind of frame to the GPU |
@@ -37,6 +39,12 @@ keeps its Rust name, arguments and error cases.
   generated from that version's headers, so loading checks the major version first.
 - Anything C must free is a `linear struct` with a `release`. A decoded frame holds its native memory
   through `FrameOwner`, which has one variant per kind of memory.
+- PipeWire is reached only through the programs `pw-cat` and `pw-dump`, as in Rust. Opus and ALSA are
+  libraries.
+- Write to a pipe with `sys.write_pipe`. Rust programs ignore SIGPIPE and Blood ones do not, so a plain
+  `write` to a child that closed its input ends the process.
+- Interpolating an enum prints its type too. Use `debug_name(value)` where Rust printed `{:?}`.
+- Audio tests give the worker an output with `run_audio_link` and `AudioSink.Scripted`.
 - Queue calls that can discard an item take a `drop` function for it.
 
 ## Differences from the Rust crate
@@ -62,6 +70,9 @@ keeps its Rust name, arguments and error cases.
   `snapshot`, because Blood reserves `copy`.
 - The software decoder's thread count follows CPU affinity and cgroup v2 quotas. Rust also read cgroup v1.
 - The unused `exportable_vulkan_frames` branch of FFmpeg's `get_format` is gone; Rust never turned it on.
+- `AudioConfig` has no `muted` flag. The functions that open or write an output take it as an argument.
+- `PlayoutClock` is left out. Only FreeBSD used it; Linux asks the pipe how much it holds.
+- An invalid `pw-dump` response says what was expected at which byte, not in serde_json's words.
 
 ## FFmpeg
 
@@ -118,3 +129,15 @@ with x264, damaged copies and synthetic slice headers. It needs `ffmpeg` with li
 BLOOD_CPU=generic blood build platform_linux.h264.parity.main -o /tmp/h264-blood
 python3 platform_linux/h264/parity/compare.py platform_linux/h264/parity/target/release/h264-parity /tmp/h264-blood
 ```
+
+## Audio comparisons
+
+`parity/audio/run.py` gives the Rust modules and this package the same scripts and compares every
+answer. It needs cargo, libopus and alsa-lib, and plays nothing.
+
+```sh
+python3 platform_linux/parity/audio/run.py --seed 1 --rounds 300
+```
+
+`parity/audio/pipewire.sh` runs a command beside an isolated PipeWire server. Two tests skip
+themselves without it.

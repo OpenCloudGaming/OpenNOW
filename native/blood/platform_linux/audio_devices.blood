@@ -119,8 +119,8 @@ priv fn read_to_end(fd: i32, deadline: u64) -> Vec<u8> needs { Host } fails { Er
 }
 
 fn parse_pipewire_sinks(bytes: [u8]) -> Vec<PipeWireDevice> fails { Error } {
-    let dump = protocol.parse_value(bytes) catch { e => fail Error.backend(.PipeWire, "Invalid pw-dump response: $e") }
-    let .List { items } = dump else { fail Error.backend(.PipeWire, "Invalid pw-dump response: expected a list") }
+    let dump = protocol.parse_value(bytes) catch { e => fail Error.backend(.PipeWire, "Invalid pw-dump response: expected ${e.expected} at byte ${e.at}") }
+    let .List { items } = dump else { fail Error.backend(.PipeWire, "Invalid pw-dump response: expected a list at byte 0") }
     let objects = items.slice(0, items.len())
     let sinks: Vec<PipeWireDevice> = []
     for object in objects {

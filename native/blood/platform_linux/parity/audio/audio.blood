@@ -1,0 +1,223 @@
+/// Answers one line for each line of a script, as `src/main.rs` does with the Rust audio modules.
+namespace platform_linux.parity.audio
+
+/// The words of one script line. A malformed number is a bug in the script and stops the program.
+priv struct Args {
+    words: Vec<str>
+    at: u64 = 1
+}
+
+priv linear struct World { decoder: Option<platform_linux.OpusDecoder> }
+
+priv fn World.keep(mut w: World, move decoder: platform_linux.OpusDecoder) needs { platform_linux.Host } {
+    let old = std.mem.replace(mut w.decoder, .Some(move decoder))
+    if move old is .Some(previous) { previous.release() }
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio, platform_linux.Host } {
+    let world = World { decoder: .None }
+    let out = std.bytes.Bytes.new()
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    for line in (input.to_str() ?? "").lines() {
+        let args = Args { words: line.split(" ") }
+        let operation = args.words[0].clone()
+        let result = try answer(mut world, operation, mut args)
+        match result {
+            .Ok(text) => out.push_str(text),
+            .Err(e) => out.push_str("error $e"),
+        }
+        out.push_byte('\n')
+    }
+    let World { decoder } = move world
+    if move decoder is .Some(open) { open.release() }
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 2 }
+}
+
+priv fn int(mut a: Args) -> u64 {
+    a.at += 1
+    let value: Option<u64> = try std.num.parse_u64(a.words[a.at - 1])
+    assert value.is_some()
+    value ?? 0
+}
+
+priv fn bytes(mut a: Args) -> Vec<u8> {
+    a.at += 1
+    std.enc.hex_decode_vec(a.words[a.at - 1]) ?? []
+}
+
+priv fn text(mut a: Args) -> str { (try std.bytes.to_str(bytes(mut a))).ok() ?? "" }
+
+priv struct Settings { config: platform_linux.AudioConfig, muted: bool }
+
+priv fn settings(mut a: Args) -> Settings {
+    let output_device = text(mut a)
+    let alsa_device = text(mut a)
+    let sample_rate = int(mut a).to_u32()
+    let channels = int(mut a).to_u8()
+    let queue_depth = int(mut a)
+    let preference: platform_linux.AudioBackendPreference = match int(mut a) {
+        0 => .PipeWireThenAlsa,
+        1 => .AlsaThenPipeWire,
+        2 => .PipeWireOnly,
+        _ => .AlsaOnly,
+    }
+    Settings {
+        config: platform_linux.AudioConfig { output_device, alsa_device, sample_rate, channels, queue_depth, preference }
+        muted: int(mut a) != 0
+    }
+}
+
+priv fn packet(mut a: Args) -> platform_linux.AudioPacket {
+    let rtp_timestamp = int(mut a).to_u32()
+    let clock_rate_hz = int(mut a).to_u32()
+    let ssrc = int(mut a).to_u32()
+    platform_linux.AudioPacket { data: bytes(mut a), rtp_timestamp, clock_rate_hz, ssrc }
+}
+
+priv fn device_list(mut a: Args) -> Vec<platform_linux.AudioOutputDevice> {
+    let found: Vec<platform_linux.AudioOutputDevice> = []
+    for _ in 0..int(mut a) {
+        let id = text(mut a)
+        found.push(platform_linux.AudioOutputDevice { id, name: text(mut a) })
+    }
+    found
+}
+
+priv fn fold(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()).wrapping_mul(0x100000001b3) }
+
+priv const HASH_START: u64 = 0xcbf29ce484222325
+
+priv fn hash(data: [u8]) -> str {
+    let hash = HASH_START
+    for byte in data { hash = fold(hash, byte) }
+    std.text.fmt_hex_u64(hash, 16)
+}
+
+priv fn pcm(samples: [f32]) -> str {
+    let hash = HASH_START
+    for sample in samples {
+        let bits = sample.to_bits()
+        for byte in 0u32..4 { hash = fold(hash, ((bits >> (byte * 8)) & 0xff).to_u8()) }
+    }
+    "${samples.len()} ${std.text.fmt_hex_u64(hash, 16)}"
+}
+
+priv fn devices(found: [platform_linux.AudioOutputDevice]) -> str {
+    let shown = ""
+    for device in found { shown.push("[${hex(device.id)} ${hex(device.name)}]") }
+    shown
+}
+
+priv fn hex(shown: str) -> str { std.text.to_hex(std.bytes.of_str(shown)) }
+
+priv fn backend(mut a: Args) -> platform_linux.AudioBackend { if int(mut a) == 0 { .PipeWire } else { .Alsa } }
+
+priv fn play(mut a: Args) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
+    let Settings { config, muted } = settings(mut a)
+    let samples: Vec<f32> = [(at % 251).to_f32() / 256.0 - 0.5 for at in 0..int(mut a)]
+    let flag = Shared.new_atomic<bool>(muted)
+    defer flag.release_atomic()
+    let sink = platform_linux.open_audio_sink(config, flag)?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let shown = platform_linux.debug_name(sink.backend())
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + 480, samples.len())
+        let written = try sink.write(samples.view_of()[at..end], { => false })
+        match written {
+            .Ok(status) => shown.push(" ${platform_linux.debug_name(status)}"),
+            .Err(e) => shown.push("error $e"),
+        }
+        at = end
+    }
+    sink.release()
+    shown
+}
+
+priv fn decoded(mut d: platform_linux.OpusDecoder, operation: str, next: platform_linux.AudioPacket) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
+    let count: u64 = 0
+    match operation {
+        "decode" => count = d.decode(next)?,
+        "conceal" => count = d.conceal_before(next)?,
+        _ => {
+            d.record_dropped_packet(next)
+            return "ok"
+        },
+    }
+    pcm(d.pcm.view_of()[0..count])
+}
+
+priv fn answer(mut w: World, operation: str, mut a: Args) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
+    match operation {
+        "config" => {
+            settings(mut a).config.validate()?
+            "ok"
+        }
+        "packet" => {
+            packet(mut a).validate()?
+            "ok"
+        }
+        "decoder" => {
+            let opened = platform_linux.OpusDecoder.open(settings(mut a).config)?
+            w.keep(move opened)
+            "ok"
+        }
+        "decode" | "conceal" | "dropped" => {
+            let taken = std.mem.take(mut w.decoder)
+            assert taken is .Some(_)
+            let .Some(decoder) = move taken else { return "" }
+            let result = try decoded(mut decoder, operation, packet(mut a))
+            w.keep(move decoder)
+            result?
+        }
+        "lead" => {
+            let lead = int(mut a)
+            let queued = int(mut a)
+            "${platform_linux.lead_samples_to_prime(lead, queued, int(mut a))}"
+        }
+        "sinks" => {
+            let shown = ""
+            for sink in platform_linux.parse_pipewire_sinks(bytes(mut a))? { shown.push("${sink.port_available} ${devices([sink.device.clone()])}") }
+            shown
+        }
+        "listed" => {
+            let dump = try platform_linux.parse_pipewire_sinks(bytes(mut a))
+            let opens = int(mut a) != 0
+            let alsa = if opens { device_list(mut a) } else { [] }
+            devices(platform_linux.listed_output_devices(dump, { => if opens { .Ok(alsa.clone()) } else { .Err(platform_linux.Error.unavailable(.Alsa, "no library")) } })?)
+        }
+        "require" => {
+            let id = text(mut a)
+            platform_linux.require_device(id, device_list(mut a))?
+            "ok"
+        }
+        "query" => {
+            let timeout_ms = int(mut a)
+            let program = bytes(mut a)
+            let args = [text(mut a) for _ in 0..int(mut a)]
+            let output = platform_linux.command_output(platform_linux.sys.Command { program, args }, timeout_ms)?
+            "${output.len()} ${hash(output)}"
+        }
+        "alsa" => devices(platform_linux.alsa_devices()?)
+        "all" => devices(platform_linux.audio_output_devices()?)
+        "play" => play(mut a)?
+        "fallback" => {
+            let from = backend(mut a)
+            let Settings { config, muted } = settings(mut a)
+            let flag = Shared.new_atomic<bool>(muted)
+            defer flag.release_atomic()
+            let sink = platform_linux.open_audio_fallback(config, from, flag)?
+            let opened = platform_linux.debug_name(sink.backend())
+            sink.release()
+            opened
+        }
+        "probe" => {
+            let probed = try platform_linux.probe_audio_backend(backend(mut a))
+            match probed { .Ok(line) => line.clone(), .Err(e) => "error ${e.message}" }
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+}

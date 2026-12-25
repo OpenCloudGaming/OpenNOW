@@ -155,7 +155,7 @@ fn probe_audio_backend(backend: AudioBackend) -> str needs { Host } fails { Prob
         .Ok(sink) => {
             let selected = sink.backend()
             sink.release()
-            "$selected opened at 48kHz stereo"
+            "${debug_name(selected)} opened at 48kHz stereo"
         },
         .Err(e) => fail ProbeError { message: e.message() },
     }

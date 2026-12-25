@@ -160,7 +160,20 @@ pub fn open_library(names: [std.ffi.CStr]) -> Result<u64, str> needs { C } {
         let library = C.dlopen(name, RTLD_NOW | RTLD_LOCAL)
         if library != 0 { return .Ok(library) }
     }
-    .Err(c_string(C.dlerror()))
+    .Err(loader_error())
+}
+
+/// Why the last library or symbol did not load.
+pub fn loader_error() -> str needs { C } {
+    let message = C.dlerror()
+    if message == 0 { return "" }
+    // Blood's first allocation calls `dlsym`, which frees this text. Copy it with C first.
+    let bytes = C.strlen(message) + 1
+    let kept = C.malloc(bytes)
+    let _ = C.copy(kept, message, bytes)
+    let text = c_string(kept)
+    C.free(kept)
+    text
 }
 
 /// The address of `name` in `library`, or 0.
