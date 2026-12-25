@@ -4,7 +4,7 @@ namespace core_services.parity
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } { run() } }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, base.tls.Issuer, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } {
     try {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let redactor = core_services.diagnostics.Redactor.new()
@@ -31,7 +31,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Onl
 }
 
 priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure, core_app.json.Error } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, base.tls.Issuer, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure, core_app.json.Error } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -57,7 +57,7 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "media" { return .Some(media(value)?) }
     if operation == "reports" { return .Some(reports(value)?) }
     if operation == "profiles" { return .Some(profiles(value)?) }
-    .None
+    push(operation, value)?
 }
 
 /// Runs the steps against whatever answers in the given directory, or on the pipe on Windows.
@@ -220,7 +220,7 @@ priv fn analytics(input: core_app.json.Value) -> str
 }
 
 priv fn reports(input: core_app.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, core_app.Failure } {
+    needs { std.sys.Fs, std.sys.Env, base.net.Online, base.tls.Issuer, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, core_app.Failure } {
     let reporter = core_services.bug_reports.BugReporter.new()
     defer core_services.bug_reports.BugReporter.release(move reporter)
     let out = "${core_services.bug_reports.enabled(input.index("settings").to_value())}"

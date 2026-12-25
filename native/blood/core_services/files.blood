@@ -60,7 +60,7 @@ priv fn file_url_in(flavor: std.path.PathFlavor, path: str) -> Option<str> {
         rest = rest.replace("\\", "/")
         if rest.starts_with("//") {
             let server = rest[2..2 + (rest[2..].find("/") ?? return .None)].clone()
-            let host = std.url.parse("https://$server/") catch { _ => return .None }
+            let host = std.url.parse("https://$server/") catch { std.Malformed { .. } => return .None }
             out.push(host.host)
             rest = rest[2 + server.len()..].clone()
         } else {

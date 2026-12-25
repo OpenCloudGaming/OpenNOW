@@ -1,0 +1,242 @@
+/// Registers this installation: with Google for an address that messages can be sent to, then with
+/// NVIDIA's push service, which sends them there.
+namespace core_services.push
+
+const SERVICE: str = "app.opennow.push"
+const MAXIMUM_RESPONSE_BYTES: u64 = 64 * 1024
+const MAXIMUM_AGE_S: u64 = 7 * 24 * 60 * 60
+
+/// Saved in the credential store under the names the Rust core uses.
+@derive(Eq)
+priv struct Registration {
+    android_id: i64
+    security_token: u64
+    gcm_token: str
+    fcm_token: str
+    endpoint: str
+    keys: Keys
+    received_ids: Vec<str>
+    created_at_s: u64
+    fingerprint: str
+}
+
+/// The saved registration if it is still good, else a new one, which is saved.
+/// `renew` asks for a new one in any case and is cleared.
+priv fn registration_for(p: PushRegistry, j: Job, mut renew: bool) -> Registration
+    needs { base.net.Online, core_app.keyring.Keyring, Account } fails { Failure } {
+    if is_over(p, j) { fail .ScopeChanged }
+    let account = account_name(j)
+    let fingerprint = fingerprint_of(j.config, account)
+    let wants_new = std.mem.replace(mut renew, false)
+    let saved = load(account)?
+    if saved is .Some(r) { if !wants_new && is_usable(r, fingerprint) { return r.clone() } }
+    let token = Account.token(j.who) ?? fail .Failed("push_token_unavailable")
+    let made = try register(p, j, saved, token)
+    if made is .Err(.IdentityRejected) { let _ = try core_app.keyring.Keyring.delete(SERVICE, "registration:$account") }
+    let registration = Registration { fingerprint, ..made? }
+    if is_over(p, j) { fail .ScopeChanged }
+    core_app.keyring.Keyring.set(SERVICE, "registration:$account", registration_text(registration)) catch { _ => fail .Failed("push_store_failed") }
+    registration
+}
+
+priv fn is_usable(r: Registration, fingerprint: str) -> bool needs { base.crypto.Native, std.sys.Clock } {
+    let now = core_services.now_ms() / 1000
+    let age = if now > r.created_at_s { now - r.created_at_s } else { 0 }
+    !r.fcm_token.is_empty() && r.fingerprint == fingerprint && age <= MAXIMUM_AGE_S && r.keys.are_valid()
+}
+
+priv fn load(account: str) -> Option<Registration> needs { core_app.keyring.Keyring } fails { Failure } {
+    let saved = core_app.keyring.Keyring.get(SERVICE, "registration:$account") catch { _ => fail .Failed("push_store_unavailable") }
+    match saved { .Some(text) => .Some(read_registration(text) ?? fail .Failed("push_store_corrupt")), .None => .None }
+}
+
+priv fn registration_text(r: Registration) -> str {
+    core_app.json.Object.new()
+        .with("android_id", core_app.json.i64(r.android_id))
+        .with("security_token", core_app.json.u64(r.security_token))
+        .with("gcm_token", core_app.json.string(r.gcm_token))
+        .with("fcm_token", core_app.json.string(r.fcm_token))
+        .with("endpoint", core_app.json.string(r.endpoint))
+        .with("private_key", byte_list(r.keys.private_key))
+        .with("public_key", byte_list(r.keys.public_key))
+        .with("auth_secret", byte_list(r.keys.auth_secret))
+        .with("received_persistent_ids", core_app.json.strings(r.received_ids))
+        .with("created_at_seconds", core_app.json.u64(r.created_at_s))
+        .with("fingerprint", core_app.json.string(r.fingerprint))
+        .into_value()
+        .to_text()
+}
+
+priv fn read_registration(text: str) -> Option<Registration> {
+    let raw = core_app.json.parse_str(text) catch { core_app.json.Error { .. } => return .None }
+    if !raw.is_object() { return .None }
+    let received: Vec<str> = []
+    if raw.index("received_persistent_ids").get().is_some() {
+        let ids = raw.index("received_persistent_ids")
+        if !ids.is_array() { return .None }
+        for i in 0..ids.len() { received.push(ids.index_at(i).as_str()?.to_owned()) }
+    }
+    .Some(Registration {
+        android_id: raw.index("android_id").as_i64()?
+        security_token: raw.index("security_token").as_u64()?
+        gcm_token: raw.index("gcm_token").as_str()?.to_owned()
+        fcm_token: raw.index("fcm_token").as_str()?.to_owned()
+        endpoint: raw.index("endpoint").as_str()?.to_owned()
+        keys: Keys {
+            private_key: bytes_in(raw.index("private_key"))?
+            public_key: bytes_in(raw.index("public_key"))?
+            auth_secret: bytes_in(raw.index("auth_secret"))?
+        }
+        received_ids: received
+        created_at_s: if raw.index("created_at_seconds").get().is_some() { raw.index("created_at_seconds").as_u64()? } else { 0 }
+        fingerprint: if raw.index("fingerprint").get().is_some() { raw.index("fingerprint").as_str()?.to_owned() } else { "" }
+    })
+}
+
+priv fn byte_list(bytes: Vec<u8>) -> core_app.json.Value {
+    let list: Vec<core_app.json.Value> = []
+    for byte in bytes { list.push(core_app.json.u64(byte.to_u64())) }
+    core_app.json.array(move list)
+}
+
+priv fn bytes_in(raw: core_app.json.Ref) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if !raw.is_array() { return .None }
+    for i in 0..raw.len() {
+        let byte = raw.index_at(i).as_u64()?
+        if byte > 255 { return .None }
+        out.push(byte.to_u8())
+    }
+    .Some(out)
+}
+
+/// The whole registration, which keeps the device identity of `saved`.
+priv fn register(p: PushRegistry, j: Job, saved: Option<Registration>, account_token: str) -> Registration
+    needs { base.net.Online, Account } fails { Failure } {
+    let known: Option<(i64, u64)> = match saved { .Some(r) => .Some((r.android_id, r.security_token)), .None => .None }
+    let (android_id, security_token) = check_in(p, j, known)?
+    let gcm_token = register_device(p, j, android_id, security_token)?
+    let installation_token = install(p, j)?
+    let keys = Keys.generate()
+    let endpoint = "${without_last_slashes(j.config.endpoints.fcm_send)}/$gcm_token"
+    let fcm_token = register_endpoint(p, j, installation_token, endpoint, keys)?
+    let previous: Vec<str> = []
+    if saved is .Some(r) { if !r.fcm_token.is_empty() && r.fcm_token != fcm_token { previous.push(r.fcm_token.clone()) } }
+    subscribe(p, j, fcm_token, previous, account_token)?
+    Registration {
+        android_id, security_token, gcm_token, fcm_token, endpoint, keys
+        received_ids: match saved { .Some(r) => r.received_ids.clone(), .None => [] }
+        created_at_s: core_services.now_ms() / 1000
+        fingerprint: ""
+    }
+}
+
+/// Sends one request and returns the status and body.
+priv fn send(p: PushRegistry, j: Job, move request: base.http.Request) -> (u16, Vec<u8>) needs { base.net.Online, Account } fails { Failure } {
+    request.timeout(std.time.millis(j.config.timing.request_ms.to_i64()))
+    let response = p.client.send_until(request) { is_over(p, j) } catch {
+        e => fail if e.cause is .Cancelled { Failure.ScopeChanged } else { Failure.Failed("push_http_failed") }
+    }
+    let status = response.status
+    let body = base.http.Response.bytes_within(move response, MAXIMUM_RESPONSE_BYTES) catch { _ => fail .Failed("push_http_failed") }
+    (status, body ?? fail .Failed("push_http_failed"))
+}
+
+/// Gets a device identity, or renews the known one.
+priv fn check_in(p: PushRegistry, j: Job, known: Option<(i64, u64)>) -> (i64, u64) needs { base.net.Online, Account } fails { Failure } {
+    let request = base.http.Request.post(j.config.endpoints.checkin)
+    request.header("content-type", "application/x-protobuf")
+    request.body(checkin_bytes(known))
+    let (status, body) = send(p, j, move request)?
+    if status == 400 || status == 401 { fail .IdentityRejected }
+    if status != 200 { fail .Failed("push_checkin_refused") }
+    let (android_id, security_token) = read_checkin(body)?
+    if android_id == 0 || security_token == 0 || android_id > std.i64.MAX.to_u64() { fail .Failed("push_checkin_incomplete") }
+    (android_id.to_i64(), security_token)
+}
+
+/// Gets the token that Google's servers address this installation by.
+priv fn register_device(p: PushRegistry, j: Job, android_id: i64, security_token: u64) -> str needs { base.net.Online, Account } fails { Failure } {
+    let form = "app=org.chromium.linux&X-subtype="
+    std.url.encode_component(mut form, j.config.identity.app_id)
+    form.push("&device=$android_id")
+    if !j.config.identity.sender_id.is_empty() {
+        form.push("&sender=")
+        std.url.encode_component(mut form, j.config.identity.sender_id)
+    }
+    let request = base.http.Request.post(j.config.endpoints.c2dm)
+    request.header("content-type", "application/x-www-form-urlencoded")
+    request.header("authorization", "AidLogin $android_id:$security_token")
+    request.body(form)
+    let (status, body) = send(p, j, move request)?
+    if status != 200 { fail .Failed("push_gcm_refused") }
+    let parts = std.text.from_utf8_lossy(body).split("=")
+    if parts.len() < 2 || parts[0] != "token" || parts[1].is_empty() { fail .Failed("push_gcm_refused") }
+    parts[1].clone()
+}
+
+/// Creates a Firebase installation and returns the token that proves it.
+priv fn install(p: PushRegistry, j: Job) -> str needs { base.net.Online, Account } fails { Failure } {
+    let body = core_app.json.Object.new()
+        .with("fid", core_app.json.string(new_installation_id()))
+        .with("authVersion", core_app.json.string("FIS_v2"))
+        .with("appId", core_app.json.string(j.config.identity.firebase_app_id))
+        .with("sdkVersion", core_app.json.string("w:0.1.0"))
+    let request = json_request("${without_last_slashes(j.config.endpoints.fis)}/projects/${j.config.identity.project_id}/installations", body)
+    request.header("x-goog-api-key", j.config.identity.api_key)
+    request.header("x-firebase-client", std.enc.base64_str("{\"heartbeats\": [], \"version\": 2}", .UrlNoPad))
+    let (status, answer) = send(p, j, move request)?
+    if status != 200 { fail .Failed("push_fis_refused") }
+    let parsed = core_app.json.parse(answer) catch { _ => fail .Failed("push_fis_incomplete") }
+    let token = parsed.index("authToken").index("token").as_str() ?? fail .Failed("push_fis_incomplete")
+    token.to_owned()
+}
+
+/// A random name for the installation: 22 characters, of which the first holds a fixed mark.
+priv fn new_installation_id() -> str needs { base.crypto.Native } {
+    let bytes = base.crypto.random_bytes(17)
+    bytes[0] = 0x70 | (bytes[0] & 0x0F)
+    std.enc.base64_str(bytes, .UrlNoPad)[..22].clone()
+}
+
+/// Registers the address and keys for Web Push and returns the token to send messages to.
+priv fn register_endpoint(p: PushRegistry, j: Job, installation_token: str, endpoint: str, keys: Keys) -> str
+    needs { base.net.Online, Account } fails { Failure } {
+    let web = core_app.json.Object.new()
+        .with("endpoint", core_app.json.string(endpoint))
+        .with("auth", core_app.json.string(std.enc.base64_str(keys.auth_secret, .UrlNoPad)))
+        .with("p256dh", core_app.json.string(std.enc.base64_str(keys.public_key, .UrlNoPad)))
+    if !j.config.identity.vapid_key.is_empty() { web.put("application_pub_key", core_app.json.string(j.config.identity.vapid_key)) }
+    let request = json_request(
+        "${without_last_slashes(j.config.endpoints.fcm_registration)}/projects/${j.config.identity.project_id}/registrations"
+        core_app.json.Object.new().with("web", web.into_value())
+    )
+    request.header("x-goog-api-key", j.config.identity.api_key)
+    request.header("x-goog-firebase-installations-auth", "FIS $installation_token")
+    let (status, answer) = send(p, j, move request)?
+    if status != 200 { fail .Failed("push_fcm_refused") }
+    let parsed = core_app.json.parse(answer) catch { _ => fail .Failed("push_fcm_incomplete") }
+    let token = parsed.index("token").str_or("")
+    if token.is_empty() { fail .Failed("push_fcm_incomplete") }
+    token
+}
+
+/// Has NVIDIA send the account's changes to `token`, and no longer to `previous`.
+priv fn subscribe(p: PushRegistry, j: Job, token: str, previous: Vec<str>, account_token: str) needs { base.net.Online, Account } fails { Failure } {
+    let body = core_app.json.Object.new()
+        .with("registrationToken", core_app.json.string(token))
+        .with("deviceId", core_app.json.string(j.config.device_id))
+        .with("previousRegistrationTokens", core_app.json.strings(previous))
+    let request = json_request("${without_last_slashes(j.config.endpoints.pns)}/registrations", body)
+    request.header("nv-client-id", j.config.endpoints.pns_client_id)
+    request.header("authorization", "GFNJWT $account_token")
+    let (status, _) = send(p, j, move request)?
+    if status != 200 && status != 201 && status != 202 && status != 204 { fail .Failed("push_pns_refused") }
+}
+
+priv fn json_request(url: str, move body: core_app.json.Object) -> base.http.Request {
+    let request = base.http.Request.post(url)
+    request.header("accept", "application/json")
+    request.json(body.into_value().to_text())
+    request
+}

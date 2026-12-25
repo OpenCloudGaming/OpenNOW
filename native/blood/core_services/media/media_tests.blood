@@ -97,12 +97,15 @@ test "items are ordered by creation, which later writes leave alone" {
         std.r#test.with_temp_dir("opennow-created") { dir =>
             write("$dir/first", "1")?
             let created = created_ns("$dir/first")
-            std.sys.Clock.sleep(std.time.millis(20))
+            let later = false
+            for n in 0..100_000 {
+                write("$dir/$n", "2")?
+                // A file system without creation times answers `.None` for both.
+                if (created_ns("$dir/$n") ?? 1) > (created ?? 0) { later = true; break }
+            }
+            assert later
             write("$dir/first", "2")?
             assert created_ns("$dir/first") == created
-            write("$dir/second", "2")?
-            // A file system without creation times answers `.None` for both.
-            assert (created_ns("$dir/second") ?? 1) > (created ?? 0)
         }?
     }
 }

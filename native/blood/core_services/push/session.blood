@@ -1,0 +1,171 @@
+namespace core_services.push
+
+/// Messages with an id that may come in before the server is told how far it was heard.
+const UNREPORTED_MESSAGES: u64 = 10
+const READ_BYTES: u64 = 16 * 1024
+
+/// A change that waits for others like it.
+priv struct Pending {
+    change: Change
+    publish_at: u64
+}
+
+/// One connection. Times are monotonic nanoseconds.
+priv struct Session {
+    pending: Vec<Pending> = []
+    /// How many frames have come in.
+    received: u64 = 0
+    unreported: u64 = 0
+    heartbeat_ns: u64
+    heartbeat_at: u64
+    /// When the answer to a heartbeat must be there.
+    answer_by: Option<u64> = .None
+    login_by: Option<u64>
+}
+
+/// Registers if needed and publishes what the server announces until it closes the connection.
+priv fn listen(p: PushRegistry, j: Job, mut renew: bool, publish: core_app.json.Value -> ())
+    needs { base.net.Online, core_app.keyring.Keyring, Account } fails { Failure } {
+    let registration = registration_for(p, j, mut renew)?
+    let stream = connect(p, j)?
+    let ended = try converse(p, j, registration, mut stream, mut renew, publish)
+    // An error means that the connection is of no more use.
+    if ended is .Ok(_) || ended is .Err(.ScopeChanged) {
+        let _ = try stream.write_all(frame_bytes(CLOSE, ""), after_ms(j.config.timing.connect_ms)) { false }
+    }
+    base.net.Stream.close(move stream)
+    ended?
+}
+
+priv fn after_ms(ms: u64) -> base.net.Deadline needs { std.sys.Clock } { base.net.Deadline.after(std.time.millis(ms.to_i64())) }
+
+priv fn connect(p: PushRegistry, j: Job) -> base.net.Stream needs { base.net.Online, Account } fails { Failure } {
+    let host = j.config.endpoints.messages_host
+    let deadline = after_ms(j.config.timing.connect_ms)
+    let addresses = base.net.resolve(host, j.config.endpoints.messages_port, deadline) { is_over(p, j) } catch { e => fail failure_of(e, "push_transport_failed") }
+    let stream = base.net.Stream.connect(addresses, deadline) { is_over(p, j) } catch { e => fail failure_of(e, "push_transport_failed") }
+    match try stream.start_tls(p.tls, host, [], deadline, { => is_over(p, j) }) {
+        .Ok(_) => move stream
+        .Err(e) => {
+            base.net.Stream.close(move stream)
+            fail failure_of(e, "push_transport_failed")
+        }
+    }
+}
+
+priv fn converse(p: PushRegistry, j: Job, registration: Registration, mut stream: base.net.Stream, mut renew: bool, publish: core_app.json.Value -> ())
+    needs { base.net.Online, Account } fails { Failure } {
+    write(p, j, mut stream, login_bytes(registration.android_id, registration.security_token, registration.received_ids))?
+    let timing = j.config.timing
+    let heartbeat_ns = heartbeat_ns(timing, timing.heartbeat_ms)
+    let now = std.sys.Clock.now()
+    let s = Session { heartbeat_ns, heartbeat_at: now + heartbeat_ns, login_by: .Some(now + timing.login_ms * 1_000_000) }
+    let ended = try exchange(p, j, mut s, registration.keys, mut stream, mut renew, publish)
+    publish_due(p, j, mut s, publish)
+    ended?
+}
+
+/// Reads and answers frames until the server closes the connection.
+priv fn exchange(p: PushRegistry, j: Job, mut s: Session, keys: Keys, mut stream: base.net.Stream, mut renew: bool, publish: core_app.json.Value -> ())
+    needs { base.net.Online, Account } fails { Failure } {
+    let input = std.bytes.Bytes.new()
+    let versioned = true
+    loop {
+        if is_over(p, j) { fail .ScopeChanged }
+        publish_due(p, j, mut s, publish)
+        let now = std.sys.Clock.now()
+        if s.login_by is .Some(at) { if now >= at { fail .Failed("push_login_timeout") } }
+        if s.answer_by is .Some(at) { if now >= at { fail .Failed("push_heartbeat_timeout") } }
+        if s.answer_by.is_none() && now >= s.heartbeat_at {
+            s.report(p, j, mut stream, heartbeat_bytes(HEARTBEAT_PING, s.received))?
+            s.answer_by = .Some(std.sys.Clock.now() + j.config.timing.heartbeat_answer_ms * 1_000_000)
+        }
+        let until = s.next_event()
+        let wait = base.net.Deadline.after(std.time.Duration { ns: (if until > now { until - now } else { 0 }).to_i64() })
+        match try stream.read(mut input, READ_BYTES, wait, { => is_over(p, j) }) {
+            .Ok(.Data(_)) => {}
+            .Ok(.Closed) => fail .Failed("push_transport_closed")
+            .Err(.TimedOut) => continue
+            .Err(e) => fail failure_of(e, "push_transport_failed")
+        }
+        while take_frame(mut input, mut versioned)? is .Some(frame) {
+            s.received += 1
+            s.answer_by = .None
+            s.heartbeat_at = std.sys.Clock.now() + s.heartbeat_ns
+            match frame.tag {
+                HEARTBEAT_PING => s.report(p, j, mut stream, heartbeat_bytes(HEARTBEAT_ACK, s.received))?
+                LOGIN_RESPONSE => s.log_in(j, read_login(frame.payload)?, mut renew)?
+                DATA_MESSAGE => {
+                    let message = read_message(frame.payload)?
+                    if !message.persistent_id.is_empty() { s.unreported += 1 }
+                    s.collect(j, message, keys)
+                    if message.immediate_ack || s.unreported >= UNREPORTED_MESSAGES { s.report(p, j, mut stream, stream_ack_bytes(s.received))? }
+                }
+                CLOSE => return
+                _ => {}
+            }
+        }
+    }
+}
+
+/// When something must be done without the server's doing.
+priv fn Session.next_event(s: Session) -> u64 {
+    let at = s.answer_by ?? s.heartbeat_at
+    if s.login_by is .Some(login_by) { at = std.num.min(at, login_by) }
+    for one in s.pending { at = std.num.min(at, one.publish_at) }
+    at
+}
+
+priv fn write(p: PushRegistry, j: Job, mut stream: base.net.Stream, frame: [u8]) needs { base.net.Online, Account } fails { Failure } {
+    stream.write_all(frame, after_ms(j.config.timing.connect_ms)) { is_over(p, j) } catch { e => fail failure_of(e, "push_transport_failed") }
+}
+
+/// Sends a frame that says how many have come in.
+priv fn Session.report(mut s: Session, p: PushRegistry, j: Job, mut stream: base.net.Stream, frame: [u8]) needs { base.net.Online, Account } fails { Failure } {
+    write(p, j, mut stream, frame)?
+    s.unreported = 0
+}
+
+priv fn heartbeat_ns(timing: Timing, ms: u64) -> u64 {
+    std.num.max(timing.minimum_heartbeat_ms, std.num.min(ms, timing.maximum_heartbeat_ms)) * 1_000_000
+}
+
+priv fn Session.log_in(mut s: Session, j: Job, login: Login, mut renew: bool) needs { std.sys.Clock } fails { Failure } {
+    if login.error_code != 0 {
+        renew = true
+        fail .Failed("push_login_refused")
+    }
+    s.login_by = .None
+    if login.heartbeat_ms > 0 {
+        s.heartbeat_ns = heartbeat_ns(j.config.timing, login.heartbeat_ms.to_u64())
+        s.heartbeat_at = std.sys.Clock.now() + s.heartbeat_ns
+    }
+}
+
+/// Adds a message's change to the ones of its kind that still wait.
+priv fn Session.collect(mut s: Session, j: Job, message: Message, keys: Keys) needs { std.sys.Clock, base.crypto.Native } {
+    let .Some(sealed) = message.raw_data else { return }
+    let opened = try keys.decrypt(property(message, "content-encoding"), property(message, "crypto-key"), property(message, "encryption"), sealed)
+    let .Ok(body) = opened else { return }
+    let .Some(change) = parse_change(body) else { return }
+    for i in 0..s.pending.len() {
+        if s.pending[i].change.kind == change.kind { merge(mut s.pending[i].change, change); return }
+    }
+    let first = Change { kind: change.kind, ids: [], details: core_app.json.Object.new() }
+    merge(mut first, change)
+    s.pending.push(Pending { change: first, publish_at: std.sys.Clock.now() + j.config.timing.collect_ms * 1_000_000 })
+}
+
+/// Publishes the changes that have waited long enough. Those of an account that is gone are dropped.
+priv fn publish_due(p: PushRegistry, j: Job, mut s: Session, publish: core_app.json.Value -> ()) needs { std.sys.Clock, Account } {
+    let now = std.sys.Clock.now()
+    for (_, kind, _) in KINDS {
+        for i in 0..s.pending.len() {
+            if s.pending[i].change.kind != kind || s.pending[i].publish_at > now { continue }
+            let .Some(generation) = generation(p, j) else { s.pending.clear(); return }
+            publish(event_of(s.pending[i].change, generation))
+            let _ = try s.pending.remove(i)
+            break
+        }
+    }
+}

@@ -1,0 +1,174 @@
+namespace core_services.push
+
+priv fn decode(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .UrlNoPad) ?? [] }
+
+/// The keys and message of RFC 8291, section 5.
+priv fn rfc_keys() -> Keys {
+    Keys {
+        private_key: decode("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94")
+        public_key: decode("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+        auth_secret: decode("BTBZMqHH6r4Tts7J_aSIgg")
+    }
+}
+
+const RFC_BODY: str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+
+priv fn text_of(opened: Result<Vec<u8>, Undecryptable>) -> str {
+    match opened { .Ok(bytes) => std.text.from_utf8(bytes) ?? "", .Err(_) => "refused" }
+}
+
+test "the RFC 8291 message opens, and not after a change" {
+    provide { base.crypto.Native } {
+        let body = decode(RFC_BODY)
+        assert text_of(try rfc_keys().decrypt(.None, .None, .None, body)) == "When I grow up, I want to be a watermelon"
+        // The declared scheme counts, not the headers of the other one.
+        assert text_of(try rfc_keys().decrypt(.Some("AES128GCM"), .Some("dh=AQ"), .Some("salt=AQ"), body)) == "When I grow up, I want to be a watermelon"
+        assert text_of(try rfc_keys().decrypt(.Some("br"), .None, .None, body)) == "refused"
+        assert text_of(try rfc_keys().decrypt(.None, .None, .None, body[..40])) == "refused"
+        body[body.len() - 1] ^= 0x40
+        assert text_of(try rfc_keys().decrypt(.None, .None, .None, body)) == "refused"
+        body[body.len() - 1] ^= 0x40
+        body[18] = 0
+        assert text_of(try rfc_keys().decrypt(.None, .None, .None, body)) == "refused"
+    }
+}
+
+test "the older scheme opens with its headers" {
+    provide { base.crypto.Native } {
+        let keys = Keys {
+            private_key: decode("ABEiM0RVZneImaq7zN3u_wEjRWeJq83vASNFZ4mrzf8")
+            public_key: decode("BLNo8mFD1M54OgvYcExJZ6P0ORT3FshHXeVVn9BKOr7KUM7nlQvkUPOrHa6Mh0wMBMol5NbfELQ7aMRvr4RxW0I")
+            auth_secret: decode("AAECAwQFBgcICQoLDA0ODw")
+        }
+        assert keys.are_valid()
+        let dh = "x=1; dh=BOpo17b-3wtxh4k41R1x-HKeCsuMLG34s9eeikuQlJ7gKidEyXLJ_OeHAUqWSo6gyE1xT-qk3oI_6FoiSk3QSPo"
+        let salt = "salt=EBESExQVFhcYGRobHB0eHw"
+        let body = decode("yJT72ojrRlEhOIdw2MiZTqJZvwZpXxVVj742R24")
+        assert text_of(try keys.decrypt(.Some("aesgcm"), .Some(dh.clone()), .Some(salt.clone()), body)) == "{\"data\":{}}"
+        assert text_of(try keys.decrypt(.None, .Some(dh), .Some(salt.clone()), body)) == "{\"data\":{}}"
+        assert text_of(try keys.decrypt(.Some("aesgcm"), .None, .Some(salt), body)) == "refused"
+    }
+}
+
+test "each record has its own nonce and padding" {
+    provide { base.crypto.Native } {
+        let key = decode("oIhVW04MRdy2XN9CiKLxTg")
+        let nonce = decode("4h_95klXJ5E_qnoN")
+        let cipher = base.crypto.AesGcm.new(key)?
+        defer base.crypto.AesGcm.release(move cipher)
+        let second = nonce.clone()
+        second[11] ^= 1
+        let records = cipher.seal(nonce, "", "a\u{1}")
+        for byte in cipher.seal(second, "", "b\u{2}") { records.push(byte) }
+        assert text_of(try open_records(key, nonce, 18, records)) == "ab"
+        assert text_of(try open_records(key, nonce, 18, records[..18])) == "refused"
+        assert text_of(try open_records(key, nonce, 17, records)) == "refused"
+    }
+}
+
+test "keys must belong together" {
+    provide { base.crypto.Native } {
+        let first = Keys.generate()
+        assert first.are_valid() && first.public_key.len() == 65
+        assert !(Keys { public_key: Keys.generate().public_key, ..first.clone() }).are_valid()
+        assert !(Keys { public_key: [0, 0, 0, 0, 0], ..first.clone() }).are_valid()
+        assert !(Keys { auth_secret: [1], ..first.clone() }).are_valid()
+    }
+}
+
+priv fn hex_of(bytes: std.bytes.Bytes) -> str { std.enc.hex_str(bytes.view_of()) }
+
+test "frames have the documented bytes" {
+    assert hex_of(heartbeat_bytes(HEARTBEAT_ACK, 9)) == "01021009"
+    assert hex_of(heartbeat_bytes(HEARTBEAT_PING, 3)) == "00021003"
+    assert hex_of(stream_ack_bytes(6)) == "070c10011a003a04080d12005006"
+    assert hex_of(frame_bytes(CLOSE, "")) == "0400"
+    let login = hex_of(login_bytes(42, 7, ["persistent"]))
+    assert login.starts_with("2902") && login.contains(std.enc.hex_str("android-2a")) && login.contains("520a70657273697374656e74")
+    assert hex_of(checkin_bytes(.None)).starts_with("22")
+    assert hex_of(checkin_bytes(.Some((42, 7)))).starts_with("102a22")
+}
+
+priv fn bytes(values: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(values)
+    out
+}
+
+test "frames are taken out once complete" {
+    let input = bytes([MCS_VERSION, LOGIN_RESPONSE, 3, 1, 2])
+    let versioned = true
+    assert take_frame(mut input, mut versioned)?.is_none()
+    input.push_bytes([3, HEARTBEAT_PING, 0])
+    let first = take_frame(mut input, mut versioned)? ?? Frame { tag: 99, payload: [] }
+    assert first.tag == LOGIN_RESPONSE && first.payload.len() == 3
+    let second = take_frame(mut input, mut versioned)? ?? Frame { tag: 99, payload: [] }
+    assert second.tag == HEARTBEAT_PING && input.is_empty()
+    let old = bytes([7, LOGIN_RESPONSE, 0])
+    versioned = true
+    assert (try take_frame(mut old, mut versioned)) is .Err(.Failed("push_protocol_version"))
+    let huge = bytes([MCS_VERSION, DATA_MESSAGE, 0x81, 0x80, 0x04])
+    assert (try take_frame(mut huge, mut versioned)) is .Err(.Failed("push_protocol_frame"))
+}
+
+priv fn published(text: str) -> str {
+    match parse_change(std.bytes.of_str(text).view_of()) { .Some(change) => event_of(change, 7).index("payload").to_value().to_text(), .None => "nothing" }
+}
+
+test "messages become the events the app knows" {
+    assert core_app.json.parse_str(published("{\"data\":{\"messageType\":\"\\\"LIBRARY_CHANGE\\\"\",\"changedIds\":\"[\\\"a\\\",\\\"b\\\"]\"}}"))?
+        == core_app.json.literal("{\"generation\":7,\"kind\":\"library\",\"changedIds\":[\"a\",\"b\"]}")
+    assert core_app.json.parse_str(published("{\"data\":{\"messageType\":\"LINKEDACCOUNT_CHANGE\",\"accountLinkedInfo\":\"{\\\"accountType\\\":\\\"STEAM\\\",\\\"linked\\\":true}\"}}"))?
+        == core_app.json.literal("{\"generation\":7,\"kind\":\"linked-account\",\"accountType\":\"STEAM\",\"linked\":true}")
+    assert core_app.json.parse_str(published("{\"data\":{\"messageType\":\"PLATFORM_SYNC_CHANGE\",\"platformSyncInfo\":{\"platformCode\":\"STEAM\",\"syncGameCount\":-1}}}"))?
+        == core_app.json.literal("{\"generation\":7,\"kind\":\"platform-sync\",\"platformCode\":\"STEAM\",\"syncState\":null,\"syncDate\":null,\"syncGameCount\":null}")
+    for ignored in ["{\"data\":{\"messageType\":\"SESSION_CHANGE\"}}", "{\"data\":{}}", "{\"data\":[]}", "nonsense",
+        "{\"data\":{\"messageType\":\"LIBRARY_CHANGE\",\"accountLinkedInfo\":\"{\"}}"] {
+        assert published(ignored) == "nothing"
+    }
+}
+
+test "changes of one kind join, with at most 64 ids" {
+    let all = Change { kind: .Library, ids: [], details: core_app.json.Object.new() }
+    for i in 0..120 { merge(mut all, Change { kind: .Library, ids: ["app-${i % 100}", "app-0"], details: core_app.json.Object.new() }) }
+    assert all.ids.len() == 64 && all.ids[1] == "app-1"
+}
+
+const CONFIG: str = "{\"providerIdpId\":\"nvidia\",\"projectId\":\"project\",\"apiKey\":\" api-key \",\"senderId\":\"123456789012\",\"appId\":\"app\",\"firebaseAppId\":\"1:1:web:abc\",\"pnsServer\":\"https://pns.example/\",\"pnsClientId\":\"client\"}"
+
+test "a file replaces the bundled configuration or switches push off" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, base.crypto.Native, std.sys.Env.Snapshot } {
+        std.r#test.with_temp_dir("opennow-push") { dir =>
+            assert load_config(dir, "nvidia", "device") == .Some(bundled_config("nvidia", "device"))
+            assert load_config(dir, "alliance", "device") == .Some(bundled_config("alliance", "device"))
+            let path = core_services.files.join(dir, FILE_NAME)
+            core_services.files.write(path, CONFIG)?
+            let config = load_config(dir, "nvidia", "device") ?? bundled_config("none", "")
+            assert config.identity.api_key == "api-key" && config.identity.vapid_key == "" && config.endpoints.pns == "https://pns.example/v1"
+            assert load_config(dir, "alliance", "device").is_none()
+            core_services.files.write(path, "[{},${CONFIG.replace("nvidia", "alliance")},$CONFIG]")?
+            assert load_config(dir, "nvidia", "device") == .Some(config)
+            for unusable in ["", "{}", "null", "{\"enabled\":false}", CONFIG.replace("https:", "http:"), CONFIG.replace("project\"", " \""),
+                CONFIG.replace("https://", "https://user@"), CONFIG.replace("{", "{\"enabled\":\"true\","), "${std.text.repeat(" ", 64 * 1024)}$CONFIG"] {
+                core_services.files.write(path, unusable)?
+                assert load_config(dir, "nvidia", "device").is_none()
+            }
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all(path)?
+            assert load_config(dir, "nvidia", "device").is_none()
+        }?
+    }
+}
+
+test "the saved registration has the fields the Rust core reads" {
+    let text = "{\"android_id\":42,\"security_token\":18446744073709551615,\"gcm_token\":\"g\",\"fcm_token\":\"f\",\"endpoint\":\"e\",\"private_key\":[1,255],\"public_key\":[2],\"auth_secret\":[],\"received_persistent_ids\":[\"p\"],\"created_at_seconds\":5,\"fingerprint\":\"x\"}"
+    let .Some(saved) = read_registration(text) else { assert false; return }
+    assert core_app.json.parse_str(registration_text(saved))? == core_app.json.parse_str(text)?
+    assert read_registration(text.replace(",\"created_at_seconds\":5,\"fingerprint\":\"x\"", "")) == .Some(Registration { created_at_s: 0, fingerprint: "", ..saved })
+    assert read_registration(text.replace("255", "256")).is_none()
+    assert read_registration(text.replace("\"gcm_token\":\"g\",", "")).is_none()
+}
+
+test "only requests that may change the account are followed by a reconcile" {
+    assert is_reconciled_after("auth.session.get") && is_reconciled_after("settings.set") && !is_reconciled_after("catalog.games")
+}

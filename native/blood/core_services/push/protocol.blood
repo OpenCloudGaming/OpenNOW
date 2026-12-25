@@ -1,0 +1,286 @@
+/// The messages of Google's Mobile Connection Server, and of the check-in before it. Both are protocol
+/// buffers.
+namespace core_services.push
+
+const MCS_VERSION: u8 = 41
+const MAXIMUM_FRAME_BYTES: u64 = 64 * 1024
+
+const HEARTBEAT_PING: u8 = 0
+const HEARTBEAT_ACK: u8 = 1
+const LOGIN_REQUEST: u8 = 2
+const LOGIN_RESPONSE: u8 = 3
+const CLOSE: u8 = 4
+const IQ_STANZA: u8 = 7
+const DATA_MESSAGE: u8 = 8
+
+const VARINT: u64 = 0
+const FIXED64: u64 = 1
+const LENGTH: u64 = 2
+
+const BAD_FRAME: str = "push_protocol_frame"
+
+priv struct Frame { tag: u8, payload: Vec<u8> }
+
+priv struct Login {
+    error_code: i32 = 0
+    heartbeat_ms: i32 = 0
+}
+
+priv struct Message {
+    app_data: Vec<(str, str)>
+    persistent_id: str = ""
+    raw_data: Option<Vec<u8>> = .None
+    immediate_ack: bool = false
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7F).to_u8() | 0x80)
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, field: u64, value: u64) {
+    push_varint(mut out, field << 3 | VARINT)
+    push_varint(mut out, value)
+}
+
+priv fn push_bytes(mut out: std.bytes.Bytes, field: u64, value: [u8]) {
+    push_varint(mut out, field << 3 | LENGTH)
+    push_varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+priv fn frame_bytes(tag: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    push_varint(mut out, payload.len())
+    out.push_bytes(payload)
+    out
+}
+
+/// A ping or its answer, saying how many frames have come in.
+priv fn heartbeat_bytes(tag: u8, received: u64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    push_number(mut payload, 2, received)
+    frame_bytes(tag, payload)
+}
+
+/// Says how many frames have come in without a heartbeat.
+priv fn stream_ack_bytes(received: u64) -> std.bytes.Bytes {
+    let extension = std.bytes.Bytes.new()
+    push_number(mut extension, 1, 13)
+    push_bytes(mut extension, 2, "")
+    let payload = std.bytes.Bytes.new()
+    push_number(mut payload, 2, 1)
+    push_bytes(mut payload, 3, "")
+    push_bytes(mut payload, 7, extension)
+    push_number(mut payload, 10, received)
+    frame_bytes(IQ_STANZA, payload)
+}
+
+priv fn hex(value: u64) -> str {
+    let rest = value
+    let digits = ""
+    loop {
+        digits = "${"0123456789abcdef"[rest % 16..rest % 16 + 1]}$digits"
+        rest /= 16
+        if rest == 0 { return digits }
+    }
+}
+
+priv fn login_bytes(android_id: i64, security_token: u64, received_ids: Vec<str>) -> std.bytes.Bytes {
+    let setting = std.bytes.Bytes.new()
+    push_bytes(mut setting, 1, "new_vc")
+    push_bytes(mut setting, 2, "1")
+    let p = std.bytes.Bytes.new()
+    push_bytes(mut p, 1, "chrome-${core_app.version.APPLICATION_VERSION}")
+    push_bytes(mut p, 2, "mcs.android.com")
+    push_bytes(mut p, 3, "$android_id")
+    push_bytes(mut p, 4, "$android_id")
+    push_bytes(mut p, 5, "$security_token")
+    push_bytes(mut p, 6, "android-${hex(android_id.to_u64())}")
+    push_bytes(mut p, 8, setting)
+    for i in 0..std.num.min(received_ids.len(), 64) { push_bytes(mut p, 10, received_ids[i]) }
+    push_number(mut p, 12, 0)
+    push_number(mut p, 14, 1)
+    push_number(mut p, 16, 2)
+    push_number(mut p, 17, 1)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MCS_VERSION)
+    out.push_bytes(frame_bytes(LOGIN_REQUEST, p))
+    out
+}
+
+/// Asks for a device identity, or shows the one an earlier check-in gave.
+priv fn checkin_bytes(identity: Option<(i64, u64)>) -> std.bytes.Bytes {
+    let build = std.bytes.Bytes.new()
+    push_number(mut build, 1, 3)
+    push_bytes(mut build, 2, "63.0.3234.0")
+    push_number(mut build, 3, 1)
+    let checkin = std.bytes.Bytes.new()
+    push_number(mut checkin, 12, 3)
+    push_bytes(mut checkin, 13, build)
+    let out = std.bytes.Bytes.new()
+    if identity is .Some((android_id, _)) { push_number(mut out, 2, android_id.to_u64()) }
+    push_bytes(mut out, 4, checkin)
+    push_number(mut out, 14, 3)
+    push_number(mut out, 22, 0)
+    if identity is .Some((_, security_token)) {
+        push_varint(mut out, 13 << 3 | FIXED64)
+        out.push_u64_le(security_token)
+    }
+    out
+}
+
+/// The device identity in a check-in's answer; 0 where a part is missing.
+priv fn read_checkin(payload: [u8]) -> (u64, u64) fails { Failure } {
+    let r = Fields { data: payload.to_vec() }
+    let android_id: u64 = 0
+    let security_token: u64 = 0
+    while r.next()? is .Some((field, wire)) {
+        if field == 7 && wire == FIXED64 { android_id = r.fixed64()? }
+        else if field == 8 && wire == FIXED64 { security_token = r.fixed64()? }
+        else { r.skip(wire)? }
+    }
+    (android_id, security_token)
+}
+
+priv fn read_login(payload: [u8]) -> Login fails { Failure } {
+    let login = Login {}
+    let r = Fields { data: payload.to_vec() }
+    while r.next()? is .Some((field, wire)) {
+        if wire == LENGTH && (field == 3 || field == 7) {
+            let wanted: u64 = if field == 3 { 1 } else { 3 }
+            let inner = Fields { data: r.bytes()? }
+            while inner.next()? is .Some((nested, nested_wire)) {
+                if nested == wanted && nested_wire == VARINT {
+                    let value = inner.varint()?.to_i32()
+                    if field == 3 { login.error_code = value } else { login.heartbeat_ms = value }
+                } else {
+                    inner.skip(nested_wire)?
+                }
+            }
+        } else {
+            r.skip(wire)?
+        }
+    }
+    login
+}
+
+priv fn read_message(payload: [u8]) -> Message fails { Failure } {
+    let m = Message { app_data: [] }
+    let r = Fields { data: payload.to_vec() }
+    while r.next()? is .Some((field, wire)) {
+        if wire == LENGTH && (field == 3 || field == 5) { let _ = r.text()? }
+        else if wire == LENGTH && field == 7 {
+            let (key, value) = read_app_data(r.bytes()?)?
+            if !key.is_empty() && m.app_data.len() < 128 { m.app_data.push((key, value)) }
+        }
+        else if wire == LENGTH && field == 9 { m.persistent_id = r.text()? }
+        else if wire == LENGTH && field == 21 { m.raw_data = .Some(r.bytes()?) }
+        else if wire == VARINT && field == 24 { m.immediate_ack = r.varint()? != 0 }
+        else { r.skip(wire)? }
+    }
+    m
+}
+
+priv fn read_app_data(move payload: Vec<u8>) -> (str, str) fails { Failure } {
+    let r = Fields { data: move payload }
+    let key = ""
+    let value = ""
+    while r.next()? is .Some((field, wire)) {
+        if field == 1 && wire == LENGTH { key = r.text()? }
+        else if field == 2 && wire == LENGTH { value = r.text()? }
+        else { r.skip(wire)? }
+    }
+    (key, value)
+}
+
+/// A property that says how the message is encrypted.
+priv fn property(m: Message, name: str) -> Option<str> {
+    for (key, value) in m.app_data { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// Reads the fields of one protocol buffer in order.
+priv struct Fields { data: Vec<u8>, at: u64 = 0 }
+
+/// The next field's number and wire type.
+priv fn Fields.next(mut r: Fields) -> Option<(u64, u64)> fails { Failure } {
+    if r.at >= r.data.len() { return .None }
+    let tag = r.varint()?
+    .Some((tag >> 3, tag & 7))
+}
+
+priv fn Fields.varint(mut r: Fields) -> u64 fails { Failure } {
+    let value: u64 = 0
+    for i in 0u32..10 {
+        if r.at >= r.data.len() { fail .Failed(BAD_FRAME) }
+        let byte = r.data[r.at]
+        r.at += 1
+        value |= (byte & 0x7F).to_u64() << (7 * i)
+        if byte & 0x80 == 0 { return value }
+    }
+    fail .Failed(BAD_FRAME)
+}
+
+priv fn Fields.fixed64(mut r: Fields) -> u64 fails { Failure } {
+    if r.data.len() - r.at < 8 { fail .Failed(BAD_FRAME) }
+    let value: u64 = 0
+    for i in 0u32..8 { value |= r.data[r.at + i.to_u64()].to_u64() << (8 * i) }
+    r.at += 8
+    value
+}
+
+priv fn Fields.bytes(mut r: Fields) -> Vec<u8> fails { Failure } {
+    let length = r.varint()?
+    if length > r.data.len() - r.at { fail .Failed(BAD_FRAME) }
+    let out = r.data[r.at..r.at + length].to_vec()
+    r.at += length
+    out
+}
+
+priv fn Fields.text(mut r: Fields) -> str fails { Failure } {
+    std.text.from_utf8(r.bytes()?) catch { _ => fail .Failed(BAD_FRAME) }
+}
+
+priv fn Fields.skip(mut r: Fields, wire: u64) fails { Failure } {
+    if wire == VARINT { let _ = r.varint()? }
+    else if wire == FIXED64 { let _ = r.fixed64()? }
+    else if wire == LENGTH { let _ = r.bytes()? }
+    else { fail .Failed(BAD_FRAME) }
+}
+
+/// Takes the first frame out of `input` once all of it is there. The first one has the version before it.
+priv fn take_frame(mut input: std.bytes.Bytes, mut versioned: bool) -> Option<Frame> fails { Failure } {
+    let at: u64 = 0
+    if versioned {
+        if input.len() < 2 { return .None }
+        let version = input.byte(0)
+        if version < MCS_VERSION && version != 38 { fail .Failed("push_protocol_version") }
+        at = 1
+    }
+    if input.len() <= at { return .None }
+    let tag = input.byte(at)
+    at += 1
+    let size: u64 = 0
+    let shift: u32 = 0
+    loop {
+        if at >= input.len() { return .None }
+        if shift >= 35 { fail .Failed(BAD_FRAME) }
+        let byte = input.byte(at)
+        at += 1
+        size |= (byte & 0x7F).to_u64() << shift
+        shift += 7
+        if byte & 0x80 == 0 { break }
+    }
+    if size > MAXIMUM_FRAME_BYTES { fail .Failed(BAD_FRAME) }
+    if input.len() < at + size { return .None }
+    let payload = input.view_range(at, at + size).to_vec()
+    input.consume(at + size)
+    versioned = false
+    .Some(Frame { tag, payload })
+}

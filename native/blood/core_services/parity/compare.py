@@ -14,11 +14,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parent))
 import fake_discord
+import fake_push
 
 WORDS = ["token", "Token", "TOKEN", "to\u212aen", "pa\u017f\u017fword", "password", "secret", "Authorization",
          "authorization", "Bearer", "bearer", "GFNJWT", "gfnjwt", "basic", "http://", "https://", "HTTPS://x.y/z",
@@ -347,11 +349,12 @@ WORK = Path(tempfile.gettempdir()) / f"core-services-parity-{os.getpid()}"
 def run(program, requests):
     """Both programs work in a directory of the same name, since answers contain paths."""
     data = "".join(f"{operation} {text.encode().hex()}\n" for operation, text in requests).encode()
-    WORK.mkdir()
+    work = WORK / str(threading.get_ident())
+    work.mkdir(parents=True)
     try:
-        done = subprocess.run([program], input=data, capture_output=True, cwd=WORK)
+        done = subprocess.run([program], input=data, capture_output=True, cwd=work)
     finally:
-        shutil.rmtree(WORK)
+        shutil.rmtree(work)
     if done.returncode != 0:
         raise RuntimeError(f"{program} exited {done.returncode}: {done.stderr.decode()[:2000]}")
     return [bytes.fromhex(line).decode() for line in done.stdout.decode().split("\n")[:-1]]
@@ -401,6 +404,7 @@ def cases(rng, count):
         yield "thanks", json.dumps(thanks(rng))
         yield "media", json.dumps(media(rng, number))
         yield "artwork", json.dumps(artwork(rng, number))
+        yield "push-config", json.dumps({"root": f"push-{number}", **fake_push.config_file(rng)})
     for operation, fields in FIELDS.items():
         for _ in range(count // 4):
             yield operation, json.dumps(document(rng, fields))
@@ -452,6 +456,9 @@ def main():
     cross_checks(options.rust, options.blood)
     if options.only in (None, "discord"):
         fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
+    if options.only in (None, "push"):
+        broken |= fake_push.messages(random.Random(options.seed), run, options.rust, options.blood, options.cases // 4)
+        broken |= fake_push.compare(lambda program, operation, request: run(program, [(operation, json.dumps(request))])[0], options.rust, options.blood)
     sys.exit(1 if failures or broken else 0)
 
 

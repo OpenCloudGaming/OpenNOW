@@ -306,7 +306,7 @@ pub fn sanitized_title(value: str) -> str {
     while at < value.len() {
         let decoded = std.text.decode_char(value, at)
         let b = value.byte(at)
-        if std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b)) } else { out.push("-") }
+        if std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b) & 127) } else { out.push("-") }
         at += decoded.len
     }
     let from: u64 = 0

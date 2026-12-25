@@ -176,7 +176,7 @@ priv fn bounded_code(value: str) -> str {
     let code = ""
     let bytes: [u8] = value
     for b in bytes {
-        if (std.text.is_ascii_alnum(b) || b == '_') && code.len() < 64 { code.push_byte(std.text.ascii_lower(b)) }
+        if (std.text.is_ascii_alnum(b) || b == '_') && code.len() < 64 { code.push_byte(std.text.ascii_lower(b) & 127) }
     }
     if code.is_empty() { "unknown" } else { code }
 }
