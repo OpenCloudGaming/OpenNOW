@@ -78,6 +78,7 @@ priv fn t_moves_by(queue: CapturedInputQueue, x: i32, y: i32) -> bool needs { st
     true
 }
 
+@target(os: "linux")
 test "a real X server's mouse reaches the queue once, and disabling lets go of its buttons" {
     let display = provide { std.sys.Host } { std.sys.Env.var_non_empty("DISPLAY") }
     if display.is_none() {

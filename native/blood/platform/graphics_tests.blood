@@ -324,12 +324,14 @@ test "another real thread is refused" {
     } }
 }
 
+@target(os: "linux")
 @c_fn("opennow_graphics_test_signal")
 priv fn count_signal(context: u64) {
     provide { platform_linux.sys.C } { platform_linux.sys.store_u64(context, platform_linux.sys.load_u64(context) + 1) }
 }
 
 priv extern service SignalTestSymbols {
+    @target(os: "linux")
     @c_symbol("opennow_graphics_test_signal")
     fn count_signal() -> std.ffi.CFn<fn(u64)>;
 }
