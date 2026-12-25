@@ -1,0 +1,69 @@
+name: Blood
+
+on:
+  push:
+    branches: [dev, main, capy/blood-backend]
+    paths:
+      - "native/blood/**"
+      - ".github/actions/setup-blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "native/blood/**"
+      - ".github/actions/setup-blood/**"
+      - ".github/workflows/blood.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: blood-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_CPU: generic
+
+jobs:
+  workspace:
+    name: Workspace (${{ matrix.label }})
+    # The draft pull request already gets this from its pushes.
+    if: github.event_name != 'pull_request' || github.head_ref != 'capy/blood-backend'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+          - label: macos-arm64
+            os: macos-15
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Check every package
+        shell: bash
+        working-directory: native/blood
+        run: |
+          blood pkg fetch
+          blood check --all-errors
+      - name: Test the shared package
+        shell: bash
+        working-directory: native/blood
+        run: blood test base
+      - name: Compare the HTTP and WebSocket clients with Rust
+        shell: bash
+        working-directory: native/blood
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/reqprobe"
+          cargo build --release --manifest-path base/parity/Cargo.toml
+          blood build base.parity.main -o "$RUNNER_TEMP/blood-http.exe"
+          "$(command -v python3 || command -v python)" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe"

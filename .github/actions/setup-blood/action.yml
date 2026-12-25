@@ -1,0 +1,56 @@
+name: Set up Blood
+description: Install the pinned Blood toolchain and build the static OpenSSL that native/blood/base links
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        BLOOD_VERSION: "0.0.23"
+      run: |
+        set -euo pipefail
+        curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Set up the Visual Studio environment
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: Install Blood, LLVM and NASM
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VERSION: "0.0.23"
+        BLOOD_SHA256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+      run: |
+        $ErrorActionPreference = "Stop"
+        choco install llvm nasm -y --no-progress
+        if ($LASTEXITCODE -ne 0) { throw "LLVM or NASM installation failed" }
+        $archive = Join-Path $env:RUNNER_TEMP "blood.zip"
+        $root = Join-Path $env:RUNNER_TEMP "blood"
+        curl.exe -sSfL --retry 3 -o $archive "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+        if ($LASTEXITCODE -ne 0) { throw "Blood download failed" }
+        if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "Blood checksum mismatch" }
+        Expand-Archive $archive $root
+        foreach ($path in (Join-Path $root "bin"), (Join-Path $env:ProgramFiles "LLVM\bin")) {
+          $path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        }
+
+    - name: Restore OpenSSL
+      uses: actions/cache@v4
+      with:
+        path: native/blood/base/vendor
+        key: blood-openssl-${{ runner.os }}-${{ runner.arch }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('native/blood/base/openssl/build.sh') }}
+
+    - name: Build OpenSSL
+      shell: bash
+      run: |
+        native/blood/base/openssl/build.sh
+        include="$PWD/native/blood/base/vendor/include"
+        if command -v cygpath >/dev/null; then include=$(cygpath -w "$include"); fi
+        echo "CPATH=$include" >> "$GITHUB_ENV"

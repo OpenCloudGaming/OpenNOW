@@ -11,7 +11,9 @@ sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-You also need Clang 16 or newer and OpenSSL 3 headers (`libssl-dev`).
+You also need Clang 16 or newer and OpenSSL 3. On Linux the system's `libssl-dev` is enough to work with.
+`base/openssl/build.sh` builds the static copy that ships, for any system, into `base/vendor`. Set `CPATH`
+to `base/vendor/include` to compile against it. CI does both through `.github/actions/setup-blood`.
 
 ## Work on a package
 
