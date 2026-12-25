@@ -1,0 +1,135 @@
+/// The tests of `dlss_support.rs` that need no server, under their Rust names.
+namespace core_gfn.gfn.dlss_support
+
+priv fn row(name: str, cells: [str]) -> core_app.json.Value {
+    let row = core_app.json.literal(r#"{"sno":1,"type":"Game","ray tracing":"","ai":""}"#)
+    row.set("name", core_app.json.literal(name))
+    for i in 0..COLUMNS.len() { row.set(COLUMNS[i], core_app.json.string(cells[i])) }
+    row
+}
+
+pub fn list(move rows: Vec<core_app.json.Value>) -> Vec<u8> {
+    core_app.json.Object.new()
+        .with("columns", core_app.json.empty_array())
+        .with("footer", core_app.json.string(""))
+        .with("data", core_app.json.array(move rows))
+        .into_value()
+        .to_vec()
+}
+
+priv fn indexed(move rows: Vec<core_app.json.Value>) -> DlssIndex fails { core_gfn.gfn.ServiceError } {
+    DlssIndex.from_rows(parse_list(list(move rows))?)
+}
+
+test "parses string and numeric names and skips apps" {
+    let app = row("\"Broadcast\"", ["Yes", "", "", "", ""])
+    app.set("type", core_app.json.string("App"))
+    let rows = parse_list(list([
+        row("\"007 First Light\"", ["NV, T", "NV, U", "NV, 6X", "NV, T", "NV, T"])
+        row("83", ["NV, T", "", "", "", ""])
+        move app
+        core_app.json.literal(r#"{"name":null,"type":"Game"}"#)
+        core_app.json.string("not a row")
+    ]))?
+    assert rows.len() == 2
+    assert rows[0].name == "007 First Light"
+    assert rows[1].name == "83"
+    assert rows[0].cells[2] == "NV, 6X"
+}
+
+test "maps cells to native override and multiplier" {
+    let index = indexed([
+        row("\"Cyberpunk 2077\"", ["Yes", "Yes", "NV, 6X", "NV, T", "Yes"])
+        row("\"Black Myth: Wukong\"", ["NV, T", "Yes", "NV, 4X", "", ""])
+        row("\"Ray Traced Only\"", ["", "", "", "", ""])
+    ])?
+    let .Some(cyberpunk) = index.lookup("Cyberpunk 2077") else { fail NotFound {} }
+    assert cyberpunk.to_json().to_text() == r#"{"dlaa":"native","frameGeneration":"native","multiFrameGeneration":{"maxMultiplier":6},"rayReconstruction":"override","source":"nvidia-rtx-games-list","superResolution":"native"}"#
+    let .Some(wukong) = index.lookup("Black Myth: Wukong") else { fail NotFound {} }
+    assert wukong.super_resolution == .Some(.Override)
+    assert wukong.multi_frame_generation == .Some(4)
+    assert wukong.ray_reconstruction.is_none()
+    assert index.lookup("Ray Traced Only").is_none()
+    assert multiplier_from_cell("Yes").is_none()
+    assert support_from_cell("Maybe").is_none()
+}
+
+priv fn accepts(bytes: [u8]) -> bool { (try parse_list(bytes)).is_ok() }
+
+test "rejects oversized or invalid lists" {
+    let blank: Vec<u8> = Vec.filled(MAX_LIST_BYTES + 1, ' ')
+    assert !accepts(blank)
+    assert !accepts("not json")
+    assert !accepts("{\"data\":{}}")
+    assert !accepts("[]")
+    let app = core_app.json.literal(r#"{"name":"x","type":"App"}"#)
+    assert !accepts(list(Vec.filled(MAX_ROWS + 1, app.clone())))
+    assert parse_list(list(Vec.filled(MAX_ROWS, app.clone())))?.is_empty()
+}
+
+test "normalizes marks accents and punctuation" {
+    assert normalize_title("Cyberpunk 2077®") == "cyberpunk 2077"
+    assert normalize_title("Fortnite™") == "fortnite"
+    assert normalize_title("Shadow of the Tomb Raider\u{200B}™ Definitive Edition") == "shadow of the tomb raider definitive edition"
+    assert normalize_title("Pokémon & Friends©") == "pokemon and friends"
+    assert normalize_title("  S.T.A.L.K.E.R. 2:  Heart of Chornobyl ") == "s t a l k e r 2 heart of chornobyl"
+}
+
+test "matches exact then loose editions but not remasters" {
+    let index = indexed([
+        row("\"Cyberpunk 2077\"", ["Yes", "Yes", "NV, 6X", "NV, T", "Yes"])
+        row("\"Fortnite\"", ["NV, T", "", "", "", "NV, T"])
+        row("\"Control\"", ["Yes", "", "", "", ""])
+        row("\"Alan Wake Remastered\"", ["Yes", "", "", "", ""])
+        row("\"Goat Simulator: Remastered\"", ["Yes", "", "", "", ""])
+        row("\"Battlefield V\"", ["Yes", "", "", "", ""])
+        row("\"The Witcher 3: Wild Hunt\"", ["Yes", "", "", "", ""])
+    ])?
+    assert index.lookup("Cyberpunk 2077®").is_some()
+    let .Some(fortnite) = index.lookup("Fortnite®") else { fail NotFound {} }
+    assert fortnite.super_resolution == .Some(.Override)
+    assert fortnite.frame_generation.is_none()
+    assert index.lookup("Control Ultimate Edition").is_some()
+    assert index.lookup("Battlefield™ V: Definitive").is_some()
+    assert index.lookup("The Witcher 3: Wild Hunt - Game of the Year Edition").is_some()
+    assert index.lookup("Witcher 3: Wild Hunt Complete Edition").is_some()
+    for title in ["Alan Wake", "Goat Simulator", "Control 2", "Ultimate", "™"] { assert index.lookup(title).is_none() }
+}
+
+test "exact rows without dlss do not fall back to editions" {
+    let index = indexed([
+        row("\"Puzzle Quest\"", ["", "", "", "", ""])
+        row("\"Puzzle Quest Deluxe\"", ["Yes", "", "", "", ""])
+    ])?
+    assert index.lookup("Puzzle Quest").is_none()
+    assert index.lookup("Puzzle Quest™ Deluxe").is_some()
+}
+
+priv fn mapped(id: str, title: str) -> core_app.json.Value {
+    let app = core_app.json.literal("{\"id\":\"$id\",\"title\":\"$title\",\"variants\":[{\"id\":\"${id}1\",\"appStore\":\"Steam\",\"gfn\":{\"features\":[{\"key\":\"RTX_ENABLED\",\"value\":\"true\"}]}}],\"gfn\":{\"playabilityState\":\"PLAYABLE\"}}")
+    core_gfn.gfn.catalog.app_to_game(app) ?? core_app.json.null()
+}
+
+test "catalog games gain dlss or null" {
+    let index = indexed([row("\"Cyberpunk 2077\"", ["Yes", "Yes", "NV, 6X", "NV, T", "Yes"])])?
+    let matched = mapped("cms-1", "Cyberpunk 2077®")
+    let response = core_app.json.literal(r#"{"games":[0,0],"items":[{"sections":[{"games":[0]}]},{"kind":"game","game":0}],"catalogRevision":3}"#)
+    core_gfn.gfn.catalog.put(mut response, "games/0", matched.clone())
+    core_gfn.gfn.catalog.put(mut response, "games/1", mapped("cms-2", "Alan Wake"))
+    core_gfn.gfn.catalog.put(mut response, "items/0/sections/0/games/0", matched.clone())
+    core_gfn.gfn.catalog.put(mut response, "items/1/game", matched.clone())
+    annotate(mut response, .Some(index))
+    assert core_gfn.gfn.catalog.at(response, "games/0/dlss/multiFrameGeneration") == r#"{"maxMultiplier":6}"#
+    assert core_gfn.gfn.catalog.at(response, "games/0/dlss/source") == "\"nvidia-rtx-games-list\""
+    assert core_gfn.gfn.catalog.at(response, "games/0/variants/0/features") == r#"["rtx"]"#
+    assert !core_gfn.gfn.catalog.has(response, "games/0/variants/0/dlss")
+    assert core_gfn.gfn.catalog.at(response, "games/1/dlss") == "null"
+    assert core_gfn.gfn.catalog.has(response, "games/1/dlss")
+    assert core_gfn.gfn.catalog.at(response, "items/0/sections/0/games/0/dlss/superResolution") == "\"native\""
+    assert core_gfn.gfn.catalog.at(response, "items/1/game/dlss/rayReconstruction") == "\"override\""
+    assert !core_gfn.gfn.catalog.has(response, "dlss")
+
+    let unavailable = core_app.json.Object.new().with("game", response.index("games").index_at(0).to_value()).into_value()
+    annotate(mut unavailable, .None)
+    assert !core_gfn.gfn.catalog.has(unavailable, "game/dlss")
+}

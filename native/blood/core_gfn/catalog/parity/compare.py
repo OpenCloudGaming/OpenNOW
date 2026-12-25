@@ -154,7 +154,9 @@ class Generator:
         columns = ["dlss super resolution", "dlss frame generation", "dlss multi frame generation", "dlss ray reconstruction", "dlaa"]
         row = lambda: self.pick(type=lambda: self.one("Game", "Game", "Game", "Game", "App"), name=lambda: self.one(self.text(), 83, 1.5, -2, 1e20, "n" * 513, None), **{c: cell for c in columns})
         document = self.pick(data=lambda: self.many(row, 6))
-        text = json.dumps(document) if self.chance(0.95) else self.one("not json", '{"data":{}}', "[]", json.dumps({"data": [0] * 5001}), json.dumps({"data": [0] * 5000}), " " * 4194305)
+        text = json.dumps(document) if self.chance(0.95) else self.one("not json", '{"data":{}}', "[]", json.dumps({"data": [0] * 5001}), json.dumps({"data": [0] * 5000}))
+        if self.chance(0.0005):
+            text = " " * 4194305
         names = [row.get("name") for row in document["data"] if isinstance(row, dict)] if isinstance(document.get("data"), list) else []
         game = lambda: self.pick(title=lambda: self.one(*[f"{n} {self.one('', 'Edition', 'Deluxe Edition')}" for n in names], self.text()), variants=lambda: [], launchAppId=lambda: self.one(None, "1"),
                                  dlss=lambda: 1)

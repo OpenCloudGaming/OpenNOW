@@ -1,0 +1,96 @@
+/// The tests of `gfn.rs` that cover the catalog readers, under their Rust names.
+namespace core_gfn.gfn
+
+test "store marquee parses marketing and game slides" {
+    let payload = core_app.json.literal(r#"{"data":{"panels":[{
+        "id":"marquee","name":"Marquee","sections":[{
+            "id":"s1","title":"Hero","items":[
+                {"__typename":"MarketingItem","title":"GFN Thursday","body":"New drops",
+                 "images":{"MARQUEE_HERO_IMAGE":"https://img.example/hero.jpg"},
+                 "action":{"label":"View details","uri":"gfn://x"}},
+                {"__typename":"GameItem","app":{
+                    "id":"123","title":"Doom","publisherName":"Bethesda",
+                    "images":{"MARQUEE_HERO_IMAGE":"https://img.example/doom.jpg"},
+                    "variants":[{"id":"123","appStore":"Steam",
+                                 "gfn":{"library":{"status":"NOT_OWNED"}}}],
+                    "gfn":{"playabilityState":"PLAYABLE"}}},
+                {"__typename":"FilterItem","id":"f","title":"Shop"}
+            ]}]}]}}"#)
+    let slides = parse_store_marquee(payload, Map.new())
+    assert slides.len() == 2
+    assert slides[0].index("kind").is_str("marketing")
+    assert slides[0].index("title").is_str("GFN Thursday")
+    assert slides[0].index("image").is_str("https://img.example/hero.jpg")
+    assert slides[0].index("actionLabel").is_str("View details")
+    assert slides[1].index("kind").is_str("game")
+    assert slides[1].index("game").index("title").is_str("Doom")
+}
+
+test "store panels keep titled sections with valid games" {
+    let payload = core_app.json.literal(r#"{"data":{"panels":[{
+        "id":"main","name":"Main","sections":[
+            {"id":"gfn-thu","title":"GFN Thursday","items":[
+                {"__typename":"GameItem","app":{
+                    "id":"7","title":"Hades",
+                    "variants":[{"id":"7","appStore":"Steam",
+                                 "gfn":{"library":{"status":"NOT_OWNED"}}}],
+                    "gfn":{"playabilityState":"PLAYABLE"}}},
+                {"__typename":"GameItem","app":{"id":"8","title":"","variants":[]}}
+            ]},
+            {"id":"empty","title":"","items":[]}
+        ]}]}}"#)
+    let panels = parse_store_panels(payload, Map.new())
+    assert panels.len() == 1
+    assert panels[0].index("sections").len() == 1
+    let games = panels[0].index("sections").index_at(0).index("games")
+    assert games.len() == 1
+    assert games.index_at(0).index("title").is_str("Hades")
+}
+
+test "store shelves prefer posters without changing hero art" {
+    let payload = core_app.json.literal(r#"{"data":{"panels":[{"id":"main","name":"Main","sections":[{
+        "id":"featured","title":"Featured","items":[{"__typename":"GameItem","app":{
+            "id":"7","title":"Game","variants":[{"id":"7","appStore":"STEAM"}],
+            "images":{"GAME_BOX_ART":"https://img.example/poster.jpg","HERO_IMAGE":"https://img.example/hero.jpg"}
+        }}]
+    }]}]}}"#)
+    let panels = parse_store_panels(payload, Map.new())
+    let game = panels[0].index("sections").index_at(0).index("games").index_at(0)
+    assert game.index("imageUrl").is_str("https://img.example/poster.jpg")
+    assert game.index("heroImageUrl").is_str("https://img.example/hero.jpg")
+    assert core_gfn.gfn.catalog.STORE_PANELS_QUERY.contains("GAME_BOX_ART")
+    assert core_gfn.gfn.catalog.STORE_PANELS_QUERY.contains("... on GfnSubscriptionFeatureValue { key value }")
+}
+
+test "store definitions keep groups with options" {
+    let payload = core_app.json.literal(r#"{"data":{"filterGroupDefinitions":[
+        {"id":"digital_store","label":"Stores","filters":[
+            {"id":"steam","label":"Steam"},
+            {"id":"epic","label":"Epic Games"}]},
+        {"id":"empty","label":"Empty","filters":[]}
+    ]}}"#)
+    let groups = parse_store_definitions(payload)
+    assert groups.len() == 1
+    assert groups[0].index("id").is_str("digital_store")
+    assert groups[0].index("options").len() == 2
+}
+
+test "public catalog mapping preserves launch identity and uses portrait art" {
+    let game = public_game_to_info(core_app.json.literal(r#"{
+        "id":"ignored", "title":"Portal 2", "status":"AVAILABLE",
+        "steamUrl":"https://store.steampowered.com/app/620/Portal_2/", "store":"Steam"}"#)) ?? core_app.json.null()
+    assert game.index("id").is_str("620")
+    assert game.index("launchAppId").is_str("620")
+    assert game.index("variants").index_at(0).index("store").is_str("Steam")
+    assert game.index("imageUrl").str_or("").contains("/620/library_600x900_2x.jpg")
+    assert public_game_to_info(core_app.json.literal(r#"{"title":"Gone", "status":"MAINTENANCE"}"#)).is_none()
+}
+
+test "nvidia artwork replaces old resize options and keeps query parameters" {
+    let source = "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;w=90;h=120;dpr=1;f=webp?locale=en"
+    let resized = sized_artwork_url(source, 900)
+    assert resized == "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;f=jpg;w=900?locale=en"
+    assert sized_artwork_url(resized, 900) == resized
+    let external = "https://example.com/img.nvidiagrid.net/GAME_BOX_ART.jpg;w=90"
+    assert sized_artwork_url(external, 900) == external
+}
