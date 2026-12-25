@@ -7,7 +7,9 @@ arch=$1
 out=$(mkdir -p "$2" && cd "$2" && pwd)
 cd "$(dirname "$0")/../.."
 failed=0
-python3 build.py opennow-core opennow-update-helper opennow-awdl-helper --arch "$arch" --version 0.0.0 \
+# The version Rust's core reports, so that the two compare equal.
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../opennow-core/Cargo.toml | head -n 1)
+python3 build.py opennow-core opennow-update-helper opennow-awdl-helper --arch "$arch" --version "$version" \
     --out "$out" --work "$(mktemp -d)" 2>&1 | grep -v 'warning:' || { echo "build.py failed"; failed=1; }
 
 export ARCH=$arch MACOSX_DEPLOYMENT_TARGET=13.0
