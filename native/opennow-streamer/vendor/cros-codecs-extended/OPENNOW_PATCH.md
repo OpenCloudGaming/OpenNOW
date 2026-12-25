@@ -7,8 +7,8 @@ Its source revision is `ca09c57e3c909f4c9a7b5bbd4879452a45053050` in
 <https://github.com/chojs23/cros-codecs-extended>.
 
 The copied `Cargo.toml`, `LICENSE`, `README.md`, `rustfmt.toml`, `examples/`, and
-`src/` match the release, except for `src/codec/h264/dpb.rs` and
-`src/decoder/stateless/h264.rs`. Cargo registry bookkeeping and unrelated build
+`src/` match the release, except for `src/codec/h264/dpb.rs`,
+`src/decoder/stateless/h264.rs` and `src/backend/vaapi/decoder.rs`. Cargo registry bookkeeping and unrelated build
 metadata are not vendored. OpenNOW adds this note and a build-artifact ignore file.
 
 ## Local changes
@@ -74,3 +74,20 @@ references, gap pictures, non-reference cleanup, and incomplete field pairs.
 OpenNOW's capability probe reported VA-API as unavailable on those GPUs. The
 placeholder is replaced by `new_sequence` once the SPS arrives, so its size is
 arbitrary; it is now `INITIAL_CONTEXT_SIZE` (64), which OpenNOW's probe shares.
+
+## Buffer lifetime
+
+`cros-libva-extended` keeps the parameter and slice buffers of a `Picture` until
+it is dropped, which for a decoded picture was after `vaSyncSurface`. By then the
+next picture's buffers exist. Intel's iHD driver answers that sync with
+`VA_STATUS_ERROR_DECODING_ERROR` when a picture has several slices. The decoded
+handle in `src/backend/vaapi/decoder.rs` now drops the submitted picture right
+after `vaEndPicture`, as FFmpeg does, and keeps only its surface and timestamp.
+0.0.13-extended.2 was the latest `cros-libva-extended` when checked on
+2026-12-25. Its repository and ChromeOS's `cros-libva` had the same `end`.
+
+```sh
+cargo test --manifest-path native/opennow-streamer/Cargo.toml \
+  -p opennow-streamer-platform-linux --no-default-features --features vaapi \
+  --test vaapi_buffer_lifetime
+```
