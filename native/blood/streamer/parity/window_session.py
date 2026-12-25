@@ -204,7 +204,7 @@ def main():
     program.reader.join(5)
     peer.end()
     # Which pictures come too late, and what the pauses between them set off, is chance.
-    chance = re.compile("Low-latency (present|video) queues dropped|Attempting bounded NVST recovery|Dropped NVST datagram: Paused|Recovering NVST packet gap")
+    chance = re.compile("Low-latency (present|video|linux-present) queues dropped|Attempting bounded NVST recovery|Dropped NVST datagram: Paused|Recovering NVST packet gap")
     seen["events"] = sorted((e for e in program.events if e["type"] != "telemetry" and not chance.search(e.get("message") or "")), key=lambda e: json.dumps(e, sort_keys=True))
     print(seat.mask(json.dumps(seen, indent=1, sort_keys=True), bound, stand_in))
 

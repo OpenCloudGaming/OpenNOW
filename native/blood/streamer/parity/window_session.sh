@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Runs one session in the window of the Rust and of the Blood `opennow-streamer`, and shows where they differ.
 # Needs an X server of SCREEN_SIZE (1280x720) on DISPLAY with nothing on it, FFmpeg's programs and Python's cryptography.
+# BACKEND names the decoder. Both programs decode with OpenH264 unless their FFmpeg has every codec: Rust's own has no AV1
+# decoder, so to compare `software` through Vulkan, build it with `ffmpeg-sys-next/build-lib-dav1d` as well.
 # PEER is nvst-peer-probe from Qt's build. Usage: window_session.sh WORK RUST_PROGRAM BLOOD_PROGRAM PEER
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,7 +27,9 @@ for side in rust blood; do
 done
 for side in rust blood; do
     # What the window logged.
-    grep -E "External |GFN |Dedicated |surface-update|Linux presentation" "$work/$side.log" >>"$work/$side.json" || true
+    grep -E "External |GFN |surface-update|Linux presentation" "$work/$side.log" >>"$work/$side.json" || true
+    # Another thread's line, which may land anywhere among them.
+    grep "Dedicated " "$work/$side.log" >>"$work/$side.json" || true
 done
 if [[ -s $work/rust.json ]] && diff "$work/rust.json" "$work/blood.json" >"$work/diff"; then
     echo "session: same"
