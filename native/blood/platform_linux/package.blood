@@ -9,6 +9,8 @@ Package {
         symbols: [
             "@indirect"
             "__errno_location"
+            "accept"
+            "bind"
             "calloc"
             "close"
             "closedir"
@@ -25,6 +27,7 @@ Package {
             "getsockopt"
             "ioctl"
             "kill"
+            "listen"
             "malloc"
             "memcpy"
             "memfd_create"

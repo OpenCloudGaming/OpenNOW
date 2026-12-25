@@ -135,7 +135,7 @@ priv fn remote_error(payload: [u8]) -> platform_linux.Error {
     let fields = std.bytes.Reader.new(payload)
     let .Some(code) = fields.u32_be() else { return protocol("truncated payload") }
     if fields.is_empty() { return protocol("empty remote error") }
-    let reason = match try std.bytes.to_str(fields.view_of()) {
+    let reason = match try std.bytes.to_str(payload[fields.pos()..]) {
         .Ok(reason) => reason,
         .Err(_) => return protocol("invalid error UTF-8"),
     }
