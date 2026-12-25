@@ -1,0 +1,13 @@
+namespace core_gfn.gfn
+
+test "the default provider is NVIDIA" {
+    let provider = LoginProvider.default_nvidia()
+    assert provider.idp_id == DEFAULT_IDP_ID
+    assert provider.code == "NVIDIA"
+}
+
+test "invalid errors keep the invalid_params code" {
+    let error = ServiceError.invalid("Missing appId")
+    assert error.code == "invalid_params"
+    assert error.message == "Missing appId"
+}
