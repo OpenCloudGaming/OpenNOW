@@ -1,6 +1,6 @@
 # OpenNOW str0m patch
 
-This directory is the published `str0m` 0.23.0 crate with one upstream fix backported.
+This directory is the published `str0m` 0.23.0 crate with upstream fixes backported.
 It replaces the crates.io package through `[patch.crates-io]` in
 `native/opennow-streamer/Cargo.toml`.
 
@@ -16,7 +16,9 @@ It replaces the crates.io package through `[patch.crates-io]` in
   `[[test]]`/`[[example]]` targets that referenced them in `Cargo.toml`. `Cargo.toml.orig` is
   the unmodified upstream manifest.
 
-## Change
+## Changes
+
+### Depacketizer cache
 
 `src/packet/buffer_rx.rs` backports the depacketizer cache invalidation and its
 `late_packet_in_front_of_waiting_frame` unit test from upstream commit
@@ -25,7 +27,22 @@ It replaces the crates.io package through `[patch.crates-io]` in
 In 0.23.0, a frame waiting behind a sequence gap is depacketized ahead and cached under its
 queue-index range. A late or retransmitted packet inserted in front of it shifts the queue
 without invalidating that cache, so the repaired frame is emitted with the following frame's
-payload and timestamp and is reported as contiguous. No other upstream change is included.
+payload and timestamp and is reported as contiguous.
+
+### Packet length checks
+
+`src/rtp/srtp.rs` backports the length checks from upstream commit
+`e03680b048eb6512522fab8fc33743ba8e16a3dd` (first released in str0m 0.23.1). A packet too short
+to hold its header, SRTCP index and authentication tag is now dropped like one that fails
+authentication. The other changes in that commit (REMB, TWCC, absolute send time, data channel
+allocation and SCTP) are not included.
+
+### STUN message integrity
+
+`src/io/mod.rs` rejects a STUN message whose first attribute is MESSAGE-INTEGRITY, which `is` 0.11
+accepts but cannot verify. This check is OpenNOW's own. Upstream fixed the verification in commit
+`5a083231e7c182406bcfa0b30900b1b70433bb85`, first released in `is` 0.12.0, which str0m 0.23 cannot
+use. The ICE messages str0m acts on always carry another attribute before it.
 
 ## Verification
 
@@ -35,8 +52,16 @@ payload and timestamp and is reported as contiguous. No other upstream change is
   `repairable_delta_loss_waits_for_retransmission_and_stays_contiguous` holds back one
   original SRTP datagram, re-injects it, and requires all 20 frames with their sender
   timestamps and payloads.
+- `unprotect_rtp_rejects_payload_shorter_than_tag` and
+  `unprotect_rtcp_rejects_packet_shorter_than_overhead` (both AES-GCM profiles) and
+  `stun_with_leading_message_integrity_is_rejected` fail on unpatched 0.23.0.
+- `opennow-streamer-transport`'s `undersized_rtcp_is_dropped_without_ending_the_session`,
+  `undersized_rtp_is_dropped_without_ending_the_session` and
+  `malformed_ice_error_response_is_dropped_without_ending_the_session` require a connected session
+  to keep delivering video.
 
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry when the workspace moves to
-str0m 0.24.0 or later, which contains this fix. Keep the transport regression test.
+str0m 0.25.0 or later, which contains these fixes and depends on `is` 0.12. Keep the transport
+regression tests.
