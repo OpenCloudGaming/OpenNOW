@@ -70,10 +70,10 @@ jobs:
         run: |
           platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "real pw-cat"
           platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "PipeWire output is linked"
-          platform_linux/tools/run_cuda_mock.py
+          python3 platform_linux/tools/run_cuda_mock.py
       - name: Crash decoders in a C program
         if: ${{ !cancelled() }}
-        run: platform_linux/parity/crash/run.py --rounds 100
+        run: python3 platform_linux/parity/crash/run.py --rounds 100
       - name: Compare the MediaCodec, V4L2 and H.264 code with Rust
         if: ${{ !cancelled() }}
         run: |
