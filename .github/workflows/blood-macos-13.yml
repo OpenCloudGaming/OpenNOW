@@ -42,19 +42,23 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Build
-        run: bash native/blood/platform_macos/ci/build_programs.sh ${{ matrix.arch }} "$RUNNER_TEMP/programs"
+      - name: Build the probe and the AWDL helper
+        run: bash native/blood/platform_macos/ci/build_programs.sh ${{ matrix.arch }} "$RUNNER_TEMP/built/programs"
+      - name: Build every package's comparison program
+        if: ${{ !cancelled() }}
+        run: bash native/blood/platform_macos/ci/build_packages.sh ${{ matrix.arch }} "$RUNNER_TEMP/built/packages"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: macos-13-${{ matrix.arch }}
-          path: ${{ runner.temp }}/programs
+          path: ${{ runner.temp }}/built
 
   run:
     name: Run (${{ matrix.arch }})
     needs: build
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -70,9 +74,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: macos-13-${{ matrix.arch }}
-          path: programs
-      - run: bash native/blood/platform_macos/ci/run_programs.sh programs
+      - name: Run the probe
+        run: bash native/blood/platform_macos/ci/run_programs.sh programs
+      - name: Compare every package with Rust
+        if: ${{ !cancelled() }}
+        run: bash native/blood/platform_macos/ci/compare_packages.sh packages
       - name: Compare the Rust and Blood AWDL helpers as root
+        if: ${{ !cancelled() }}
         env:
           MANIFEST: native/opennow-streamer/Cargo.toml
           RUST_MAIN: native/opennow-streamer/crates/opennow-awdl-helper/src/macos.rs
@@ -89,3 +97,48 @@ jobs:
               python3 native/blood/awdl_helper/ci/compare.py "$interface" "$RUNNER_TEMP/rust-$interface" "programs/awdl_helper-$interface-$calls"
             done
           done
+
+  intel-blood:
+    name: Blood compiler for Intel
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: ${{ runner.temp }}/intel-blood.tar.gz
+          key: intel-blood-${{ env.BLOOD_VERSION }}-${{ hashFiles('native/blood/platform_macos/ci/intel_blood.sh') }}
+      - name: Build it
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          PATH="$HOME/.blood/bin:$PATH" bash native/blood/platform_macos/ci/intel_blood.sh "$BLOOD_VERSION" "$RUNNER_TEMP/intel-blood"
+          tar -czf "$RUNNER_TEMP/intel-blood.tar.gz" -C "$RUNNER_TEMP/intel-blood" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-blood
+          path: ${{ runner.temp }}/intel-blood.tar.gz
+
+  intel-tests:
+    name: Tests (x86_64)
+    needs: intel-blood
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-blood
+      - name: Test every package that runs on a Mac
+        run: |
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf intel-blood.tar.gz -C "$RUNNER_TEMP/blood"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          blood --version
+          bash native/blood/platform_macos/ci/test_intel.sh platform_macos awdl_helper protocol hid platform transport webrtc base engine core_services core_gfn core_app
