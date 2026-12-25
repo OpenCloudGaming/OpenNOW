@@ -1,0 +1,134 @@
+/// Public types of the NVST receive path. Times are `std.perf.now_ns()` nanoseconds, as in `webrtc`.
+namespace transport
+
+/// The SRTP profile the session negotiated. The legacy `nvstVideo` handoff has no profile field and
+/// means `AeadAes256Gcm8`, which is what the Mjolnir video path hardcodes.
+@derive(Copy, Eq, Show)
+pub enum NvstSrtpProfile {
+    AeadAes128Gcm
+    AeadAes256Gcm
+    AeadAes128Gcm8
+    AeadAes256Gcm8
+    AesCm128HmacSha1_32
+    AesCm128HmacSha1_80
+    AesCm256HmacSha1_32
+    AesCm256HmacSha1_80
+}
+
+pub fn NvstSrtpProfile.is_gcm(p: NvstSrtpProfile) -> bool {
+    p is .AeadAes128Gcm || p is .AeadAes256Gcm || p is .AeadAes128Gcm8 || p is .AeadAes256Gcm8
+}
+
+pub fn NvstSrtpProfile.key_len(p: NvstSrtpProfile) -> u64 {
+    match p {
+        .AeadAes128Gcm | .AeadAes128Gcm8 | .AesCm128HmacSha1_32 | .AesCm128HmacSha1_80 => 16
+        .AeadAes256Gcm | .AeadAes256Gcm8 | .AesCm256HmacSha1_32 | .AesCm256HmacSha1_80 => 32
+    }
+}
+
+pub fn NvstSrtpProfile.salt_len(p: NvstSrtpProfile) -> u64 { if p.is_gcm() { 12 } else { 14 } }
+
+pub fn NvstSrtpProfile.tag_len(p: NvstSrtpProfile) -> u64 {
+    match p {
+        .AeadAes128Gcm | .AeadAes256Gcm => 16
+        .AeadAes128Gcm8 | .AeadAes256Gcm8 => 8
+        .AesCm128HmacSha1_32 | .AesCm256HmacSha1_32 => 4
+        .AesCm128HmacSha1_80 | .AesCm256HmacSha1_80 => 10
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NvstVideoCodec {
+    H264
+    H265
+    Av1
+}
+
+pub fn NvstVideoCodec.label(c: NvstVideoCodec) -> str {
+    match c { .H264 => "H264", .H265 => "H265", .Av1 => "AV1" }
+}
+
+/// `GsFrameDescriptor.frameType`, carried in byte 3 of the GameStream frame header.
+@derive(Copy, Eq, Show)
+pub enum NvstFrameType {
+    P
+    I
+    Header
+    IntraRefresh
+    RefPicI
+    NonRefP
+    Unknown(u8)
+}
+
+pub fn NvstFrameType.from_wire(value: u8) -> NvstFrameType {
+    match value {
+        1 => .P
+        2 => .I
+        3 => .Header
+        4 => .IntraRefresh
+        5 => .RefPicI
+        6 => .NonRefP
+        other => .Unknown(other)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SenderFrameTiming {
+    pub capture_time_us: u32
+    pub sender_paced: Option<u8> = .None
+    pub presentation_time_us: Option<u64> = .None
+}
+
+/// A received encoded video access unit ready for a decoder queue.
+@derive(Eq)
+pub struct EncodedVideoAccessUnit {
+    pub codec: NvstVideoCodec
+    pub timestamp: u32
+    pub frame_index: u32
+    pub first_stream_packet_index: u32
+    /// `None` when the stream carries no GameStream frame header.
+    pub frame_type: Option<NvstFrameType>
+    pub sender_timing: Option<SenderFrameTiming>
+    pub keyframe: bool
+    pub contiguous: bool
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum NvstUnsupportedFeature { FecRepair }
+
+@derive(Copy, Eq, Show)
+pub enum RtpParseError {
+    TooShort
+    InvalidVersion
+    InvalidCsrcLength
+    InvalidExtensionLength
+    MissingAuthenticationTag
+    InvalidPadding
+    MissingNvVideoHeader
+}
+
+@derive(Copy, Eq)
+pub enum NvstDropReason {
+    UnexpectedSource { expected: std.sys.SocketAddr, actual: std.sys.SocketAddr }
+    Paused
+    Stopped
+    RecoveryRequired
+    MalformedRtp { error: RtpParseError }
+    AuthenticationFailed
+    ReplayRejected
+    UnexpectedPayloadType { expected: u8, actual: u8 }
+    UnexpectedSsrc { expected: u32, actual: u32 }
+    StaleRtpPacket { index: u64 }
+    DuplicateRtpPacket { index: u64 }
+    Unsupported { feature: NvstUnsupportedFeature }
+    AwaitingStartOfFrame
+    FrameDiscontinuity
+    MalformedFrameHeader
+    MissingAnnexBStartCode
+    InvalidLastPacketPayloadLength { reported: u64, frame_header_size: u64, available: u64 }
+    AccessUnitTooLarge { limit: u64 }
+    MalformedRedAudio
+    MediaConsumerBackpressured
+    MediaConsumerClosed
+}
