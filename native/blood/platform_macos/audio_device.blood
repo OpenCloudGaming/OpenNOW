@@ -2,7 +2,7 @@
 namespace platform_macos
 
 pub const AUDIO_OUTPUT_DEVICE_PREFIX: str = "coreaudio:"
-priv const MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES: u64 = 1024
+const MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES: u64 = 1024
 
 @derive(Eq)
 pub struct AudioOutputDevice {
@@ -15,4 +15,79 @@ pub fn validate_audio_output_device(id: Option<str>) fails { FormatError } {
     if name.len() > MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES || name.contains("\0") || !name.starts_with(AUDIO_OUTPUT_DEVICE_PREFIX) || name.len() == AUDIO_OUTPUT_DEVICE_PREFIX.len() {
         fail .InvalidAudioOutputDevice
     }
+}
+
+priv const MAX_AUDIO_DEVICES: u64 = 256
+priv const SYSTEM_OBJECT: u32 = 1
+priv const PROPERTY_DEVICES: u32 = 0x64657623
+priv const PROPERTY_STREAMS: u32 = 0x73746d23
+priv const PROPERTY_DEVICE_UID: u32 = 0x75696420
+priv const PROPERTY_NAME: u32 = 0x6c6e616d
+priv const OBJECT_SCOPE_GLOBAL: u32 = 0x676c6f62
+priv const OBJECT_SCOPE_OUTPUT: u32 = 0x6f757470
+
+@derive(Copy)
+@repr(C)
+pub struct AudioPropertyAddress { selector: u32, scope: u32, element: u32 = 0 }
+
+pub shareable extern service AudioObjects {
+    fn size(object: u32, address: AudioPropertyAddress, qualifier_bytes: u32, qualifier: Option<Ref>, mut bytes: u32) -> i32 = "AudioObjectGetPropertyDataSize";
+    fn read_ids(object: u32, address: AudioPropertyAddress, qualifier_bytes: u32, qualifier: Option<Ref>, mut bytes: u32, @ptr mut ids: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    fn read_string(object: u32, address: AudioPropertyAddress, qualifier_bytes: u32, qualifier: Option<Ref>, mut bytes: u32, mut string: Option<Ref>) -> i32 = "AudioObjectGetPropertyData";
+}
+
+/// Every device that can play sound, with the id settings store for it.
+pub fn audio_output_devices() -> Vec<AudioOutputDevice> needs { AudioObjects, Cf, ColorKeys } fails { BackendError } {
+    let devices: Vec<AudioOutputDevice> = []
+    for device in output_device_ids()? {
+        let id = "$AUDIO_OUTPUT_DEVICE_PREFIX${string_property(device, PROPERTY_DEVICE_UID)?}"
+        validate_audio_output_device(.Some(id.clone())) catch { error => fail .Format(error) }
+        devices.push(AudioOutputDevice { id, name: string_property(device, PROPERTY_NAME)? })
+    }
+    devices
+}
+
+/// CoreAudio's number for a stored id. Numbers change between boots, so ids hold the device UID.
+pub fn resolve_output_device(id: str) -> u32 needs { AudioObjects, Cf, ColorKeys } fails { BackendError } {
+    validate_audio_output_device(.Some(id.clone())) catch { error => fail .Format(error) }
+    let uid = id[AUDIO_OUTPUT_DEVICE_PREFIX.len()..id.len()]
+    for device in output_device_ids()? {
+        if string_property(device, PROPERTY_DEVICE_UID)? == uid { return device }
+    }
+    fail .AudioOutputDeviceUnavailable(id.clone())
+}
+
+priv fn output_device_ids() -> Vec<u32> needs { AudioObjects } fails { BackendError } {
+    let outputs: Vec<u32> = []
+    for device in object_ids(SYSTEM_OBJECT, PROPERTY_DEVICES, OBJECT_SCOPE_GLOBAL)? {
+        if object_ids(device, PROPERTY_STREAMS, OBJECT_SCOPE_OUTPUT)?.len() > 0 { outputs.push(device) }
+    }
+    outputs
+}
+
+priv fn object_ids(object: u32, selector: u32, scope: u32) -> Vec<u32> needs { AudioObjects } fails { BackendError } {
+    let address = AudioPropertyAddress { selector, scope }
+    let bytes: u32 = 0
+    check_status("AudioObjectGetPropertyDataSize", AudioObjects.size(object, address, 0, .None, mut bytes))?
+    if bytes.to_u64() > MAX_AUDIO_DEVICES * 4 || bytes % 4 != 0 { fail .InvalidAudioDeviceData }
+    if bytes == 0 { return [] }
+    let capacity = bytes
+    let ids: Vec<u32> = Vec.filled((bytes / 4).to_u64(), 0)
+    check_status("AudioObjectGetPropertyData", AudioObjects.read_ids(object, address, 0, .None, mut bytes, mut ids))?
+    if bytes > capacity || bytes % 4 != 0 { fail .InvalidAudioDeviceData }
+    ids.truncate((bytes / 4).to_u64())
+    ids
+}
+
+priv fn string_property(object: u32, selector: u32) -> str needs { AudioObjects, Cf, ColorKeys } fails { BackendError } {
+    let address = AudioPropertyAddress { selector, scope: OBJECT_SCOPE_GLOBAL }
+    let bytes: u32 = 8
+    let string: Option<Ref> = .None
+    check_status("AudioObjectGetPropertyData(CFString)", AudioObjects.read_string(object, address, 0, .None, mut bytes, mut string))?
+    let .Some(value) = string else { fail .InvalidAudioDeviceData }
+    defer Cf.release(value)
+    if bytes != 8 { fail .InvalidAudioDeviceData }
+    let text = string_text(value, MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES) ?? ""
+    if text.is_empty() || text.contains("\0") { fail .InvalidAudioDeviceData }
+    text
 }

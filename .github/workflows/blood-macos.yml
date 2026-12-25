@@ -34,6 +34,8 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build the vendored Opus
+        run: native/blood/platform_macos/vendor/build_opus.sh
       - name: Isolate the macOS packages
         run: |
           mkdir "$RUNNER_TEMP/blood"

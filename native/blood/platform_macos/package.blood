@@ -2,7 +2,7 @@
 Package {
     name: "platform_macos"
     caps: []
-    test_caps: [.Stdio, .Scheduler]
+    test_caps: [.Stdio, .Scheduler, .Clock]
     ffi: Ffi {
         symbols: [
             "objc_*"
@@ -15,6 +15,9 @@ Package {
             "protocol_getName"
             "memcpy"
             "memmove"
+            "memset"
+            "Audio*"
+            "opus_*"
             "CF*"
             "kCF*"
             "CM*"
@@ -91,7 +94,9 @@ Package {
             "width"
         ]
         macos: Link {
-            frameworks: ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "Foundation"]
+            frameworks: ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "Foundation", "AudioToolbox", "CoreAudio"]
+            libs: ["opus"]
+            ld_flags: ["-Lvendor/lib"]
         }
     }
 }
