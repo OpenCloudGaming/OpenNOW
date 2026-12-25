@@ -787,11 +787,14 @@ struct StreamerView: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let belowPicture = coordinator.fold.map { proxy.size.height - $0.lowerBound } ?? 0
+            let pictureSize = CGSize(width: proxy.size.width, height: proxy.size.height - belowPicture)
             ZStack {
                 Color.black
                     .ignoresSafeArea()
 
                 NativeStreamVideoView(coordinator: coordinator).equatable()
+                    .padding(.bottom, belowPicture)
                     .ignoresSafeArea()
                     .offset(y: -coordinator.keyboardLift)
 
@@ -807,10 +810,13 @@ struct StreamerView: View {
                     keyboardPresented: coordinator.keyboardPresented,
                     onPointed: { [weak coordinator] in coordinator?.lastPointedY = $0 }
                 )
+                    .padding(.bottom, belowPicture)
                     .ignoresSafeArea()
                     .offset(y: -coordinator.keyboardLift)
 
-                NativeStreamKeyboardLayer(coordinator: coordinator)
+                NativeStreamFoldTrackpad(coordinator: coordinator)
+                NativeStreamKeyboardLayer(coordinator: coordinator, keysBelowFold: !streamChromeHidden
+                    && coordinator.foldTrackpadEnabled && !coordinator.shouldShowVirtualController)
 
                 if streamChromeHidden {
                     Color.clear
@@ -889,6 +895,7 @@ struct StreamerView: View {
                         detail: coordinator.detailText
                     )
                     .frame(maxWidth: min(proxy.size.width - 48, 420))
+                    .padding(.bottom, belowPicture)
                     .allowsHitTesting(false)
                 }
 
@@ -926,7 +933,7 @@ struct StreamerView: View {
             .animation(.easeInOut(duration: 0.18), value: coordinator.sessionWarningText)
             .task(id: coordinator.sessionID) {
                 coordinator.handleScenePhase(scenePhase)
-                coordinator.start(viewportSize: proxy.size)
+                coordinator.start(viewportSize: pictureSize)
             }
             .onAppear { coordinator.pastePill.setAllowed(pastePillAllowed) }
             .onChangeCompat(of: pastePillAllowed) { allowed in
@@ -935,9 +942,10 @@ struct StreamerView: View {
             .onChangeCompat(of: scenePhase) { newPhase in
                 coordinator.handleScenePhase(newPhase)
             }
-            .onChangeCompat(of: proxy.size) { newSize in
+            .onChangeCompat(of: pictureSize) { newSize in
                 coordinator.updateViewportSize(newSize)
             }
+            .trackingFold(of: proxy, coordinator: coordinator)
             .onChangeCompat(of: coordinator.liveSettings.hideStreamButtons) { _ in
                 streamControlsRevealed = false
             }
@@ -3011,13 +3019,17 @@ struct NativeStreamControlsPreview: View {
                 }
                 .font(.footnote.monospaced())
                 .foregroundStyle(.white)
+                .background(.black.opacity(0.4))
+                .padding(.bottom, coordinator.fold.map { proxy.size.height - $0.lowerBound } ?? 0)
                 .offset(y: -coordinator.keyboardLift)
                 NativeStreamTouchCaptureView(
                     inputBridge: coordinator.inputBridge, inputEnabled: true, nativeTouchEnabled: false,
                     directClickEnabled: true, geometry: { coordinator.currentTouchGeometry() }, onZoomGesture: { _, _ in },
                     keyboardPresented: coordinator.keyboardPresented, onPointed: { coordinator.lastPointedY = $0 })
+                    .padding(.bottom, coordinator.fold.map { proxy.size.height - $0.lowerBound } ?? 0)
                     .offset(y: -coordinator.keyboardLift)
-                NativeStreamKeyboardLayer(coordinator: coordinator)
+                NativeStreamFoldTrackpad(coordinator: coordinator)
+                NativeStreamKeyboardLayer(coordinator: coordinator, keysBelowFold: !coordinator.shouldShowVirtualController)
                 NativeStreamTouchControlsLayer(coordinator: coordinator)
                 VStack {
                     HStack(alignment: .top, spacing: 10) {
@@ -3048,6 +3060,7 @@ struct NativeStreamControlsPreview: View {
                     Spacer()
                 }
             }
+            .trackingFold(of: proxy, coordinator: coordinator)
             .onAppear {
                 coordinator.pastePill.setAllowed(true)
                 coordinator.inputBridge.sink = gameInput
@@ -3878,6 +3891,12 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     @Published private(set) var keyboardLift: CGFloat = 0
     /// The picture is too tall to fit above the keyboard, so part of it is hidden.
     @Published private(set) var keyboardCoversPicture = false
+    /// The fold of a half-open iPhone when it runs across the screen, like a laptop's hinge: the
+    /// picture goes above it and the controls below.
+    @Published var fold: ClosedRange<CGFloat>? {
+        didSet { if fold != oldValue { updateKeyboardOverlap(keyboardOverlap.height, container: keyboardOverlap.container) } }
+    }
+    private var keyboardOverlap: (height: CGFloat, container: CGSize) = (0, .zero)
     private var keyboardHiddenHeight: CGFloat = 0
     private var keyboardVisibleHeight: CGFloat = 0
     /// How far down the touch surface the player last pointed, from 0 to 1; nil when fingers
@@ -4712,6 +4731,9 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             presentedGuidanceSheet == nil
     }
 
+    /// The trackpad below the fold works beside touches on the picture, whichever kind they are.
+    fileprivate var foldTrackpadEnabled: Bool { fingerMouseCaptureEnabled || nativeTouchCaptureEnabled }
+
     var fingerMouseCaptureEnabled: Bool {
         fingerMouseEnabled &&
             !nativeTouchActive &&
@@ -5106,7 +5128,8 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
     /// Repeats in the game what the iOS keyboard did to its field.
     func typeFromKeyboard(deleted: Int, inserted: String) {
         noteUserInput()
-        let actions = NativeStreamLiveKeyboard.actions(deleted: deleted, inserted: inserted, modifiers: keyboardModifiers,
+        let actions = NativeStreamLiveKeyboard.actions(deleted: deleted, inserted: inserted,
+                                                       modifiers: keyboardModifiers.union(inputBridge.heldModifiers),
                                                        layout: settings.keyboardLayout)
         for action in actions {
             switch action {
@@ -5123,12 +5146,27 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         if !keyboardModifiers.isEmpty { keyboardModifiers = [] }
     }
 
+    /// A key on the key bar, down for as long as it is touched.
+    func holdKeyboardKey(_ virtualKey: UInt16, down: Bool) {
+        noteUserInput()
+        guard down else { return inputBridge.releaseKey(virtualKey: virtualKey) }
+        // Tapped modifiers wait for a key that is not one itself, as in ctrl+shift+W.
+        if NativeStreamKeyModifier.allCases.contains(where: { $0.virtualKey == virtualKey }) {
+            return inputBridge.holdKey(virtualKey: virtualKey)
+        }
+        inputBridge.holdKey(virtualKey: virtualKey, modifiers: keyboardModifiers)
+        if !keyboardModifiers.isEmpty { keyboardModifiers = [] }
+    }
+
     func toggleKeyboardModifier(_ modifier: NativeStreamKeyModifier) {
         keyboardModifiers.formSymmetricDifference([modifier])
     }
 
     /// The keyboard now covers `overlap` points of the bottom of the stream.
-    func updateKeyboardOverlap(_ overlap: CGFloat, container: CGSize) {
+    func updateKeyboardOverlap(_ height: CGFloat, container: CGSize) {
+        keyboardOverlap = (height, container)
+        // Half open, the picture is above the fold and the keyboard below it.
+        let overlap = fold == nil ? height : 0
         let geometry = currentTouchGeometry()
         var pictureHeight = container.height
         if !geometry.stretchToFill, geometry.zoomScale <= 1.001, geometry.streamSize.width > 0 {
@@ -8494,6 +8532,48 @@ struct NativeStreamTouchControlsLayer: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .padding(.top, coordinator.fold?.upperBound ?? 0)
+    }
+}
+
+/// Below the fold of a half-open iPhone, fingers move the pointer as on a laptop's trackpad.
+private struct NativeStreamFoldTrackpad: View {
+    @ObservedObject var coordinator: NativeStreamCoordinator
+
+    var body: some View {
+        if let fold = coordinator.fold {
+            NativeStreamTouchCaptureView(
+                inputBridge: coordinator.inputBridge,
+                inputEnabled: coordinator.foldTrackpadEnabled,
+                nativeTouchEnabled: false,
+                geometry: { [weak coordinator] in
+                    coordinator?.currentTouchGeometry() ?? NativeStreamTouchGeometry()
+                },
+                onZoomGesture: coordinator.applyFingerMouseZoom,
+                trackpadOnly: true
+            )
+            .padding(.top, fold.upperBound)
+            .ignoresSafeArea()
+        }
+    }
+}
+
+private extension View {
+    func trackingFold(of proxy: GeometryProxy, coordinator: NativeStreamCoordinator) -> some View {
+        let fold = proxy.horizontalFold
+        return onAppear { coordinator.fold = fold }
+            .onChangeCompat(of: fold) { fold in
+                withAnimation(.easeInOut(duration: 0.25)) { coordinator.fold = fold }
+            }
+    }
+}
+
+private extension GeometryProxy {
+    /// Where a half-open iPhone folds across this view, or nil when it is flat, closed or folds
+    /// like a book.
+    var horizontalFold: ClosedRange<CGFloat>? {
+        guard #available(iOS 27.1, *) else { return nil }
+        return reservedRegions(kind: .division).map(\.frame).first { $0.width > $0.height }.map { $0.minY...$0.maxY }
     }
 }
 
@@ -9252,9 +9332,11 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
     let onZoomGesture: (CGFloat, CGSize) -> Void
     var keyboardPresented = false
     var onPointed: (CGFloat?) -> Void = { _ in }
+    var trackpadOnly = false
 
     func makeUIView(context: Context) -> NativeStreamTouchView {
         let view = NativeStreamTouchView()
+        view.trackpadOnly = trackpadOnly
         view.inputBridge = inputBridge
         view.geometryProvider = geometry
         view.onZoomGesture = onZoomGesture
@@ -9339,6 +9421,9 @@ final class NativeStreamTouchView: UIView {
     /// the pointer around.
     var onPointed: (CGFloat?) -> Void = { _ in }
 
+    /// Beside the main surface, which already takes the hardware keys and the scroll wheel.
+    var trackpadOnly = false
+
     /// While the iOS keyboard is up, a tap on the game must not take it down.
     var keyboardPresented = false {
         didSet {
@@ -9349,7 +9434,7 @@ final class NativeStreamTouchView: UIView {
     }
 
     private func takeFirstResponder() {
-        guard !keyboardPresented else { return }
+        guard !keyboardPresented, !trackpadOnly else { return }
         becomeFirstResponder()
     }
 
@@ -9417,7 +9502,7 @@ final class NativeStreamTouchView: UIView {
     /// is under the pointer, and a locked pointer can be resting over a control drawn above.
     private func installScrollRecognizers() {
         scrollRecognizers.forEach { $0.view?.removeGestureRecognizer($0) }
-        guard window != nil else { return }
+        guard window != nil, !trackpadOnly else { return }
         let surface = sequence(first: self as UIResponder, next: \.next).lazy
             .compactMap { ($0 as? NativeStreamHostingController)?.view }.first ?? self
         scrollRecognizers.forEach(surface.addGestureRecognizer)

@@ -757,6 +757,14 @@ final class NativeStreamInputBridge {
         return typist
     }()
     private let textTicker: NativeStreamTextTypist.Ticker
+    /// The typist's press for each key held with `holdKey`.
+    private var keyHolds: [UInt16: Int] = [:]
+    /// The modifiers put down for one held key only: they go up with it, or before the next key.
+    private var keyHoldModifiers: (key: UInt16, press: Int)?
+    private let typedModifiers = TypedModifiers()
+
+    /// The modifiers the typist has down in the game right now, which every key it sends reports.
+    private final class TypedModifiers { var flags: UInt16 = 0 }
 
     init(textTicker: @escaping NativeStreamTextTypist.Ticker = NativeStreamTextTypist.mainRunLoopTicker) {
         self.textTicker = textTicker
@@ -1262,32 +1270,72 @@ final class NativeStreamInputBridge {
 
     /// Presses a key with modifiers held, in order with the text being typed.
     func pressKey(virtualKey: UInt16, modifiers: Set<NativeStreamKeyModifier> = []) {
-        var flags: UInt16 = 0
-        var keys: [(down: () -> Data, up: () -> Data)] = []
-        for modifier in NativeStreamKeyModifier.allCases where modifiers.contains(modifier) {
-            let mapping = NativeStreamKeyboardMapper.mapping(forVirtualKey: modifier.virtualKey)
-            let before = flags
-            flags |= modifier.flag
-            let after = flags
-            keys.append((down: { [encoder] in encoder.encodeKeyDown(mapping: mapping, modifiers: after) },
-                         up: { [encoder] in encoder.encodeKeyUp(mapping: mapping, modifiers: before) }))
+        releaseKeyHoldModifiers()
+        textTypist.press(keys(virtualKey: virtualKey, modifiers: modifiers))
+    }
+
+    /// Puts a key down, in order with the text being typed, until `releaseKey`. A modifier held
+    /// this way applies to every key sent meanwhile; `modifiers` apply to this key only.
+    func holdKey(virtualKey: UInt16, modifiers: Set<NativeStreamKeyModifier> = []) {
+        releaseKey(virtualKey: virtualKey)
+        releaseKeyHoldModifiers()
+        var keys = keys(virtualKey: virtualKey, modifiers: modifiers)
+        let key = keys.removeLast()
+        if !keys.isEmpty { keyHoldModifiers = (virtualKey, textTypist.hold(keys, frames: 0)) }
+        keyHolds[virtualKey] = textTypist.hold([key])
+    }
+
+    func releaseKey(virtualKey: UInt16) {
+        guard let press = keyHolds.removeValue(forKey: virtualKey) else { return }
+        // A modifier let go right after a key still applies to that key.
+        let isModifier = NativeStreamKeyModifier.allCases.contains { $0.virtualKey == virtualKey }
+        textTypist.release(press, afterWaitingKeys: isModifier)
+        if keyHoldModifiers?.key == virtualKey { releaseKeyHoldModifiers() }
+    }
+
+    private func releaseKeyHoldModifiers() {
+        guard let press = keyHoldModifiers?.press else { return }
+        keyHoldModifiers = nil
+        textTypist.release(press, afterWaitingKeys: true)
+    }
+
+    /// Modifiers held with `holdKey`.
+    var heldModifiers: Set<NativeStreamKeyModifier> {
+        Set(NativeStreamKeyModifier.allCases.filter { keyHolds[$0.virtualKey] != nil })
+    }
+
+    private func keys(virtualKey: UInt16,
+                      modifiers: Set<NativeStreamKeyModifier>) -> [(down: () -> Data, up: () -> Data)] {
+        let held = heldModifiers
+        let wanted = NativeStreamKeyModifier.allCases.filter {
+            modifiers.contains($0) && !held.contains($0) && $0.virtualKey != virtualKey
         }
-        let mapping = NativeStreamKeyboardMapper.mapping(forVirtualKey: virtualKey)
-        let held = flags
-        keys.append((down: { [encoder] in encoder.encodeKeyDown(mapping: mapping, modifiers: held) },
-                     up: { [encoder] in encoder.encodeKeyUp(mapping: mapping, modifiers: held) }))
-        textTypist.press(keys)
+        return (wanted.map(\.virtualKey) + [virtualKey]).map { key in
+            let mapping = NativeStreamKeyboardMapper.mapping(forVirtualKey: key)
+            let flag = NativeStreamKeyModifier.allCases.first { $0.virtualKey == key }?.flag ?? 0
+            return (down: { [encoder, typedModifiers] in
+                typedModifiers.flags |= flag
+                return encoder.encodeKeyDown(mapping: mapping, modifiers: typedModifiers.flags)
+            }, up: { [encoder, typedModifiers] in
+                typedModifiers.flags &= ~flag
+                return encoder.encodeKeyUp(mapping: mapping, modifiers: typedModifiers.flags)
+            })
+        }
     }
 
     /// Drops text not yet typed, such as the rest of a long paste.
     func cancelPendingText() {
+        keyHolds.removeAll()
+        keyHoldModifiers = nil
         textTypist.cancel()
     }
 
     /// Drops text not yet typed, and returns the packets that let go of keys still down, for a
     /// connection about to close: the sink would send them too late.
     func drainHeldKeys() -> [Data] {
-        textTypist.drain()
+        keyHolds.removeAll()
+        keyHoldModifiers = nil
+        return textTypist.drain()
     }
 
     func advertiseHaptics(
@@ -2344,6 +2392,9 @@ final class NativeStreamInputBridge {
     func sendUnicodeText(_ text: String) -> Int { 0 }
     func pasteUnicodeText(_ text: String) -> Int { 0 }
     func cancelPendingText() {}
+    func holdKey(virtualKey: UInt16, modifiers: Set<NativeStreamKeyModifier> = []) {}
+    func releaseKey(virtualKey: UInt16) {}
+    var heldModifiers: Set<NativeStreamKeyModifier> { [] }
     func drainHeldKeys() -> [Data] { [] }
     func advertiseHaptics(force: Bool = false, now: TimeInterval = 0) {}
     func applyRumble(controllerId: Int, weakMagnitude: Int, strongMagnitude: Int) {}

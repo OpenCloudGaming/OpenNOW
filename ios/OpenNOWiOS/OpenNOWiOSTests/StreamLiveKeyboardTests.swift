@@ -71,7 +71,205 @@ final class StreamLiveKeyboardTests: XCTestCase {
         XCTAssertEqual(game.events.suffix(3), ["+45 m00", "-45 m00", "'x'"], "a paste waits for the key")
     }
 
+    func testAHeldKeyStaysDownUntilLetGo() {
+        let game = Game()
+        game.bridge.holdKey(virtualKey: 0x26)
+        game.tick(20)
+        XCTAssertEqual(game.events, ["+26 m00"])
+        game.bridge.holdKey(virtualKey: 0x27)
+        game.tick(20)
+        game.bridge.sendUnicodeText("hi")
+        game.tick(5)
+        game.bridge.releaseKey(virtualKey: 0x26)
+        XCTAssertEqual(game.events, ["+26 m00", "+27 m00", "'h'", "'i'", "-26 m00"], "each key on its own")
+        game.bridge.releaseKey(virtualKey: 0x27)
+        XCTAssertEqual(game.events.last, "-27 m00")
+        XCTAssertFalse(game.running)
+
+        game.bridge.holdKey(virtualKey: 0x26)
+        game.bridge.releaseKey(virtualKey: 0x26)
+        game.tick(2)
+        XCTAssertEqual(game.events.count, 7, "a quick tap still lasts long enough to be seen")
+        game.tick(1)
+        XCTAssertEqual(game.events.last, "-26 m00")
+    }
+
+    func testAKeyLetGoEarlyStaysDownForItsWholeTime() {
+        for ticks in 0..<NativeStreamTextTypist.keyHoldFrames {
+            let game = Game()
+            game.bridge.holdKey(virtualKey: 0x26)
+            game.tick(ticks)
+            game.bridge.releaseKey(virtualKey: 0x26)
+            game.tick(NativeStreamTextTypist.keyHoldFrames - ticks - 1)
+            XCTAssertEqual(game.events, ["+26 m00"], "let go after \(ticks) frames")
+            game.tick(1)
+            XCTAssertEqual(game.events, ["+26 m00", "-26 m00"], "let go after \(ticks) frames")
+            XCTAssertFalse(game.running)
+        }
+    }
+
+    func testAHeldModifierAppliesToOtherKeys() {
+        let game = Game()
+        game.bridge.holdKey(virtualKey: 0xa0)
+        XCTAssertEqual(game.bridge.heldModifiers, [.shift])
+        game.bridge.pressKey(virtualKey: 0x57, modifiers: [.shift])
+        game.tick(10)
+        game.bridge.releaseKey(virtualKey: 0xa0)
+        XCTAssertEqual(game.events, ["+a0 m01", "+57 m01", "-57 m01", "-a0 m00"], "shift is not pressed twice")
+
+        game.bridge.holdKey(virtualKey: 0xa0)
+        game.bridge.cancelPendingText()
+        XCTAssertEqual(game.events.last, "-a0 m00")
+        XCTAssertEqual(game.bridge.heldModifiers, [])
+        game.bridge.releaseKey(virtualKey: 0xa0)
+        XCTAssertEqual(game.events.count, 6, "let go once")
+    }
+
+    func testKeysLetGoInAnyOrderReportTheModifiersThatAreDown() {
+        let game = Game()
+        game.bridge.holdKey(virtualKey: 0xa0)
+        game.tick(5)
+        game.bridge.holdKey(virtualKey: 0x27)
+        game.tick(5)
+        game.bridge.releaseKey(virtualKey: 0xa0)
+        game.bridge.releaseKey(virtualKey: 0x27)
+        XCTAssertEqual(game.events, ["+a0 m01", "+27 m01", "-a0 m00", "-27 m00"])
+    }
+
+    func testAModifierLetGoAtOnceStillAppliesToTheKeyJustPressed() {
+        let game = Game()
+        game.bridge.holdKey(virtualKey: 0xa0)
+        game.bridge.holdKey(virtualKey: 0x27)
+        game.bridge.releaseKey(virtualKey: 0xa0)
+        game.bridge.releaseKey(virtualKey: 0x27)
+        game.tick(20)
+        XCTAssertEqual(game.events.prefix(2), ["+a0 m01", "+27 m01"])
+        XCTAssertEqual(Set(game.events.suffix(2).map { $0.prefix(3) }), ["-a0", "-27"])
+        XCTAssertEqual(game.events.count, 4)
+        XCTAssertFalse(game.running)
+    }
+
+    func testATappedModifierAppliesToOneHeldKeyOnly() {
+        let game = Game()
+        game.bridge.holdKey(virtualKey: 0x26, modifiers: [.shift])
+        game.tick(20)
+        XCTAssertEqual(game.events, ["+a0 m01", "+26 m01"], "down as long as its key")
+        game.bridge.holdKey(virtualKey: 0x27)
+        game.tick(20)
+        XCTAssertEqual(game.events.suffix(2), ["-a0 m00", "+27 m00"], "but not for the next one")
+        game.bridge.releaseKey(virtualKey: 0x26)
+        game.bridge.releaseKey(virtualKey: 0x27)
+        XCTAssertEqual(game.events.suffix(2), ["-26 m00", "-27 m00"])
+
+        game.bridge.holdKey(virtualKey: 0x26, modifiers: [.shift])
+        game.bridge.releaseKey(virtualKey: 0x26)
+        game.tick(20)
+        XCTAssertEqual(game.events.suffix(4), ["+a0 m01", "+26 m01", "-26 m01", "-a0 m00"])
+        XCTAssertFalse(game.running)
+    }
+
+    func testAPasteDoesNotKeepAKeyDown() {
+        let game = Game()
+        for key: UInt16 in [0x26, 0xa2] {
+            game.bridge.holdKey(virtualKey: key)
+            game.tick(5)
+        }
+        game.bridge.pasteUnicodeText("long")
+        game.bridge.releaseKey(virtualKey: 0x26)
+        game.bridge.releaseKey(virtualKey: 0xa2)
+        XCTAssertEqual(game.events, ["+26 m00", "+a2 m02", "'l'", "-26 m02", "-a2 m00"])
+        game.tick(5)
+        XCTAssertEqual(game.events.suffix(3), ["'o'", "'n'", "'g'"], "and the paste goes on")
+    }
+
+    // MARK: The key bar
+
+    @MainActor
+    func testTheKeyBarShowsItsKeysAtEveryWidth() throws {
+        let bar = NativeStreamKeyBar()
+        var keys: [String] = []
+        bar.onHoldKey = { keys.append("\($1 ? "+" : "-")\($0)") }
+        let window = try show(bar)
+        defer { window.isHidden = true }
+        for width in [466.0, 669, 466, 951] {
+            bar.frame = CGRect(x: 0, y: 0, width: width, height: NativeStreamKeyBar.height)
+            bar.setNeedsLayout()
+            bar.layoutIfNeeded()
+            for label in ["Escape", "Control"] {
+                XCTAssertTrue(try XCTUnwrap(bar.key(label)).isVisible(in: bar), "\(label) at \(width)")
+            }
+            if width >= 600 {
+                XCTAssertTrue(try XCTUnwrap(bar.key("Right arrow")).isVisible(in: bar), "arrows at \(width)")
+            }
+        }
+        let up = try XCTUnwrap(bar.key("Up arrow"))
+        up.sendActions(for: .touchDown)
+        XCTAssertEqual(keys, ["+38"])
+        up.sendActions(for: .touchUpInside)
+        XCTAssertEqual(keys, ["+38", "-38"])
+        up.sendActions(for: .touchDown)
+        bar.removeFromSuperview()
+        XCTAssertEqual(keys.suffix(2), ["+38", "-38"], "a bar that goes away lets go of its keys")
+    }
+
+    @MainActor
+    func testModifiersAreHeldForKeysPressedMeanwhile() throws {
+        let bar = NativeStreamKeyBar()
+        var keys: [String] = []
+        bar.onHoldKey = { keys.append("\($1 ? "+" : "-")\(String($0, radix: 16))") }
+        bar.onModifier = { keys.append("tap \($0)") }
+        let (ctrl, shift, up) = try (XCTUnwrap(bar.key("Control")), XCTUnwrap(bar.key("Shift")), XCTUnwrap(bar.key("Up arrow")))
+
+        shift.sendActions(for: .touchDown)
+        shift.sendActions(for: .touchUpInside)
+        XCTAssertEqual(keys, ["tap shift"])
+
+        keys = []
+        shift.sendActions(for: .touchDown)
+        up.sendActions(for: .touchDown)
+        up.sendActions(for: .touchUpInside)
+        shift.sendActions(for: .touchUpInside)
+        XCTAssertEqual(keys, ["+a0", "+26", "-26", "-a0"], "held for the arrow, and not for the next key too")
+
+        keys = []
+        ctrl.sendActions(for: .touchDown)
+        shift.sendActions(for: .touchDown)
+        shift.sendActions(for: .touchUpInside)
+        ctrl.sendActions(for: .touchCancel)
+        RunLoop.main.run(until: Date() + 0.4)
+        XCTAssertEqual(keys, ["tap shift"], "neither is left down")
+
+        keys = []
+        ctrl.sendActions(for: .touchDown)
+        shift.sendActions(for: .touchDown)
+        RunLoop.main.run(until: Date() + 0.4)
+        ctrl.sendActions(for: .touchUpInside)
+        shift.sendActions(for: .touchUpInside)
+        XCTAssertEqual(Set(keys.prefix(2)), ["+a2", "+a0"])
+        XCTAssertEqual(keys.suffix(2), ["-a2", "-a0"])
+    }
+
     // MARK: The field
+
+    @MainActor
+    func testATouchedModifierIsDownBeforeALetter() throws {
+        let field = NativeStreamKeyboardTextField()
+        let bar = NativeStreamKeyBar()
+        field.connect(bar)
+        let window = try show(field)
+        defer { window.isHidden = true }
+        var events: [String] = []
+        field.onHoldKey = { events.append("\($1 ? "+" : "-")\(String($0, radix: 16))") }
+        field.onEdit = { events.append("-\($0)+\($1)") }
+        XCTAssertTrue(field.becomeFirstResponder())
+        let ctrl = try XCTUnwrap(bar.key("Control"))
+        field.insertText("a")
+        ctrl.sendActions(for: .touchDown)
+        field.insertText("c")
+        ctrl.sendActions(for: .touchUpInside)
+        field.insertText("d")
+        XCTAssertEqual(events, ["-0+a", "+a2", "-0+c", "-a2", "-0+d"])
+    }
 
     @MainActor
     func testTheFieldRepeatsEditsInTheGame() throws {
@@ -148,6 +346,18 @@ final class StreamLiveKeyboardTests: XCTestCase {
         window.makeKeyAndVisible()
         window.rootViewController?.view.addSubview(field)
         return window
+    }
+}
+
+private extension UIView {
+    func key(_ label: String) -> UIButton? {
+        subviews.lazy.compactMap { ($0 as? UIButton)?.accessibilityLabel == label ? $0 as? UIButton : $0.key(label) }.first
+    }
+
+    /// Wholly inside `ancestor` and every scroll view on the way there.
+    func isVisible(in ancestor: UIView) -> Bool {
+        let clips = sequence(first: self, next: \.superview).prefix { $0 !== ancestor }.filter { $0 is UIScrollView } + [ancestor]
+        return bounds.width >= 44 && clips.allSatisfy { $0.bounds.insetBy(dx: -0.5, dy: -0.5).contains(convert(bounds, to: $0)) }
     }
 }
 
