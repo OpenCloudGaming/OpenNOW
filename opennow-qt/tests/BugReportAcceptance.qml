@@ -45,9 +45,6 @@ QtObject {
         }
         return null
     }
-    function incidents() {
-        return client.requests.filter(item => item.method === "bug_report.incident")
-    }
     function tracked(event) {
         return client.requests.filter(item => item.method === "analytics.track" && item.params.event === event)
     }
@@ -56,19 +53,6 @@ QtObject {
     }
 
     function run(host) {
-        if (Qt.application.arguments.indexOf("--bug-report-stream-preview") >= 0) {
-            ShellStore.authRestorePending = false
-            ShellStore.authGeneration = 3
-            ShellStore.authSession = {user: {userId: "bug-fixture", displayName: "Layout fixture"}}
-            setChoice("enabled")
-            ShellStore.activeSession = {sessionId: "report-fixture", status: 2}
-            ShellStore.streamState = "streaming"
-            ShellStore.streamer = {status: "streaming", sessionId: "report-fixture", firstFrameLatencyMs: 1}
-            AppController.navigate("stream")
-            client.eventReceived("bug_report.changed", {state: "sent", kind: "frame_drops",
-                reportId: "br-7F3A21", game: "Portal 2"})
-            return true
-        }
         if (noticePreview || noticeCheck) {
             this.host = host
             ShellStore.authRestorePending = false
@@ -98,7 +82,7 @@ QtObject {
         ShellStore.authGeneration = 3
         ShellStore.authSession = {user: {userId: "bug-fixture", displayName: "Zortos"}, provider: {idpId: "nvidia"}}
         setChoice("unset")
-        check(reports.enabled, "an unanswered notice must leave automatic reports on")
+        check(reports.enabled, "an unanswered notice must leave usage statistics on")
         check(reports.noticePending, "signed-in users with no choice must see the notice")
 
         const app = namedChild(host, "desktopApp")
@@ -106,7 +90,7 @@ QtObject {
         app.bugReportNoticeAllowed = true
         const notice = namedChild(host, "desktopBugReportNotice")
         check(notice !== null && notice.opened, "the first sign-in notice did not open")
-        check(findText(notice, "Help fix OpenNOW faster") !== null, "the notice title is missing")
+        check(findText(notice, "Help improve OpenNOW") !== null, "the notice title is missing")
 
         namedChild(notice, "bugReportNoticeTurnOff").clicked()
         const write = client.requests.filter(item => item.method === "settings.set").pop()
@@ -115,8 +99,7 @@ QtObject {
         check(write.params.source === "first_run_sheet", "the opt-out did not name the first-run sheet")
         setChoice("disabled")
         check(!notice.opened && !reports.noticePending, "the notice stayed open after a choice")
-        reports.reportStreamError("native_stream_error", "decoder lost")
-        check(incidents().length === 0, "an opted-out user produced a report")
+        reports.observeStreamError("native_stream_error", "stream")
         check(tracked("session_error").length === 0, "an opted-out user produced usage statistics")
 
         setChoice("enabled")
@@ -124,13 +107,9 @@ QtObject {
         reports.sessionId = "bug-session"
         reports.observeFrameDrops(200, "other-session")
         reports.observeFrameDrops(200, "bug-session")
-        check(incidents().length === 0, "frame drops below the threshold produced a report")
+        check(tracked("frame_drops_detected").length === 0, "frame drops below the threshold were counted")
         reports.observeFrameDrops(150, "bug-session")
-        const drops = incidents()
-        check(drops.length === 1 && drops[0].params.kind === "frame_drops"
-            && drops[0].params.metrics.droppedFrames === 350, "sustained frame drops were not reported once")
         reports.observeFrameDrops(500, "bug-session")
-        check(incidents().length === 1, "frame drops were reported twice in one session")
         const dropEvents = tracked("frame_drops_detected")
         check(dropEvents.length === 1 && dropEvents[0].params.props.dropped === 350
             && dropEvents[0].params.props.window_s === 60, "frame drops were not counted once")
@@ -154,25 +133,14 @@ QtObject {
             && summary.avg_packet_loss_pct === 0 && summary.video_drop_count === 350,
             "the session summary did not average the stream statistics")
 
-        reports.reportStreamError("Native Stream Error!", "Bearer secret")
-        const stream = incidents().pop()
-        check(stream.params.kind === "stream_error" && stream.params.code === "native_stream_error_",
-            "stream error codes must be normalized for the core contract")
+        reports.observeStreamError("Native Stream Error!", "stream")
         const streamError = tracked("session_error").pop()
         check(streamError && streamError.params.props.stage === "stream"
             && streamError.params.props.code === "native_stream_error_", "stream errors were not counted")
-
-        client.eventReceived("bug_report.changed", {state: "sent", kind: "library_error",
-            code: "network_error", reportId: "br-7F3A21", issueStatus: "investigating", game: "Portal 2"})
-        check(reports.latest && reports.latest.reportId === "br-7F3A21", "the sent event was not kept")
         return true
     }
 
     function verifyRendered(host) {
-        if (Qt.application.arguments.indexOf("--bug-report-stream-preview") >= 0) {
-            check(namedChild(host, "streamBugReportToast").visible, "stream report toast is not visible")
-            return true
-        }
         if (noticePreview || noticeCheck) {
             const notice = namedChild(host, "desktopBugReportNotice")
             check(notice !== null && notice.opened, "the preview notice is not open")
@@ -187,12 +155,6 @@ QtObject {
             }
             return true
         }
-        const toast = namedChild(host, "desktopBugReportToast")
-        check(toast !== null && toast.visible, "the report toast is not visible")
-        check(findText(toast, "Bug reported to the developer") !== null, "the toast title is missing")
-        check(findText(toast, "REF br-7F3A21 · Portal 2") !== null, "the toast reference is missing")
-        check(findText(toast, "Your library couldn't load. The developer's assistant is looking into it.") !== null,
-            "the investigating copy is missing")
         return true
     }
 

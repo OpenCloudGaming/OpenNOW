@@ -397,8 +397,6 @@ QtObject {
         localControllerJoin: true,
         reason: qsTr("Checking provider social capabilities…")
     })
-    property string reportingMessage: ""
-    property string reportingState: "idle"
     property string pinMode: "unlock"
     property string pinTargetUserId: ""
     property string pinTargetName: qsTr("Profile")
@@ -828,8 +826,6 @@ QtObject {
     readonly property bool discordActivityWanted: Boolean(settings.discordRichPresence && activeSession)
     property double streamStartedAtMs: 0
     property double launchRequestedAtMs: 0
-    property string feedbackRequestId: ""
-    property string bugReportRequestId: ""
     property string streamInputPauseRequestId: ""
     property string streamControlRequestId: ""
     property string streamControlAction: ""
@@ -1747,30 +1743,6 @@ QtObject {
     function acknowledgeUpdateHighlights() {
         if (ready && releaseHighlights.version)
             CoreClient.request("updater.highlights.ack", {version: releaseHighlights.version})
-    }
-
-    function submitFeedback(category, message) {
-        if (!ready || feedbackRequestId !== "")
-            return
-        reportingState = "submitting"
-        reportingMessage = qsTr("Sending feedback…")
-        feedbackRequestId = CoreClient.request("feedback.submit", {
-            category: category,
-            message: message,
-            includeSystemInfo: true
-        }, 30000)
-    }
-
-    function submitBugReport(title, description, includeDiagnostics) {
-        if (!ready || bugReportRequestId !== "")
-            return
-        reportingState = "submitting"
-        reportingMessage = qsTr("Uploading bug report…")
-        bugReportRequestId = CoreClient.request("bug_report.submit", {
-            title: title,
-            description: description,
-            includeDiagnostics: includeDiagnostics
-        }, 60000)
     }
 
     function switchAccount(userId, pin) {
@@ -4096,7 +4068,7 @@ QtObject {
             fields.errorCode = String(event.code || "native_stream_error")
             fields.termination = event.termination || null
             if (activeSession && !streamerStopExpected && !isRemoteSessionTermination(event.termination))
-                bugReports.reportStreamError(fields.errorCode, fields.message, "stream")
+                bugReports.observeStreamError(fields.errorCode, "stream")
         } else if (type === "input-ready") {
             fields.inputReady = true
             fields.inputUnavailableReason = null
@@ -4166,7 +4138,7 @@ QtObject {
             root.lastError = message
             if (root.activeSession) {
                 root.updateStreamerFields({status: "error", message: message, errorCode: code})
-                root.bugReports.reportStreamError(code, message, "presentation")
+                root.bugReports.observeStreamError(code, "presentation")
                 if (code === "streamer_presentation_unsupported")
                     root.stopNativeStreamer("Decoded video cannot be presented on this graphics device")
             }
@@ -4520,18 +4492,6 @@ QtObject {
                 root.socialCapabilities = result
             } else if (requestId === root.discordRequestId) {
                 root.finishDiscordRequest(false)
-            } else if (requestId === root.feedbackRequestId) {
-                root.feedbackRequestId = ""
-                root.reportingState = "sent"
-                root.reportingMessage = result.message || qsTr("Thanks — your feedback was sent.")
-            } else if (requestId === root.bugReportRequestId) {
-                root.bugReportRequestId = ""
-                root.reportingState = "sent"
-                root.reportingMessage = result.queued
-                    ? qsTr("The report service is unreachable. Your report will be sent the next time OpenNOW starts.")
-                    : result.reportId
-                    ? qsTr("Thanks — this bug has been sent to the developer. Reference %1").arg(result.reportId)
-                    : qsTr("Thanks — this bug has been sent to the developer.")
             } else if (requestId === root.sessionEndRequestId) {
                 root.sessionEndRequestId = ""
                 root.pendingSessionEnd = null
@@ -4809,14 +4769,6 @@ QtObject {
                 })
             } else if (requestId === root.discordRequestId) {
                 root.finishDiscordRequest(true)
-            } else if (requestId === root.feedbackRequestId) {
-                root.feedbackRequestId = ""
-                root.reportingState = "error"
-                root.reportingMessage = message
-            } else if (requestId === root.bugReportRequestId) {
-                root.bugReportRequestId = ""
-                root.reportingState = "error"
-                root.reportingMessage = message
             } else if (requestId === root.activeSessionRequestId) {
                 root.activeSessionRequestId = ""
             } else if (requestId === root.remoteSessionsRequestId) {
@@ -4905,8 +4857,6 @@ QtObject {
                 root.acceptArtworkResult(payload)
             else if (name === "updater.changed")
                 root.acceptUpdaterState(payload)
-            else if (name === "bug_report.changed")
-                root.bugReports.acceptEvent(payload)
             else if (name === "updater.highlights.show") {
                 root.releaseHighlights = payload
                 root.releaseHighlightsPending = !root.updaterSessionSafe

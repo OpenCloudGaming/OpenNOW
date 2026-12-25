@@ -301,14 +301,6 @@ FocusScope {
             else focusRestoreTimer.restart()
         }
     }
-    DesktopBugReportToast {
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: DesktopTokens.px(24)
-        active: root.shellVisible
-        z: 125
-        onSettingsRequested: AppController.navigate("settings-account")
-    }
 
     Rectangle {
         anchors.top: parent.top

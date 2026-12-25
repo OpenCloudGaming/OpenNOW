@@ -308,7 +308,6 @@ qt_add_qml_module(opennow-qt
         qml/desktop/onboarding/DesktopOnboardingBoost.qml
         qml/desktop/onboarding/DesktopOnboardingNetwork.qml
         qml/desktop/reporting/DesktopBugReportNotice.qml
-        qml/desktop/reporting/DesktopBugReportToast.qml
         qml/desktop/settings/controls/DesktopSettingsAdvanced.qml
         qml/desktop/settings/controls/DesktopSettingsButton.qml
         qml/desktop/settings/controls/DesktopSettingsHevcHelp.qml
@@ -381,7 +380,6 @@ qt_add_qml_module(opennow-qt
         qml/overlays/SessionConflictOverlay.qml
         qml/overlays/SessionReportOverlay.qml
         qml/screens/DiagnosticsScreen.qml
-        qml/screens/FeedbackScreen.qml
         qml/screens/GameAccountsScreen.qml
         qml/screens/GameDetailScreen.qml
         qml/screens/HomeScreen.qml

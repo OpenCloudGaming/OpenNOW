@@ -93,7 +93,7 @@ FocusScope {
             width: parent.width
             visible: ShellStore.bugReports.enabled
             wrapMode: Text.WordWrap
-            text: qsTr("Experimental: usage & bug reports are on. Usage statistics and problem reports go to the developer with your GeForce NOW username and redacted logs. Turn this off in Settings → Account.")
+            text: qsTr("Experimental: usage statistics are on. They go to the developer with your account ID. Turn this off in Settings → Account.")
             color: Theme.accentColor("amber")
             font.family: Theme.bodyFont
             font.pixelSize: 16

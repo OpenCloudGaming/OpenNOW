@@ -117,7 +117,8 @@ stream without creating another application window or presenter process.
 - [x] Implement signed update discovery, channels, highlights, automatic checks, trusted external URLs, Ed25519 verification, atomic install and rollback. Production signing credentials and release assets remain a Phase 8 release gate.
 - [x] Screenshots, media listing, generated recording thumbnails and reveal-in-folder.
 - [x] Record the negotiated H.264, H.265 or AV1 source stream and Opus audio into an atomic Matroska file without re-encoding; malformed configuration, discontinuity and bounded-queue overflow fail closed.
-- [x] Discord presence, telemetry consent, feedback and bug reports.
+- [x] Discord presence and telemetry consent. Feedback and bug reports were ported, then removed
+  when the reports service was retired.
 
 ### 6. Native streaming
 

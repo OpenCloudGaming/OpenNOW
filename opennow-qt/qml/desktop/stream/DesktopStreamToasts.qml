@@ -26,9 +26,6 @@ Column {
     property var hdrDowngrade: ShellStore.streamHdrNotice
     property bool hdrNotice: false
     property real hdrLifetime: 0
-    readonly property var bugReport: ShellStore.bugReports.latest
-    property bool bugReportNotice: false
-    property real bugReportLifetime: 0
     property bool antiAfkNotice: false
     property real antiAfkLifetime: 0
     width: Math.min(384, parent ? Math.max(0, parent.width - 48) : 384)
@@ -39,7 +36,6 @@ Column {
         decoderNotice ? decoderToast : null,
         colorNotice ? colorToast : null,
         hdrNotice ? hdrToast : null,
-        bugReportNotice && bugReport !== null ? bugReportToast : null,
         connectionNotificationsEnabled && controllerNotice !== null ? controllerToast : null,
         connectionNotificationsEnabled && lossNotice ? lossToast : null
     ].filter(notice => notice !== null)
@@ -66,8 +62,6 @@ Column {
         colorNotice = false
         hdrAnimation.stop()
         hdrNotice = false
-        bugReportAnimation.stop()
-        bugReportNotice = false
         antiAfkAnimation.stop()
         antiAfkNotice = false
         controllerNotice = null
@@ -181,14 +175,6 @@ Column {
     onColorFormatChanged: observeColorFormat()
     onHdrDowngradeChanged: observeHdrDowngrade()
     Connections {
-        target: ShellStore.bugReports
-        function onGenerationChanged() {
-            if (!root.active || !root.bugReport || root.bugReport.state !== "sent") return
-            root.bugReportNotice = true
-            bugReportAnimation.restart()
-        }
-    }
-    Connections {
         target: ShellStore
         function onAntiAfkEnabledChanged() {
             if (!root.active || !ShellStore.activeSession) return
@@ -207,7 +193,7 @@ Column {
     }
     function syncLifetimeRunning() {
         for (const [notice, animation] of [[controllerToast, controllerAnimation], [lossToast, lossAnimation],
-                [decoderToast, decoderAnimation], [bugReportToast, bugReportAnimation],
+                [decoderToast, decoderAnimation],
                 [antiAfkToast, antiAfkAnimation], [hdrToast, hdrAnimation], [colorToast, colorAnimation]]) {
             if (notice.visible) {
                 if (animation.paused) animation.resume()
@@ -254,13 +240,6 @@ Column {
         target: root; property: "decoderLifetime"
         from: 1; to: 0; duration: 8000
         onFinished: root.decoderNotice = false
-        onRunningChanged: root.syncLifetimeRunning()
-    }
-    NumberAnimation {
-        id: bugReportAnimation
-        target: root; property: "bugReportLifetime"
-        from: 1; to: 0; duration: 5000
-        onFinished: root.bugReportNotice = false
         onRunningChanged: root.syncLifetimeRunning()
     }
     NumberAnimation {
@@ -348,20 +327,6 @@ Column {
         subtitle: qsTr("%1 doesn't support HDR. Your HDR setting stays on.")
             .arg(root.hdrDowngrade && root.hdrDowngrade.title ? root.hdrDowngrade.title : qsTr("This game"))
         lifetimeFraction: root.hdrLifetime
-    }
-
-    DesktopStreamToast {
-        id: bugReportToast
-        objectName: "streamBugReportToast"
-        width: root.width
-        visible: root.active && root.displayedStack.indexOf(bugReportToast) >= 0
-        onVisibleChanged: root.syncLifetimeRunning()
-        formatNotice: true
-        title: !root.bugReport ? "" : root.bugReport.kind === "frame_drops"
-            ? qsTr("Frame drops reported to the developer")
-            : qsTr("Problem reported to the developer")
-        subtitle: qsTr("A report with logs was sent so it can be fixed.")
-        lifetimeFraction: root.bugReportLifetime
     }
 
     DesktopStreamToast {

@@ -20,8 +20,6 @@ QtObject {
     readonly property int frameDropThreshold: 300
     readonly property int frameDropWindowMs: 60000
 
-    property var latest: null
-    property int generation: 0
     property var frameDropSamples: []
     property bool frameDropsReported: false
     property var streamStats: ({})
@@ -106,36 +104,13 @@ QtObject {
         frameDropsReported = true
         track("frame_drops_detected", {dropped: dropped, window_s: frameDropWindowMs / 1000,
             game_id: gameId, decoder_backend: decoderBackend})
-        report("frame_drops", "sustained_frame_drops",
-            dropped + " video frames dropped within a minute",
-            {droppedFrames: dropped, windowSeconds: frameDropWindowMs / 1000})
     }
 
     function normalizedCode(code, fallback) {
         return String(code || fallback).toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 64) || fallback
     }
 
-    function reportStreamError(code, message, stage) {
-        const normalized = normalizedCode(code, "native_stream_error")
-        track("session_error", {stage: stage || "stream", code: normalized, game_id: gameId})
-        report("stream_error", normalized, String(message || ""), {})
-    }
-
-    function report(kind, code, message, metrics) {
-        if (!ready || !signedIn || !enabled)
-            return
-        coreClient.request("bug_report.incident", {kind: kind, code: code,
-            message: String(message).slice(0, 2000), metrics: metrics}, 15000)
-    }
-
-    function acceptEvent(payload) {
-        if (!payload || ["sending", "sent", "failed"].indexOf(String(payload.state)) < 0)
-            return
-        latest = payload
-        generation += 1
-    }
-
-    function dismiss() {
-        latest = null
+    function observeStreamError(code, stage) {
+        track("session_error", {stage: stage, code: normalizedCode(code, "native_stream_error"), game_id: gameId})
     }
 }

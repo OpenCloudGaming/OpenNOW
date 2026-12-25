@@ -37,7 +37,7 @@ Column {
         DesktopSettingsRow { objectName: "accountActivitySharing"; width: parent.width; paperStyle: true; glyph: "person"; title: qsTr("Show what I am playing"); description: qsTr("Discord activity sharing")
             DesktopSettingsToggle { checked: page.settingsScreen.boolSetting("discordRichPresence",false); onValueChangedByUser: value => page.settingsScreen.setSetting("discordRichPresence",value) }
         }
-        DesktopSettingsRow { objectName: "accountAutomaticBugReports"; width: parent.width; paperStyle: true; glyph: "info"; title: qsTr("Usage & bug reports · Experimental"); description: qsTr("Send usage statistics and error reports with logs to the developer, identified by your GeForce NOW username or e-mail"); showDivider: false
+        DesktopSettingsRow { objectName: "accountAutomaticBugReports"; width: parent.width; paperStyle: true; glyph: "info"; title: qsTr("Usage statistics · Experimental"); description: qsTr("Send usage statistics to the developer, such as app starts, game sessions, and stream quality, identified by your account ID"); showDivider: false
             DesktopSettingsToggle { checked: ShellStore.bugReports.enabled; onValueChangedByUser: value => ShellStore.bugReports.setEnabled(value, "settings") }
         }
     }

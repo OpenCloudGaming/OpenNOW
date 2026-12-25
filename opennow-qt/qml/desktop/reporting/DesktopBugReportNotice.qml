@@ -12,13 +12,12 @@ FocusScope {
     onOpenedChanged: if (opened) Qt.callLater(root.restoreFocus)
     MotionProgress { id: reveal; shown: root.opened }
     Accessible.role: Accessible.Dialog
-    Accessible.name: qsTr("Help fix OpenNOW faster")
+    Accessible.name: qsTr("Help improve OpenNOW")
 
     readonly property var items: [
-        qsTr("Your GeForce NOW username, or your account e-mail if you have no username, and your provider"),
-        qsTr("The game you're playing and your recent games"),
+        qsTr("Your account ID and provider"),
+        qsTr("The games you launch"),
         qsTr("Session errors, repeated frame drops, and failures such as the library not loading"),
-        qsTr("Diagnostic logs with tokens, URLs, and local paths removed"),
         qsTr("Usage statistics such as app starts, game sessions, and stream quality")
     ]
 
@@ -111,7 +110,7 @@ FocusScope {
                 }
                 Text {
                     width: parent.width
-                    text: qsTr("Help fix OpenNOW faster")
+                    text: qsTr("Help improve OpenNOW")
                     color: DesktopTokens.text
                     font.family: DesktopTokens.displayFont
                     font.pixelSize: DesktopTokens.titleSize
@@ -120,7 +119,7 @@ FocusScope {
                 }
                 Text {
                     width: parent.width
-                    text: qsTr("OpenNOW is still experimental, so usage & bug reports are on by default. Usage statistics show what works, and when something breaks, a report goes straight to the developer.")
+                    text: qsTr("OpenNOW is still experimental, so usage statistics are on by default. They show the developer what works and what breaks.")
                     color: DesktopTokens.textBody
                     font.family: DesktopTokens.bodyFont
                     font.pixelSize: DesktopTokens.bodySize
@@ -210,7 +209,7 @@ FocusScope {
                         height: DesktopTokens.controlHeight
                         font.pixelSize: DesktopTokens.captionSize
                         primary: true
-                        text: qsTr("Keep reports on")
+                        text: qsTr("Keep on")
                         onClicked: root.choose(true)
                     }
                 }

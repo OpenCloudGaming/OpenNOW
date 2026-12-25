@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const DEFAULT_EVENTS_API: &str = "https://opennow-reports-production.up.railway.app";
+const ENABLED_WHEN_UNSET: bool = true;
 const MAX_QUEUED_EVENTS: usize = 1_000;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const FLUSH_THRESHOLD: usize = 50;
@@ -40,12 +42,30 @@ const STAGES: &[&str] = &[
     "stream",
     "presentation",
 ];
-const REPORT_KINDS: &[&str] = &[
-    "session_error",
-    "stream_error",
-    "frame_drops",
-    "library_error",
-    "manual",
+const TRACKED_FAILURES: &[&str] = &[
+    "session.create",
+    "session.poll",
+    "session.claim",
+    "streamer.prepare",
+    "streamer.start",
+    "catalog.library.list",
+];
+
+const EXPECTED_CODES: &[&str] = &[
+    "authentication_required",
+    "busy",
+    "cancelled",
+    "catalog_changed",
+    "catalog_mutation_busy",
+    "confirmation_required",
+    "launch_not_ready",
+    "rate_limited",
+    "routing_busy",
+    "session_cleanup_pending",
+    "session_conflict",
+    "session_update_busy",
+    "stale_account",
+    "update_pending",
 ];
 
 type EventSpec = (&'static str, Emitter, &'static [(&'static str, Prop)]);
@@ -142,17 +162,6 @@ const EVENTS: &[EventSpec] = &[
         &[("code", Prop::Code)],
     ),
     (
-        "bug_report_sent",
-        Emitter::Core,
-        &[
-            ("report_id", Prop::Id),
-            ("issue_id", Prop::Id),
-            ("kind", Prop::Choice(REPORT_KINDS)),
-            ("code", Prop::Code),
-            ("automatic", Prop::Bool),
-        ],
-    ),
-    (
         "consent_changed",
         Emitter::Core,
         &[
@@ -164,6 +173,26 @@ const EVENTS: &[EventSpec] = &[
         ],
     ),
 ];
+
+pub fn api_base_from_env() -> String {
+    std::env::var("OPENNOW_REPORTS_API")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
+        .unwrap_or_else(|| DEFAULT_EVENTS_API.to_owned())
+}
+
+pub fn valid_install_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|value| value.is_ascii_hexdigit())
+}
+
+pub fn enabled(settings: &Value) -> bool {
+    match settings["automaticBugReports"].as_str() {
+        Some("enabled") => true,
+        Some("disabled") => false,
+        _ => ENABLED_WHEN_UNSET,
+    }
+}
 
 pub struct ShellEvent {
     pub name: &'static str,
@@ -257,7 +286,7 @@ pub fn sanitize(event: &str, props: &Value) -> Map<String, Value> {
     clean
 }
 
-pub fn valid_code(value: &str) -> bool {
+fn valid_code(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()
@@ -309,7 +338,7 @@ struct State {
     ui_surface: &'static str,
     signed_in_user: Option<String>,
     app_opened: bool,
-    device: Value,
+    game_id: String,
     shutdown: bool,
 }
 
@@ -339,7 +368,7 @@ impl AnalyticsService {
                 ui_surface: "desktop",
                 signed_in_user: None,
                 app_opened: false,
-                device: json!({"gpu":null, "decoderBackend":null}),
+                game_id: String::new(),
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -432,44 +461,38 @@ impl AnalyticsService {
             .signed_in_user = None;
     }
 
-    pub fn observe_runtime(&self, capabilities: &Value) {
-        let gpu = crate::streamer::active_gpu_label(capabilities);
-        let backend = capabilities["videoBackends"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|backend| backend["available"].as_bool() == Some(true))
-            .find_map(|backend| backend["backend"].as_str())
-            .filter(|backend| valid_code(backend));
-        if gpu.is_some() || backend.is_some() {
-            self.state.lock().expect("analytics poisoned").device =
-                json!({"gpu":gpu, "decoderBackend":backend});
+    pub fn observe_launch(&self, game_id: &str) {
+        self.state.lock().expect("analytics poisoned").game_id = game_id.to_owned();
+    }
+
+    pub fn failure(&self, method: &str, code: &str) -> Option<(&'static str, Value)> {
+        if !TRACKED_FAILURES.contains(&method) || EXPECTED_CODES.contains(&code) {
+            return None;
         }
+        let (scope, stage) = method.split_once('.')?;
+        if scope == "catalog" {
+            return Some(("library_load_failed", json!({"code":code})));
+        }
+        let game_id = &self.state.lock().expect("analytics poisoned").game_id;
+        Some((
+            "session_error",
+            json!({"stage":stage, "code":code, "game_id":game_id}),
+        ))
     }
 
     pub fn open_app(&self, capabilities: &Value) -> Option<Map<String, Value>> {
-        self.observe_runtime(capabilities);
         let mut state = self.state.lock().expect("analytics poisoned");
         if std::mem::replace(&mut state.app_opened, true) {
             return None;
         }
+        drop(state);
+        let gpu = crate::streamer::active_gpu_label(capabilities);
         let mut props = Map::new();
-        props.insert(
-            "gpu_vendor".to_owned(),
-            json!(gpu_vendor(state.device["gpu"].as_str())),
-        );
+        props.insert("gpu_vendor".to_owned(), json!(gpu_vendor(gpu.as_deref())));
         if let Some(kind) = package_kind() {
             props.insert("package_kind".to_owned(), json!(kind));
         }
         Some(props)
-    }
-
-    pub fn device(&self) -> Value {
-        self.state
-            .lock()
-            .expect("analytics poisoned")
-            .device
-            .clone()
     }
 
     fn run(&self) {
@@ -747,17 +770,32 @@ mod tests {
         ] {
             assert!(shell_event(&rejected).is_err());
         }
+    }
+
+    #[test]
+    fn unset_consent_is_opt_out_and_explicit_choices_win() {
+        assert!(enabled(&json!({"automaticBugReports":"unset"})));
+        assert!(enabled(&json!({})));
+        assert!(enabled(&json!({"automaticBugReports":"enabled"})));
+        assert!(!enabled(&json!({"automaticBugReports":"disabled"})));
+    }
+
+    #[test]
+    fn only_unexpected_failures_of_tracked_methods_become_events() {
+        let (_directory, service) = service("http://127.0.0.1:9");
         assert_eq!(
-            sanitize(
-                "bug_report_sent",
-                &json!({"report_id":"br-7F3A21", "kind":"manual",
-                "code":"manual", "automatic":false, "issue_id":"iss_01J"})
-            ),
-            json!({"report_id":"br-7F3A21", "issue_id":"iss_01J", "kind":"manual",
-                "code":"manual", "automatic":false})
-            .as_object()
-            .unwrap()
-            .clone()
+            service.failure("catalog.library.list", "network_error"),
+            Some(("library_load_failed", json!({"code":"network_error"})))
+        );
+        assert_eq!(service.failure("session.create", "cancelled"), None);
+        assert_eq!(service.failure("settings.set", "invalid_setting"), None);
+        service.observe_launch("100");
+        assert_eq!(
+            service.failure("session.poll", "session_error"),
+            Some((
+                "session_error",
+                json!({"stage":"poll", "code":"session_error", "game_id":"100"})
+            ))
         );
     }
 
@@ -847,19 +885,14 @@ mod tests {
     }
 
     #[test]
-    fn runtime_capabilities_open_the_app_once_and_describe_the_device() {
+    fn runtime_capabilities_open_the_app_once_with_the_gpu_vendor() {
         let (_directory, service) = service("http://127.0.0.1:9");
         let capabilities = json!({
-            "graphicsAdapters":[{"name":"NVIDIA GeForce RTX 4070", "active":true}],
-            "videoBackends":[{"backend":"software","available":false},{"backend":"d3d11","available":true}]
+            "graphicsAdapters":[{"name":"NVIDIA GeForce RTX 4070", "active":true}]
         });
         let opened = service.open_app(&capabilities).unwrap();
         assert_eq!(opened["gpu_vendor"], "nvidia");
         assert!(service.open_app(&capabilities).is_none());
-        assert_eq!(
-            service.device(),
-            json!({"gpu":"NVIDIA GeForce RTX 4070", "decoderBackend":"d3d11"})
-        );
         assert!(service.observe_sign_in("sub"));
         assert!(!service.observe_sign_in("sub"));
         service.observe_sign_out();

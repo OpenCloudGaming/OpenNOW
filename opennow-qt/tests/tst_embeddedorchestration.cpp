@@ -25,7 +25,7 @@ bool prepareLaunchGuards(QJSEngine &engine)
         var nativeEndedSessionId='';
         var pendingSessionEnd=null, sessionEndRequestId='';
         var queueSelector={opened:false,begin:function(title){return false}};
-        var bugReports={observeTelemetry:function(){},observeFrameDrops:function(){},reportStreamError:function(){}};
+        var bugReports={observeTelemetry:function(){},observeFrameDrops:function(){},observeStreamError:function(){}};
         var launchRequestedAtMs=0;
         var overlayRequestGeneration=0, screenshotRequestGeneration=0;
         var recordingToggleRequestGeneration=0, shortcutActionGeneration=0;
@@ -112,7 +112,7 @@ bool prepareAuthentication(QJSEngine &engine)
             goBack:function() {}};
         var settingsOwner = {settingWrites:{},acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
         var onboardingOwner = {acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
-        var bugReports = {observeTelemetry:function() {},observeFrameDrops:function() {},reportStreamError:function() {}};
+        var bugReports = {observeTelemetry:function() {},observeFrameDrops:function() {},observeStreamError:function() {}};
         var launchRequestedAtMs = 0;
         function reportSessionStart() {}
         function reportSessionEnd() {}
@@ -256,7 +256,7 @@ private slots:
             var streamControlMessage='', accessibilityMessage='', streamerStopExpected=false;
             var desiredStreamInputPaused=false, streamInputStateKnown=true;
             var updates=0, reports=0, telemetry=0, announced=[];
-            var bugReports={reportStreamError:function(){reports++;},observeTelemetry:function(){telemetry++;}};
+            var bugReports={observeStreamError:function(){reports++;},observeTelemetry:function(){telemetry++;}};
             function updateStreamerFields(fields) {updates++;}
             function textInputErrorAnnounced(message) {announced.push(message);}
             function qsTr(text) {return text;}
@@ -331,14 +331,14 @@ private slots:
             function qsTr(text) {return text;}
         )JS")).isError());
         const auto reporting = source(QStringLiteral("qml/state/reporting/BugReportState.qml"));
-        for (const auto &name : {"normalizedCode", "reportStreamError", "track", "report"}) {
+        for (const auto &name : {"normalizedCode", "observeStreamError", "track"}) {
             const auto match = QRegularExpression(QStringLiteral(
                 "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(QString::fromLatin1(name)),
                 QRegularExpression::DotMatchesEverythingOption).match(reporting);
             QVERIFY2(match.hasMatch(), name);
             QVERIFY(!engine.evaluate(match.captured()).isError());
         }
-        QVERIFY(!engine.evaluate(QStringLiteral("var bugReports={reportStreamError:reportStreamError};")).isError());
+        QVERIFY(!engine.evaluate(QStringLiteral("var bugReports={observeStreamError:observeStreamError};")).isError());
         QVERIFY(loadShellFunction(engine, QStringLiteral("isRemoteSessionTermination")));
         QVERIFY(loadShellFunction(engine, QStringLiteral("acceptNativeEvent")));
         const auto delivered = engine.evaluate(QStringLiteral(R"JS(
@@ -349,13 +349,11 @@ private slots:
         )JS").arg(termination));
         QVERIFY2(!delivered.isError(), qPrintable(delivered.toString()));
         QVERIFY(delivered.toBool());
-        QCOMPARE(engine.evaluate(QStringLiteral("calls.length")).toInt(), expectedReport ? 2 : 0);
+        QCOMPARE(engine.evaluate(QStringLiteral("calls.length")).toInt(), expectedReport ? 1 : 0);
         if (expectedReport) {
             QVERIFY(engine.evaluate(QStringLiteral(R"JS(
                 calls[0].method === 'analytics.track' && calls[0].params.event === 'session_error'
-                    && calls[0].params.props.stage === 'stream' && calls[0].params.props.code === 'native_failure'
-                    && calls[1].method === 'bug_report.incident' && calls[1].params.kind === 'stream_error'
-                    && calls[1].params.code === 'native_failure' && calls[1].params.message === 'Original native message';
+                    && calls[0].params.props.stage === 'stream' && calls[0].params.props.code === 'native_failure';
             )JS")).toBool());
         }
     }

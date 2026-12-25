@@ -708,7 +708,6 @@ QtObject {
         const timeout = {type:"error", code:"nvst-recovery-exhausted",
             message:"NVST recovery failed after one attempt: Timeout",
             termination:{source:"nvst-transport",code:"nvst-recovery-exhausted",resumable:null}}
-        const incidents = since => client.calls.slice(since).filter(call => call.method === "bug_report.incident")
         const tracked = (since, event) => client.calls.slice(since)
             .filter(call => call.method === "analytics.track" && call.params.event === event)
         const ended = since => tracked(since, "session_ended").map(call => call.params.props)
@@ -753,16 +752,15 @@ QtObject {
             const sessionId = "report-terminated-" + termination.source
             const since = begin(sessionId)
             fail()
-            const reported = incidents(since)
-            check(reported.length === 1 && reported[0].params.code === "nvst_recovery_exhausted"
-                && tracked(since, "session_error").length === 1,
-                termination.source + " the native failure remains an observable incident")
+            const failures = tracked(since, "session_error")
+            check(failures.length === 1 && failures[0].params.props.code === "nvst_recovery_exhausted",
+                termination.source + " the native failure remains observable")
             client.responseReceived(discover(), {scope:owner,session:null,
                 termination:Object.assign({sessionId:sessionId}, termination)})
             terminate(sessionId)
             const summary = ended(since)
             check(!ShellStore.activeSession && summary.length === 1 && summary[0].outcome === "remote_ended"
-                && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
+                && summary[0].error_code === "nvst_recovery_exhausted",
                 termination.source + " confirmed termination is remote_ended and keeps the initiating code, got "
                 + JSON.stringify(summary))
         }
@@ -770,13 +768,13 @@ QtObject {
         let since = begin("report-unreported")
         consent("disabled")
         fail()
-        check(incidents(since).length === 0, "an opted-out failure produces no incident")
+        check(tracked(since, "session_error").length === 0, "an opted-out failure produces no event")
         consent("enabled")
         terminate("report-unreported")
         let summary = ended(since)
         check(summary.length === 1 && summary[0].outcome === "remote_ended"
             && summary[0].error_code === "nvst_recovery_exhausted",
-            "confirmed termination is classified without a reported incident")
+            "confirmed termination is classified without a counted failure")
 
         since = begin("report-exhausted")
         fail()
@@ -787,7 +785,7 @@ QtObject {
         terminate("report-exhausted")
         summary = ended(since)
         check(summary.length === 1 && summary[0].outcome === "remote_ended"
-            && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
+            && summary[0].error_code === "nvst_recovery_exhausted",
             "a stale exhausted streamer error cannot overwrite the authoritative ending")
 
         since = begin("report-recovered")
@@ -802,22 +800,21 @@ QtObject {
         ShellStore.acceptNativeEvent({type:"status", event:"first-frame", status:"streaming", backend:"fixture"})
         terminate("report-recovered")
         summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined
-            && incidents(since).length === 1,
-            "a remote end after recovered media keeps the recovered incident but no stale error code")
+        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined,
+            "a remote end after recovered media carries no stale error code")
 
         since = begin("report-clean")
         terminate("report-clean")
         summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined
-            && incidents(since).length === 0, "a healthy confirmed termination carries no failure")
+        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined,
+            "a healthy confirmed termination carries no failure")
 
         since = begin("report-unconfirmed")
         fail()
         client.eventReceived("session.changed", {scope:owner,session:null})
         summary = ended(since)
         check(summary.length === 1 && summary[0].outcome === "error"
-            && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
+            && summary[0].error_code === "nvst_recovery_exhausted",
             "an unconfirmed session end remains an error")
 
         since = begin("report-stopped")
@@ -825,7 +822,7 @@ QtObject {
         ShellStore.stopStreamingSession()
         client.responseReceived(ShellStore.streamStopRequestId, {session:null})
         summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "error" && incidents(since).length === 1,
+        check(summary.length === 1 && summary[0].outcome === "error",
             "stopping a failed stream remains an error and ends once")
 
         ShellStore.streamerRestartTimer.stop()

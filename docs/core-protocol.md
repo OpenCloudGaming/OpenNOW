@@ -604,7 +604,7 @@ and artwork only near the viewport, using the section's local category ID
 - `updater.highlights.get`, `updater.highlights.ack`
 - `social.capabilities.get`
 - `discord.activity.sync`, `discord.activity.clear`
-- `feedback.submit`, `bug_report.submit`, `bug_report.incident`, `analytics.track`
+- `analytics.track`
 
 ### Session ad report snapshot identity
 
@@ -623,90 +623,33 @@ revert or recreate B. A poll that already selected B also fences delayed or
 retried A reports. Ordinary session snapshots without this marker retain their
 existing scope and termination semantics.
 
-### Usage & bug reports (`automaticBugReports.v2`)
+### Retired reporting data
 
-`automaticBugReports.v2` replaces `automaticBugReports.v1` and removes
-`telemetry.sync` and the `optInTelemetry` capability. The core owns every
-network call: reports go to `POST {base}/v1/reports` and usage events to
-`POST {base}/v1/events`, where `base` is `https://opennow-reports-production.up.railway.app` unless the
+Bug reports and feedback were removed: the core no longer accepts
+`bug_report.submit`, `bug_report.incident`, or `feedback.submit`, no longer emits
+`bug_report.changed`, and no longer advertises `feedback` or `bugReports`. Earlier
+versions queued unsent reports, with account details and a compressed log, in
+`<data_dir>/reports/pending/`. The core deletes that directory at every start. A
+failed deletion is recorded in the diagnostics log and retried at the next start.
+
+### Usage events (`automaticBugReports.v2`)
+
+The core sends usage events to `POST {base}/v1/events`, where `base` is
+`https://opennow-reports-production.up.railway.app` unless the
 `OPENNOW_REPORTS_API` environment variable names another `http(s)` origin when
 the core starts.
 
 One setting, `automaticBugReports` (`unset`, `enabled`, `disabled`), labelled
-"Usage & bug reports", gates automatic reports and usage events. `unset` means
-the notice has not been answered and is treated as enabled while OpenNOW is
-experimental. Loading settings migrates the legacy `errorReportingConsent`:
-`denied` together with `unset` becomes `disabled`; the legacy key is otherwise
-inert. `settings.set` for `automaticBugReports` accepts an optional `source`
-(`signin_notice`, `first_run_sheet`, or `settings`, default `settings`). Every
-`enabled` or `disabled` write queues one anonymous `consent_changed` event
-(`account` is `null`) even when the new value is `disabled`. A `disabled` write
-first deletes the queued events, the event spool, and pending reports; the core
-does the same at startup when the setting is already `disabled`.
-
-#### Reports
-
-Every report is multipart form data with a `report` part (JSON, at most 64 KB)
-and an optional `log` file part (`application/gzip`, at most 5 MB compressed)
-holding the redacted diagnostics export:
-
-```json
-{"schemaVersion":1, "automatic":true, "installId":"32 hex",
- "account":{"userId":"…", "providerIdpId":"…", "providerCode":"NVIDIA",
-   "providerName":"NVIDIA", "alliancePartner":false, "reporter":"Zortos",
-   "reporterBasis":"username", "membershipTier":"ULTIMATE"},
- "trigger":{"kind":"frame_drops", "code":"sustained_frame_drops", "message":"…",
-   "metrics":{"droppedFrames":412, "windowSeconds":60}},
- "activity":{"currentGame":{"title":"Cyberpunk 2077", "appId":"100"},
-   "recentGames":[{"title":"…", "appId":"…"}]},
- "app":{"version":"1.0.3", "os":"windows", "arch":"x86_64", "gpu":"NVIDIA RTX 4070",
-   "decoderBackend":"d3d11", "channel":"stable"}}
-```
-
-Automatic reports carry `trigger`; manual reports set `automatic:false` and carry
-`manual:{title, description}` instead. `account` is `null` when no account is
-signed in. `reporterBasis` is `username`, `email`, or `none`. `gpu` and
-`decoderBackend` come from the latest runtime capabilities the shell sent and may
-be `null`.
-
-The core triggers an automatic report when `session.create`, `session.poll`,
-`session.claim`, `streamer.prepare`, `streamer.start`, or `catalog.library.list`
-fails with a code that is not a user action or account state (for example
-`cancelled`, `stale_account`, or `session_conflict` are ignored).
-`session.create` also records the launched title in the diagnostics log and the
-recent-games list attached to every report.
-
-The Qt shell reports in-process media problems with `bug_report.incident`:
-`kind` is `stream_error` or `frame_drops`, `code` is a lowercase identifier,
-`message` is redacted and bounded, and `metrics` copies only the numeric fields
-`droppedFrames`, `windowSeconds`, `framesPerSecond`, `packetLossPercent`,
-`pingMs`, and `decodeTimeMs`. The result is `{accepted:true}` or
-`{accepted:false, reason}` (`disabled`, `signed_out`, `already_reported`).
-Each kind and code pair is reported once per core run, at most five reports per
-run, at least 30 seconds apart. Only a signed-in account triggers automatic
-reports.
-
-Accepted automatic reports upload in the background and publish
-`bug_report.changed` events with `state` `sending`, then `sent` (with
-`reportId` and `issueStatus`, for example `investigating`) or `failed` (with
-`message` and `queued`), plus `kind`, `code`, and the current `game` title.
-
-`bug_report.submit` takes `{title (8–120 characters), description (40–12,000),
-includeDiagnostics}` and returns `{submitted:true, reportId, issueStatus}`.
-`feedback.submit` takes `{category: bug|idea|other, message (8–4,000),
-includeSystemInfo}` and sends a manual report titled `Feedback: <category>`
-without an account; without `includeSystemInfo` it omits the game activity, GPU,
-and decoder backend. Both return `{submitted:false, queued:true}` when the upload
-was queued for retry.
-
-A network failure, or an error response whose `error.retryable` is true (or a
-408, 429, or 5xx without that field), writes the report and its compressed log
-to `<data_dir>/reports/pending/`. The core keeps at most five pending reports, no
-older than seven days, and retries them oldest first after the first sign-in of
-the next run, stopping at the first retryable failure. A non-retryable error
-drops the report.
-
-#### Usage events
+"Usage statistics", gates usage events. It keeps its earlier name so saved choices
+still apply. `unset` means the notice has not been answered and is treated as
+enabled while OpenNOW is experimental. Loading settings migrates the legacy
+`errorReportingConsent`: `denied` together with `unset` becomes `disabled`; the
+legacy key is otherwise inert. `settings.set` for `automaticBugReports` accepts an
+optional `source` (`signin_notice`, `first_run_sheet`, or `settings`, default
+`settings`). Every `enabled` or `disabled` write queues one anonymous
+`consent_changed` event (`account` is `null`) even when the new value is
+`disabled`. A `disabled` write first deletes the queued events and the event spool;
+the core does the same at startup when the setting is already `disabled`.
 
 `analytics.track` takes `{event, props, uiSurface?}`. `uiSurface` is `desktop`
 or `console`; the core remembers it for events it emits itself. The shell may
@@ -732,10 +675,11 @@ once per run with `gpu_vendor` and `package_kind` derived from those
 capabilities and the installation. The core also emits `signed_in`
 (`auth.device.complete` with `restored:false`; a restored or switched account
 with `restored:true`), `game_launch_requested` (`session.create`, from its
-`appId`, `title`, `store`, and `zone`), `session_error` and `library_load_failed`
-for the failures that trigger automatic reports, `bug_report_sent` after a
-report is accepted, and `consent_changed`. Each event gets `app_version`, `os`,
-`arch`, `ui_surface`, and `channel`.
+`appId`, `title`, `store`, and `zone`), `consent_changed`, and one event when
+`session.create`, `session.poll`, `session.claim`, `streamer.prepare`,
+`streamer.start` (`session_error`), or `catalog.library.list`
+(`library_load_failed`) fails with a code that is not a user action or account
+state. Each event gets `app_version`, `os`, `arch`, `ui_surface`, and `channel`.
 
 The result is `{accepted:true}` or `{accepted:false, reason}`. Events are
 queued in memory (at most 1,000; overflow drops the oldest and is logged in
