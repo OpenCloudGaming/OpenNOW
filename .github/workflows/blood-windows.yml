@@ -84,6 +84,19 @@ jobs:
           blood lint platform_windows
           blood test platform_windows --show-output
 
+      - name: Compare the capability probe with Rust
+        if: ${{ !cancelled() }}
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          cargo run --quiet --manifest-path native/opennow-streamer/Cargo.toml -p opennow-streamer-platform-windows --example probe | Out-File -Encoding utf8 rust-probe.txt
+          Push-Location native/blood
+          cmd /c "blood test platform_windows -k `"the capability probe explains`" --show-output > ..\..\blood-probe.txt 2>&1"
+          Pop-Location
+          python native/blood/platform_windows/tools/compare_probe.py rust-probe.txt blood-probe.txt
+
       - name: Check and test the platform package
         if: ${{ !cancelled() }}
         working-directory: native/blood
