@@ -1,2 +1,139 @@
-/// Port of the standalone opennow-streamer program.
+/// The `opennow-streamer` program: JSON commands on standard input, answers and events on standard output.
+/// The core runs it to learn what this machine decodes.
 namespace streamer
+
+pub bundle Host = { engine.Host, std.sys.Stdio }
+
+priv const READ_AT_ONCE: u64 = 65_536
+
+pub fn main() -> u8 { provide { std.sys.Host, std.Unsafe } { provide { engine.Host, Commands } { run() } } }
+
+/// The way into [[serve]]. Only an exported function can give another thread the environment.
+priv shareable extern service Commands {
+    fn serve(runtime: u64) -> i32 = "opennow_streamer_serve";
+}
+
+priv fn run() -> u8 needs { Host, Commands, std.sys.Env } {
+    // The core has no other way to see this program's log.
+    if std.sys.Env.var("OPENNOW_STREAMER_LOG_FILE") is .Some(path) { let _ = try protocol.log.set_log_file(path) }
+    let created = match move (try platform.create_runtime()) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            return 1
+        }
+    }
+    // The window system wants the main thread, so the commands get another.
+    let (host, runtime) = move created
+    let spawned = std.sys.Thread.spawn<platform.MediaRuntime, bool>(runtime.share(), std.sys.Thread.Options { name: .Some("opennow-protocol") }) { move shared =>
+        match move std.hot.try_box_new_shared<platform.MediaRuntime>(move shared) {
+            .Ok(raw) => Commands.serve(raw) == 0
+            .Err(refused) => {
+                refused.shutdown()
+                refused.release()
+                false
+            }
+        }
+    }
+    let answered = match move spawned {
+        .Ok(thread) => {
+            host.run()
+            std.sys.Thread.join(move thread)
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            std.sys.Stdio.eprintln("Error: $error")
+            arg.shutdown()
+            arg.release()
+            host.run()
+            false
+        }
+    }
+    runtime.release()
+    if answered { 0 } else { 1 }
+}
+
+/// Answers commands until they end, then ends the main thread's loop. Returns 0 if it could read and write.
+@export("opennow_streamer_serve")
+priv fn serve(raw: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host, std.sys.Env.Snapshot } {
+        let runtime = std.hot.box_into_inner<platform.MediaRuntime>(raw)
+        let result = try answer(runtime)
+        if result is .Err(e) { std.sys.Stdio.eprintln("Error: $e") }
+        runtime.shutdown()
+        runtime.release()
+        if result.is_ok() { 0 } else { 1 }
+    } }
+}
+
+priv fn write_message(message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.json.encode(message)
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+/// Answers commands until one ends the program or standard input ends.
+priv fn answer(runtime: platform.MediaRuntime) needs { Host, std.sys.Env } fails { std.sys.IoError } {
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    let sender = engine.EventSender.new(events.sink())
+    let spawned = std.sys.Thread.spawn<std.sync.Channel<std.json.Value>, ()>(move events, std.sys.Thread.Options { name: .Some("opennow-events") }) { move queue =>
+        loop {
+            let .Ok(message) = (try queue.recv()) else { break }
+            if (try write_message(message)).is_err() { break }
+        }
+        std.sync.Channel.release(move queue)
+    }
+    let e = engine.Engine.with_media_runtime(move sender, runtime.share())
+    let result = try answer_lines(mut e)
+    // The last sender goes with the engine, and that ends the other thread.
+    e.release()
+    match move spawned {
+        .Ok(thread) => std.sys.Thread.join(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            std.sync.Channel.release(move arg)
+        }
+    }
+    result?
+}
+
+priv fn answer_lines(mut e: engine.Engine) needs { Host, std.sys.Env } fails { std.sys.IoError } {
+    let pending: Vec<u8> = []
+    loop {
+        let read = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut read, READ_AT_ONCE)? == 0 { break }
+        for line in take_lines(mut pending, read.view_of()) {
+            if !answer_line(mut e, line)? { return }
+        }
+    }
+    let _ = answer_line(mut e, pending)?
+}
+
+/// The lines that `bytes` completes. What follows the last one stays in `pending`.
+fn take_lines(mut pending: Vec<u8>, bytes: [u8]) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = []
+    let start = 0u64
+    for index in 0..bytes.len() {
+        if bytes[index] != 10 { continue }
+        pending.push_bytes(bytes[start..index])
+        lines.push(std.mem.replace(mut pending, []))
+        start = index + 1
+    }
+    pending.push_bytes(bytes[start..bytes.len()])
+    lines
+}
+
+/// False when the program should end.
+priv fn answer_line(mut e: engine.Engine, line: [u8]) -> bool needs { Host, std.sys.Env } fails { std.sys.IoError } {
+    let handled = handle_line(mut e, line)
+    for reply in handled.replies { write_message(reply)? }
+    handled.running
+}
+
+fn handle_line(mut e: engine.Engine, line: [u8]) -> engine.Handled needs { engine.Host, std.sys.Env } {
+    if line.all({ byte => byte == 32 || byte >= 9 && byte <= 13 }) { return engine.Handled { replies: [], running: true } }
+    match try protocol.Command.parse(line) {
+        .Err(bad) => engine.Handled { replies: [protocol.error(.None, "invalid-command", "$bad")], running: true }
+        .Ok(command) => e.handle(command)
+    }
+}
