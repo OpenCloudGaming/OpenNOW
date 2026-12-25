@@ -1,0 +1,160 @@
+namespace platform_macos
+
+priv fn framed(bytes: [u8], framing: H264Framing) -> Result<Vec<u8>, FormatError> { try access_unit_to_avcc(bytes, framing) }
+priv fn h264_sets(sequence: [u8], picture: [u8]) -> Result<H264ParameterSets, FormatError> { try H264ParameterSets.new(sequence, picture) }
+priv fn av1(configuration: [u8], width: u32, height: u32) -> Result<Av1Format, FormatError> { try Av1Format.new(configuration, width, height, .Bt709) }
+
+test "converts mixed annex b start codes to avcc" {
+    let annex_b: [u8; 12] = [0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0, 0, 1, 0x41, 0xcc]
+    let expected: Vec<u8> = [0, 0, 0, 3, 0x65, 0xaa, 0xbb, 0, 0, 0, 2, 0x41, 0xcc]
+    assert framed(annex_b, .AnnexB) == .Ok(expected)
+}
+
+test "rejects malformed access units" {
+    assert framed([0, 0, 0, 3, 0x65], .Avcc) == .Err(.InvalidAvcc)
+    assert framed([0, 0, 1], .Avcc) == .Err(.InvalidAvcc)
+    assert framed([0, 0, 0, 0], .Avcc) == .Err(.EmptyNalUnit)
+    assert framed([], .Avcc) == .Err(.EmptyAccessUnit)
+    assert framed([], .AnnexB) == .Err(.EmptyAccessUnit)
+    assert framed([0x65, 0xaa], .AnnexB) == .Err(.EmptyAccessUnit)
+    assert framed([9, 0, 0, 1, 0x65], .AnnexB) == .Err(.EmptyAccessUnit)
+    assert framed([0, 0, 1, 0, 0, 1, 0x65], .AnnexB) == .Err(.EmptyNalUnit)
+    assert framed([0, 0, 1], .AnnexB) == .Err(.EmptyNalUnit)
+    let long_header: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]
+    assert framed(long_header, .Avcc) == .Err(.InvalidAvcc)
+}
+
+test "normalizes parameter set start codes" {
+    let sets = H264ParameterSets.new([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x29], [0, 0, 1, 0x68, 0xee, 0x3c, 0x80])?
+    assert sets.sequence().to_vec() == [0x67, 0x64, 0x00, 0x29]
+    assert sets.picture().to_vec() == [0x68, 0xee, 0x3c, 0x80]
+}
+
+test "rejects wrong and oversized parameter sets" {
+    assert h264_sets([0x68, 1], [0x68, 2]) == .Err(.UnexpectedNalType { expected: 7, actual: 8 })
+    assert h264_sets([0, 0, 1], [0x68, 2]) == .Err(.EmptyParameterSet)
+    assert h264_sets([0x67, 1, 0, 0, 1, 0x67], [0x68, 2]) == .Err(.MultipleParameterSets)
+    let large: Vec<u8> = Vec.filled(65_537, 0x67)
+    assert h264_sets(large, [0x68, 2]) == .Err(.ParameterSetTooLarge)
+}
+
+test "normalizes hevc parameter set start codes" {
+    let sets = H265ParameterSets.new([0, 0, 0, 1, 0x40, 0x01, 0x0c], [0, 0, 1, 0x42, 0x01, 0x01], [0x44, 0x01, 0xc0])?
+    assert sets.video().to_vec() == [0x40, 0x01, 0x0c]
+    assert sets.sequence().to_vec() == [0x42, 0x01, 0x01]
+    assert sets.picture().to_vec() == [0x44, 0x01, 0xc0]
+}
+
+test "rejects wrong hevc parameter set type" {
+    let result: Result<H265ParameterSets, FormatError> = try H265ParameterSets.new([0x42, 1], [0x42, 2], [0x44, 3])
+    assert result == .Err(.UnexpectedH265NalType { expected: 32, actual: 33 })
+}
+
+test "h265 keeps explicit hdr and chroma through the format boundary" {
+    let format = VideoFormat.H265(H265Format { bit_depth: .Ten, chroma: .Yuv444, transfer: .Pq, ..H265Format.new(H265ParameterSets.new([0x40, 1], [0x42, 1], [0x44, 1])?, .Bt2020) })
+    assert format.bit_depth() == .Ten
+    assert format.chroma() == .Yuv444
+    assert format.transfer() == .Pq
+    assert format.color_space() == .Bt2020
+}
+
+test "av1 chroma comes from av1c and rejects monochrome and 422" {
+    let subsampled = VideoFormat.Av1(Av1Format.new([0x81, 0x20, 0x4c, 0], 64, 64, .Bt2020)?.with_transfer(.Pq))
+    assert subsampled.chroma() == .Yuv420 && subsampled.transfer() == .Pq
+    let full = VideoFormat.Av1(Av1Format.new([0x81, 0x20, 0x40, 0], 64, 64, .Bt2020)?.with_transfer(.Pq))
+    assert full.chroma() == .Yuv444 && full.transfer() == .Pq
+    let rejected: [u8; 3] = [0x48, 0x50, 0x5c]
+    for flags in rejected { assert av1([0x81, 0x40, flags, 0], 64, 64) == .Err(.UnsupportedVideoChroma) }
+}
+
+test "validates bounded av1 codec configuration and dimensions" {
+    let format = Av1Format.new([0x81, 0x0d, 0x0c, 0x00, 0x0a, 0x01], 3840, 2160, .Bt709)?
+    assert format.codec_configuration()[0] == 0x81
+    assert format.width() == 3840 && format.height() == 2160
+    assert av1([0x01, 0, 0, 0], 1920, 1080) == .Err(.InvalidAv1Configuration)
+    assert av1([0x81, 0, 0], 1920, 1080) == .Err(.InvalidAv1Configuration)
+    assert av1([0x81, 0, 0, 0], 0, 1080) == .Err(.InvalidVideoDimensions)
+    assert av1([0x81, 0, 0, 0], 1920, 0x8000_0000) == .Err(.InvalidVideoDimensions)
+}
+
+test "av1 depth comes from configuration and rejects twelve bit" {
+    assert VideoFormat.Av1(Av1Format.new([0x81, 0x0d, 0x0c, 0], 1920, 1080, .Bt709)?).bit_depth() == .Eight
+    assert VideoFormat.Av1(Av1Format.new([0x81, 0x0d, 0x4c, 0], 1920, 1080, .Bt709)?).bit_depth() == .Ten
+    assert av1([0x81, 0x4d, 0x6c, 0], 1920, 1080) == .Err(.UnsupportedVideoBitDepth(12))
+    assert av1([0x81, 0x0d, 0x2c, 0], 1920, 1080) == .Err(.InvalidAv1Configuration)
+}
+
+test "h26x depth is explicit and bitstream metadata cannot downgrade it" {
+    let depths: [VideoBitDepth; 2] = [.Eight, .Ten]
+    for depth in depths {
+        let h264 = VideoFormat.H264(H264Format { bit_depth: depth, ..H264Format.new(H264ParameterSets.new([0x67, 0x64, 0x00], [0x68, 0xee])?, .Bt709) })
+        let h265 = VideoFormat.H265(H265Format { bit_depth: depth, ..H265Format.new(H265ParameterSets.new([0x40, 0x01], [0x42, 0x01], [0x44, 0x01])?, .Bt709) })
+        let formats: [VideoFormat; 2] = [h264, h265]
+        for format in formats {
+            assert format.bit_depth() == depth
+            assert format.destination_bit_depth(.None)? == depth
+            assert format.destination_bit_depth(.Some(8))? == depth
+            assert format.destination_bit_depth(.Some(10))? == .Ten
+            let twelve: Result<VideoBitDepth, FormatError> = try format.destination_bit_depth(.Some(12))
+            assert twelve == .Err(.UnsupportedVideoBitDepth(12))
+        }
+    }
+}
+
+test "validates audio queue and timing" {
+    AudioFormat { sample_rate: 48_000, channels: 2 }.validate()?
+    let rate: Result<(), FormatError> = try AudioFormat { sample_rate: 44_100, channels: 2 }.validate()
+    assert rate == .Err(.UnsupportedOpusSampleRate(44_100))
+    let channels: Result<(), FormatError> = try AudioFormat { sample_rate: 48_000, channels: 6 }.validate()
+    assert channels == .Err(.UnsupportedChannelCount(6))
+    QueueLimits.default().validate()?
+    let zero: Result<(), FormatError> = try QueueLimits { opus_packets: 0 }.validate()
+    assert zero == .Err(.ZeroQueueLimit)
+    let long: Result<(), FormatError> = try QueueLimits { pcm_milliseconds: 5_001 }.validate()
+    assert long == .Err(.QueueTooLarge)
+    FrameTiming.from_90khz(1, 0).validate()?
+    let scale: Result<(), FormatError> = try FrameTiming { presentation_value: 0, duration_value: 0, timescale: 0 }.validate()
+    assert scale == .Err(.InvalidTimescale)
+    let duration: Result<(), FormatError> = try FrameTiming.from_90khz(0, -1).validate()
+    assert duration == .Err(.InvalidDuration)
+}
+
+test "converts renderer bounds for flipped and unflipped appkit parents" {
+    let renderer = RendererRect { x: 20.0, y: 30.0, width: 640.0, height: 360.0 }
+    let parent = RendererRect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 }
+    assert renderer.to_parent_coordinates(parent, false) == RendererRect { x: 20.0, y: 330.0, width: 640.0, height: 360.0 }
+    let resized = RendererRect { height: 920.0, ..parent }
+    assert renderer.to_parent_coordinates(resized, false).y == 530.0
+    let shifted = RendererRect { x: 5.0, y: 10.0, ..parent }
+    assert renderer.to_parent_coordinates(shifted, true) == RendererRect { x: 25.0, y: 40.0, width: 640.0, height: 360.0 }
+}
+
+test "rejects invalid renderer and screen geometry" {
+    let negative: Result<(), FormatError> = try RendererRect { x: 0.0, y: 0.0, width: -1.0, height: 10.0 }.validate()
+    assert negative == .Err(.InvalidRendererRect)
+    let nan: Result<(), FormatError> = try RendererRect { x: std.f64.NAN, y: 0.0, width: 10.0, height: 10.0 }.validate()
+    assert nan == .Err(.InvalidRendererRect)
+    RendererRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }.validate()?
+    let flat: Result<(), FormatError> = try ScreenRect { x: 0.0, y: 0.0, width: 0.0, height: 10.0 }.validate()
+    assert flat == .Err(.InvalidScreenRect)
+}
+
+priv fn device(id: str) -> Result<(), FormatError> { try validate_audio_output_device(.Some(id.clone())) }
+
+test "accepts default and bounded coreaudio uids" {
+    validate_audio_output_device(.None)?
+    assert device("coreaudio:BuiltInSpeakerDevice") == .Ok(())
+    let id = "coreaudio:"
+    for _ in 0..1014 { id.push("x") }
+    assert device(id) == .Ok(())
+    id.push("x")
+    assert device(id) == .Err(.InvalidAudioOutputDevice)
+}
+
+test "rejects empty foreign and nul device ids" {
+    let ids: [str; 5] = ["", "coreaudio:", "BuiltInSpeakerDevice", "sdl:1", "coreaudio:a\0b"]
+    for id in ids { assert device(id) == .Err(.InvalidAudioOutputDevice) }
+    let wide = "coreaudio:"
+    for _ in 0..508 { wide.push("é") }
+    assert device(wide) == .Err(.InvalidAudioOutputDevice)
+}

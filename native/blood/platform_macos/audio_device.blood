@@ -1,0 +1,18 @@
+/// CoreAudio output device ids as settings store them.
+namespace platform_macos
+
+pub const AUDIO_OUTPUT_DEVICE_PREFIX: str = "coreaudio:"
+priv const MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES: u64 = 1024
+
+@derive(Eq)
+pub struct AudioOutputDevice {
+    pub id: str
+    pub name: str
+}
+
+pub fn validate_audio_output_device(id: Option<str>) fails { FormatError } {
+    let .Some(name) = id else { return }
+    if name.len() > MAX_AUDIO_OUTPUT_DEVICE_ID_BYTES || name.contains("\0") || !name.starts_with(AUDIO_OUTPUT_DEVICE_PREFIX) || name.len() == AUDIO_OUTPUT_DEVICE_PREFIX.len() {
+        fail .InvalidAudioOutputDevice
+    }
+}

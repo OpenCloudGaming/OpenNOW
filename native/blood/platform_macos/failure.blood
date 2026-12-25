@@ -1,0 +1,103 @@
+/// Repeated failures become one fatal report; single decode losses are queued for recovery.
+namespace platform_macos
+
+priv const DECODE_LOSS_CAPACITY: u64 = 4
+priv const REPEATED_FAILURE_THRESHOLD: u64 = 3
+
+@derive(Copy, Eq)
+pub enum BackendSubsystem { VideoToolbox, Metal, AudioWorker }
+
+pub fn BackendSubsystem.name(s: BackendSubsystem) -> str {
+    match s { .VideoToolbox => "VideoToolbox", .Metal => "Metal", .AudioWorker => "audio worker" }
+}
+
+@derive(Eq)
+pub struct BackendFailure {
+    pub subsystem: BackendSubsystem
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct VideoDecodeLoss { pub status: Option<i32> }
+
+priv struct FailureState {
+    decode_losses: std.VecDeque<VideoDecodeLoss>
+    fatal: Option<BackendFailure>
+}
+
+pub linear struct FailureReporter {
+    priv state: Mutex<FailureState>
+    priv video_decode_streak: Atomic<u64>
+    priv metal_streak: Atomic<u64>
+    priv audio_streak: Atomic<u64>
+}
+
+pub fn FailureReporter.new() -> FailureReporter {
+    FailureReporter {
+        state: Mutex.new(FailureState { decode_losses: std.VecDeque.new(), fatal: .None })
+        video_decode_streak: Atomic.new(0)
+        metal_streak: Atomic.new(0)
+        audio_streak: Atomic.new(0)
+    }
+}
+
+pub fn FailureReporter.release(move r: FailureReporter) {
+    let FailureReporter { state, video_decode_streak: _, metal_streak: _, audio_streak: _ } = move r
+    let _ = Mutex.into_inner(move state)
+}
+
+pub fn FailureReporter.video_decode_succeeded(r: FailureReporter) { r.video_decode_streak.store(0, .Release) }
+
+pub fn FailureReporter.video_decode_failed(r: FailureReporter, status: Option<i32>) {
+    r.state.with { mut held =>
+        if held.decode_losses.len() == DECODE_LOSS_CAPACITY { let _ = held.decode_losses.pop_front() }
+        held.decode_losses.push_back(VideoDecodeLoss { status })
+    }
+    if increment_streak(r.video_decode_streak) >= REPEATED_FAILURE_THRESHOLD {
+        let detail = if status is .Some(code) { "with OSStatus $code" } else { "without an output pixel buffer" }
+        r.report_fatal(.VideoToolbox, "VideoToolbox failed to decode $REPEATED_FAILURE_THRESHOLD consecutive frames; last failure was $detail")
+    }
+}
+
+pub fn FailureReporter.metal_succeeded(r: FailureReporter) { r.metal_streak.store(0, .Release) }
+
+/// True once the failure has become fatal.
+pub fn FailureReporter.metal_failed(r: FailureReporter, message: str) -> bool {
+    if increment_streak(r.metal_streak) < REPEATED_FAILURE_THRESHOLD { return false }
+    r.report_fatal(.Metal, "Metal presentation failed $REPEATED_FAILURE_THRESHOLD consecutive times: $message")
+    true
+}
+
+pub fn FailureReporter.audio_succeeded(r: FailureReporter) { r.audio_streak.store(0, .Release) }
+
+pub fn FailureReporter.audio_failed(r: FailureReporter, message: str) -> bool {
+    if increment_streak(r.audio_streak) < REPEATED_FAILURE_THRESHOLD { return false }
+    r.report_fatal(.AudioWorker, "the audio worker failed $REPEATED_FAILURE_THRESHOLD consecutive times: $message")
+    true
+}
+
+/// Only the first fatal failure is kept.
+pub fn FailureReporter.report_fatal(r: FailureReporter, subsystem: BackendSubsystem, move message: str) {
+    r.state.with { mut held =>
+        if held.fatal.is_none() { held.fatal = .Some(BackendFailure { subsystem, message: message.clone() }) }
+    }
+}
+
+pub fn FailureReporter.pop_video_decode_loss(r: FailureReporter) -> Option<VideoDecodeLoss> {
+    r.state.with { mut held => held.decode_losses.pop_front() }
+}
+
+pub fn FailureReporter.fatal_failure(r: FailureReporter) -> Option<BackendFailure> {
+    r.state.with { mut held => held.fatal.clone() }
+}
+
+/// Counts one more failure and saturates instead of wrapping back to a healthy streak.
+pub fn increment_streak(streak: Atomic<u64>) -> u64 {
+    let value = streak.load(.Acquire)
+    loop {
+        let next = if value == std.u64.MAX { value } else { value + 1 }
+        let (seen, swapped) = streak.compare_exchange(value, next, .AcqRel, .Acquire)
+        if swapped { return next }
+        value = seen
+    }
+}

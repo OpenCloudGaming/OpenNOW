@@ -2,7 +2,7 @@
 Package {
     name: "platform_macos"
     caps: []
-    test_caps: [.Stdio]
+    test_caps: [.Stdio, .Scheduler]
     ffi: Ffi {
         symbols: [
             "objc_*"
