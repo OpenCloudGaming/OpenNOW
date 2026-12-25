@@ -1,0 +1,631 @@
+/// Receiver tests from `nvst.rs`, `nvst_recovery_tests.rs`, `nvst_progress_tests.rs` and
+/// `nvst_qos_tests.rs`.
+namespace transport
+
+priv fn start_packet(sequence: u16, frame: u32, flags: u8) -> Vec<u8> { build_plaintext_rtp(sequence, flags, frame, b"\x00\x00\x00\x01\x65") }
+
+test "receiver reorders authenticated packets and emits annex b frame" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 9, FLAG_SOF | FLAG_CONTAINS_PIC_DATA), 5 * MS)
+        assert s.events.is_empty()
+        s.push(build_plaintext_rtp(12, FLAG_EOF | FLAG_CONTAINS_PIC_DATA, 9, b"\xbb"), 13 * MS)
+        assert s.events.is_empty()
+        s.push(build_plaintext_rtp(11, FLAG_CONTAINS_PIC_DATA, 9, b"\xaa"), 11 * MS)
+        assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_index == 9 && frame.keyframe
+            && frame.bytes.view_of().eq(b"\x00\x00\x00\x01\x65\xaa\xbb")
+        assert s.take_nack(T0) is .None
+        s.receiver.feedback.with({ mut f =>
+            assert f.last_sender_frame == 9 && f.completed_frame_bytes == 7
+            assert f.take_completed_frame() is .None
+            f.publish_accepted_frame(9, 7, T0 + 30 * MS)
+            assert f.take_completed_frame() is .Some(ack) && ack.frame_number == 9 && ack.first_packet_at == .Some(T0 + 5 * MS)
+                && ack.command(T0) == frame_ack(9, .Some(5.0), 7)
+        })
+    }
+}
+
+test "frame ack timing ignores unauthenticated packets and unknown frames" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        let sealed = s.seal(start_packet(10, 42, FLAG_SOF | FLAG_EOF))
+        let changed = sealed.clone()
+        changed[changed.len() - 1] ^= 1
+        s.push_sealed(peer(), changed, MS)
+        assert s.dropped() == .Some(.AuthenticationFailed)
+        s.push_sealed(peer(), sealed, 7 * MS)
+        assert s.delivered().len() == 1
+        s.receiver.feedback.with({ mut f =>
+            f.publish_accepted_frame(42, 5, T0 + 20 * MS)
+            assert f.take_completed_frame() is .Some(known) && known.first_packet_at == .Some(T0 + 7 * MS)
+            f.publish_accepted_frame(43, 5, T0 + 21 * MS)
+            assert f.take_completed_frame() is .Some(unknown) && unknown.first_packet_at is .None && unknown.command(T0) == frame_ack(43, .None, 5)
+        })
+    }
+}
+
+test "continuous rtp with a gs index gap discards the frame and requests a keyframe" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 9, FLAG_SOF), 0)
+        assert s.events.is_empty()
+        let skipped = build_plaintext_rtp(11, FLAG_EOF, 9, b"\xaa")
+        skipped.put_u32_le(16, 12 << 8)
+        s.push(skipped, 0)
+        assert s.dropped() == .Some(.FrameDiscontinuity) && s.keyframe_pending()
+    }
+}
+
+test "a new frame start recovers after a gs index gap" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        assert s.frames(start_packet(10, 9, ALL_FLAGS), 0).len() == 1
+        let next = start_packet(11, 10, ALL_FLAGS)
+        next.put_u32_le(16, 30 << 8)
+        assert s.frames(next, 0).len() == 1
+    }
+}
+
+test "a new sof after missing eof marks the reference chain discontinuous" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(build_plaintext_rtp(10, FLAG_SOF | FLAG_CONTAINS_PIC_DATA, 9, b"\x00\x00\x01\x41\xaa"), 0)
+        assert s.events.is_empty()
+        assert s.frames(build_plaintext_rtp(11, ALL_FLAGS, 10, b"\x00\x00\x01\x41\xbb"), 0) == [seen_frame(10, false, false)]
+        assert s.events[0] is .Dropped(reason) && reason == .FrameDiscontinuity
+        assert s.keyframe_pending()
+    }
+}
+
+test "a parity shard stays in the fec buffer" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 9, FLAG_SOF), 0)
+        assert s.events.is_empty()
+        let repair = build_plaintext_rtp(11, FLAG_CONTAINS_PIC_DATA, 9, b"\xee")
+        repair.put_u32_le(28, 0x00c0_3420)
+        s.push(repair, 0)
+        assert s.events.is_empty()
+    }
+}
+
+test "authenticated packet without gs metadata discards reassembly and requests a keyframe" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 9, FLAG_SOF), 0)
+        let missing = build_plaintext_rtp(11, FLAG_EOF, 9, b"\xaa")
+        missing.put_u16_be(12, 0xbede)
+        s.push(missing, 0)
+        assert s.dropped() == .Some(.MalformedRtp { error: .MissingNvVideoHeader }) && s.keyframe_pending()
+    }
+}
+
+test "receiver assembles one frame across multiple fec blocks" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        let packets: [Vec<u8>; 4] = [
+            start_packet(20, 9, FLAG_SOF | FLAG_CONTAINS_PIC_DATA)
+            build_plaintext_rtp(21, FLAG_EOF | FLAG_CONTAINS_PIC_DATA, 9, b"\xaa")
+            build_plaintext_rtp(22, FLAG_SOF | FLAG_CONTAINS_PIC_DATA, 9, b"\xbb")
+            build_plaintext_rtp(23, FLAG_EOF | FLAG_CONTAINS_PIC_DATA, 9, b"\xcc")
+        ]
+        for i in 0..4 {
+            assert s.events.is_empty()
+            let packet = packets[i].clone()
+            // Block 0 or 1 of a frame whose last block is 1.
+            packet[27] = if i < 2 { 0x40 } else { 0x50 }
+            s.push(packet, 0)
+        }
+        assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_index == 9 && frame.keyframe
+            && frame.bytes.view_of().eq(b"\x00\x00\x00\x01\x65\xaa\xbb\xcc")
+    }
+}
+
+test "receiver rejects wrong peer and duplicate authenticated packet" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""videoPeerPortEnd":5005"#)?
+        defer TestStream.release(move s)
+        let packet = s.seal(start_packet(1, 1, ALL_FLAGS))
+        for source in [address("192.0.2.20", 5003), address("192.0.2.20", 5006), address("192.0.2.21", 5005)] {
+            s.push_sealed(source, packet, 0)
+            assert s.dropped() == .Some(.UnexpectedSource { expected: peer(), actual: source })
+        }
+        let changed = packet.clone()
+        changed[changed.len() - 1] ^= 1
+        s.push_sealed(address("192.0.2.20", 5005), changed, 0)
+        assert s.dropped() == .Some(.AuthenticationFailed)
+        s.push_sealed(address("192.0.2.20", 5005), packet, 0)
+        assert s.delivered().len() == 1
+        s.push_sealed(peer(), packet, 0)
+        assert s.dropped() == .Some(.ReplayRejected) && s.receiver.media.replay_rejections == 1
+    }
+}
+
+test "a packet for another payload type or stream is dropped" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""rtpSsrc":null"#)?
+        defer TestStream.release(move s)
+        let other_type = start_packet(1, 1, ALL_FLAGS)
+        other_type[1] = 0xe1
+        s.push(other_type, 0)
+        assert s.dropped() == .Some(.UnexpectedPayloadType { expected: 96, actual: 97 })
+        assert s.frames(start_packet(2, 1, ALL_FLAGS), 0).len() == 1
+        let other_stream = start_packet(3, 2, ALL_FLAGS)
+        other_stream.put_u32_be(8, 7)
+        s.push(other_stream, 0)
+        assert s.dropped() == .Some(.UnexpectedSsrc { expected: 0x1122_3344, actual: 7 })
+    }
+}
+
+test "gaps require recovery and never emit an incomplete frame" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(1, 1, FLAG_SOF | FLAG_CONTAINS_PIC_DATA), 0)
+        s.push(build_plaintext_rtp(6, FLAG_EOF | FLAG_CONTAINS_PIC_DATA, 1, b"\xaa"), 0)
+        assert s.gaps() == [PacketRange { first: 2, last: 5 }] && s.delivered().is_empty()
+        assert s.frames(start_packet(7, 2, ALL_FLAGS), 0) == [seen_frame(2, true, false)]
+    }
+}
+
+test "raw receiver report advances interval loss counters" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 1, FLAG_SOF | FLAG_EOF), 0)
+        s.push(start_packet(12, 2, FLAG_SOF | FLAG_EOF), 20 * MS)
+        assert s.receiver.poll_receiver_report(T0) is .Some(_)
+        assert s.receiver.poll_receiver_report(T0 + 999 * MS) is .None
+        assert s.receiver.poll_receiver_report(T0 + 1_000 * MS) is .Some(_)
+        s.receiver.feedback.with({ mut f => assert f.report_expected == 3 && f.report_received == 2 })
+    }
+}
+
+test "raw receiver report is disabled when rtcp is on sctp" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""rtcpOnSctp":true"#)?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 1, FLAG_SOF | FLAG_EOF), 0)
+        assert s.receiver.poll_receiver_report(T0) is .None
+    }
+}
+
+/// `count` data packets and the parity `percent` asks for, as the sender builds them.
+priv fn reference_fec_block(base: u16, frame: u32, count: u64, percent: u32, keyframe: bool) -> Vec<Vec<u8>> {
+    let parity_count = (count * percent.to_u64() + 99) / 100
+    let packets: Vec<Vec<u8>> = []
+    for index in 0..count {
+        let payload: Vec<u8> = Vec.filled(1264, 0x55)
+        let flags = FLAG_CONTAINS_PIC_DATA
+        if index == 0 {
+            flags |= FLAG_SOF
+            let start: [u8; 5] = [0, 0, 0, 1, if keyframe { 0x65 } else { 0x61 }]
+            payload.copy_from_slice(0, start, 0, 5)
+        }
+        if index == count - 1 { flags |= FLAG_EOF }
+        let packet = build_plaintext_rtp(base + index.to_u16(), flags, frame, payload)
+        packet.put_u32_le(28, (percent << 4) | (index.to_u32() << 12) | (count.to_u32() << 22))
+        packets.push(move packet)
+    }
+    for parity_index in 0..parity_count {
+        let parity: Vec<u8> = Vec.filled(1296, 0)
+        for data_index in 0..count { gf256_axpy(mut parity.slice_mut(0, 1296), packets[data_index], nvst_cauchy_coefficient(data_index, parity_index, parity_count) ?? 0) }
+        parity.copy_from_slice(0, packets[0], 0, 16)
+        let at = count + parity_index
+        parity.put_u16_be(2, base + at.to_u16())
+        parity.put_u32_le(20, frame)
+        parity[27] = 0
+        parity.put_u32_le(28, (percent << 4) | (at.to_u32() << 12) | (count.to_u32() << 22))
+        packets.push(move parity)
+    }
+    packets
+}
+
+priv fn collect(mut s: TestStream, packet: [u8], mut frames: Vec<EncodedVideoAccessUnit>) needs { base.crypto.Native, protocol.log.LogSink } {
+    s.push(packet, 0)
+    for event in s.events {
+        assert event is .Frame(_)
+        if event is .Frame(frame) { frames.push(frame.clone()) }
+    }
+}
+
+test "recovered sof is delivered as data before its late original" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for (count, percent) in [(1u64, 200u32), (2, 100), (3, 66), (100, 20)] {
+            let s = stream(r#""maxAccessUnitBytes":2097152"#)?
+            defer TestStream.release(move s)
+            let frames: Vec<EncodedVideoAccessUnit> = []
+            for packet in reference_fec_block(10, 5, 1, 200, true) { collect(mut s, packet, mut frames) }
+            let reference = reference_fec_block(13, 6, count, percent, false)
+            let expected: Vec<u8> = []
+            for i in 0..count { expected.push_bytes(reference[i].view_of()[32..]) }
+            for i in 1..count + 1 { collect(mut s, reference[i], mut frames) }
+            collect(mut s, reference[0], mut frames)
+            for i in count + 1..reference.len() { collect(mut s, reference[i], mut frames) }
+            for packet in reference_fec_block(13 + reference.len().to_u16(), 7, 1, 200, false) { collect(mut s, packet, mut frames) }
+            assert frames.len() == 3
+            assert frames[0].frame_index == 5 && frames[1].frame_index == 6 && frames[2].frame_index == 7
+            for frame in frames { assert frame.contiguous }
+            assert frames[1].bytes == expected
+            assert s.receiver.media.fec_repaired_packets == 1 && !s.keyframe_pending()
+            assert s.receiver.feedback.with({ mut f => f.network_metrics() }) is .Some(m) && m.loss_percent == 0.0
+        }
+    }
+}
+
+test "rejected picture requires a new keyframe and marks the next frame discontinuous" {
+    let oversized: Vec<u8> = Vec.filled(4097, 0x55)
+    oversized.copy_from_slice(0, b"\x00\x00\x00\x01\x61", 0, 5)
+    let garbage: Vec<u8> = Vec.filled(20, 0x55)
+    let cases: Vec<(u8, Vec<u8>, NvstDropReason)> = [
+        (FLAG_SOF | FLAG_EOF, oversized, .AccessUnitTooLarge { limit: 4096 }),
+        (FLAG_SOF | FLAG_EOF, garbage.clone(), .MissingAnnexBStartCode),
+        (FLAG_EOF, garbage, .AwaitingStartOfFrame),
+    ]
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for (flags, payload, reason) in cases {
+            let s = stream("")?
+            defer TestStream.release(move s)
+            assert s.frames(start_packet(10, 5, FLAG_SOF | FLAG_EOF), 0) == [seen_frame(5, true, true)]
+            s.push(build_plaintext_rtp(11, flags, 6, payload), 0)
+            assert s.dropped() == .Some(reason)
+            assert s.receiver.media.assembler.current_frame is .None && s.keyframe_pending()
+            assert s.frames(build_plaintext_rtp(12, FLAG_SOF | FLAG_EOF, 7, b"\x00\x00\x00\x01\x61"), 0) == [seen_frame(7, false, false)]
+            assert s.keyframe_pending()
+            assert s.frames(start_packet(13, 8, FLAG_SOF | FLAG_EOF), 0) == [seen_frame(8, true, true)]
+            assert !s.keyframe_pending()
+        }
+    }
+}
+
+test "authenticated unsupported parity and replays do not invalidate picture data" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        let first = s.seal(start_packet(10, 5, FLAG_SOF))
+        s.push_sealed(peer(), first, 0)
+        assert s.events.is_empty()
+        s.push_sealed(peer(), first, 0)
+        assert s.dropped() == .Some(.ReplayRejected)
+        let parity = build_plaintext_rtp(11, FLAG_CONTAINS_PIC_DATA, 5, b"\x55")
+        parity.put_u32_le(28, (100 << 4) | (2 << 12) | (1 << 22))
+        s.push(parity, 0)
+        assert s.dropped() == .Some(.Unsupported { feature: .FecRepair })
+        assert s.receiver.media.assembler.current_frame == .Some(5) && !s.keyframe_pending()
+    }
+}
+
+test "conflicting fec layout invalidates only discarded picture data" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for parity in [false, true] {
+            let s = stream("")?
+            defer TestStream.release(move s)
+            s.push(reference_fec_block(10, 5, 2, 100, false)[0], 0)
+            assert s.events.is_empty()
+            s.push(reference_fec_block(10, 5, 3, 66, false)[if parity { 3u64 } else { 1u64 }], 0)
+            assert s.dropped() == .Some(.Unsupported { feature: .FecRepair })
+            assert s.keyframe_pending() == !parity
+            assert s.receiver.media.next_frame_contiguous == parity
+        }
+    }
+}
+
+test "pause timeout recovery and stop fail closed" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        assert s.receiver.pause(T0) == .Some(.Lifecycle { state: .Paused })
+        s.push_sealed(peer(), [], 0)
+        assert s.dropped() == .Some(.Paused)
+        assert s.receiver.resume(T0) == .Some(.Lifecycle { state: .Running })
+        assert s.receiver.poll_timeout(T0 + 1_000 * MS) == .Some(.RecoveryNeeded { recovery: .Timeout { idle_for: 1_000 * MS } })
+        assert s.receiver.state() == .RecoveryRequired
+        s.push_sealed(peer(), [], 0)
+        assert s.dropped() == .Some(.RecoveryRequired)
+        assert s.receiver.recover(T0) == .Some(.Lifecycle { state: .Running })
+        assert s.receiver.stop(.Requested, T0) == .Some(.Lifecycle { state: .Stopped { cause: .Requested } })
+        assert s.receiver.stop(.MediaConsumerClosed, T0) is .None
+        assert s.receiver.state() == .Stopped { cause: .Requested }
+        s.push_sealed(peer(), [], 0)
+        assert s.dropped() == .Some(.Stopped)
+    }
+}
+
+priv fn timed_out(event: Option<NvstReceiveEvent>, idle_for: u64) -> bool { event == .Some(.RecoveryNeeded { recovery: .Timeout { idle_for } }) }
+
+test "startup without authenticated packets times out" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        assert s.receiver.poll_frame_progress(T0 + 500 * MS, NvstFrameProgressPolicy { stall: 500 * MS, keyframe_grace: 500 * MS }) is .None
+        assert s.receiver.poll_timeout(T0 + 499 * MS) is .None
+        assert timed_out(s.receiver.poll_timeout(T0 + 500 * MS), 500 * MS)
+        assert s.receiver.state() == .RecoveryRequired && !s.keyframe_pending()
+    }
+}
+
+test "startup grace waits for firewall without spending recovery budget" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""startupTimeoutMs":60000"#)?
+        defer TestStream.release(move s)
+        for second in [8u64, 16, 30, 59] {
+            s.push_sealed(peer(), [], second * SECOND)
+            assert s.dropped() is .Some(_)
+            assert s.receiver.poll_timeout(T0 + second * SECOND) is .None
+        }
+        assert timed_out(s.receiver.poll_timeout(T0 + 60 * SECOND), 60 * SECOND)
+        assert s.receiver.poll_timeout(T0 + 61 * SECOND) is .None
+        assert s.receiver.recover(T0 + 61 * SECOND) is .Some(_)
+        assert timed_out(s.receiver.poll_timeout(T0 + 61 * SECOND + 500 * MS), 500 * MS)
+    }
+}
+
+test "authenticated video ends startup grace and keeps idle recovery short" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""startupTimeoutMs":60000"#)?
+        defer TestStream.release(move s)
+        assert s.receiver.poll_timeout(T0 + 30 * SECOND) is .None
+        assert s.frames(start_packet(1, 1, ALL_FLAGS), 30 * SECOND).len() == 1
+        assert s.receiver.poll_timeout(T0 + 30 * SECOND) is .None
+        assert timed_out(s.receiver.poll_timeout(T0 + 30 * SECOND + 500 * MS), 500 * MS)
+    }
+}
+
+test "resume does not regrant startup grace" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""startupTimeoutMs":60000"#)?
+        defer TestStream.release(move s)
+        assert s.receiver.pause(T0) is .Some(_) && s.receiver.resume(T0) is .Some(_)
+        assert timed_out(s.receiver.poll_timeout(T0 + 500 * MS), 500 * MS)
+    }
+}
+
+priv const POLICY: NvstFrameProgressPolicy = NvstFrameProgressPolicy { stall: 2_000_000_000, keyframe_grace: 1_000_000_000 }
+
+priv fn partial_packet(index: u16, frame: u32) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.filled(64, 0x55)
+    let flags = FLAG_CONTAINS_PIC_DATA
+    if index == 0 {
+        flags |= FLAG_SOF
+        payload.copy_from_slice(0, b"\x00\x00\x00\x01\x61", 0, 5)
+    }
+    build_plaintext_rtp(8_000 + index, flags, frame, payload)
+}
+
+/// Pushes a packet and stamps the frames it completes, as the receive loop does.
+fn TestStream.deliver(mut s: TestStream, packet: [u8], after: u64) needs { base.crypto.Native, protocol.log.LogSink } {
+    s.push(packet, after)
+    let frames = s.delivered()
+    s.receiver.feedback.with({ mut f => for frame in frames { f.publish_assembled_frame(frame.index, T0 + after) } })
+}
+
+fn TestStream.resumed(s: TestStream) -> bool { s.events.contains(.FrameProgressResumed) }
+
+priv fn asked(idle_for: u64) -> NvstFrameProgressEvent { .KeyframeRequested { idle_for, last_assembled_frame_index: .None } }
+
+priv fn gave_up(idle_for: u64) -> NvstFrameProgressEvent { .RecoveryNeeded { idle_for, last_assembled_frame_index: .None } }
+
+test "packets that never complete a frame reach keyframe then recovery" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for (step, count, given_up_at) in [(400u64, 25u64, 3_200u64), (100, 45, 3_000)] {
+            let s = stream("")?
+            defer TestStream.release(move s)
+            let events: Vec<NvstFrameProgressEvent> = []
+            for index in 0..count {
+                s.deliver(partial_packet(index.to_u16(), (index / 3).to_u32()), index * step * MS)
+                if s.receiver.poll_frame_progress(T0 + index * step * MS, POLICY) is .Some(event) { events.push(event) }
+            }
+            assert events == [asked(2 * SECOND), gave_up(given_up_at * MS)]
+            assert s.keyframe_pending() && s.receiver.frame_progress().stage == .RecoveryRequired
+            assert s.receiver.frame_progress().assembled_frames_total == 0
+            assert s.receiver.poll_frame_progress(T0 + 90 * SECOND, POLICY) is .None
+            assert s.receiver.recover(T0 + 90 * SECOND) is .Some(_)
+            assert s.receiver.frame_progress().stage == .Tracking
+            assert s.receiver.poll_frame_progress(T0 + 92 * SECOND, POLICY) is .None
+        }
+    }
+}
+
+test "first keyframe deadline survives continuing non keyframes" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for keyframe_after_request in [false, true] {
+            let s = stream("")?
+            defer TestStream.release(move s)
+            for index in 0u64..7 {
+                s.deliver(plain_frame(400 + index.to_u16(), index.to_u32(), 0x61), index * 400 * MS)
+                assert s.receiver.poll_frame_progress(T0 + index * 400 * MS, POLICY) is .Some(_) == (index == 5)
+            }
+            assert s.keyframe_pending()
+            if keyframe_after_request {
+                s.deliver(plain_frame(407, 7, 0x65), 2_800 * MS)
+                assert s.resumed() && !s.keyframe_pending()
+                assert s.receiver.poll_frame_progress(T0 + 3_200 * MS, POLICY) is .None
+                assert s.receiver.frame_progress().stage == .Tracking
+            } else {
+                s.deliver(plain_frame(407, 7, 0x61), 2_800 * MS)
+                assert !s.resumed()
+                assert s.receiver.poll_frame_progress(T0 + 3_200 * MS, POLICY) is .Some(event) && event is .RecoveryNeeded { .. }
+            }
+        }
+    }
+}
+
+test "assembled frames inside the threshold keep the watchdog tracking" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        assert s.receiver.poll_frame_progress(T0 + 30 * SECOND, POLICY) is .None
+        for index in 0u64..20 {
+            s.deliver(plain_frame(500 + index.to_u16(), index.to_u32(), 0x65), index * 400 * MS)
+            assert s.receiver.poll_frame_progress(T0 + index * 400 * MS, POLICY) is .None
+        }
+        let progress = s.receiver.frame_progress()
+        assert progress.assembled_frames_total == 20 && progress.stage == .Tracking
+        assert progress.last_assembled_frame_index == .Some(19) && progress.last_assembled_at == .Some(T0 + 19 * 400 * MS)
+        assert s.receiver.poll_frame_progress(T0 + 19 * 400 * MS + 2 * SECOND, POLICY) == .Some(.KeyframeRequested { idle_for: 2 * SECOND, last_assembled_frame_index: .Some(19) })
+    }
+}
+
+test "packet timeout supersedes a pending keyframe grace" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        for index in 0u64..7 {
+            s.deliver(partial_packet(index.to_u16(), (index / 3).to_u32()), index * 400 * MS)
+            let _ = s.receiver.poll_frame_progress(T0 + index * 400 * MS, POLICY)
+        }
+        assert s.receiver.frame_progress().stage == .KeyframePending
+        assert timed_out(s.receiver.poll_timeout(T0 + 2_900 * MS), 500 * MS)
+        assert s.receiver.frame_progress().stage == .Tracking
+        assert s.receiver.poll_frame_progress(T0 + 63 * SECOND, POLICY) is .None
+    }
+}
+
+test "pause and stop never report a progress stall" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.deliver(partial_packet(0, 0), 0)
+        assert s.receiver.pause(T0) is .Some(_)
+        assert s.receiver.poll_frame_progress(T0 + 30 * SECOND, POLICY) is .None
+        assert s.receiver.resume(T0 + 30 * SECOND) is .Some(_)
+        assert s.receiver.poll_frame_progress(T0 + 31_900 * MS, POLICY) is .None
+        assert s.receiver.stop(.Requested, T0 + 32 * SECOND) is .Some(_)
+        assert s.receiver.poll_frame_progress(T0 + 60 * SECOND, POLICY) is .None
+    }
+}
+
+test "delayed play does not consume the first video timeout" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""startupTimeoutMs":60000,"timeoutMs":8000"#)?
+        defer TestStream.release(move s)
+        s.receiver.feedback.with({ mut f => f.wait_for_play() })
+        s.deliver(partial_packet(0, 7), 0)
+        assert s.receiver.poll_timeout(T0 + 19 * SECOND) is .None
+        assert s.receiver.poll_frame_progress(T0 + 19 * SECOND, POLICY) is .None
+        s.receiver.feedback.with({ mut f => f.complete_play(T0 + 19 * SECOND) })
+        assert s.receiver.poll_timeout(T0 + 27 * SECOND) is .None
+        assert s.receiver.poll_frame_progress(T0 + 27 * SECOND, POLICY) is .None
+        assert s.receiver.poll_timeout(T0 + 79 * SECOND - 1) is .None
+        assert timed_out(s.receiver.poll_timeout(T0 + 79 * SECOND), 60 * SECOND)
+    }
+}
+
+test "first post play packet starts the idle budget and frame watchdog" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""startupTimeoutMs":60000,"timeoutMs":8000"#)?
+        defer TestStream.release(move s)
+        s.receiver.feedback.with({ mut f => f.wait_for_play() })
+        s.deliver(partial_packet(0, 7), 0)
+        s.receiver.feedback.with({ mut f => f.complete_play(T0 + 19 * SECOND) })
+        let received = 49 * SECOND
+        assert s.receiver.poll_timeout(T0 + received) is .None
+        s.deliver(partial_packet(1, 7), received)
+        assert !s.receiver.media.initial_timeout_pending
+        assert s.receiver.media.frame_progress.first_authenticated_at == .Some(T0 + received)
+        assert s.receiver.poll_frame_progress(T0 + received + 2 * SECOND - 1, POLICY) is .None
+        assert s.receiver.poll_frame_progress(T0 + received + 2 * SECOND, POLICY) == .Some(asked(2 * SECOND))
+        assert s.receiver.poll_timeout(T0 + received + 8 * SECOND - 1) is .None
+        assert timed_out(s.receiver.poll_timeout(T0 + received + 8 * SECOND), 8 * SECOND)
+    }
+}
+
+test "qos reports measure successive intervals at 50 and 75 mbps" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for mbps in [50u64, 75] {
+            let s = stream(r#""maxAccessUnitBytes":2097152"#)?
+            defer TestStream.release(move s)
+            let previous = QosReport {}
+            let interval_bytes = mbps * 1_000_000 / 8 / 20
+            let media: Vec<u8> = Vec.filled(interval_bytes, 0x55)
+            media.copy_from_slice(0, b"\x00\x00\x00\x01\x65", 0, 5)
+            let sequence: u16 = 10
+            for frame in 1u64..5 {
+                let after = QOS_REPORT_INTERVAL_NS * frame
+                let at: u64 = 0
+                while at < media.len() {
+                    let end = std.num.min(at + 1_200, media.len())
+                    let flags = FLAG_CONTAINS_PIC_DATA | (if at == 0 { FLAG_SOF } else { 0 }) | (if end == media.len() { FLAG_EOF } else { 0 })
+                    let packet = build_plaintext_rtp(sequence, flags, frame.to_u32() + 100, media.view_of()[at..end])
+                    packet.put_u32_be(4, 90_000 + frame.to_u32() * 5_000)
+                    s.push(packet, after)
+                    sequence += 1
+                    at = end
+                }
+                assert s.events.len() == 1 && s.events[0] is .Frame(unit) && unit.bytes == media
+                let report = s.receiver.feedback.with({ mut f => f.qos_report_at(previous, after, T0 + after) })
+                assert report.sequence.to_u64() == frame && word(report, 12) == frame.to_u32() + 100
+                assert report.bytes_received.to_u64() == frame * interval_bytes
+                assert word(report, 16) >= word(report, 48) && word(report, 48) > 0 && word(report, 44) == 0
+                assert word(report, 36).to_u64() == frame * 4_500
+                previous = report
+            }
+        }
+    }
+}
+
+test "authenticated packet train populates capacity feedback after warmup" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        let body: Vec<u8> = Vec.filled(200, 0x55)
+        for frame in 1u64..102 {
+            for part in 0u64..3 {
+                let flags = FLAG_CONTAINS_PIC_DATA | (if part == 0 { FLAG_SOF } else { 0 }) | (if part == 2 { FLAG_EOF } else { 0 })
+                let sequence = ((frame - 1) * 3 + part).to_u16()
+                let packet = if part == 0 { start_packet(sequence, frame.to_u32(), flags) } else { build_plaintext_rtp(sequence, flags, frame.to_u32(), body) }
+                packet.put_u32_be(4, (90_000 + frame * 1_800).to_u32())
+                s.push(packet, frame * 20 * MS + part * 500_000)
+            }
+        }
+        let report = s.receiver.feedback.with({ mut f => f.qos_report_at(QosReport {}, 2_041 * MS, T0 + 2_041 * MS) })
+        assert report.bandwidth.lossy_frames == 0 && report.bandwidth.estimate_kbps > 0 && report.bandwidth.utilization_percent > 0
+        assert word(report, 44) == report.bandwidth.estimate_kbps
+    }
+}
+
+test "qos loss tracks only authenticated packets since the last successful report" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(10, 10, FLAG_SOF), 0)
+        let sent = s.receiver.feedback.with({ mut f => f.qos_report_at(QosReport {}, 50 * MS, T0) })
+        assert halfword(sent, 26) == 0 && sent.sender_frame_number == 0 && sent.bytes_received == 0
+        let changed = s.seal(start_packet(11, 11, FLAG_SOF))
+        changed[4] ^= 1
+        s.push_sealed(peer(), changed, 0)
+        assert s.dropped() == .Some(.AuthenticationFailed)
+        s.push(start_packet(12, 12, FLAG_SOF), 0)
+        assert s.events.is_empty()
+        let unsent = s.receiver.feedback.with({ mut f => f.qos_report_at(sent, 100 * MS, T0) })
+        assert halfword(unsent, 26) == 5_000
+        s.push(start_packet(14, 14, FLAG_SOF), 0)
+        let retried = s.receiver.feedback.with({ mut f => f.qos_report_at(sent, 150 * MS, T0) })
+        assert retried.sequence == unsent.sequence && halfword(retried, 26) == 5_000
+        s.push(start_packet(11, 11, FLAG_SOF), 0)
+        assert s.receiver.feedback.with({ mut f => f.received_packets }) == 4
+        let recovered = s.receiver.feedback.with({ mut f => f.qos_report_at(retried, 200 * MS, T0) })
+        assert halfword(recovered, 26) == 0 && word(recovered, 36) == 18_000
+    }
+}
+
+test "a long clean stream allocates no new packet buffers" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        for index in 0u64..64 {
+            s.push(start_packet(index.to_u16(), index.to_u32(), ALL_FLAGS), index * MS)
+            assert s.delivered().len() == 1
+            assert s.receiver.srtp.spare.len() == 1
+        }
+        assert s.receiver.stats_line(1_500 * MS).starts_with("elapsed=1.5s auth=64 fec=0 fecRecovered=0 frames=64 replay=0 stale=0 nackRecovered=0 nackPending=0 nackOverflow=0 gaps=0 rfiSent=0")
+    }
+}

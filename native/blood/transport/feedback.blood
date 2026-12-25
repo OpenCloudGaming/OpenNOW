@@ -1,0 +1,591 @@
+/// What the video receiver learns about the stream and the control channel reports to the server:
+/// loss, retransmission and keyframe requests, acknowledgements and quality reports.
+namespace transport
+
+pub const NACK_RETRY_INTERVAL_NS: u64 = 4_000_000
+pub const NACK_TRACKING_TIMEOUT_NS: u64 = 52_000_000
+pub const MAX_NACK_ATTEMPTS: u64 = 3
+pub const IDR_RETRY_INTERVAL_NS: u64 = 100_000_000
+pub const STREAM_PING_TIMEOUT_NS: u64 = 5_000_000_000
+const MAX_PENDING_NACK_PACKETS: u64 = 2048
+const MAX_PENDING_FRAME_ACKS: u64 = 512
+const RECENT_NETWORK_MAX_SAMPLE_GAP_NS: u64 = 3_000_000_000
+const RECENT_NETWORK_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000
+const NO_SEQUENCE: u32 = 0xffff_ffff
+
+struct ReceptionTiming {
+    first_arrival: Option<u64> = .None
+    first_rtp_timestamp: u32 = 0
+    last_rtp_timestamp: u32 = 0
+    latest_rtp_timestamp: Option<u32> = .None
+    qos_packet_snapshot: Option<QosPacketSnapshot> = .None
+    last_transit: i64 = 0
+    jitter: f64 = 0.0
+    bandwidth: BandwidthEstimator = BandwidthEstimator {}
+}
+
+@derive(Copy)
+struct FramePacketTiming {
+    frame_number: u32
+    first_at: u64
+    assembled: bool
+}
+
+/// A frame the decoder's queue accepted, waiting for its acknowledgement.
+@derive(Copy)
+pub struct CompletedFrameFeedback {
+    pub frame_number: u32
+    pub bytes: u32
+    pub accepted_at: u64
+    pub assembled_at: Option<u64>
+    pub first_packet_at: Option<u64>
+}
+
+pub fn CompletedFrameFeedback.command(c: CompletedFrameFeedback, origin: u64) -> NvstControlCommand {
+    let first_packet_time_ms: Option<f64> =
+        if c.first_packet_at is .Some(at) { .Some(secs_f64(webrtc.since(at, origin)) * 1_000.0) } else { .None }
+    frame_ack(c.frame_number, first_packet_time_ms, c.bytes)
+}
+
+@derive(Copy)
+struct PendingNack {
+    index: u64
+    requested_at: u64
+    last_sent_at: Option<u64> = .None
+    attempts: u64 = 0
+}
+
+@derive(Copy)
+enum VideoStartup {
+    Immediate
+    WaitingForPlay
+    PlayComplete(u64)
+}
+
+@derive(Copy, Eq)
+struct NetworkCounters {
+    ssrc: u32
+    base: u32
+    highest: u32
+    received: u32
+}
+
+@derive(Copy, Eq)
+struct NetworkSample { at: u64, counters: NetworkCounters }
+
+@derive(Copy)
+struct RecentNetworkMetrics { previous: Option<NetworkSample> = .None }
+
+/// Loss over the last interval as a percentage. `None` until a second has passed with traffic.
+fn RecentNetworkMetrics.sample(mut r: RecentNetworkMetrics, now: u64, counters: NetworkCounters) -> Option<f64> {
+    if counters.ssrc == 0 || counters.base == NO_SEQUENCE || counters.highest < counters.base {
+        r.previous = .None
+        return .None
+    }
+    let .Some(last) = r.previous else {
+        r.previous = .Some(NetworkSample { at: now, counters })
+        return .None
+    }
+    if now < last.at { return .None }
+    let prior = last.counters
+    if counters.ssrc != prior.ssrc || counters.base != prior.base || counters.highest < prior.highest || counters.received < prior.received {
+        r.previous = .Some(NetworkSample { at: now, counters })
+        return .None
+    }
+    if counters.received == prior.received { return .None }
+    if now - last.at > RECENT_NETWORK_MAX_SAMPLE_GAP_NS {
+        r.previous = .Some(NetworkSample { at: now, counters })
+        return .None
+    }
+    if now - last.at < RECENT_NETWORK_SAMPLE_INTERVAL_NS { return .None }
+    let expected = counters.highest - prior.highest
+    let received = counters.received - prior.received
+    r.previous = .Some(NetworkSample { at: now, counters })
+    if expected == 0 { return .None }
+    .Some(expected.saturating_sub(received).to_f64() * 100.0 / expected.to_f64())
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamSocket { Bundle, Video }
+
+@derive(Copy)
+struct PingSample { at: u64, elapsed: u64 }
+
+/// One authenticated video packet as the bandwidth estimate needs it.
+@derive(Copy)
+pub struct VideoPacketArrival {
+    pub frame_number: u32
+    pub sequence: u32
+    pub bytes: u64
+    pub started: bool
+    pub ended: bool
+    pub parity: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyframeRequestRoutes { pub rtcp: bool, pub control: bool }
+
+/// Inclusive.
+@derive(Copy, Eq, Show)
+pub struct NackRange { pub first: u64, pub last: u64 }
+
+pub struct NvstFeedbackState {
+    pub idle_warning_active: bool = false
+    frame_pacing_enabled: bool = true
+    pub haptics: NvstHaptics = NvstHaptics {}
+    /// 0 until the first packet is authenticated.
+    video_ssrc: u32 = 0
+    /// Extended sequence number.
+    highest_sequence: u32 = 0
+    base_sequence: u32 = NO_SEQUENCE
+    received_packets: u32 = 0
+    report_expected: u32 = 0
+    report_received: u32 = 0
+    recent_network_metrics: RecentNetworkMetrics = RecentNetworkMetrics {}
+    bundle_receive_bytes: u64 = 0
+    video_receive_bytes: u64 = 0
+    dtls_ready: bool = false
+    reception_timing: ReceptionTiming = ReceptionTiming {}
+    ice_ping: Option<PingSample> = .None
+    video_ping: Option<PingSample> = .None
+    bundle_ping: Option<PingSample> = .None
+    /// Stays set through send attempts until a fresh keyframe is assembled.
+    keyframe_needed: bool = false
+    pub frame_invalidation: FrameInvalidationFeedback = FrameInvalidationFeedback {}
+    /// Ascending by index.
+    pending_nacks: Vec<PendingNack> = []
+    nack_overflows: u64 = 0
+    last_sender_frame: u32 = 0
+    completed_frame_bytes: u64 = 0
+    pending_frame_acks: std.VecDeque<CompletedFrameFeedback> = std.VecDeque.new()
+    frame_packet_timings: Vec<FramePacketTiming> = []
+    stage_timings: FrameStageTimingsAccumulator = FrameStageTimingsAccumulator {}
+    video_startup: VideoStartup = .Immediate
+}
+
+pub fn NvstFeedbackState.pacing_feedback_mode(f: NvstFeedbackState) -> u32 { if f.frame_pacing_enabled { 1 } else { 0 } }
+
+pub fn NvstFeedbackState.authenticated_transport_ready(f: NvstFeedbackState) -> bool {
+    f.dtls_ready || f.socket_receive_bytes() > 0
+}
+
+pub fn NvstFeedbackState.set_dtls_ready(mut f: NvstFeedbackState) { f.dtls_ready = true }
+
+pub fn NvstFeedbackState.wait_for_play(mut f: NvstFeedbackState) { f.video_startup = .WaitingForPlay }
+
+pub fn NvstFeedbackState.complete_play(mut f: NvstFeedbackState, now: u64) {
+    if f.video_startup is .WaitingForPlay { f.video_startup = .PlayComplete(now) }
+}
+
+/// When the wait for video started, or `None` while the server has not been told to play.
+pub fn NvstFeedbackState.video_timeout_origin(f: NvstFeedbackState, fallback: u64) -> Option<u64> {
+    match f.video_startup {
+        .Immediate => .Some(fallback)
+        .WaitingForPlay => .None
+        .PlayComplete(at) => .Some(std.num.max(at, fallback))
+    }
+}
+
+pub fn NvstFeedbackState.record_socket_receive(mut f: NvstFeedbackState, socket: StreamSocket, peer_matches: bool, authenticated: bool, length: u64) {
+    if !peer_matches || !authenticated { return }
+    match socket {
+        .Bundle => { f.bundle_receive_bytes = f.bundle_receive_bytes.saturating_add(length) }
+        .Video => { f.video_receive_bytes = f.video_receive_bytes.saturating_add(length) }
+    }
+}
+
+pub fn NvstFeedbackState.socket_receive_bytes(f: NvstFeedbackState) -> u64 {
+    f.bundle_receive_bytes.saturating_add(f.video_receive_bytes)
+}
+
+/// `None` clears the sample, because the nominated pair is gone.
+pub fn NvstFeedbackState.set_ice_ping(mut f: NvstFeedbackState, now: u64, elapsed: Option<u64>) {
+    f.ice_ping = if elapsed is .Some(e) { .Some(PingSample { at: now, elapsed: e }) } else { .None }
+}
+
+pub fn NvstFeedbackState.publish_ping(mut f: NvstFeedbackState, socket: StreamSocket, now: u64, elapsed: u64) {
+    let sample: Option<PingSample> = .Some(PingSample { at: now, elapsed })
+    match socket {
+        .Video => { f.video_ping = sample }
+        .Bundle => { f.bundle_ping = sample }
+    }
+}
+
+/// Round trip in nanoseconds: ICE first, then the video socket, then the bundle socket.
+pub fn NvstFeedbackState.ping(f: NvstFeedbackState, now: u64) -> Option<u64> {
+    let samples = [f.ice_ping, f.video_ping, f.bundle_ping]
+    for i in 0..3 {
+        if samples[i] is .Some(s) {
+            if webrtc.since(now, s.at) < STREAM_PING_TIMEOUT_NS { return .Some(s.elapsed) }
+        }
+    }
+    .None
+}
+
+pub fn NvstFeedbackState.ping_ms(f: NvstFeedbackState, now: u64) -> Option<f64> {
+    if f.ping(now) is .Some(elapsed) { .Some(secs_f64(elapsed) * 1_000.0) } else { .None }
+}
+
+pub fn NvstFeedbackState.publish_stream_packet(mut f: NvstFeedbackState, ssrc: u32, highest_sequence: u32, rtp_timestamp: u32, now: u64, video: Option<VideoPacketArrival>) {
+    f.video_ssrc = ssrc
+    if f.base_sequence == NO_SEQUENCE { f.base_sequence = highest_sequence }
+    f.highest_sequence = std.num.max(f.highest_sequence, highest_sequence)
+    f.received_packets = f.received_packets.wrapping_add(1)
+    f.reception_timing.observe(ssrc, highest_sequence, rtp_timestamp, now, video)
+}
+
+priv fn ReceptionTiming.observe(mut t: ReceptionTiming, ssrc: u32, highest_sequence: u32, rtp_timestamp: u32, now: u64, video: Option<VideoPacketArrival>) {
+    if t.qos_packet_snapshot is .Some(previous) {
+        if previous.ssrc != ssrc {
+            t.bandwidth = BandwidthEstimator {}
+            t.first_arrival = .None
+            t.latest_rtp_timestamp = .None
+            t.jitter = 0.0
+            t.last_transit = 0
+        }
+    }
+    if video is .Some(v) {
+        if v.parity {
+            t.bandwidth.observe_parity(v.frame_number, v.sequence)
+        } else {
+            t.bandwidth.observe(PacketBandwidthSample {
+                frame_number: v.frame_number
+                sequence: v.sequence
+                timestamp: rtp_timestamp
+                bytes: v.bytes
+                started: v.started
+                ended: v.ended
+                received_at: now
+            })
+        }
+    }
+    let snapshot = QosPacketSnapshot { ssrc, base: highest_sequence, highest: highest_sequence, received: 1 }
+    if t.qos_packet_snapshot is .Some(previous) {
+        if previous.ssrc == ssrc && previous.received < 0xffff_ffff {
+            snapshot = previous
+            snapshot.highest = std.num.max(previous.highest, highest_sequence)
+            snapshot.received += 1
+        }
+    }
+    t.qos_packet_snapshot = .Some(snapshot)
+    let newer = if t.latest_rtp_timestamp is .Some(latest) {
+        let ahead = rtp_timestamp.wrapping_sub(latest)
+        ahead > 0 && ahead < 0x8000_0000
+    } else { true }
+    if newer { t.latest_rtp_timestamp = .Some(rtp_timestamp) }
+    let .Some(first_arrival) = t.first_arrival else {
+        t.first_arrival = .Some(now)
+        t.first_rtp_timestamp = rtp_timestamp
+        t.last_rtp_timestamp = rtp_timestamp
+        return
+    }
+    if t.last_rtp_timestamp == rtp_timestamp { return }
+    let arrival_ticks = (secs_f64(webrtc.since(now, first_arrival)) * 90_000.0).to_i64()
+    let transit = arrival_ticks - rtp_timestamp.wrapping_sub(t.first_rtp_timestamp).to_i64()
+    let delta = (transit - t.last_transit).to_f64().abs()
+    t.last_rtp_timestamp = rtp_timestamp
+    t.last_transit = transit
+    t.jitter += (delta - t.jitter) / 16.0
+}
+
+pub fn NvstFeedbackState.request_keyframe(mut f: NvstFeedbackState) { f.keyframe_needed = true }
+
+pub fn NvstFeedbackState.keyframe_request_pending(f: NvstFeedbackState) -> bool { f.keyframe_needed }
+
+/// Where in `pending_nacks` an index is, or would go.
+priv fn NvstFeedbackState.nack_position(f: NvstFeedbackState, index: u64) -> u64 {
+    let low: u64 = 0
+    let high = f.pending_nacks.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if f.pending_nacks[middle].index < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn NvstFeedbackState.drop_expired_nacks(mut f: NvstFeedbackState, now: u64) {
+    f.pending_nacks.retain({ p => webrtc.since(now, p.requested_at) < NACK_TRACKING_TIMEOUT_NS })
+}
+
+/// Asks for a keyframe instead when more packets are missing than can be tracked.
+pub fn NvstFeedbackState.request_nack(mut f: NvstFeedbackState, first_missing: u64, last_missing: u64, now: u64) {
+    if first_missing > last_missing { return }
+    f.drop_expired_nacks(now)
+    let at = f.nack_position(first_missing)
+    let index = first_missing
+    loop {
+        let known = at < f.pending_nacks.len() && f.pending_nacks[at].index == index
+        if !known {
+            if f.pending_nacks.len() == MAX_PENDING_NACK_PACKETS {
+                f.nack_overflows += 1
+                f.request_keyframe()
+                return
+            }
+            let .Ok(_) = try f.pending_nacks.insert_copy(at, PendingNack { index, requested_at: now }) else {
+                f.request_keyframe()
+                return
+            }
+        }
+        if index == last_missing { return }
+        index += 1
+        at += 1
+    }
+}
+
+/// Whether the packet arrived because it was requested.
+pub fn NvstFeedbackState.resolve_nack(mut f: NvstFeedbackState, received: u64) -> bool {
+    if f.pending_nacks.is_empty() { return false }
+    let at = f.nack_position(received)
+    if at == f.pending_nacks.len() || f.pending_nacks[at].index != received { return false }
+    let requested = f.pending_nacks[at].last_sent_at is .Some(_)
+    let _ = f.pending_nacks.try_remove(at)
+    requested
+}
+
+/// The next run to request, at most [[MAX_NACK_PACKET_COUNT]] long. With a round trip, a retry waits
+/// for it and only as many are sent as can still arrive in time.
+pub fn NvstFeedbackState.take_nack(mut f: NvstFeedbackState, now: u64, retry_rtt: Option<u64>) -> Option<NackRange> {
+    if f.pending_nacks.is_empty() { return .None }
+    let retry_interval = NACK_RETRY_INTERVAL_NS
+    let max_attempts = MAX_NACK_ATTEMPTS
+    if retry_rtt is .Some(rtt) {
+        retry_interval = rtt.saturating_add(NACK_RETRY_INTERVAL_NS)
+        if rtt > 0 { max_attempts = std.num.max(std.num.min(NACK_TRACKING_TIMEOUT_NS / rtt, MAX_NACK_ATTEMPTS), 1) }
+    }
+    f.drop_expired_nacks(now)
+    let anchor: Option<u64> = .None
+    for i in 0..f.pending_nacks.len() {
+        let p = f.pending_nacks[i]
+        if !p.eligible(now, retry_interval, max_attempts) { continue }
+        if p.last_sent_at is .None {
+            anchor = .Some(i)
+            break
+        }
+        if anchor is .None { anchor = .Some(i) }
+    }
+    let .Some(first) = anchor else { return .None }
+    let steps: u64 = 1
+    while steps < MAX_NACK_PACKET_COUNT && first > 0 {
+        let before = f.pending_nacks[first - 1]
+        if before.index + 1 != f.pending_nacks[first].index || !before.eligible(now, retry_interval, max_attempts) { break }
+        first -= 1
+        steps += 1
+    }
+    let range = NackRange { first: f.pending_nacks[first].index, last: f.pending_nacks[first].index }
+    let end = std.num.min(first + MAX_NACK_PACKET_COUNT, f.pending_nacks.len())
+    for i in first..end {
+        let p = f.pending_nacks[i]
+        if p.index > range.last.saturating_add(1) || !p.eligible(now, retry_interval, max_attempts) { break }
+        p.last_sent_at = .Some(now)
+        p.attempts += 1
+        f.pending_nacks[i] = p
+        range.last = p.index
+    }
+    .Some(range)
+}
+
+priv fn PendingNack.eligible(p: PendingNack, now: u64, retry_interval: u64, max_attempts: u64) -> bool {
+    if p.attempts >= max_attempts { return false }
+    let .Some(sent) = p.last_sent_at else { return true }
+    webrtc.since(now, sent) >= retry_interval
+}
+
+pub fn NvstFeedbackState.mark_nack_send_failed(mut f: NvstFeedbackState, range: NackRange) {
+    for i in f.nack_position(range.first)..f.pending_nacks.len() {
+        let p = f.pending_nacks[i]
+        if p.index > range.last { return }
+        p.last_sent_at = .None
+        p.attempts = p.attempts.saturating_sub(1)
+        f.pending_nacks[i] = p
+    }
+}
+
+pub fn NvstFeedbackState.clear_nacks(mut f: NvstFeedbackState) { f.pending_nacks.clear() }
+
+/// Drops the requests the reorder queue gave up on; later gaps keep their attempts.
+pub fn NvstFeedbackState.forget_nacks_through(mut f: NvstFeedbackState, last_abandoned: u64) {
+    f.pending_nacks.retain({ p => p.index > last_abandoned })
+}
+
+pub fn NvstFeedbackState.publish_completed_frame(mut f: NvstFeedbackState, frame: EncodedVideoAccessUnit) needs { protocol.log.LogSink } {
+    f.last_sender_frame = frame.frame_index
+    f.completed_frame_bytes = f.completed_frame_bytes.wrapping_add(frame.bytes.len())
+    if frame.keyframe && f.keyframe_needed {
+        f.keyframe_needed = false
+        protocol.log.log_async("INFO", "nvst-keyframe", "assembled frame=${frame.frame_index} bytes=${frame.bytes.len()} recovery_pending=false")
+    }
+}
+
+pub fn NvstFeedbackState.publish_assembled_frame(mut f: NvstFeedbackState, frame_number: u32, assembled_at: u64) {
+    f.stage_timings.record_assembly(frame_number, assembled_at)
+}
+
+fn NvstFeedbackState.packet_timing_position(f: NvstFeedbackState, frame_number: u32) -> Option<u64> {
+    let i = f.frame_packet_timings.len()
+    while i > 0 {
+        i -= 1
+        if f.frame_packet_timings[i].frame_number == frame_number { return .Some(i) }
+    }
+    .None
+}
+
+pub fn NvstFeedbackState.record_frame_packet(mut f: NvstFeedbackState, frame_number: u32, received_at: u64) {
+    if f.packet_timing_position(frame_number) is .Some(i) {
+        let timing = f.frame_packet_timings[i]
+        if !timing.assembled && received_at < timing.first_at { f.frame_packet_timings[i].first_at = received_at }
+        return
+    }
+    if f.frame_packet_timings.len() == MAX_PENDING_FRAME_ACKS { let _ = f.frame_packet_timings.try_remove(0) }
+    f.frame_packet_timings.push(FramePacketTiming { frame_number, first_at: received_at, assembled: false })
+}
+
+pub fn NvstFeedbackState.complete_frame_packets(mut f: NvstFeedbackState, frame_number: u32) {
+    if f.packet_timing_position(frame_number) is .Some(i) { f.frame_packet_timings[i].assembled = true }
+}
+
+pub fn NvstFeedbackState.retire_undelivered_frame(mut f: NvstFeedbackState, frame_number: u32) {
+    f.frame_packet_timings.retain({ t => t.frame_number != frame_number })
+    f.stage_timings.retire_undelivered(frame_number)
+}
+
+pub fn NvstFeedbackState.publish_accepted_frame(mut f: NvstFeedbackState, frame_number: u32, bytes: u32, accepted_at: u64) {
+    let first_packet_at: Option<u64> = .None
+    for i in 0..f.frame_packet_timings.len() {
+        let timing = f.frame_packet_timings[i]
+        if timing.frame_number != frame_number || !timing.assembled { continue }
+        first_packet_at = .Some(timing.first_at)
+        let _ = f.frame_packet_timings.try_remove(i)
+        break
+    }
+    let assembled_at = f.stage_timings.record_admission(frame_number, accepted_at)
+    if f.pending_frame_acks.len() == MAX_PENDING_FRAME_ACKS { let _ = f.pending_frame_acks.pop_front() }
+    f.pending_frame_acks.push_back(CompletedFrameFeedback { frame_number, bytes, accepted_at, assembled_at, first_packet_at })
+}
+
+pub fn NvstFeedbackState.take_completed_frame(mut f: NvstFeedbackState) -> Option<CompletedFrameFeedback> { f.pending_frame_acks.pop_front() }
+
+pub fn NvstFeedbackState.last_assembled_frame_at(f: NvstFeedbackState) -> Option<u64> { f.stage_timings.last_assembled_at }
+
+pub fn NvstFeedbackState.frame_stage_timings(f: NvstFeedbackState) -> FrameStageTimings { f.stage_timings.snapshot() }
+
+pub fn NvstFeedbackState.reset_frame_stage_epoch(mut f: NvstFeedbackState, now: u64) {
+    f.stage_timings.reset_epoch(now)
+    f.reception_timing.bandwidth = BandwidthEstimator {}
+}
+
+/// Forgets which packets belong to frames that will now never be assembled.
+pub fn NvstFeedbackState.reset_media(mut f: NvstFeedbackState, now: u64) {
+    f.frame_packet_timings.clear()
+    f.reset_frame_stage_epoch(now)
+}
+
+pub fn NvstFeedbackState.qos_report_at(f: NvstFeedbackState, previous: QosReport, elapsed: u64, now: u64) -> QosReport {
+    let packet_snapshot = f.reception_timing.qos_packet_snapshot
+    let loss: u16 = 0
+    if previous.packet_snapshot is .Some(prior) && packet_snapshot is .Some(current) {
+        if prior.ssrc == current.ssrc && prior.base == current.base && current.highest > prior.highest && current.received >= prior.received {
+            let expected = current.highest - prior.highest
+            let missing = expected.saturating_sub(current.received - prior.received)
+            loss = (missing.to_u64() * 10_000 / expected.to_u64()).to_u16()
+        }
+    }
+    QosReport {
+        sequence: previous.sequence.wrapping_add(1)
+        sender_frame_number: f.last_sender_frame
+        bytes_received: (f.completed_frame_bytes & 0xffff_ffff).to_u32()
+        loss_per_ten_thousand: loss
+        client_time_90khz: ((elapsed / 1_000_000).wrapping_mul(90) & 0xffff_ffff).to_u32()
+        packet_snapshot
+        bandwidth: f.reception_timing.bandwidth.report(now)
+    }
+}
+
+pub fn NvstFeedbackState.stream_ssrc(f: NvstFeedbackState) -> Option<u32> {
+    if f.video_ssrc == 0 { .None } else { .Some(f.video_ssrc) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NetworkMetrics { pub jitter_ms: f64, pub loss_percent: f64 }
+
+/// Jitter and loss since the stream began. Reading it leaves the RTCP report interval alone.
+pub fn NvstFeedbackState.network_metrics(mut f: NvstFeedbackState) -> Option<NetworkMetrics> {
+    let .Some(report) = f.report_snapshot(false) else { return .None }
+    let expected = report.highest_sequence.saturating_sub(f.base_sequence).saturating_add(1)
+    let lost = if report.cumulative_lost > 0 { report.cumulative_lost.to_f64() } else { 0.0 }
+    .Some(NetworkMetrics {
+        jitter_ms: report.jitter.to_f64() / 90.0
+        loss_percent: (lost * 100.0 / std.num.max(expected, 1).to_f64()).min(100.0)
+    })
+}
+
+pub fn NvstFeedbackState.recent_network_metrics(mut f: NvstFeedbackState, now: u64) -> Option<NetworkMetrics> {
+    let counters = NetworkCounters { ssrc: f.video_ssrc, base: f.base_sequence, highest: f.highest_sequence, received: f.received_packets }
+    let .Some(loss_percent) = f.recent_network_metrics.sample(now, counters) else { return .None }
+    .Some(NetworkMetrics { jitter_ms: f.jitter_ticks().to_f64() / 90.0, loss_percent })
+}
+
+priv fn NvstFeedbackState.jitter_ticks(f: NvstFeedbackState) -> u32 { f.reception_timing.jitter.max(0.0).min(4_294_967_295.0).to_u32() }
+
+/// `update_interval` starts a new loss interval; only a report that is sent may do so.
+pub fn NvstFeedbackState.report_snapshot(mut f: NvstFeedbackState, update_interval: bool) -> Option<RtcpReportBlock> {
+    if f.video_ssrc == 0 || f.base_sequence == NO_SEQUENCE { return .None }
+    let expected = f.highest_sequence.wrapping_sub(f.base_sequence).wrapping_add(1)
+    let lost = expected.to_i64() - f.received_packets.to_i64()
+    let fraction_lost: u8 = 0
+    if update_interval {
+        let expected_interval = expected.wrapping_sub(f.report_expected)
+        let received_interval = f.received_packets.wrapping_sub(f.report_received)
+        f.report_expected = expected
+        f.report_received = f.received_packets
+        if expected_interval > 0 {
+            let lost_interval = expected_interval.saturating_sub(received_interval).to_u64()
+            fraction_lost = std.num.min((lost_interval << 8) / expected_interval.to_u64(), 255).to_u8()
+        }
+    }
+    .Some(RtcpReportBlock {
+        media_ssrc: f.video_ssrc
+        fraction_lost
+        cumulative_lost: std.num.max(std.num.min(lost, 0x7f_ffff), -0x80_0000).to_i32()
+        highest_sequence: f.highest_sequence
+        jitter: f.jitter_ticks()
+    })
+}
+
+/// A request over the control channel needs no video SSRC, a PLI does. Sending either is no proof
+/// that a keyframe arrived, so both repeat until one is assembled.
+pub fn NvstFeedbackState.keyframe_request_routes(f: NvstFeedbackState, now: u64, last_attempt: u64, rtcp_open: bool, control_open: bool) -> KeyframeRequestRoutes {
+    if !f.keyframe_needed || webrtc.since(now, last_attempt) < IDR_RETRY_INTERVAL_NS {
+        return KeyframeRequestRoutes { rtcp: false, control: false }
+    }
+    KeyframeRequestRoutes { rtcp: rtcp_open && f.video_ssrc != 0, control: control_open }
+}
+
+/// The feedback state and the presentation timing of one session, for each thread that needs them.
+pub linear struct SharedNvstFeedback {
+    priv state: Shared<Mutex<NvstFeedbackState>>
+    pub presentation: PresentationTimingState
+}
+
+pub fn SharedNvstFeedback.new(frame_pacing_enabled: bool, move presentation: PresentationTimingState) -> SharedNvstFeedback {
+    SharedNvstFeedback { state: Shared.new_mutex(NvstFeedbackState { frame_pacing_enabled }), presentation: move presentation }
+}
+
+pub fn SharedNvstFeedback.share(s: SharedNvstFeedback) -> SharedNvstFeedback {
+    SharedNvstFeedback { state: s.state.share(), presentation: s.presentation.share() }
+}
+
+pub fn SharedNvstFeedback.release(move s: SharedNvstFeedback) {
+    let SharedNvstFeedback { state, presentation } = move s
+    Shared.release_mutex(move state)
+    (move presentation).release()
+}
+
+/// Runs `body` with the state locked. Do no slow work in it: the input path waits on the same lock.
+pub fn SharedNvstFeedback.with<R>(s: SharedNvstFeedback, body: |mut NvstFeedbackState| -> R) -> R {
+    Shared.with_mutex(s.state, body)
+}
+
+pub fn SharedNvstFeedback.activate_presentation(s: SharedNvstFeedback, generation: u64, fps: u32, cloud_gsync: bool, windows_pts: bool) {
+    let mode = s.with({ mut f => f.pacing_feedback_mode() })
+    s.presentation.activate(generation, fps, cloud_gsync, mode, windows_pts)
+}

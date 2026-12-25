@@ -1,0 +1,69 @@
+/// Packs acknowledgements and quality reports into one control message, up to the size the server
+/// allows.
+namespace transport
+
+pub struct ControlReportBatch {
+    max_bytes: u64
+    bytes: Vec<u8>
+    queued_at: Option<u64> = .None
+    frames: Vec<CompletedFrameFeedback> = []
+    qos: Option<QosReport> = .None
+    pub last_qos_report: QosReport = QosReport {}
+    /// `None` until a report is sent, so the first one is due at once.
+    pub last_qos_send: Option<u64> = .None
+    pub frame_acks_sent: u64 = 0
+    pub qos_reports_sent: u64 = 0
+    pub last_ack_frame: Option<u32> = .None
+}
+
+pub fn ControlReportBatch.new(max_bytes: u64) -> ControlReportBatch {
+    ControlReportBatch { max_bytes, bytes: Vec.with_capacity(max_bytes) }
+}
+
+pub fn ControlReportBatch.fits(b: ControlReportBatch, record_len: u64) -> bool { b.bytes.len() + record_len <= b.max_bytes }
+
+/// `record` must fit; see [[ControlReportBatch.fits]].
+pub fn ControlReportBatch.append(mut b: ControlReportBatch, record: [u8], now: u64) {
+    assert b.fits(record.len())
+    if b.queued_at is .None { b.queued_at = .Some(now) }
+    b.bytes.push_bytes(record)
+}
+
+pub fn ControlReportBatch.append_ack(mut b: ControlReportBatch, frame: CompletedFrameFeedback, record: [u8], now: u64) {
+    b.append(record, now)
+    b.frames.push(frame)
+}
+
+pub fn ControlReportBatch.append_qos(mut b: ControlReportBatch, report: QosReport, record: [u8], now: u64) {
+    b.append(record, now)
+    b.qos = .Some(report)
+}
+
+pub fn ControlReportBatch.flush_due(b: ControlReportBatch, now: u64) -> bool {
+    if b.qos is .Some(_) { return true }
+    let .Some(queued_at) = b.queued_at else { return false }
+    webrtc.since(now, queued_at) >= QOS_REPORT_INTERVAL_NS
+}
+
+/// Keeps the batch for another try when `send` returns false.
+pub fn ControlReportBatch.flush(mut b: ControlReportBatch, now: u64, feedback: SharedNvstFeedback, send: |[u8]| -> bool) -> bool {
+    if b.bytes.is_empty() { return true }
+    if !send(b.bytes) { return false }
+    if !b.frames.is_empty() {
+        feedback.with({ mut f =>
+            for i in 0..b.frames.len() { f.stage_timings.record_ack_queued(b.frames[i].assembled_at, b.frames[i].accepted_at, now) }
+        })
+        b.frame_acks_sent += b.frames.len()
+        b.last_ack_frame = .Some(b.frames[b.frames.len() - 1].frame_number)
+        b.frames.clear()
+    }
+    if b.qos is .Some(report) {
+        b.last_qos_report = report
+        b.last_qos_send = .Some(now)
+        b.qos_reports_sent += 1
+        b.qos = .None
+    }
+    b.bytes.clear()
+    b.queued_at = .None
+    true
+}

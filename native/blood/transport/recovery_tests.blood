@@ -1,0 +1,512 @@
+/// Invalidation and receiver tests from `nvst_recovery_tests.rs`, `nvst_progress_tests.rs`,
+/// `nvst_qos_tests.rs` and `nvst.rs`.
+namespace transport
+
+priv const HANDOFF: str = r#""clientUdpPort":49005,"videoPeerIp":"192.0.2.20","videoPeerPort":5004,"srtpAesKeyHex":"000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F","srtpSaltHex":"00000000000000009ECA935E","codec":"H264","rtpPayloadType":96,"rtpSsrc":287454020,"reorderWindowPackets":4,"maxAccessUnitBytes":4096,"timeoutMs":500"#
+
+/// The usual handoff; a member in `overrides` replaces the one it repeats.
+priv fn handoff(overrides: str) -> std.json.Value fails { std.json.Bad } {
+    let more = if overrides.len() == 0 { "" } else { ",$overrides" }
+    protocol.parse_value(std.bytes.of_str("{$HANDOFF$more}"))?
+}
+
+priv fn config(overrides: str) -> NvstVideoConfig fails { std.json.Bad, NvstConfigError } {
+    NvstVideoConfig.from_legacy_handoff(handoff(overrides)?, .None)?
+}
+
+priv fn peer() -> std.sys.SocketAddr { address("192.0.2.20", 5004) }
+
+priv fn address(ip: str, port: u16) -> std.sys.SocketAddr {
+    let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(ip, port)
+    parsed ?? std.sys.SocketAddr.unspecified(port)
+}
+
+priv fn access_unit(frame_index: u32, frame_type: Option<NvstFrameType>) -> EncodedVideoAccessUnit {
+    EncodedVideoAccessUnit {
+        codec: .H264
+        timestamp: 0
+        frame_index
+        first_stream_packet_index: 0
+        frame_type
+        sender_timing: .None
+        keyframe: false
+        contiguous: true
+        bytes: []
+    }
+}
+
+/// A receiver, the key that seals its packets, and the events of the last call.
+linear struct TestStream {
+    receiver: NvstVideoReceiver
+    key: NvstSrtpMaterial
+    events: Vec<NvstReceiveEvent>
+}
+
+priv fn stream(overrides: str) -> TestStream needs { base.crypto.Native, protocol.log.LogSink } fails { std.json.Bad, NvstConfigError } {
+    let settings = config(overrides)?
+    let key = config(overrides)?.srtp
+    let feedback = settings.new_feedback(PresentationTimingState.new())
+    TestStream { receiver: NvstVideoReceiver.new(move settings, move feedback, T0), key: move key, events: [] }
+}
+
+/// The window the recovery tests use; the usual handoff has one of four packets.
+priv const WIDE: str = r#""reorderWindowPackets":1024"#
+
+fn TestStream.release(move s: TestStream) needs { base.crypto.Native } {
+    let TestStream { receiver, .. } = move s
+    (move receiver).release()
+}
+
+fn TestStream.seal(s: TestStream, packet: [u8]) -> Vec<u8> needs { base.crypto.Native } {
+    let sealed: Option<Vec<u8>> = try protect_for_test(s.key, packet, 0)
+    sealed ?? []
+}
+
+fn TestStream.push(mut s: TestStream, packet: [u8], after: u64) needs { base.crypto.Native, protocol.log.LogSink } {
+    let sealed = s.seal(packet)
+    s.push_sealed(peer(), sealed, after)
+}
+
+fn TestStream.push_sealed(mut s: TestStream, source: std.sys.SocketAddr, datagram: [u8], after: u64) needs { base.crypto.Native, protocol.log.LogSink } {
+    s.events.clear()
+    s.receiver.process_datagram(source, datagram, T0 + after, mut s.events)
+}
+
+fn TestStream.poll(mut s: TestStream, after: u64) needs { protocol.log.LogSink } {
+    s.events.clear()
+    s.receiver.poll_recovery(T0 + after, mut s.events)
+}
+
+@derive(Copy, Eq)
+struct Delivered { index: u32, keyframe: bool, contiguous: bool }
+
+priv fn seen_frame(index: u32, keyframe: bool, contiguous: bool) -> Delivered { Delivered { index, keyframe, contiguous } }
+
+fn TestStream.delivered(s: TestStream) -> Vec<Delivered> {
+    let out: Vec<Delivered> = []
+    for event in s.events {
+        if event is .Frame(frame) { out.push(seen_frame(frame.frame_index, frame.keyframe, frame.contiguous)) }
+    }
+    out
+}
+
+fn TestStream.frames(mut s: TestStream, packet: [u8], after: u64) -> Vec<Delivered> needs { base.crypto.Native, protocol.log.LogSink } {
+    s.push(packet, after)
+    s.delivered()
+}
+
+fn TestStream.gaps(s: TestStream) -> Vec<PacketRange> {
+    let out: Vec<PacketRange> = []
+    for event in s.events {
+        if event is .RecoveryNeeded(recovery) && recovery is .PacketGap(missing) { out.push(missing) }
+    }
+    out
+}
+
+/// The reason, when the last call did nothing but drop one packet.
+fn TestStream.dropped(s: TestStream) -> Option<NvstDropReason> {
+    if s.events.len() == 1 && s.events[0] is .Dropped(reason) { .Some(reason) } else { .None }
+}
+
+fn TestStream.keyframe_pending(s: TestStream) -> bool { s.receiver.feedback.with({ mut f => f.keyframe_request_pending() }) }
+
+fn TestStream.take_nack(s: TestStream, now: u64) -> Option<NackRange> { s.receiver.feedback.with({ mut f => f.take_nack(now, .None) }) }
+
+fn TestStream.take_range(s: TestStream) -> Option<FrameRange> { s.receiver.feedback.with({ mut f => f.frame_invalidation.take() }) }
+
+fn TestStream.stats(s: TestStream) -> str { s.receiver.feedback.with({ mut f => f.frame_invalidation.stats() }) }
+
+priv fn lost(first: u64, last: u64) -> Option<FrameRange> { .Some(FrameRange { first, last }) }
+
+priv fn typed_frame(sequence: u16, frame: u32, frame_type: u8, nal: u8) -> Vec<u8> {
+    build_plaintext_rtp(sequence, ALL_FLAGS, frame, [1, 0, 0, frame_type, 0, 0, 0, 0, 0, 0, 0, 1, nal, 0x88])
+}
+
+priv fn plain_frame(sequence: u16, frame: u32, nal: u8) -> Vec<u8> { build_plaintext_rtp(sequence, ALL_FLAGS, frame, [0, 0, 0, 1, nal, 0x88]) }
+
+priv const PAST_DEADLINE: u64 = REORDER_DEQUEUE_TIMEOUT_NS + 1_000_000
+
+/// Frames 1 (I) and 2 (P) arrive, frame 3 is lost for good, and the timeout releases 4 and 5.
+fn TestStream.lose_frame_three(mut s: TestStream) needs { base.crypto.Native, protocol.log.LogSink } {
+    assert s.frames(typed_frame(0, 1, 2, 0x65), 0) == [seen_frame(1, true, true)]
+    assert s.frames(typed_frame(1, 2, 1, 0x41), 0) == [seen_frame(2, false, true)]
+    s.push(typed_frame(3, 4, 1, 0x41), 0)
+    assert s.events.is_empty()
+    assert s.take_nack(T0) == nacks(2, 2)
+    s.push(typed_frame(4, 5, 1, 0x41), PAST_DEADLINE)
+}
+
+test "assembled frames carry the gs frame type and sender frame index" {
+    let kinds: [(u8, NvstFrameType); 7] = [(1, .P), (2, .I), (3, .Header), (4, .IntraRefresh), (5, .RefPicI), (6, .NonRefP), (9, .Unknown(9))]
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for (wire, expected) in kinds {
+            let s = stream(WIDE)?
+            defer TestStream.release(move s)
+            s.push(typed_frame(0, 77, wire, 0x41), 0)
+            assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_type == .Some(expected) && frame.frame_index == 77
+        }
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(plain_frame(0, 78, 0x65), 0)
+        assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_type is .None
+    }
+}
+
+test "unrecoverable loss invalidates the lost range and resumes on a clearing frame" {
+    let cases: [(u8, u8, bool, str); 3] = [
+        (5, 0x41, false, "rfiRecoveredI=0 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=1"),
+        (4, 0x41, false, "rfiRecoveredI=0 rfiRecoveredIntraRefresh=1 rfiRecoveredRefPicI=0"),
+        (2, 0x65, true, "rfiRecoveredI=1 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=0"),
+    ]
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for (frame_type, nal, keyframe, recovered) in cases {
+            let s = stream(WIDE)?
+            defer TestStream.release(move s)
+            s.lose_frame_three()
+            assert s.gaps() == [PacketRange { first: 2, last: 2 }] && s.delivered().is_empty()
+            assert s.take_range() == lost(3, 3) && !s.keyframe_pending()
+            assert s.frames(typed_frame(5, 6, 1, 0x41), 60 * MS).is_empty()
+            assert s.frames(typed_frame(6, 7, frame_type, nal), 70 * MS) == [seen_frame(7, keyframe, true)]
+            assert s.frames(typed_frame(7, 8, 1, 0x41), 80 * MS) == [seen_frame(8, false, true)]
+            assert s.take_range() is .None && !s.keyframe_pending()
+            assert s.stats() == "rfiSent=0 rfiDropped=3 $recovered rfiIdrBackstop=0"
+            assert s.receiver.media.frames_emitted == 4
+        }
+    }
+}
+
+test "further loss during invalidation extends the pending range" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.lose_frame_three()
+        assert s.take_range() == lost(3, 3)
+        s.push(typed_frame(6, 8, 1, 0x41), 60 * MS)
+        assert s.events.is_empty()
+        assert s.frames(typed_frame(7, 9, 6, 0x01), 60 * MS + PAST_DEADLINE).is_empty()
+        assert s.take_range() == lost(3, 7)
+        assert s.stats().contains("rfiDropped=4") && !s.keyframe_pending()
+    }
+}
+
+test "header frames pass during invalidation" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.lose_frame_three()
+        assert s.frames(typed_frame(5, 6, 3, 0x67), 60 * MS) == [seen_frame(6, false, true)]
+        assert s.frames(typed_frame(6, 7, 1, 0x41), 61 * MS).is_empty()
+        assert s.stats().contains("rfiDropped=3")
+    }
+}
+
+test "a lost frame followed by a header frame is still invalidated" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(typed_frame(0, 1, 2, 0x65), 0)
+        s.push(typed_frame(2, 3, 3, 0x67), 0)
+        assert s.frames(typed_frame(3, 4, 1, 0x41), PAST_DEADLINE) == [seen_frame(3, false, true)]
+        assert s.take_range() == lost(2, 2)
+        assert s.stats().contains("rfiDropped=1")
+    }
+}
+
+test "invalidation without a clearing frame falls back to idr after the cooldown" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.lose_frame_three()
+        assert s.frames(typed_frame(5, 6, 1, 0x41), PAST_DEADLINE + RFI_BACKSTOP_TIMEOUT_NS - MS).is_empty()
+        assert !s.keyframe_pending()
+        assert s.frames(typed_frame(6, 7, 1, 0x41), PAST_DEADLINE + RFI_BACKSTOP_TIMEOUT_NS).is_empty()
+        assert s.keyframe_pending()
+        assert s.frames(typed_frame(7, 8, 1, 0x41), PAST_DEADLINE + 2 * RFI_BACKSTOP_TIMEOUT_NS).is_empty()
+        assert s.frames(typed_frame(8, 9, 2, 0x65), PAST_DEADLINE + 3 * RFI_BACKSTOP_TIMEOUT_NS) == [seen_frame(9, true, true)]
+        assert !s.keyframe_pending()
+        assert s.stats() == "rfiSent=0 rfiDropped=5 rfiRecoveredI=1 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=0 rfiIdrBackstop=1"
+    }
+}
+
+test "an incomplete frame is invalidated once the next frame assembles" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(typed_frame(0, 1, 2, 0x65), 0)
+        let truncated = typed_frame(1, 2, 1, 0x41)
+        truncated[24] = FLAG_SOF | FLAG_CONTAINS_PIC_DATA
+        s.push(truncated, 0)
+        assert s.events.is_empty()
+        let skipped = build_plaintext_rtp(2, FLAG_EOF, 2, b"\x55")
+        skipped.put_u32_le(16, 5 << 8)
+        s.push(skipped, 0)
+        assert s.dropped() == .Some(.FrameDiscontinuity) && !s.keyframe_pending()
+        assert s.frames(typed_frame(3, 3, 1, 0x41), 0).is_empty()
+        assert s.take_range() == lost(2, 2) && !s.keyframe_pending()
+    }
+}
+
+test "nack recovered frames are never invalidated" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(typed_frame(0, 1, 2, 0x65), 0)
+        s.push(typed_frame(1, 2, 1, 0x41), 0)
+        s.push(typed_frame(3, 4, 1, 0x41), 0)
+        assert s.events.is_empty()
+        assert s.take_nack(T0) == nacks(2, 2)
+        assert s.frames(typed_frame(2, 3, 1, 0x41), 20 * MS) == [seen_frame(3, false, true), seen_frame(4, false, true)]
+        assert s.receiver.media.recovered_retransmissions == 1
+        assert s.take_range() is .None && !s.keyframe_pending()
+        assert s.stats() == "rfiSent=0 rfiDropped=0 rfiRecoveredI=0 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=0 rfiIdrBackstop=0"
+    }
+}
+
+test "headerless streams keep the immediate keyframe recovery" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(plain_frame(0, 1, 0x65), 0)
+        s.push(plain_frame(2, 3, 0x41), 0)
+        assert s.frames(plain_frame(3, 4, 0x41), PAST_DEADLINE) == [seen_frame(3, false, false), seen_frame(4, false, true)]
+        assert s.keyframe_pending() && s.take_range() is .None
+    }
+}
+
+test "a sender frame gap without packet loss starts invalidation" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        assert s.frames(typed_frame(0, 10, 2, 0x65), 0) == [seen_frame(10, true, true)]
+        assert s.frames(typed_frame(1, 12, 1, 0x41), 0).is_empty()
+        assert s.take_range() == lost(11, 11) && !s.keyframe_pending()
+    }
+}
+
+test "canonical gs headers mask priority and reject bad signatures" {
+    let kinds: [(u8, NvstFrameType); 3] = [(2, .I), (4, .IntraRefresh), (5, .RefPicI)]
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        for priority in 0..16 {
+            for (wire, expected) in kinds {
+                let s = stream(WIDE)?
+                defer TestStream.release(move s)
+                s.push(build_plaintext_rtp(0, FLAG_SOF | FLAG_EOF, 7, [0x47, 0x53, 1, (priority.to_u8() << 4) | wire, 0, 0, 0, 1, 0x41, 0x88]), 0)
+                assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_type == .Some(expected)
+            }
+        }
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(build_plaintext_rtp(0, FLAG_SOF | FLAG_EOF, 7, b"\x47\x53\x00\x00\x00\x01\x65"), 0)
+        assert s.events.len() == 1 && s.events[0] is .Frame(frame) && frame.frame_type is .None
+    }
+}
+
+test "timer expiry drains a buffered successor without another packet" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(typed_frame(0, 10, 2, 0x65), 0)
+        s.push(typed_frame(2, 12, 1, 0x41), 0)
+        assert s.events.is_empty()
+        s.poll(REORDER_DEQUEUE_TIMEOUT_NS - 1)
+        assert s.events.is_empty()
+        s.poll(REORDER_DEQUEUE_TIMEOUT_NS)
+        assert s.events.len() == 1 && s.gaps() == [PacketRange { first: 1, last: 1 }]
+        assert s.take_range() == lost(11, 11)
+        s.poll(REORDER_DEQUEUE_TIMEOUT_NS)
+        assert s.events.is_empty()
+    }
+}
+
+test "rfi retries preserve the episode deadline and stop on recovery" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(typed_frame(0, 10, 2, 0x65), 0)
+        s.push(typed_frame(1, 12, 1, 0x41), 0)
+        assert s.take_range() == lost(11, 11)
+        s.receiver.feedback.with({ mut f => f.frame_invalidation.record_sent(T0 + 50 * MS) })
+        s.poll(149 * MS)
+        assert s.take_range() is .None
+        s.poll(150 * MS)
+        assert s.take_range() == lost(11, 11)
+        s.receiver.feedback.with({ mut f => f.frame_invalidation.record_sent(T0 + 150 * MS) })
+        s.push(typed_frame(2, 14, 1, 0x41), 200 * MS)
+        assert s.take_range() == lost(11, 13)
+        s.receiver.feedback.with({ mut f => f.frame_invalidation.record_sent(T0 + 200 * MS) })
+        s.poll(RFI_BACKSTOP_TIMEOUT_NS)
+        assert s.keyframe_pending()
+        s.push(typed_frame(3, 15, 2, 0x65), 260 * MS)
+        s.poll(1_000 * MS)
+        assert s.take_range() is .None && !s.keyframe_pending()
+    }
+}
+
+/// One of the two data packets of a frame that is a single FEC block. Its parity packet, index
+/// `3 * frame + 2`, is never sent, so a frame that loses a data packet stays broken.
+priv fn typed_fec_packet(frame: u32, frame_type: u8, shard: u32) -> Vec<u8> {
+    let nal: u8 = if frame_type == 2 { 0x65 } else { 0x41 }
+    let flag = if shard == 0 { FLAG_SOF } else { FLAG_EOF }
+    let head: Vec<u8> = [1, 0, 0, frame_type, 0, 0, 0, 0, 0, 0, 0, 1, nal, 0x88]
+    let tail: Vec<u8> = [0x99]
+    let packet = build_plaintext_rtp((frame * 3 + shard).to_u16(), flag | FLAG_CONTAINS_PIC_DATA, frame, if shard == 0 { head } else { tail })
+    packet.put_u32_le(28, (50 << 4) | (shard << 12) | (2 << 22))
+    packet
+}
+
+fn TestStream.fec_frame(mut s: TestStream, frame: u32, frame_type: u8, after: u64) -> Vec<Delivered> needs { base.crypto.Native, protocol.log.LogSink } {
+    let frames = s.frames(typed_fec_packet(frame, frame_type, 0), after)
+    frames.append_copy(s.frames(typed_fec_packet(frame, frame_type, 1), after))
+    frames
+}
+
+fn TestStream.damaged_fec_frame(mut s: TestStream, frame: u32, after: u64) needs { base.crypto.Native, protocol.log.LogSink } {
+    s.push(typed_fec_packet(frame, 1, 0), after)
+    assert s.events.is_empty()
+}
+
+test "consecutive damaged frames share one nack window" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        assert s.fec_frame(1, 2, 0) == [seen_frame(1, true, true)]
+        assert s.fec_frame(2, 1, 0) == [seen_frame(2, false, true)]
+        // Frames 3, 4 and 5 each lose a packet. Each loss is evident when the next frame starts.
+        s.damaged_fec_frame(3, 0)
+        s.damaged_fec_frame(4, MS)
+        assert s.take_nack(T0 + MS) == nacks(10, 10)
+        s.damaged_fec_frame(5, 2 * MS)
+        assert s.fec_frame(6, 1, 3 * MS).is_empty()
+        // The other two are requested at once, ahead of the retry for the first.
+        assert s.take_nack(T0 + 5 * MS) == nacks(13, 13)
+        assert s.take_nack(T0 + 5 * MS) == nacks(16, 16)
+        assert s.take_nack(T0 + 5 * MS) == nacks(10, 10)
+        s.poll(52 * MS)
+        assert s.events.is_empty()
+        s.poll(53 * MS)
+        assert s.gaps() == [PacketRange { first: 10, last: 10 }]
+        s.poll(55 * MS)
+        assert s.gaps() == [PacketRange { first: 13, last: 13 }, PacketRange { first: 16, last: 16 }]
+        assert s.delivered().is_empty()
+        assert s.take_range() == lost(3, 5)
+        assert s.fec_frame(7, 2, 60 * MS) == [seen_frame(7, true, true)]
+        assert s.receiver.media.packet_gap_recoveries == 3
+        assert s.stats() == "rfiSent=0 rfiDropped=1 rfiRecoveredI=1 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=0 rfiIdrBackstop=0"
+    }
+}
+
+test "giving up on a gap keeps the requests for later gaps" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        assert s.fec_frame(1, 2, 0) == [seen_frame(1, true, true)]
+        s.damaged_fec_frame(2, 0)
+        assert s.fec_frame(3, 1, MS).is_empty()
+        s.damaged_fec_frame(4, 30 * MS)
+        assert s.fec_frame(5, 1, 31 * MS).is_empty()
+        let sent_at = T0 + 31 * MS
+        assert s.take_nack(sent_at) == nacks(7, 7)
+        assert s.take_nack(sent_at) == nacks(13, 13)
+        s.poll(53 * MS)
+        assert s.gaps() == [PacketRange { first: 7, last: 7 }]
+        s.receiver.feedback.with({ mut f =>
+            assert f.pending_nacks.len() == 1
+            let kept = f.pending_nacks[0]
+            assert kept.index == 13 && kept.attempts == 1 && kept.last_sent_at == .Some(sent_at)
+        })
+    }
+}
+
+test "multiple reorder gaps do not revalidate post gap references" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(WIDE)?
+        defer TestStream.release(move s)
+        s.push(plain_frame(0, 0, 0x65), 0)
+        s.push(plain_frame(2, 2, 0x65), 0)
+        s.push(plain_frame(1028, 100, 0x61), 0)
+        s.push(plain_frame(1029, 101, 0x61), PAST_DEADLINE)
+        assert s.events[0] is .RecoveryNeeded(recovery) && recovery is .PacketGap(_)
+        assert s.delivered() == [seen_frame(100, false, false), seen_frame(101, false, true)]
+        assert s.keyframe_pending()
+    }
+}
+
+priv struct Decider {
+    feedback: NvstFeedbackState = NvstFeedbackState {}
+    invalidation: FrameInvalidation = FrameInvalidation {}
+}
+
+/// Whether the frame is admitted, and whether it is marked contiguous.
+priv fn Decider.admit(mut d: Decider, frame_index: u32, frame_type: Option<NvstFrameType>, loss_before: bool) -> (bool, bool) needs { protocol.log.LogSink } {
+    let frame = access_unit(frame_index, frame_type)
+    let admitted = d.invalidation.admit(mut frame, loss_before, T0, mut d.feedback)
+    (admitted, frame.contiguous)
+}
+
+priv fn Decider.poll(mut d: Decider, now: u64) { d.invalidation.poll_backstop(now, RFI_BACKSTOP_TIMEOUT_NS, mut d.feedback) }
+
+test "loss without a frame number gap requests an idr immediately" {
+    provide { protocol.log.LogSink } {
+        let d = Decider {}
+        assert d.admit(10, .Some(.P), false).0
+        assert d.invalidation.lose(T0)
+        assert !d.admit(11, .Some(.P), true).0
+        assert d.feedback.frame_invalidation.take() is .None && d.feedback.keyframe_request_pending()
+        d.poll(T0 + RFI_BACKSTOP_TIMEOUT_NS)
+        assert d.feedback.frame_invalidation.stats().ends_with("rfiIdrBackstop=1")
+        assert d.admit(12, .Some(.RefPicI), false) == (true, true)
+    }
+}
+
+test "frames without a type end invalidation through the keyframe path" {
+    provide { protocol.log.LogSink } {
+        let d = Decider {}
+        assert !d.invalidation.lose(T0)
+        assert d.admit(1, .Some(.P), false).0
+        assert d.invalidation.lose(T0)
+        assert d.admit(3, .None, true) == (true, false)
+        assert d.feedback.keyframe_request_pending() && d.feedback.frame_invalidation.take() is .None
+        assert !d.invalidation.lose(T0)
+    }
+}
+
+test "an unanswered or unsent invalidation does not disable the next one" {
+    provide { protocol.log.LogSink } {
+        for sent in [true, false] {
+            let d = Decider {}
+            assert d.admit(1, .Some(.P), false).0
+            assert d.invalidation.lose(T0)
+            assert !d.admit(3, .Some(.P), true).0
+            assert d.feedback.frame_invalidation.take() == lost(2, 2)
+            if sent { d.feedback.frame_invalidation.record_sent(T0) } else { d.feedback.frame_invalidation.restore(FrameRange { first: 2, last: 2 }) }
+            d.poll(T0 + RFI_BACKSTOP_TIMEOUT_NS)
+            assert d.feedback.keyframe_request_pending()
+            assert d.feedback.frame_invalidation.stats().ends_with("rfiIdrBackstop=1")
+            assert d.admit(5, .Some(.I), true).0
+            assert d.invalidation.lose(T0 + RFI_BACKSTOP_TIMEOUT_NS)
+        }
+    }
+}
+
+test "recovery discards an invalidation that was not sent yet" {
+    provide { protocol.log.LogSink } {
+        let d = Decider {}
+        assert d.admit(1, .Some(.P), false).0
+        assert d.invalidation.lose(T0)
+        assert !d.admit(3, .Some(.P), true).0
+        assert d.admit(4, .Some(.RefPicI), false).0
+        assert d.feedback.frame_invalidation.take() is .None
+
+        assert d.invalidation.lose(T0)
+        assert !d.admit(6, .Some(.P), true).0
+        assert d.feedback.frame_invalidation.take() == lost(5, 5)
+        assert d.admit(7, .Some(.IntraRefresh), false).0
+        d.feedback.frame_invalidation.restore(FrameRange { first: 5, last: 5 })
+        assert d.feedback.frame_invalidation.take() is .None
+
+        assert d.invalidation.lose(T0)
+        assert !d.admit(9, .Some(.P), true).0
+        d.invalidation.reset(mut d.feedback)
+        assert d.feedback.frame_invalidation.take() is .None
+    }
+}

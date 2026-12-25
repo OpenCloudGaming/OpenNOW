@@ -1,0 +1,553 @@
+/// Loss-feedback tests from `nvst.rs`, `nvst_nack_tests.rs` and `nvst_qos_tests.rs`.
+namespace transport
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn NvstFeedbackState.publish_stream(mut f: NvstFeedbackState, ssrc: u32, sequence: u32, timestamp: u32, now: u64) {
+    f.publish_stream_packet(ssrc, sequence, timestamp, now, .None)
+}
+
+priv fn routes(rtcp: bool, control: bool) -> KeyframeRequestRoutes { KeyframeRequestRoutes { rtcp, control } }
+
+priv fn nacks(first: u64, last: u64) -> Option<NackRange> { .Some(NackRange { first, last }) }
+
+test "startup keyframe control request does not wait for video ssrc" {
+    let f = NvstFeedbackState {}
+    let previous = T0 - IDR_RETRY_INTERVAL_NS
+    f.request_keyframe()
+    assert f.stream_ssrc() is .None
+    assert f.keyframe_request_routes(T0, previous, false, false) == routes(false, false)
+    assert f.keyframe_request_pending()
+    assert f.keyframe_request_routes(T0, previous, true, false) == routes(false, false)
+    assert f.keyframe_request_routes(T0, previous, false, true) == routes(false, true)
+    assert f.keyframe_request_routes(T0, previous, true, true) == routes(false, true)
+    f.publish_stream(7, 10, 90_000, T0)
+    assert f.keyframe_request_routes(T0, previous, true, true) == routes(true, true)
+    assert f.keyframe_request_routes(T0, previous, true, false) == routes(true, false)
+}
+
+test "healthy startup does not request idr" {
+    let f = NvstFeedbackState {}
+    assert !f.keyframe_request_pending()
+    assert f.keyframe_request_routes(T0, T0 - IDR_RETRY_INTERVAL_NS, true, true) == routes(false, false)
+}
+
+test "keyframe retries are bounded and stop only on assembled keyframe" {
+    provide { protocol.log.LogSink } {
+        let f = NvstFeedbackState {}
+        f.request_keyframe()
+        f.publish_stream(7, 10, 90_000, T0)
+        assert f.keyframe_request_routes(T0, T0 - IDR_RETRY_INTERVAL_NS, true, true) == routes(true, true)
+        assert f.keyframe_request_pending()
+        assert f.keyframe_request_routes(T0, T0, true, true) == routes(false, false)
+        assert f.keyframe_request_routes(T0 + IDR_RETRY_INTERVAL_NS - MS, T0, true, true) == routes(false, false)
+        let retry_at = T0 + IDR_RETRY_INTERVAL_NS
+        assert f.keyframe_request_routes(retry_at, T0, true, true) == routes(true, true)
+        let frame = access_unit(42, .None)
+        f.publish_completed_frame(frame)
+        assert f.keyframe_request_pending()
+        frame.keyframe = true
+        f.publish_completed_frame(frame)
+        assert !f.keyframe_request_pending()
+        assert f.keyframe_request_routes(retry_at, T0, true, true) == routes(false, false)
+        f.request_keyframe()
+        assert f.keyframe_request_routes(retry_at, T0, true, true) == routes(true, true)
+    }
+}
+
+test "network telemetry preserves rtcp interval and reports real loss" {
+    let f = NvstFeedbackState {}
+    assert f.network_metrics() is .None
+    f.publish_stream(7, 100, 90_000, T0)
+    f.publish_stream(7, 102, 93_000, T0 + 40 * MS)
+    let .Some(first) = f.network_metrics() else { fail std.NotFound {} }
+    assert first.jitter_ms > 0.0
+    assert (first.loss_percent - 100.0 / 3.0).abs() < 0.001
+    assert f.network_metrics() == .Some(first)
+    assert f.report_snapshot(true) is .Some(report) && report.cumulative_lost == 1 && report.fraction_lost > 0
+}
+
+priv fn counters(highest: u32, received: u32) -> NetworkCounters { NetworkCounters { ssrc: 7, base: 100, highest, received } }
+
+test "recent network loss recovers on the next healthy interval" {
+    let recent = RecentNetworkMetrics {}
+    assert recent.sample(T0, counters(100, 1)) is .None
+    assert recent.sample(T0 + SECOND, counters(110, 6)) == .Some(50.0)
+    for second in 2..5 {
+        assert recent.sample(T0 + second * SECOND, counters((100 + second * 10).to_u32(), (second * 10 - 4).to_u32())) == .Some(0.0)
+    }
+}
+
+test "recent network sampling is bounded and does not manufacture intervals" {
+    let recent = RecentNetworkMetrics {}
+    for millis in 0..10_001 {
+        let sampled = recent.sample(T0 + millis * MS, counters((100 + millis).to_u32(), (1 + millis).to_u32()))
+        assert sampled == (if millis > 0 && millis % 1_000 == 0 { .Some(0.0) } else { .None })
+        assert recent.previous is .Some(p) && p.at == T0 + millis / 1_000 * SECOND
+    }
+    let previous = recent.previous
+    for second in 10..21 {
+        assert recent.sample(T0 + second * SECOND, counters(10_100, 10_001)) is .None
+        assert recent.previous == previous
+    }
+    assert recent.sample(T0 + 21 * SECOND, counters(10_110, 10_011)) is .None
+    assert recent.previous is .Some(p) && p.at == T0 + 21 * SECOND
+    assert recent.sample(T0 + 22 * SECOND, counters(10_120, 10_021)) == .Some(0.0)
+}
+
+test "recent network sampling rejects stale and nonadvancing times" {
+    let recent = RecentNetworkMetrics {}
+    assert recent.sample(T0, counters(100, 1)) is .None
+    assert recent.sample(T0, counters(110, 11)) is .None
+    assert recent.sample(T0 - SECOND, counters(110, 11)) is .None
+    assert recent.previous == .Some(NetworkSample { at: T0, counters: counters(100, 1) })
+    assert recent.sample(T0 + RECENT_NETWORK_MAX_SAMPLE_GAP_NS + MS, counters(110, 11)) is .None
+    assert recent.previous is .Some(p) && p.counters == counters(110, 11)
+}
+
+test "recent network loss clamps late recovery and requires traffic" {
+    let recent = RecentNetworkMetrics {}
+    assert recent.sample(T0, counters(110, 6)) is .None
+    assert recent.sample(T0 + SECOND, counters(110, 11)) is .None
+    assert recent.sample(T0 + 2 * SECOND, counters(120, 26)) == .Some(0.0)
+    let previous = recent.previous
+    assert recent.sample(T0 + 3 * SECOND, counters(130, 26)) is .None
+    assert recent.previous == previous
+}
+
+test "recent network sampling resets on stream and counter epoch changes" {
+    let other_stream = counters(120, 16)
+    other_stream.ssrc = 8
+    let other_base = counters(120, 16)
+    other_base.base = 101
+    for replacement in [other_stream, other_base, counters(105, 16), counters(120, 2)] {
+        let recent = RecentNetworkMetrics {}
+        let _ = recent.sample(T0, counters(100, 1))
+        assert recent.sample(T0 + SECOND, counters(110, 6)) == .Some(50.0)
+        assert recent.sample(T0 + 2 * SECOND, replacement) is .None
+        assert recent.previous == .Some(NetworkSample { at: T0 + 2 * SECOND, counters: replacement })
+        let later = replacement
+        later.highest += 10
+        later.received += 10
+        assert recent.sample(T0 + 3 * SECOND, later) == .Some(0.0)
+    }
+}
+
+test "recent network sampling clears unbound and invalid counters" {
+    let unbound = counters(110, 6)
+    unbound.ssrc = 0
+    let no_base = counters(110, 6)
+    no_base.base = NO_SEQUENCE
+    for invalid in [unbound, no_base, counters(99, 6)] {
+        let recent = RecentNetworkMetrics {}
+        let _ = recent.sample(T0, counters(100, 1))
+        assert recent.sample(T0 + SECOND, invalid) is .None
+        assert recent.previous is .None
+    }
+}
+
+test "recent network telemetry preserves cumulative metrics and rtcp intervals" {
+    let f = NvstFeedbackState {}
+    assert f.recent_network_metrics(T0) is .None
+    f.publish_stream(7, 100, 90_000, T0)
+    assert f.recent_network_metrics(T0) is .None
+    assert f.report_snapshot(true) is .Some(r) && r.fraction_lost == 0
+    f.publish_stream(7, 102, 93_000, T0 + SECOND)
+    let .Some(recent) = f.recent_network_metrics(T0 + SECOND) else { fail std.NotFound {} }
+    assert recent.jitter_ms > 0.0 && recent.loss_percent == 50.0
+    assert f.report_expected == 1 && f.report_received == 1
+    assert f.recent_network_metrics(T0 + SECOND) is .None
+    assert f.network_metrics() is .Some(total) && total.jitter_ms == recent.jitter_ms && (total.loss_percent - 100.0 / 3.0).abs() < 0.001
+    assert f.report_snapshot(true) is .Some(report) && report.fraction_lost == 128 && report.cumulative_lost == 1
+    for second in 2..5 {
+        let at = T0 + second * SECOND
+        f.publish_stream(7, (101 + second).to_u32(), (90_000 + second * 3_000).to_u32(), at)
+        assert f.recent_network_metrics(at) is .Some(now) && now.loss_percent == 0.0
+    }
+    assert f.network_metrics() is .Some(after) && after.loss_percent > 0.0
+    assert f.report_expected == 3 && f.report_received == 2
+    assert f.report_snapshot(true) is .Some(last) && last.fraction_lost == 0
+}
+
+test "receiver report tracks loss interval and late recovery" {
+    let f = NvstFeedbackState {}
+    f.publish_stream(7, 10, 1_000, T0)
+    f.publish_stream(7, 12, 2_800, T0 + 20 * MS)
+    assert f.report_snapshot(true) == .Some(RtcpReportBlock { media_ssrc: 7, fraction_lost: 85, cumulative_lost: 1, highest_sequence: 12, jitter: 0 })
+    f.publish_stream(7, 12, 1_900, T0 + 10 * MS)
+    assert f.report_snapshot(true) is .Some(recovered) && recovered.cumulative_lost == 0 && recovered.fraction_lost == 0
+}
+
+test "duplicate rtp timestamps do not inflate interarrival jitter" {
+    let f = NvstFeedbackState {}
+    f.publish_stream(7, 10, 1_000, T0)
+    f.publish_stream(7, 11, 1_000, T0 + 10 * MS)
+    f.publish_stream(7, 12, 2_800, T0 + 20 * MS)
+    assert f.report_snapshot(false) is .Some(report) && report.jitter == 0
+}
+
+test "readiness requires dtls or authenticated peer media" {
+    let f = NvstFeedbackState {}
+    assert !f.authenticated_transport_ready()
+    f.record_socket_receive(.Video, false, true, 10)
+    f.record_socket_receive(.Video, true, false, 10)
+    assert !f.authenticated_transport_ready()
+    f.record_socket_receive(.Video, true, true, 10)
+    assert f.authenticated_transport_ready()
+    let dtls = NvstFeedbackState {}
+    dtls.set_dtls_ready()
+    assert dtls.authenticated_transport_ready()
+}
+
+test "stream socket receive byte counts saturate" {
+    let f = NvstFeedbackState {}
+    f.bundle_receive_bytes = std.u64.MAX - 1
+    f.record_socket_receive(.Bundle, true, true, 0)
+    assert f.socket_receive_bytes() == std.u64.MAX - 1
+    f.record_socket_receive(.Bundle, true, true, 2)
+    assert f.socket_receive_bytes() == std.u64.MAX
+    f.record_socket_receive(.Video, true, true, 1)
+    assert f.socket_receive_bytes() == std.u64.MAX
+}
+
+test "pending nack ranges are chunked without discarding tail" {
+    let f = NvstFeedbackState {}
+    f.request_nack(10, 100, T0)
+    assert !f.resolve_nack(12)
+    assert f.take_nack(T0, .None) == nacks(10, 11)
+    assert f.take_nack(T0, .None) == nacks(13, 76)
+    assert f.take_nack(T0, .None) == nacks(77, 100)
+    assert f.take_nack(T0, .None) is .None
+    f.clear_nacks()
+    f.request_nack(10, 100, T0)
+    assert f.take_nack(T0, .None) == nacks(10, 73)
+    assert f.take_nack(T0, .None) == nacks(74, 100)
+    assert f.take_nack(T0, .None) is .None
+}
+
+test "sent nacks remain outstanding for resolution without immediate resend" {
+    let f = NvstFeedbackState {}
+    f.request_nack(41, 41, T0)
+    assert !f.resolve_nack(41)
+    f.request_nack(42, 42, T0)
+    assert f.take_nack(T0, .None) == nacks(42, 42)
+    f.request_nack(42, 42, T0 + MS)
+    assert f.take_nack(T0 + NACK_RETRY_INTERVAL_NS / 2, .None) is .None
+    assert f.resolve_nack(42)
+    assert f.take_nack(T0 + NACK_RETRY_INTERVAL_NS, .None) is .None
+}
+
+test "nack retries are bounded and expire" {
+    let f = NvstFeedbackState {}
+    f.request_nack(7, 7, T0)
+    for attempt in 0..MAX_NACK_ATTEMPTS { assert f.take_nack(T0 + NACK_RETRY_INTERVAL_NS * attempt, .None) == nacks(7, 7) }
+    assert f.take_nack(T0 + NACK_RETRY_INTERVAL_NS * 4, .None) is .None
+    assert f.take_nack(T0 + NACK_TRACKING_TIMEOUT_NS, .None) is .None
+}
+
+test "rtt aware nack spacing and send caps match the wait budget" {
+    let cases: Vec<(u64, Vec<u64>)> = [
+        (0, [0, 4, 8]), (1, [0, 5, 10]), (5_000_000, [0, 9, 18]), (10_000_000, [0, 14, 28]), (17_000_000, [0, 21, 42]),
+        (17_333_000, [0, 22, 44]), (17_334_000, [0, 22]), (20_000_000, [0, 24]), (26_000_000, [0, 30]), (26_001_000, [0]),
+        (30_000_000, [0]), (52_000_000, [0]), (100_000_000, [0]), (std.u64.MAX, [0]),
+    ]
+    for (rtt, expected) in cases {
+        let f = NvstFeedbackState {}
+        f.request_nack(42, 42, T0)
+        let sent_at: Vec<u64> = []
+        for millis in 0..53 {
+            if f.take_nack(T0 + millis * MS, .Some(rtt)) is .Some(range) {
+                assert range == NackRange { first: 42, last: 42 }
+                sent_at.push(millis)
+            }
+        }
+        assert sent_at == expected
+        assert !f.resolve_nack(42) && !f.keyframe_request_pending()
+    }
+}
+
+test "rtt aware nack cap keeps sent packets resolvable until the deadline" {
+    let f = NvstFeedbackState {}
+    let rtt: Option<u64> = .Some(40 * MS)
+    f.request_nack(42, 43, T0)
+    assert f.take_nack(T0, rtt) == nacks(42, 43)
+    assert f.take_nack(T0 + 44 * MS, rtt) is .None
+    assert f.resolve_nack(42)
+    assert f.take_nack(T0 + NACK_TRACKING_TIMEOUT_NS, rtt) is .None
+    assert !f.resolve_nack(43)
+}
+
+test "extending a nack keeps each packets original deadline and attempts" {
+    let f = NvstFeedbackState {}
+    f.request_nack(10, 11, T0)
+    assert f.take_nack(T0, .None) == nacks(10, 11)
+    f.request_nack(11, 12, T0 + 40 * MS)
+    assert f.take_nack(T0 + 40 * MS, .None) == nacks(10, 12)
+    assert f.resolve_nack(11)
+    assert f.take_nack(T0 + NACK_TRACKING_TIMEOUT_NS, .None) == nacks(12, 12)
+    assert !f.resolve_nack(10)
+}
+
+test "nack overflow requests idr without evicting older losses" {
+    let f = NvstFeedbackState {}
+    f.request_nack(0, std.u64.MAX, T0)
+    assert f.pending_nacks.len() == MAX_PENDING_NACK_PACKETS
+    assert f.keyframe_request_pending() && f.nack_overflows == 1
+    assert f.take_nack(T0, .None) == nacks(0, 63)
+    for half in 0..MAX_PENDING_NACK_PACKETS / 2 { let _ = f.resolve_nack(2 * half + 1) }
+    assert f.pending_nacks.len() == MAX_PENDING_NACK_PACKETS / 2
+    f.request_nack(MAX_PENDING_NACK_PACKETS, MAX_PENDING_NACK_PACKETS + 2_048, T0)
+    assert f.pending_nacks.len() == MAX_PENDING_NACK_PACKETS
+}
+
+test "a range at the end of the index space is requested whole" {
+    let f = NvstFeedbackState {}
+    f.request_nack(std.u64.MAX - 64, std.u64.MAX, T0)
+    assert f.take_nack(T0, .None) == nacks(std.u64.MAX - 64, std.u64.MAX - 1)
+    assert f.take_nack(T0, .None) == nacks(std.u64.MAX, std.u64.MAX)
+    assert f.resolve_nack(std.u64.MAX) && !f.keyframe_request_pending()
+}
+
+test "resolving holes and readding ranges does not reset nack attempts" {
+    let f = NvstFeedbackState {}
+    f.request_nack(0, 128, T0)
+    for attempt in 0..MAX_NACK_ATTEMPTS {
+        let at = T0 + NACK_RETRY_INTERVAL_NS * attempt
+        assert f.take_nack(at, .None) == nacks(0, 63)
+        assert f.take_nack(at, .None) == nacks(64, 127)
+        assert f.take_nack(at, .None) == nacks(128, 128)
+    }
+    assert f.resolve_nack(65)
+    f.request_nack(64, 129, T0 + 20 * MS)
+    assert f.take_nack(T0 + 20 * MS, .None) == nacks(65, 65)
+    assert f.take_nack(T0 + 20 * MS, .None) == nacks(129, 129)
+    assert f.take_nack(T0 + 20 * MS, .None) is .None
+}
+
+test "a failed nack send gives the attempt back" {
+    let f = NvstFeedbackState {}
+    f.request_nack(5, 9, T0)
+    for _ in 0..MAX_NACK_ATTEMPTS + 1 {
+        assert f.take_nack(T0, .None) == nacks(5, 9)
+        f.mark_nack_send_failed(NackRange { first: 5, last: 9 })
+    }
+    assert !f.resolve_nack(5)
+}
+
+test "ping prefers ice, then video, then bundle, and expires" {
+    let f = NvstFeedbackState {}
+    assert f.ping_ms(T0) is .None
+    f.publish_ping(.Bundle, T0, 30 * MS)
+    assert f.ping(T0) == .Some(30 * MS)
+    f.publish_ping(.Video, T0 + MS, 20 * MS)
+    f.set_ice_ping(T0 + 2 * MS, .Some(10 * MS))
+    assert f.ping_ms(T0 + 2 * MS) == .Some(10.0)
+    f.set_ice_ping(T0 + 3 * MS, .None)
+    assert f.ping(T0 + 3 * MS) == .Some(20 * MS)
+    assert f.ping(T0 + STREAM_PING_TIMEOUT_NS) == .Some(20 * MS)
+    assert f.ping(T0 + MS + STREAM_PING_TIMEOUT_NS) is .None
+}
+
+test "accepted frame queue discards stale feedback and preserves sequence numbers" {
+    let f = NvstFeedbackState {}
+    for number in 1..MAX_PENDING_FRAME_ACKS + 3 { f.publish_accepted_frame(number.to_u32(), number.to_u32(), T0) }
+    assert f.take_completed_frame() is .Some(first) && first.frame_number == 3 && first.bytes == 3
+    let last: u32 = 0
+    while f.take_completed_frame() is .Some(frame) { last = frame.frame_number }
+    assert last == 514
+}
+
+test "frame ack packet timing is bounded and retired on drop" {
+    let f = NvstFeedbackState {}
+    for frame in 0..MAX_PENDING_FRAME_ACKS + 1 { f.record_frame_packet(frame.to_u32(), T0 + frame * MS) }
+    assert f.frame_packet_timings.len() == MAX_PENDING_FRAME_ACKS
+    assert f.frame_packet_timings[0].frame_number == 1
+    f.complete_frame_packets(1)
+    f.retire_undelivered_frame(1)
+    assert f.packet_timing_position(1) is .None
+}
+
+priv fn halfword(report: QosReport, at: u64) -> u16 { std.bytes.load_u16_le(report.command().payload(), at) }
+
+priv fn word(report: QosReport, at: u64) -> u32 { std.bytes.load_u32_le(report.command().payload(), at) }
+
+test "qos receive timestamp handles reordering and sender clock wrap" {
+    let f = NvstFeedbackState {}
+    f.publish_stream(7, 10, 0xffff_ffff - 2_000, T0)
+    assert f.reception_timing.latest_rtp_timestamp == .Some(0xffff_ffff - 2_000)
+    f.publish_stream(7, 12, 1_000, T0 + 33 * MS)
+    assert f.reception_timing.latest_rtp_timestamp == .Some(1_000)
+    f.publish_stream(7, 12, 0xffff_ffff - 500, T0 + 34 * MS)
+    assert f.reception_timing.latest_rtp_timestamp == .Some(1_000)
+    f.publish_stream(7, 13, 4_000, T0 + 66 * MS)
+    assert f.reception_timing.latest_rtp_timestamp == .Some(4_000)
+    assert word(f.qos_report_at(QosReport {}, 125 * MS, T0 + 66 * MS), 36) == 11_250
+}
+
+test "qos loss resets on stream and counter epoch changes" {
+    let f = NvstFeedbackState {}
+    f.publish_stream(7, 10, 90_000, T0)
+    let baseline = f.qos_report_at(QosReport {}, 0, T0)
+    f.publish_stream(7, 12, 93_000, T0)
+    let loss = f.qos_report_at(baseline, 50 * MS, T0)
+    assert halfword(loss, 26) == 5_000
+    f.publish_stream(8, 13, 94_000, T0)
+    let new_stream = f.qos_report_at(loss, 100 * MS, T0)
+    assert halfword(new_stream, 26) == 0
+    f.publish_stream(8, 14, 95_000, T0)
+    let healthy = f.qos_report_at(new_stream, 150 * MS, T0)
+    assert halfword(healthy, 26) == 0
+    let .Some(snapshot) = f.reception_timing.qos_packet_snapshot else { fail std.NotFound {} }
+    let changed = snapshot
+    changed.received = 0
+    f.reception_timing.qos_packet_snapshot = .Some(changed)
+    assert halfword(f.qos_report_at(healthy, 200 * MS, T0), 26) == 0
+}
+
+test "qos client clock truncates to milliseconds and wraps at u32 ticks" {
+    let f = NvstFeedbackState {}
+    assert word(f.qos_report_at(QosReport {}, 1_999_000, T0), 36) == 90
+    assert word(f.qos_report_at(QosReport {}, (0xffff_ffffu64 / 90 + 1) * MS, T0), 36) == 14
+}
+
+test "qos unsent samples do not advance the successful report baseline" {
+    let f = NvstFeedbackState {}
+    f.completed_frame_bytes = 1_000
+    let sent = f.qos_report_at(QosReport {}, 0, T0)
+    f.completed_frame_bytes = 2_000
+    let unsent = f.qos_report_at(sent, 0, T0)
+    assert sent.bytes_received == 1_000 && unsent.bytes_received == 2_000
+    f.completed_frame_bytes = 3_000
+    let retry = f.qos_report_at(sent, 0, T0)
+    assert retry.sequence == unsent.sequence && retry.bytes_received == 3_000
+    assert word(retry, 48) == 0 && word(retry, 44) == 0
+    assert f.qos_report_at(retry, 0, T0).sequence == retry.sequence + 1
+}
+
+test "qos counters wrap without zeroing or overflowing interval bits" {
+    let f = NvstFeedbackState {}
+    f.completed_frame_bytes = 0xffff_ffff + 101
+    let previous = QosReport { sequence: 0xffff_ffff, bytes_received: 0xffff_ffff - 99 }
+    let report = f.qos_report_at(previous, 0, T0)
+    assert report.sequence == 0 && report.bytes_received == 100
+    assert word(report, 16) == 0 && word(report, 48) == 0 && word(report, 44) == 0
+    f.completed_frame_bytes = 0xffff_ffff
+    assert f.qos_report_at(QosReport {}, 0, T0).bytes_received == 0xffff_ffff
+}
+
+priv fn completed(number: u32, bytes: u32) -> CompletedFrameFeedback {
+    CompletedFrameFeedback { frame_number: number, bytes, accepted_at: T0, assembled_at: .None, first_packet_at: .None }
+}
+
+priv const ACK_LEN: u64 = MIN_CONTROL_REPORT_BYTES
+
+test "control report batch concatenates existing records within 1071 bytes" {
+    let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+    defer SharedNvstFeedback.release(move shared)
+    let batch = ControlReportBatch.new(MAX_CONTROL_REPORT_BYTES)
+    let expected: Vec<u8> = []
+    for number in 1u32..10 {
+        let record = frame_ack(number, .Some(12.0), number).encoded
+        assert record.len() == ACK_LEN
+        batch.append_ack(completed(number, number), record, T0)
+        expected.push_bytes(record)
+    }
+    let report = shared.with({ mut f => f.qos_report_at(QosReport {}, 50 * MS, T0) })
+    let record = report.command().encoded
+    assert batch.fits(record.len())
+    batch.append_qos(report, record, T0)
+    expected.push_bytes(record)
+    assert expected.len() <= MAX_CONTROL_REPORT_BYTES && !batch.fits(ACK_LEN)
+    assert batch.flush(T0, shared, { bytes => bytes.eq(expected) })
+    assert batch.frame_acks_sent == 9 && batch.qos_reports_sent == 1
+    assert batch.last_ack_frame == .Some(9) && batch.last_qos_report.sequence == 1
+    assert batch.bytes.is_empty()
+}
+
+test "full control batch flushes before collecting another ack" {
+    let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+    defer SharedNvstFeedback.release(move shared)
+    let batch = ControlReportBatch.new(MAX_CONTROL_REPORT_BYTES)
+    for number in 1u32..11 { batch.append_ack(completed(number, 1), frame_ack(number, .Some(0.0), 1).encoded, T0) }
+    assert batch.bytes.len() == 10 * ACK_LEN
+    assert !batch.fits(ACK_LEN) && !batch.fits(QosReport {}.command().encoded.len())
+    assert batch.flush(T0, shared, { bytes => bytes.len() == 1_060 })
+    assert batch.fits(ACK_LEN) && batch.frame_acks_sent == 10
+}
+
+test "a failed control batch keeps its bytes and commits nothing" {
+    let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+    defer SharedNvstFeedback.release(move shared)
+    let batch = ControlReportBatch.new(MAX_CONTROL_REPORT_BYTES)
+    let ack = frame_ack(42, .Some(0.0), 7).encoded
+    batch.append_ack(completed(42, 7), ack, T0)
+    assert !batch.flush_due(T0 + QOS_REPORT_INTERVAL_NS - 1)
+    let due = T0 + QOS_REPORT_INTERVAL_NS
+    assert batch.flush_due(due)
+    let qos = shared.with({ mut f => f.qos_report_at(batch.last_qos_report, QOS_REPORT_INTERVAL_NS, due) })
+    batch.append_qos(qos, qos.command().encoded, due)
+    let expected = ack.clone()
+    expected.push_bytes(qos.command().encoded)
+    assert !batch.flush(due, shared, { _bytes => false })
+    assert batch.bytes == expected && batch.frames.len() == 1
+    assert batch.frame_acks_sent == 0 && batch.qos_reports_sent == 0 && batch.last_qos_report.sequence == 0
+    assert batch.last_qos_send is .None
+    assert batch.flush_due(due)
+    assert batch.flush(due + MS, shared, { bytes => bytes.eq(expected) })
+    assert batch.frame_acks_sent == 1 && batch.qos_reports_sent == 1 && batch.last_qos_report.sequence == 1
+    assert batch.last_qos_send == .Some(due + MS)
+    assert !batch.flush_due(due + MS)
+    assert shared.with({ mut f => f.frame_stage_timings() }).queued_ack_frames_total == 1
+}
+
+test "the smallest control cap holds one record at a time" {
+    let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+    defer SharedNvstFeedback.release(move shared)
+    let batch = ControlReportBatch.new(MIN_CONTROL_REPORT_BYTES)
+    batch.append_ack(completed(3, 1), frame_ack(3, .Some(0.0), 1).encoded, T0)
+    assert !batch.fits(1)
+    assert batch.flush(T0, shared, { bytes => bytes.len() == ACK_LEN })
+    assert batch.last_ack_frame == .Some(3)
+    assert batch.fits(QosReport {}.command().encoded.len())
+}
+
+test "a failed batch stays bounded while the frame queue evicts its oldest" {
+    let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+    defer SharedNvstFeedback.release(move shared)
+    let batch = ControlReportBatch.new(MAX_CONTROL_REPORT_BYTES)
+    batch.append_ack(completed(1, 1), frame_ack(1, .Some(0.0), 1).encoded, T0)
+    assert !batch.flush(T0, shared, { _bytes => false })
+    shared.with({ mut f => for number in 2..MAX_PENDING_FRAME_ACKS + 4 { f.publish_accepted_frame(number.to_u32(), 1, T0) } })
+    assert batch.frames.len() == 1 && batch.bytes.len() == ACK_LEN
+    assert shared.with({ mut f => f.take_completed_frame() }) is .Some(frame) && frame.frame_number == 4
+    assert batch.flush(T0, shared, { _bytes => true })
+    assert batch.last_ack_frame == .Some(1)
+}
+
+priv linear struct Counter { feedback: SharedNvstFeedback }
+
+test "feedback counts every datagram from several threads" {
+    provide { std.sys.Threads.Live } {
+        let shared = SharedNvstFeedback.new(true, PresentationTimingState.new())
+        defer SharedNvstFeedback.release(move shared)
+        let workers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        for _ in 0..8 {
+            let started = std.sys.Thread.spawn(Counter { feedback: shared.share() }, std.sys.Thread.Options {}, { move c =>
+                for _ in 0..1_000 { c.feedback.with({ mut f => f.record_socket_receive(.Bundle, true, true, 7) }) }
+                let Counter { feedback } = move c
+                (move feedback).release()
+            })
+            match move started {
+                .Ok(worker) => workers.push_linear(move worker)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    let Counter { feedback } = move arg
+                    (move feedback).release()
+                }
+            }
+        }
+        assert workers.len_linear() == 8
+        (move workers).drain_with({ move worker => let _ = (move worker).join() })
+        assert shared.with({ mut f => f.socket_receive_bytes() }) == 56_000
+    }
+}

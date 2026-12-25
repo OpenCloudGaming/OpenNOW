@@ -189,7 +189,7 @@ test "rejects a start packet without nearby annex b video" {
     assert reason == .Some(.MissingAnnexBStartCode)
 }
 
-test "timer expiry drains a buffered successor without another packet" {
+test "the reorder queue drains a buffered successor on a timer" {
     let reorder = RtpReorderBuffer.new(64)
     assert indices(reorder.push(rtp_packet(0, FLAG_SOF, 10, b"\x65")?, 0)) == [0]
     let waiting = reorder.push(rtp_packet(2, FLAG_SOF, 12, b"\x41")?, 0)

@@ -1,0 +1,512 @@
+/// The video receive path: from an encrypted datagram to an access unit, with loss recovery.
+namespace transport
+
+@derive(Eq)
+pub enum NvstStopCause {
+    Requested
+    ControllerClosed
+    UpstreamGateClosed
+    MediaConsumerClosed
+    InputDeliveryFailed
+    HidOutputBlocked
+    RandomnessUnavailable
+    Socket { operation: str, kind: str, os_code: Option<i32> }
+    WebRtc { operation: str, error: str }
+}
+
+/// Names an operation and an OS code, never an endpoint or a payload, so it may reach a report.
+pub fn NvstStopCause.text(c: NvstStopCause) -> str {
+    match c {
+        .Requested => "cause=requested"
+        .ControllerClosed => "cause=controller-closed"
+        .UpstreamGateClosed => "cause=upstream-gate-closed"
+        .MediaConsumerClosed => "cause=media-consumer-closed"
+        .InputDeliveryFailed => "cause=input-delivery-failed"
+        .HidOutputBlocked => "cause=hid-output-blocked"
+        .RandomnessUnavailable => "cause=randomness-unavailable"
+        .Socket { operation, kind, os_code } => {
+            let code = if os_code is .Some(n) { "$n" } else { "none" }
+            "cause=socket operation=$operation kind=$kind os_code=$code"
+        }
+        .WebRtc { operation, error } => "cause=webrtc operation=$operation error=$error"
+    }
+}
+
+impl Show for NvstStopCause {
+    fn show(c: NvstStopCause, mut out: str) { out.push(c.text()) }
+}
+
+@derive(Eq)
+pub enum NvstReceiverState {
+    Running
+    Paused
+    RecoveryRequired
+    Stopped { cause: NvstStopCause }
+}
+
+@derive(Copy, Eq)
+pub enum NvstRecovery {
+    PacketGap { missing: PacketRange }
+    Timeout { idle_for: u64 }
+    FrameProgress { idle_for: u64, last_assembled_frame_index: Option<u32> }
+}
+
+/// Everything the receive threads report. A malformed packet is an event, not an error.
+@derive(Eq)
+pub enum NvstReceiveEvent {
+    Frame { frame: EncodedVideoAccessUnit }
+    TransportReady { stage: str }
+    InputReady { version: u16 }
+    InputUnavailable { reason: str }
+    UserInput
+    TextRejected { reason: str }
+    SessionTimer { timer: NvstSessionTimer }
+    ServerTermination { termination: NvstServerTermination }
+    MicrophoneError { message: str }
+    Cursor { message: Vec<u8> }
+    CursorCapture { captured: bool }
+    Dropped { reason: NvstDropReason }
+    RecoveryNeeded { recovery: NvstRecovery }
+    FrameProgressStall { idle_for: u64, last_assembled_frame_index: Option<u32>, recovery_required: bool }
+    FrameProgressResumed
+    Lifecycle { state: NvstReceiverState }
+}
+
+@derive(Copy, Eq)
+pub struct NvstFrameProgressPolicy { pub stall: u64, pub keyframe_grace: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum NvstFrameProgressStage { Tracking, KeyframePending, RecoveryRequired }
+
+@derive(Copy, Eq)
+pub struct NvstFrameProgress {
+    pub authenticated_packets: u64
+    pub last_authenticated_packet: Option<u64>
+    pub assembled_frames_total: u64
+    pub last_assembled_frame_index: Option<u32>
+    pub last_assembled_at: Option<u64>
+    pub stage: NvstFrameProgressStage
+}
+
+@derive(Copy, Eq)
+pub enum NvstFrameProgressEvent {
+    KeyframeRequested { idle_for: u64, last_assembled_frame_index: Option<u32> }
+    RecoveryNeeded { idle_for: u64, last_assembled_frame_index: Option<u32> }
+}
+
+/// Notices packets that keep arriving without ever completing a frame.
+@derive(Copy)
+struct FrameProgressWatchdog {
+    first_authenticated_at: Option<u64> = .None
+    first_keyframe_assembled: bool = false
+    last_assembled_frame_index: Option<u32> = .None
+    stage: NvstFrameProgressStage = .Tracking
+    keyframe_requested_at: Option<u64> = .None
+}
+
+/// Whether this frame ended a stall.
+priv fn FrameProgressWatchdog.assembled(mut w: FrameProgressWatchdog, frame_index: u32, keyframe: bool) -> bool {
+    w.last_assembled_frame_index = .Some(frame_index)
+    if !w.first_keyframe_assembled && !keyframe { return false }
+    w.first_keyframe_assembled = true
+    let stalled = w.stage != .Tracking
+    w.stage = .Tracking
+    w.keyframe_requested_at = .None
+    stalled
+}
+
+/// Everything about one stream that owns no native handle. It is apart from the handles so that a
+/// block holding the feedback lock can change it.
+struct VideoMedia {
+    config: NvstVideoConfig
+    reorder: RtpReorderBuffer
+    fec_reorder: FecReorderBuffer
+    assembler: VideoAccessUnitAssembler
+    last_stream_packet_index: Option<u32> = .None
+    next_frame_contiguous: bool = true
+    state: NvstReceiverState = .Running
+    bound_ssrc: Option<u32> = .None
+    highest_sequence_received: u32 = 0
+    authenticated_packets: u64 = 0
+    fec_packets: u64 = 0
+    fec_repaired_packets: u64 = 0
+    frames_emitted: u64 = 0
+    replay_rejections: u64 = 0
+    stale_packets: u64 = 0
+    recovered_retransmissions: u64 = 0
+    packet_gap_recoveries: u64 = 0
+    timeout_origin: u64
+    last_authenticated_packet: Option<u64> = .None
+    initial_timeout_pending: bool = true
+    frame_progress: FrameProgressWatchdog = FrameProgressWatchdog {}
+    frame_invalidation: FrameInvalidation = FrameInvalidation {}
+}
+
+pub linear struct NvstVideoReceiver {
+    pub feedback: SharedNvstFeedback
+    priv srtp: SrtpReceiver
+    priv srtcp: Option<SrtcpSender>
+    priv media: VideoMedia
+}
+
+pub fn NvstVideoReceiver.new(move config: NvstVideoConfig, move feedback: SharedNvstFeedback, now: u64) -> NvstVideoReceiver needs { base.crypto.Native } {
+    let srtp = SrtpReceiver.new(config.srtp)
+    let srtcp: Option<SrtcpSender> = if config.rtcp_on_sctp { .None } else { SrtcpSender.new(config.srtp) }
+    let media = VideoMedia {
+        reorder: RtpReorderBuffer.new(config.reorder_window_packets)
+        fec_reorder: FecReorderBuffer.new(config.video_packet_size)
+        assembler: VideoAccessUnitAssembler.new(config.codec, config.max_access_unit_bytes)
+        config: move config
+        timeout_origin: now
+    }
+    NvstVideoReceiver { feedback: move feedback, srtp: move srtp, srtcp: move srtcp, media: move media }
+}
+
+pub fn NvstVideoReceiver.release(move r: NvstVideoReceiver) needs { base.crypto.Native } {
+    let NvstVideoReceiver { feedback, srtp, srtcp, .. } = move r
+    (move feedback).release()
+    (move srtp).release()
+    release_sender(move srtcp)
+}
+
+priv fn release_sender(move srtcp: Option<SrtcpSender>) needs { base.crypto.Native } {
+    match move srtcp {
+        .Some(sender) => (move sender).release()
+        .None => {}
+    }
+}
+
+pub fn NvstVideoReceiver.state(r: NvstVideoReceiver) -> NvstReceiverState { r.media.state.clone() }
+
+pub fn NvstVideoReceiver.pause(mut r: NvstVideoReceiver, now: u64) -> Option<NvstReceiveEvent> { r.media.pause(r.feedback, now) }
+pub fn NvstVideoReceiver.resume(mut r: NvstVideoReceiver, now: u64) -> Option<NvstReceiveEvent> { r.media.resume(r.feedback, now) }
+pub fn NvstVideoReceiver.recover(mut r: NvstVideoReceiver, now: u64) -> Option<NvstReceiveEvent> { r.media.recover(r.feedback, now) }
+pub fn NvstVideoReceiver.stop(mut r: NvstVideoReceiver, cause: NvstStopCause, now: u64) -> Option<NvstReceiveEvent> { r.media.stop(r.feedback, cause, now) }
+pub fn NvstVideoReceiver.poll_timeout(mut r: NvstVideoReceiver, now: u64) -> Option<NvstReceiveEvent> { r.media.poll_timeout(r.feedback, now) }
+pub fn NvstVideoReceiver.poll_frame_progress(mut r: NvstVideoReceiver, now: u64, policy: NvstFrameProgressPolicy) -> Option<NvstFrameProgressEvent> { r.media.poll_frame_progress(r.feedback, now, policy) }
+pub fn NvstVideoReceiver.frame_progress(r: NvstVideoReceiver) -> NvstFrameProgress { r.media.progress(r.feedback) }
+
+priv fn VideoMedia.reset(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) {
+    r.reorder = RtpReorderBuffer.new(r.config.reorder_window_packets)
+    r.fec_reorder = FecReorderBuffer.new(r.config.video_packet_size)
+    r.assembler.reset()
+    r.last_stream_packet_index = .None
+    r.next_frame_contiguous = false
+    r.frame_progress = FrameProgressWatchdog {}
+    feedback.with({ mut f =>
+        f.reset_media(now)
+        r.frame_invalidation.reset(mut f)
+    })
+}
+
+priv fn VideoMedia.restart(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) -> NvstReceiveEvent {
+    r.reset(feedback, now)
+    r.last_authenticated_packet = .None
+    r.timeout_origin = now
+    r.initial_timeout_pending = false
+    r.state = .Running
+    .Lifecycle { state: .Running }
+}
+
+priv fn VideoMedia.pause(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) -> Option<NvstReceiveEvent> {
+    if !(r.state is .Running) { return .None }
+    r.reset(feedback, now)
+    r.state = .Paused
+    .Some(.Lifecycle { state: .Paused })
+}
+
+priv fn VideoMedia.resume(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) -> Option<NvstReceiveEvent> {
+    if !(r.state is .Paused) { return .None }
+    .Some(r.restart(feedback, now))
+}
+
+priv fn VideoMedia.recover(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) -> Option<NvstReceiveEvent> {
+    if !(r.state is .RecoveryRequired) { return .None }
+    .Some(r.restart(feedback, now))
+}
+
+priv fn VideoMedia.stop(mut r: VideoMedia, feedback: SharedNvstFeedback, cause: NvstStopCause, now: u64) -> Option<NvstReceiveEvent> {
+    if r.state is .Stopped(_) { return .None }
+    r.reset(feedback, now)
+    r.state = .Stopped { cause: cause.clone() }
+    .Some(.Lifecycle { state: .Stopped { cause: cause.clone() } })
+}
+
+/// Reports a timeout once. No more media is accepted until [[NvstVideoReceiver.recover]], so a stale
+/// stream cannot silently resume.
+priv fn VideoMedia.poll_timeout(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) -> Option<NvstReceiveEvent> {
+    if !(r.state is .Running) { return .None }
+    let last = r.last_authenticated_packet ?? r.timeout_origin
+    let .Some(origin) = feedback.with({ mut f => f.video_timeout_origin(last) }) else { return .None }
+    let idle_for = webrtc.since(now, origin)
+    let timeout = if r.initial_timeout_pending { r.config.startup_timeout_ns } else { r.config.timeout_ns }
+    if idle_for < timeout { return .None }
+    r.reset(feedback, now)
+    r.state = .RecoveryRequired
+    .Some(.RecoveryNeeded { recovery: .Timeout { idle_for } })
+}
+
+priv fn VideoMedia.progress(r: VideoMedia, feedback: SharedNvstFeedback) -> NvstFrameProgress {
+    let stage = feedback.with({ mut f => f.frame_stage_timings() })
+    NvstFrameProgress {
+        authenticated_packets: r.authenticated_packets
+        last_authenticated_packet: r.last_authenticated_packet
+        assembled_frames_total: stage.assembled_frames_total
+        last_assembled_frame_index: r.frame_progress.last_assembled_frame_index
+        last_assembled_at: stage.last_assembled_at
+        stage: r.frame_progress.stage
+    }
+}
+
+/// First asks for a keyframe, then gives up if none completes within the grace period.
+priv fn VideoMedia.poll_frame_progress(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64, policy: NvstFrameProgressPolicy) -> Option<NvstFrameProgressEvent> {
+    if !(r.state is .Running) || r.initial_timeout_pending { return .None }
+    let base = r.frame_progress.first_authenticated_at
+    if r.frame_progress.first_keyframe_assembled {
+        if feedback.with({ mut f => f.last_assembled_frame_at() }) is .Some(assembled) {
+            base = .Some(std.num.max(assembled, base ?? assembled))
+        }
+    }
+    let .Some(since) = base else { return .None }
+    let .Some(origin) = feedback.with({ mut f => f.video_timeout_origin(since) }) else { return .None }
+    let idle_for = webrtc.since(now, origin)
+    let last_assembled_frame_index = r.frame_progress.last_assembled_frame_index
+    match r.frame_progress.stage {
+        .Tracking => {
+            if idle_for < policy.stall { return .None }
+            r.frame_progress.stage = .KeyframePending
+            r.frame_progress.keyframe_requested_at = .Some(now)
+            feedback.with({ mut f => f.request_keyframe() })
+            .Some(.KeyframeRequested { idle_for, last_assembled_frame_index })
+        }
+        .KeyframePending => {
+            if webrtc.since(now, r.frame_progress.keyframe_requested_at ?? now) < policy.keyframe_grace { return .None }
+            r.frame_progress.stage = .RecoveryRequired
+            r.state = .RecoveryRequired
+            .Some(.RecoveryNeeded { idle_for, last_assembled_frame_index })
+        }
+        .RecoveryRequired => .None
+    }
+}
+
+priv fn VideoMedia.refusal(r: VideoMedia, source: std.sys.SocketAddr) -> Option<NvstDropReason> {
+    if !r.config.accepts_video_source(source) { return .Some(.UnexpectedSource { expected: r.config.video_peer, actual: source }) }
+    match r.state {
+        .Running => .None
+        .Paused => .Some(.Paused)
+        .Stopped(_) => .Some(.Stopped)
+        .RecoveryRequired => .Some(.RecoveryRequired)
+    }
+}
+
+/// Adds what the datagram led to at the end of `events`.
+pub fn NvstVideoReceiver.process_datagram(mut r: NvstVideoReceiver, source: std.sys.SocketAddr, datagram: [u8], now: u64, mut events: Vec<NvstReceiveEvent>) needs { base.crypto.Native, protocol.log.LogSink } {
+    if r.media.refusal(source) is .Some(reason) {
+        events.push(.Dropped { reason })
+        return
+    }
+    let packet = match move (try r.srtp.unprotect(datagram)) {
+        .Ok(p) => p
+        .Err(reason) => {
+            if reason is .ReplayRejected { r.media.replay_rejections += 1 }
+            events.push(.Dropped { reason })
+            return
+        }
+    }
+    r.media.receive(r.feedback, mut r.srtp, move packet, now, mut events)
+}
+
+priv fn VideoMedia.receive(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, move packet: RtpPacket, now: u64, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    if r.config.expected_payload_type is .Some(expected) {
+        if packet.header.payload_type != expected {
+            events.push(.Dropped { reason: .UnexpectedPayloadType { expected, actual: packet.header.payload_type } })
+            return
+        }
+    }
+    let ssrc = packet.header.ssrc
+    let expected_ssrc = if r.config.expected_ssrc is .Some(_) { r.config.expected_ssrc } else { r.bound_ssrc }
+    if expected_ssrc is .Some(expected) {
+        if ssrc != expected {
+            events.push(.Dropped { reason: .UnexpectedSsrc { expected, actual: ssrc } })
+            return
+        }
+    }
+    r.bound_ssrc = .Some(r.bound_ssrc ?? ssrc)
+    r.last_authenticated_packet = .Some(now)
+    r.authenticated_packets += 1
+    let sequence = (packet.index & 0xffff_ffff).to_u32()
+    let reordered = r.authenticated_packets > 1 && sequence <= r.highest_sequence_received
+    r.highest_sequence_received = std.num.max(r.highest_sequence_received, sequence)
+
+    feedback.with({ mut f =>
+        if packet.header.gs_video_header is .Some(extension) { f.record_frame_packet(std.bytes.load_u32_le(extension, 4), now) }
+        if !r.initial_timeout_pending || f.video_timeout_origin(now) is .Some(_) {
+            r.initial_timeout_pending = false
+            r.frame_progress.first_authenticated_at = .Some(r.frame_progress.first_authenticated_at ?? now)
+        }
+        r.frame_invalidation.poll_backstop(now, RFI_BACKSTOP_TIMEOUT_NS, mut f)
+        let retransmitted = f.resolve_nack(packet.index)
+        if retransmitted { r.recovered_retransmissions += 1 }
+        let arrival: Option<VideoPacketArrival> = if retransmitted || reordered { .None } else { packet_arrival(packet, sequence) }
+        f.publish_stream_packet(ssrc, r.highest_sequence_received, packet.header.timestamp, now, arrival)
+    })
+
+    let .Some(layout) = FecPacketLayout.from_header(packet.header) else {
+        let result = r.reorder.push(move packet, now)
+        let _ = r.consume_reorder_result(feedback, mut srtp, move result, now, mut events)
+        return
+    }
+    let parity = layout.shard_index >= layout.data_shards
+    if parity { r.fec_packets += 1 }
+    let result = r.fec_reorder.push(move packet, layout, now)
+    if !parity && result.dropped is .Some(.Unsupported(_)) {
+        feedback.with({ mut f => r.invalidate_picture(now, mut f) })
+    }
+    r.consume_fec_result(feedback, mut srtp, move result, now, mut events)
+}
+
+priv fn packet_arrival(packet: RtpPacket, sequence: u32) -> Option<VideoPacketArrival> {
+    let .Ok(video) = try NvVideoPacket.parse(packet.header) else { return .None }
+    let .Ok(payload) = try packet.header.payload(packet.plaintext) else { return .None }
+    .Some(VideoPacketArrival {
+        frame_number: video.frame_index
+        sequence
+        bytes: payload.len()
+        started: video.is_start_of_frame()
+        ended: video.is_end_of_frame()
+        parity: video.is_fec
+    })
+}
+
+/// Ends the wait for packets that did not arrive in time. Call it when no datagram did it already.
+pub fn NvstVideoReceiver.poll_recovery(mut r: NvstVideoReceiver, now: u64, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    r.media.poll_recovery(r.feedback, mut r.srtp, now, mut events)
+}
+
+priv fn VideoMedia.poll_recovery(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, now: u64, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    if !(r.state is .Running) { return }
+    feedback.with({ mut f => r.frame_invalidation.poll_backstop(now, RFI_BACKSTOP_TIMEOUT_NS, mut f) })
+    let reordered = r.reorder.poll_deadline(now)
+    let _ = r.consume_reorder_result(feedback, mut srtp, move reordered, now, mut events)
+    let repaired = r.fec_reorder.poll_deadline(now)
+    r.consume_fec_result(feedback, mut srtp, move repaired, now, mut events)
+}
+
+priv fn VideoMedia.consume_fec_result(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, move first: ReorderResult, now: u64, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    let progressed = r.consume_reorder_result(feedback, mut srtp, move first, now, mut events)
+    while progressed {
+        let next = r.fec_reorder.poll_deadline(now)
+        progressed = r.consume_reorder_result(feedback, mut srtp, move next, now, mut events)
+    }
+}
+
+/// Whether the queue moved on, so that it may have more to give.
+priv fn VideoMedia.consume_reorder_result(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, move result: ReorderResult, now: u64, mut events: Vec<NvstReceiveEvent>) -> bool needs { protocol.log.LogSink } {
+    let ReorderResult { ready, nack, later_nacks, recovery, dropped, fec_repaired } = move result
+    let progressed = recovery is .Some(_) || !ready.is_empty()
+    r.fec_repaired_packets += fec_repaired
+    if !progressed && nack is .None && later_nacks.is_empty() && dropped is .None { return false }
+    feedback.with({ mut f =>
+        if nack is .Some(range) { f.request_nack(range.first, range.last, now) }
+        for i in 0..later_nacks.len() { f.request_nack(later_nacks[i].first, later_nacks[i].last, now) }
+        if dropped is .Some(reason) {
+            if reason is .StaleRtpPacket { .. } { r.stale_packets += 1 }
+            events.push(.Dropped { reason })
+        }
+        if recovery is .Some(missing) {
+            r.packet_gap_recoveries += 1
+            r.invalidate_picture(now, mut f)
+            f.forget_nacks_through(missing.last)
+            events.push(.RecoveryNeeded { recovery: .PacketGap { missing } })
+        }
+        for packet in ready { r.consume_ready_packet(packet, now, mut f, mut events) }
+    })
+    for packet in move ready { srtp.recycle(move packet.plaintext) }
+    progressed
+}
+
+priv fn VideoMedia.reject_picture(mut r: VideoMedia, reason: NvstDropReason, now: u64, mut f: NvstFeedbackState, mut events: Vec<NvstReceiveEvent>) {
+    r.invalidate_picture(now, mut f)
+    events.push(.Dropped { reason })
+}
+
+priv fn VideoMedia.consume_ready_packet(mut r: VideoMedia, packet: RtpPacket, now: u64, mut f: NvstFeedbackState, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    let media: [u8] = match try packet.header.payload(packet.plaintext) {
+        .Ok(payload) => payload
+        .Err(error) => return r.reject_picture(.MalformedRtp { error }, now, mut f, mut events)
+    }
+    let video = match try NvVideoPacket.parse(packet.header) {
+        .Ok(parsed) => parsed
+        .Err(error) => return r.reject_picture(.MalformedRtp { error }, now, mut f, mut events)
+    }
+    if video.is_fec && packet.origin != .RecoveredData {
+        r.fec_packets += 1
+        events.push(.Dropped { reason: .Unsupported { feature: .FecRepair } })
+        return
+    }
+    video.is_fec = false
+    let starts = video.is_start_of_frame()
+    if starts && r.assembler.current_frame is .Some(current) {
+        if current != video.frame_index {
+            // The frame before this one never ended, even though no sequence number is missing.
+            r.reject_picture(.FrameDiscontinuity, now, mut f, mut events)
+            f.clear_nacks()
+        }
+    }
+    if !starts && r.assembler.current_frame == .Some(video.frame_index) && r.last_stream_packet_index is .Some(last) {
+        if last.wrapping_add(1) & STREAM_PACKET_INDEX_MASK != video.stream_packet_index {
+            return r.reject_picture(.FrameDiscontinuity, now, mut f, mut events)
+        }
+    }
+    r.last_stream_packet_index = .Some(video.stream_packet_index)
+    match move (try r.assembler.push(video, packet.header.timestamp, media)) {
+        .Ok(unit) => {
+            let .Some(frame) = move unit else { return }
+            r.consume_frame(move frame, now, mut f, mut events)
+        }
+        .Err(reason) => r.reject_picture(reason, now, mut f, mut events)
+    }
+}
+
+priv fn VideoMedia.consume_frame(mut r: VideoMedia, move frame: EncodedVideoAccessUnit, now: u64, mut f: NvstFeedbackState, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
+    let loss_before = !r.next_frame_contiguous
+    r.next_frame_contiguous = true
+    let admitted = r.frame_invalidation.admit(mut frame, loss_before, now, mut f)
+    f.publish_completed_frame(frame)
+    if !admitted {
+        f.retire_undelivered_frame(frame.frame_index)
+        return
+    }
+    r.frames_emitted += 1
+    if r.frame_progress.assembled(frame.frame_index, frame.keyframe) { events.push(.FrameProgressResumed) }
+    f.complete_frame_packets(frame.frame_index)
+    events.push(.Frame { frame: move frame })
+}
+
+priv fn VideoMedia.invalidate_picture(mut r: VideoMedia, now: u64, mut f: NvstFeedbackState) {
+    r.assembler.reset()
+    r.last_stream_packet_index = .None
+    r.next_frame_contiguous = false
+    if !r.frame_invalidation.lose(now) { f.request_keyframe() }
+}
+
+/// The Receiver Report that keeps the peer's video flowing, at most once per interval.
+pub fn NvstVideoReceiver.poll_receiver_report(mut r: NvstVideoReceiver, now: u64) -> Option<Vec<u8>> needs { base.crypto.Native } {
+    if !(r.media.state is .Running) { return .None }
+    match move std.mem.replace(mut r.srtcp, .None) {
+        .Some(sender) => {
+            let report = r.feedback.with({ mut f => f.report_snapshot(true) })
+            let packet = sender.poll_receiver_report(report, now)
+            release_sender(std.mem.replace(mut r.srtcp, .Some(move sender)))
+            packet
+        }
+        .None => .None
+    }
+}
+
+/// `elapsed` runs from the start of the stream, because buffered log lines are written late.
+pub fn NvstVideoReceiver.stats_line(r: NvstVideoReceiver, elapsed: u64) -> str {
+    let feedback = r.feedback.with({ mut f => "nackPending=${f.pending_nacks.len()} nackOverflow=${f.nack_overflows} gaps=${r.media.packet_gap_recoveries} ${f.frame_invalidation.stats()}" })
+    let ssrc = if r.media.bound_ssrc is .Some(n) { "Some($n)" } else { "None" }
+    "elapsed=${std.text.fmt_f64_fixed_ties_even(secs_f64(elapsed), 1)}s auth=${r.media.authenticated_packets} fec=${r.media.fec_packets} fecRecovered=${r.media.fec_repaired_packets} frames=${r.media.frames_emitted} replay=${r.media.replay_rejections} stale=${r.media.stale_packets} nackRecovered=${r.media.recovered_retransmissions} $feedback ssrc=$ssrc"
+}
