@@ -259,7 +259,13 @@ jobs:
         run: |
           cd /o
           python .github/scripts/windows-test-bundle.py unpack --archive windows-arm64-tests.zip --build build/app --revision "$GITHUB_SHA"
-          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit
+          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit -E flyhighpolicy
+      # It starts ten programs that each open a software GPU, which takes this machine longer than CTest allows.
+      - name: Test the FlyHigh policy without CTest's time limit
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 5
+        run: QT_QPA_PLATFORM=offscreen /o/build/app/Release/opennow-flyhighpolicy-tests.exe -o -,txt
 
   # The other systems run these tests in the workflows of each package, and Intel Macs in blood-macos-13.yml.
   core:
@@ -294,7 +300,10 @@ jobs:
       - name: Build Blood's tests for this processor
         if: matrix.blood-target
         shell: bash
-        run: echo "BLOOD_NATIVE_TARGET=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+        run: |
+          echo "BLOOD_NATIVE_TARGET=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+          # Some tests compile a small C program with a plain `clang`, which is the x64 one as well.
+          echo "CCC_OVERRIDE_OPTIONS=#^--target=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
       - name: Test every package
         shell: bash
         working-directory: native/blood
@@ -303,6 +312,6 @@ jobs:
           failed=()
           for package in base core_services core_gfn core_app; do
             echo "== $package"
-            blood test "$package" --slowest 3 || failed+=("$package")
+            blood test "$package" --slowest 3 --timeout=120 || failed+=("$package")
           done
           [ ${#failed[@]} -eq 0 ] || { echo "failed: ${failed[*]}"; exit 1; }
