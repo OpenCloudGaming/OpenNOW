@@ -53,7 +53,7 @@ pub fn GpuTextureFormat.for_pixel_format(format: PixelFormat) -> GpuTextureForma
     match format {
         .Nv12 | .Nv24 => .Rgba8,
         .P010 | .P410 => .Rgb10A2,
-        .I420 | .Bgra8 | .Rgba8 => fail Error.invalid("unsupported embedded conversion source format ${std.text.show(format)}"),
+        .I420 | .Bgra8 | .Rgba8 => fail Error.invalid("unsupported embedded conversion source format ${debug_name(format)}"),
     }
 }
 
@@ -76,7 +76,7 @@ priv fn GpuTextureFormat.vulkan_name(f: GpuTextureFormat) -> str {
 pub fn GpuTextureFormat.validate_features(f: GpuTextureFormat, features: u32) fails { Error } {
     let required = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
     if features & required != required {
-        fail Error.unavailable(.Vulkan, "embedded ${std.text.show(f)} output (${f.vulkan_name()}) requires optimal-tiling color attachment and linearly filtered sampling support; available features: ${format_feature_names(features)}")
+        fail Error.unavailable(.Vulkan, "embedded ${debug_name(f)} output (${f.vulkan_name()}) requires optimal-tiling color attachment and linearly filtered sampling support; available features: ${format_feature_names(features)}")
     }
 }
 
@@ -292,7 +292,7 @@ priv fn LinuxFrameProducer.import_input(mut p: LinuxFrameProducer, frame: Decode
     let _ = LinuxTextureColorSpace.from_format(frame.format)?
     if p.device_lost { fail RenderGpu.failure("embedded Vulkan device is lost", vk.ERROR_DEVICE_LOST) }
     if !(frame.format.pixel_format is .Nv12 | .P010 | .Nv24 | .P410) {
-        fail Error.invalid("embedded Linux presentation requires NV12, P010, NV24 or P410, received ${std.text.show(frame.format.pixel_format)}")
+        fail Error.invalid("embedded Linux presentation requires NV12, P010, NV24 or P410, received ${debug_name(frame.format.pixel_format)}")
     }
     if frame.vulkan is .Some(vulkan) {
         vulkan.validate_direct(frame.format, p.render)?
@@ -325,7 +325,7 @@ priv fn LinuxFrameProducer.find_import(p: LinuxFrameProducer, key: Nv12ImportKey
     .None
 }
 
-priv fn LinuxFrameProducer.renderer_index(p: LinuxFrameProducer, texture_format: GpuTextureFormat) -> Option<u64> {
+pub fn LinuxFrameProducer.renderer_index(p: LinuxFrameProducer, texture_format: GpuTextureFormat) -> Option<u64> {
     for i in 0..p.renderers.len() {
         if p.renderers[i].texture_format == texture_format { return .Some(i) }
     }
@@ -475,7 +475,7 @@ pub fn LinuxFrameProducer.ensure_slot(mut p: LinuxFrameProducer, slot: u64, widt
         if resources.reusable(width, height, texture_format) { return }
     }
     let format = texture_format.vulkan_format()
-    let name = std.text.show(texture_format)
+    let name = debug_name(texture_format)
     let usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
     let limits = p.gpu.instance.get_physical_device_image_format_properties(p.gpu.physical, format, vk.IMAGE_TYPE_2D, vk.IMAGE_TILING_OPTIMAL, usage, 0) catch {
         vk.Failure { code } => fail RenderGpu.failure("query embedded $name output support", code)
@@ -504,7 +504,7 @@ pub fn RenderGpu.create_framebuffer(g: RenderGpu, render_pass: u64, view_handle:
 }
 
 /// Destroys what the slot holds and lets go of its frame.
-priv fn LinuxFrameProducer.clear_slot(mut p: LinuxFrameProducer, slot: u64) needs { Host } {
+pub fn LinuxFrameProducer.clear_slot(mut p: LinuxFrameProducer, slot: u64) needs { Host } {
     if std.mem.take(mut p.slots[slot].resources) is .Some(r) {
         p.gpu.destroy_input_views(r.input_views)
         if r.cpu is .Some(cpu) { p.gpu.destroy_cpu_upload(cpu) }

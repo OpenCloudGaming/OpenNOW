@@ -9,8 +9,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { std.Unsafe } { provide { platform_linux.Host } {
         match part {
             "audio" => platform_linux.parity.audio.run(),
+            "frames" => platform_linux.parity.frames.run(),
             _ => {
-                std.sys.Stdio.eprintln("usage: parity audio")
+                std.sys.Stdio.eprintln("usage: parity audio|frames")
                 2
             },
         }

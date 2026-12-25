@@ -59,7 +59,10 @@ test "the output format keeps the source precision" {
     assert GpuTextureFormat.Rgba8.vulkan_format() == vk.FORMAT_R8G8B8A8_UNORM
     assert GpuTextureFormat.Rgb10A2.vulkan_format() == vk.FORMAT_A2B10G10R10_UNORM_PACK32
     assert GpuTextureFormat.Rgba16Float.vulkan_format() == vk.FORMAT_R16G16B16A16_SFLOAT
-    assert (try GpuTextureFormat.for_pixel_format(.I420)) is .Err(_)
+    match try GpuTextureFormat.for_pixel_format(.I420) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message() == "invalid media format: unsupported embedded conversion source format I420",
+    }
 }
 
 test "output requires attachment and filtered sampling support" {
@@ -70,7 +73,7 @@ test "output requires attachment and filtered sampling support" {
         for missing in bits {
             match try format.validate_features(required & ~missing) {
                 .Ok(_) => assert false,
-                .Err(e) => assert e.message().contains(std.text.show(format)),
+                .Err(e) => assert e.message().contains("embedded ${debug_name(format)} output ("),
             }
         }
     }

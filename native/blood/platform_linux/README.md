@@ -141,3 +141,12 @@ python3 platform_linux/parity/audio/run.py --seed 1 --rounds 300
 
 `parity/audio/pipewire.sh` runs a command beside an isolated PipeWire server. Two tests skip
 themselves without it.
+
+## Frame producer comparison
+
+`parity/frames/run.sh` converts the same frames, malformed ones included, with the Rust producer and this
+one, and compares every pixel and error. It needs cargo and a Vulkan driver such as Mesa's lavapipe.
+
+```sh
+platform_linux/parity/frames/run.sh
+```
