@@ -793,6 +793,7 @@ struct StreamerView: View {
 
                 NativeStreamVideoView(coordinator: coordinator).equatable()
                     .ignoresSafeArea()
+                    .offset(y: -coordinator.keyboardLift)
 
                 NativeStreamTouchCaptureView(
                     inputBridge: coordinator.inputBridge,
@@ -802,9 +803,14 @@ struct StreamerView: View {
                     geometry: { [weak coordinator] in
                         coordinator?.currentTouchGeometry() ?? NativeStreamTouchGeometry()
                     },
-                    onZoomGesture: coordinator.applyFingerMouseZoom
+                    onZoomGesture: coordinator.applyFingerMouseZoom,
+                    keyboardPresented: coordinator.keyboardPresented,
+                    onPointed: { [weak coordinator] in coordinator?.lastPointedY = $0 }
                 )
                     .ignoresSafeArea()
+                    .offset(y: -coordinator.keyboardLift)
+
+                NativeStreamKeyboardLayer(coordinator: coordinator)
 
                 if streamChromeHidden {
                     Color.clear
@@ -988,6 +994,9 @@ struct StreamerView: View {
         HStack(spacing: 10) {
             NativeStreamOverlayButton(systemImage: "slider.horizontal.3", label: "Stream controls") {
                 coordinator.toggleControlsPanel()
+            }
+            if shellMode != .console {
+                NativeStreamKeyboardButton(coordinator: coordinator)
             }
             if pastePillShown {
                 NativeStreamPastePill(model: coordinator.pastePill) { text in
@@ -1304,6 +1313,21 @@ private struct NativeStreamOverlayButton: View {
         .background(.black.opacity(0.52), in: Circle())
         .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 1))
         .accessibilityLabel(label)
+    }
+}
+
+/// Brings the iOS keyboard up over the game, and puts it away again.
+private struct NativeStreamKeyboardButton: View {
+    @ObservedObject var coordinator: NativeStreamCoordinator
+
+    var body: some View {
+        NativeStreamOverlayButton(
+            systemImage: coordinator.keyboardPresented ? "keyboard.chevron.compact.down" : "keyboard",
+            label: coordinator.keyboardPresented ? "Hide keyboard" : "Keyboard"
+        ) {
+            coordinator.keyboardPresented.toggle()
+        }
+        .accessibilityIdentifier("stream-keyboard")
     }
 }
 
@@ -1718,8 +1742,6 @@ struct NativeStreamControlsPanel: View {
     @ObservedObject var coordinator: NativeStreamCoordinator
     @State private var page: Tab
     @State private var endConfirmationVisible = false
-    @State private var keyboardText = ""
-    @State private var keyboardPresented = false
     @State private var bugReportDeck: BugReportPreflightDeck?
     @State private var controllerMappingsPresented = false
     @State private var steamControllerPresented = false
@@ -1842,13 +1864,12 @@ struct NativeStreamControlsPanel: View {
                 return
             }
             if input.command == .back {
-                if keyboardPresented { keyboardPresented = false }
-                else if controllerMappingsPresented { controllerMappingsPresented = false }
+                if controllerMappingsPresented { controllerMappingsPresented = false }
                 else if steamControllerPresented { steamControllerPresented = false }
                 else if bugReportDeck != nil { bugReportDeck = nil }
                 else if page != .quick { open(.quick) }
                 else { coordinator.finishControlsPanel() }
-            } else if !keyboardPresented && !controllerMappingsPresented && !steamControllerPresented && bugReportDeck == nil {
+            } else if !controllerMappingsPresented && !steamControllerPresented && bugReportDeck == nil {
                 controllerNavigator.handle(input.command)
             }
         }
@@ -1876,16 +1897,10 @@ struct NativeStreamControlsPanel: View {
             .environment(\.openNowShellMode, .touch)
         }
         // Fixed dark: this sits on live video, where a light surface would put a near-white slab
-        // over the game for anyone not in dark mode. The keyboard and report sheets below keep
-        // the system appearance, as they always have.
+        // over the game for anyone not in dark mode. The report sheet below keeps
+        // the system appearance, as it always has.
         .environment(\.colorScheme, .dark)
         // The sheets are touch screens in either mode; the D-pad does not reach them.
-        .sheet(isPresented: $keyboardPresented) {
-            NativeStreamKeyboardSheet(coordinator: coordinator, text: $keyboardText)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .environment(\.openNowShellMode, .touch)
-        }
         .sheet(item: $bugReportDeck) { deck in
             BugReportView(deck: deck) { draft in
                 await coordinator.submitBugReport(draft, deck: deck)
@@ -2130,7 +2145,10 @@ struct NativeStreamControlsPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 OpenNOWSectionHeader("Send to game")
                 OpenNOWWrapLayout(spacing: 8, rowPitch: OpenNOWSpacing.hitTargetInStream + 8) {
-                    NativeStreamKeyChip(title: "Keyboard", systemImage: "keyboard") { keyboardPresented = true }
+                    NativeStreamKeyChip(title: "Keyboard", systemImage: "keyboard") {
+                        coordinator.finishControlsPanel()
+                        coordinator.keyboardPresented = true
+                    }
                     NativeStreamKeyChip(title: "Escape", keycap: "esc") { coordinator.sendVirtualKey(.escape) }
                     NativeStreamKeyChip(title: "Enter", systemImage: "return") { coordinator.sendVirtualKey(.enter) }
                     NativeStreamKeyChip(title: "Delete", systemImage: "delete.left") { coordinator.sendVirtualKey(.backspace) }
@@ -2895,9 +2913,12 @@ struct NativeStreamControlsPanel: View {
 /// console shell shows it, with the controller's focus on its first control.
 /// With `--opennow-stream-paste-pill` the drawer starts closed and the Paste pill is in the
 /// stream's top row, lit for a new copy; its paste is typed into this preview's input bridge.
+/// The drawer's Keyboard key opens the iOS keyboard over the same stand-in, which lists the keys
+/// (+ down, - up) and text a game would get.
 struct NativeStreamControlsPreview: View {
     @StateObject private var coordinator: NativeStreamCoordinator
     @State private var pastedCharacters: Int?
+    @StateObject private var gameInput = PreviewGameInput()
     private static let pastePillPreview = ProcessInfo.processInfo.arguments.contains("--opennow-stream-paste-pill")
 
     /// A clipboard that always holds a copy not offered yet.
@@ -2950,7 +2971,7 @@ struct NativeStreamControlsPreview: View {
             if coordinator.controlsPanelVisible {
                 NativeStreamControlsPanel(coordinator: coordinator, initialPage: initialPage)
                     .transition(.move(edge: .leading).combined(with: .opacity))
-            } else if Self.pastePillPreview {
+            } else if Self.pastePillPreview || coordinator.keyboardPresented {
                 pastePillStage
             } else {
                 // Back to game closed the drawer; there is no game here, so offer it again.
@@ -2978,12 +2999,32 @@ struct NativeStreamControlsPreview: View {
     private var pastePillStage: some View {
         GeometryReader { proxy in
             ZStack {
+                // A stand-in game: its chat box is at the bottom, where the keyboard would cover it.
+                VStack {
+                    Text(verbatim: "Top of the picture").padding(.top, 70)
+                    Spacer()
+                    Text(verbatim: "> " + gameInput.log.suffix(8).joined(separator: "  "))
+                        .accessibilityIdentifier("preview-game-input")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(.black.opacity(0.6))
+                }
+                .font(.footnote.monospaced())
+                .foregroundStyle(.white)
+                .offset(y: -coordinator.keyboardLift)
+                NativeStreamTouchCaptureView(
+                    inputBridge: coordinator.inputBridge, inputEnabled: true, nativeTouchEnabled: false,
+                    directClickEnabled: true, geometry: { coordinator.currentTouchGeometry() }, onZoomGesture: { _, _ in },
+                    keyboardPresented: coordinator.keyboardPresented, onPointed: { coordinator.lastPointedY = $0 })
+                    .offset(y: -coordinator.keyboardLift)
+                NativeStreamKeyboardLayer(coordinator: coordinator)
                 NativeStreamTouchControlsLayer(coordinator: coordinator)
                 VStack {
                     HStack(alignment: .top, spacing: 10) {
                         NativeStreamOverlayButton(systemImage: "slider.horizontal.3", label: "Stream controls") {
                             coordinator.setControlsPanelVisible(true)
                         }
+                        NativeStreamKeyboardButton(coordinator: coordinator)
                         NativeStreamPastePill(model: coordinator.pastePill) { text in
                             pastedCharacters = coordinator.pasteTextIntoStream(text)
                         }
@@ -3007,128 +3048,35 @@ struct NativeStreamControlsPreview: View {
                     Spacer()
                 }
             }
-            .onAppear { coordinator.pastePill.setAllowed(true) }
+            .onAppear {
+                coordinator.pastePill.setAllowed(true)
+                coordinator.inputBridge.sink = gameInput
+            }
         }
+    }
+
+    /// Shows the keys and text a game would get.
+    private final class PreviewGameInput: ObservableObject, NativeStreamInputSink {
+        @Published var log: [String] = []
+
+        func sendReliableInput(_ data: Data) {
+            var bytes = [UInt8](data)
+            if bytes.first == 0x23, bytes.count > 10 { bytes.removeFirst(9) }
+            if bytes.first == 0x22 { bytes.removeFirst() }
+            guard bytes.count > 4 else { return }
+            switch bytes[0] {
+            case 3 where bytes.count > 5: log.append(String(format: "+%02X", bytes[5]))
+            case 4 where bytes.count > 5: log.append(String(format: "-%02X", bytes[5]))
+            case 23: log.append("'" + String(decoding: bytes[4...], as: UTF8.self) + "'")
+            default: break
+            }
+        }
+
+        func sendPartiallyReliableInput(_ data: Data) {}
+        func logInputEvent(_ message: String) {}
     }
 }
 #endif
-
-private struct NativeStreamKeyboardSheet: View {
-    @ObservedObject var coordinator: NativeStreamCoordinator
-    @Binding var text: String
-
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var textFieldFocused: Bool
-    @State private var sendError: String?
-    @State private var showClearConfirmation = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextEditor(text: $text)
-                        .focused($textFieldFocused)
-                        .frame(minHeight: 96)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityLabel("Text to type into stream")
-
-                    Button {
-                        sendText()
-                    } label: {
-                        Label("Send", systemImage: "paperplane.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(text.isEmpty)
-
-                    if let sendError {
-                        Text(sendError)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                } header: {
-                    Text("Type into Stream")
-                } footer: {
-                    Text("Text is sent directly to the active game. Nothing is copied to the system clipboard.")
-                }
-
-                Section("Keys") {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        NativeStreamKeyButton(title: "Backspace") {
-                            coordinator.sendVirtualKey(.backspace)
-                        }
-                        NativeStreamKeyButton(title: "Enter") {
-                            coordinator.sendVirtualKey(.enter)
-                        }
-                        NativeStreamKeyButton(title: "Escape") {
-                            coordinator.sendVirtualKey(.escape)
-                        }
-                        NativeStreamKeyButton(title: "Clear") {
-                            requestClear()
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Stream Keyboard")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .task {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            textFieldFocused = true
-        }
-        .confirmationDialog(
-            "Clear the active text field?",
-            isPresented: $showClearConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Clear Text", role: .destructive) {
-                clearRemoteText(disableFutureConfirmation: false)
-            }
-            Button("Clear and Don’t Ask Again", role: .destructive) {
-                clearRemoteText(disableFutureConfirmation: true)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("OpenNOW will select all text in the focused game field and delete it.")
-        }
-    }
-
-    private func sendText() {
-        guard !text.isEmpty else { return }
-        let sentCharacterCount = coordinator.sendTextToStream(text)
-        if sentCharacterCount > 0 {
-            text = String(text.dropFirst(sentCharacterCount))
-            sendError = nil
-        } else {
-            sendError = "Keyboard input is reconnecting. Your text has not been cleared; try again in a moment."
-        }
-        textFieldFocused = true
-    }
-
-    private func requestClear() {
-        if coordinator.liveSettings.streamKeyboardClearConfirmationDisabled {
-            clearRemoteText(disableFutureConfirmation: false)
-        } else {
-            showClearConfirmation = true
-        }
-    }
-
-    private func clearRemoteText(disableFutureConfirmation: Bool) {
-        if coordinator.clearStreamText(disableFutureConfirmation: disableFutureConfirmation) {
-            text = ""
-            sendError = nil
-        } else {
-            sendError = "Keyboard input is reconnecting. Nothing was cleared; try again in a moment."
-        }
-        textFieldFocused = true
-    }
-}
 
 /// The drawer's frame and its root's sizes (§6.6). In console mode (§12 step 3h) they follow the
 /// console session guide (`GuideOverlay.qml`: a 620 px panel 48 px from the edges, radius 40,
@@ -3882,22 +3830,6 @@ private struct NativeStreamSessionTimeRow: View {
     }
 }
 
-private struct NativeStreamKeyButton: View {
-    let title: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-        }
-        .buttonStyle(.bordered)
-        .controllerHUDControl(activate: action)
-    }
-}
-
 private enum NativeStreamVirtualKey {
     case escape
     case enter
@@ -3930,8 +3862,27 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
             // The mouse is aimed at the menu while it is open, not at the game. Tied to the
             // menu's own state and nothing else, so the mouse can never be left switched off.
             inputBridge.setHardwareMouseForwarding(!controlsPanelVisible)
+            if controlsPanelVisible { keyboardPresented = false }
         }
     }
+    /// The iOS keyboard is up over the game.
+    @Published var keyboardPresented = false {
+        didSet {
+            guard keyboardPresented != oldValue, !keyboardPresented else { return }
+            keyboardModifiers = []
+        }
+    }
+    /// Modifiers tapped on the key bar, held for the next key.
+    @Published private(set) var keyboardModifiers: Set<NativeStreamKeyModifier> = []
+    /// How far the picture is moved up to stay in view above the keyboard.
+    @Published private(set) var keyboardLift: CGFloat = 0
+    /// The picture is too tall to fit above the keyboard, so part of it is hidden.
+    @Published private(set) var keyboardCoversPicture = false
+    private var keyboardHiddenHeight: CGFloat = 0
+    private var keyboardVisibleHeight: CGFloat = 0
+    /// How far down the touch surface the player last pointed, from 0 to 1; nil when fingers
+    /// only push the pointer around.
+    var lastPointedY: CGFloat?
     @Published var controllerHUDInput: NativeStreamControllerHUDInput?
     @Published fileprivate var touchLayoutEditing = false
     @Published private var touchControlsRestoreAvailable = false
@@ -5152,27 +5103,62 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         }
     }
 
-    @discardableResult
-    fileprivate func sendTextToStream(_ text: String) -> Int {
-        guard reliableInputChannel?.readyState == .open else {
-            return 0
+    /// Repeats in the game what the iOS keyboard did to its field.
+    func typeFromKeyboard(deleted: Int, inserted: String) {
+        noteUserInput()
+        let actions = NativeStreamLiveKeyboard.actions(deleted: deleted, inserted: inserted, modifiers: keyboardModifiers,
+                                                       layout: settings.keyboardLayout)
+        for action in actions {
+            switch action {
+            case .key(let key, let modifiers): inputBridge.pressKey(virtualKey: key, modifiers: modifiers)
+            case .text(let text): inputBridge.sendUnicodeText(text)
+            }
         }
-        let sentCharacters = inputBridge.sendUnicodeText(text)
-        guard sentCharacters > 0 else { return 0 }
-        log("Sent stream text characters=\(sentCharacters)")
-        return sentCharacters
+        if !keyboardModifiers.isEmpty { keyboardModifiers = [] }
     }
 
-    @discardableResult
-    fileprivate func clearStreamText(disableFutureConfirmation: Bool) -> Bool {
-        guard reliableInputChannel?.readyState == .open else { return false }
+    func pressKeyboardKey(_ virtualKey: UInt16) {
+        noteUserInput()
+        inputBridge.pressKey(virtualKey: virtualKey, modifiers: keyboardModifiers)
+        if !keyboardModifiers.isEmpty { keyboardModifiers = [] }
+    }
+
+    func toggleKeyboardModifier(_ modifier: NativeStreamKeyModifier) {
+        keyboardModifiers.formSymmetricDifference([modifier])
+    }
+
+    /// The keyboard now covers `overlap` points of the bottom of the stream.
+    func updateKeyboardOverlap(_ overlap: CGFloat, container: CGSize) {
+        let geometry = currentTouchGeometry()
+        var pictureHeight = container.height
+        if !geometry.stretchToFill, geometry.zoomScale <= 1.001, geometry.streamSize.width > 0 {
+            pictureHeight = min(pictureHeight, container.width * geometry.streamSize.height / geometry.streamSize.width)
+        }
+        let top = (container.height - pictureHeight) / 2
+        let picture = top...(top + pictureHeight)
+        keyboardCoversPicture = overlap > 0 && pictureHeight > container.height - overlap
+        keyboardVisibleHeight = container.height - overlap
+        keyboardHiddenHeight = max(0, picture.upperBound - keyboardVisibleHeight)
+        keyboardLift = NativeStreamLiveKeyboard.pictureLift(
+            containerHeight: container.height, picture: picture, keyboardOverlap: overlap,
+            focusY: lastPointedY.map { $0 * container.height })
+    }
+
+    /// Shows the next part of a picture that does not fit above the keyboard.
+    func toggleKeyboardPicturePosition() {
+        keyboardLift = NativeStreamLiveKeyboard.nextLift(after: keyboardLift, covered: keyboardHiddenHeight,
+                                                         visible: keyboardVisibleHeight)
+    }
+
+    var keyboardClearNeedsConfirmation: Bool { !liveSettings.streamKeyboardClearConfirmationDisabled }
+
+    func clearStreamText(disableFutureConfirmation: Bool = false) {
         inputBridge.clearRemoteText()
         if disableFutureConfirmation, !liveSettings.streamKeyboardClearConfirmationDisabled {
             liveSettings.streamKeyboardClearConfirmationDisabled = true
             onSettingsChange(liveSettings)
         }
         log("Cleared focused stream text field")
-        return true
     }
 
     private func setStreamerPreferences(_ preferences: StreamerPreferences) {
@@ -5382,8 +5368,14 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         appStateObservers = []
         StreamConnectionDiagnostics.shared.update(connectionDiagnosticID) { $0.stage = "local_stop" }
         nativeNVSTStart?.cancel(); nativeNVSTStart = nil
+        let heldKeys = releaseHeldKeys()
         let nativeTransport = nativeNVST; nativeNVST = nil
-        Task { await nativeTransport?.close() }
+        Task {
+            for release in heldKeys {
+                _ = await nativeTransport?.send(release, enqueuedAt: ProcessInfo.processInfo.systemUptime)
+            }
+            await nativeTransport?.close()
+        }
         guidancePresentationTask?.cancel()
         guidancePresentationTask = nil
         sessionWarningDismissTask?.cancel()
@@ -5472,7 +5464,19 @@ final class NativeStreamCoordinator: NSObject, ObservableObject {
         return true
     }
 
+    /// Lets go of typed keys over the open WebRTC channel before it closes, as the game goes on
+    /// without us. Returns the releases, for a native transport to send.
+    @discardableResult
+    private func releaseHeldKeys() -> [Data] {
+        let releases = inputBridge.drainHeldKeys()
+        for release in releases {
+            _ = reliableInputChannel?.sendData(RTCDataBuffer(data: release, isBinary: true))
+        }
+        return releases
+    }
+
     private func closeLocalTransportForRetry() {
+        releaseHeldKeys()
         StreamConnectionDiagnostics.shared.update(connectionDiagnosticID) { $0.stage = "local_retry" }
         offerTimeoutWorkItem?.cancel()
         offerTimeoutWorkItem = nil
@@ -8457,6 +8461,11 @@ struct NativeStreamTouchControlsLayer: View {
                     )
                     .padding(.horizontal, max(12, proxy.safeAreaInsets.leading + 12))
                     .padding(.bottom, max(10, proxy.safeAreaInsets.bottom + 8))
+                    // Out of the way of the keyboard, but kept: removing it would unplug the
+                    // controller from the game.
+                    .opacity(coordinator.keyboardPresented ? 0 : 1)
+                    .allowsHitTesting(!coordinator.keyboardPresented)
+                    .accessibilityHidden(coordinator.keyboardPresented)
                     .transition(.opacity)
                 }
 
@@ -8465,7 +8474,7 @@ struct NativeStreamTouchControlsLayer: View {
                                                actionSet: coordinator.steamControllerActionSet)
                 }
 
-                if coordinator.shouldShowTouchControlsVisibilityButton {
+                if coordinator.shouldShowTouchControlsVisibilityButton, !coordinator.keyboardPresented {
                     Button {
                         coordinator.setTouchControllerVisible(!coordinator.streamerPreferences.touchControllerVisible)
                     } label: {
@@ -9241,6 +9250,8 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
     var directClickEnabled = false
     let geometry: () -> NativeStreamTouchGeometry
     let onZoomGesture: (CGFloat, CGSize) -> Void
+    var keyboardPresented = false
+    var onPointed: (CGFloat?) -> Void = { _ in }
 
     func makeUIView(context: Context) -> NativeStreamTouchView {
         let view = NativeStreamTouchView()
@@ -9250,6 +9261,7 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
         view.nativeTouchEnabled = nativeTouchEnabled
         view.inputEnabled = inputEnabled
         view.directClickEnabled = directClickEnabled
+        view.onPointed = onPointed
         return view
     }
 
@@ -9260,6 +9272,8 @@ struct NativeStreamTouchCaptureView: UIViewRepresentable {
         uiView.nativeTouchEnabled = nativeTouchEnabled
         uiView.inputEnabled = inputEnabled
         uiView.directClickEnabled = directClickEnabled
+        uiView.onPointed = onPointed
+        uiView.keyboardPresented = keyboardPresented
     }
 
     static func dismantleUIView(_ uiView: NativeStreamTouchView, coordinator: ()) {
@@ -9321,6 +9335,24 @@ final class NativeStreamTouchView: UIView {
 
     var geometryProvider: (() -> NativeStreamTouchGeometry)?
     var onZoomGesture: ((CGFloat, CGSize) -> Void)?
+    /// Told how far down this view a finger landed, from 0 to 1, or nil when fingers only push
+    /// the pointer around.
+    var onPointed: (CGFloat?) -> Void = { _ in }
+
+    /// While the iOS keyboard is up, a tap on the game must not take it down.
+    var keyboardPresented = false {
+        didSet {
+            guard oldValue, !keyboardPresented else { return }
+            // Once the keyboard's field has let go, hardware keys come here again.
+            DispatchQueue.main.async { [weak self] in self?.takeFirstResponder() }
+        }
+    }
+
+    private func takeFirstResponder() {
+        guard !keyboardPresented else { return }
+        becomeFirstResponder()
+    }
+
     private static let tapMovementThreshold: CGFloat = 8
     private static let clickReleaseDelay: TimeInterval = 0.045
     /// Longest two-finger touch that still counts as a right-click tap rather than a pinch.
@@ -9365,7 +9397,7 @@ final class NativeStreamTouchView: UIView {
         super.didMoveToWindow()
         installScrollRecognizers()
         if window != nil {
-            becomeFirstResponder()
+            takeFirstResponder()
         } else {
             releaseAllNativeTouches()
         }
@@ -9422,13 +9454,16 @@ final class NativeStreamTouchView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         inputBridge?.noteStreamSurfaceTouches("began", touches)
+        if let touch = touches.first, bounds.height > 0 {
+            onPointed(nativeTouchEnabled || directClickEnabled ? touch.location(in: self).y / bounds.height : nil)
+        }
         if nativeTouchEnabled {
-            becomeFirstResponder()
+            takeFirstResponder()
             dispatchNativeTouch(phase: NativeTouchPhase.down, touches: touches)
             return
         }
         guard inputEnabled else { return }
-        becomeFirstResponder()
+        takeFirstResponder()
         let liveTouches = activeTouches(in: event, fallback: touches)
         if liveTouches.count >= 2 {
             if pinchActive {
@@ -9820,32 +9855,36 @@ final class NativeStreamTouchView: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        guard forwardPresses(presses, pressed: true) else {
+        guard inputBridge?.forwardPresses(presses, pressed: true) == true else {
             super.pressesBegan(presses, with: event)
             return
         }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        guard forwardPresses(presses, pressed: false) else {
+        guard inputBridge?.forwardPresses(presses, pressed: false) == true else {
             super.pressesEnded(presses, with: event)
             return
         }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        _ = forwardPresses(presses, pressed: false)
+        _ = inputBridge?.forwardPresses(presses, pressed: false)
         super.pressesCancelled(presses, with: event)
     }
 
-    private func forwardPresses(_ presses: Set<UIPress>, pressed: Bool) -> Bool {
+}
+
+extension NativeStreamInputBridge {
+    /// Sends hardware keys that arrive through UIKit to the game. False when none has a mapping.
+    func forwardPresses(_ presses: Set<UIPress>, pressed: Bool) -> Bool {
         var handled = false
         for press in presses {
             guard let key = press.key else { continue }
-            inputBridge?.noteUIKitKeyEvent(command: key.modifierFlags.contains(.command)
+            noteUIKitKeyEvent(command: key.modifierFlags.contains(.command)
                 || key.keyCode == .keyboardLeftGUI || key.keyCode == .keyboardRightGUI)
             guard let mapping = NativeStreamUIKitKeyboardMapper.mapping(for: key.keyCode) else { continue }
-            inputBridge?.sendKey(
+            sendKey(
                 mapping: mapping,
                 pressed: pressed,
                 modifiers: NativeStreamUIKitKeyboardMapper.modifiers(for: key.modifierFlags)

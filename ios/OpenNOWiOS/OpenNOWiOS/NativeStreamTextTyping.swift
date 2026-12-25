@@ -23,11 +23,22 @@ final class NativeStreamTextTypist {
         return { timer.invalidate() }
     }
 
+    /// How many frames a key stays down, so a game that looks at its keys once a frame sees it.
+    static let keyHoldFrames = 3
+
     private struct Item {
-        let packet: Data
+        enum Step {
+            case text(Data)
+            /// A key going down, with the packet that lets it go.
+            case keyDown(() -> Data, release: () -> Data)
+            case keyUp
+            /// A frame in which nothing is sent.
+            case hold
+        }
+        let step: Step
         /// The last scalar of a character, so the character has been typed once it is sent.
-        let endsCharacter: Bool
-        let paste: Bool
+        var endsCharacter = false
+        var paste = false
     }
 
     private let ticker: Ticker
@@ -35,6 +46,8 @@ final class NativeStreamTextTypist {
     private var queue: [Item] = []
     private var next = 0
     private var stopTicker: (() -> Void)?
+    /// Lets go of each key that is down, in the order they went down.
+    private var heldKeys: [() -> Data] = []
 
     /// Called once each character has been sent whole, with whether it came from a paste.
     var onCharacterSent: ((_ paste: Bool) -> Void)?
@@ -61,21 +74,41 @@ final class NativeStreamTextTypist {
         }
         for character in batch.characters {
             for (index, packet) in character.enumerated() {
-                queue.append(Item(packet: packet, endsCharacter: index == character.count - 1, paste: paste))
+                queue.append(Item(step: .text(packet), endsCharacter: index == character.count - 1, paste: paste))
             }
         }
+        start()
+    }
+
+    /// Presses keys together, behind anything still being typed: down in order, held for
+    /// `keyHoldFrames`, up in reverse. Packets are made as they are sent, for their timestamps.
+    func press(_ keys: [(down: () -> Data, up: () -> Data)]) {
+        queue += keys.map { Item(step: .keyDown($0.down, release: $0.up)) }
+        queue += Array(repeating: Item(step: .hold), count: Self.keyHoldFrames - 1)
+        queue += keys.map { _ in Item(step: .keyUp) }
+        start()
+    }
+
+    private func start() {
         guard stopTicker == nil, pendingPacketCount > 0 else { return }
         sendNext()
         guard pendingPacketCount > 0 else { return }
         stopTicker = ticker(Self.interval) { [weak self] in self?.sendNext() }
     }
 
-    /// Drops whatever has not been sent yet.
+    /// Drops whatever has not been sent yet, and lets go of any key still down.
     func cancel() {
+        drain().forEach(send)
+    }
+
+    /// Drops whatever has not been sent yet, and returns what lets go of the keys still down.
+    func drain() -> [Data] {
         stopTicker?()
         stopTicker = nil
         queue.removeAll()
         next = 0
+        defer { heldKeys.removeAll() }
+        return heldKeys.reversed().map { $0() }
     }
 
     private func sendNext() {
@@ -85,7 +118,15 @@ final class NativeStreamTextTypist {
         }
         let item = queue[next]
         next += 1
-        send(item.packet)
+        switch item.step {
+        case .text(let packet): send(packet)
+        case .keyDown(let packet, let release):
+            heldKeys.append(release)
+            send(packet())
+        case .keyUp:
+            if let release = heldKeys.popLast() { send(release()) }
+        case .hold: break
+        }
         if item.endsCharacter { onCharacterSent?(item.paste) }
         if next == queue.count { cancel() }
     }
