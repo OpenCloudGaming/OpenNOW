@@ -36,3 +36,10 @@ test "error codes print as eight hexadecimal digits" {
     assert hex(0x8007_0057) == "0x80070057"
     assert hex(5) == "0x00000005"
 }
+
+test "signed and unsigned conversions keep the bits" {
+    let code: i32 = -2147024809
+    assert code.to_u32() == 0x8007_0057
+    assert (0x8007_0057u32).to_i32() == code
+    assert (0xFFFFu32).to_u16().to_i16().to_i32() == -1
+}

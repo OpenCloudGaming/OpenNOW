@@ -162,6 +162,7 @@ for extra in ("IUnknown ID3D11CommandList ID3D11On12Device IMFMediaType IMFAttri
 
 source = "".join(open(f).read().split("#[cfg(test)]\nmod tests")[0] for f in sorted(glob.glob(f"{RUST}/*.rs")))
 used = set(re.findall(r"\b(?:[A-Z][A-Z0-9]*_\w+|MF[A-Z]\w+|e[A-Z]\w+|METransform\w+|D3D\w+|MMDeviceEnumerator|HTTRANSPARENT)\b", source))
+used.add("MFSampleExtension_Discontinuity")
 constants = []
 for name in sorted(used, key=upper):
     if g := re.search(rf"pub const {name}: (?:windows_core::)?GUID = (?:windows_core::)?GUID::from_u128\(0x([0-9a-f_]+)\)", TEXT):

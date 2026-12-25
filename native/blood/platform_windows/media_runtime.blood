@@ -1,0 +1,31 @@
+namespace platform_windows
+
+/// Media Foundation and COM, started for as long as this value lives.
+pub linear struct MediaRuntime { priv media: win.MediaFoundation, priv apartment: u64 }
+
+/// Joins the process's multithreaded apartment rather than one thread's, so the threads that decode
+/// need no COM setup of their own.
+pub fn MediaRuntime.start() -> MediaRuntime needs { Host } fails { BackendError } {
+    let media = win.MediaFoundation.load() catch {
+        win.WinError { message } => fail .Startup { message }
+    }
+    let apartment: u64 = 0
+    win.check(win.Ole.increment_mta_usage(mut apartment)) catch {
+        e => fail .Startup { message: e.at("CoIncrementMTAUsage").message }
+    }
+    media.start() catch {
+        e => {
+            let _ = win.Ole.decrement_mta_usage(apartment)
+            fail .Startup { message: e.at("MFStartup").message }
+        }
+    }
+    MediaRuntime { media, apartment }
+}
+
+pub fn MediaRuntime.media(r: MediaRuntime) -> win.MediaFoundation { r.media }
+
+pub fn MediaRuntime.stop(move r: MediaRuntime) needs { Host } {
+    let MediaRuntime { media, apartment } = move r
+    media.stop()
+    let _ = win.Ole.decrement_mta_usage(apartment)
+}

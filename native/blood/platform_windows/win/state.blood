@@ -9,6 +9,8 @@ pub shareable extern service State {
     fn store(slot: u32, @ptr value: [u8], length: u64) = "on_windows_state_store";
     fn acquire_worker(limit: i32) -> i32 = "on_windows_worker_acquire";
     fn release_worker() = "on_windows_worker_release";
+    /// Non-zero the first time this process passes `bit`.
+    fn report_once(bit: u32) -> i32 = "on_windows_report_once";
 }
 
 pub const ADAPTER_SLOT: u32 = 0

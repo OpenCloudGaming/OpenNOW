@@ -1,0 +1,70 @@
+/// Decodes a real frame with the software decoder, on whatever D3D11 device the machine has.
+namespace platform_windows
+
+/// One H.264 keyframe, 320x192: Y=50 on the left half and Y=200 on the right, with Cb=90 and Cr=160.
+/// ffmpeg -f lavfi -i color=size=320x192:rate=60 -frames:v 1
+///   -vf "format=yuv420p,geq=lum=if(lt(X\,160)\,50\,200):cb=90:cr=160" -c:v libx264 -preset ultrafast
+///   -qp 4 -x264-params keyint=1:bframes=0 -colorspace bt709 -color_primaries bt709 -color_trc bt709
+///   -color_range tv -bsf:v filter_units=remove_types=6 -f h264 two-tone.h264
+const TWO_TONE_H264: [u8; 251] = [
+    0, 0, 0, 1, 103, 66, 192, 21, 220, 20, 25, 176, 22, 160, 32, 32, 40, 0, 0, 3, 0, 8, 0, 0,
+    3, 3, 192, 120, 177, 124, 0, 0, 0, 1, 104, 206, 1, 111, 32, 0, 0, 1, 101, 136, 132, 58, 17, 138,
+    0, 3, 193, 177, 192, 0, 77, 38, 56, 0, 9, 94, 73, 201, 201, 201, 201, 201, 201, 201, 201, 201, 20, 40,
+    0, 15, 111, 73, 23, 39, 39, 39, 39, 39, 39, 39, 39, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 93, 117,
+    215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 128
+]
+
+test "the software decoder writes an H.264 frame to a D3D11 texture" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let (device, context) = win.create_video_device(0)?
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        let lock = win.Com.query<win.ID3D11Device, win.ID3D10Multithread>(device, win.IID_ID3D10MULTITHREAD)?
+        let _ = win.set_multithread_protected(lock, true)
+        win.Com.release(move lock)
+        let (manager, token) = media.device_manager()?
+        defer win.Com.release(move manager)
+        win.reset_device(manager, device, token)?
+
+        let format = VideoFormat { width: 320, height: 192, ..sdr_stream(.H264) }
+        let decoder = Decoder.new(media, DecoderTarget { manager: manager.raw(), adapter_luid: 0 }, format, .Software)?
+        defer Decoder.release(move decoder)
+        for _ in 0..2 {
+            let frame = decoder.probe_frame(TWO_TONE_H264)?
+            defer DecodedVideoFrame.release(move frame)
+            assert frame.format.pixel_format == .Nv12
+            assert frame.aperture == VideoAperture { x: 0, y: 0, width: 320, height: 192 }
+            assert nv12_corners(device, context, frame)? == [50, 200, 90, 160]
+            decoder.flush()?
+        }
+    } }
+}
+
+/// Luma at the left and right edge of the first row, then the first Cb and Cr.
+fn nv12_corners(
+    device: win.Com<win.ID3D11Device>, context: win.Com<win.ID3D11DeviceContext>, frame: DecodedVideoFrame,
+) -> Vec<u8> needs { Host } fails { win.ComError } {
+    let source = win.texture_desc(frame.texture)
+    let desc = win.Texture2dDesc { width: source.width, height: source.height, format: source.format, usage: 3, cpu_access: 0x20000 }
+    let staging = win.create_texture_2d(device, desc, 0)?
+    defer win.Com.release(move staging)
+    let whole = win.Box3 { right: source.width, bottom: source.height, back: 1 }
+    win.copy_subresource_region(context, staging, 0, 0, 0, 0, frame.texture, frame.subresource, whole)
+    let mapped = win.map_resource(context, staging, 0, 1, 0)?
+    defer win.unmap_resource(context, staging, 0)
+    let luma: Vec<u8> = Vec.filled(320, 0)
+    let _ = win.Memory.copy_out(mut luma.view_of_mut(), mapped.data, 320)
+    let chroma: Vec<u8> = Vec.filled(2, 0)
+    let _ = win.Memory.copy_out(mut chroma.view_of_mut(), mapped.data + mapped.row_pitch.to_u64() * source.height.to_u64(), 2)
+    [luma[0], luma[319], chroma[0], chroma[1]]
+}

@@ -1,0 +1,556 @@
+namespace platform_windows
+
+/// A decoded surface.
+///
+/// `sample`, not the texture's own reference, leases the slice of the decoder's texture array.
+/// Releasing it early hands that slice back to the decoder's pool, so it stays until the frame has
+/// been converted. See "Supporting Direct3D 11 Video Decoding in Media Foundation", Decoding.
+linear struct DecodedVideoFrame {
+    format: VideoFormat
+    aperture: VideoAperture
+    texture: win.Com<win.ID3D11Texture2D>
+    subresource: u32
+    timestamp_100ns: i64
+    duration_100ns: i64
+    priv sample: win.Com<win.IMFSample>
+}
+
+/// Consumes `sample`, also when it fails.
+fn DecodedVideoFrame.from_sample(
+    move sample: win.Com<win.IMFSample>, format: VideoFormat, aperture: VideoAperture,
+    preferred_pixel_format: VideoPixelFormat,
+) -> DecodedVideoFrame needs { Host } fails { win.WinError } {
+    errdefer win.Com.release(move sample)
+    match try win.get_uint32(sample, win.MF_SAMPLE_EXTENSION_FRAME_CORRUPTION) {
+        .Ok(corrupted) => {
+            if corrupted != 0 {
+                fail win.WinError { message: "Media Foundation decoder reported a corrupted output frame" }
+            }
+        }
+        .Err(e) => if e.code != win.MF_E_ATTRIBUTENOTFOUND { fail e.at("read decoder output corruption flag") }
+    }
+    let (texture, subresource) = dxgi_surface(sample)?
+    errdefer win.Com.release(move texture)
+    validate_decoded_output_format(win.texture_desc(texture).format, format.pixel_format, preferred_pixel_format)?
+    let timestamp_100ns = win.sample_time(sample) ?? 0
+    let duration = win.sample_duration(sample) ?? 0
+    let duration_100ns = if duration > 0 { duration } else { format.frame_duration_100ns() }
+    DecodedVideoFrame { format, aperture, texture, subresource, timestamp_100ns, duration_100ns, sample }
+}
+
+fn DecodedVideoFrame.release(move f: DecodedVideoFrame) needs { Host } {
+    let DecodedVideoFrame { texture, sample, .. } = move f
+    win.Com.release(move texture)
+    win.Com.release(move sample)
+}
+
+fn dxgi_surface(sample: win.Com<win.IMFSample>) -> (win.Com<win.ID3D11Texture2D>, u32)
+    needs { Host } fails { win.WinError } {
+    let buffer = win.sample_buffer(sample, 0) catch { e => fail e.plain() }
+    defer win.Com.release(move buffer)
+    let surface = win.Com.query<win.IMFMediaBuffer, win.IMFDXGIBuffer>(buffer, win.IID_IMFDXGIBUFFER) catch {
+        _ => fail win.WinError {
+            message: "hardware decoder returned a system-memory buffer instead of a D3D11 surface",
+        }
+    }
+    defer win.Com.release(move surface)
+    let subresource = win.subresource_index(surface) catch { e => fail e.plain() }
+    let texture = win.buffer_texture(surface) catch { e => fail e.plain() }
+    (texture, subresource)
+}
+
+/// Decoded frames waiting to be shown, oldest first.
+linear struct DecodedFrames { priv frames: Vec<DecodedVideoFrame> }
+
+fn DecodedFrames.new() -> DecodedFrames { DecodedFrames { frames: Vec.new_linear<DecodedVideoFrame>() } }
+
+fn DecodedFrames.len(q: DecodedFrames) -> u64 { q.frames.len() }
+
+fn DecodedFrames.pop_front(mut q: DecodedFrames) -> Option<DecodedVideoFrame> {
+    if q.frames.len() == 0 { return .None }
+    match try q.frames.remove(0) { .Ok(frame) => .Some(move frame), .Err(_) => .None }
+}
+
+/// Adds a frame and says whether the oldest one had to go to make room.
+fn DecodedFrames.push(mut q: DecodedFrames, move frame: DecodedVideoFrame) -> bool needs { Host } {
+    let dropped = false
+    if q.frames.len() >= ADAPTIVE_VIDEO_QUEUE_CAPACITY {
+        if q.pop_front() is .Some(oldest) {
+            oldest.release()
+            dropped = true
+        }
+    }
+    q.frames.push(move frame)
+    dropped
+}
+
+fn DecodedFrames.clear(mut q: DecodedFrames) needs { Host } {
+    Vec.drain_with(std.mem.take(mut q.frames)) { move frame => frame.release() }
+}
+
+fn DecodedFrames.release(move q: DecodedFrames) needs { Host } {
+    let DecodedFrames { frames } = move q
+    Vec.drain_with(move frames) { move frame => frame.release() }
+}
+
+/// Where decoded surfaces must live: the device manager and adapter of the presenting device.
+@derive(Copy)
+struct DecoderTarget {
+    /// The address of an `IMFDXGIDeviceManager` that outlives the decoder.
+    manager: u64
+    adapter_luid: u64
+}
+
+linear struct Decoder {
+    priv media: win.MediaFoundation
+    priv events: Option<win.Com<win.IMFMediaEventGenerator>>
+    priv transform: win.Com<win.IMFTransform>
+    priv activation: win.Com<win.IMFActivate>
+    priv input_stream: u32
+    priv output_stream: u32
+    priv input_credits: u32
+    format: VideoFormat
+    priv aperture: VideoAperture
+    priv negotiated_format: VideoFormat
+    priv output_validated: bool
+    priv stopped: bool
+}
+
+/// Whether a decoder for `format` can be set up on this device.
+fn probe_decoder(media: win.MediaFoundation, target: DecoderTarget, format: VideoFormat, mode: WindowsDecoderMode)
+    needs { Host } fails { win.WinError } {
+    let decoder = Decoder.new(media, target, format, mode)?
+    defer Decoder.release(move decoder)
+    let _ = decoder.validate_output()?
+}
+
+/// The first registered decoder that accepts this device and format.
+fn Decoder.new(media: win.MediaFoundation, target: DecoderTarget, format: VideoFormat, mode: WindowsDecoderMode)
+    -> Decoder needs { Host } fails { win.WinError } {
+    if mode == .Hardware { ensure_hardware_format(target, format)? }
+    let candidates = enumerate_decoders(media, target.adapter_luid, format.codec, mode) catch { e => fail e.plain() }
+    candidates.reverse()
+    defer Vec.drain_with(move candidates) { move activation => win.Com.release(move activation) }
+    let failures: Vec<str> = []
+    loop {
+        let activation = match try candidates.pop() { .Ok(next) => next, .Err(_) => { break } }
+        let name = activation_string(activation, win.MFT_FRIENDLY_NAME_ATTRIBUTE) ?? "unknown"
+        match try configure_transform(media, activation, target, format) {
+            .Ok(configured) => {
+                let Configured { transform, events, input_stream, output_stream, format: output, aperture } = move configured
+                let asynchronous = events is .Some(_)
+                let registered = (try activation_string(activation, win.MFT_ENUM_HARDWARE_URL_ATTRIBUTE)) is .Ok(_)
+                video_log("Windows decoder configured codec=${format.codec.label()} mft=\"$name\" hardwareRegistered=$registered async=$asynchronous output=${output.pixel_format} bitDepth=${output.pixel_format.bit_depth()} chroma=${output.chroma_format} range=${if output.full_range { "full" } else { "limited" }} sampleLease=retained-through-video-blit")
+                return Decoder {
+                    media, events, transform, activation, input_stream, output_stream
+                    input_credits: if asynchronous { 0 } else { 1 }
+                    format: output, aperture, negotiated_format: format, output_validated: false, stopped: false
+                }
+            }
+            .Err(e) => {
+                failures.push("$name: ${e.message}")
+                let _ = try win.shutdown_object(activation)
+                win.Com.release(move activation)
+            }
+        }
+    }
+    let codec = format.codec.label()
+    fail win.WinError {
+        message: if failures.is_empty() {
+            "no D3D11-aware $codec decoder MFT is registered"
+        } else {
+            "registered $codec decoders rejected the D3D11 configuration: ${std.text.join(failures, "; ")}"
+        }
+    }
+}
+
+fn Decoder.wants_input(d: Decoder) -> bool { d.input_credits > 0 && !d.stopped }
+
+fn Decoder.validate_output(mut d: Decoder) -> VideoFormat needs { Host } fails { win.WinError } {
+    let (aperture, format) = output_format(d.transform, d.output_stream, d.negotiated_format, false)?
+    validate_decoded_output_format(
+        decoder_surface_format(format.pixel_format), format.pixel_format, d.negotiated_format.pixel_format,
+    )?
+    d.aperture = aperture
+    d.format = format
+    d.output_validated = true
+    format
+}
+
+/// Decodes one keyframe and returns its surface, or fails after half a second.
+fn Decoder.probe_frame(mut d: Decoder, data: [u8]) -> DecodedVideoFrame needs { Host } fails { win.WinError } {
+    let frames = DecodedFrames.new()
+    defer frames.release()
+    let events = BoundedQueue.new<BackendEvent>(16)
+    defer events.release()
+    let submitted = false
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 500_000_000 {
+        let _ = d.poll_output(mut frames, events)?
+        if frames.pop_front() is .Some(frame) { return move frame }
+        if !submitted && d.wants_input() {
+            d.submit(EncodedVideoFrame {
+                codec: d.negotiated_format.codec, data: data.to_vec(), timestamp_100ns: 0
+                duration_100ns: d.negotiated_format.frame_duration_100ns(), key_frame: true, reset_decoder: false
+            })?
+            win.process_message(d.transform, win.MFT_MESSAGE_COMMAND_DRAIN, 0) catch {
+                e => fail e.at("drain decoder probe")
+            }
+            submitted = true
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+    fail win.WinError {
+        message: "decoder probe timed out waiting for ${d.negotiated_format.pixel_format} output (submitted=$submitted)",
+    }
+}
+
+fn Decoder.submit(mut d: Decoder, frame: EncodedVideoFrame) needs { Host } fails { win.WinError } {
+    if d.input_credits == 0 {
+        fail win.WinError { message: "decoder input was submitted without a NeedInput credit" }
+    }
+    if frame.codec != d.format.codec {
+        fail win.WinError {
+            message: "${d.format.codec.label()} decoder received a ${frame.codec.label()} access unit",
+        }
+    }
+    d.send_sample(frame) catch { e => fail e.plain() }
+    d.input_credits -= 1
+}
+
+fn Decoder.send_sample(d: Decoder, frame: EncodedVideoFrame) needs { Host } fails { win.ComError } {
+    let bytes = frame.data.len()
+    let buffer = d.media.memory_buffer(bytes.to_u32())?
+    defer win.Com.release(move buffer)
+    let destination: u64 = 0
+    win.lock_buffer(buffer, mut destination, 0, 0)?
+    let _ = win.Memory.copy_in(destination, frame.data, bytes)
+    win.unlock_buffer(buffer)?
+    win.set_current_length(buffer, bytes.to_u32())?
+    let sample = d.media.sample()?
+    defer win.Com.release(move sample)
+    win.add_buffer(sample, buffer)?
+    win.set_sample_time(sample, frame.timestamp_100ns)?
+    win.set_sample_duration(sample, frame.duration_100ns)?
+    if frame.key_frame { win.set_uint32(sample, win.MF_SAMPLE_EXTENSION_CLEAN_POINT, 1)? }
+    win.process_input(d.transform, d.input_stream, sample, 0)?
+}
+
+/// The next event an asynchronous decoder has queued, or None.
+fn Decoder.take_event(d: Decoder) -> Option<win.Com<win.IMFMediaEvent>> needs { Host } fails { win.ComError } {
+    if d.events is .Some(events) {
+        match try win.get_event(events, win.MF_EVENT_FLAG_NO_WAIT) {
+            .Ok(event) => return .Some(move event)
+            .Err(e) => if e.code != win.MF_E_NO_EVENTS_AVAILABLE { fail e }
+        }
+    }
+    .None
+}
+
+fn event_kind(move event: win.Com<win.IMFMediaEvent>) -> u32 needs { Host } fails { win.ComError } {
+    defer win.Com.release(move event)
+    win.check(win.event_status(event)?)?
+    win.event_type(event)?
+}
+
+@derive(Copy, Eq)
+enum OutputPoll { Produced, NeedsInput, FormatChanged }
+
+/// Moves finished frames into `frames` and returns how many there were.
+fn Decoder.poll_output(mut d: Decoder, mut frames: DecodedFrames, notices: BoundedQueue<BackendEvent>) -> u64
+    needs { Host } fails { win.WinError } {
+    if d.events is .None {
+        // A synchronous decoder takes input only after its output is drained. Feeding it sooner can
+        // return MF_E_NOTACCEPTING and send a healthy decoder through device recovery.
+        if d.input_credits != 0 { return 0 }
+        return match d.process_output(mut frames, notices)? {
+            .Produced => 1
+            .NeedsInput => {
+                d.input_credits = 1
+                0
+            }
+            .FormatChanged => 0
+        }
+    }
+    loop {
+        let next = d.take_event() catch { e => fail e.plain() }
+        let .Some(event) = move next else { return 0 }
+        let kind = event_kind(move event) catch { e => fail e.plain() }
+        if kind == win.ME_TRANSFORM_NEED_INPUT {
+            d.input_credits = d.input_credits.saturating_add(1)
+        } else if kind == win.ME_TRANSFORM_HAVE_OUTPUT {
+            // One output per poll keeps decoding and presenting interleaved. Draining all of them makes
+            // a burst that looks stale while the stream and the display are both on time.
+            return if d.process_output(mut frames, notices)? == .Produced { 1 } else { 0 }
+        }
+    }
+}
+
+fn Decoder.process_output(mut d: Decoder, mut frames: DecodedFrames, notices: BoundedQueue<BackendEvent>) -> OutputPoll
+    needs { Host } fails { win.WinError } {
+    let output = win.OutputDataBuffer { stream: d.output_stream }
+    let status: u32 = 0
+    let result = try win.process_output(d.transform, 0, 1, mut output, mut status)
+    if output.events != 0 { release_address(output.events) }
+    if result is .Err(e) {
+        if output.sample != 0 { release_address(output.sample) }
+        if e.code == win.MF_E_TRANSFORM_NEED_MORE_INPUT { return .NeedsInput }
+        if e.code == win.MF_E_TRANSFORM_STREAM_CHANGE {
+            let _ = select_video_output_type(d.transform, d.output_stream, d.negotiated_format.pixel_format)?
+            let updated = d.validate_output()?
+            let _ = notices.push(.VideoFormatChanged { format: updated })
+            return .FormatChanged
+        }
+        fail e.plain()
+    }
+    let sample = win.Com.adopt<win.IMFSample>(output.sample) catch {
+        _ => fail win.WinError { message: "hardware decoder reported output without a sample" }
+    }
+    let frame = d.accept_sample(move sample)?
+    if frames.push(move frame) { let _ = notices.push(.QueueOverflow { subsystem: .VideoPresentation }) }
+    .Produced
+}
+
+fn Decoder.accept_sample(mut d: Decoder, move sample: win.Com<win.IMFSample>) -> DecodedVideoFrame
+    needs { Host } fails { win.WinError } {
+    if !d.output_validated {
+        let _ = d.validate_output() catch {
+            e => {
+                win.Com.release(move sample)
+                fail e
+            }
+        }
+    }
+    DecodedVideoFrame.from_sample(move sample, d.format, d.aperture, d.negotiated_format.pixel_format)?
+}
+
+fn release_address(address: u64) needs { Host } {
+    if (try win.Com.adopt<win.IUnknown>(address)) is .Ok(object) { win.Com.release(move object) }
+}
+
+/// Drops every queued input, pending output and reference picture. The transform, its D3D11 decoder and
+/// its surfaces stay.
+fn Decoder.flush(mut d: Decoder) needs { Host } fails { win.WinError } {
+    win.process_message(d.transform, win.MFT_MESSAGE_COMMAND_FLUSH, 0) catch { e => fail e.at("flush decoder") }
+    if d.events is .None {
+        d.input_credits = 1
+        return
+    }
+    // An asynchronous decoder asks for input again only after START_OF_STREAM, so every event still
+    // queued is about discarded work.
+    d.input_credits = 0
+    loop {
+        let next = d.take_event() catch { e => fail e.at("drain flushed decoder events") }
+        let .Some(event) = move next else { break }
+        win.Com.release(move event)
+    }
+    win.process_message(d.transform, win.MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) catch {
+        e => fail e.at("restart flushed decoder")
+    }
+}
+
+fn Decoder.stop(mut d: Decoder) needs { Host } {
+    if d.stopped { return }
+    let _ = try win.process_message(d.transform, win.MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
+    let _ = try win.process_message(d.transform, win.MFT_MESSAGE_COMMAND_FLUSH, 0)
+    let _ = try win.process_message(d.transform, win.MFT_MESSAGE_NOTIFY_END_STREAMING, 0)
+    let _ = try win.shutdown_object(d.activation)
+    d.input_credits = 0
+    d.stopped = true
+}
+
+fn Decoder.release(move d: Decoder) needs { Host } {
+    d.stop()
+    let Decoder { events, transform, activation, .. } = move d
+    if move events is .Some(e) { win.Com.release(move e) }
+    win.Com.release(move transform)
+    win.Com.release(move activation)
+}
+
+fn activation_string(activation: win.Com<win.IMFActivate>, key: win.Guid) -> str
+    needs { Host } fails { win.ComError } {
+    let length = win.get_string_length(activation, key)?
+    let text: Vec<u16> = Vec.filled(length.to_u64() + 1, 0)
+    win.get_string(activation, key, mut text.view_of_mut(), length + 1, 0)?
+    std.utf16.utf16_to_utf8_lossy(text.view_of()[..length.to_u64()])
+}
+
+linear struct Configured {
+    transform: win.Com<win.IMFTransform>
+    /// Set for asynchronous decoders.
+    events: Option<win.Com<win.IMFMediaEventGenerator>>
+    input_stream: u32
+    output_stream: u32
+    format: VideoFormat
+    aperture: VideoAperture
+}
+
+fn configure_transform(
+    media: win.MediaFoundation, activation: win.Com<win.IMFActivate>, target: DecoderTarget, format: VideoFormat,
+) -> Configured needs { Host } fails { win.WinError } {
+    let transform = win.activate_transform(activation) catch { e => fail e.at("ActivateObject") }
+    errdefer win.Com.release(move transform)
+    let attributes = win.transform_attributes(transform) catch { e => fail e.plain() }
+    defer win.Com.release(move attributes)
+    let asynchronous = (win.get_uint32(attributes, win.MF_TRANSFORM_ASYNC) ?? 0) != 0
+    if (win.get_uint32(attributes, win.MF_SA_D3D11_AWARE) ?? 0) == 0 {
+        fail win.WinError { message: "MFT is not D3D11-aware" }
+    }
+    win.set_uint32(attributes, win.MF_LOW_LATENCY, 1) catch { e => fail e.at("decoder low-latency mode") }
+    if asynchronous { win.set_uint32(attributes, win.MF_TRANSFORM_ASYNC_UNLOCK, 1) catch { e => fail e.plain() } }
+    win.process_message(transform, win.MFT_MESSAGE_SET_D3D_MANAGER, target.manager) catch {
+        e => fail e.at("MFT_MESSAGE_SET_D3D_MANAGER")
+    }
+
+    let (input_stream, output_stream) = stream_ids(transform)?
+    let input_type = video_input_type(media, format)?
+    defer win.Com.release(move input_type)
+    win.set_input_type(transform, input_stream, input_type, 0) catch { e => fail e.at("SetInputType") }
+    let _ = select_video_output_type(transform, output_stream, format.pixel_format)?
+    let (aperture, decoded) = output_format(transform, output_stream, format, true)?
+    let info = win.output_stream_info(transform, output_stream) catch { e => fail e.plain() }
+    if info.flags & (win.MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | win.MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) == 0 {
+        fail win.WinError { message: "MFT cannot allocate D3D11 output samples" }
+    }
+    let events = begin_stream(transform, asynchronous) catch { e => fail e.plain() }
+    Configured { transform, events, input_stream, output_stream, format: decoded, aperture }
+}
+
+fn begin_stream(transform: win.Com<win.IMFTransform>, asynchronous: bool)
+    -> Option<win.Com<win.IMFMediaEventGenerator>> needs { Host } fails { win.ComError } {
+    win.process_message(transform, win.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?
+    win.process_message(transform, win.MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?
+    if !asynchronous { return .None }
+    .Some(win.Com.query<win.IMFTransform, win.IMFMediaEventGenerator>(transform, win.IID_IMFMEDIAEVENTGENERATOR)?)
+}
+
+fn enumerate_decoders(media: win.MediaFoundation, adapter_luid: u64, codec: VideoCodec, mode: WindowsDecoderMode)
+    -> Vec<win.Com<win.IMFActivate>> needs { Host } fails { win.ComError } {
+    let subtype = video_subtype(codec)
+    let registered = win.MFT_ENUM_FLAG_SYNCMFT | win.MFT_ENUM_FLAG_ASYNCMFT | win.MFT_ENUM_FLAG_SORTANDFILTER
+    if mode == .Software { return media.video_decoders(registered, subtype, 0)? }
+    let hardware = win.MFT_ENUM_FLAG_HARDWARE | win.MFT_ENUM_FLAG_SORTANDFILTER
+    let filter = media.attributes(1)?
+    defer win.Com.release(move filter)
+    win.set_blob(filter, win.MFT_ENUM_ADAPTER_LUID, luid_bytes(adapter_luid), 8)?
+    let found = media.video_decoders(hardware, subtype, filter.raw())?
+    errdefer Vec.drain_with(move found) { move activation => win.Com.release(move activation) }
+    for source in decoder_candidate_sources(found.len()) {
+        let more = match source {
+            .AdapterHardware => { continue }
+            .UnscopedHardware => {
+                // Intel hardware decoders usually omit the adapter identity, so the search above finds
+                // nothing even when the device is that GPU. Skipping them would select Microsoft's
+                // software decoder.
+                video_log("Windows hardware decoder enumeration matched no MFT for this adapter; trying hardware transforms that do not publish an adapter LUID")
+                media.video_decoders(hardware, subtype, 0)?
+            }
+            // NVIDIA and AMD decode through DXVA behind Microsoft's decoder, so it is their GPU path.
+            .Registered => media.video_decoders(registered, subtype, 0)?
+        }
+        Vec.drain_with(move more) { move activation => found.push(move activation) }
+    }
+    found
+}
+
+/// The identity as Windows stores it: the low half, then the high half.
+fn luid_bytes(luid: u64) -> [u8; 8] {
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0u64..8 { bytes[i] = ((luid >> (i * 8)) & 0xFF).to_u8() }
+    bytes
+}
+
+fn stream_ids(transform: win.Com<win.IMFTransform>) -> (u32, u32) needs { Host } fails { win.WinError } {
+    let inputs: u32 = 0
+    let outputs: u32 = 0
+    win.stream_count(transform, mut inputs, mut outputs) catch { e => fail e.plain() }
+    if inputs != 1 || outputs != 1 {
+        fail win.WinError { message: "expected one input and output stream, got $inputs and $outputs" }
+    }
+    let input: u32 = 0
+    let output: u32 = 0
+    win.stream_ids(transform, 1, mut input, 1, mut output) catch {
+        e => {
+            if e.code == win.E_NOTIMPL { return (0, 0) }
+            fail e.plain()
+        }
+    }
+    (input, output)
+}
+
+/// Fails unless the GPU decodes this codec at this depth, chroma and size. A registered decoder does not
+/// prove it: an AV1 decoder can be installed on a GPU that is older than AV1.
+fn ensure_hardware_format(target: DecoderTarget, format: VideoFormat) needs { Host } fails { win.WinError } {
+    let video = decoder_device(target)?
+    defer win.Com.release(move video)
+    let output = decoder_surface_format(format.pixel_format)
+    let candidates = hardware_profiles(format.codec, format.pixel_format)
+    for i in 0..win.decoder_profile_count(video) {
+        let profile = win.decoder_profile(video, i) catch { e => fail e.plain() }
+        if !candidates.contains(profile) || !(win.check_decoder_format(video, profile, output) ?? false) { continue }
+        let desc = win.VideoDecoderDesc { profile, width: format.width, height: format.height, format: output }
+        if (win.decoder_config_count(video, desc) ?? 0) > 0 { return }
+    }
+    fail win.WinError {
+        message: "The selected GPU does not support hardware ${format.codec.label()} ${format.pixel_format} decoding at ${format.width}x${format.height}. Use Auto codec or a supported color depth/resolution.",
+    }
+}
+
+fn decoder_device(target: DecoderTarget) -> win.Com<win.ID3D11VideoDevice> needs { Host } fails { win.WinError } {
+    let manager = win.Com.borrow_from<win.IMFDXGIDeviceManager>(target.manager) catch { e => fail e.plain() }
+    defer win.Com.release(move manager)
+    let handle = win.open_device_handle(manager) catch { e => fail e.plain() }
+    let video = try win.video_service(manager, handle)
+    let _ = try win.close_device_handle(manager, handle)
+    match move video { .Ok(v) => move v, .Err(e) => fail e.at("D3D11 decoder device") }
+}
+
+fn select_video_output_type(transform: win.Com<win.IMFTransform>, stream: u32, preferred: VideoPixelFormat)
+    -> VideoPixelFormat needs { Host } fails { win.WinError } {
+    let exposed: Vec<VideoPixelFormat> = []
+    let types = Vec.new_linear<win.Com<win.IMFMediaType>>()
+    defer Vec.drain_with(move types) { move media_type => win.Com.release(move media_type) }
+    for i in 0u32..64 {
+        let media_type = win.output_available_type(transform, stream, i) catch {
+            e => {
+                if !exposed.is_empty() { break }
+                fail e.at("video output type is unavailable")
+            }
+        }
+        match try win.get_guid(media_type, win.MF_MT_SUBTYPE) {
+            .Ok(subtype) => {
+                if pixel_format_from_subtype(subtype) is .Some(pixel_format) {
+                    exposed.push(pixel_format)
+                    types.push(move media_type)
+                } else {
+                    win.Com.release(move media_type)
+                }
+            }
+            .Err(e) => {
+                win.Com.release(move media_type)
+                fail e.plain()
+            }
+        }
+    }
+    let rejected: Vec<str> = []
+    for candidate in output_format_preferences(preferred) {
+        for i in 0..exposed.len() {
+            if exposed[i] != candidate { continue }
+            match try win.set_output_type(transform, stream, types.view_linear()[i], 0) {
+                .Ok(_) => {
+                    if candidate != preferred {
+                        video_log("Windows decoder requested $preferred, temporarily using compatible $candidate output")
+                    }
+                    return candidate
+                }
+                .Err(e) => rejected.push("$candidate: ${e.text()}")
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for format in exposed { names.push("$format") }
+    let suffix = if rejected.is_empty() { "" } else { "; rejected types: ${std.text.join(rejected, "; ")}" }
+    fail win.WinError {
+        message: "hardware decoder could not configure requested $preferred output (exposed: ${std.text.join(names, ", ")})$suffix",
+    }
+}
