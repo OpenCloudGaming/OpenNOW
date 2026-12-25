@@ -47,6 +47,12 @@ Everything that reaches OpenSSL says `needs { webrtc.Native }`. Provide it once 
 | dropping `Rtc` | `rtc.free()`, enforced by the compiler | Blood has no destructor for C memory |
 | `install_process_default()` | nothing | OpenSSL is the only provider |
 
+## Safer than Rust on purpose
+
+A packet from an unknown SSRC that names a known media section moves that stream only after it opened with
+the session's key and proved newer than any seen from its SSRC. str0m moves the stream first, so one forged
+packet cuts it off. The SCTP exceptions are listed in `parity/sctp/README.md`.
+
 ## Left out
 
 Nothing OpenNOW reaches uses these: bandwidth estimation, the pacer and probes, raw packet events,

@@ -38,15 +38,13 @@ priv fn TestPeer.poll(mut p: TestPeer, mut out: std.VecDeque<Vec<u8>>) needs { N
 /// ahead of every packet.
 priv struct TestLink { now: u64 = T0, lose: u64 = 0, large: u64 = 0, noise: Option<Rng> = .None }
 
-/// Changes a few bytes, and often cuts the packet short. An RTP packet keeps its SSRC: as in Rust, a new
-/// one with a known mid moves the stream before the packet is authenticated.
+/// Changes a few bytes, and often cuts the packet short.
 priv fn damaged(contents: [u8], mut rng: Rng) -> Vec<u8> {
     let bad = contents.to_vec()
     if (rng.next_u64() >> 48).to_u16() % 2 == 0 { bad.truncate((rng.next_u64() >> 48).to_u16().to_u64() % (bad.len() + 1)) }
     if bad.is_empty() { return bad }
     for _i in 0..(rng.next_u64() >> 48).to_u16() % 4 + 1 {
         let at = (rng.next_u64() >> 48).to_u16().to_u64() % bad.len()
-        if bad[0] >> 6 == 2 && at >= 8 && at < 12 { at = 1 }
         bad[at] ^= ((rng.next_u64() >> 48).to_u16() % 255 + 1).to_u8()
     }
     bad
@@ -456,5 +454,58 @@ test "a new section follows the data channels without a gap" {
             assert session.mid == audio && session.index == 1
         }
         assert a.rtc.session.app is .Some((_, 0)) && b.rtc.session.app is .Some((_, 0))
+    }
+}
+
+/// `a` writes one frame, and its first packet comes back instead of travelling.
+priv fn TestPeer.video_packet(mut a: TestPeer, l: TestLink, mid: webrtc.media.Mid, pt: webrtc.media.Pt, time: u64) -> Vec<u8> needs { Native } fails { RtcError } {
+    a.rtc.write_media(mid, .None, pt, l.now, webrtc.media.MediaTime.from_90khz(time), h264_frame(time, true))?
+    a.rtc.handle_timeout(l.now)?
+    let sent: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    a.poll(mut sent)?
+    while sent.pop_front() is .Some(p) { if p[0] >> 6 == 2 && !(p[1] >= 192 && p[1] < 224) { return p } }
+    fail .ChangesOutOfOrder
+}
+
+priv fn TestPeer.take(mut b: TestPeer, l: TestLink, from: std.sys.SocketAddr, contents: Vec<u8>) needs { Native } fails { RtcError } {
+    b.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: b.addr, contents: contents.clone() })?
+}
+
+test "only an authentic new packet moves a stream to another SSRC" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5023)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5024)?
+        defer b.free()
+        let link = TestLink {}
+        let c = webrtc.change.SdpChange.new()
+        let video = a.rtc.add_media(mut c, .Video, .SendOnly, .None, .None)
+        join_sdp(mut a, mut b, move c)?
+        link.run(mut a, mut b, NS_PER_SEC)?
+        let .Some(params) = a.rtc.writer_params(video) else { assert false }
+        let pt = params[0].pt
+        for p in params { if p.spec.codec is .H264 { pt = p.pt } }
+
+        // The SDP announces the first SSRC, so that the stream is known without any packet.
+        let first = a.rtc.session.streams.tx[0].ssrc
+        assert b.rtc.stream_rx_ssrc(video, .None) == .Some(first)
+        let genuine = a.video_packet(link, video, pt, 0)?
+        let forged = genuine.clone()
+        forged[11] ^= 1
+        b.take(link, a.addr, forged)?
+        assert b.rtc.stream_rx_ssrc(video, .None) == .Some(first) && b.rtc.session.streams.rx.len() == 1
+        b.take(link, a.addr, genuine)?
+
+        let packets: Vec<Vec<u8>> = [genuine]
+        for n in 1..4u32 {
+            let next = webrtc.rtp.Ssrc.new(first.value ^ (n << 8))
+            a.rtc.session.streams.tx[0].ssrc = next
+            let moved = a.video_packet(link, video, pt, n.to_u64() * 3000)?
+            b.take(link, a.addr, moved)?
+            assert b.rtc.stream_rx_ssrc(video, .None) == .Some(next)
+            packets.push(moved)
+            for old in packets { b.take(link, a.addr, old)? }
+            assert b.rtc.stream_rx_ssrc(video, .None) == .Some(next) && b.rtc.session.streams.rx.len() == 1
+        }
     }
 }

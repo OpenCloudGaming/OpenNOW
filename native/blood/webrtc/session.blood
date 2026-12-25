@@ -165,42 +165,60 @@ priv fn Session.params_for(s: Session, pt: webrtc.media.Pt) -> Option<webrtc.for
     .Some(s.codec_config.params[i])
 }
 
-/// The section and main SSRC of an incoming packet, tying a new SSRC to its stream first.
-priv fn Session.stream_for(mut s: Session, now: u64, h: webrtc.rtp.RtpHeader) -> Option<(webrtc.media.Mid, webrtc.rtp.Ssrc)> {
-    if s.streams.lookup_rx(now, h.ssrc) is .Some(found) { return .Some(found) }
-    s.map_dynamic(h)
-    if s.streams.lookup_rx(now, h.ssrc) is .Some(found) { return .Some(found) }
-    if !h.ssrc.is_probe() { return .None }
-    let mid = webrtc.media.Mid.from_array(MID_PROBE)
-    let spec = webrtc.format.CodecSpec { codec: .Null, clock_rate: webrtc.media.Frequency.NINETY_KHZ }
-    s.probe_params = .Some(webrtc.format.PayloadParams.new(h.payload_type, .None, spec))
-    let _ = s.streams.expect_rx(h.ssrc, .None, webrtc.media.MidRid { mid }, true)
-    .Some((mid, h.ssrc))
-}
+/// The stream that the header of a packet from an unknown SSRC names.
+@derive(Copy)
+priv struct NamedStream { media: u64, midrid: webrtc.media.MidRid, is_main: bool, pt: webrtc.media.Pt, suppress_nack: bool }
 
-priv fn Session.map_dynamic(mut s: Session, h: webrtc.rtp.RtpHeader) {
-    let .Some(mid) = h.ext_vals.mid else { return }
-    let .Some(at) = s.media_index(mid) else { return }
-    let .Some(params) = s.params_for(h.payload_type) else { return }
+priv fn Session.named_stream(s: Session, h: webrtc.rtp.RtpHeader) -> Option<NamedStream> {
+    let mid = h.ext_vals.mid?
+    let media = s.media_index(mid)?
+    let params = s.params_for(h.payload_type)?
     let rid = h.ext_vals.rid
     let is_main = rid.is_some()
     if rid.is_none() { rid = h.ext_vals.rid_repair }
     if rid is .Some(r) {
-        if !s.medias[at].rids_rx.contains(r) { return }
+        if !s.medias[media].rids_rx.contains(r) { return .None }
     } else {
         // The section expects a rid and the packet names none.
-        if s.medias[at].rids_rx.is_specific() { return }
+        if s.medias[media].rids_rx.is_specific() { return .None }
         is_main = params.pt == h.payload_type
     }
-    if s.streams.map_dynamic(h.ssrc, webrtc.media.MidRid { mid, rid }, is_main, params.resend.is_none()) { s.medias[at].reset_depayloader(params.pt, rid) }
+    .Some(NamedStream { media, midrid: webrtc.media.MidRid { mid, rid }, is_main, pt: params.pt, suppress_nack: params.resend.is_none() })
+}
+
+/// Opens a packet from an unknown SSRC, and only then ties that SSRC to a stream. Rust ties it first, so
+/// there anyone can move a stream with a packet that never opens. False means drop the packet.
+priv fn Session.adopt(mut s: Session, h: webrtc.rtp.RtpHeader, packet: [u8]) -> bool needs { Native } {
+    let named = s.named_stream(h)
+    if named.is_none() && !h.ssrc.is_probe() { return false }
+    let highest = s.highest.get(h.ssrc)
+    let seq_no = h.extend_sequence_number(highest)
+    // A repeat of a genuine packet must not move the stream back either.
+    if highest is .Some(top) { if seq_no <= top { return false } }
+    if !s.srtp[0].rx.unprotect_rtp(packet, h, seq_no.value) { return false }
+    if named is .Some(n) {
+        if s.streams.map_dynamic(h.ssrc, n.midrid, n.is_main, n.suppress_nack) { s.medias[n.media].reset_depayloader(n.pt, n.midrid.rid) }
+        return true
+    }
+    let mid = webrtc.media.Mid.from_array(MID_PROBE)
+    let spec = webrtc.format.CodecSpec { codec: .Null, clock_rate: webrtc.media.Frequency.NINETY_KHZ }
+    s.probe_params = .Some(webrtc.format.PayloadParams.new(h.payload_type, .None, spec))
+    let _ = s.streams.expect_rx(h.ssrc, .None, webrtc.media.MidRid { mid }, true)
+    true
 }
 
 fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } fails { RtcError } {
     let .Some(parsed) = webrtc.rtp.RtpHeader.parse(packet, s.exts) else { return }
     let h = parsed
     h.ext_vals.update_absolute_send_time(now + s.wall_offset)
-    let .Some((mid, main_ssrc)) = s.stream_for(now, h) else { return }
     if s.srtp.is_empty() { return }
+    let found = s.streams.lookup_rx(now, h.ssrc)
+    let is_open = found.is_none()
+    if is_open {
+        if !s.adopt(h, packet) { return }
+        found = s.streams.lookup_rx(now, h.ssrc)
+    }
+    let .Some((mid, main_ssrc)) = found else { return }
     let .Some(at) = s.streams.find_rx(main_ssrc) else { return }
     let known = if main_ssrc.is_probe() { s.probe_params } else { s.params_for(h.payload_type) }
     let .Some(params) = known else { return }
@@ -208,7 +226,7 @@ fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } f
     let is_repair = params.pt != h.payload_type
     let seq_no = s.streams.rx[at].extend_seq(h, is_repair, s.highest.get(h.ssrc))
     if !s.streams.rx[at].is_new_packet(is_repair, seq_no) { return }
-    if !s.srtp[0].rx.unprotect_rtp(packet, h, seq_no.value) { return }
+    if !is_open && !s.srtp[0].rx.unprotect_rtp(packet, h, seq_no.value) { return }
 
     let from: u64 = 0
     let to = s.srtp[0].rx.plain().len()
