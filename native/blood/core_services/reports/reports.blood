@@ -1,0 +1,221 @@
+/// Builds bug reports, sends them, and keeps the ones that could not be sent for a later run.
+namespace core_services.reports
+
+pub const DEFAULT_REPORTS_API: str = "https://opennow-reports-production.up.railway.app"
+const MAX_REPORT_JSON_BYTES: u64 = 64 * 1024
+const MAX_LOG_TEXT_BYTES: u64 = 32 * 1024 * 1024
+const MAX_LOG_GZIP_BYTES: u64 = 5 * 1024 * 1024
+const MAX_PENDING_REPORTS: u64 = 5
+const MAX_PENDING_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000
+
+/// The service analytics and reports go to, without a trailing slash.
+pub fn api_base_from_env() -> str needs { std.sys.Env } {
+    let given: Option<str> = std.sys.Env.var("OPENNOW_REPORTS_API")
+    let .Some(value) = given else { return DEFAULT_REPORTS_API }
+    let base_url = core_services.text.trim(value).to_owned()
+    while base_url.ends_with("/") { base_url = base_url[..base_url.len() - 1].clone() }
+    if base_url.starts_with("https://") || base_url.starts_with("http://") { base_url } else { DEFAULT_REPORTS_API }
+}
+
+pub fn valid_install_id(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes { if !std.text.is_ascii_hexdigit(b) { return false } }
+    bytes.len == 32
+}
+
+/// The trimmed text of `value`, which must have `minimum` to `maximum` characters.
+pub fn required_text(value: core_app.json.Value, minimum: u64, maximum: u64, label: str) -> str fails { core_app.Failure } {
+    let text = core_services.text.trim(value.str_or("")).to_owned()
+    let count = std.text.char_count(text)
+    if count < minimum || count > maximum {
+        fail core_app.Failure.new("$label must be between $minimum and $maximum characters")
+    }
+    text
+}
+
+@derive(Eq)
+pub struct Accepted {
+    pub report_id: str
+    pub issue_id: Option<str>
+    pub issue_status: Option<str>
+}
+
+@derive(Eq)
+pub struct Failure {
+    pub message: str
+    pub retryable: bool
+}
+
+pub struct Document {
+    pub install_id: str
+    pub account: core_app.json.Value
+    pub activity: core_app.json.Value
+    pub app: core_app.json.Value
+}
+
+pub fn Document.automatic(d: Document, trigger: core_app.json.Value) -> core_app.json.Value {
+    compose(d, true).with("trigger", trigger.clone()).into_value()
+}
+
+pub fn Document.manual(d: Document, title: str, description: str) -> core_app.json.Value {
+    let detail = core_app.json.Object.new()
+        .with("title", core_app.json.string(title))
+        .with("description", core_app.json.string(description))
+    compose(d, false).with("manual", detail.into_value()).into_value()
+}
+
+priv fn compose(d: Document, automatic: bool) -> core_app.json.Object {
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("automatic", core_app.json.bool(automatic))
+        .with("installId", core_app.json.string(d.install_id))
+        .with("account", if d.account.is_object() { d.account.clone() } else { .Null })
+        .with("activity", d.activity.clone())
+        .with("app", d.app.clone())
+}
+
+/// The log at `path`, compressed, or `.None` when it is unreadable or too large to send.
+pub fn gzip_log(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read: Option<Option<std.bytes.Bytes>> = try core_app.files.read_bounded(path, MAX_LOG_TEXT_BYTES)
+    let text = (read ?? .None)?
+    let packed = std.compress.gzip.compress(text.view_of())
+    if packed.len() > MAX_LOG_GZIP_BYTES { .None } else { .Some(move packed) }
+}
+
+pub struct ReportsClient {
+    priv client: base.http.Client
+    priv endpoint: str
+    priv pending: str
+}
+
+pub fn ReportsClient.new(base_url: str, data_dir: str) -> ReportsClient
+    needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
+    let options = base.http.Options { connect_timeout: .Some(std.time.seconds(10)), timeout: .Some(std.time.seconds(60)) }
+    let client = base.http.Client.new(options) catch { error => fail core_app.Failure.new(error.message()) }
+    ReportsClient {
+        client: move client
+        endpoint: "$base_url/v1/reports"
+        pending: core_services.files.join(core_services.files.join(data_dir, "reports"), "pending")
+    }
+}
+
+pub fn ReportsClient.release(move r: ReportsClient) needs { base.net.Online } {
+    let ReportsClient { client, endpoint: _, pending: _ } = move r
+    base.http.Client.release(move client)
+}
+
+pub fn ReportsClient.submit(r: ReportsClient, report: core_app.json.Value, log: Option<Vec<u8>>) -> Accepted
+    needs { base.net.Online } fails { Failure } {
+    let body = report.to_text()
+    if body.len() > MAX_REPORT_JSON_BYTES {
+        fail Failure { message: "The bug report is too large to send.", retryable: false }
+    }
+    let form = base.http.Form.new()
+    form.part("report", body, .Some("application/json"))
+    if log is .Some(bytes) { form.part("log", bytes, .Some("application/gzip"), .Some("opennow-diagnostics.log.gz")) }
+    let request = base.http.Request.post(r.endpoint)
+    request.multipart(form)
+    let response = r.client.send(request) catch {
+        _ => fail Failure { message: "The reporting service is unavailable right now.", retryable: true }
+    }
+    let status = response.status
+    let text: Option<str> = try base.http.Response.text(move response)
+    let parsed: Option<core_app.json.Value> = try core_app.json.parse_str(text ?? "")
+    let answer = parsed ?? .Null
+    if status >= 200 && status < 300 {
+        return Accepted {
+            report_id: short_text(answer.index("reportId")) ?? ""
+            issue_id: short_text(answer.index("issueId"))
+            issue_status: short_text(answer.index("issueStatus"))
+        }
+    }
+    let error = answer.index("error")
+    let message = core_services.text.on_one_line(error.index("message").str_or(""), 320)
+    if message.is_empty() {
+        message = if status == 429 { "Too many bug reports were sent. Try again later." } else { "Bug report upload failed (HTTP $status)." }
+    }
+    fail Failure { message, retryable: error.index("retryable").as_bool() ?? (status == 408 || status == 429 || status >= 500) }
+}
+
+priv fn short_text(value: core_app.json.Ref) -> Option<str> {
+    if value.is_string() { .Some(core_services.text.on_one_line(value.str_or(""), 64)) } else { .None }
+}
+
+/// Keeps a report for [[ReportsClient.retry_pending]].
+pub fn ReportsClient.spool(r: ReportsClient, report: core_app.json.Value, log: Option<Vec<u8>>, now_ms: u64)
+    needs { std.sys.Fs, base.crypto.Native } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(r.pending)?
+    let stamp = "$now_ms"
+    while stamp.len() < 13 { stamp = "0$stamp" }
+    let name = "$stamp-${std.text.fmt_hex_u64(base.crypto.random_u32().to_u64(), 8)}"
+    if log is .Some(bytes) { core_services.files.write(pending_path(r, "$name.log.gz"), bytes)? }
+    let path = pending_path(r, "$name.json")
+    let temporary = "$path.tmp"
+    core_services.files.write(temporary, report.to_vec())?
+    std.sys.Fs.rename(temporary, path)?
+    let _ = prune(r, now_ms)
+}
+
+/// Forgets every report not yet sent.
+pub fn ReportsClient.clear_pending(r: ReportsClient) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(r.pending) }
+
+/// Sends kept reports, oldest first, until the service is unavailable. Returns the ones it accepted.
+pub fn ReportsClient.retry_pending(r: ReportsClient, now_ms: u64) -> Vec<(core_app.json.Value, Accepted)>
+    needs { base.net.Online, std.sys.Fs } {
+    let sent: Vec<(core_app.json.Value, Accepted)> = []
+    for name in prune(r, now_ms) {
+        let text: Option<str> = try std.sys.Fs.read_text(pending_path(r, "$name.json"))
+        let parsed: Option<core_app.json.Value> = try core_app.json.parse_str(text ?? "")
+        let .Some(report) = parsed else {
+            remove(r, name)
+            continue
+        }
+        let log: Option<Vec<u8>> = try std.sys.Fs.read(pending_path(r, "$name.log.gz"))
+        match try r.submit(report, log) {
+            .Ok(accepted) => {
+                remove(r, name)
+                sent.push((report.clone(), accepted.clone()))
+            }
+            .Err(failure) => {
+                if failure.retryable { break }
+                remove(r, name)
+            }
+        }
+    }
+    sent
+}
+
+/// Removes all but the newest five reports of the last seven days. Returns the names left, oldest first.
+priv fn prune(r: ReportsClient, now_ms: u64) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(listing) = try std.sys.Fs.list_lossless(r.pending) else { return [] }
+    let names: Vec<str> = []
+    for entry in listing.entries { if entry.name.ends_with(".json") { names.push(entry.name[..entry.name.len() - 5].clone()) } }
+    names.sort()
+    let excess = if names.len() > MAX_PENDING_REPORTS { names.len() - MAX_PENDING_REPORTS } else { 0 }
+    let kept: Vec<str> = []
+    for i in 0..names.len() {
+        if i >= excess && is_fresh(names[i], now_ms) { kept.push(names[i].clone()) } else { remove(r, names[i]) }
+    }
+    for entry in listing.entries {
+        for suffix in [".log.gz", ".json.tmp"] {
+            if !entry.name.ends_with(suffix) { continue }
+            if !kept.contains(entry.name[..entry.name.len() - suffix.len()]) {
+                let _ = try core_app.files.remove_file(pending_path(r, entry.name))
+            }
+            break
+        }
+    }
+    kept
+}
+
+priv fn is_fresh(name: str, now_ms: u64) -> bool {
+    let stamp = std.num.parse_u64(name[..name.find("-") ?? name.len()]) ?? return false
+    std.u64.saturating_sub(now_ms, stamp) <= MAX_PENDING_AGE_MS
+}
+
+priv fn pending_path(r: ReportsClient, file: str) -> str { core_services.files.join(r.pending, file) }
+
+priv fn remove(r: ReportsClient, name: str) needs { std.sys.Fs } {
+    let _ = try core_app.files.remove_file(pending_path(r, "$name.json"))
+    let _ = try core_app.files.remove_file(pending_path(r, "$name.log.gz"))
+}

@@ -1,0 +1,182 @@
+/// Decides which failures become automatic bug reports, and remembers the games to name in them.
+namespace core_services.bug_reports
+
+const ENABLED_WHEN_UNSET: bool = true
+const MAXIMUM_REPORTS_PER_RUN: u64 = 5
+const MINIMUM_REPORT_INTERVAL_NS: u64 = 30_000_000_000
+const RECENT_GAME_LIMIT: u64 = 5
+
+@derive(Copy, Eq)
+pub enum Kind { SessionError, StreamError, FrameDrops, LibraryError }
+
+pub fn Kind.as_str(k: Kind) -> str {
+    match k {
+        .SessionError => "session_error"
+        .StreamError => "stream_error"
+        .FrameDrops => "frame_drops"
+        .LibraryError => "library_error"
+    }
+}
+
+pub struct Incident {
+    pub kind: Kind
+    pub code: str
+    pub message: str
+    pub details: core_app.json.Value
+}
+
+/// The `trigger` section of an automatic report.
+pub fn Incident.trigger(i: Incident) -> core_app.json.Value {
+    let metrics = i.details.index("metrics")
+    core_app.json.Object.new()
+        .with("kind", core_app.json.string(i.kind.as_str()))
+        .with("code", core_app.json.string(i.code))
+        .with("message", core_app.json.string(i.message))
+        .with("metrics", if metrics.get().is_some() { metrics.to_value() } else { core_app.json.empty_object() })
+        .into_value()
+}
+
+priv struct Game {
+    title: str
+    app_id: str
+}
+
+priv fn game_value(g: Game) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("title", core_app.json.string(g.title))
+        .with("appId", core_app.json.string(g.app_id))
+        .into_value()
+}
+
+priv struct State {
+    current: Option<Game> = .None
+    /// Newest first.
+    recent: Vec<Game> = []
+    reported: Vec<str> = []
+    last_admitted: Option<u64> = .None
+}
+
+pub struct BugReporter { priv state: Mutex<State> }
+
+pub fn BugReporter.new() -> BugReporter { BugReporter { state: Mutex.new(State {}) } }
+
+pub fn BugReporter.release(move b: BugReporter) {
+    let BugReporter { state } = move b
+    let _ = Mutex.into_inner(move state)
+}
+
+/// Whether these settings allow analytics and automatic reports. Only an explicit "disabled" forbids them.
+pub fn enabled(settings: core_app.json.Value) -> bool {
+    let choice = settings.index("automaticBugReports")
+    if choice.is_str("enabled") { return true }
+    if choice.is_str("disabled") { return false }
+    ENABLED_WHEN_UNSET
+}
+
+/// Notes the game being launched and describes it for the log.
+pub fn BugReporter.observe_launch(b: BugReporter, params: core_app.json.Value) -> str {
+    let title = core_services.text.controls_as_spaces(params.index("title").str_or("Unknown game"), 120, true)
+    let app_id = core_services.text.controls_as_spaces(params.index("appId").str_or(""), 32, true)
+    b.state.with { mut state =>
+        let recent: Vec<Game> = [Game { title: title.clone(), app_id: app_id.clone() }]
+        for game in state.recent {
+            if game.app_id != app_id && recent.len() < RECENT_GAME_LIMIT { recent.push(game.clone()) }
+        }
+        state.recent = move recent
+        state.current = .Some(Game { title: title.clone(), app_id: app_id.clone() })
+    }
+    "title=$title appId=$app_id"
+}
+
+pub fn BugReporter.observe_stop(b: BugReporter) { b.state.with { mut state => state.current = .None } }
+
+/// The `activity` section of a report.
+pub fn BugReporter.activity(b: BugReporter) -> core_app.json.Value {
+    b.state.with { mut state => activity_of(state) }
+}
+
+priv fn activity_of(state: State) -> core_app.json.Value {
+    let recent: Vec<core_app.json.Value> = []
+    for game in state.recent { recent.push(game_value(game)) }
+    core_app.json.Object.new()
+        .with("currentGame", if state.current is .Some(game) { game_value(game) } else { .Null })
+        .with("recentGames", core_app.json.array(move recent))
+        .into_value()
+}
+
+/// The incident a failed request amounts to, or `.None` when it is not one to report.
+pub fn rpc_incident(method: str, code: str, message: str) -> Option<Incident> {
+    let kind: Kind = match method {
+        "session.create" | "session.poll" | "session.claim" => .SessionError
+        "streamer.prepare" | "streamer.start" => .StreamError
+        "catalog.library.list" => .LibraryError
+        _ => return .None
+    }
+    if is_expected(code) { return .None }
+    .Some(Incident {
+        kind
+        code: bounded_code(code)
+        message: core_services.diagnostics.runtime_failure_reason(message)
+        details: core_app.json.Object.new().with("method", core_app.json.string(method)).into_value()
+    })
+}
+
+/// Codes that report normal conditions, such as a cancelled request.
+priv fn is_expected(code: str) -> bool {
+    match code {
+        "authentication_required" | "busy" | "cancelled" | "catalog_changed" | "catalog_mutation_busy" => true
+        "confirmation_required" | "launch_not_ready" | "rate_limited" | "routing_busy" => true
+        "session_cleanup_pending" | "session_conflict" | "session_update_busy" | "stale_account" | "update_pending" => true
+        _ => false
+    }
+}
+
+/// The incident the shell describes in `params`.
+pub fn shell_incident(params: core_app.json.Value) -> Incident fails { core_app.Failure } {
+    let kind: Kind = match params.index("kind").str_or("") {
+        "stream_error" => .StreamError
+        "frame_drops" => .FrameDrops
+        _ => fail core_app.Failure.new("Unsupported automatic report kind")
+    }
+    let code = params.index("code").str_or("")
+    if !core_services.analytics.valid_code(code) { fail core_app.Failure.new("Automatic report code is invalid") }
+    let metrics = core_app.json.Object.new()
+    for key in ["droppedFrames", "windowSeconds", "framesPerSecond", "packetLossPercent", "pingMs", "decodeTimeMs"] {
+        if params.index("metrics").index(key).as_f64() is .Some(value) {
+            if value >= 0.0 && value <= 1_000_000.0 { metrics.put(key, core_app.json.f64(value)) }
+        }
+    }
+    Incident {
+        kind
+        code
+        message: core_services.diagnostics.runtime_failure_reason(params.index("message").str_or(""))
+        details: core_app.json.Object.new()
+            .with("source", core_app.json.string("shell"))
+            .with("metrics", metrics.into_value())
+            .into_value()
+    }
+}
+
+/// The activity to send with `incident`, or `.None` when it was already reported, came within half a
+/// minute of the last report, or exceeds this run's five. `now` is a monotonic time in nanoseconds.
+pub fn BugReporter.admit(b: BugReporter, incident: Incident, now: u64) -> Option<core_app.json.Value> {
+    let signature = "${incident.kind.as_str()}:${incident.code}"
+    b.state.with { mut state =>
+        if state.reported.contains(signature) || state.reported.len() >= MAXIMUM_REPORTS_PER_RUN { return .None }
+        if state.last_admitted is .Some(last) {
+            if std.u64.saturating_sub(now, last) < MINIMUM_REPORT_INTERVAL_NS { return .None }
+        }
+        state.reported.push(signature.clone())
+        state.last_admitted = .Some(now)
+        .Some(activity_of(state))
+    }
+}
+
+priv fn bounded_code(value: str) -> str {
+    let code = ""
+    let bytes: [u8] = value
+    for b in bytes {
+        if (std.text.is_ascii_alnum(b) || b == '_') && code.len() < 64 { code.push_byte(std.text.ascii_lower(b)) }
+    }
+    if code.is_empty() { "unknown" } else { code }
+}

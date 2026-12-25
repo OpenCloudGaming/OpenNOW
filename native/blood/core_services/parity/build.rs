@@ -17,4 +17,12 @@ fn main() {
     );
     assert_ne!(diagnostics, patched);
     fs::write(Path::new(&output).join("diagnostics.rs"), patched).unwrap();
+
+    let streamer = fs::read_to_string(sources.join("streamer.rs")).unwrap();
+    let functions = ["fn gpu_label(", "pub(crate) fn active_gpu_label("].map(|start| {
+        let from = streamer.find(&format!("\n{start}")).unwrap();
+        let length = streamer[from..].find("\n}\n").unwrap();
+        &streamer[from..from + length + 3]
+    });
+    fs::write(Path::new(&output).join("streamer.rs"), functions.concat()).unwrap();
 }

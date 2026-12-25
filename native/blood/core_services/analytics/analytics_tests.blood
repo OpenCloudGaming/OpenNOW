@@ -1,0 +1,234 @@
+namespace core_services.analytics
+
+const INSTALL: str = "0123456789abcdef0123456789abcdef"
+
+bundle Real = {
+    base.net.Live,
+    base.tls.Issuer,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.sys.ProcSys,
+    std.tasks.PoolTasks,
+}
+
+priv fn with_service(base_url: str, body: AnalyticsService -> () fails E)
+    needs { base.net.Online, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, core_app.Failure, E } {
+    std.r#test.with_temp_dir("opennow-analytics") { dir =>
+        let service = AnalyticsService.new(base_url, dir)?
+        defer AnalyticsService.release(move service)
+        body(service)?
+    }?
+}
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn queue_one(service: AnalyticsService, event: str) needs { std.sys.Clock } {
+    let _ = service.enqueue(INSTALL, .Null, event, core_app.json.Object.new())
+}
+
+priv fn flush(service: AnalyticsService) needs { base.net.Online, std.sys.Fs } {
+    let (found, generation) = service.take_batches()
+    deliver(service, found, generation, false)
+}
+
+priv fn first_event(request: str) -> str fails { core_app.json.Error } {
+    core_app.json.parse_str(base.fixture.body_of(request))?.index("events").index_at(0).index("event").str_or("")
+}
+
+test "shell events are allowlisted and validated" {
+    let ended = shell_event(json("{\"event\":\"session_ended\",\"uiSurface\":\"console\",\"props\":{\"game_id\":\"100\",\"game_title\":\"Portal\\u0007 2\",\"duration_s\":61.256,\"outcome\":\"clean\",\"error_code\":\"Bad Code\",\"avg_fps\":-1,\"avg_ping_ms\":23.4,\"token\":\"secret\",\"recoveries\":0.0,\"avg_packet_loss_pct\":140}}"))?
+    assert ended.name == "session_ended"
+    assert ended.props.into_value() == json("{\"game_id\":\"100\",\"game_title\":\"Portal  2\",\"duration_s\":61.26,\"outcome\":\"clean\",\"avg_ping_ms\":23.4,\"recoveries\":0}")
+    assert ui_surface(json("{\"uiSurface\":\"console\"}"))? == .Some("console")
+    assert ui_surface(json("{}"))?.is_none()
+    assert (try ui_surface(json("{\"uiSurface\":\"web\"}"))).is_err()
+    let started = shell_event(json("{\"event\":\"session_started\",\"props\":{\"resolution\":\"1920x1080\",\"codec\":\"h265\",\"hdr\":true}}"))?
+    assert started.props.into_value() == json("{\"codec\":\"h265\",\"resolution\":\"1920x1080\",\"hdr\":true}")
+    assert shell_event(json("{\"event\":\"session_started\",\"props\":{\"resolution\":\"1920*1080\"}}"))?.props.is_empty()
+    for refused in ["app_opened", "consent_changed", "purchase", ""] {
+        assert (try shell_event(core_app.json.Object.new().with("event", core_app.json.string(refused)).into_value())).is_err()
+    }
+    let sent = "{\"report_id\":\"br-7F3A21\",\"issue_id\":\"iss_01J\",\"kind\":\"manual\",\"code\":\"manual\",\"automatic\":false}"
+    assert sanitize("bug_report_sent", json(sent)).into_value() == json(sent)
+}
+
+test "gpu vendors are coarse" {
+    assert gpu_vendor(.Some("NVIDIA GeForce RTX 4070")) == "nvidia"
+    assert gpu_vendor(.Some("AMD Radeon RX 7900")) == "amd"
+    assert gpu_vendor(.Some("Intel(R) Iris(R) Xe Graphics")) == "intel"
+    assert gpu_vendor(.Some("Virtual Display")) == "other"
+    assert gpu_vendor(.None) == "unknown"
+}
+
+test "the queue is bounded and drops the oldest events" {
+    provide { Real } {
+        with_service("http://127.0.0.1:9") { service =>
+            let dropped: u64 = 0
+            for i in 0..MAX_QUEUED_EVENTS + 3 {
+                dropped = service.enqueue(INSTALL, .Null, "library_load_failed", core_app.json.Object.new().with("code", core_app.json.string("e$i")))
+            }
+            assert dropped == 3
+            let (found, _) = service.take_batches()
+            assert found.len() == 10
+            let props = found[0].index("events").index_at(0).index("props")
+            assert props.index("code").str_or("") == "e3"
+            assert props.index("ui_surface").str_or("") == "desktop"
+        }?
+    }
+}
+
+test "batches group by account and cap at one hundred events" {
+    provide { Real } {
+        with_service("http://127.0.0.1:9") { service =>
+            let account = json("{\"userId\":\"sub\",\"providerIdpId\":\"idp\"}")
+            for _ in 0..150 { let _ = service.enqueue(INSTALL, account, "library_load_failed", core_app.json.Object.new()) }
+            queue_one(service, "consent_changed")
+            let (found, _) = service.take_batches()
+            assert found.len() == 3
+            assert found[0].index("events").len() == 100 && found[1].index("events").len() == 50
+            assert found[2].index("account").is_null() && found[2].index("installId").str_or("") == INSTALL
+            let event = found[2].index("events").index_at(0)
+            assert event.index("event").str_or("") == "consent_changed"
+            assert (event.index("ts").as_u64() ?? 0) > 0
+        }?
+    }
+}
+
+test "failed batches are saved and sent again once the service recovers" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_service(s.url()) { service =>
+            let seen = scope {
+                let server = fork { s.answer(3) { r => base.fixture.response(if r.contains("library_load_failed") && read_spool(service).is_empty() { 503 } else { 202 }, "", "{}") } }
+                queue_one(service, "library_load_failed")
+                flush(service)
+                let saved = read_spool(service).len()
+                queue_one(service, "app_opened")
+                flush(service)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert saved == 1
+                seen
+            }
+            assert seen.len() == 3
+            assert seen[0].starts_with("POST /v1/events HTTP/1.1\r\n")
+            assert first_event(seen[0])? == "library_load_failed" && first_event(seen[1])? == "app_opened"
+            assert base.fixture.body_of(seen[2]) == base.fixture.body_of(seen[0])
+            assert !std.sys.Fs.exists(service.spool_path)?
+        }?
+    }
+}
+
+test "a refused batch is not kept" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_service(s.url()) { service =>
+            scope {
+                let server = fork { s.answer(1) { _ => base.fixture.response(400, "", "") } }
+                queue_one(service, "library_load_failed")
+                flush(service)
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            assert read_spool(service).is_empty()
+        }?
+    }
+}
+
+test "the saved file is capped at one megabyte and keeps the newest batches" {
+    provide { Real } {
+        with_service("http://127.0.0.1:9") { service =>
+            let line = std.text.repeat("x", 300 * 1024)
+            write_spool(service, ["0$line", "1$line", "2$line", "3$line", "4$line"])
+            let lines = read_spool(service)
+            assert lines.len() == 3
+            assert lines[0].starts_with("2") && lines[2].starts_with("4")
+        }?
+    }
+}
+
+test "withdrawing consent wipes the queue, the saved file and batches that fail afterwards" {
+    provide { Real } {
+        with_service("http://127.0.0.1:9") { service =>
+            queue_one(service, "library_load_failed")
+            write_spool(service, ["{\"events\":[]}"])
+            let (found, generation) = service.take_batches()
+            assert found.len() == 1
+            queue_one(service, "library_load_failed")
+            service.wipe()
+            let (left, _) = service.take_batches()
+            assert left.is_empty()
+            assert !std.sys.Fs.exists(service.spool_path)?
+            deliver(service, found, generation, false)
+            assert !std.sys.Fs.exists(service.spool_path)?
+        }?
+    }
+}
+
+test "a wipe while a batch is being sent keeps it from being saved" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_service(s.url()) { service =>
+            scope {
+                let server = fork { s.answer(1) { _ => { service.wipe(); base.fixture.response(503, "", "") } } }
+                queue_one(service, "library_load_failed")
+                flush(service)
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            assert !std.sys.Fs.exists(service.spool_path)?
+        }?
+    }
+}
+
+test "the worker sends what is queued when it is shut down" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_service(s.url()) { service =>
+            let seen = scope {
+                let server = fork { s.answer(1) { _ => base.fixture.response(202, "", "{}") } }
+                let worker = fork { service.run() }
+                queue_one(service, "app_opened")
+                service.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                std.tasks.Task.join_ok(move server)
+            }
+            assert seen.len() == 1 && first_event(seen[0])? == "app_opened"
+            assert read_spool(service).is_empty()
+        }?
+    }
+}
+
+test "shutdown gives up on a silent server within about a second and saves the events" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_service(s.url()) { service =>
+            queue_one(service, "app_opened")
+            let started = std.sys.Clock.now()
+            scope {
+                let worker = fork { service.run() }
+                service.shutdown()
+                std.tasks.Task.join_ok(move worker)
+            }
+            assert std.sys.Clock.now() - started < 3_000_000_000
+            assert read_spool(service).len() == 1
+        }?
+    }
+}
+
+test "runtime capabilities open the app once and describe the device" {
+    provide { Real } {
+        with_service("http://127.0.0.1:9") { service =>
+            let capabilities = json("{\"graphicsAdapters\":[{\"name\":\"NVIDIA GeForce RTX 4070\",\"active\":true}],\"videoBackends\":[{\"backend\":\"software\",\"available\":false},{\"backend\":\"d3d11\",\"available\":true}]}")
+            let opened = (first_opening(service, capabilities) ?? core_app.json.Object.new())
+            assert opened.into_value().index("gpu_vendor").str_or("") == "nvidia"
+            assert first_opening(service, capabilities).is_none()
+            assert service.device() == json("{\"gpu\":\"NVIDIA GeForce RTX 4070\",\"decoderBackend\":\"d3d11\"}")
+            assert service.observe_sign_in("sub") && !service.observe_sign_in("sub")
+            service.observe_sign_out()
+            assert service.observe_sign_in("sub")
+        }?
+    }
+}

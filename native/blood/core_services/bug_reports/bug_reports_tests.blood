@@ -1,0 +1,59 @@
+namespace core_services.bug_reports
+
+priv fn incident(code: str) -> Incident { Incident { kind: .StreamError, code: code.clone(), message: "", details: .Null } }
+
+test "unset consent allows reports and explicit choices win" {
+    assert enabled(core_app.json.literal("{\"automaticBugReports\":\"unset\"}"))
+    assert enabled(core_app.json.literal("{}"))
+    assert enabled(core_app.json.literal("{\"automaticBugReports\":\"enabled\"}"))
+    assert !enabled(core_app.json.literal("{\"automaticBugReports\":\"disabled\"}"))
+}
+
+test "only unexpected failures of reported methods become incidents" {
+    let library = rpc_incident("catalog.library.list", "network_error", "boom") ?? incident("none")
+    assert library.kind == .LibraryError
+    assert rpc_incident("session.create", "cancelled", "user").is_none()
+    assert rpc_incident("settings.set", "invalid_setting", "x").is_none()
+    let secret = rpc_incident("session.poll", "Session-Error", "Bearer abc.def failed") ?? incident("none")
+    assert secret.code == "sessionerror"
+    assert !secret.message.contains("abc.def")
+}
+
+test "shell incidents accept only known kinds, codes and metrics" {
+    let found = shell_incident(core_app.json.literal("{\"kind\":\"frame_drops\",\"code\":\"sustained_frame_drops\",\"metrics\":{\"droppedFrames\":412,\"windowSeconds\":60,\"secret\":\"x\",\"pingMs\":-1}}"))?
+    assert found.kind == .FrameDrops
+    assert found.details.index("metrics").to_value().to_text() == "{\"droppedFrames\":412.0,\"windowSeconds\":60.0}"
+    assert (try shell_incident(core_app.json.literal("{\"kind\":\"library_error\",\"code\":\"x\"}"))).is_err()
+    assert (try shell_incident(core_app.json.literal("{\"kind\":\"stream_error\",\"code\":\"Bad Code\"}"))).is_err()
+    assert (try shell_incident(core_app.json.literal("{\"kind\":\"stream_error\"}"))).is_err()
+}
+
+test "reports are deduplicated, spaced and capped per run" {
+    let reporter = BugReporter.new()
+    defer BugReporter.release(move reporter)
+    let second: u64 = 1_000_000_000
+    let start = 100 * second
+    assert reporter.admit(incident("a"), start).is_some()
+    assert reporter.admit(incident("a"), start + 60 * second).is_none()
+    assert reporter.admit(incident("b"), start + 5 * second).is_none()
+    let at = start
+    for code in ["b", "c", "d", "e"] {
+        at += 30 * second
+        assert reporter.admit(incident(code), at).is_some()
+    }
+    assert reporter.admit(incident("f"), start + 3600 * second).is_none()
+}
+
+test "reports carry the current game, recent games and the trigger" {
+    let reporter = BugReporter.new()
+    defer BugReporter.release(move reporter)
+    let portal = core_app.json.literal("{\"title\":\"Portal\\u0007 2\",\"appId\":\"100\"}")
+    assert reporter.observe_launch(portal) == "title=Portal  2 appId=100"
+    let _ = reporter.observe_launch(core_app.json.literal("{\"title\":\"Cyberpunk 2077\",\"appId\":\"200\"}"))
+    let _ = reporter.observe_launch(portal)
+    let lost = rpc_incident("session.create", "session_error", "seat lost") ?? incident("none")
+    assert (reporter.admit(lost, 0) ?? .Null).to_text() == "{\"currentGame\":{\"appId\":\"100\",\"title\":\"Portal  2\"},\"recentGames\":[{\"appId\":\"100\",\"title\":\"Portal  2\"},{\"appId\":\"200\",\"title\":\"Cyberpunk 2077\"}]}"
+    assert lost.trigger().to_text() == "{\"code\":\"session_error\",\"kind\":\"session_error\",\"message\":\"seat lost\",\"metrics\":{}}"
+    reporter.observe_stop()
+    assert reporter.activity().index("currentGame").is_null()
+}

@@ -150,6 +150,75 @@ def large_logs():
                     {"do": "append", "name": name, "hex": b"13 more\n".hex()}, {"do": "refresh"}]}
 
 
+EVENTS = ["app_opened", "signed_in", "game_launch_requested", "session_started", "session_ended", "session_error",
+          "frame_drops_detected", "library_load_failed", "bug_report_sent", "consent_changed", "purchase", ""]
+PROPS = {
+    "gpu_vendor": "id", "package_kind": ["msi", "dmg", "rpm"], "provider_code": "id", "alliance_partner": "bool",
+    "membership_tier": "id", "restored": "bool", "game_id": "id", "game_title": "text", "store": "text", "zone": "id",
+    "codec": ["h264", "h265", "av1", "hevc"], "resolution": "size", "fps_target": "number", "hdr": "bool",
+    "decoder_backend": "id", "first_frame_ms": "number", "queue_wait_s": "number", "duration_s": "number",
+    "outcome": ["clean", "user_stopped", "remote_ended", "error", "Clean"], "error_code": "id", "recoveries": "number",
+    "video_drop_count": "number", "avg_fps": "number", "avg_ping_ms": "number", "avg_packet_loss_pct": "number",
+    "decoder_errors": "number", "stage": ["create", "poll", "claim", "prepare", "start", "stream", "presentation", "x"],
+    "code": "id", "dropped": "number", "window_s": "number", "report_id": "id", "issue_id": "id",
+    "kind": ["session_error", "stream_error", "frame_drops", "library_error", "manual", "auto"], "automatic": "bool",
+    "value": ["enabled", "disabled", "unset"], "source": ["signin_notice", "first_run_sheet", "settings", "web"],
+}
+
+
+def analytics(rng):
+    def prop(kind):
+        if rng.random() < 0.1:
+            return rng.choice(SCALARS + [[], {}])
+        if isinstance(kind, list):
+            return rng.choice(kind)
+        if kind == "bool":
+            return rng.random() < 0.5
+        if kind == "text":
+            return rng.choice((line, arbitrary))(rng) * rng.choice([1, 1, 3])
+        if kind == "size":
+            return rng.choice(["1920x1080", "0x0", "x1", "1x", "1x2x3", "99999x99999", "100000x1", "1X2", "1 x2", "", "\u0661x1"])
+        if kind == "number":
+            return rng.choice([0, -0.0, -1, 0.004, 0.005, 1.005, 2.675, 99.995, 100, 100.0, 100.001, 1000, 1000.001, 3600,
+                               86400, 604800.004, 1e5, 1e12, 1e12 + 1, 1e300, rng.random() * 10 ** rng.randint(-3, 13)])
+        return rng.choice(["d3d11", "GFN-PC:1.2_x", "a b", "", "x" * 64, "x" * 65, "\u00e9", "E42", line(rng)])
+    props = {key: prop(kind) for key, kind in PROPS.items() if rng.random() < 0.8}
+    request = {"event": rng.choice(EVENTS), "props": rng.choice([props] * 9 + [None]),
+               "gpu": rng.choice([None, "NVIDIA RTX", "gtx", "ATI x", "ati", "Arc A770", "arc", "Adreno", "APPLE M1", "\u212airis", line(rng)]),
+               "capabilities": document(rng, FIELDS["runtime-evidence"])}
+    if rng.random() < 0.7:
+        request["uiSurface"] = rng.choice(["desktop", "console", "web", "", None, 1])
+    accounts = [None, {"userId": "a", "providerIdpId": "b"}, {"providerIdpId": "b", "userId": "a"}, {"userId": "c"}]
+    request["queue"] = [item for _ in range(rng.choice([0, 0, 1, 2, 4])) for item in
+                        [{"install": rng.choice(["i", "j"]), "account": rng.choice(accounts),
+                          "props": rng.choice([{}, {"os": 1, "z": 2, "app_version": None}])}] * rng.choice([1, 2, 99, 100, 101])]
+    return request
+
+
+METHODS = ["session.create", "session.poll", "session.claim", "streamer.prepare", "streamer.start", "catalog.library.list",
+           "settings.set", ""]
+CODES = ["session_error", "cancelled", "busy", "Bad Code", "\u00e9", "", "x" * 70, "network_error", "update_pending", "E-1"]
+
+
+def reports(rng, number):
+    metrics = {key: rng.choice([0, 1, -1, 60, 1.5, 1e6, 1000001, "1", None]) for key in
+               ("droppedFrames", "windowSeconds", "framesPerSecond", "packetLossPercent", "pingMs", "decodeTimeMs", "other")
+               if rng.random() < 0.6}
+    incident = {"kind": rng.choice(["stream_error", "frame_drops", "frame_drops", "library_error", None]),
+                "code": rng.choice(CODES + ["a_1"] * 6), "message": line(rng), "metrics": rng.choice([metrics, metrics, None])}
+    now, week = 10**12, 7 * 24 * 60 * 60 * 1000
+    names = [rng.choice([f"{now - rng.choice([0, 5, week - 1, week, week + 1, 2 * week, -5]):013}-{rng.randrange(9)}",
+                         f"{rng.randrange(9)}", "junk", "+999999999999-a", "", "-1", f"{now}"]) for _ in range(rng.randint(0, 9))]
+    files = [{"name": name + suffix, "text": rng.choice(["{}", "{}", "{}", "", "[", "null"])} for name in names
+             for suffix in (".json", ".log.gz", ".json.tmp", ".txt") if rng.random() < 0.5]
+    launches = [{"title": rng.choice(["Portal", None, line(rng), arbitrary(rng) * 3]), "appId": rng.choice(["1", "2", "3", "4", "5", "6", None, line(rng)])}
+                for _ in range(rng.randint(0, 9))]
+    return {"root": f"reports-{number}", "settings": rng.choice([{"automaticBugReports": rng.choice(["enabled", "disabled", "unset", "", None, 1])}, {}]),
+            "launches": launches, "method": rng.choice(METHODS), "code": rng.choice(CODES), "message": line(rng), "incident": incident,
+            "title": rng.choice([None, 1, "", " a ", " ab ", "\u00e9" * 9, "\u00e9" * 10, line(rng)]), "files": files,
+            "install": rng.choice(["0" * 32, "0" * 31, "aB" * 16, "g" * 32, ""]), "account": rng.choice(SCALARS + [{}, {"b": 1, "a": None}, []])}
+
+
 def pin_record(rng, pin):
     log_n, r, p, size = rng.choice([(1, 1, 1, 32), (4, 8, 1, 32), (4, 1, 2, 64), (3, 2, 1, 10), (4, 8, 1, 9)])
     salt = rng.randbytes(rng.choice([0, 8, 16]))
@@ -231,6 +300,9 @@ def cross_checks(rust, blood):
 def cases(rng, count):
     for number in range(count // 4):
         yield "profiles", json.dumps(profiles(rng, number))
+    for number in range(count // 4):
+        yield "analytics", json.dumps(analytics(rng))
+        yield "reports", json.dumps(reports(rng, number))
     for operation, fields in FIELDS.items():
         for _ in range(count // 4):
             yield operation, json.dumps(document(rng, fields))

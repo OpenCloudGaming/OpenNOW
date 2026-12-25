@@ -1,6 +1,6 @@
 [package]
 name = "core-services-parity"
-version = "0.0.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 
@@ -9,9 +9,13 @@ publish = false
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+opennow-core = { path = "../../../opennow-core" }
 rand = "0.9"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 scrypt = { version = "0.11", default-features = false }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"

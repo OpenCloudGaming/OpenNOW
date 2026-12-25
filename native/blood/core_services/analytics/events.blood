@@ -1,0 +1,198 @@
+/// The events OpenNOW may send and the properties each may carry. Anything else is dropped.
+namespace core_services.analytics
+
+@derive(Copy, Eq)
+priv enum Emitter { Core, Shell }
+
+priv enum Prop {
+    Text(u64)
+    Id
+    Code
+    Number(f64)
+    Bool
+    Choice(Vec<str>)
+    Resolution
+}
+
+priv struct EventSpec {
+    name: str
+    emitter: Emitter
+    props: Vec<(str, Prop)>
+}
+
+priv fn event_specs() -> Vec<EventSpec> {
+    [
+        EventSpec { name: "app_opened", emitter: .Core, props: [
+            ("gpu_vendor", .Code),
+            ("package_kind", .Choice(["msi", "appimage", "flatpak", "deb", "dmg", "zip"])),
+        ] },
+        EventSpec { name: "signed_in", emitter: .Core, props: [
+            ("provider_code", .Id),
+            ("alliance_partner", .Bool),
+            ("membership_tier", .Id),
+            ("restored", .Bool),
+        ] },
+        EventSpec { name: "game_launch_requested", emitter: .Core, props: [
+            ("game_id", .Id),
+            ("game_title", .Text(120)),
+            ("store", .Text(64)),
+            ("zone", .Id),
+        ] },
+        EventSpec { name: "session_started", emitter: .Shell, props: [
+            ("game_id", .Id),
+            ("game_title", .Text(120)),
+            ("codec", .Choice(["h264", "h265", "av1"])),
+            ("resolution", .Resolution),
+            ("fps_target", .Number(1_000.0)),
+            ("hdr", .Bool),
+            ("decoder_backend", .Code),
+            ("first_frame_ms", .Number(3_600_000.0)),
+            ("queue_wait_s", .Number(86_400.0)),
+        ] },
+        EventSpec { name: "session_ended", emitter: .Shell, props: [
+            ("game_id", .Id),
+            ("game_title", .Text(120)),
+            ("duration_s", .Number(604_800.0)),
+            ("outcome", .Choice(["clean", "user_stopped", "remote_ended", "error"])),
+            ("error_code", .Code),
+            ("recoveries", .Number(100_000.0)),
+            ("video_drop_count", .Number(1e12)),
+            ("avg_fps", .Number(1_000.0)),
+            ("avg_ping_ms", .Number(100_000.0)),
+            ("avg_packet_loss_pct", .Number(100.0)),
+            ("decoder_errors", .Number(1e12)),
+        ] },
+        EventSpec { name: "session_error", emitter: .Shell, props: [
+            ("stage", .Choice(["create", "poll", "claim", "prepare", "start", "stream", "presentation"])),
+            ("code", .Code),
+            ("game_id", .Id),
+        ] },
+        EventSpec { name: "frame_drops_detected", emitter: .Shell, props: [
+            ("dropped", .Number(1e12)),
+            ("window_s", .Number(3_600.0)),
+            ("game_id", .Id),
+            ("decoder_backend", .Code),
+        ] },
+        EventSpec { name: "library_load_failed", emitter: .Core, props: [("code", .Code)] },
+        EventSpec { name: "bug_report_sent", emitter: .Core, props: [
+            ("report_id", .Id),
+            ("issue_id", .Id),
+            ("kind", .Choice(["session_error", "stream_error", "frame_drops", "library_error", "manual"])),
+            ("code", .Code),
+            ("automatic", .Bool),
+        ] },
+        EventSpec { name: "consent_changed", emitter: .Core, props: [
+            ("value", .Choice(["enabled", "disabled"])),
+            ("source", .Choice(["signin_notice", "first_run_sheet", "settings"])),
+        ] },
+    ]
+}
+
+pub struct ShellEvent {
+    pub name: str
+    pub props: core_app.json.Object
+}
+
+/// The surface named by the shell, or `.None` when it names none.
+pub fn ui_surface(params: core_app.json.Value) -> Option<str> fails { core_app.Failure } {
+    let .Some(surface) = params.index("uiSurface").as_str() else { return .None }
+    if surface != "desktop" && surface != "console" { fail core_app.Failure.new("Unsupported analytics surface") }
+    .Some(surface.to_owned())
+}
+
+/// An event the shell may send, with its accepted properties.
+pub fn shell_event(params: core_app.json.Value) -> ShellEvent fails { core_app.Failure } {
+    let name = params.index("event").str_or("")
+    for spec in event_specs() {
+        if spec.name == name && spec.emitter == .Shell {
+            return ShellEvent { name, props: accept(spec.props, params.index("props").to_value()) }
+        }
+    }
+    fail core_app.Failure.new("Unsupported analytics event")
+}
+
+/// The properties of `props` that `event` may carry, bounded and rounded.
+pub fn sanitize(event: str, props: core_app.json.Value) -> core_app.json.Object {
+    for spec in event_specs() { if spec.name == event { return accept(spec.props, props) } }
+    core_app.json.Object.new()
+}
+
+priv fn accept(allowed: Vec<(str, Prop)>, props: core_app.json.Value) -> core_app.json.Object {
+    let clean = core_app.json.Object.new()
+    for (key, prop) in allowed {
+        let value = props.index(key)
+        match prop {
+            .Bool => if value.is_bool() { let _ = clean.insert(key, value.to_value()) }
+            .Number(maximum) => if value.as_f64() is .Some(number) {
+                if number >= 0.0 && number <= maximum { let _ = clean.insert(key, rounded(number)) }
+            }
+            _ => if value.as_str() is .Some(text) {
+                if accept_text(prop, text.to_owned()) is .Some(kept) { let _ = clean.insert(key, core_app.json.string(kept)) }
+            }
+        }
+    }
+    clean
+}
+
+/// Two decimals, written as an integer when nothing is left after the point.
+priv fn rounded(number: f64) -> core_app.json.Value {
+    let value = std.f64.round(number * 100.0) / 100.0
+    if std.f64.fract(value) == 0.0 && value < 9_007_199_254_740_992.0 { return core_app.json.u64(value.to_u64()) }
+    core_app.json.f64(value)
+}
+
+priv fn accept_text(prop: Prop, text: str) -> Option<str> {
+    let valid = match prop {
+        .Text(limit) => {
+            let bounded = core_services.text.controls_as_spaces(text, limit)
+            return if bounded.is_empty() { .None } else { .Some(bounded) }
+        }
+        .Id => valid_id(text)
+        .Code => valid_code(text)
+        .Choice(choices) => choices.contains(text)
+        .Resolution => valid_resolution(text)
+        _ => false
+    }
+    if valid { .Some(text.clone()) } else { .None }
+}
+
+priv fn valid_id(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != ':' { return false } }
+    bytes.len >= 1 && bytes.len <= 64
+}
+
+pub fn valid_code(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes { if !(b >= 'a' && b <= 'z') && !std.text.is_ascii_digit(b) && b != '_' { return false } }
+    bytes.len >= 1 && bytes.len <= 64
+}
+
+/// `WIDTHxHEIGHT`, one to five digits each.
+priv fn valid_resolution(text: str) -> bool {
+    let bytes: [u8] = text
+    let digits: u64 = 0
+    let seen_x = false
+    for b in bytes {
+        if b == 'x' && !seen_x && digits >= 1 {
+            seen_x = true
+            digits = 0
+        } else if std.text.is_ascii_digit(b) && digits < 5 { digits += 1 } else { return false }
+    }
+    seen_x && digits >= 1
+}
+
+pub fn gpu_vendor(name: Option<str>) -> str {
+    let .Some(gpu) = name else { return "unknown" }
+    let vendors: Vec<(str, Vec<str>)> = [
+        ("nvidia", ["nvidia", "geforce", "quadro", "rtx", "gtx"]),
+        ("amd", ["amd", "radeon", "ati "]),
+        ("intel", ["intel", "iris", "arc "]),
+        ("apple", ["apple"]),
+        ("qualcomm", ["qualcomm", "adreno"]),
+    ]
+    for (vendor, needles) in vendors {
+        for needle in needles { if core_services.text.contains_fold(gpu, needle, 0) { return vendor.clone() } }
+    }
+    "other"
+}

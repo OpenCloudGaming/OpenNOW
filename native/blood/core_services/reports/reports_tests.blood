@@ -1,0 +1,170 @@
+namespace core_services.reports
+
+const INSTALL: str = "0123456789abcdef0123456789abcdef"
+const DAY_MS: u64 = 24 * 60 * 60 * 1000
+
+bundle Real = {
+    base.net.Live,
+    base.tls.Issuer,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.tasks.PoolTasks,
+}
+
+priv fn with_client(base_url: str, body: ReportsClient -> () fails E)
+    needs { base.net.Online, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, core_app.Failure, E } {
+    std.r#test.with_temp_dir("opennow-reports") { dir =>
+        let client = ReportsClient.new(base_url, dir)?
+        defer ReportsClient.release(move client)
+        body(client)?
+    }?
+}
+
+priv fn document(account: core_app.json.Value) -> Document {
+    Document {
+        install_id: INSTALL
+        account: account.clone()
+        activity: core_app.json.literal("{\"currentGame\":{\"title\":\"Portal 2\",\"appId\":\"100\"},\"recentGames\":[]}")
+        app: core_app.json.literal("{\"version\":\"1.0.3\",\"os\":\"linux\",\"gpu\":null,\"channel\":\"stable\"}")
+    }
+}
+
+priv fn report() -> core_app.json.Value {
+    document(core_app.json.literal("{\"userId\":\"sub-1\",\"reporter\":\"Zortos\"}"))
+        .automatic(core_app.json.literal("{\"kind\":\"frame_drops\",\"code\":\"sustained_frame_drops\",\"message\":\"\",\"metrics\":{\"droppedFrames\":412.0}}"))
+}
+
+priv fn numbered(n: u64) -> core_app.json.Value { core_app.json.Object.new().with("n", core_app.json.u64(n)).into_value() }
+
+/// The failure of sending `report()` to a server that answers with `reply`.
+priv fn refusal(status: u16, reply: str) -> Failure needs { Real } fails { std.sys.IoError, core_app.Failure } {
+    let s = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move s)
+    let result = Failure { message: "accepted", retryable: false }
+    with_client(s.url()) { client =>
+        scope {
+            let server = fork { s.answer(1) { _ => base.fixture.response(status, "", reply) } }
+            if (try client.submit(report(), .None)) is .Err(failure) { result = failure.clone() }
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }?
+    result
+}
+
+test "manual text is trimmed and bounded" {
+    assert (try required_text(core_app.json.string("short"), 8, 120, "Bug report title")) is .Err(failure) && failure.message == "Bug report title must be between 8 and 120 characters"
+    assert (try required_text(.Null, 1, 120, "x")).is_err()
+    assert required_text(core_app.json.string("  A valid title "), 8, 120, "Bug report title")? == "A valid title"
+    assert required_text(core_app.json.string("éé"), 1, 2, "x")? == "éé"
+}
+
+test "install ids are 32 hexadecimal digits" {
+    assert valid_install_id(INSTALL) && valid_install_id("0123456789ABCDEF0123456789abcdef")
+    assert !valid_install_id("") && !valid_install_id("0123456789abcdef") && !valid_install_id("g123456789abcdef0123456789abcdef")
+}
+
+test "documents follow schema 1 and carry only one detail section" {
+    let automatic = report()
+    assert automatic.index("schemaVersion").as_u64() == .Some(1) && automatic.index("automatic").is_true()
+    assert automatic.get("manual").is_none()
+    assert automatic.index("trigger").index("code").is_str("sustained_frame_drops")
+    let manual = document(core_app.json.string("not an object")).manual("Feedback: idea", "Add a dark mode please")
+    assert manual.index("automatic").as_bool() == .Some(false)
+    assert manual.index("account").is_null() && manual.get("trigger").is_none()
+    assert manual.index("manual").index("title").is_str("Feedback: idea")
+}
+
+test "logs are compressed, and a missing one is left out" {
+    provide { Real } {
+        std.r#test.with_temp_dir("opennow-log") { dir =>
+            let path = core_services.files.join(dir, "log.txt")
+            let text = std.text.repeat("diagnostics line\n", 64)
+            core_services.files.write(path, text)?
+            assert std.text.from_utf8(std.compress.gzip.decompress(gzip_log(path) ?? [], 65536)?)? == text
+            assert gzip_log("$path.missing").is_none()
+        }?
+    }
+}
+
+test "reports upload as multipart with JSON and a gzip log" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_client(s.url()) { client =>
+            let seen = scope {
+                let server = fork { s.answer(1) { _ => base.fixture.response(201, "", "{\"reportId\":\"br-7F3A21\",\"issueId\":\"iss_1\",\"issueStatus\":\" under  review \"}") } }
+                let accepted = try client.submit(report(), .Some([1, 2, 3]))
+                let seen = std.tasks.Task.join_ok(move server)
+                assert accepted? == Accepted { report_id: "br-7F3A21", issue_id: .Some("iss_1"), issue_status: .Some("under review") }
+                seen
+            }
+            assert seen.len() == 1 && seen[0].starts_with("POST /v1/reports HTTP/1.1")
+            assert seen[0].contains("content-type: multipart/form-data; boundary=")
+            assert seen[0].contains("Content-Disposition: form-data; name=\"report\"\r\nContent-Type: application/json\r\n\r\n${report().to_text()}\r\n")
+            assert seen[0].contains("Content-Disposition: form-data; name=\"log\"; filename=\"opennow-diagnostics.log.gz\"\r\nContent-Type: application/gzip\r\n\r\n\u{1}\u{2}\u{3}\r\n")
+        }?
+    }
+}
+
+test "server errors report whether to try again" {
+    provide { Real } {
+        assert refusal(400, "{\"error\":{\"code\":\"schema\",\"message\":\"  bad   schema \",\"retryable\":false}}")? == Failure { message: "bad schema", retryable: false }
+        assert refusal(503, "null")? == Failure { message: "Bug report upload failed (HTTP 503).", retryable: true }
+        assert refusal(429, "")? == Failure { message: "Too many bug reports were sent. Try again later.", retryable: true }
+        assert refusal(400, "null")? == Failure { message: "Bug report upload failed (HTTP 400).", retryable: false }
+        with_client("http://127.0.0.1:9") { client =>
+            assert (try client.submit(report(), .None)) is .Err(failure) && failure.retryable
+            let large = numbered(1)
+            large.set("text", core_app.json.string(std.text.repeat("x", 65536)))
+            assert (try client.submit(large, .None)) is .Err(refused) && !refused.retryable
+        }?
+    }
+}
+
+test "pending reports keep the newest five within seven days" {
+    provide { Real } {
+        with_client("http://127.0.0.1:9") { client =>
+            let now = 100 * DAY_MS
+            client.spool(numbered(0), .Some([1]), now - 8 * DAY_MS)?
+            for i in 1..7 { client.spool(numbered(i), .None, now - 6 * DAY_MS + i)? }
+            let kept = prune(client, now)
+            assert kept.len() == 5
+            for i in 0..5 {
+                let saved = std.sys.Fs.read_text(pending_path(client, "${kept[i]}.json"))?
+                assert saved == numbered(i + 2).to_text()
+            }
+            assert std.sys.Fs.list(client.pending)?.len() == 5
+            assert prune(client, now + 8 * DAY_MS).is_empty()
+            assert std.sys.Fs.list(client.pending)?.is_empty()
+        }?
+    }
+}
+
+test "pending reports are sent until the service is unavailable" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        with_client(s.url()) { client =>
+            for i in 0..4 { client.spool(numbered(i), .Some([9]), 10_000_000 + i)? }
+            let sent = scope {
+                let server = fork {
+                    s.answer(3) { r =>
+                        if r.contains("{\"n\":0}") { base.fixture.response(201, "", "{\"reportId\":\"br-000001\"}") }
+                        else { base.fixture.response(if r.contains("{\"n\":1}") { 400 } else { 503 }, "", "") }
+                    }
+                }
+                let sent = client.retry_pending(10_000_010)
+                let _ = std.tasks.Task.join_ok(move server)
+                sent
+            }
+            assert sent.len() == 1
+            let (report, accepted) = sent[0].clone()
+            assert report == numbered(0) && accepted.report_id == "br-000001"
+            let left = prune(client, 10_000_010)
+            assert left.len() == 2
+            assert core_services.files.is_file(pending_path(client, "${left[0]}.log.gz"))
+            client.clear_pending()
+            assert !std.sys.Fs.exists(client.pending)?
+        }?
+    }
+}
