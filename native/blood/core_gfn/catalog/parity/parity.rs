@@ -5,6 +5,21 @@ use super::dlss_support::{DlssIndex, annotate, loose_title, normalize_title, par
 use super::store_launch::{requested_store, resolved_store_target, store_launch_decision, store_launch_intent};
 use super::*;
 
+static STOREFRONT: Mutex<String> = Mutex::new(String::new());
+
+/// Where compare.py makes the storefront documents come from: the fake server of the running case.
+pub(super) fn storefront() -> String {
+    STOREFRONT.lock().unwrap().clone()
+}
+
+/// `line` without the random `huId` of a storefront request.
+fn without_attempt(line: String) -> String {
+    match line.split_once("&huId=") {
+        Some((before, after)) => format!("{before}&huId=ID{}", &after[32..]),
+        None => line,
+    }
+}
+
 fn games_by_id(value: &Value) -> HashMap<String, Value> {
     value.as_object().into_iter().flatten().map(|(key, game)| (key.clone(), game.clone())).collect()
 }
@@ -158,7 +173,7 @@ fn service(input: &Value) -> Value {
             });
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
             let mut headers = head.split("\r\n").map(str::to_owned).collect::<Vec<_>>();
-            let line = headers.remove(0);
+            let line = without_attempt(headers.remove(0));
             headers.retain(|header| !header.to_ascii_lowercase().starts_with("host:"));
             headers.iter_mut().for_each(|header| {
                 let (name, value) = header.split_once(':').unwrap();
@@ -171,6 +186,7 @@ fn service(input: &Value) -> Value {
     });
     let (mut service, path) = tests::test_service(&url);
     service.endpoints.graphql = format!("{url}/graphql");
+    *STOREFRONT.lock().unwrap() = service.endpoints.graphql.clone();
     service.endpoints.public_graphql = format!("{url}/public");
     service.endpoints.account_linking = format!("{url}/linking");
     service.endpoints.subscription = format!("{url}/subscription");

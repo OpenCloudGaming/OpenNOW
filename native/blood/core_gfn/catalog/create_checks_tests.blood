@@ -1,0 +1,112 @@
+/// The launch checks and the held updates that stop a new session before it is allocated, from
+/// `gfn/catalog_actions/tests.rs` and `gfn/store_launch_tests.rs`.
+namespace core_gfn.gfn
+
+priv fn create_with(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } {
+    settled(try s.create_session(params, js("{}"), { profile => Result<core_app.json.Value, ServiceError>.Ok(profile.clone()) }))
+}
+
+test "store launch preserves the active seat guard" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.account_linking = "${rig.server.url()}/graphql"
+        rig.s.cloudmatch.seed_owned_session(js(r#"{"sessionId":"owned-seat","status":3}"#))?
+        let params = scoped(rig.s, r#"{"appId":"12345","variantId":"12345","catalogAppId":"platform-steam","storeLaunch":true}"#)
+        let replies = inspected(steam_client("AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 200, detail_game("PLAYABLE"))
+        let (requests, results) = serve(rig.server, replies) { => [create_with(rig.s, params)] }
+        assert requests.len() == 8
+        assert failed_with(results[0], "session_update_busy")
+        assert active_id(rig.s) == "owned-seat"
+    }
+}
+
+test "fresh create rejects unowned variant before allocation" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let params = scoped(rig.s, r#"{"catalogAppId":"parent-app","variantId":"456","appId":"456"}"#)
+        let (requests, results) = serve(rig.server, [(200, VPC), read(parent_app("MANUAL", true, false))]) { => [create_with(rig.s, params)] }
+        assert requests.len() == 2
+        assert failed_with(results[0], "launch_not_ready")
+        assert active_id(rig.s) == ""
+        assert admits(rig.s)
+    }
+}
+
+test "create rejects mismatched launch identity without network" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let (requests, results) = serve(rig.server, []) { => [create_with(rig.s, js(r#"{"catalogAppId":"parent-app","variantId":"456","appId":"123"}"#))] }
+        assert requests.is_empty()
+        assert failed_with(results[0], "invalid_params")
+        assert admits(rig.s)
+    }
+}
+
+/// Changes the account context and back while an update of "parent-app" is under way; the update's
+/// claim must still hold for its own account, and for no other.
+priv fn check_held(s: GfnService, switch_accounts: bool) needs { ServiceWork } {
+    let owner = auth_fixture("account-a")
+    if switch_accounts {
+        let other = auth_fixture("other-account")
+        s.accounts.state.with { a =>
+            a.session = .Some(other.clone())
+            a.generation += 1
+        }
+        assert admission(s, other, "parent-app") == "ok"
+        s.accounts.state.with { a =>
+            a.session = .Some(owner.clone())
+            a.generation += 1
+        }
+    } else {
+        let _ = s.clear_cache()
+        let until = std.sys.Clock.now() + 60 * SECOND_NS
+        s.accounts.state.with { a =>
+            a.providers = [owner.provider.clone()]
+            a.providers_expire_ns = .Some(until)
+        }
+    }
+    assert admission(s, owner, "parent-app") == "catalog_mutation_busy"
+    assert admission(s, owner, "another-app") == "ok"
+    assert admission(s, auth_fixture("another-account"), "parent-app") == "ok"
+    let partner = owner.clone()
+    partner.provider.idp_id = "another-provider"
+    assert admission(s, partner, "parent-app") == "ok"
+    let update = scoped(s, r#"{"appId":"parent-app"}"#)
+    assert failed_with(settled(try s.catalog_mutate("catalog.favorites.remove", update, js("{}"))), "catalog_mutation_busy")
+    assert failed_with(create_with(s, scoped(s, r#"{"catalogAppId":"parent-app","variantId":"123","appId":"123"}"#)), "catalog_mutation_busy")
+}
+
+priv fn update_then_check(server: base.fixture.Server, s: GfnService, switch_accounts: bool) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    update_during(server, s, { => check_held(s, switch_accounts) })
+}
+
+test "held mutation blocks same app after account switch back" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert failed_with(update_then_check(rig.server, rig.s, true), "stale_account")
+        assert admission(rig.s, auth_fixture("account-a"), "parent-app") == "ok"
+    }
+}
+
+test "held mutation blocks same app after cache generation bump" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert failed_with(update_then_check(rig.server, rig.s, false), "stale_account")
+        assert admission(rig.s, auth_fixture("account-a"), "parent-app") == "ok"
+    }
+}

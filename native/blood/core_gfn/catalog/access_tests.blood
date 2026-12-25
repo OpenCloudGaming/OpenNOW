@@ -65,6 +65,26 @@ test "library 401 renews once and replays with the same owner and new vpc" {
     }
 }
 
+test "second 401 is terminal and never loops renewal" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [(200, r#"{"access_token":"renewed-access","expires_in":3600}"#), (200, r#"{"sub":"account-a","email":"fixture@example.invalid"}"#)]
+        let calls: Mutex<u64> = Mutex.new(0)
+        let (requests, results) = serve(rig.server, replies) { =>
+            [settled(try rig.s.accounts.authenticated_read({ _ =>
+                calls.with { n => n += 1 }
+                Result<core_app.json.Value, ServiceError>.Err(ServiceError.new("http_unauthorized", "Unauthorized fixture"))
+            }))]
+        }
+        assert Mutex.into_inner(move calls) == 2
+        assert requests.len() == 2
+        assert failed_with(results[0], "http_unauthorized")
+    }
+}
+
 /// The library when another account signs in while the service answers.
 priv fn library_after_a_switch(server: base.fixture.Server, s: GfnService) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
     let other = auth_fixture("account-b")
