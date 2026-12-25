@@ -1,0 +1,133 @@
+namespace platform_linux
+
+priv const CODECS: [VideoCodec; 3] = [.H264, .H265, .Av1]
+
+test "decoder output admission rejects competing planar formats" {
+    for (expected, competing) in [
+        (vk.FORMAT_G8_B8R8_2PLANE_444_UNORM, vk.FORMAT_G8_B8_R8_3PLANE_444_UNORM),
+        (vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, vk.FORMAT_G16_B16_R16_3PLANE_444_UNORM),
+    ] {
+        let supported = vk.VideoFormatPropertiesKHR { format: expected, image_tiling: vk.IMAGE_TILING_OPTIMAL }
+        let alternative = vk.VideoFormatPropertiesKHR { format: competing, image_tiling: vk.IMAGE_TILING_OPTIMAL }
+        assert unambiguous_output([supported], expected)
+        assert unambiguous_output([supported, supported], expected)
+        assert !unambiguous_output([supported, alternative], expected)
+        assert !unambiguous_output([alternative, supported], expected)
+        assert !unambiguous_output([vk.VideoFormatPropertiesKHR { image_tiling: vk.IMAGE_TILING_LINEAR, ..supported }], expected)
+        assert !unambiguous_output([], expected)
+    }
+}
+
+test "format queries match FFmpeg's reference mode and enabled encode usage" {
+    let dpb = vk.IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+    let output = vk.IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    let coincide = vk.VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR
+    let distinct = vk.VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR
+    let encode = vk.IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
+    assert decode_image_usage(coincide, false) == .Some((dpb | output, dpb | output))
+    assert decode_image_usage(distinct, false) == .Some((dpb, output))
+    assert decode_image_usage(coincide | distinct, false) == .Some((dpb | output, dpb | output))
+    assert decode_image_usage(coincide, true) == .Some((dpb | output | encode, dpb | output | encode))
+    assert decode_image_usage(distinct, true) == .Some((dpb, output | encode))
+    assert decode_image_usage(0, false) is .None
+}
+
+test "4:4:4 requires its exact decode output and HEVC range extensions" {
+    assert h265_profile(.Nv24) == 4 && h265_profile(.P410) == 4
+    assert h265_profile(.Nv12) == 1 && h265_profile(.P010) == 2
+    assert decode_output_format(.Nv24) == .Some(vk.FORMAT_G8_B8R8_2PLANE_444_UNORM)
+    assert decode_output_format(.P410) == .Some(vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16)
+    assert decode_output_format(.Nv12) != decode_output_format(.Nv24)
+    assert decode_output_format(.P010) != decode_output_format(.P410)
+    assert decode_output_format(.I420) is .None
+}
+
+test "the graphics queue is excluded from every alias" {
+    let families = [
+        ffmpeg.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_GRAPHICS_BIT },
+        ffmpeg.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_COMPUTE_BIT },
+        ffmpeg.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR },
+    ].to_vec()
+    assert reserve_graphics_queue(mut families)? == (0u32, 1u32, 0u32)
+    assert families[0].num == 1 && families[1].num == 1 && families[2].num == 2
+}
+
+test "a single graphics queue is rejected" {
+    let families = [ffmpeg.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT }].to_vec()
+    assert (try reserve_graphics_queue(mut families)).is_err()
+}
+
+test "a single graphics queue is reserved when native families are separate" {
+    let families = [
+        ffmpeg.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT },
+        ffmpeg.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_COMPUTE_BIT | vk.QUEUE_TRANSFER_BIT },
+        ffmpeg.QueueFamily { idx: 2, num: 1, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR, video_caps: 1 },
+    ].to_vec()
+    assert reserve_graphics_queue(mut families)? == (0u32, 0u32, 1u32)
+    assert families.len() == 2 && families[0].idx == 1 && families[1].idx == 2
+}
+
+test "profiles do not alias codecs, depths or chroma, and other formats are not advertised" {
+    let seen: Vec<bool> = Vec.filled<bool>(12, false)
+    for codec in CODECS {
+        for format in [PixelFormat.Nv12, PixelFormat.P010, PixelFormat.Nv24, PixelFormat.P410] {
+            let index = format_profile_index(codec, format) ?? 99
+            assert index < 12 && !seen[index]
+            seen[index] = true
+        }
+        for format in [PixelFormat.I420, PixelFormat.Bgra8, PixelFormat.Rgba8] {
+            assert format_profile_index(codec, format) is .None
+        }
+    }
+}
+
+test "capability checks require the exact profile, dimensions and a live device" {
+    provide { std.Unsafe } { provide { Host } {
+        let profiles: [Option<ProfileLimits>; 12] = [.None; 12]
+        profiles[profile_index(.H265, true)] = .Some(ProfileLimits { minimum: (64, 64), maximum: (3840, 2160) })
+        profiles[format_profile_index(.H265, .Nv24) ?? 0] = .Some(ProfileLimits { minimum: (128, 128), maximum: (1920, 1080) })
+        let owner = SharedVulkanDevice { cell: Shared.new(DeviceCell {
+            library: ffmpeg.Library {}, device: 0, profiles
+            info: VulkanDeviceInfo { instance: 0, physical_device: 0, device: 0, graphics_queue: 0, graphics_queue_family_index: 0, graphics_queue_index: 0, api_version: 0 }
+            failed: std.sync.Atomic.new(false), copy_queue: (0, 0)
+        }) }
+        defer owner.release()
+        assert owner.supports(.H265, true, 3840, 2160) && !owner.supports(.H265, true, 4096, 2160)
+        assert !owner.supports(.H265, true, 32, 32) && !owner.supports(.H265, false, 1920, 1080)
+        assert !owner.supports(.H264, true, 1920, 1080)
+        assert !owner.codec_format_support(.H265, .P410) && !owner.supports_format(.H265, .P410, 1920, 1080)
+        assert !owner.codec_format_support(.H265, .Rgba8) && owner.codec_format_support(.H265, .Nv24)
+        assert owner.supports_format(.H265, .Nv24, 1919, 1079)
+        assert !owner.supports_format(.H265, .Nv24, 1921, 1080) && !owner.supports_format(.H265, .Nv24, 64, 64)
+        assert owner.max_decode_dimensions(.H265) == .Some((1920u32, 1080u32))
+        assert owner.max_decode_dimensions(.H264) is .None
+        owner.invalidate()
+        assert owner.max_decode_dimensions(.H265) is .None
+        assert !owner.codec_format_support(.H265, .Nv24) && !owner.supports_format(.H265, .Nv24, 1920, 1080)
+        assert !owner.codec_support(.H265, true) && !owner.supports(.H265, true, 1920, 1080)
+    } }
+}
+
+test "candidates are tried best score first, in Vulkan's order within a score" {
+    let candidates: Vec<Candidate> = []
+    for (index, score) in [(0u64, 5i64), (1, 9), (2, 5), (3, -4)] { rank(mut candidates, Candidate { index, name: "", score }) }
+    assert [c.index for c in candidates] == [1u64, 0, 2, 3].to_vec()
+}
+
+test "log text matches Rust's formatting" {
+    assert hex(0x10de) == "0x10de" && hex(0) == "0x0" && hex(std.u32.MAX) == "0xffffffff"
+    assert debug_name(PixelFormat.P010) == "P010"
+}
+
+test "a machine without a video decode queue is refused with the reason" {
+    provide { std.Unsafe } { provide { Host } {
+        assert any_video_decode_queue() == any_video_decode_queue()
+        match move (try SharedVulkanDevice.create()) {
+            .Ok(device) => {
+                assert any_video_decode_queue() && device.info().device != 0
+                device.release()
+            },
+            .Err(e) => { assert e is .Unavailable { .. } },
+        }
+    } }
+}

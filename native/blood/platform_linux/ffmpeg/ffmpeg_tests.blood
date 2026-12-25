@@ -1,0 +1,15 @@
+namespace platform_linux.ffmpeg
+
+test "the shipped libraries load and name their failures" {
+    provide { std.Unsafe } { provide { platform_linux.Host } {
+        match try Library.load() {
+            .Err(e) => { assert e.message().starts_with("Ffmpeg is unavailable: ") },
+            .Ok(l) => {
+                assert Calls.version(l.avcodec_version) >> 16 == 63
+                assert l.error_text(AVERROR_EOF) == "End of file"
+                assert l.error_text(AVERROR_INVALIDDATA) == "Invalid data found when processing input"
+                assert l.error_text(ENOMEM) == "Cannot allocate memory"
+            },
+        }
+    } }
+}

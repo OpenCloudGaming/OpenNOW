@@ -37,6 +37,7 @@ Package {
             "strlen"
             "write"
         ]
+        common: Link { c_sources: ["ffmpeg/state.c"] }
     }
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["platform_linux/*_tests.blood"] }
