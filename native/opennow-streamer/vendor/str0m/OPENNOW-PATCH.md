@@ -34,8 +34,13 @@ payload and timestamp and is reported as contiguous.
 `src/rtp/srtp.rs` backports the length checks from upstream commit
 `e03680b048eb6512522fab8fc33743ba8e16a3dd` (first released in str0m 0.23.1). A packet too short
 to hold its header, SRTCP index and authentication tag is now dropped like one that fails
-authentication. The other changes in that commit (REMB, TWCC, absolute send time, data channel
-allocation and SCTP) are not included.
+authentication.
+
+`src/rtp/ext.rs` takes the absolute send time change from the same commit: a time earlier than the
+platform clock can represent is left as it is instead of underflowing. This can only happen shortly
+after boot on Windows, where the clock starts at zero, so it has no test of its own.
+
+The other changes in that commit (REMB, TWCC, data channel allocation and SCTP) are not included.
 
 ### STUN message integrity
 
