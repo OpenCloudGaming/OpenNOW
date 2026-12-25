@@ -348,3 +348,29 @@ pub fn parse_store_definitions(payload: core_app.json.Value) -> Vec<core_app.jso
     }
     groups
 }
+
+/// The persisted-query URL of a CMS panels document. The parameters after `GRAPHQL_URL` are form
+/// encoded, in this order.
+pub fn panels_url(endpoint: str, variables: core_app.json.Value, request_type: str, sha: str, attempt_id: str) -> str {
+    let extensions = core_app.json.Object.new()
+        .with("persistedQuery", core_app.json.Object.new().with("sha256Hash", core_app.json.string(sha)).into_value())
+        .into_value()
+    let url = endpoint.clone()
+    url.push("?extensions=")
+    std.url.encode_form(mut url, extensions.to_text())
+    url.push("&huId=")
+    std.url.encode_form(mut url, attempt_id)
+    url.push("&variables=")
+    std.url.encode_form(mut url, variables.to_text())
+    url.push("&requestType=")
+    std.url.encode_form(mut url, request_type)
+    url
+}
+
+/// The same request with the full document, for a server that lost the persisted query.
+pub fn panels_fallback_url(url: str, query: str) -> str {
+    let out = url.clone()
+    out.push("&query=")
+    std.url.encode_form(mut out, query)
+    out
+}

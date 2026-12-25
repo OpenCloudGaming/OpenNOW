@@ -1,7 +1,7 @@
 /// The tests of `catalog_actions/tests.rs` that need no server, under their Rust names.
 namespace core_gfn.gfn.catalog_actions
 
-pub fn app(status: str, selected: bool, favorite: bool) -> core_app.json.Value {
+priv fn app(status: str, selected: bool, favorite: bool) -> core_app.json.Value {
     core_app.json.literal("{\"id\":\"parent-app\",\"title\":\"Fixture game\",\"library\":{\"favorited\":$favorite},\"gfn\":{\"playabilityState\":\"PLAYABLE\"},\"variants\":[{\"id\":\"123\",\"appStore\":\"STEAM\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"$status\",\"selected\":$selected,\"playStatus\":\"PLAYABLE\"}}},{\"id\":\"456\",\"appStore\":\"EPIC\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"NOT_OWNED\",\"selected\":false,\"playStatus\":\"UNKNOWN\"}}}]}")
 }
 
