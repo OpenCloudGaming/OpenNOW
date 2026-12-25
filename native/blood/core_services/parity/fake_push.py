@@ -193,6 +193,8 @@ class Servers:
         while count == 0:
             if not self.running or not read(0.02):
                 return
+        # Sealing starts a program, which on a slow machine would spread a burst over more than one event.
+        plan = [self.sealed(action) if isinstance(action, Message) else action for action in plan]
         for action in plan:
             if isinstance(action, float):
                 until = time.monotonic() + action
@@ -206,7 +208,7 @@ class Servers:
             elif action == "leave":
                 return
             else:
-                stream.sendall(self.sealed(action) if isinstance(action, Message) else action)
+                stream.sendall(action)
         while self.running and read(0.02):
             pass
 
