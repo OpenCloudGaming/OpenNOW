@@ -1,0 +1,33 @@
+/// The states and events a session reports.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum DecoderBackend { MediaCodec, Vulkan, Cuda, VaApi, V4l2, Ffmpeg }
+
+@derive(Copy, Eq, Show)
+pub enum LifecycleState { Starting, Running, Reconfiguring, Stopping, Stopped, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome { Queued, DroppedOldest, Paused, AudioDisabled }
+
+@derive(Eq, Show)
+pub enum BackendEvent {
+    StateChanged { state: LifecycleState }
+    DecoderSelected { backend: DecoderBackend }
+    DecoderChanged { from: DecoderBackend, to: DecoderBackend, reason: str }
+    AudioSelected { backend: AudioBackend }
+    AudioDecodeError { message: str, consecutive: u32 }
+    AudioOutputError { backend: AudioBackend, message: str }
+    AudioOutputRecovered { from: AudioBackend, to: AudioBackend }
+    AudioUnavailable { backend: AudioBackend, reason: str, rejected: u64 }
+    FormatChanged { format: StreamFormat }
+    NeedKeyframe
+    QueueOverflow { media: str, count: u64 }
+    DeviceLost { subsystem: Subsystem, reason: str }
+    Error { message: str }
+}
+
+/// Queues `event`, dropping the oldest one when nobody reads them.
+fn emit(events: BoundedQueue<BackendEvent>, move event: BackendEvent) {
+    let _ = events.push_latest(move event) { move _ => () }
+}
