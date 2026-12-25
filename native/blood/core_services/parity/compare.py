@@ -460,7 +460,7 @@ def main():
             print(f"{operation} {text[:1500]!r}\n  differs at {at}\n  rust  {expected[show]!r}\n  blood {actual[show]!r}")
     cross_checks(options.rust, options.blood)
     if options.only in (None, "discord"):
-        fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
+        broken |= fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
     if options.only in (None, "push"):
         broken |= fake_push.messages(random.Random(options.seed), run, options.rust, options.blood, options.cases // 4)
         broken |= fake_push.compare(lambda program, operation, request: run(program, [(operation, json.dumps(request))])[0], options.rust, options.blood)

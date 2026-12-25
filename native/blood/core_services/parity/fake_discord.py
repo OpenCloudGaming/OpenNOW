@@ -5,7 +5,6 @@ import os
 import re
 import socket
 import struct
-import sys
 import tempfile
 import threading
 import time
@@ -216,5 +215,4 @@ def compare(run, rust, blood):
         print(f"Discord, {name}: {'equal' if same else 'DIFFERENT'}")
         if not same:
             print(f"  rust  {results[0]}\n  blood {results[1]}")
-    if failed:
-        sys.exit(1)
+    return failed

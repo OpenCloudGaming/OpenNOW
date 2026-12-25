@@ -14,7 +14,7 @@ pub shareable extern service Sys {
 
 @derive(Copy)
 @repr(transparent)
-priv struct Address { at: u64 }
+priv struct Address { priv at: u64 }
 
 @derive(Copy)
 @repr(C)

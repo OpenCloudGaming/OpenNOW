@@ -176,7 +176,7 @@ mod reports {
         output.push_str(&format!("\n{}", document().automatic(input["incident"].clone())));
         output.push_str(&format!("\n{}", document().manual(install, "d")));
         let root = PathBuf::from(input["root"].as_str().unwrap());
-        let client = ReportsClient::new("http://127.0.0.1:9", &root).unwrap();
+        let client = ReportsClient::new("http://127.0.0.1:0", &root).unwrap();
         fs::create_dir_all(&client.pending).unwrap();
         for file in input["files"].as_array().unwrap() {
             fs::write(client.pending.join(file["name"].as_str().unwrap()), file["text"].as_str().unwrap()).unwrap();
@@ -231,7 +231,7 @@ mod media {
     /// The names, paths, URLs and answers for one directory of files.
     pub fn parity(input: &str) -> String {
         let input: Value = serde_json::from_str(input).unwrap();
-        let root = env::current_dir().unwrap().join(input["root"].as_str().unwrap());
+        let root = env::current_dir().unwrap().join(format!("{}-pictures", input["root"].as_str().unwrap())).join("OpenNOW");
         for folder in ["Screenshots", "Recordings"] {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
@@ -241,8 +241,7 @@ mod media {
         let service = MediaService { root: Some(root.clone()) };
         let mut output = String::new();
         let mut answer = |result: Result<Value, String>| {
-            let text = result.map_or_else(|error| error, |value| value.to_string());
-            output.push_str(&text.replace(root.to_str().unwrap(), "ROOT"));
+            output.push_str(&result.map_or_else(|error| error, |value| value.to_string()));
             output.push('\n');
         };
         for title in input["titles"].as_array().unwrap() {

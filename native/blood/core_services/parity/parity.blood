@@ -255,7 +255,8 @@ priv fn reports(input: core_app.json.Value) -> str
         let file = files.index_at(i)
         core_services.files.write("$pending/${file.index("name").str_or("")}", file.index("text").str_or(""))?
     }
-    let client = core_services.reports.ReportsClient.new("http://127.0.0.1:9", root)?
+    // Nothing can listen on port 0, so Windows refuses at once. It tries a closed port for two seconds.
+    let client = core_services.reports.ReportsClient.new("http://127.0.0.1:0", root)?
     defer core_services.reports.ReportsClient.release(move client)
     assert client.retry_pending(1_000_000_000_000).is_empty()
     let left: Vec<str> = []
@@ -287,8 +288,8 @@ priv fn thanks(input: core_app.json.Value) -> str {
 
 priv fn media(input: core_app.json.Value) -> str needs { core_services.media.Host } fails { std.sys.IoError, core_app.Failure, std.Malformed } {
     let current = std.sys.Fs.resolve(".")?
-    let pictures = "$current/${input.index("root").str_or("")}-pictures"
-    let root = "$pictures/OpenNOW"
+    let pictures = core_services.files.join(current, "${input.index("root").str_or("")}-pictures")
+    let root = core_services.files.join(pictures, "OpenNOW")
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENNOW_PICTURES_DIR", pictures)])?) } {
         let service = core_services.media.MediaService.new()?
         let files = input.index("files")
@@ -334,7 +335,7 @@ priv fn media(input: core_app.json.Value) -> str needs { core_services.media.Hos
         for folder in ["Screenshots", "Recordings"] { for entry in std.sys.Fs.list("$root/$folder")? { left.push(entry.name.clone()) } }
         left.sort()
         out.push(core_app.json.strings(left).to_text())
-        "${std.text.join(out, "\n").replace(root, "ROOT")}\n"
+        "${std.text.join(out, "\n")}\n"
     }
 }
 
