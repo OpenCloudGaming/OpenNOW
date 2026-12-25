@@ -40,7 +40,8 @@ declare it.
   `recording(params, enabled)`. All return `core_app.json.Value`; `status`, `acceptance_snapshot`
   and `stop` cannot fail. A trap in the worker ends the process, so there is no `streamer_stop_failed`.
 - **A child that leaves its input unread for 10 seconds** while the pipe is full fails the session
-  with `streamer_io_failed`. Rust waits forever, and `stop` waits with it.
+  with `streamer_io_failed`. Rust waits forever, and `stop` waits with it. Windows still does the same,
+  because `std.sys.IoChild.write_some` waits there until the child has read.
 - **After a line over 1 MiB, or one that is not UTF-8,** the rest of the child's output is read and
   thrown away. Rust closes the pipe, which the child sees as a write error.
 - **A log line that is not UTF-8** is printed with replacement characters. Rust stops forwarding the

@@ -128,6 +128,6 @@ priv fn remove_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoEr
     if parent_of(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
 }
 
-priv fn parent_of(path: str) -> Option<str> { (try std.path.parent(path)).ok() }
+priv fn parent_of(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
 
 priv fn sibling(path: str, name: str) -> str { std.path.join(parent_of(path) ?? "", name) }

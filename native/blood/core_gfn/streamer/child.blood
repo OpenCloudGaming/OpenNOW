@@ -7,7 +7,8 @@ namespace core_gfn.streamer
 const PROTOCOL_LINE_LIMIT: u64 = 1024 * 1024
 const CHILD_START_TIMEOUT: u64 = 90_000_000_000
 const CAPABILITY_PROBE_TIMEOUT: u64 = 10_000_000_000
-/// How long a child may leave a full command pipe unread. Rust waits forever.
+/// How long a child may leave a full command pipe unread. Rust waits forever, and so does Windows here:
+/// `IoChild.write_some` only returns there once the child has read.
 const WRITE_STALL_TIMEOUT: u64 = 10_000_000_000
 const EXIT_GRACE: u64 = 2_000_000_000
 const POLL_INTERVAL: u64 = 20_000_000

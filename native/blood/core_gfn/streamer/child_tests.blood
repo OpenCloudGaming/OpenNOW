@@ -272,6 +272,7 @@ test "a message over 1 MiB ends the protocol and one at the limit does not" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a child that stops reading is given up on" {
     provide { std.sys.SystemProcess, std.sys.SystemStdio } {
         let child = start_script("exec sleep 60", "deaf fixture")?
