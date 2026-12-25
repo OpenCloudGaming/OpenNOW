@@ -11,7 +11,7 @@ runs:
         BLOOD_VERSION: "0.0.23"
       run: |
         set -euo pipefail
-        curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
         sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -33,7 +33,7 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw "LLVM or NASM installation failed" }
         $archive = Join-Path $env:RUNNER_TEMP "blood.zip"
         $root = Join-Path $env:RUNNER_TEMP "blood"
-        curl.exe -sSfL --retry 3 -o $archive "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+        curl.exe -sSfL --retry 5 --retry-all-errors -o $archive "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
         if ($LASTEXITCODE -ne 0) { throw "Blood download failed" }
         if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "Blood checksum mismatch" }
         Expand-Archive $archive $root
