@@ -109,13 +109,13 @@ priv fn xlib(name: std.ffi.CStr) -> u64 needs { Host } { sys.C.dlsym(sys.C.dlope
 @derive(Copy)
 priv struct TestWindow { display: u64, window: u64, width: u32, height: u32 }
 
-priv fn TestWindow.open(width: u32, height: u32) -> Option<TestWindow> needs { Host, Xlib } {
+priv fn TestWindow.open_at(x: i32, y: i32, width: u32, height: u32) -> Option<TestWindow> needs { Host, Xlib } {
     if sys.C.dlopen(c"libX11.so.6", sys.RTLD_NOW) == 0 { return .None }
     let _ = Xlib.init_threads(xlib(c"XInitThreads"))
     let display = Xlib.open_display(xlib(c"XOpenDisplay"), 0)
     if display == 0 { return .None }
     let root = Xlib.root(xlib(c"XDefaultRootWindow"), display)
-    let window = Xlib.create_window(xlib(c"XCreateSimpleWindow"), display, root, 0, 0, width, height, 0, 0, 0xff00ff)
+    let window = Xlib.create_window(xlib(c"XCreateSimpleWindow"), display, root, x, y, width, height, 0, 0, 0xff00ff)
     let _ = Xlib.on_window(xlib(c"XMapWindow"), display, window)
     let _ = Xlib.sync(xlib(c"XSync"), display, 0)
     .Some(TestWindow { display, window, width, height })
@@ -182,7 +182,7 @@ priv fn near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
 }
 
 /// Presents one picture and says what is wrong with the window, or "" when every quarter and the bars
-/// around them have the right color. The X server may take a moment to show a presented picture.
+/// around them have the right color.
 priv fn shown_wrong(mut p: VulkanPresenter, window: TestWindow, format: StreamFormat, padding: u64) -> str needs { Host, Xlib } {
     let frame = quarters_frame(format, padding)
     defer frame.release()
@@ -190,6 +190,11 @@ priv fn shown_wrong(mut p: VulkanPresenter, window: TestWindow, format: StreamFo
         .Ok(shown) => { if !shown { return "no swapchain image" } },
         .Err(e) => return e.message(),
     }
+    eventually_wrong(window, format)
+}
+
+/// `wrong_pixel` once the X server has had time to show a presented picture.
+priv fn eventually_wrong(window: TestWindow, format: StreamFormat) -> str needs { Host, Xlib } {
     let wrong = ""
     for _ in 0..40 {
         wrong = wrong_pixel(window, format)
@@ -217,7 +222,7 @@ priv fn wrong_pixel(window: TestWindow, format: StreamFormat) -> str needs { Hos
 
 test "decoded pictures reach a window with the right colors" {
     provide { std.Unsafe } { provide { Host, Xlib } {
-        let Some(window) = TestWindow.open(200, 160) else {
+        let Some(window) = TestWindow.open_at(0, 0, 200, 160) else {
             assert sys.env(c"DISPLAY") is .None
             return
         }
@@ -239,6 +244,70 @@ test "decoded pictures reach a window with the right colors" {
         assert shown_wrong(mut presenter, window, tall, 0) == ""
         presenter.reconfigure(200, 160)?
         assert shown_wrong(mut presenter, window, tall, 32) == ""
+    } }
+}
+
+/// A decoder-owned picture made of the plane images `from` last uploaded, on its device.
+priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, move owner: FrameOwner) -> DecodedVideoFrame {
+    let images: Vec<VulkanImage> = []
+    if from.nv12 is .Some(nv12) {
+        for plane in [(nv12.luma, vk.FORMAT_R8_UNORM), (nv12.chroma, vk.FORMAT_R8G8_UNORM)] {
+            images.push(VulkanImage {
+                image: plane.0.image, format: plane.1, width: format.width, height: format.height
+                layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, access: 0, semaphore: 0, semaphore_value: 0
+                queue_family: from.queue_family
+            })
+        }
+    }
+    let shared = VulkanVideoFrame {
+        instance: from.instance.handle, physical_device: from.physical_device, device: from.device.handle
+        queue_families: [from.queue_family], image_usage: vk.IMAGE_USAGE_SAMPLED_BIT, image_flags: 0, images
+        queue_lock: QueueLock {}, owner
+    }
+    DecodedVideoFrame { format, planes: [], dmabuf: .None, vulkan: .Some(move shared), timestamp_us: 2 }
+}
+
+/// Shows `frame` twice in a window of its own through the frame's device, and says what went wrong.
+priv fn shared_wrong(window: TestWindow, frame: DecodedVideoFrame) -> str needs { Host, Xlib } {
+    let presenter = match try VulkanPresenter.new_for_vulkan_video(window.surface(), window.width, window.height, frame) {
+        .Ok(presenter) => presenter,
+        .Err(e) => return e.message(),
+    }
+    let wrong = if presenter.matches_vulkan_video_device(frame) { "" } else { "the presenter left the frame's device" }
+    for _ in 0..2 {
+        match try presenter.present(frame) {
+            .Ok(_) => { if wrong == "" { wrong = eventually_wrong(window, frame.format) } },
+            .Err(e) => { wrong = e.message() },
+        }
+    }
+    presenter.release()
+    wrong
+}
+
+test "a picture on the decoder's own device is shown without a copy and given back" {
+    provide { std.Unsafe } { provide { Host, Xlib, OwnerTestSymbols } {
+        let Some(source) = TestWindow.open_at(600, 0, 64, 64) else {
+            assert sys.env(c"DISPLAY") is .None
+            return
+        }
+        defer source.close()
+        let Some(target) = TestWindow.open_at(300, 0, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
+        defer target.close()
+        let format = StreamFormat.video_default(128, 64)?
+        let decoder = VulkanPresenter.new(source.surface(), 64, 64)?
+        defer decoder.release()
+        assert shown_wrong(mut decoder, source, format, 0) == ""
+
+        let s = sys.Scratch.new()
+        defer s.release()
+        let released = s.put_u64s([0])
+        let frame = shared_frame(decoder, format, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
+        let wrong = shared_wrong(target, frame)
+        let early = sys.load_u64(released)
+        frame.release()
+        assert wrong == ""
+        assert early == 0
+        assert sys.load_u64(released) == 1
     } }
 }
 
