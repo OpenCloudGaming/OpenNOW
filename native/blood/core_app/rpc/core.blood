@@ -1,0 +1,72 @@
+/// The services behind the protocol, opened once per data directory.
+namespace core_app.rpc
+
+/// What the program provides to every thread. The environment is missing because threads cannot
+/// share it: each request reads the copy in `Core`.
+pub bundle Machine = {
+    base.net.Online,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    core_app.update_apply.Sys,
+    core_app.dbus.Sockets,
+    core_app.keyring.Credentials,
+    core_app.keyring.Keychain,
+}
+
+/// What a request runs with: the machine, its own cancellation and the credential store.
+pub bundle Work = { Machine, std.sys.Env, core_app.requests.Current, core_app.keyring.Keyring }
+
+pub struct Core {
+    pub requests: core_app.requests.Requests
+    pub diagnostics: core_services.diagnostics.DiagnosticsService
+    priv environment: std.sys.EnvMap
+    priv bus: core_app.dbus.SessionBus
+    /// Held while a session starts or an update is prepared, so that neither runs into the other.
+    priv session_update_gate: Mutex<bool>
+    priv settings: Mutex<core_app.settings.SettingsStore>
+    priv gfn: core_gfn.gfn.GfnService
+    priv streamer: core_gfn.streamer.StreamerService
+}
+
+pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { core_app.Failure } {
+    let bus = core_app.dbus.SessionBus.from_env()
+    let settings = core_app.settings.SettingsStore.load(data_dir)?
+    let diagnostics = core_services.diagnostics.DiagnosticsService.new(data_dir) catch {
+        e => fail core_app.Failure.new("Could not initialize diagnostics: ${core_app.io_text(e)}")
+    }
+    let opened = provide { core_app.requests.Current.Detached, core_app.keyring.Keyring.System(bus) } { try core_gfn.gfn.GfnService.new(data_dir) }
+    match move opened {
+        .Ok(gfn) => Core {
+            requests: core_app.requests.Requests.new()
+            diagnostics: move diagnostics
+            environment: std.sys.Env.snapshot()
+            bus: move bus
+            session_update_gate: Mutex.new(false)
+            settings: Mutex.new(move settings)
+            gfn: move gfn
+            streamer: core_gfn.streamer.StreamerService.new()
+        }
+        .Err(e) => {
+            core_services.diagnostics.DiagnosticsService.close(move diagnostics)
+            fail core_app.Failure.new(e.message())
+        }
+    }
+}
+
+/// Call once no request is left.
+pub fn Core.release(move c: Core) needs { base.net.Online } {
+    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, .. } = move c
+    core_app.requests.Requests.release(move requests)
+    core_gfn.streamer.StreamerService.release(move streamer)
+    core_gfn.gfn.GfnService.release(move gfn)
+    let _ = Mutex.into_inner(move session_update_gate)
+    let _ = Mutex.into_inner(move settings)
+    core_services.diagnostics.DiagnosticsService.close(move diagnostics)
+}
+
+/// The settings as they are now.
+pub fn Core.settings_now(c: Core) -> core_app.json.Value { c.settings.with { mut store => store.all() } }

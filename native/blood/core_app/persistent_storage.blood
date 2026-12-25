@@ -18,6 +18,13 @@ pub fn PersistentStorageService.release(move s: PersistentStorageService) needs 
     base.http.Client.release(move client)
 }
 
+/// For tests: sends requests to a server on this machine instead of NVIDIA's.
+pub fn PersistentStorageService.set_test_base_url(mut s: PersistentStorageService, base_url: str) {
+    let loopback = match try core_app.network.parse_url(base_url) { .Ok(url) => url.host == "127.0.0.1", .Err(_) => false }
+    assert loopback
+    s.base_url = base_url.clone()
+}
+
 pub fn PersistentStorageService.locations(s: PersistentStorageService, params: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
     let current_code = filled(params.index("currentRegionCode"))
     let current_name = filled(params.index("currentRegionName"))

@@ -17,3 +17,11 @@ priv fn first_identifier(pre: semver.Prerelease) -> str {
     let end = text.find(".") ?? text.len()
     text[0..end].clone()
 }
+
+/// Rust's `std::env::consts::OS`.
+pub fn os_name() -> str {
+    match std.os.target() { .Linux => "linux", .Windows => "windows", .MacOs => "macos", .Wasm => "wasm" }
+}
+
+/// Rust's `std::env::consts::ARCH`.
+pub fn arch_name() -> str { if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" } }

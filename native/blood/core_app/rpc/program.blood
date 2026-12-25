@@ -1,0 +1,98 @@
+/// The core's life: one process per data directory, from the lock to the exit.
+namespace core_app.rpc
+
+/// Serves the shell until it closes standard input, then ends the process without waiting for
+/// requests that still run. Returns only when the core could not start.
+pub fn run_core(data_dir: str) -> () needs { Machine, std.sys.Env } fails { core_app.Failure } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail core_app.Failure.new("Could not initialize the data directory: ${core_app.io_text(e)}") }
+    let profile = lock_profile(data_dir)?
+    defer std.sys.Fs.close_quiet(move profile)
+    let core = Shared.new(Core.open(data_dir)?)
+    let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+    let output = Output.to(messages)
+    let writer = start_writer(move messages)
+    let stop = Shared.new(std.sync.WaitFlag.new())
+    let log = start_log(core, stop)
+    core.with { c =>
+        c.diagnostics.record("app", "start", "version=${core_app.version.APPLICATION_VERSION} os=${core_app.version.os_name()} arch=${core_app.version.arch_name()}")
+    }
+    let workers = Workers.new()
+    let served = if writer.is_some() { try serve(core, output, mut workers) } else { Result<(), core_app.Failure>.Err(core_app.Failure.new("Could not start the output thread")) }
+    if served.is_ok() { core.with { c => c.diagnostics.record("app", "stop", "core input closed") } }
+    stop.with { s => s.notify_all() }
+    join(move log)
+    core.with { c => { let _ = c.streamer.stop("OpenNOW core shutdown") } }
+    let code: u8 = match served {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("opennow-core: ${e.message}")
+            1
+        }
+    }
+    // The profile stays locked until the process is gone, since a running request may still write to it.
+    std.sys.Process.exit(code)
+    workers.join()
+    output.release()
+    join(move writer)
+    Shared.release(move stop)
+    Shared.release_with(move core) { move last => last.release() }
+}
+
+/// Keeps a second core out of the same data directory. The lock lasts as long as the open file.
+priv fn lock_profile(data_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { core_app.Failure } {
+    let fd = std.sys.Fs.open(core_app.files.join(data_dir, "core.lock"), .ReadWriteCreate) catch {
+        e => fail core_app.Failure.new("Could not open the data directory lock: ${core_app.io_text(e)}")
+    }
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => fd
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind == .WouldBlock { fail core_app.Failure.new("The OpenNOW data directory is already in use") }
+            fail core_app.Failure.new("Could not lock the data directory: ${core_app.io_text(e)}")
+        }
+    }
+}
+
+priv fn join(move thread: Option<std.sys.Thread<()>>) {
+    match move thread { .Some(running) => std.sys.Thread.join(move running), .None => () }
+}
+
+priv fn start_writer(move messages: std.sync.Channel<core_app.json.Value>) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Stdio } {
+    let options = std.sys.Thread.Options { name: .Some("opennow-core-writer") }
+    match move std.sys.Thread.spawn(move messages, options, { move queue => write_messages(move queue) }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            .None
+        }
+    }
+}
+
+priv struct LogWatch {
+    core: Shared<Core>
+    stop: Shared<std.sync.WaitFlag>
+}
+
+priv fn LogWatch.release(move w: LogWatch) needs { base.net.Online } {
+    let LogWatch { core, stop } = move w
+    Shared.release(move stop)
+    Shared.release_with(move core) { move last => last.release() }
+}
+
+/// Keeps the combined log up to date. The core works without it.
+priv fn start_log(core: Shared<Core>, stop: Shared<std.sync.WaitFlag>) -> Option<std.sys.Thread<()>> needs { Machine } {
+    let options = std.sys.Thread.Options { name: .Some("opennow-diagnostics") }
+    match move std.sys.Thread.spawn(LogWatch { core: core.share(), stop: stop.share() }, options, { move watch =>
+        watch.core.with { c => watch.stop.with { s => c.diagnostics.watch_master_log(s) } }
+        watch.release()
+    }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            std.sys.Stdio.eprintln("diagnostics: could not start the combined log: ${core_app.io_text(error)}")
+            .None
+        }
+    }
+}

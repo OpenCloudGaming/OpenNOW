@@ -1,0 +1,38 @@
+/// `opennow-core`: serves the desktop application over standard input and output.
+namespace core_app.opennow_core
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys,
+        core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain,
+    } {
+        match try run() {
+            .Ok(_) => 0
+            .Err(e) => {
+                std.sys.Stdio.eprintln("opennow-core: ${e.message}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> () needs { core_app.rpc.Machine, std.sys.Env } fails { core_app.Failure } {
+    std.sys.Process.ignore_sigpipe()
+    let arguments = std.os.args()
+    let data_dir = core_app.settings.resolve_data_dir(argument_value(arguments, "--data-dir"))
+    if arguments.contains("--graphics-preferences") { return print_graphics_preferences(data_dir)? }
+    core_app.rpc.run_core(data_dir)?
+}
+
+priv fn argument_value(arguments: Vec<str>, name: str) -> Option<str> {
+    for i in 1..arguments.len() { if arguments[i - 1] == name { return .Some(arguments[i].clone()) } }
+    .None
+}
+
+/// Answers the one question the shell asks before it opens a window, without writing anything.
+priv fn print_graphics_preferences(data_dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { core_app.Failure } {
+    let id = core_app.settings.windows_gpu_device_id_read_only(data_dir)?
+    let line = core_app.json.Object.new().with("version", core_app.json.u64(1)).with("windowsGpuDeviceId", core_app.json.string(id)).into_value().to_text()
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}

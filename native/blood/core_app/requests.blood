@@ -191,16 +191,25 @@ pub fn Requests.admit(r: Requests, id: str, method: str) -> Option<Permit> {
 
 /// Gives a permit's place back.
 pub fn Requests.finish(r: Requests, move permit: Permit) {
-    let Permit { id, token } = move permit
-    token.release()
+    r.vacate(permit)
+    permit.release()
+}
+
+/// Gives a permit's place back while something still borrows its token. Release the permit after.
+pub fn Requests.vacate(r: Requests, permit: Permit) {
     r.active.with { mut active =>
         for i in 0..active.len() {
-            if active[i].id == id {
+            if active[i].id == permit.id {
                 match move (try active.swap_remove(i)) { .Ok(entry) => entry_release(move entry), .Err(_) => () }
                 break
             }
         }
     }
+}
+
+pub fn Permit.release(move p: Permit) {
+    let Permit { token, .. } = move p
+    token.release()
 }
 
 /// Cancels an active request; an unknown id is ignored.
