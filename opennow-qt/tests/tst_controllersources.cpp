@@ -41,6 +41,18 @@ public:
         return SDL_SetJoystickVirtualButton(SDL_GetJoystickFromID(id), button, pressed);
     }
 
+    // SDL reports the new state only after ControllerInput polled it. A change that is undone
+    // before that poll is never seen, so wait for this instead of a fixed time.
+    bool reported(bool pressed) const
+    {
+        return SDL_GetJoystickButton(SDL_GetJoystickFromID(id), SDL_GAMEPAD_BUTTON_SOUTH) == pressed;
+    }
+
+    bool reportedAxis(Sint16 value) const
+    {
+        return SDL_GetJoystickAxis(SDL_GetJoystickFromID(id), SDL_GAMEPAD_AXIS_LEFTX) == value;
+    }
+
     SDL_JoystickID id = 0;
 };
 
@@ -124,7 +136,8 @@ private slots:
         QTRY_COMPARE(input.controllerCount(), 1);
         QTRY_VERIFY_WITH_TIMEOUT(sink.presses.value(Qt::Key_Left) > beforeDisconnect, 1000);
         QVERIFY(first.axis(0));
-        QTest::qWait(100);
+        QTRY_VERIFY(first.reportedAxis(0));
+        QCoreApplication::processEvents();
         const auto released = sink.presses.value(Qt::Key_Left);
         QTest::qWait(350);
         QCOMPARE(sink.presses.value(Qt::Key_Left), released);
@@ -160,6 +173,7 @@ private slots:
         snapshots.clear();
         QVERIFY(physical.button(true, SDL_GAMEPAD_BUTTON_GUIDE));
         QVERIFY(mapped.axis(24000));
+        QTRY_VERIFY(mapped.reportedAxis(24000));
         QTest::qWait(150);
         QCOMPARE(actions.size(), 0);
         QVERIFY(!snapshots.isEmpty());
@@ -193,7 +207,7 @@ private slots:
         input.setShellCaptureEnabled(false);
         QVERIFY(first.button(true));
         QVERIFY(second.axis(24000));
-        QTest::qWait(100);
+        QTRY_VERIFY(first.reported(true) && second.reportedAxis(24000));
         snapshots.clear();
         input.setInputControllerId(second.id);
         QCOMPARE(snapshots.size(), 3);
@@ -368,7 +382,7 @@ private slots:
         QCOMPARE(selectionChanges.size(), 1);
         if (shell) {
             QVERIFY(reconnected.button(false));
-            QTest::qWait(100);
+            QTRY_VERIFY(reconnected.reported(false));
             QVERIFY(reconnected.button(true));
             QTRY_COMPARE(sink.presses.value(Qt::Key_Return), 2);
             input.setInputControllerId(other.id);
@@ -459,16 +473,19 @@ private slots:
         QTRY_COMPARE(input.controllerCount(), 2);
         QVERIFY(first.button(true));
         QVERIFY(second.button(true));
-        QTest::qWait(100);
+        QTRY_VERIFY(first.reported(true) && second.reported(true));
+        QCoreApplication::processEvents();
         QCOMPARE(sink.presses.value(Qt::Key_Return), 1);
         QVERIFY(first.button(false));
-        QTest::qWait(100);
+        QTRY_VERIFY(first.reported(false));
+        QCoreApplication::processEvents();
         QCOMPARE(sink.releases.value(Qt::Key_Return), 0);
         input.setInputSuspended(true);
         QTRY_COMPARE(sink.releases.value(Qt::Key_Return), 1);
         input.setInputSuspended(false);
         QVERIFY(second.button(false));
-        QTest::qWait(100);
+        QTRY_VERIFY(second.reported(false));
+        QCoreApplication::processEvents();
         QCOMPARE(sink.releases.value(Qt::Key_Return), 1);
         QVERIFY(second.button(true));
         QTRY_COMPARE(sink.presses.value(Qt::Key_Return), 2);
