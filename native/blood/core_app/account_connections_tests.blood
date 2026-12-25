@@ -93,6 +93,13 @@ test "a cancelled callback wait ends at once" {
     }
 }
 
+/// The port in `redirect_uri=http%3A%2F%2Flocalhost%3A12345%2F`, or 0.
+priv fn redirect_port(request: str) -> u64 {
+    let parts = request.split("localhost%3A")
+    if parts.len() < 2 { return 0 }
+    match core_app.text.parse_u32(parts[1].split("%2F")[0]) { .Some(port) => port.to_u64(), .None => 0 }
+}
+
 test "a GOG link uses ALS and confirms the connection through account discovery" {
     provide { Machine, Account.Same } {
         let server = base.fixture.Server.new()?
@@ -108,23 +115,20 @@ test "a GOG link uses ALS and confirms the connection through account discovery"
         let known = definitions("GOG", BOTH)
         let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
         let linked = r#"{"data":{"userAccount":{"subscriptions":[],"storesData":[{"store":"GOG","accountLinkingData":{"userDisplayName":"Fixture"}}]}}}"#
+        // Other programs may listen on the callback ports too, so the port comes from the login request.
+        let callback_port = std.sync.Atomic.new<u64>(0)
         scope {
             let serving = fork { server.answer(2) { request =>
-                if request.starts_with("GET /login_url?") { reply(200, r#"{"login_url":"https://example.com/gog-sign-in"}"#) } else { reply(200, linked) }
+                if request.starts_with("GET /login_url?") {
+                    callback_port.store(redirect_port(request), .Release)
+                    reply(200, r#"{"login_url":"https://example.com/gog-sign-in"}"#)
+                } else { reply(200, linked) }
             } }
             let started = try service.start_link(json(r#"{"provider":"gog"}"#), context)
             let id = match started { .Ok(value) => value.index("attemptId").str_or(""), .Err(_) => "" }
             let poll = json(r#"{"attemptId":"ID"}"#.replace("ID", id))
             let first = try service.poll_link(poll, context)
-            // The login request names the port the callback listens on.
-            let port: u64 = 0
-            for candidate in CALLBACK_PORTS {
-                if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(candidate), .Some(std.os.Timespec { sec: 1, nsec: 0 }))) is .Ok(connection) {
-                    std.sys.Net.close_quiet(move connection)
-                    port = candidate.to_u64()
-                    break
-                }
-            }
+            let port = callback_port.load(.Acquire)
             let status: u16 = 0
             if move (try client.send(base.http.Request.get("http://localhost:$port/?platform=GOG"))) is .Ok(response) {
                 status = response.status
