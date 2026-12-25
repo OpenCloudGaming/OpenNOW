@@ -341,8 +341,7 @@ pub fn Association.forward_ordered(mut a: Association, id: u16, last_ssn: u16, n
         let boundary = pending_boundary(a, id)
         let i = forwards_of(mut a, id)
         let kind = ForwardKind.Ordered { last_ssn, new_cumulative_tsn }
-        let merged = false
-        for f in mut a.reset.deferred_forwards.items[i] {
+        let merged = for f in mut a.reset.deferred_forwards.items[i] {
             if f.boundary != boundary { continue }
             if f.kind is .Ordered { last_ssn: old_ssn, new_cumulative_tsn: old_tsn } {
                 if old_ssn != last_ssn && !(boundary.is_some() && sna16lt(old_ssn, last_ssn)) { continue }
@@ -351,10 +350,9 @@ pub fn Association.forward_ordered(mut a: Association, id: u16, last_ssn: u16, n
                     new_cumulative_tsn: if sna32lt(old_tsn, new_cumulative_tsn) { new_cumulative_tsn } else { old_tsn }
                 }
                 f.kind = kind
-                merged = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !merged { a.reset.deferred_forwards.items[i].push(DeferredForward { boundary, kind }) }
         prune_deferred(mut a, id, boundary, kind)
         return
@@ -370,15 +368,13 @@ pub fn Association.forward_unordered(mut a: Association, id: u16, new_cumulative
         let boundary = pending_boundary(a, id)
         let i = forwards_of(mut a, id)
         let kind = ForwardKind.Unordered { new_cumulative_tsn }
-        let merged = false
-        for f in mut a.reset.deferred_forwards.items[i] {
+        let merged = for f in mut a.reset.deferred_forwards.items[i] {
             if f.boundary != boundary { continue }
             if f.kind is .Unordered(old_tsn) {
                 if sna32lt(old_tsn, new_cumulative_tsn) { f.kind = kind } else { kind = f.kind }
-                merged = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !merged { a.reset.deferred_forwards.items[i].push(DeferredForward { boundary, kind }) }
         prune_deferred(mut a, id, boundary, kind)
         return

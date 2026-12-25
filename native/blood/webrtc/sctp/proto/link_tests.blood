@@ -1,0 +1,447 @@
+namespace webrtc.sctp.proto
+
+priv const CLIENT: u64 = 0
+priv const SERVER: u64 = 1
+priv const MS: u64 = 1_000_000
+
+priv struct Arrival { at: u64, raw: Vec<u8> }
+
+priv struct Side { a: Association, inbound: std.VecDeque<Arrival> }
+
+/// Two associations with a link between them that loses nothing. Time moves only in [[step]].
+priv struct Link { sides: Vec<Side>, now: u64, latency: u64 }
+
+priv fn link_side(client: bool, tag: u32, now: u64) -> Side {
+    let a = Association.new(client, 1200, 65536, 65536, Secrets { tag, initial_tsn: 100 * tag, cookie: Vec.filled(32, tag.to_u8()) }, now)
+    Side { a, inbound: std.VecDeque.new() }
+}
+
+/// What arrived is handled, and what it causes is sent to the other side.
+priv fn drive(mut l: Link, side: u64) {
+    let now = l.now
+    if l.sides[side].a.poll_timeout() is .Some(at) { if at <= now { l.sides[side].a.handle_timeout(now) } }
+    loop {
+        let due = match l.sides[side].inbound.get(0) { .Some(x) => x.at <= now, .None => false }
+        if !due { break }
+        match move l.sides[side].inbound.pop_front() {
+            .Some(x) => {
+                match try PartialDecode.parse(x.raw) {
+                    .Ok(d) => { l.sides[side].a.handle_packet(d.common_header, x.raw, now) }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    while true {
+        match move l.sides[side].a.poll_transmit(now) {
+            .Some(packets) => {
+                while true {
+                    match move packets.pop_front() {
+                        .Some(raw) => { l.sides[1 - side].inbound.push_back(Arrival { at: now + l.latency, raw }) }
+                        .None => { break }
+                    }
+                }
+            }
+            .None => { break }
+        }
+    }
+}
+
+priv fn next_wakeup(s: Side) -> Option<u64> {
+    let first: Option<u64> = match s.inbound.get(0) { .Some(x) => .Some(x.at), .None => .None }
+    webrtc.earliest(first, s.a.poll_timeout())
+}
+
+/// Returns whether anything is left to happen.
+priv fn step(mut l: Link) -> bool {
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    let .Some(t) = webrtc.earliest(next_wakeup(l.sides[CLIENT]), next_wakeup(l.sides[SERVER])) else { return false }
+    l.now = std.num.max(l.now, t)
+    true
+}
+
+priv fn settle(mut l: Link) {
+    let left: u64 = 100_000
+    while step(mut l) {
+        left -= 1
+        assert left > 0
+    }
+}
+
+/// Connected, and the client has said "Hello" on stream `id`.
+priv fn connected(id: u16) -> Link fails { ProtoError } { connected_over(id, 0)? }
+
+/// As [[connected]], over a link that takes `latency` one way once the handshake is done.
+priv fn connected_over(id: u16, latency: u64) -> Link fails { ProtoError } {
+    let l = Link { sides: [link_side(true, 1, T0), link_side(false, 2, T0)], now: T0, latency: 0 }
+    settle(mut l)
+    assert l.sides[CLIENT].a.poll() == .Some(.Connected) && l.sides[SERVER].a.poll() == .Some(.Connected)
+    l.latency = latency
+    l.sides[CLIENT].a.open_stream(id)?
+    let hello: [u8] = "Hello"
+    let _ = l.sides[CLIENT].a.write_stream(id, hello, .Dcep)?
+    settle(mut l)
+    assert l.sides[SERVER].a.poll() == .Some(.Readable(id))
+    match l.sides[SERVER].a.read_stream(id)? {
+        .Some(m) => { assert m.payload_type == .Dcep && m.data == hello.to_vec() }
+        .None => { assert false }
+    }
+    settle(mut l)
+    l
+}
+
+/// `len` bytes that start with `n`.
+priv fn numbered(n: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_u32_be(n)
+    for i in 4u64..len { out.push_byte((i & 0xFF).to_u8()) }
+    out
+}
+
+priv fn write_numbered(mut l: Link, id: u16, n: u32, len: u64) fails { ProtoError } {
+    assert l.sides[CLIENT].a.write_stream(id, numbered(n, len), .Binary)? == len
+}
+
+/// Sends what the client has to send, and loses it.
+priv fn lose(mut l: Link) {
+    drive(mut l, CLIENT)
+    l.sides[SERVER].inbound.clear()
+}
+
+/// The number of the next message at the server, which must be whole.
+priv fn read_numbered(mut l: Link, id: u16, len: u64) -> Option<u32> fails { ProtoError } {
+    match l.sides[SERVER].a.read_stream(id)? {
+        .Some(m) => {
+            let n = std.bytes.load_u32_be(m.data, 0)
+            assert m.payload_type == .Binary && m.data == numbered(n, len)
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+priv fn buffered(l: Link, side: u64) -> u64 {
+    let n: u64 = 0
+    for s in l.sides[side].a.streams.items { n += s.buffered_amount }
+    n
+}
+
+priv fn unordered_left(l: Link, side: u64, id: u16) -> u64 {
+    match l.sides[side].a.streams.find(id) {
+        .Some(i) => l.sides[side].a.streams.items[i].reassembly.unordered.len() + l.sides[side].a.streams.items[i].reassembly.unordered_chunks.len(),
+        .None => 0,
+    }
+}
+
+test "a small message" {
+    let l = connected(1)?
+    assert buffered(l, CLIENT) == 0
+    write_numbered(mut l, 1, 7, 4)?
+    assert buffered(l, CLIENT) == 4
+    settle(mut l)
+    assert read_numbered(mut l, 1, 4)? == .Some(7)
+    assert read_numbered(mut l, 1, 4)?.is_none()
+    assert buffered(l, CLIENT) == 0
+}
+
+test "packets that change places" {
+    let l = connected(2)?
+    write_numbered(mut l, 2, 0, 1000)?
+    drive(mut l, CLIENT)
+    let late = std.mem.replace(mut l.sides[SERVER].inbound, std.VecDeque.new())
+    write_numbered(mut l, 2, 1, 1000)?
+    drive(mut l, CLIENT)
+    while true {
+        match move late.pop_front() { .Some(x) => { l.sides[SERVER].inbound.push_back(move x) }, .None => { break } }
+    }
+    settle(mut l)
+    assert read_numbered(mut l, 2, 1000)? == .Some(0)
+    assert read_numbered(mut l, 2, 1000)? == .Some(1)
+}
+
+test "messages in several fragments" {
+    for unordered in [false, true] {
+        let l = connected(3)?
+        for side in [CLIENT, SERVER] { l.sides[side].a.set_reliability(3, unordered, .Reliable, 0)? }
+        write_numbered(mut l, 3, 0, 2000)?
+        settle(mut l)
+        assert read_numbered(mut l, 3, 2000)? == .Some(0)
+    }
+}
+
+test "an unordered message overtakes an ordered one" {
+    let l = connected(4)?
+    write_numbered(mut l, 4, 0, 1000)?
+    lose(mut l)
+    l.sides[CLIENT].a.set_reliability(4, true, .Reliable, 0)?
+    write_numbered(mut l, 4, 1, 1000)?
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    assert read_numbered(mut l, 4, 1000)? == .Some(1)
+    assert read_numbered(mut l, 4, 1000)?.is_none()
+    settle(mut l)
+    assert read_numbered(mut l, 4, 1000)? == .Some(0)
+}
+
+test "a lost packet is sent again" {
+    let l = connected(6)?
+    write_numbered(mut l, 6, 0, 4)?
+    lose(mut l)
+    write_numbered(mut l, 6, 1, 5)?
+    settle(mut l)
+    assert read_numbered(mut l, 6, 4)? == .Some(0)
+    assert read_numbered(mut l, 6, 5)? == .Some(1)
+}
+
+test "an unreliable message that was lost is given up" {
+    for kind in [ReliabilityType.Rexmit, .Timed] {
+        for unordered in [false, true] {
+            for len in [1000u64, 2000] {
+                let l = connected(3)?
+                for side in [CLIENT, SERVER] { l.sides[side].a.set_reliability(3, unordered, kind, 0)? }
+                write_numbered(mut l, 3, 0, len)?
+                lose(mut l)
+                write_numbered(mut l, 3, 1, len)?
+                settle(mut l)
+                assert read_numbered(mut l, 3, len)? == .Some(1)
+                settle(mut l)
+                assert read_numbered(mut l, 3, len)?.is_none()
+                assert unordered_left(l, SERVER, 3) == 0
+                assert buffered(l, CLIENT) == 0
+            }
+        }
+    }
+}
+
+/// Rust looks at the lifetime only when it sends a chunk, and still sends that one.
+test "a lost message past its lifetime is sent once more, then given up" {
+    let l = connected(3)?
+    l.sides[CLIENT].a.set_reliability(3, false, .Timed, 10)?
+    write_numbered(mut l, 3, 0, 100)?
+    lose(mut l)
+    l.now += 15 * MS
+    write_numbered(mut l, 3, 1, 100)?
+    let since = l.now
+    let again = l.sides[CLIENT].a.timers.at[index(.T3Rtx)] ?? 0
+    settle(mut l)
+    assert again > since && l.now >= again
+    assert read_numbered(mut l, 3, 100)? == .Some(0)
+    assert read_numbered(mut l, 3, 100)? == .Some(1)
+
+    write_numbered(mut l, 3, 2, 100)?
+    lose(mut l)
+    write_numbered(mut l, 3, 3, 100)?
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    while l.sides[CLIENT].a.inflight.find(l.sides[CLIENT].a.cumulative_tsn_ack_point.wrapping_add(1)) is .Some(i) {
+        if l.sides[CLIENT].a.inflight.items[i].nsent > 1 { break }
+        l.now = next_wakeup(l.sides[CLIENT]) ?? l.now
+        lose(mut l)
+    }
+    settle(mut l)
+    assert read_numbered(mut l, 3, 100)? == .Some(3)
+    assert read_numbered(mut l, 3, 100)?.is_none()
+}
+
+test "three later packets bring back a lost one before the timer" {
+    let l = connected(6)?
+    let since = l.now
+    for i in 0u32..4 {
+        write_numbered(mut l, 6, i, 1000)?
+        if i == 0 { lose(mut l) } else { drive(mut l, CLIENT) }
+        drive(mut l, SERVER)
+    }
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    assert l.now == since
+    for i in 0u32..4 { assert read_numbered(mut l, 6, 1000)? == .Some(i) }
+    settle(mut l)
+    assert !l.sides[CLIENT].a.in_fast_recovery
+}
+
+test "congestion avoidance" {
+    let l = connected(6)?
+    let total: u32 = 2000
+    for i in 0u32..total { write_numbered(mut l, 6, i, 1000)? }
+    let since = l.now
+    let got: u32 = 0
+    while buffered(l, CLIENT) > 0 && got < total {
+        let _ = step(mut l)
+        while read_numbered(mut l, 6, 1000)? is .Some(n) {
+            assert n == got
+            got += 1
+        }
+    }
+    settle(mut l)
+    assert got == total
+    let a = l.sides[CLIENT].a.cwnd
+    assert !l.sides[CLIENT].a.in_fast_recovery && a > l.sides[CLIENT].a.ssthresh
+    assert l.sides[CLIENT].a.ssthresh >= RECEIVE_BUFFER
+    assert l.now - since < RTO_MIN_MS * MS
+}
+
+test "a slow reader" {
+    let l = connected(6)?
+    let total: u32 = 1200
+    for i in 0u32..total { write_numbered(mut l, 6, i, 1000)? }
+    let left: u64 = 10_000
+    while l.sides[CLIENT].a.cwnd > l.sides[CLIENT].a.mtu || l.sides[SERVER].a.receive_window() > 0 {
+        assert step(mut l)
+        left -= 1
+        assert left > 0
+    }
+    let got: u32 = 0
+    while got < total {
+        while read_numbered(mut l, 6, 1000)? is .Some(n) {
+            assert n == got
+            got += 1
+        }
+        let _ = step(mut l)
+        left -= 1
+        assert left > 0
+    }
+    settle(mut l)
+    assert l.sides[SERVER].a.receive_window() == RECEIVE_BUFFER
+}
+
+test "one packet is acknowledged after 200 ms" {
+    let l = connected(6)?
+    write_numbered(mut l, 6, 0, 1000)?
+    let since = l.now
+    while step(mut l) {}
+    assert l.now - since == ACK_INTERVAL_MS * MS
+    assert read_numbered(mut l, 6, 1000)? == .Some(0)
+}
+
+test "regular acknowledgements do not put off a retransmission for ever" {
+    let l = connected_over(6, 500 * MS)?
+    for i in 0u32..20 {
+        write_numbered(mut l, 6, i, 1000)?
+        if i >= 5 && i < 10 { lose(mut l) }
+        drive(mut l, CLIENT)
+        drive(mut l, SERVER)
+        l.now += 500 * MS
+    }
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    for i in 0u32..20 { assert read_numbered(mut l, 6, 1000)? == .Some(i) }
+}
+
+test "a stream closed by one side ends on both" {
+    for both in [false, true] {
+        let l = connected(1)?
+        write_numbered(mut l, 1, 0, 4)?
+        let _ = step(mut l)
+        l.sides[CLIENT].a.close_stream(1)?
+        assert read_numbered(mut l, 1, 4)? == .Some(0)
+        if both { l.sides[SERVER].a.close_stream(1)? }
+        settle(mut l)
+        assert !l.sides[CLIENT].a.streams.contains(1) && !l.sides[SERVER].a.streams.contains(1)
+        for side in [CLIENT, SERVER] {
+            assert count(events(mut l.sides[side].a), .ResetComplete(1)) == 1
+            l.sides[side].a.open_stream(1)?
+        }
+    }
+}
+
+test "an abort closes only the side that gets it" {
+    let l = connected(1)?
+    let causes: Vec<ErrorCause> = [ErrorCause { code: 13 }]
+    l.sides[CLIENT].a.send_control(.Abort(move causes))
+    settle(mut l)
+    assert l.sides[CLIENT].a.state == .Established && l.sides[SERVER].a.state == .Closed
+}
+
+test "packets before the handshake do no harm" {
+    let chunks: Vec<Chunk> = [
+        .Init(InitChunk { is_ack: true, initiate_tag: 1, num_inbound_streams: 1, num_outbound_streams: 1, advertised_receiver_window_credit: 1500 })
+        .Abort([]), .CookieEcho([]), .Heartbeat(.HeartbeatInfo([])), .Error([]), .Shutdown(0), .ShutdownAck, .ShutdownComplete
+        .Sack(SackChunk { cumulative_tsn_ack: 1000, advertised_receiver_window_credit: 1500, gap_ack_blocks: [GapAckBlock { start: 100, end: 200 }] })
+        .Reconfig(ReconfigChunk {
+            param_a: .OutgoingReset(OutgoingReset {})
+            param_b: .Some(.ReconfigResponse(ReconfigResponse { response_sequence_number: 0, result: .SuccessNop }))
+        })
+        .ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: 100 })
+    ]
+    for c in chunks {
+        let s = link_side(false, 1, T0)
+        let h = CommonHeader { source_port: 1, destination_port: 1, verification_tag: 0 }
+        s.a.handle_packet(h, single_chunk_packet(h, c), T0)
+        assert s.a.state == .Closed
+        s.a.close()
+    }
+}
+
+/// Moves what holds a RE-CONFIG out of the server's inbound packets, and the rest with it.
+priv fn split_reconfigs(mut l: Link, mut rest: Vec<Vec<u8>>) -> Vec<Vec<u8>> fails { ProtoError } {
+    let found: Vec<Vec<u8>> = []
+    while true {
+        match move l.sides[SERVER].inbound.pop_front() {
+            .Some(x) => {
+                let resets = Packet.parse(x.raw)?.chunks.any { c => c is .Reconfig(_) }
+                if resets { found.push(x.raw.clone()) } else { rest.push(x.raw.clone()) }
+            }
+            .None => { break }
+        }
+    }
+    found
+}
+
+priv fn deliver_again(mut l: Link, packets: Vec<Vec<u8>>) {
+    for raw in packets { l.sides[SERVER].inbound.push_back(Arrival { at: l.now, raw: raw.clone() }) }
+}
+
+test "a repeated reset request leaves the next generation alone" {
+    let l = connected(1)?
+    l.sides[CLIENT].a.close_stream(1)?
+    drive(mut l, CLIENT)
+    let rest: Vec<Vec<u8>> = []
+    let requests = split_reconfigs(mut l, mut rest)?
+    assert !requests.is_empty()
+    deliver_again(mut l, requests)
+    settle(mut l)
+    assert !l.sides[SERVER].a.streams.contains(1)
+    l.sides[SERVER].a.open_stream(1)?
+    deliver_again(mut l, requests)
+    settle(mut l)
+    assert l.sides[SERVER].a.streams.contains(1)
+}
+
+test "a reset that waited for data" {
+    for repeat_first in [false, true] {
+        let l = connected(1)?
+        write_numbered(mut l, 1, 0, 7)?
+        drive(mut l, CLIENT)
+        let withheld: Vec<Vec<u8>> = []
+        assert split_reconfigs(mut l, mut withheld)?.is_empty()
+        l.sides[CLIENT].a.close_stream(1)?
+        drive(mut l, CLIENT)
+        let requests = split_reconfigs(mut l, mut withheld)?
+        assert !requests.is_empty()
+        deliver_again(mut l, requests)
+        drive(mut l, SERVER)
+        assert l.sides[SERVER].a.streams.contains(1)
+        if repeat_first { deliver_again(mut l, requests) }
+        deliver_again(mut l, withheld)
+        settle(mut l)
+        assert read_numbered(mut l, 1, 7)? == .Some(0)
+        assert !l.sides[SERVER].a.streams.contains(1)
+        l.sides[SERVER].a.open_stream(1)?
+        deliver_again(mut l, requests)
+        settle(mut l)
+        assert l.sides[SERVER].a.streams.contains(1)
+    }
+}
+
+test "an id is blocked until the peer has answered the reset" {
+    let l = connected(1)?
+    l.sides[SERVER].a.close_stream(1)?
+    drive(mut l, SERVER)
+    drive(mut l, CLIENT)
+    assert !l.sides[CLIENT].a.streams.contains(1)
+    assert (try l.sides[CLIENT].a.open_stream(1)).err() == .Some(.StreamResetPending)
+    settle(mut l)
+    l.sides[CLIENT].a.open_stream(1)?
+}

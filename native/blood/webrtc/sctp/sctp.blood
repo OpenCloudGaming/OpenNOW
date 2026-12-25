@@ -288,17 +288,13 @@ pub fn RtcSctp.poll(mut s: RtcSctp) -> Option<SctpEvent> {
             .Nothing => {}
         }
         if s.state != .Established { return .None }
-        let again = false
-        for i in 0..s.entries.len() {
+        let again = for i in 0..s.entries.len() {
             match move poll_entry(mut s, i) {
-                .Again => {
-                    again = true
-                    break
-                }
+                .Again => { break true }
                 .Event(e) => { return .Some(move e) }
                 .Nothing => {}
             }
-        }
+        } else { false }
         if again { continue }
         // Every `Close` is out by now, so the end of a reset is always reported after it.
         if s.reset_complete.pop_front() is .Some(id) { return .Some(.StreamResetComplete(id)) }

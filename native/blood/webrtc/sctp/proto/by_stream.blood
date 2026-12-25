@@ -22,7 +22,10 @@ pub fn ByStream.contains<T>(m: ByStream<T>, id: u16) -> bool { m.find(id).is_som
 /// Adds an entry for an `id` that has none, and returns its position.
 pub fn ByStream.add<T>(mut m: ByStream<T>, id: u16, move x: T) -> u64 {
     let at = id.to_u64()
-    while m.slot.len() <= at { m.slot.push(0) }
+    if m.slot.len() <= at {
+        m.slot.reserve(at + 1 - m.slot.len())
+        while m.slot.len() <= at { m.slot.push(0) }
+    }
     m.ids.push(id)
     m.items.push(move x)
     m.slot[at] = m.items.len().to_u32()
