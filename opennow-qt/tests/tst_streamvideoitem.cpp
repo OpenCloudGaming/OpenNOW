@@ -12,6 +12,7 @@
 #include <QClipboard>
 #include <QKeySequence>
 #include <QBuffer>
+#include <QDataStream>
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QCursor>
@@ -28,6 +29,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 #if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
@@ -1620,10 +1622,61 @@ private slots:
         scaledCursor.append(char(0));
         const auto scaled = StreamVideoItem::remoteCursorMetadata(scaledCursor);
         QCOMPARE(scaled.scale, 2.0);
+        const auto scaledOnly = StreamVideoItem::remoteCursorMetadata(QByteArray::fromHex("01000000000000c800"));
+        QCOMPARE(scaledOnly.scale, 2.0);
+        QVERIFY(!scaledOnly.normalizedPosition.has_value());
 
         const auto malformed = StreamVideoItem::remoteCursorMetadata(QByteArray::fromHex("01000000000400"));
         QCOMPARE(malformed.imageOffset, qsizetype(-1));
         QVERIFY(!malformed.normalizedPosition.has_value());
+    }
+
+    void remoteCursorBitmapKeepsAlphaAndRowOrder()
+    {
+        const auto bitmap = [](qint32 height) {
+            QByteArray bytes("BM");
+            QDataStream out(&bytes, QIODevice::WriteOnly | QIODevice::Append);
+            out.setByteOrder(QDataStream::LittleEndian);
+            out << quint32(62) << quint32(0) << quint32(54) << quint32(40) << qint32(1) << height
+                << quint16(1) << quint16(32) << quint32(0) << quint32(8)
+                << qint32(0) << qint32(0) << quint32(0) << quint32(0)
+                << quint32(0x80112233) << quint32(0x00445566);
+            return bytes;
+        };
+        const auto bottomUp = StreamVideoItem::remoteCursorBitmap(bitmap(2));
+        QCOMPARE(bottomUp.size(), QSize(1, 2));
+        QCOMPARE(bottomUp.pixel(0, 0), QRgb(0x00445566));
+        QCOMPARE(bottomUp.pixel(0, 1), QRgb(0x80112233));
+        const auto topDown = StreamVideoItem::remoteCursorBitmap(bitmap(-2));
+        QCOMPARE(topDown.pixel(0, 0), QRgb(0x80112233));
+
+        const auto complete = bitmap(2);
+        for (qsizetype length = 0; length < complete.size(); ++length)
+            QVERIFY(StreamVideoItem::remoteCursorBitmap(complete.first(length)).isNull());
+        QVERIFY(StreamVideoItem::remoteCursorBitmap(bitmap(std::numeric_limits<qint32>::min())).isNull());
+        QVERIFY(StreamVideoItem::remoteCursorBitmap(bitmap(0)).isNull());
+    }
+
+    void bitmapCursorReturnsAfterHiddenCursor()
+    {
+        // One 2x1 image: camera turning hides the pointer, then the host shows it again.
+        const auto pixels = QByteArray::fromHex(
+            "424d3e000000000000003600000028000000020000000100000001002000"
+            "0000000008000000000000000000000000000000000000003322118066554400");
+        const auto encoded = pixels.toBase64();
+        auto message = QByteArray::fromHex("0100010009") + "image/bmp";
+        message.append(char(encoded.size()));
+        message.append(char(0));
+        message += encoded + QByteArray::fromHex("6400");
+
+        StreamVideoItem item;
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
+        QVERIFY(item.relativeMouse());
+        item.applyRemoteCursor(message);
+        QVERIFY(!item.relativeMouse());
+        QCOMPARE(item.m_remoteCursor.shape(), Qt::BitmapCursor);
+        QCOMPARE(item.m_remoteCursor.pixmap().size(), QSize(2, 1));
+        QCOMPARE(item.m_remoteCursor.hotSpot(), QPoint(1, 0));
     }
 
     void mapsQtKeyboardStateToTypedGfnInputFields()

@@ -24,7 +24,7 @@ const PARTIAL_RELIABLE_LIFETIME_MS: u16 = 300;
 const CUSTOM_PARTIAL_MAX_RETRANSMITS: u16 = 2;
 
 const COMMAND_SYSTEM_CURSOR: u16 = 0x010f;
-const COMMAND_BITMAP_CURSOR: u16 = 0x0110;
+pub(crate) const COMMAND_BITMAP_CURSOR: u16 = 0x0110;
 const COMMAND_KEEPALIVE: u16 = 0x0200;
 const COMMAND_REMOTE_INPUT: u16 = 0x0206;
 const COMMAND_ENABLE_INPUT: u16 = 0x020b;
@@ -39,6 +39,12 @@ const COMMAND_MOUSE_CURSOR_CAPTURE: u16 = 0x0308;
 // capture. Bifrost keeps this enabled after it turns capture back off so the
 // server continues publishing cursor shape and mode changes.
 const COMMAND_TRACK_REMOTE_CURSOR_IMAGE: u16 = 0x030d;
+/// Whether this client draws the game's own bitmap pointers. Only the Windows client has been
+/// checked against live hosts.
+pub(crate) const BITMAP_CURSORS: bool = cfg!(target_os = "windows");
+/// Level 1 covers the predefined system shapes; the host hides any other pointer and draws it
+/// into the video, where it lags by the full stream delay. Level 2 sends those as bitmaps.
+const REMOTE_CURSOR_TRACKING: u8 = if BITMAP_CURSORS { 2 } else { 1 };
 const COMMAND_WINDOW_STATE: u16 = 0x0320;
 const COMMAND_SYSTEM_STATE: u16 = 0x0321;
 
@@ -223,8 +229,8 @@ impl NvstInputChannels {
         self.send_control(rtc, &mouse_cursor_capture(enabled))
     }
 
-    pub(crate) fn send_remote_cursor_tracking(self, rtc: &mut Rtc, enabled: bool) -> bool {
-        self.send_control(rtc, &remote_cursor_tracking(enabled))
+    pub(crate) fn send_remote_cursor_tracking(self, rtc: &mut Rtc) -> bool {
+        self.send_control(rtc, &remote_cursor_tracking(REMOTE_CURSOR_TRACKING))
     }
 
     pub(crate) fn send_encoded(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> NvstInputWrite {
@@ -534,9 +540,7 @@ pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessag
                 });
             }
             COMMAND_BITMAP_CURSOR if payload.len() >= 8 => {
-                // Bitmap cursor payloads have a distinct native pixel layout.
-                // Keep detecting them explicitly so they cannot be mistaken for
-                // input/control commands while raw bitmap support is added.
+                // `NvstCursorBitmaps` decodes these; it needs the session's earlier images.
                 updates.push(NvstServerCursorMessage {
                     command: code,
                     offset,
@@ -1436,7 +1440,7 @@ fn activation_chain(timestamp_us: u64) -> [Vec<u8>; 8] {
         enable_input(1, false),
         device_descriptor(timestamp_us, 0),
         mouse_cursor_capture(true),
-        remote_cursor_tracking(true),
+        remote_cursor_tracking(REMOTE_CURSOR_TRACKING),
         state_change(COMMAND_WINDOW_STATE, 19, 0),
         state_change(COMMAND_SYSTEM_STATE, 0, 0),
         enable_input(1, true),
@@ -1448,8 +1452,8 @@ fn mouse_cursor_capture(enabled: bool) -> Vec<u8> {
     control_command(COMMAND_MOUSE_CURSOR_CAPTURE, &[u8::from(enabled)])
 }
 
-fn remote_cursor_tracking(enabled: bool) -> Vec<u8> {
-    control_command(COMMAND_TRACK_REMOTE_CURSOR_IMAGE, &[u8::from(enabled)])
+fn remote_cursor_tracking(level: u8) -> Vec<u8> {
+    control_command(COMMAND_TRACK_REMOTE_CURSOR_IMAGE, &[level])
 }
 
 fn haptics_state(enabled: bool, timestamp_us: u64) -> NvstEncodedInput {
@@ -1885,8 +1889,8 @@ mod tests {
         assert_eq!(control_keepalive(0), hex("0002040000000000"));
         assert_eq!(mouse_cursor_capture(false), hex("0803010000"));
         assert_eq!(mouse_cursor_capture(true), hex("0803010001"));
-        assert_eq!(remote_cursor_tracking(false), hex("0d03010000"));
-        assert_eq!(remote_cursor_tracking(true), hex("0d03010001"));
+        assert_eq!(remote_cursor_tracking(1), hex("0d03010001"));
+        assert_eq!(remote_cursor_tracking(2), hex("0d03010002"));
         let now = Instant::now();
         assert_eq!(
             next_control_keepalive(now).duration_since(now),
@@ -1902,7 +1906,12 @@ mod tests {
             )
         );
         assert_eq!(chain[2], hex("0803010001"));
-        assert_eq!(chain[3], hex("0d03010001"));
+        let tracking = if cfg!(target_os = "windows") {
+            "0d03010002"
+        } else {
+            "0d03010001"
+        };
+        assert_eq!(chain[3], hex(tracking));
         assert_eq!(chain[4], hex("20030c00000000001300000000000000"));
         assert_eq!(chain[5], hex("21030c00000000000000000000000000"));
         assert_eq!(chain[6], hex("0b020c00000000000100000001000000"));

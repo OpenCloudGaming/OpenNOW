@@ -51,12 +51,15 @@ use super::nvst_control::{
     FRAME_ACK_PAYLOAD_LEN, MAX_NACK_PACKET_COUNT, QOS_REPORT_INTERVAL, QosPacketSnapshot,
     QosReport, frame_ack, frame_invalidation_range, frame_pacing_report, idr_request, nack_v2,
 };
-use super::nvst_cursor::{CursorCommand, NvstCursorCapture, valid_cursor_channel_message};
+use super::nvst_cursor::{
+    CursorCommand, NvstCursorBitmaps, NvstCursorCapture, valid_cursor_channel_message,
+};
 use super::nvst_haptics::NvstHaptics;
 use super::nvst_input::{
-    GenericHidMessage, NvstEncodedInput, NvstInputChannelState, NvstInputChannels, NvstInputCodec,
-    NvstInputWrite, SonyDeviceControl, for_each_generic_hid_message, for_each_sony_output,
-    generic_hid_command, native_input_type_is_motion, native_input_type_name, native_input_types,
+    BITMAP_CURSORS, COMMAND_BITMAP_CURSOR, GenericHidMessage, NvstEncodedInput,
+    NvstInputChannelState, NvstInputChannels, NvstInputCodec, NvstInputWrite, SonyDeviceControl,
+    for_each_generic_hid_message, for_each_sony_output, generic_hid_command,
+    native_input_type_is_motion, native_input_type_name, native_input_types,
     next_control_keepalive, server_cursor_messages, sony_device_change_command,
     sony_report_command,
 };
@@ -7682,6 +7685,7 @@ fn run_nvst_webrtc_bundle(
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
     let mut cursor_capture = NvstCursorCapture::default();
+    let mut cursor_bitmaps = NvstCursorBitmaps::default();
     let mut control_keepalive_at = next_control_keepalive(Instant::now());
     let mut control_keepalive_health = ControlKeepaliveHealth::default();
     let mut server_control_diagnostics = ServerControlDiagnostics::default();
@@ -7970,7 +7974,7 @@ fn run_nvst_webrtc_bundle(
                 CursorCommand::Capture(enabled) => {
                     channels.send_mouse_cursor_capture(&mut rtc, enabled)
                 }
-                CursorCommand::Tracking => channels.send_remote_cursor_tracking(&mut rtc, true),
+                CursorCommand::Tracking => channels.send_remote_cursor_tracking(&mut rtc),
             })
         {
             let _ = event_sender.send(NvstReceiveEvent::CursorCapture(false));
@@ -8547,7 +8551,13 @@ fn run_nvst_webrtc_bundle(
                                     message.raw.len(),
                                     diagnostic_hex(&message.raw, 512),
                                 );
-                                if let Some(cursor) = message.normalized {
+                                let cursor =
+                                    if BITMAP_CURSORS && message.command == COMMAND_BITMAP_CURSOR {
+                                        cursor_bitmaps.normalize(&message.raw[4..])
+                                    } else {
+                                        message.normalized
+                                    };
+                                if let Some(cursor) = cursor {
                                     eprintln!(
                                         "NVST cursor dispatch: source={label} type={} id={} bytes={} raw={}",
                                         cursor[0],

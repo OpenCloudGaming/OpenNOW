@@ -5,6 +5,8 @@
 #include "streaming/NativeStreamRuntime.h"
 
 #include <QCursor>
+#include <QImage>
+#include <QtEndian>
 #include <QClipboard>
 #include <QFocusEvent>
 #include <QGuiApplication>
@@ -906,15 +908,15 @@ StreamVideoItem::RemoteCursorMetadata StreamVideoItem::remoteCursorMetadata(
     }
     result.imageOffset = imageOffset;
     result.imageLength = imageLength;
-    const auto positionOffset = imageOffset + imageLength;
-    if (positionOffset + 4 <= bytes.size()) {
+    auto scaleOffset = imageOffset + imageLength;
+    if (const auto positionOffset = scaleOffset; positionOffset + 4 <= bytes.size()) {
         result.normalizedPosition = QPoint(
             static_cast<quint8>(bytes[positionOffset])
                 | (static_cast<quint16>(static_cast<quint8>(bytes[positionOffset + 1])) << 8),
             static_cast<quint8>(bytes[positionOffset + 2])
                 | (static_cast<quint16>(static_cast<quint8>(bytes[positionOffset + 3])) << 8));
+        scaleOffset += 4;
     }
-    const auto scaleOffset = positionOffset + 4;
     if (scaleOffset + 2 <= bytes.size()) {
         const auto scalePercent = static_cast<quint16>(
             static_cast<quint8>(bytes[scaleOffset])
@@ -922,6 +924,29 @@ StreamVideoItem::RemoteCursorMetadata StreamVideoItem::remoteCursorMetadata(
         if (scalePercent > 0) result.scale = scalePercent / 100.0;
     }
     return result;
+}
+
+QImage StreamVideoItem::remoteCursorBitmap(const QByteArray &bytes)
+{
+    // Qt's BMP reader discards the alpha channel that shapes a 32-bit cursor.
+    constexpr qsizetype headerBytes = 54;
+    if (bytes.size() < headerBytes || !bytes.startsWith("BM")) return {};
+    const auto *data = reinterpret_cast<const uchar *>(bytes.constData());
+    const auto pixels = qFromLittleEndian<quint32>(data + 10);
+    const auto width = qFromLittleEndian<qint32>(data + 18);
+    const auto signedHeight = qFromLittleEndian<qint32>(data + 22);
+    if (qFromLittleEndian<quint16>(data + 28) != 32 || qFromLittleEndian<quint32>(data + 30) != 0
+        || width < 1 || width > 256 || signedHeight == 0 || signedHeight < -256 || signedHeight > 256)
+        return {};
+    const auto height = std::abs(signedHeight);
+    const auto stride = qsizetype(width) * 4;
+    if (pixels < headerBytes || qsizetype(pixels) + stride * height > bytes.size()) return {};
+    QImage image(width, height, QImage::Format_ARGB32);
+    for (int row = 0; row < height; ++row) {
+        const auto source = signedHeight > 0 ? height - 1 - row : row;
+        qFromLittleEndian<quint32>(data + pixels + stride * source, width, image.scanLine(row));
+    }
+    return image;
 }
 
 QPoint StreamVideoItem::mapRemoteCursorPosition(const QPoint &normalizedPosition,
@@ -1257,10 +1282,10 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     }
 
     if (messageType == 1 && metadata.imageOffset >= 0 && metadata.imageLength > 0) {
-        QPixmap pixmap;
         const auto image = QByteArray::fromBase64(
             bytes.mid(metadata.imageOffset, metadata.imageLength));
-        if (pixmap.loadFromData(image) && pixmap.width() <= 256 && pixmap.height() <= 256) {
+        auto pixmap = QPixmap::fromImage(remoteCursorBitmap(image));
+        if ((!pixmap.isNull() || pixmap.loadFromData(image)) && pixmap.width() <= 256 && pixmap.height() <= 256) {
             const auto scaledSize = QSize(
                 std::clamp(qRound(pixmap.width() / metadata.scale), 1, 256),
                 std::clamp(qRound(pixmap.height() / metadata.scale), 1, 256));

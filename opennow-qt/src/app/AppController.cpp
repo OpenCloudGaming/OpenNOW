@@ -48,11 +48,16 @@ int AppController::screenDpi(QWindow *window) const
     if (!screen)
         return 96;
 
-    // Universal: native pixels / panel mm.
+    const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+#ifdef Q_OS_WIN
+    // The host scales its desktop and pointer from this value, so report the scale chosen in
+    // Windows. A dense panel used at 100% would otherwise get a double-size pointer.
+    return qRound(96.0 * dpr);
+#else
+    // Native pixels / panel mm.
     // size() is logical points; × devicePixelRatio → framebuffer pixels.
     // Fixes Mac Retina where physicalDotsPerInch() alone under-reports (~128 vs ~255).
-    // Win/Linux: same formula when EDID physicalSize is present.
-    const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+    // Linux: same formula when EDID physicalSize is present.
     const QSizeF logical = screen->size();
     const QSizeF mm = screen->physicalSize();
     if (logical.width() > 0.0 && logical.height() > 0.0
@@ -68,6 +73,7 @@ int AppController::screenDpi(QWindow *window) const
     if (qIsFinite(dpi) && dpi >= 72.0 && dpi <= 480.0)
         return qRound(dpi);
     return qRound(96.0 * dpr);
+#endif
 }
 
 void AppController::setConsoleLaunchInputBlocked(bool blocked)

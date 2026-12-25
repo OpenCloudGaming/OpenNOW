@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -17,6 +19,73 @@ pub(crate) fn valid_cursor_channel_message(bytes: &[u8]) -> bool {
     bytes.len() >= image_end
         && matches!(bytes.len() - image_end, 0 | 4 | 6)
         && (bytes[0] != 0 || (bytes[4] == 0 && image_length == 0))
+}
+
+const MAX_CACHED_BITMAPS: usize = 32;
+
+/// Bitmap cursors of one session. The host sends each image once and afterwards
+/// refers to it by ID with an empty image.
+#[derive(Debug, Default)]
+pub(crate) struct NvstCursorBitmaps {
+    cached: VecDeque<(u32, Vec<u8>)>,
+}
+
+impl NvstCursorBitmaps {
+    /// Turns a 0x0110 payload into the cursor-channel message Qt already reads.
+    ///
+    /// Payload: ID u32, image length u16; with an image also u16, hotspot x/y u16 and a BMP
+    /// file; then optional position x/y u16, a visibility byte and the image scale u16 (percent).
+    /// The video no longer contains a pointer, so an unusable image becomes a plain arrow.
+    pub(crate) fn normalize(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        const ARROW: [u8; 7] = [0, 1, 0, 0, 0, 0, 0];
+        let header = payload.get(..6)?;
+        let id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let length = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        let (image, mut rest) = if length == 0 {
+            let cached = self.cached.iter().find(|(cached, _)| *cached == id);
+            (cached.map(|(_, image)| image.clone()), &payload[6..])
+        } else {
+            let hotspot = payload.get(8..12)?;
+            let bitmap = payload.get(12..12 + length)?;
+            let image = encode_bitmap(hotspot, bitmap);
+            self.cached.retain(|(cached, _)| *cached != id);
+            if let Some(image) = &image {
+                if self.cached.len() == MAX_CACHED_BITMAPS {
+                    self.cached.pop_front();
+                }
+                self.cached.push_back((id, image.clone()));
+            }
+            (image, &payload[12 + length..])
+        };
+        let mut message = image.unwrap_or_else(|| ARROW.to_vec());
+        if let Some((position, after)) = rest.split_at_checked(4) {
+            message.extend_from_slice(position);
+            rest = after;
+        }
+        message.extend_from_slice(rest.get(1..3).unwrap_or_default());
+        Some(message)
+    }
+}
+
+fn encode_bitmap(hotspot: &[u8], bitmap: &[u8]) -> Option<Vec<u8>> {
+    const MIME: &[u8] = b"image/bmp";
+    if !bitmap.starts_with(b"BM") {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bitmap);
+    let length = u16::try_from(encoded.len()).ok()?;
+    let clamp = |low: u8, high: u8| if high == 0 { low } else { u8::MAX };
+    let mut message = vec![
+        1,
+        0,
+        clamp(hotspot[0], hotspot[1]),
+        clamp(hotspot[2], hotspot[3]),
+        MIME.len() as u8,
+    ];
+    message.extend_from_slice(MIME);
+    message.extend_from_slice(&length.to_le_bytes());
+    message.extend_from_slice(encoded.as_bytes());
+    Some(message)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +215,87 @@ mod tests {
         assert!(!valid_cursor_channel_message(&[2, 1, 0, 0, 0, 0, 0]));
         assert!(!valid_cursor_channel_message(&[0, 1, 0, 0, 0, 1, 0, 42]));
         assert!(!valid_cursor_channel_message(&[0, 1, 0, 0, 0, 0, 0, 0]));
+    }
+
+    fn bitmap_payload(id: u32, hotspot: (u16, u16), image: &[u8], trailer: &[u8]) -> Vec<u8> {
+        let mut payload = id.to_le_bytes().to_vec();
+        payload.extend_from_slice(&(image.len() as u16).to_le_bytes());
+        if !image.is_empty() {
+            payload.extend_from_slice(&1_u16.to_le_bytes());
+            payload.extend_from_slice(&hotspot.0.to_le_bytes());
+            payload.extend_from_slice(&hotspot.1.to_le_bytes());
+            payload.extend_from_slice(image);
+        }
+        payload.extend_from_slice(trailer);
+        payload
+    }
+
+    // Trailers captured from a live host: without and with a pointer position.
+    const TRAILER: &[u8] = &[0xff, 0x64, 0x00];
+    const POSITION_TRAILER: &[u8] = &[0xf4, 0x91, 0x50, 0x86, 0x01, 0x64, 0x00];
+
+    #[test]
+    fn bitmap_cursors_become_cursor_channel_messages_and_are_recalled_by_id() {
+        let mut bitmaps = NvstCursorBitmaps::default();
+        let message = bitmaps
+            .normalize(&bitmap_payload(1000, (3, 300), b"BM-first", TRAILER))
+            .unwrap();
+        assert_eq!(message[..5], [1, 0, 3, 255, 9]);
+        assert_eq!(&message[5..14], b"image/bmp");
+        assert_eq!(message[14..16], [12, 0]);
+        assert_eq!(&message[16..28], b"Qk0tZmlyc3Q=");
+        assert_eq!(message[28..], [0x64, 0x00]);
+
+        bitmaps.normalize(&bitmap_payload(1001, (0, 0), b"BM-second", TRAILER));
+        assert_eq!(
+            bitmaps.normalize(&bitmap_payload(1000, (0, 0), b"", TRAILER)),
+            Some(message.clone())
+        );
+        let moved = bitmaps
+            .normalize(&bitmap_payload(1000, (0, 0), b"", POSITION_TRAILER))
+            .unwrap();
+        assert_eq!(moved[..28], message[..28]);
+        assert_eq!(moved[28..], [0xf4, 0x91, 0x50, 0x86, 0x64, 0x00]);
+        assert!(valid_cursor_channel_message(&moved));
+    }
+
+    #[test]
+    fn unusable_bitmap_cursors_become_an_arrow() {
+        let mut bitmaps = NvstCursorBitmaps::default();
+        // Too large for the 16-bit image length of the cursor-channel message.
+        let mut large = b"BM".to_vec();
+        large.resize(50_000, 0);
+        for image in [&b"PNG-image"[..], &large, b""] {
+            let message = bitmaps
+                .normalize(&bitmap_payload(1000, (0, 0), image, TRAILER))
+                .unwrap();
+            assert_eq!(message[..7], [0, 1, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn truncated_bitmap_cursors_are_ignored() {
+        let mut bitmaps = NvstCursorBitmaps::default();
+        let payload = bitmap_payload(1000, (0, 0), b"BM-image", &[]);
+        for length in 0..payload.len() {
+            assert_eq!(bitmaps.normalize(&payload[..length]), None);
+        }
+        assert!(bitmaps.normalize(&payload).is_some());
+    }
+
+    #[test]
+    fn bitmap_cursor_cache_is_bounded() {
+        let mut bitmaps = NvstCursorBitmaps::default();
+        for id in 0..=MAX_CACHED_BITMAPS as u32 {
+            bitmaps.normalize(&bitmap_payload(id, (0, 0), b"BM", TRAILER));
+        }
+        assert_eq!(bitmaps.cached.len(), MAX_CACHED_BITMAPS);
+        let mut kind = |id| {
+            bitmaps
+                .normalize(&bitmap_payload(id, (0, 0), b"", TRAILER))
+                .unwrap()[0]
+        };
+        assert_eq!((kind(0), kind(1)), (0, 1));
     }
 
     #[test]
