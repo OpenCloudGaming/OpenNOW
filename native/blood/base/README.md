@@ -70,7 +70,9 @@ Known differences from Rust:
 
 `base.net.Stream` is a TCP connection, plain or TLS, on which every wait has a `Deadline` and a cancel
 check. That includes DNS: `base.net.resolve` leaves a stuck lookup behind on its own thread. A program's root
-provides `base.net.Live`, or `base.net.Detach` and `std.sys.Threads.Live` next to `std.sys.Host`.
+provides `{ std.sys.Host, base.net.WithHost }`; a test provides `base.net.Live`. Use these bundles, not
+their members one by one, so that a new member breaks nothing. To replace one member, nest a second
+`provide`: `provide { base.net.Live } { provide { MyDns } { .. } }`.
 
 `base.tls.Conn` is the TLS part without a socket, for a caller with its own transport.
 

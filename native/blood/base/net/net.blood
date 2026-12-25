@@ -27,6 +27,14 @@ pub bundle Live = {
     Detach,
 }
 
+/// What a program needs next to the standard host services: `provide { std.sys.Host, base.net.WithHost } { .. }`.
+pub bundle WithHost = {
+    base.crypto.Native,
+    base.tls.Native,
+    std.sys.Threads.Live,
+    Detach,
+}
+
 @derive(Eq, Show)
 pub enum Error {
     TimedOut
