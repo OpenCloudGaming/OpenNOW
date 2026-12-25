@@ -10,8 +10,15 @@ Package {
             "ERR_*"
             "EVP_*"
             "HMAC*"
-            "OBJ_nid2sn"
             "RAND_bytes"
+            "BIO_*"
+            "OPENSSL_sk_*"
+            "ASN1_*"
+            "PEM_*"
+            "X509V3_*"
+            "SSL_*"
+            "TLS_*"
+            "X509_*"
         ]
         linux: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
         macos: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }

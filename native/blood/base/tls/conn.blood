@@ -1,0 +1,154 @@
+namespace base.tls
+
+/// One side of a TLS connection. Bytes from the peer go in through [[Conn.feed]] and bytes for the peer
+/// come out through [[Conn.drain]]; after either, call the operation you were waiting on again. OpenSSL
+/// changes the connection behind every call, so one thread at a time may use it: `base.net.Stream` takes
+/// itself `mut` for that reason.
+pub linear struct Conn {
+    priv ssl: Ssl
+    priv input: Bio
+    priv output: Bio
+    priv denied: Vec<str>
+    priv client: bool
+}
+
+@derive(Copy, Eq, Show) pub enum Step {
+    /// The operation needs bytes from the peer first.
+    Blocked
+    /// It finished; a read appended this many bytes.
+    Done(u64)
+    /// The peer ended the connection properly.
+    Closed
+}
+
+/// Starts a client connection to `host`, a DNS name or an IP address without brackets. The peer must
+/// present a certificate for exactly that name. `alpn` lists protocols to offer, such as `["http/1.1"]`.
+pub fn Conn.client(config: Config, host: str, alpn: Vec<str>) -> Conn needs { Native } fails { Error } {
+    let c = conn_new(config, true)
+    match try prepare(c.ssl, host, alpn) {
+        .Ok(_) => c
+        .Err(e) => { Conn.release(move c); fail e }
+    }
+}
+
+pub fn Conn.server(config: Config) -> Conn needs { Native } { conn_new(config, false) }
+
+priv fn conn_new(config: Config, client: bool) -> Conn needs { Native } {
+    let ssl = Native.ssl_new(config.ctx)
+    let input = Native.bio_new(Native.bio_mem())
+    let output = Native.bio_new(Native.bio_mem())
+    Native.set_bio(ssl, input, output)
+    if client { Native.set_connect(ssl) } else { Native.set_accept(ssl) }
+    Conn { ssl, input, output, denied: config.denied.clone(), client }
+}
+
+priv fn prepare(ssl: Ssl, host: str, alpn: Vec<str>) needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(host)? } catch { std.Malformed { .. } => fail Error { reason: "invalid server name" } }
+        let param = Native.param(ssl)
+        Native.param_host_flags(param, HOST_FLAGS)
+        if (try std.sys.IpAddr.parse(host)).is_ok() {
+            if Native.param_ip(param, name) != 1 { fail last_error("invalid server name") }
+        } else {
+            if host.is_empty() || Native.param_host(param, name, std.ffi.CSize.from_u64(host.len())) != 1 { fail last_error("invalid server name") }
+            if Native.ssl_ctrl_text(ssl, CTRL_SERVER_NAME, 0, name) != 1 { fail last_error("invalid server name") }
+        }
+    }
+    if alpn.is_empty() { return }
+    let wire = std.bytes.Bytes.new()
+    for p in alpn {
+        assert p.len() > 0 && p.len() < 256
+        wire.push_byte(p.len().to_u8())
+        wire.push_str(p)
+    }
+    assert Native.set_alpn(ssl, wire, wire.len().to_u32()) == 0
+}
+
+pub fn Conn.feed(c: Conn, data: [u8]) needs { Native } { bio_put(c.input, data) }
+
+/// Moves everything waiting for the peer onto the end of `out`.
+pub fn Conn.drain(c: Conn, mut out: std.bytes.Bytes) needs { Native } {
+    loop {
+        let waiting = Native.bio_pending(c.output).to_u64()
+        if waiting == 0 { return }
+        let at = out.len()
+        out.resize(at + waiting, 0)
+        let got = std.ffi.CSize.from_u64(0)
+        assert Native.bio_read(c.output, mut out.slice_mut(at, at + waiting), std.ffi.CSize.from_u64(waiting), mut got) == 1
+        out.truncate(at + got.to_u64())
+    }
+}
+
+pub fn Conn.is_ready(c: Conn) -> bool needs { Native } { Native.is_ready(c.ssl) == 1 }
+
+/// `TLSv1.2` or `TLSv1.3`.
+pub fn Conn.version(c: Conn) -> str needs { Native } { Native.version(c.ssl).to_str() ?? "" }
+
+/// Continues the handshake. `Done` means the peer is authenticated and data can flow.
+pub fn Conn.handshake(c: Conn) -> Step needs { Native } fails { Error } {
+    if c.is_ready() { return .Done(0) }
+    Native.err_clear()
+    let ret = Native.do_handshake(c.ssl)
+    if ret == 1 {
+        if c.client { check_denied(c)? }
+        return .Done(0)
+    }
+    match Native.get_error(c.ssl, ret) {
+        ERROR_WANT_READ | ERROR_WANT_WRITE => .Blocked
+        _ => {
+            let verdict = Native.verify_result(c.ssl)
+            if c.client && verdict.to_i64() != 0 {
+                Native.err_clear()
+                fail Error { reason: Native.verify_reason(verdict).to_str() ?? "invalid peer certificate" }
+            }
+            fail last_error("handshake failed")
+        }
+    }
+}
+
+priv fn check_denied(c: Conn) needs { Native } fails { Error } {
+    if c.denied.is_empty() { return }
+    let .Some(chain) = Native.verified_chain(c.ssl) else { return }
+    for i in 0..Native.stack_len(chain) {
+        if c.denied.contains(fingerprint(Native.stack_at(chain, i))) { fail Error { reason: "certificate rejected" } }
+    }
+}
+
+/// Appends up to `max` decrypted bytes to `out`.
+pub fn Conn.read(c: Conn, mut out: std.bytes.Bytes, max: u64) -> Step needs { Native } fails { Error } {
+    if max == 0 { return .Done(0) }
+    let at = out.len()
+    let want = std.num.min(max, 16384)
+    out.resize(at + want, 0)
+    let got = std.ffi.CSize.from_u64(0)
+    Native.err_clear()
+    let ret = Native.read(c.ssl, mut out.slice_mut(at, at + want), std.ffi.CSize.from_u64(want), mut got)
+    out.truncate(at + got.to_u64())
+    if ret == 1 { return .Done(got.to_u64()) }
+    match Native.get_error(c.ssl, ret) {
+        ERROR_WANT_READ | ERROR_WANT_WRITE => .Blocked
+        ERROR_ZERO_RETURN => .Closed
+        _ => fail last_error("read failed")
+    }
+}
+
+/// Encrypts all of `data` into the outgoing side. The handshake must be done.
+pub fn Conn.write(c: Conn, data: [u8]) needs { Native } fails { Error } {
+    if data.len() == 0 { return }
+    let put = std.ffi.CSize.from_u64(0)
+    Native.err_clear()
+    let ret = Native.write(c.ssl, data, std.ffi.CSize.from_u64(data.len()), mut put)
+    if ret != 1 || put.to_u64() != data.len() { fail last_error("write failed") }
+}
+
+/// Queues the closing alert.
+pub fn Conn.close_notify(c: Conn) needs { Native } {
+    if !c.is_ready() { return }
+    let _ = Native.shutdown(c.ssl)
+    Native.err_clear()
+}
+
+pub fn Conn.release(move c: Conn) needs { Native } {
+    let Conn { ssl, .. } = move c
+    Native.ssl_free(ssl)
+}

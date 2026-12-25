@@ -1,0 +1,247 @@
+/// TLS 1.2 and 1.3 from OpenSSL 3's libssl. This layer does no I/O: [[Conn]] turns bytes from the peer
+/// into plaintext and back, and `base.net.Stream` moves them over a socket.
+namespace base.tls
+
+@repr(transparent) @derive(Copy) pub struct Unused { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Method { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Ctx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Ssl { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct BioMethod { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Bio { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Cert { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CertStore { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CertStack { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct VerifyParam { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Key { priv raw: u64 }
+
+const CTRL_MIN_VERSION: i32 = 123
+const CTRL_MAX_VERSION: i32 = 124
+const CTRL_SERVER_NAME: i32 = 55
+pub const TLS1_2: i64 = 0x0303
+pub const TLS1_3: i64 = 0x0304
+const VERIFY_PEER: i32 = 1
+/// Match names only against the certificate's subject alternative names, whole labels only, as webpki does.
+const HOST_FLAGS: u32 = 0x4 | 0x20
+const ERROR_SSL: i32 = 1
+const ERROR_WANT_READ: i32 = 2
+const ERROR_WANT_WRITE: i32 = 3
+const ERROR_ZERO_RETURN: i32 = 6
+
+pub shareable extern service Native {
+    fn client_method() -> Method = "TLS_client_method";
+    fn server_method() -> Method = "TLS_server_method";
+    fn ctx_new(method: Method) -> Ctx = "SSL_CTX_new";
+    fn ctx_up_ref(ctx: Ctx) -> i32 = "SSL_CTX_up_ref";
+    fn ctx_free(ctx: Ctx) = "SSL_CTX_free";
+    fn ctx_ctrl(ctx: Ctx, op: i32, arg: i64, none: Option<Unused>) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_verify(ctx: Ctx, mode: i32, callback: Option<Unused>) = "SSL_CTX_set_verify";
+    fn ctx_store(ctx: Ctx) -> CertStore = "SSL_CTX_get_cert_store";
+    fn ctx_use_cert(ctx: Ctx, cert: Cert) -> i32 = "SSL_CTX_use_certificate";
+    fn ctx_use_key(ctx: Ctx, key: Key) -> i32 = "SSL_CTX_use_PrivateKey";
+    fn store_add(store: CertStore, cert: Cert) -> i32 = "X509_STORE_add_cert";
+    fn cert_free(cert: Cert) = "X509_free";
+    fn cert_fingerprint(cert: Cert, md: Unused, @ptr mut out: [u8], mut len: u32) -> i32 = "X509_digest";
+    fn sha256() -> Unused = "EVP_sha256";
+    fn bio_read_pem_cert(bio: Bio, out: Option<Unused>, password: Option<Unused>, user: Option<Unused>) -> Option<Cert> = "PEM_read_bio_X509";
+    fn bio_read_pem_key(bio: Bio, out: Option<Unused>, password: Option<Unused>, user: Option<Unused>) -> Option<Key> = "PEM_read_bio_PrivateKey";
+    fn key_free(key: Key) = "EVP_PKEY_free";
+
+    fn ssl_new(ctx: Ctx) -> Ssl = "SSL_new";
+    fn ssl_free(ssl: Ssl) = "SSL_free";
+    fn set_bio(ssl: Ssl, input: Bio, output: Bio) = "SSL_set_bio";
+    fn set_connect(ssl: Ssl) = "SSL_set_connect_state";
+    fn set_accept(ssl: Ssl) = "SSL_set_accept_state";
+    fn ssl_ctrl_text(ssl: Ssl, op: i32, arg: i64, text: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn set_alpn(ssl: Ssl, @ptr protocols: [u8], len: u32) -> i32 = "SSL_set_alpn_protos";
+    fn param(ssl: Ssl) -> VerifyParam = "SSL_get0_param";
+    fn param_host_flags(param: VerifyParam, flags: u32) = "X509_VERIFY_PARAM_set_hostflags";
+    fn param_host(param: VerifyParam, name: std.ffi.CStr, len: std.ffi.CSize) -> i32 = "X509_VERIFY_PARAM_set1_host";
+    fn param_ip(param: VerifyParam, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn is_ready(ssl: Ssl) -> i32 = "SSL_is_init_finished";
+    fn do_handshake(ssl: Ssl) -> i32 = "SSL_do_handshake";
+    fn read(ssl: Ssl, @ptr mut out: [u8], len: std.ffi.CSize, mut got: std.ffi.CSize) -> i32 = "SSL_read_ex";
+    fn write(ssl: Ssl, @ptr data: [u8], len: std.ffi.CSize, mut put: std.ffi.CSize) -> i32 = "SSL_write_ex";
+    fn shutdown(ssl: Ssl) -> i32 = "SSL_shutdown";
+    fn get_error(ssl: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    fn verify_result(ssl: Ssl) -> std.ffi.CLong = "SSL_get_verify_result";
+    fn verified_chain(ssl: Ssl) -> Option<CertStack> = "SSL_get0_verified_chain";
+    fn stack_len(stack: CertStack) -> i32 = "OPENSSL_sk_num";
+    fn stack_at(stack: CertStack, i: i32) -> Cert = "OPENSSL_sk_value";
+    fn version(ssl: Ssl) -> std.ffi.CStr = "SSL_get_version";
+
+    fn bio_mem() -> BioMethod = "BIO_s_mem";
+    fn bio_new(method: BioMethod) -> Bio = "BIO_new";
+    fn bio_free(bio: Bio) -> i32 = "BIO_free";
+    fn bio_read(bio: Bio, @ptr mut out: [u8], len: std.ffi.CSize, mut got: std.ffi.CSize) -> i32 = "BIO_read_ex";
+    fn bio_write(bio: Bio, @ptr data: [u8], len: std.ffi.CSize, mut put: std.ffi.CSize) -> i32 = "BIO_write_ex";
+    fn bio_pending(bio: Bio) -> std.ffi.CSize = "BIO_ctrl_pending";
+
+    fn err_get() -> std.ffi.CULong = "ERR_get_error";
+    fn err_clear() = "ERR_clear_error";
+    fn err_reason(code: std.ffi.CULong) -> Option<std.ffi.CStr> = "ERR_reason_error_string";
+    fn verify_reason(code: std.ffi.CLong) -> std.ffi.CStr = "X509_verify_cert_error_string";
+}
+
+/// The peer could not be authenticated or broke the protocol. The text never contains server data.
+@derive(Eq, Show) pub struct Error { pub reason: str }
+
+priv fn last_error(fallback: str) -> Error needs { Native } {
+    let code = Native.err_get()
+    Native.err_clear()
+    let text = if code.to_u64() == 0 { fallback.clone() } else {
+        match Native.err_reason(code) { .Some(s) => s.to_str() ?? fallback.clone(), .None => fallback.clone() }
+    }
+    Error { reason: text }
+}
+
+/// Which certificate authorities a client trusts.
+pub enum Roots {
+    /// Mozilla's list, compiled in: what reqwest's `rustls-tls` uses.
+    Webpki
+    /// The operating system's trust store: what tungstenite's `rustls-tls-native-roots` uses.
+    System
+    /// Only these certificates, in PEM. For tests.
+    Pem(str)
+}
+
+/// Settings shared by every connection made from them. Reference-counted: [[Config.share]] is cheap.
+pub linear struct Config {
+    priv ctx: Ctx
+    /// SHA-256 of certificates the system explicitly distrusts.
+    priv denied: Vec<str>
+}
+
+pub fn Config.client(roots: Roots) -> Config needs { Native, std.sys.TlsRoots } fails { Error } {
+    let ctx = Native.ctx_new(Native.client_method())
+    errdefer Native.ctx_free(ctx)
+    assert Native.ctx_ctrl(ctx, CTRL_MIN_VERSION, TLS1_2, .None) == 1
+    Native.ctx_verify(ctx, VERIFY_PEER, .None)
+    let store = Native.ctx_store(ctx)
+    let denied: Vec<str> = []
+    let added = match roots {
+        .Webpki => add_webpki(store)
+        .Pem(text) => add_pem(store, text)
+        .System => add_system(store, mut denied)?
+    }
+    Native.err_clear()
+    if added == 0 { fail Error { reason: "no trusted root certificates" } }
+    Config { ctx, denied: move denied }
+}
+
+/// A server with one certificate and its key, both in PEM. For tests and local peers.
+pub fn Config.server(cert_pem: str, key_pem: str) -> Config needs { Native } fails { Error } {
+    let ctx = Native.ctx_new(Native.server_method())
+    errdefer Native.ctx_free(ctx)
+    assert Native.ctx_ctrl(ctx, CTRL_MIN_VERSION, TLS1_2, .None) == 1
+    let certs = bio_of(cert_pem)
+    defer drop_bio(certs)
+    let .Some(cert) = Native.bio_read_pem_cert(certs, .None, .None, .None) else { fail last_error("bad certificate") }
+    defer Native.cert_free(cert)
+    let keys = bio_of(key_pem)
+    defer drop_bio(keys)
+    let .Some(key) = Native.bio_read_pem_key(keys, .None, .None, .None) else { fail last_error("bad private key") }
+    defer Native.key_free(key)
+    if Native.ctx_use_cert(ctx, cert) != 1 || Native.ctx_use_key(ctx, key) != 1 { fail last_error("bad key pair") }
+    Config { ctx, denied: [] }
+}
+
+/// Limits the protocol versions, for tests that need one of them.
+pub fn Config.set_versions(mut c: Config, min: i64, max: i64) needs { Native } {
+    assert Native.ctx_ctrl(c.ctx, CTRL_MIN_VERSION, min, .None) == 1
+    assert Native.ctx_ctrl(c.ctx, CTRL_MAX_VERSION, max, .None) == 1
+}
+
+pub fn Config.share(c: Config) -> Config needs { Native } {
+    assert Native.ctx_up_ref(c.ctx) == 1
+    Config { ctx: c.ctx, denied: c.denied.clone() }
+}
+
+pub fn Config.release(move c: Config) needs { Native } {
+    let Config { ctx, .. } = move c
+    Native.ctx_free(ctx)
+}
+
+priv fn bio_of(text: [u8]) -> Bio needs { Native } {
+    let bio = Native.bio_new(Native.bio_mem())
+    bio_put(bio, text)
+    bio
+}
+
+priv fn drop_bio(bio: Bio) needs { Native } { let _ = Native.bio_free(bio) }
+
+priv fn bio_put(bio: Bio, data: [u8]) needs { Native } {
+    if data.len() == 0 { return }
+    let put = std.ffi.CSize.from_u64(0)
+    assert Native.bio_write(bio, data, std.ffi.CSize.from_u64(data.len()), mut put) == 1 && put.to_u64() == data.len()
+}
+
+priv fn add_der(store: CertStore, der: [u8]) -> bool needs { Native } {
+    let bio = bio_of(b"-----BEGIN CERTIFICATE-----\n")
+    defer drop_bio(bio)
+    bio_put(bio, std.enc.base64_str(der, .Standard))
+    bio_put(bio, b"\n-----END CERTIFICATE-----\n")
+    add_from(store, bio) == 1
+}
+
+priv fn add_from(store: CertStore, bio: Bio) -> u64 needs { Native } {
+    let n: u64 = 0
+    while Native.bio_read_pem_cert(bio, .None, .None, .None) is .Some(cert) {
+        if Native.store_add(store, cert) == 1 { n += 1 }
+        Native.cert_free(cert)
+    }
+    n
+}
+
+priv fn add_pem(store: CertStore, text: [u8]) -> u64 needs { Native } {
+    let bio = bio_of(text)
+    defer drop_bio(bio)
+    add_from(store, bio)
+}
+
+priv fn add_webpki(store: CertStore) -> u64 needs { Native } {
+    let bio = Native.bio_new(Native.bio_mem())
+    defer drop_bio(bio)
+    let all: [u8] = WEBPKI_ROOTS
+    let at: u64 = 0
+    while at < all.len() {
+        let start = at
+        let end = std.bytes.next_line(all, mut at)
+        bio_put(bio, b"-----BEGIN CERTIFICATE-----\n")
+        bio_put(bio, all[start..end])
+        bio_put(bio, b"\n-----END CERTIFICATE-----\n")
+    }
+    add_from(store, bio)
+}
+
+priv fn add_system(store: CertStore, mut denied: Vec<str>) -> u64 needs { Native, std.sys.TlsRoots } fails { Error } {
+    let found = try { std.sys.TlsRoots.system_roots()? } catch {
+        std.sys.IoError { .. } => fail Error { reason: "the system trust store could not be read" }
+    }
+    match found {
+        .Pem(bytes) => add_pem(store, bytes)
+        .Der { certs, denied: refused, .. } => {
+            let n: u64 = 0
+            for der in certs { if add_der(store, der) { n += 1 } }
+            for der in refused { denied.push(fingerprint_der(der)) }
+            n
+        }
+    }
+}
+
+priv fn fingerprint_der(der: [u8]) -> str needs { Native } {
+    let bio = bio_of(b"-----BEGIN CERTIFICATE-----\n")
+    defer drop_bio(bio)
+    bio_put(bio, std.enc.base64_str(der, .Standard))
+    bio_put(bio, b"\n-----END CERTIFICATE-----\n")
+    match Native.bio_read_pem_cert(bio, .None, .None, .None) {
+        .Some(cert) => { let text = fingerprint(cert); Native.cert_free(cert); text }
+        .None => ""
+    }
+}
+
+priv fn fingerprint(cert: Cert) -> str needs { Native } {
+    let out: [u8; 32] = [0u8; 32]
+    let len: u32 = 32
+    assert Native.cert_fingerprint(cert, Native.sha256(), mut out, mut len) == 1
+    std.enc.hex_str(out)
+}
