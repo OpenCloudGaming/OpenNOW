@@ -1,0 +1,213 @@
+/// The journal, the directories and the control socket, on a real file system.
+namespace awdl_helper
+
+priv fn my_paths(root: str) -> Paths needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    let owner = std.os.current_euid() ?? 0
+    let paths = Paths { state_dir: "$root/state", socket_dir: "$root/run", console: root.clone(), owner }
+    secure_directory(paths.state_dir, 0o700, owner)?
+    secure_directory(paths.socket_dir, 0o755, owner)?
+    paths
+}
+
+priv bundle Real = { std.sys.Host, std.os.Libc, std.os.FdAtSys, PollSys }
+
+priv fn pending(paths: Paths) -> Option<bool> needs { std.os.Libc } {
+    provide { RecoveryStore.Journal(paths) } { try { .Some(RecoveryStore.pending()?) } catch { Refused { .. } => .None, std.os.Errno { .. } => .None } }
+}
+
+test "the journal survives until it is cleared" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        assert pending(paths) == .Some(false)
+        provide { RecoveryStore.Journal(paths) } {
+            RecoveryStore.mark()?
+            assert RecoveryStore.pending()?
+            assert (try RecoveryStore.mark()).is_err()
+            assert std.sys.Fs.read_text(paths.journal())? == "1"
+            assert std.sys.stat_mode(std.os.lstat(paths.journal())?) == 0o100600
+            RecoveryStore.clear()?
+            RecoveryStore.clear()?
+            assert !RecoveryStore.pending()?
+        }
+    }
+}
+
+test "a journal that is not ours is an error, never a clean start" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        for (text, mode) in [("1", 0o644u32), ("0", 0o600), ("11", 0o600), ("", 0o600)] {
+            let file = std.os.open(paths.journal(), std.os.O_WRONLY | std.os.O_CREAT, 0o600)?
+            defer std.os.close_quiet(move file)
+            std.os.write_all(file, std.bytes.of_str(text))?
+            std.os.fchmod(file.borrow().raw_fd(), mode)?
+            assert pending(paths) is .None
+            std.os.unlink(paths.journal())?
+        }
+        provide { RecoveryStore.Journal(paths) } { RecoveryStore.mark()? }
+        assert pending(Paths { state_dir: paths.state_dir.clone(), socket_dir: "", console: "", owner: paths.owner + 1 }) is .None
+        std.sys.Fs.rename(paths.journal(), "${dir.path()}/elsewhere")?
+        std.sys.Fs.symlink("${dir.path()}/elsewhere", paths.journal())?
+        assert pending(paths) is .None
+    }
+}
+
+test "a directory with another mode, owner or kind is refused" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        secure_directory(paths.state_dir, 0o700, paths.owner)?
+        std.sys.Fs.symlink(paths.state_dir, "${dir.path()}/link")?
+        let refusals: [(str, u32, u32); 3] = [(paths.state_dir.clone(), 0o755, paths.owner), (paths.state_dir.clone(), 0o700, paths.owner + 1), ("${dir.path()}/link", 0o700, paths.owner)]
+        for (path, mode, owner) in refusals {
+            let taken = try { secure_directory(path, mode, owner)?; true } catch { Refused { .. } => false, std.os.Errno { .. } => true }
+            assert !taken
+        }
+    }
+}
+
+test "an interface request names the interface and changes only the up bit" {
+    let value = interface_request("awdl0")
+    assert value.bytes[..6] == b"awdl0\0"
+    value.bytes[16] = 0x42
+    value.bytes[17] = 0x89
+    let up = with_up(value, true)
+    assert flags_up(up) && !flags_up(value)
+    assert up.bytes[16] == 0x43 && up.bytes[17] == 0x89
+    assert with_up(up, false).bytes == value.bytes
+}
+
+@target(os: "macos")
+test "the loopback interface reads as up" {
+    provide { std.os.Libc } {
+        let socket = open_socket(std.os.AF_INET, std.os.SOCK_DGRAM)?
+        defer std.os.close_quiet(move socket)
+        assert flags_up(interface_flags(socket, "lo0")?)
+        assert (try interface_flags(socket, "nosuch0")).is_err()
+    }
+}
+
+/// A server on a real socket whose console user is whoever runs the tests.
+priv fn start(paths: Paths) -> Server needs { std.os.Libc } fails { std.os.Errno } {
+    // Nobody connects to this one, so it is as quiet as a route socket without changes.
+    let route = open_listener("${paths.socket_dir}/route")?
+    errdefer std.os.close_quiet(move route)
+    let listener = open_listener(paths.socket())?
+    Server.new(move listener, move route)
+}
+
+priv fn replies(client: std.os.Fd) -> str needs { std.os.Libc } {
+    let buffer: [u8; 64] = [0; 64]
+    let count = std.os.read(client, mut buffer[..]) ?? 0
+    std.bytes.Bytes.from_vec(buffer[..count].to_vec()).to_str() ?? "?"
+}
+
+test "requests are answered one per turn and hanging up restores the interface" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        let w = world(true)
+        defer Shared.release_mutex(move w)
+        let server = start(paths)?
+        defer Server.close(move server)
+        assert std.sys.stat_mode(std.os.lstat(paths.socket())?) & 0o777 == 0o666
+        provide { Fake(w) } {
+            let leases = Leases.recover()?
+            {
+                let client = std.os.unix_connect(paths.socket())?
+                defer std.os.close_quiet(move client)
+                assert server.turn(-1, 1000, paths, mut leases)?
+                std.os.write_all(client, b"AARA")?
+                for expected in [false, false, true, false] {
+                    assert server.turn(-1, 1000, paths, mut leases)?
+                    assert is_up(w) == expected
+                }
+                assert replies(client) == "++++"
+                w.with_mutex { mut state => state.up = true }
+                let _ = server.turn(-1, 0, paths, mut leases)?
+                assert !is_up(w)
+            }
+            let _ = server.turn(-1, 1000, paths, mut leases)?
+            assert is_up(w) && !is_pending(w)
+        }
+    }
+}
+
+test "an unknown request is refused and ends the connection and its lease" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        let w = world(true)
+        defer Shared.release_mutex(move w)
+        let server = start(paths)?
+        defer Server.close(move server)
+        provide { Fake(w) } {
+            let leases = Leases.recover()?
+            let client = std.os.unix_connect(paths.socket())?
+            defer std.os.close_quiet(move client)
+            std.os.write_all(client, b"Ax")?
+            for _ in 0..3u64 { let _ = server.turn(-1, 1000, paths, mut leases)? }
+            assert replies(client) == "+-"
+            assert replies(client) == ""
+            assert is_up(w)
+        }
+    }
+}
+
+test "leaving the console ends a lease and nobody else may connect" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        let w = world(true)
+        defer Shared.release_mutex(move w)
+        let server = start(paths)?
+        defer Server.close(move server)
+        provide { Fake(w) } {
+            let leases = Leases.recover()?
+            let client = std.os.unix_connect(paths.socket())?
+            defer std.os.close_quiet(move client)
+            std.os.write_all(client, b"A")?
+            for _ in 0..2u64 { let _ = server.turn(-1, 1000, paths, mut leases)? }
+            assert !is_up(w)
+            paths.console = "/dev/null"
+            assert console_uid(paths) is .None
+            let _ = server.turn(-1, 0, paths, mut leases)?
+            assert is_up(w)
+            let stranger = std.os.unix_connect(paths.socket())?
+            defer std.os.close_quiet(move stranger)
+            let _ = server.turn(-1, 1000, paths, mut leases)?
+            assert server.client_count() == 0
+            assert replies(stranger) == ""
+        }
+    }
+}
+
+test "at most 32 clients stay connected" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = my_paths(dir.path())?
+        let w = world(true)
+        defer Shared.release_mutex(move w)
+        let server = start(paths)?
+        defer Server.close(move server)
+        let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move clients) { move client => std.os.close_quiet(move client) }
+        for _ in 0..40u64 { clients.push_linear(std.os.unix_connect(paths.socket())?) }
+        provide { Fake(w) } {
+            let leases = Leases.recover()?
+            for _ in 0..3u64 { let _ = server.turn(-1, 1000, paths, mut leases)? }
+            assert server.client_count() == MAX_CLIENTS
+            std.os.write_all(clients[31], b"A")?
+            let _ = server.turn(-1, 1000, paths, mut leases)?
+            assert replies(clients[31]) == "+" && replies(clients[32]) == ""
+        }
+    }
+}

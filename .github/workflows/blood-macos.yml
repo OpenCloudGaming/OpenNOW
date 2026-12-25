@@ -49,6 +49,12 @@ jobs:
           blood check
           blood lint
           blood test --show-output
+      - name: Compare the Rust and Blood AWDL helpers as root
+        run: |
+          cargo build --release --manifest-path native/opennow-streamer/Cargo.toml --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
+          (cd "$RUNNER_TEMP/blood" && blood build awdl_helper.main -o "$RUNNER_TEMP/blood-awdl-helper")
+          otool -L "$RUNNER_TEMP/blood-awdl-helper"
+          python3 native/blood/awdl_helper/ci/compare.py "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" "$RUNNER_TEMP/blood-awdl-helper"
 
   rust-control:
     name: Rust control (arm64)

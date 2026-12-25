@@ -1,2 +1,91 @@
-/// Port of opennow-awdl-helper.
+/// Port of opennow-awdl-helper: which clients keep awdl0 down, and when it comes back up.
 namespace awdl_helper
+
+/// A refusal of the helper's own; everything the system refuses is a `std.os.Errno`.
+@derive(Eq, Show)
+pub struct Refused { why: str }
+
+pub fn refused(why: str) -> Refused { Refused { why: why.clone() } }
+
+/// The network interface the leases hold down.
+pub service Interface {
+    fn is_up() -> bool fails { std.os.Errno };
+    fn set_up(up: bool) fails { std.os.Errno };
+}
+
+/// Where the helper remembers, across a crash or reboot, that it owes the interface a restore.
+pub service RecoveryStore {
+    fn pending() -> bool fails { std.os.Errno, Refused };
+    fn mark() fails { std.os.Errno };
+    fn clear() fails { std.os.Errno };
+}
+
+@derive(Copy, Eq, Show)
+pub enum Operation { Acquire, Release }
+
+pub fn Operation.decode(byte: u8) -> Operation fails { Refused } {
+    match byte {
+        0x41 => .Acquire
+        0x52 => .Release
+        _ => fail refused("invalid operation")
+    }
+}
+
+pub fn peer_allowed(peer_uid: u32, console_uid: Option<u32>) -> bool {
+    peer_uid != 0 && console_uid == .Some(peer_uid)
+}
+
+pub fn request(mut leases: Leases, client: u64, peer_uid: u32, console_uid: Option<u32>, frame: u8) needs { Interface, RecoveryStore } fails { std.os.Errno, Refused } {
+    if !peer_allowed(peer_uid, console_uid) { fail refused("not the console user") }
+    let operation = Operation.decode(frame)?
+    leases.apply(client, operation)?
+}
+
+/// The clients holding the interface down, and whether it was up before the first of them.
+pub struct Leases {
+    clients: Vec<u64>,
+    restore: bool,
+}
+
+/// No leases yet, after putting back whatever an earlier run left down.
+pub fn Leases.recover() -> Leases needs { Interface, RecoveryStore } fails { std.os.Errno, Refused } {
+    if RecoveryStore.pending()? {
+        Interface.set_up(true)?
+        RecoveryStore.clear()?
+    }
+    Leases { clients: [], restore: false }
+}
+
+pub fn Leases.apply(mut leases: Leases, client: u64, operation: Operation) needs { Interface, RecoveryStore } fails { std.os.Errno } {
+    if operation is .Release { return leases.disconnect(client)? }
+    if leases.clients.contains(client) { return leases.reconcile()? }
+    if leases.clients.is_empty() {
+        leases.reconcile()?
+        if Interface.is_up()? {
+            RecoveryStore.mark()?
+            leases.restore = true
+        }
+    }
+    Interface.set_up(false)?
+    leases.clients.push(client)
+}
+
+pub fn Leases.disconnect(mut leases: Leases, client: u64) needs { Interface, RecoveryStore } fails { std.os.Errno } {
+    leases.clients.retain { held => held != client }
+    leases.reconcile()?
+}
+
+pub fn Leases.reconcile(mut leases: Leases) needs { Interface, RecoveryStore } fails { std.os.Errno } {
+    if !leases.clients.is_empty() {
+        if Interface.is_up()? { Interface.set_up(false)? }
+    } else if leases.restore {
+        Interface.set_up(true)?
+        RecoveryStore.clear()?
+        leases.restore = false
+    }
+}
+
+pub fn Leases.shutdown(mut leases: Leases) needs { Interface, RecoveryStore } fails { std.os.Errno } {
+    leases.clients.clear()
+    leases.reconcile()?
+}
