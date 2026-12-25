@@ -25,7 +25,7 @@ env:
 jobs:
   packages:
     name: Packages (arm64)
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +72,7 @@ jobs:
   rust-control:
     name: Rust control (arm64)
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
