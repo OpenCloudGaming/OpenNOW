@@ -1,11 +1,23 @@
-//! Runs the commands on standard input through a software-only `LinuxSession` and prints what came back.
+//! Runs the commands on standard input through a `LinuxSession` and prints what came back.
 //! `session.blood` does the same with the Blood session, and `run.py` holds the two together.
 
 use opennow_streamer_platform_linux::{
-    BackendEvent, DecodedVideoFrame, DecoderPreference, EncodedVideoFrame, LinuxSession, SessionConfig, StreamFormat, VideoCodec,
+    BackendEvent, DecodedVideoFrame, DecoderPreference, EncodedVideoFrame, FramePlane, LinuxSession, SessionConfig, StreamFormat, VideoCodec,
 };
 use std::io::Read;
 use std::time::{Duration, Instant};
+
+/// In the order of `--decoder` in `run.py`.
+const PREFERENCES: [DecoderPreference; 8] = [
+    DecoderPreference::SoftwareOnly,
+    DecoderPreference::Automatic,
+    DecoderPreference::HardwareOnly,
+    DecoderPreference::VulkanOnly,
+    DecoderPreference::CudaOnly,
+    DecoderPreference::VaApiOnly,
+    DecoderPreference::V4l2Only,
+    DecoderPreference::MediaCodecOnly,
+];
 
 struct Input {
     bytes: Vec<u8>,
@@ -35,9 +47,31 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 fn picture(frame: DecodedVideoFrame) {
-    let planes: Vec<String> =
-        frame.planes.iter().map(|p| format!("{}x{}:{:016x}", p.stride, p.rows, hash(&p.data))).collect();
+    let planes: Vec<String> = frame.planes.iter().map(plane).collect();
     println!("picture {} {} {}", frame.timestamp_us, describe(frame.format), planes.join(" "));
+    if let Some(shared) = &frame.dmabuf {
+        let layers: Vec<String> = shared
+            .layers
+            .iter()
+            .map(|l| {
+                let planes: Vec<String> =
+                    l.planes.iter().map(|p| format!("{}+{}/{}", p.object_index, p.offset, p.pitch)).collect();
+                format!("{:x}:{}", l.format, planes.join(","))
+            })
+            .collect();
+        let modifiers: Vec<String> = shared.objects.iter().map(|o| format!("{:x}", o.format_modifier)).collect();
+        println!("dmabuf {} {}", modifiers.join(","), layers.join(" "));
+    }
+    if let Some(image) = &frame.vulkan {
+        match image.download_nv12() {
+            Ok(planes) => println!("vulkan {}", planes.iter().map(plane).collect::<Vec<_>>().join(" ")),
+            Err(error) => println!("vulkan {error}"),
+        }
+    }
+}
+
+fn plane(p: &FramePlane) -> String {
+    format!("{}x{}:{:016x}", p.stride, p.rows, hash(&p.data))
 }
 
 fn event(event: BackendEvent) {
@@ -75,13 +109,14 @@ fn main() {
     let mut input = Input { bytes: Vec::new(), at: 0 };
     std::io::stdin().read_to_end(&mut input.bytes).unwrap();
     let codec = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1][input.number(1) as usize];
+    let preference = PREFERENCES[input.number(1) as usize];
     let format = StreamFormat::video_default(input.number(4) as u32, input.number(4) as u32);
     let mut config = match format {
         Ok(format) => SessionConfig::new(format),
         Err(error) => return println!("format {error}"),
     };
     config.codec = codec;
-    config.decoder_preference = DecoderPreference::SoftwareOnly;
+    config.decoder_preference = preference;
     config.decoded_queue_depth = 16;
     config.audio = None;
     let mut session = match LinuxSession::start(config) {

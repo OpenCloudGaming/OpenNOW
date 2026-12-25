@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Plays the same streams through whole Rust and Blood sessions, software decode only, and compares every
-picture, event, answer and timing count.
+"""Plays the same streams through whole Rust and Blood sessions and compares every picture, event, answer and
+timing count.
 
-usage: run.py [--seed N] [--damaged N]
+usage: run.py [--decoder NAME] [--seed N] [--damaged N]
+
+NAME is a decoder preference, `software` unless given. The others check a machine's own hardware: a session
+that decodes nothing still compares equal, so read the counts at the end. DMA-BUF pictures are compared by
+layout, not by pixel.
 
 Needs cargo, blood, and an ffmpeg program with libx264 and libx265. LD_LIBRARY_PATH must hold the FFmpeg
 libraries of README.md for the Blood session; the Rust one links its own. Both run on one processor, because
@@ -23,6 +27,7 @@ out = here / "out"
 target = Path(os.environ.get("CARGO_TARGET_DIR", here / "target"))
 programs = {"rust": [target / "release/session-parity"], "blood": [out / "parity", "session"]}
 H264, HEVC, AV1 = range(3)
+DECODERS = ["software", "automatic", "hardware", "vulkan", "cuda", "vaapi", "v4l2", "mediacodec"]
 CODERS = {
     H264: ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-g", "12", "-threads", "1", "-aud", "1", "-f", "h264"],
     HEVC: ["-c:v", "libx265", "-preset", "veryfast", "-tune", "zerolatency",
@@ -49,7 +54,7 @@ def is_key(codec, unit):
 
 
 def start(codec, width, height):
-    return struct.pack("<BII", codec, width, height)
+    return struct.pack("<BxII", codec, width, height)
 
 
 def frame(codec, number, unit, key=None):
@@ -119,6 +124,7 @@ def play(name, script):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--decoder", choices=DECODERS, default="software")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--damaged", type=int, default=100)
     options = parser.parse_args()
@@ -128,6 +134,8 @@ def main():
     rng = random.Random(options.seed)
     streams = {codec: encode(codec, "320x180") for codec in CODERS}
     scripts = [*whole(streams), *((f"damaged {i}", damage(rng, streams)) for i in range(options.damaged))]
+    decoder = bytes([DECODERS.index(options.decoder)])
+    scripts = [(title, script[:1] + decoder + script[2:]) for title, script in scripts]
     kinds, different, retried = collections.Counter(), 0, 0
     for title, script in scripts:
         want, got = play("rust", script), play("blood", script)

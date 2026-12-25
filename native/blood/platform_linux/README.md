@@ -168,10 +168,14 @@ platform_linux/parity/frames/run.sh
 ## Session comparison
 
 `parity/session/run.py` plays H.264 and HEVC streams through a whole Rust session and a whole session of
-this package, software decode only: whole, damaged, paused, reconfigured and changing size. It compares
-every picture, event, answer and timing count. It needs cargo, `ffmpeg` with libx264 and libx265, and the
-FFmpeg libraries above in `LD_LIBRARY_PATH`.
+this package: whole, damaged, paused, reconfigured and changing size. It compares every picture, event,
+answer and timing count. It needs cargo, `ffmpeg` with libx264 and libx265, and the FFmpeg libraries above
+in `LD_LIBRARY_PATH`.
 
 ```sh
 python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 ```
+
+`--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
+machine's own hardware. A decoder that is missing fails both sessions the same way and counts as equal, so
+check that the summary counts pictures. DMA-BUF pictures are compared by layout only.
