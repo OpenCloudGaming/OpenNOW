@@ -1,0 +1,167 @@
+/// Control-channel messages from the server.
+namespace transport
+
+@derive(Copy, Eq)
+pub struct ControlKeepaliveHealth {
+    pub failures: u64 = 0
+    pub consecutive_failures: u32 = 0
+    pub recoveries: u64 = 0
+}
+
+pub fn ControlKeepaliveHealth.record(mut h: ControlKeepaliveHealth, admitted: bool) {
+    if !admitted {
+        h.failures = h.failures.saturating_add(1)
+        h.consecutive_failures = h.consecutive_failures.saturating_add(1)
+    } else if h.consecutive_failures != 0 {
+        h.recoveries = h.recoveries.saturating_add(1)
+        h.consecutive_failures = 0
+    }
+}
+
+pub fn session_resumable(reason: Option<u32>, extended_code: Option<u32>) -> Option<bool> {
+    let .Some(r) = reason else { return .None }
+    if r != 0x37 && r != 0x3b { return .Some(false) }
+    let .Some(code) = extended_code else { return .None }
+    if r == 0x3b { return .Some(code == 0x8004_0004 || code == 0x8004_0007 || code == 0x8004_0010) }
+    let refused = code == 0x8004_0003 || (code >= 0x8004_000b && code <= 0x8004_000f) || (code >= 0x8004_0011 && code <= 0x8004_0016)
+    .Some(!refused)
+}
+
+pub const MAX_SERVER_CONTROL_BYTES: u64 = 65_539
+pub const MAX_SERVER_CONTROL_COMMANDS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum ServerControlParseError { Oversized, TooManyCommands, Truncated, InvalidLength }
+
+@derive(Copy, Eq, Show)
+pub struct NvstSessionTimer {
+    pub timer_type: u8
+    pub seconds_left: u32
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct NvstServerTermination {
+    pub wire_code: u32
+    pub shutdown_reason: Option<u16>
+    pub reason: u32
+    pub session_alive: bool
+    pub extended_code: u32
+}
+
+const EXTENDED_TEARDOWN: u32 = 0x8003_0023
+
+pub fn NvstServerTermination.from_wire(wire_code: u32, extra: [u8]) -> NvstServerTermination {
+    if wire_code == EXTENDED_TEARDOWN {
+        let .Some(shutdown_reason) = first_session_termination_reason(extra) else {
+            return NvstServerTermination { wire_code, shutdown_reason: .None, reason: 0x35, session_alive: false, extended_code: 0xc0f5_2003 }
+        }
+        let (reason, session_alive, extended_code) = shutdown_reason_outcome(shutdown_reason)
+        return NvstServerTermination { wire_code, shutdown_reason: .Some(shutdown_reason), reason, session_alive, extended_code }
+    }
+    let reason: u32 = match wire_code {
+        0x8003_0000 | 0x8011_0000 | 0x8011_0001 => 0x34
+        0x8003_0006 => 0x3d
+        0x8003_001a => 0x44
+        _ => 0x35
+    }
+    NvstServerTermination { wire_code, shutdown_reason: .None, reason, session_alive: true, extended_code: wire_code }
+}
+
+pub fn NvstServerTermination.resumable(t: NvstServerTermination) -> bool {
+    session_resumable(.Some(t.reason), .Some(t.extended_code)) == .Some(true)
+}
+
+pub fn NvstServerTermination.disposition(t: NvstServerTermination) -> str {
+    match t.reason { 0x34 => "normal", 0x38 => "idle", 0x39 => "time-limit", _ => "error" }
+}
+
+/// Records are big-endian type and value. Type 0 holds a reason; type 1 holds a length to skip.
+priv fn first_session_termination_reason(records: [u8]) -> Option<u16> {
+    let at: u64 = 0
+    while records.len() - at >= 4 {
+        let kind = std.bytes.load_u16_be(records, at)
+        let value = std.bytes.load_u16_be(records, at + 2)
+        if kind == 0 { return .Some(value) }
+        if kind != 1 { return .None }
+        at += 4 + value.to_u64()
+        if at > records.len() { return .None }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum FramePacingFeedbackMode { Never, Interval }
+
+/// A termination's `extra` is decoded in place, because the message cannot keep a borrow.
+@derive(Copy, Eq, Show)
+pub enum ServerControlMessage {
+    Timer { timer: NvstSessionTimer }
+    Termination { termination: NvstServerTermination }
+    FramePacingMode { stream_index: u32, mode: FramePacingFeedbackMode }
+    Unhandled
+    Unknown { code: u16 }
+    Malformed { error: ServerControlParseError }
+}
+
+/// A walk over one datagram's messages; pass the same bytes to every [[ServerControlMessages.next]].
+@derive(Copy)
+pub struct ServerControlMessages {
+    priv at: u64 = 0
+    priv remaining: u64 = 256
+}
+
+/// Stops after the first envelope error; a bad payload inside a good envelope does not stop it.
+pub fn ServerControlMessages.next(mut m: ServerControlMessages, bytes: [u8]) -> Option<ServerControlMessage> {
+    if m.at >= bytes.len() { return .None }
+    let left = bytes.len() - m.at
+    let error: Option<ServerControlParseError> =
+        if bytes.len() > MAX_SERVER_CONTROL_BYTES { .Some(.Oversized) }
+        else if m.remaining == 0 { .Some(.TooManyCommands) }
+        else if left < 4 || left < 4 + std.bytes.load_u16_le(bytes, m.at + 2).to_u64() { .Some(.Truncated) }
+        else { .None }
+    if error is .Some(e) {
+        m.at = bytes.len()
+        return .Some(.Malformed(e))
+    }
+    let start = m.at + 4
+    let end = start + std.bytes.load_u16_le(bytes, m.at + 2).to_u64()
+    let code = std.bytes.load_u16_le(bytes, m.at)
+    m.at = end
+    m.remaining -= 1
+    .Some(decode_control_message(code, bytes[start..end]))
+}
+
+@derive(Copy, Eq)
+pub struct ServerControlDiagnostics {
+    pub unknown: u64 = 0
+    pub last_unknown: Option<u16> = .None
+    pub malformed: u64 = 0
+    pub invalid_stream: u64 = 0
+}
+
+priv fn decode_control_message(code: u16, payload: [u8]) -> ServerControlMessage {
+    match code {
+        0x104 | 0x105 => {
+            if payload.len() < 4 { return .Malformed(.Truncated) }
+            .Timer(NvstSessionTimer {
+                timer_type: if code == 0x104 { 4 } else { 5 }
+                seconds_left: std.bytes.load_u32_le(payload, 0)
+                active: code == 0x104
+            })
+        }
+        0x109 => {
+            if payload.len() < 4 { return .Malformed(.Truncated) }
+            .Termination(NvstServerTermination.from_wire(std.bytes.load_u32_be(payload, 0), payload[4..]))
+        }
+        0x112 => {
+            if payload.len() != 8 { return .Malformed(.InvalidLength) }
+            .FramePacingMode {
+                stream_index: std.bytes.load_u32_le(payload, 0)
+                mode: if std.bytes.load_u32_le(payload, 4) == 1 { .Interval } else { .Never }
+            }
+        }
+        0x101 | 0x102 | 0x103 | 0x106 | 0x113 | 0x206 | 0x325 | 0x408 => .Unhandled
+        _ => if code >= 0x10a && code <= 0x111 { .Unhandled } else { .Unknown(code) }
+    }
+}

@@ -1,0 +1,193 @@
+/// Estimates link capacity and queue delay from how packets of a frame spread out on arrival.
+namespace transport
+
+const TRANSIT_SAMPLES: u64 = 16
+const MIN_MEASURABLE_TRAIN_MS: f64 = 1.0
+
+@derive(Copy)
+pub struct PacketBandwidthSample {
+    pub frame_number: u32
+    pub sequence: u32
+    pub timestamp: u32
+    pub bytes: u64
+    pub started: bool
+    pub ended: bool
+    pub received_at: u64
+}
+
+@derive(Copy, Eq)
+pub struct BandwidthFeedback {
+    pub minimum_server_time: u32 = 0
+    pub median_server_time: u32 = 0
+    pub queue_delay_us: u32 = 0
+    pub jitter_us: u16 = 0
+    pub utilization_percent: u8 = 0
+    pub estimate_kbps: u32 = 0
+    pub lossy_frames: u32 = 0
+}
+
+@derive(Copy)
+struct FrameSample {
+    number: u32
+    first_at: u64
+    last_at: u64
+    first_timestamp: u64
+    last_timestamp: u64
+    last_sequence: u32
+    bytes: u64
+    sender_gap_ms: f64
+    started: bool
+    ended: bool
+    contiguous: bool
+}
+
+pub struct BandwidthEstimator {
+    first_arrival: Option<u64> = .None
+    last_timestamp: Option<(u32, u64)> = .None
+    minimum_transit_ms: Option<f64> = .None
+    previous_transit_ms: Option<f64> = .None
+    jitter_ms: f64 = 0.0
+    transits: [f64; 16] = [0.0; 16]
+    transit_count: u64 = 0
+    transit_next: u64 = 0
+    latest_transit_ms: f64 = 0.0
+    active_frame: Option<FrameSample> = .None
+    frames_observed: u32 = 0
+    lossy_frames: u32 = 0
+    average_frame_ms: Option<f64> = .None
+    average_receive_kbps: Option<f64> = .None
+    average_utilization_percent: Option<f64> = .None
+}
+
+/// Nanoseconds as Rust's `Duration::as_secs_f64` gives them: whole seconds and the rest apart.
+pub fn secs_f64(ns: u64) -> f64 { (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0 }
+
+priv fn ms_between(now: u64, then: u64) -> f64 { secs_f64(webrtc.since(now, then)) * 1_000.0 }
+
+pub fn BandwidthEstimator.observe_parity(mut b: BandwidthEstimator, frame_number: u32, sequence: u32) {
+    let .Some(frame) = b.active_frame else { return }
+    if frame.number != frame_number || sequence <= frame.last_sequence { return }
+    let next = frame
+    if sequence != frame.last_sequence + 1 { next.contiguous = false }
+    next.last_sequence = sequence
+    b.active_frame = .Some(next)
+}
+
+pub fn BandwidthEstimator.observe(mut b: BandwidthEstimator, sample: PacketBandwidthSample) {
+    let at = sample.received_at
+    let first = b.first_arrival ?? at
+    b.first_arrival = .Some(first)
+    let extended = sample.timestamp.to_u64()
+    if b.last_timestamp is .Some(last) {
+        let delta = sample.timestamp.wrapping_sub(last.0)
+        if delta >= 0x8000_0000 { return }
+        extended = last.1 + delta.to_u64()
+    }
+    b.last_timestamp = .Some((sample.timestamp, extended))
+    let transit_ms = ms_between(at, first) - extended.to_f64() / 90.0
+    b.minimum_transit_ms = .Some((b.minimum_transit_ms ?? transit_ms).min(transit_ms))
+    b.latest_transit_ms = transit_ms
+    if b.previous_transit_ms is .Some(previous) {
+        b.jitter_ms += ((transit_ms - previous).abs() - b.jitter_ms) / 16.0
+    }
+    b.previous_transit_ms = .Some(transit_ms)
+    b.transits[b.transit_next] = transit_ms
+    b.transit_next = (b.transit_next + 1) % TRANSIT_SAMPLES
+    b.transit_count = std.num.min(b.transit_count + 1, TRANSIT_SAMPLES)
+
+    if b.active_frame is .Some(active) {
+        if active.number == sample.frame_number {
+            b.active_frame = .Some(extend_frame(active, sample, extended))
+            return
+        }
+        let distance = sample.frame_number.wrapping_sub(active.number)
+        if distance >= 0x8000_0000 { return }
+        b.lossy_frames = b.lossy_frames.saturating_add(distance - 1)
+        if active.started && active.ended && active.contiguous {
+            b.finish_frame(active, extended)
+        } else {
+            b.lossy_frames = b.lossy_frames.saturating_add(1)
+        }
+    }
+    b.active_frame = .Some(FrameSample {
+        number: sample.frame_number
+        first_at: at
+        last_at: at
+        first_timestamp: extended
+        last_timestamp: extended
+        last_sequence: sample.sequence
+        bytes: sample.bytes
+        sender_gap_ms: 0.0
+        started: sample.started
+        ended: sample.ended
+        contiguous: true
+    })
+}
+
+priv fn extend_frame(active: FrameSample, sample: PacketBandwidthSample, extended: u64) -> FrameSample {
+    let frame = active
+    if sample.sequence <= frame.last_sequence {
+        frame.contiguous = false
+        return frame
+    }
+    if sample.sequence != frame.last_sequence + 1 { frame.contiguous = false }
+    let sender_gap_ms = webrtc.since(extended, frame.last_timestamp).to_f64() / 90.0
+    if sender_gap_ms >= 1.0 { frame.sender_gap_ms += sender_gap_ms.min(ms_between(sample.received_at, frame.last_at)) }
+    frame.last_at = sample.received_at
+    frame.last_timestamp = extended
+    frame.last_sequence = sample.sequence
+    frame.bytes = frame.bytes.saturating_add(sample.bytes)
+    frame.ended = frame.ended || sample.ended
+    frame
+}
+
+/// A train shorter than the receive clock can resolve only bounds capacity from below, so it may
+/// raise the estimate but not lower it.
+priv fn BandwidthEstimator.finish_frame(mut b: BandwidthEstimator, frame: FrameSample, extended: u64) {
+    let frame_ms = webrtc.since(extended, frame.first_timestamp).to_f64() / 90.0
+    if frame_ms <= 0.0 || frame_ms >= 1_000.0 { return }
+    let received_ms = (ms_between(frame.last_at, frame.first_at) - frame.sender_gap_ms).max(0.5)
+    let average_frame_ms = smooth(b.average_frame_ms, frame_ms)
+    b.average_frame_ms = .Some(average_frame_ms)
+    let receive_kbps = frame.bytes.to_f64() * 8.0 / received_ms
+    let raises = if b.average_receive_kbps is .Some(average) { receive_kbps > average } else { true }
+    if received_ms >= MIN_MEASURABLE_TRAIN_MS || raises {
+        b.average_receive_kbps = .Some(smooth(b.average_receive_kbps, receive_kbps))
+    }
+    b.average_utilization_percent = .Some(smooth(b.average_utilization_percent, (100.0 * received_ms / average_frame_ms).min(100.0)))
+    b.frames_observed = b.frames_observed.saturating_add(1)
+    if b.frames_observed % 60 != 0 { return }
+    if b.minimum_transit_ms is .Some(minimum) { b.minimum_transit_ms = .Some(minimum + 0.5) }
+}
+
+pub fn BandwidthEstimator.report(b: BandwidthEstimator, at: u64) -> BandwidthFeedback {
+    let .Some(first) = b.first_arrival else { return BandwidthFeedback {} }
+    let .Some(minimum) = b.minimum_transit_ms else { return BandwidthFeedback {} }
+    let samples = b.transits
+    for i in 1..b.transit_count {
+        let j = i
+        while j > 0 && samples[j - 1] > samples[j] {
+            let lower = samples[j]
+            samples[j] = samples[j - 1]
+            samples[j - 1] = lower
+            j -= 1
+        }
+    }
+    let now_ms = ms_between(at, first)
+    let settled = b.frames_observed >= 100
+    BandwidthFeedback {
+        minimum_server_time: server_time(now_ms, minimum)
+        median_server_time: server_time(now_ms, samples[(b.transit_count - 1) / 2])
+        queue_delay_us: ((b.latest_transit_ms - minimum).max(0.0) * 1_000.0).to_u32()
+        jitter_us: (b.jitter_ms * 1_000.0).min(65_535.0).to_u16()
+        utilization_percent: if settled { (b.average_utilization_percent ?? 0.0).to_u8() } else { 0 }
+        estimate_kbps: if settled { (b.average_receive_kbps ?? 0.0).to_u32() } else { 0 }
+        lossy_frames: b.lossy_frames
+    }
+}
+
+priv fn server_time(now_ms: f64, transit: f64) -> u32 { (((now_ms - transit).max(0.0) * 90.0).to_u64() & 0x7fff_ffff).to_u32() }
+
+priv fn smooth(previous: Option<f64>, value: f64) -> f64 {
+    if previous is .Some(p) { p * 0.875 + value * 0.125 } else { value }
+}

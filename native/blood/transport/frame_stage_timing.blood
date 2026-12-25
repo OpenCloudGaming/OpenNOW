@@ -1,0 +1,176 @@
+/// How long frames wait between assembly, the decoder's queue and their acknowledgement.
+namespace transport
+
+pub const STAGE_SAMPLE_CAPACITY: u64 = 256
+pub const DELIVERY_STAMP_CAPACITY: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub struct StageSummary {
+    pub p50_ms: f64
+    pub p95_ms: f64
+    pub max_ms: f64
+}
+
+@derive(Copy)
+pub struct FrameStageTimings {
+    pub delivery_to_admission: Option<StageSummary> = .None
+    pub admission_to_control_queue: Option<StageSummary> = .None
+    pub assembled_to_control_queue: Option<StageSummary> = .None
+    pub delivery_window_samples: u64 = 0
+    pub ack_window_samples: u64 = 0
+    pub assembled_frames_total: u64 = 0
+    pub admitted_frames_total: u64 = 0
+    pub queued_ack_frames_total: u64 = 0
+    pub undelivered_frames_total: u64 = 0
+    pub last_assembled_at: Option<u64> = .None
+    pub last_admitted_at: Option<u64> = .None
+    pub last_ack_queued_at: Option<u64> = .None
+    pub pending_deliveries: u64 = 0
+    pub unmatched_deliveries: u64 = 0
+    pub unmatched_admissions: u64 = 0
+}
+
+pub fn FrameStageTimings.is_empty(t: FrameStageTimings) -> bool {
+    t.delivery_to_admission is .None && t.admission_to_control_queue is .None && t.assembled_to_control_queue is .None
+}
+
+pub fn FrameStageTimings.has_progress(t: FrameStageTimings) -> bool { t.assembled_frames_total > 0 }
+
+pub fn FrameStageTimings.log_line(t: FrameStageTimings) -> str {
+    "deliveryToAdmission[${t.delivery_window_samples}]=${stage_text(t.delivery_to_admission)} admissionToControlQueue[${t.ack_window_samples}]=${stage_text(t.admission_to_control_queue)} assembledToControlQueue[${t.ack_window_samples}]=${stage_text(t.assembled_to_control_queue)} assembled=${t.assembled_frames_total} admitted=${t.admitted_frames_total} queuedAcks=${t.queued_ack_frames_total} undelivered=${t.undelivered_frames_total} pendingDeliveries=${t.pending_deliveries} unmatchedDelivery=${t.unmatched_deliveries} unmatchedAdmission=${t.unmatched_admissions}"
+}
+
+priv fn stage_text(summary: Option<StageSummary>) -> str {
+    let .Some(s) = summary else { return "unavailable" }
+    "p50=${two_decimals(s.p50_ms)} p95=${two_decimals(s.p95_ms)} max=${two_decimals(s.max_ms)}"
+}
+
+priv fn two_decimals(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+/// The newest samples, oldest overwritten first.
+struct SampleRing {
+    samples: Vec<u64> = []
+    next: u64 = 0
+}
+
+priv fn SampleRing.push(mut r: SampleRing, value: u64) {
+    if r.samples.len() < STAGE_SAMPLE_CAPACITY {
+        r.samples.push(value)
+    } else {
+        r.samples[r.next] = value
+        r.next = (r.next + 1) % STAGE_SAMPLE_CAPACITY
+    }
+}
+
+priv fn SampleRing.summarize(r: SampleRing) -> Option<StageSummary> {
+    if r.samples.is_empty() { return .None }
+    let sorted = r.samples.clone()
+    sorted.sort()
+    .Some(StageSummary {
+        p50_ms: percentile_ms(sorted, 50)
+        p95_ms: percentile_ms(sorted, 95)
+        max_ms: sorted[sorted.len() - 1].to_f64() / 1_000_000.0
+    })
+}
+
+/// Nearest rank.
+priv fn percentile_ms(sorted: [u64], percentile: u64) -> f64 {
+    let rank = std.num.max((sorted.len() * percentile + 99) / 100, 1)
+    sorted[std.num.min(rank, sorted.len()) - 1].to_f64() / 1_000_000.0
+}
+
+@derive(Copy)
+struct DeliveryStamp { frame_index: u32, at: u64 }
+
+pub struct FrameStageTimingsAccumulator {
+    delivered: Vec<DeliveryStamp> = []
+    delivery_to_admission: SampleRing = SampleRing {}
+    admission_to_control_queue: SampleRing = SampleRing {}
+    assembled_to_control_queue: SampleRing = SampleRing {}
+    assembled_frames_total: u64 = 0
+    admitted_frames_total: u64 = 0
+    queued_ack_frames_total: u64 = 0
+    undelivered_frames_total: u64 = 0
+    last_assembled_at: Option<u64> = .None
+    last_admitted_at: Option<u64> = .None
+    last_ack_queued_at: Option<u64> = .None
+    unmatched_deliveries: u64 = 0
+    unmatched_admissions: u64 = 0
+    epoch_started_at: Option<u64> = .None
+}
+
+priv fn FrameStageTimingsAccumulator.take_stamp(mut a: FrameStageTimingsAccumulator, frame_index: u32) -> Option<u64> {
+    for i in 0..a.delivered.len() {
+        if a.delivered[i].frame_index != frame_index { continue }
+        let at = a.delivered[i].at
+        let _ = a.delivered.try_remove(i)
+        return .Some(at)
+    }
+    .None
+}
+
+pub fn FrameStageTimingsAccumulator.record_assembly(mut a: FrameStageTimingsAccumulator, frame_index: u32, at: u64) {
+    if a.take_stamp(frame_index) is .Some(_) { a.unmatched_deliveries += 1 }
+    if a.delivered.len() >= DELIVERY_STAMP_CAPACITY {
+        let _ = a.delivered.try_remove(0)
+        a.unmatched_deliveries += 1
+    }
+    a.delivered.push(DeliveryStamp { frame_index, at })
+    a.assembled_frames_total += 1
+    a.last_assembled_at = .Some(at)
+}
+
+pub fn FrameStageTimingsAccumulator.retire_undelivered(mut a: FrameStageTimingsAccumulator, frame_index: u32) {
+    let _ = a.take_stamp(frame_index)
+    a.undelivered_frames_total += 1
+}
+
+/// Returns when the frame was assembled, if that is known.
+pub fn FrameStageTimingsAccumulator.record_admission(mut a: FrameStageTimingsAccumulator, frame_index: u32, at: u64) -> Option<u64> {
+    a.admitted_frames_total += 1
+    a.last_admitted_at = .Some(at)
+    let stamp = a.take_stamp(frame_index)
+    if stamp is .Some(assembled_at) {
+        a.delivery_to_admission.push(webrtc.since(at, assembled_at))
+    } else {
+        a.unmatched_admissions += 1
+    }
+    stamp
+}
+
+/// A frame admitted before the current epoch is counted but gives no sample.
+pub fn FrameStageTimingsAccumulator.record_ack_queued(mut a: FrameStageTimingsAccumulator, assembled_at: Option<u64>, admitted_at: u64, at: u64) {
+    a.queued_ack_frames_total += 1
+    a.last_ack_queued_at = .Some(at)
+    if a.epoch_started_at is .Some(epoch) {
+        if admitted_at < epoch { return }
+    }
+    a.admission_to_control_queue.push(webrtc.since(at, admitted_at))
+    if assembled_at is .Some(assembled) { a.assembled_to_control_queue.push(webrtc.since(at, assembled)) }
+}
+
+pub fn FrameStageTimingsAccumulator.reset_epoch(mut a: FrameStageTimingsAccumulator, at: u64) {
+    a.unmatched_deliveries += a.delivered.len()
+    a.delivered.clear()
+    a.epoch_started_at = .Some(at)
+}
+
+pub fn FrameStageTimingsAccumulator.snapshot(a: FrameStageTimingsAccumulator) -> FrameStageTimings {
+    FrameStageTimings {
+        delivery_to_admission: a.delivery_to_admission.summarize()
+        admission_to_control_queue: a.admission_to_control_queue.summarize()
+        assembled_to_control_queue: a.assembled_to_control_queue.summarize()
+        delivery_window_samples: a.delivery_to_admission.samples.len()
+        ack_window_samples: a.admission_to_control_queue.samples.len()
+        assembled_frames_total: a.assembled_frames_total
+        admitted_frames_total: a.admitted_frames_total
+        queued_ack_frames_total: a.queued_ack_frames_total
+        undelivered_frames_total: a.undelivered_frames_total
+        last_assembled_at: a.last_assembled_at
+        last_admitted_at: a.last_admitted_at
+        last_ack_queued_at: a.last_ack_queued_at
+        pending_deliveries: a.delivered.len()
+        unmatched_deliveries: a.unmatched_deliveries
+        unmatched_admissions: a.unmatched_admissions
+    }
+}

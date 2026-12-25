@@ -1,0 +1,432 @@
+/// Tests from `nvst_control.rs`, `nvst_budget.rs`, `nvst_bandwidth.rs`, `nvst_haptics.rs`,
+/// `nvst_server_control.rs` and `nvst_shutdown_reason.rs`.
+namespace transport
+
+test "nack v2 encodes the implicit base without a bitmap bit" {
+    let .Some(command) = nack_v2(0, [0x1234]) else { fail std.NotFound {} }
+    assert command.code() == NACK_V2_CODE
+    assert command.encoded == hex("17030d0002000134120000000000000000")
+}
+
+test "nack v2 uses all 64 bitmap bits before starting another record" {
+    let .Some(command) = nack_v2(7, [0x1234, 0x1235, 0x1274, 0x1275]) else { fail std.NotFound {} }
+    assert command.encoded == hex("170317000207023412010000000000008075120000000000000000")
+}
+
+test "nack v2 groups across sequence wrap without requesting the holes" {
+    let .Some(command) = nack_v2(0, [65534, 65535, 0, 62, 63]) else { fail std.NotFound {} }
+    assert command.encoded == hex("17031700020002feff03000000000000803f000000000000000000")
+}
+
+test "nack v2 bounds missing packets not sequence span or record count" {
+    assert nack_v2(0, []) is .None
+    assert nack_v2(0, Vec.filled<u16>(MAX_NACK_PACKET_COUNT + 1, 0)) is .None
+    let contiguous: Vec<u16> = []
+    let sparse: Vec<u16> = []
+    for i in 0..64 {
+        contiguous.push(i.to_u16())
+        sparse.push((i * 65).to_u16())
+    }
+    let .Some(dense) = nack_v2(0, contiguous) else { fail std.NotFound {} }
+    assert dense.encoded == hex("17030d000200010000ffffffffffffff7f")
+    let .Some(command) = nack_v2(0, sparse) else { fail std.NotFound {} }
+    assert command.payload().len() == 643
+    assert command.encoded.view_of()[..7].eq(b"\x17\x03\x83\x02\x02\x00\x40")
+    for i in 0..64 {
+        assert std.bytes.load_u16_le(command.payload(), 3 + 10 * i) == sparse[i]
+        assert std.bytes.load_u64_le(command.payload(), 5 + 10 * i) == 0
+    }
+}
+
+test "nack v2 round trip preserves only requested sequences" {
+    for base in [0u16, 1, 32767, 65534, 65535] {
+        for step in [0u16, 1, 2, 64, 65, 127, 4095, 65535] {
+            for count in 1..MAX_NACK_PACKET_COUNT + 1 {
+                let missing: Vec<u16> = []
+                for i in 0..count { missing.push(base.wrapping_add(i.to_u16().wrapping_mul(step))) }
+                let .Some(command) = nack_v2(3, missing) else { fail std.NotFound {} }
+                let payload = command.payload()
+                assert payload.len() == 3 + payload[2].to_u64() * 10
+                let decoded: Vec<u16> = []
+                for record in 0..payload[2].to_u64() {
+                    let first = std.bytes.load_u16_le(payload, 3 + 10 * record)
+                    let bitmap = std.bytes.load_u64_le(payload, 5 + 10 * record)
+                    decoded.push(first)
+                    for bit in 0..64 {
+                        if bitmap & (1u64 << bit) != 0 { decoded.push(first.wrapping_add(bit.to_u16() + 1)) }
+                    }
+                }
+                for sequence in missing { assert holds(decoded, sequence) }
+                for sequence in decoded { assert holds(missing, sequence) }
+            }
+        }
+    }
+}
+
+priv fn holds(list: [u16], wanted: u16) -> bool {
+    for x in list {
+        if x == wanted { return true }
+    }
+    false
+}
+
+test "frame pacing report matches the source test vector" {
+    let command = frame_pacing_report(PresentationReport {
+        stream_index: 7, frame_count: 3, first_frame: 41, processing_budget_us: 2_000, present_delay_us: 20_000, vsync_interval_us: 0,
+    })
+    assert command.code() == FRAME_PACING_CODE
+    assert command.payload().eq(hex("05000000070000000300000029000000d0070000204e000000000000"))
+}
+
+test "frame ack places only source pinned fields" {
+    let command = frame_ack(42, .Some(20_320.16), 15_168)
+    let payload = command.payload()
+    assert command.code() == FRAME_ACK_CODE && payload.len() == FRAME_ACK_PAYLOAD_LEN
+    assert payload[..4].eq(b"\x01\x00\x09\x00")
+    assert std.bytes.load_u32_le(payload, 4) == 42
+    assert std.bytes.load_u32_le(payload, 8) == 0
+    assert std.bytes.load_u64_le(payload, 12) == 20_320.16f64.to_bits()
+    for i in 0..8 { assert std.bytes.load_u32_le(payload, 20 + 4 * i) == MINUS_ONE_F32 }
+    for at in 52..72 { assert payload[at] == 0 }
+    assert std.bytes.load_u32_le(payload, 72) == 15_168
+    for at in 76..94 { assert payload[at] == 0 }
+    assert std.bytes.load_u32_le(payload, 94) == MINUS_ONE_F32
+    assert std.bytes.load_u32_le(payload, 98) == MINUS_ONE_F32
+}
+
+test "frame ack never writes a measured value into unpinned stage slots" {
+    let command = frame_ack(1, .None, 7)
+    assert std.bytes.load_u64_le(command.payload(), 12) == 0
+    assert std.bytes.load_u32_le(command.payload(), 56) == 0
+}
+
+test "qos report matches the source test layout" {
+    let command = QosReport { sequence: 6, sender_frame_number: 2, bytes_received: 244_808, client_time_90khz: 1_818_674 }.command()
+    assert command.code() == QOS_REPORT_CODE
+    assert command.payload().eq(hex("070000000000000006000000020000000000000000000000000000000000e803e803000032c01b00000000000000000000000000"))
+}
+
+test "qos report writes sender frame loss and client clock at their wire offsets" {
+    let command = QosReport { sender_frame_number: 0x1234_5678, loss_per_ten_thousand: 2_500, client_time_90khz: 0x8765_4321 }.command()
+    let payload = command.payload()
+    assert std.bytes.load_u32_le(payload, 12) == 0x1234_5678
+    assert std.bytes.load_u16_le(payload, 26) == 2_500
+    assert std.bytes.load_u16_le(payload, 34) == 0
+    assert std.bytes.load_u32_le(payload, 36) == 0x8765_4321
+    for at in 16..26 { assert payload[at] == 0 }
+    for at in 28..30 { assert payload[at] == 0 }
+    for at in 40..52 { assert payload[at] == 0 }
+}
+
+test "idr request matches the source layout" {
+    assert idr_request().encoded.view_of().eq(b"\x02\x03\x02\x00\x00\x00")
+}
+
+test "frame invalidation range matches the bifrost layout" {
+    assert frame_invalidation_range(0x0102_0304_0506_0708, 0x1122_3344, 7).encoded
+        == hex("01031800080706050403020144332211000000000700000000000000")
+    assert frame_invalidation_range(41, 43, 0).encoded
+        == hex("0103180029000000000000002b000000000000000000000000000000")
+}
+
+test "write admission keeps the teardown reservation free" {
+    assert admit_write(0, 1, .Normal) == .Admitted
+    assert admit_write(NORMAL_BUDGET - 1, 1, .Normal) == .Admitted
+    assert admit_write(NORMAL_BUDGET, 1, .Normal) == .OverBudget
+    assert admit_write(NORMAL_BUDGET, 1, .Teardown) == .Admitted
+    assert admit_write(NORMAL_BUDGET, TEARDOWN_RESERVE, .Teardown) == .Admitted
+    assert admit_write(NORMAL_BUDGET, TEARDOWN_RESERVE + 1, .Teardown) == .OverBudget
+    assert admit_write(TRANSPORT_AGGREGATE_CAPACITY - 1, 1, .Teardown) == .Admitted
+    assert admit_write(TRANSPORT_AGGREGATE_CAPACITY, 1, .Teardown) == .OverBudget
+    assert admit_write(0, TEXT_BATCH_GUARD, .Normal) == .OverBudget
+    assert admit_write(0, TEXT_BATCH_GUARD, .Teardown) == .Admitted
+    assert admit_write(0, 0, .Normal) == .EmptyWrite
+    assert admit_write(0, 0, .Teardown) == .EmptyWrite
+    assert admit_write(0xffff_ffff_ffff_ffff, 1, .Teardown) == .OverBudget
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn observe_packet(mut e: BandwidthEstimator, frame_number: u32, sequence: u32, timestamp: u32, bytes: u64, started: bool, ended: bool, received_at: u64) {
+    e.observe(PacketBandwidthSample { frame_number, sequence, timestamp, bytes, started, ended, received_at })
+}
+
+priv fn hundred_trains() -> BandwidthEstimator {
+    let e = BandwidthEstimator {}
+    for i in 0..101 {
+        let frame = i.to_u32()
+        for part in 0..3 {
+            observe_packet(mut e, frame, frame * 3 + part.to_u32(), 90_000 + frame * 1_800, 200, part == 0, part == 2, i * 20 * MS + part * 500_000)
+        }
+    }
+    e
+}
+
+test "packet train reports measured capacity after one hundred frames" {
+    let report = hundred_trains().report(2_001 * MS)
+    assert report.minimum_server_time == 270_090
+    assert report.estimate_kbps == 4_800
+    assert report.utilization_percent == 5
+    assert report.queue_delay_us == 1_000
+    assert report.jitter_us > 0
+    assert report.lossy_frames == 0
+    assert report.minimum_server_time != report.median_server_time
+}
+
+test "unresolvable single packet frames do not lower the estimate" {
+    let e = hundred_trains()
+    let measured = e.average_receive_kbps
+    for i in 101..201 { observe_packet(mut e, i.to_u32(), 202 + i.to_u32(), 90_000 + i.to_u32() * 1_800, 200, true, true, i * 20 * MS) }
+    assert e.average_receive_kbps == measured
+    assert e.frames_observed == 200
+}
+
+test "incomplete and reordered frames do not inflate the estimate" {
+    let e = BandwidthEstimator {}
+    observe_packet(mut e, 1, 100, 90_000, 1_200, true, false, 0)
+    observe_packet(mut e, 1, 102, 90_000, 1_200, false, true, 1 * MS)
+    observe_packet(mut e, 3, 103, 93_600, 1_200, true, true, 40 * MS)
+    observe_packet(mut e, 2, 101, 91_800, 1_200, true, true, 41 * MS)
+    assert e.report(50 * MS).lossy_frames == 2
+    assert e.frames_observed == 0
+    assert e.average_receive_kbps is .None
+}
+
+test "sender timestamp wrap preserves estimated server clock" {
+    let e = BandwidthEstimator {}
+    observe_packet(mut e, 1, 10, 0xffff_ffff - 899, 300, true, true, 0)
+    observe_packet(mut e, 2, 11, 901, 300, true, true, 20 * MS)
+    let clock = e.report(20 * MS).minimum_server_time
+    assert clock >= 899 && clock <= 901
+    assert e.frames_observed == 1
+}
+
+test "parity between video shards does not invalidate a frame" {
+    let e = BandwidthEstimator {}
+    observe_packet(mut e, 1, 10, 90_000, 400, true, false, 0)
+    e.observe_parity(1, 11)
+    observe_packet(mut e, 1, 12, 90_000, 400, false, true, 1 * MS)
+    observe_packet(mut e, 2, 13, 91_800, 400, true, true, 20 * MS)
+    assert e.frames_observed == 1
+    assert e.lossy_frames == 0
+    assert e.average_receive_kbps == .Some(6_400.0)
+}
+
+priv fn haptic(kind: u16, declared_length: u16, records: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(HAPTIC_COMMAND_CODE)
+    out.push_u16_le((4 + 2 * records.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_u16_le(declared_length)
+    for value in records { out.push_u16_le(value) }
+    out
+}
+
+test "reference pulse vector is little endian and framed" {
+    let haptics = NvstHaptics {}
+    haptics.receive(b"\x0b\x01\x0c\x00\x02\x00\x08\x00\x02\x00\xff\xff\x00\x00\xfa\x00")
+    assert haptics.take().commands[2] == .Some(NvstControllerRumble {
+        controller_id: 2, low_frequency: 65535, high_frequency: 0, duration_ms: 250, source_incarnation: .None,
+    })
+}
+
+test "state and pulse preserve slots motors and effective duration" {
+    let haptics = NvstHaptics {}
+    let bytes = haptic(1, 12, [0, 0x1234, 0xabcd, 3, 0xffff, 0])
+    bytes.push_bytes(haptic(2, 16, [1, 9, 8, 321, 2, 7, 6, 0]))
+    haptics.receive(bytes)
+    let taken = haptics.take()
+    assert taken.coalesced == 0
+    assert taken.commands[0] == .Some(NvstControllerRumble {
+        controller_id: 0, low_frequency: 0x1234, high_frequency: 0xabcd, duration_ms: 1000, source_incarnation: .None,
+    })
+    assert taken.commands[1] is .Some(one) && one.duration_ms == 321
+    assert taken.commands[2] is .Some(two) && two.duration_ms == 1000
+    assert taken.commands[3] is .Some(three) && three.low_frequency == 65535
+    assert haptics.take() == PendingRumble {}
+}
+
+test "malformed frames and unknown kinds or slots do not create rumble" {
+    let haptics = NvstHaptics {}
+    let valid = haptic(2, 8, [0, 1, 2, 3])
+    for length in 0..valid.len() { haptics.receive(valid.view_of()[..length]) }
+    haptics.receive(haptic(3, 8, [0, 1, 2, 3]))
+    haptics.receive(haptic(1, 6, [256, 1, 2]))
+    haptics.receive(haptic(1, 5, [0, 1, 2]))
+    assert haptics.take() == PendingRumble {}
+}
+
+test "blob lengths limit records and complete short blob records survive" {
+    let haptics = NvstHaptics {}
+    haptics.receive(haptic(1, 6, [0, 1, 2, 1, 3, 4]))
+    let first = haptics.take()
+    assert first.commands[0] is .Some(_)
+    assert first.commands[1] is .None
+    haptics.receive(haptic(1, 12, [2, 5, 6, 3]))
+    let second = haptics.take()
+    assert second.commands[2] is .Some(_)
+    assert second.commands[3] is .None
+}
+
+test "backlog is four latest states including stop" {
+    let haptics = NvstHaptics {}
+    for _ in 0..1000 { haptics.receive(haptic(1, 6, [0, 65535, 65535])) }
+    haptics.receive(haptic(1, 6, [0, 0, 0]))
+    let taken = haptics.take()
+    assert taken.coalesced == 1000
+    assert taken.commands[0] is .Some(stop) && stop.low_frequency == 0 && stop.high_frequency == 0
+    assert taken.commands[1] is .None && taken.commands[2] is .None && taken.commands[3] is .None
+}
+
+priv fn server_command(code: u16, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(code)
+    out.push_u16_le(payload.len().to_u16())
+    out.push_bytes(payload)
+    out
+}
+
+priv fn messages(bytes: [u8]) -> Vec<ServerControlMessage> {
+    let out: Vec<ServerControlMessage> = []
+    let walk = ServerControlMessages {}
+    while walk.next(bytes) is .Some(message) { out.push(message) }
+    out
+}
+
+test "server control envelopes are walked without searching payload bytes" {
+    let found = messages(b"\x99\x01\x04\x00\x09\x01\x00\x00\x05\x01\x04\x00\x00\x00\x00\x00")
+    assert found.len() == 2
+    assert found[0] == .Unknown(0x199)
+    assert found[1] == .Timer(NvstSessionTimer { timer_type: 5, seconds_left: 0, active: false })
+}
+
+test "server control envelopes reject truncation without partial payloads" {
+    assert messages(b"\x04\x01") == [ServerControlMessage.Malformed(.Truncated)]
+    assert messages(b"\x04\x01\x04\x00\x3c") == [ServerControlMessage.Malformed(.Truncated)]
+}
+
+test "server control work and bytes are bounded" {
+    assert messages(server_command(0x199, Vec.filled<u8>(65_535, 0))) == [ServerControlMessage.Unknown(0x199)]
+    assert messages(Vec.filled<u8>(MAX_SERVER_CONTROL_BYTES + 1, 0)) == [ServerControlMessage.Malformed(.Oversized)]
+    let bytes: Vec<u8> = []
+    for _ in 0..MAX_SERVER_CONTROL_COMMANDS + 1 { bytes.push_bytes(b"\x00\x01\x00\x00") }
+    let found = messages(bytes)
+    assert found.len() == MAX_SERVER_CONTROL_COMMANDS + 1
+    assert found[MAX_SERVER_CONTROL_COMMANDS] == .Malformed(.TooManyCommands)
+    for i in 0..MAX_SERVER_CONTROL_COMMANDS { assert !(found[i] is .Malformed(_)) }
+}
+
+test "idle timers preserve little endian seconds and timer type" {
+    assert messages(server_command(0x104, b"\x3c\x00\x00\x00")) == [ServerControlMessage.Timer(NvstSessionTimer { timer_type: 4, seconds_left: 60, active: true })]
+    assert messages(server_command(0x105, b"\x3c\x00\x00\x00")) == [ServerControlMessage.Timer(NvstSessionTimer { timer_type: 5, seconds_left: 60, active: false })]
+    for length in 0..4 { assert messages(server_command(0x104, Vec.filled<u8>(length, 0))) == [ServerControlMessage.Malformed(.Truncated)] }
+}
+
+test "termination preserves network order result" {
+    let found = messages(server_command(0x109, b"\x80\x03\x00\x23\x00\x00\x01\x04"))
+    assert found[0] is .Termination(t) && t.wire_code == 0x8003_0023 && t.shutdown_reason == .Some(0x104)
+    assert messages(server_command(0x109, b"\x00\x00\x00")) == [ServerControlMessage.Malformed(.Truncated)]
+}
+
+test "shutdown records use the first session termination reason" {
+    let cases: [(str, u16); 5] = [
+        ("0000020500000104", 0x205), ("0001000000000205", 0x205), ("00010002AABB00000104", 0x104),
+        ("0000FFFF00000104", 0xffff), ("000001040002FFFF00000205", 0x104),
+    ]
+    for case in cases { assert NvstServerTermination.from_wire(EXTENDED_TEARDOWN, hex(case.0)).shutdown_reason == .Some(case.1) }
+}
+
+test "malformed or unknown shutdown records fall back to unknown reason" {
+    let cases: [str; 7] = ["", "00", "000001", "0002", "0002FFFF00000104", "00010002AABB", "000100FF00000104"]
+    for records in cases {
+        assert NvstServerTermination.from_wire(EXTENDED_TEARDOWN, hex(records)) == NvstServerTermination {
+            wire_code: EXTENDED_TEARDOWN, shutdown_reason: .None, reason: 0x35, session_alive: false, extended_code: 0xc0f5_2003,
+        }
+    }
+}
+
+test "shutdown reasons select notification liveness and extended result" {
+    let cases: [(u16, u32, bool, u32); 17] = [
+        (0x0000, 0x40, false, 0x8011_0000), (0x0001, 0x4a, true, 0x8011_0001), (0x0100, 0x34, false, 0x8003_0000),
+        (0x0102, 0x4b, true, 0x8003_0004), (0x0104, 0x38, false, 0x8003_0007), (0x010a, 0x45, true, 0x8003_001e),
+        (0x0201, 0x36, false, 0x8003_0009), (0x0205, 0x39, false, 0x8003_000c), (0x0206, 0x3b, true, 0x8003_000e),
+        (0x810f, 0x44, false, 0x8003_001a), (0x8006, 0x35, false, 0x8004_0010), (0x8605, 0x35, false, 0x800e_8605),
+        (0x0300, 0x48, false, 0x00f1_3001), (0x0209, 0x49, false, 0x00f1_3002), (0x010e, 0x35, false, 0x00f1_3003),
+        (0x010f, 0x4c, false, 0x00f1_3004), (0xfffe, 0x35, false, 0x8003_0000),
+    ]
+    for case in cases {
+        let records: Vec<u8> = [0, 0]
+        records.push_u16_be(case.0)
+        let termination = NvstServerTermination.from_wire(EXTENDED_TEARDOWN, records)
+        assert termination == NvstServerTermination {
+            wire_code: EXTENDED_TEARDOWN, shutdown_reason: .Some(case.0), reason: case.1, session_alive: case.2, extended_code: case.3,
+        }
+        let expected = match case.0 { 0x0100 => "normal", 0x0104 => "idle", 0x0205 => "time-limit", _ => "error" }
+        assert termination.disposition() == expected
+        assert !termination.resumable()
+    }
+}
+
+test "direct server results pass through alive with their notification" {
+    let cases: [(u32, u32); 11] = [
+        (0, 0x35), (0x8003_0000, 0x34), (0x8003_0007, 0x35), (0x8011_0000, 0x34), (0x8011_0001, 0x34), (0x8011_0002, 0x35),
+        (0x8003_0006, 0x3d), (0x8003_001a, 0x44), (0x8003_0024, 0x35), (0x8004_0010, 0x35), (0xffff_ffff, 0x35),
+    ]
+    for case in cases {
+        assert NvstServerTermination.from_wire(case.0, b"\x00\x00\x01\x04") == NvstServerTermination {
+            wire_code: case.0, shutdown_reason: .None, reason: case.1, session_alive: true, extended_code: case.0,
+        }
+    }
+}
+
+test "server feedback mode requires exact payload and normalizes invalid modes" {
+    for raw in [0u32, 1, 2, 0xffff_ffff] {
+        let payload: Vec<u8> = []
+        payload.push_u32_le(2)
+        payload.push_u32_le(raw)
+        let mode: FramePacingFeedbackMode = if raw == 1 { .Interval } else { .Never }
+        assert messages(server_command(0x112, payload)) == [ServerControlMessage.FramePacingMode { stream_index: 2, mode }]
+    }
+    for length in [0u64, 4, 7, 9, 12] {
+        assert messages(server_command(0x112, Vec.filled<u8>(length, 0))) == [ServerControlMessage.Malformed(.InvalidLength)]
+    }
+}
+
+test "control keepalive failures are counted and reset on admission" {
+    let health = ControlKeepaliveHealth {}
+    health.record(false)
+    health.record(false)
+    assert health == ControlKeepaliveHealth { failures: 2, consecutive_failures: 2, recoveries: 0 }
+    health.record(true)
+    health.record(true)
+    assert health == ControlKeepaliveHealth { failures: 2, consecutive_failures: 0, recoveries: 1 }
+    let full = ControlKeepaliveHealth { failures: std.u64.MAX, consecutive_failures: std.u32.MAX, recoveries: std.u64.MAX }
+    full.record(false)
+    full.record(true)
+    assert full == ControlKeepaliveHealth { failures: std.u64.MAX, consecutive_failures: 0, recoveries: std.u64.MAX }
+}
+
+test "geronimo resumability matches reason and extended code predicate" {
+    for low in 0..0x18 {
+        let code: u32 = 0x8004_0000 + low.to_u32()
+        let refused = low == 3 || (low >= 0xb && low <= 0xf) || (low >= 0x11 && low <= 0x16)
+        assert session_resumable(.Some(0x37), .Some(code)) == .Some(!refused)
+        assert session_resumable(.Some(0x3b), .Some(code)) == .Some(low == 4 || low == 7 || low == 0x10)
+    }
+    assert session_resumable(.Some(0x38), .Some(0x8003_0007)) == .Some(false)
+    assert session_resumable(.None, .Some(0x8004_0010)) is .None
+    assert session_resumable(.Some(0x37), .None) is .None
+    assert session_resumable(.Some(0x3b), .None) is .None
+}
+
+test "recovered tables keep their published sizes" {
+    let results: u64 = 0
+    let notifications: u64 = 0
+    for reason in 0..65_536 {
+        if shutdown_reason_result(reason.to_u16()) != 0x8003_0000 { results += 1 }
+        let (notification, _, _) = shutdown_reason_outcome(reason.to_u16())
+        if notification != 0x35 { notifications += 1 }
+    }
+    assert results == 195
+    assert notifications == 24
+}

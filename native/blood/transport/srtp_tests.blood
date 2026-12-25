@@ -11,7 +11,7 @@ priv fn hex(text: str) -> Vec<u8> {
         let byte: u8 = 0
         for at in 0..2 {
             let c = text.byte(2 * i + at)
-            byte = (byte << 4) | (if c <= '9' { c - '0' } else { c - 'A' + 10 })
+            byte = (byte << 4) | (if c <= '9' { c - '0' } else { (c & 0xdf) - 'A' + 10 })
         }
         out.push(byte)
     }
