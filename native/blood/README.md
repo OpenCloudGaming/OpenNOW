@@ -44,7 +44,9 @@ Always build what ships with `BLOOD_CPU=generic`: Blood's default needs AVX2, an
 | `awdl_helper` | `opennow-awdl-helper` |
 
 `parity/core.py RUST BLOOD` compares two whole `opennow-core` programs through the JSON protocol, with no
-network. Build both with the same version. Each package compares its own code in its `parity` folder.
+network. Build both with the same version. `parity/benchmark.py` compares startup, memory and size, and
+`parity/compile_times.py` times the compilers; each starts with how to run it. Each package
+compares its own code in its `parity` folder.
 
 A package's namespace is its folder name. Its `package.blood` belongs to that package's owner: add
 the `deps`, `ffi`, `entry` and `batches` it needs there. The three core packages may depend on each
