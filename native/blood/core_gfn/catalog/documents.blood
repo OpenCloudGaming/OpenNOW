@@ -74,6 +74,21 @@ pub fn panel_variables(vpc: str, panel: str) -> core_app.json.Value {
         .into_value()
 }
 
+pub fn store_games_variables(vpc: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("locale", core_app.json.string("en_US")).with("vpcId", core_app.json.string(vpc)).into_value()
+}
+
+/// The query of a definitions section: `stores`, `genres` or `subscriptions`.
+pub fn definitions_query(section: str) -> str {
+    let fields = match section { "stores" => STORE_FIELDS, "genres" => GENRE_FIELDS, _ => SUBSCRIPTION_FIELDS }
+    "query OpenNowDefinitions($$locale:String!) { $fields }"
+}
+
+/// The body that asks for the languages games support. It has no variables.
+pub fn languages_body() -> core_app.json.Value {
+    core_app.json.Object.new().with("query", core_app.json.string(LANGUAGES_QUERY)).into_value()
+}
+
 pub fn locale_variables() -> core_app.json.Value {
     core_app.json.Object.new().with("locale", core_app.json.string("en_US")).into_value()
 }

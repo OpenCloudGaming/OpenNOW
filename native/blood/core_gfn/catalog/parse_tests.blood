@@ -96,9 +96,11 @@ test "nvidia artwork replaces old resize options and keeps query parameters" {
 }
 
 test "dot segments never remove a drive letter from an artwork URL" {
-    for source in ["https://img.nvidiagrid.net/a|/../b", "https://img.nvidiagrid.net/x/a|/../../b", "https://img.nvidiagrid.net/a\t|/%2E./b"] {
+    for source in ["https://img.nvidiagrid.net/a|/../b", "https://img.nvidiagrid.net/x/a|/../../b", " https://img.nvidiagrid.net\\a|\\..\\b", "https://img.nvidiagrid.net/a\t|/%2E./b"] {
         assert sized_artwork_url(source, 9).ends_with("/a|/b;f=jpg;w=9")
     }
     assert sized_artwork_url("https://img.nvidiagrid.net/c:/x/../y", 9) == "https://img.nvidiagrid.net/c:/y;f=jpg;w=9"
+    assert sized_artwork_url("foo://img.nvidiagrid.net/a|\\x/../b", 9) == "foo://img.nvidiagrid.net/a|\\x/b;f=jpg;w=9"
+    assert sized_artwork_url("https://img.nvidiagrid.net/.é/a", 9) == "https://img.nvidiagrid.net/.%C3%A9/a;f=jpg;w=9"
     assert sized_artwork_url("https://img.nvidiagrid.net/ab/../b", 9) == "https://img.nvidiagrid.net/b;f=jpg;w=9"
 }

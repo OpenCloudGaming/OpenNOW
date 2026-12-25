@@ -174,7 +174,30 @@ class Generator:
             errors=lambda: self.many(lambda: self.pick(message=message), 6), error=lambda: self.one("invalid_grant", "invalid_token", "token_revoked", "other"), data=lambda: {"a": 1.50})
         return {"status": status, "statusText": f"{status} {reason}", "body": body, "token": self.one(None, "", "secret-token"), "budget": self.one(40, 4096, 4194304)}
 
+    def request(self):
+        """One service call and what the fake server answers, for the catalog body it sends."""
+        id = lambda: self.one("parent-app", "app-1", "caf\u00e9 \"q\"", "a/b?c=d", "\U0001f3ae")
+        vpc = self.one("NP-AMS-06", "fixture-vpc", "\u00e9\"vpc")
+        library = {"status": "MANUAL", "selected": True}
+        app = id()
+        game = {"data": {"apps": {"items": [{"id": app, "title": "Fixture", "variants": [{"id": "123", "appStore": "STEAM", "gfn": {"library": library}}]}]}}}
+        page = {"limit": self.one(1, 24, 100, 0, 5000), "searchQuery": self.one("", "  ", " doom \u00e9\"", "\u00a0witcher 3")}
+        section, field = self.one(("stores", "appStoreDefinitions"), ("genres", "genreDefinitions"), ("subscriptions", "subscriptionDefinitions"))
+        mutation, root = self.one(("favorites.add", "addFavoriteApp"), ("favorites.remove", "removeFavoriteApp"), ("ownership.add", "addOwnedVariant"),
+                                  ("ownership.remove", "removeOwnedVariant"), ("ownership.select", "selectOwnedVariant"))
+        lists = {name: [] for name in ("appStoreDefinitions", "genreDefinitions", "subscriptionDefinitions")}
+        call, params, marker = self.one(
+            ("game", {"appId": app}, "OpenNowGame"), ("game", {"variantId": self.one("123", "+5", "2147483647", "00012")}, "OpenNowGame"),
+            ("library", {k: v for k, v in page.items() if k == "limit"}, "GetLibraryApps"), ("store", page, "sortString"),
+            ("presentation", {"section": "panels"}, "GetStorePanels"), ("favorites", {}, "GetGameSection"),
+            ("definitions", {}, field), ("languages", {}, "overallGfnSupportedLanguages"), ("store_launch", {}, "OpenNowStoreClientApps"),
+            (f"catalog.{mutation}", {"appId": app, "variantId": "123", "confirmedExistingLicense": True}, root))
+        routes = [["GET /vpc", 200, {"requestStatus": {"serverId": vpc}}], ["OpenNowGame", 200, game], ["OpenNowDefinitions", 200, {"data": lists}]]
+        return {"call": call, "params": params, "marker": marker, "routes": routes, "vpc": vpc, "section": section}
+
     def cases(self, count):
+        for _ in range(min(count, 400)):
+            yield "request", self.request()
         for _ in range(count):
             yield "game", self.app()
             yield "games", {"items": self.odd() if self.chance(0.03) else [self.app() for _ in range(self.random.randint(0, 2 if self.chance(0.7) else 8))]}
@@ -196,6 +219,7 @@ class Generator:
             yield "title", self.text()
             yield "dlss", self.dlss()
             yield "payload", self.answer()
+            yield "panels_url", {"sha": self.text(), "id": self.text(), "variables": {"vpcId": self.text(), "panelNames": [self.text()]}, "type": self.one("panels/MainV2", self.text()), "query": self.text()}
 
 
 def rust(work, cases, output):

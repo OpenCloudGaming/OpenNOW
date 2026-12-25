@@ -106,45 +106,90 @@ fn run(operation: &str, input: &Value) -> String {
             url.query_pairs_mut().append_pair("query", text(input, "query"));
             format!("{first} {url}")
         }
-        "service" => service(input),
+        "service" => service(input).to_string(),
+        "request" => request_body(input),
         _ => panic!("unknown operation {operation}"),
     }
 }
 
-/// Runs service calls against a fake server and prints what was sent and what came back, without
-/// the ports, times and hashes that change from run to run.
-fn service(input: &Value) -> String {
-    let responses = input["responses"].as_array().unwrap();
-    let responses = responses.iter().map(|pair| (pair[0].as_u64().unwrap() as u16, pair[1].clone())).collect::<Vec<_>>();
-    let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let seen = sent.clone();
-    let (url, worker) = tests::mock_requests(responses, move |_, request| {
-        let (head, body) = request.split_once("\r\n\r\n").unwrap();
-        let mut headers = head.split("\r\n").map(str::to_owned).collect::<Vec<_>>();
-        let line = headers.remove(0);
-        headers.retain(|header| !header.to_ascii_lowercase().starts_with("host:"));
-        headers.iter_mut().for_each(|header| {
-            let (name, value) = header.split_once(':').unwrap();
-            *header = format!("{}:{}", name.to_ascii_lowercase(), value.trim());
-        });
-        headers.sort();
-        seen.lock().unwrap().push(json!([line, headers, body]));
+/// Runs service calls against a fake server and returns what was sent and what came back, without
+/// the ports, times and hashes that change from run to run. The answer to a request is the first
+/// unused route `[text in the request, status, body]`, then the last used one, then `{}`.
+fn service(input: &Value) -> Value {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let routes = input["routes"].as_array().cloned().unwrap_or_default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let worker = std::thread::spawn(move || {
+        let mut used = vec![false; routes.len()];
+        let mut sent = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 65536];
+            let (head, body) = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "request ended early");
+                bytes.extend_from_slice(&chunk[..count]);
+                let request = String::from_utf8_lossy(&bytes);
+                let Some((head, body)) = request.split_once("\r\n\r\n") else { continue };
+                let length = head
+                    .split("\r\n")
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break (head.to_owned(), body.to_owned());
+                }
+            };
+            let request = format!("{head}\r\n\r\n{body}");
+            let matching = (0..routes.len()).filter(|at| request.contains(routes[*at][0].as_str().unwrap())).collect::<Vec<_>>();
+            let chosen = matching.iter().copied().find(|at| !used[*at]).or(matching.last().copied());
+            let (status, answer) = chosen.map_or((200, "{}".to_owned()), |at| {
+                used[at] = true;
+                (routes[at][1].as_u64().unwrap(), routes[at][2].to_string())
+            });
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+            let mut headers = head.split("\r\n").map(str::to_owned).collect::<Vec<_>>();
+            let line = headers.remove(0);
+            headers.retain(|header| !header.to_ascii_lowercase().starts_with("host:"));
+            headers.iter_mut().for_each(|header| {
+                let (name, value) = header.split_once(':').unwrap();
+                *header = format!("{}:{}", name.to_ascii_lowercase(), value.trim());
+            });
+            headers.sort();
+            sent.push(json!([line, headers, body]));
+        }
+        sent
     });
     let (mut service, path) = tests::test_service(&url);
     service.endpoints.graphql = format!("{url}/graphql");
     service.endpoints.public_graphql = format!("{url}/public");
-    service.endpoints.account_linking = format!("{url}/graphql");
+    service.endpoints.account_linking = format!("{url}/linking");
     service.endpoints.subscription = format!("{url}/subscription");
     service.endpoints.server_info = Some(format!("{url}/vpc"));
+    let session = tests::auth_fixture("fixture-account");
+    let scope = scoped_result(json!({}), &session, 0)["scope"].clone();
     {
         let mut state = service.state.lock().unwrap();
-        state.session = Some(tests::auth_fixture("fixture-account"));
+        state.session = Some(session);
         state.restore_attempted = true;
     }
     let settings = json!({});
     let mut results = Vec::new();
     for call in input["calls"].as_array().unwrap() {
-        let params = &call["params"];
+        let mut params = call["params"].clone();
+        if params.is_object() && params.get("scope").is_none() {
+            params["scope"] = scope.clone();
+        }
+        let params = &params;
         let result = match text(call, "call") {
             "languages" => service.catalog_languages(params, &settings),
             "definitions" => service.catalog_definitions(params, &settings),
@@ -166,9 +211,24 @@ fn service(input: &Value) -> String {
             Err(error) => json!([error.code, error.message]),
         });
     }
-    worker.join().unwrap();
+    done.store(true, Ordering::Release);
+    let sent = worker.join().unwrap();
     let _ = std::fs::remove_dir_all(path);
-    json!({"sent":*sent.lock().unwrap(),"results":results}).to_string().replace(&url, "URL")
+    serde_json::from_str(&json!({"sent":sent,"results":results}).to_string().replace(&url, "URL")).unwrap()
+}
+
+/// The first catalog body one service call sends that holds `input["marker"]`.
+fn request_body(input: &Value) -> String {
+    let all = service(&json!({"routes":input["routes"],"calls":[input]}));
+    let marker = text(input, "marker");
+    all["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request[2].as_str())
+        .find(|body| body.contains(marker))
+        .unwrap_or_else(|| panic!("{marker} was not sent: {all}"))
+        .to_owned()
 }
 
 fn steady(value: &mut Value) {

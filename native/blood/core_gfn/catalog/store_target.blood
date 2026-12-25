@@ -3,6 +3,33 @@ namespace core_gfn.gfn.store_launch
 
 const STEAM: str = "STEAM"
 
+/// The store clients the server can launch.
+pub const STORE_GAME_QUERY: str = r#"query OpenNowStoreClientApps($vpcId: String!, $locale: String!) {
+  apps(vpcId: $vpcId, language: $locale, filters: {
+    type: {
+      in: ["PLATFORM_CLIENT"]
+    }
+  }) {
+    items {
+      id
+      title
+      images {
+        HERO_IMAGE
+      }
+      variants {
+        appStore
+        id
+        gfn {
+          status
+        }
+      }
+      gfn {
+        playType
+      }
+    }
+  }
+}"#
+
 pub fn store_launch_intent(params: core_app.json.Value) -> bool fails { core_gfn.gfn.ServiceError } {
     let .Some(intent) = params.get("storeLaunch") else { return false }
     match intent.as_bool() {

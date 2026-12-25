@@ -99,6 +99,8 @@ priv fn result(operation: str, input: core_app.json.Value, mut out: std.bytes.By
         "title" => title(input.str_or(""))
         "dlss" => dlss(input)
         "payload" => payload(input)
+        "panels_url" => panels_url(input)
+        "request" => try { request(input)?.to_text() } catch { e => failure(e) }
         _ => "unknown operation"
     })
 }
@@ -176,4 +178,49 @@ priv fn payload(input: core_app.json.Value) -> str {
         return failure(core_gfn.gfn.catalog.payload_error(status, input.index("statusText").str_or(""), body, token))
     }
     try { core_gfn.gfn.catalog.payload_from_body(body, input.index("budget").as_u64() ?? 0)?.to_text() } catch { e => failure(e) }
+}
+
+priv fn panels_url(input: core_app.json.Value) -> str {
+    let url = core_gfn.gfn.panels_url(
+        "https://games.geforce.com/graphql"
+        input.index("variables").to_value()
+        input.index("type").str_or("")
+        input.index("sha").str_or("")
+        input.index("id").str_or("")
+    )
+    "$url ${core_gfn.gfn.panels_fallback_url(url, input.index("query").str_or(""))}"
+}
+
+/// The body the builders give for one service call.
+priv fn request(input: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let vpc = input.index("vpc").str_or("")
+    let params = input.index("params").to_value()
+    let app_id = params.index("appId").str_or("")
+    let variant_id = params.index("variantId").str_or("")
+    let call = input.index("call").str_or("")
+    match call {
+        "game" => {
+            let lookup: core_gfn.gfn.catalog.GameLookup = if variant_id.is_empty() { .App(app_id) } else { .Variant(std.text.parse_i64(variant_id) ?? 0) }
+            core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.exact_game_query(lookup), core_gfn.gfn.catalog.exact_game_variables(vpc, lookup))
+        }
+        "library" => {
+            let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+            core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.LIBRARY_QUERY, core_gfn.gfn.catalog.library_variables(vpc, page.limit, page.cursor))
+        }
+        "store" => {
+            let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+            let query = if page.search.is_empty() { core_gfn.gfn.catalog.STORE_BROWSE_QUERY } else { core_gfn.gfn.catalog.STORE_SEARCH_QUERY }
+            let filters = core_app.json.Object.new().into_value()
+            core_gfn.gfn.catalog.graphql_body(query, core_gfn.gfn.catalog.store_variables(vpc, page.limit, page, core_gfn.gfn.catalog.STORE_ORDER, filters))
+        }
+        "presentation" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.STORE_PANELS_QUERY, core_gfn.gfn.catalog.panel_variables(vpc, "MAIN"))
+        "favorites" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog_actions.favorites_query(), core_gfn.gfn.catalog.panel_variables(vpc, "FAVORITES"))
+        "definitions" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.definitions_query(input.index("section").str_or("")), core_gfn.gfn.catalog.locale_variables())
+        "languages" => core_gfn.gfn.catalog.languages_body()
+        "store_launch" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.store_launch.STORE_GAME_QUERY, core_gfn.gfn.catalog.store_games_variables(vpc))
+        _ => {
+            let mutation = core_gfn.gfn.catalog_actions.Mutation.parse(call)?
+            core_gfn.gfn.catalog.graphql_body(mutation.query(), mutation.variables(app_id, variant_id))
+        }
+    }
 }

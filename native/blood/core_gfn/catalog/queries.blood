@@ -188,3 +188,9 @@ const LIBRARY_QUERY: str = r#"query GetLibraryApps(
 const STORE_MARQUEE_SHA: str = "dd4bddfdef4707dfe340cc2040d6bb9c4c45f706976fca15b2ef33221c385d7f"
 const STORE_PANELS_SHA: str = "46ec15f267a056e7d5e46e629efa929529e5e7542a4850faece90b9f8fa5f810"
 const STORE_DEFINITIONS_SHA: str = "ef725de5e93b093de1ac7418fed0ffb4f6ae2b9c14f743ab274a791521488eb9"
+
+pub const LANGUAGES_QUERY: str = "{ overallGfnSupportedLanguages { language } }"
+
+const STORE_FIELDS: str = r#"appStoreDefinitions(language:$locale) { store label sortOrder smallImageUrl features { __typename ... on AccountLinkingSso { supported displayProposition } ... on AccountGamesSyncing { supported displayProposition } ... on AccountSubscriptions { displayProposition } } accountLinkingMetadata { supportedVariantIds isSupported isRequired label } }"#
+const GENRE_FIELDS: str = r#"genreDefinitions(language:$locale) { genre label }"#
+const SUBSCRIPTION_FIELDS: str = r#"subscriptionDefinitions(language:$locale) { subscription label logoURL buySubscriptionURL primaryStore additionalStores { store thirdPartyLinkingRedirectKeyword thirdPartyLinkingShortURL } }"#
