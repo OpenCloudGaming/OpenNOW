@@ -8,10 +8,14 @@ pub fn GfnService.catalog_document(s: GfnService, client: base.http.Client, toke
 }
 
 priv fn post_graphql(s: GfnService, client: base.http.Client, token: str, query: str, move variables: core_app.json.Value, context: str) -> base.http.Response needs { ServiceWork } fails { ServiceError } {
+    s.requests.send(client, graphql_request(s, token, query, move variables)?, context)?
+}
+
+priv fn graphql_request(s: GfnService, token: str, query: str, move variables: core_app.json.Value) -> base.http.Request fails { ServiceError } {
     let request = base.http.Request.post(s.endpoints.graphql)
     for (name, value) in graphql_headers(token)? { request.header(name, value) }
     request.json(core_gfn.gfn.catalog.graphql_body(query, move variables).to_text())
-    s.requests.send(client, request, context)?
+    request
 }
 
 /// Rust's `load_with_policy` on the shared Store cache.
@@ -31,4 +35,47 @@ priv fn load_cached(
 
 priv fn proxy_scope(settings: core_app.json.Value) -> Option<str> needs { base.crypto.Native } fails { ServiceError } {
     match proxy_config(settings)? { .Some(config) => .Some(config.cache_scope.clone()), .None => .None }
+}
+
+/// Rust's `load_or_fetch` on the shared Store cache: a page lives 15 minutes and is never served stale.
+priv fn load_page(
+    s: GfnService
+    scope_value: core_app.json.Value
+    key: core_app.json.Value
+    refresh: bool
+    fetch: () -> Result<core_app.json.Value, ServiceError>
+) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    match move s.store_cache.with({ cache => try cache.load_or_fetch(scope_value, key, refresh, fetch) }) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+priv fn revision_of(s: GfnService) -> u64 { s.catalog_revision.load(.Acquire) }
+
+priv fn catalog_changed(message: str) -> ServiceError { ServiceError.new("catalog_changed", message) }
+
+/// Fails once anything has made catalog answers read at `revision` stale.
+pub fn GfnService.check_catalog_revision(s: GfnService, revision: u64) -> () fails { ServiceError } {
+    if revision_of(s) != revision { fail catalog_changed("The catalog changed. Restart this request.") }
+}
+
+/// What a saved Store answer depends on besides its own key.
+priv fn store_cache_scope(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let route = proxy_scope(settings)? ?? "direct"
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, true)?
+    core_app.json.array([
+        core_app.json.string(view.session.user.user_id)
+        view.session.provider.to_value()
+        core_app.json.u64(view.generation)
+        core_app.json.string(view.session.user.membership_tier)
+        core_app.json.string(route)
+        core_app.json.string("en_US")
+        core_app.json.string(s.endpoints.graphql)
+        core_app.json.string(vpc)
+        core_app.json.u64(revision_of(s))
+        core_app.json.string("catalog-v3")
+    ])
 }

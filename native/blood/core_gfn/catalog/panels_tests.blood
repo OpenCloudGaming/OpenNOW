@@ -13,7 +13,7 @@ priv fn fetch_with(answers: Vec<str>) -> (Vec<str>, str) needs { base.net.Online
     scope {
         let serving = fork { server.answer(answers.len()) { _ => answers[next.fetch_add(1, .Relaxed)].clone() } }
         let variables = core_app.json.literal(r#"{"locale":"en_US"}"#)
-        let result = match try fetch_panels_at("${server.url()}/graphql", requests, client, "test-token", variables, "panels/Marquee", "abc", "query Q { a }") {
+        let result = match try fetch_panels_document("${server.url()}/graphql", requests, client, "test-token", variables, "panels/Marquee", "abc", "query Q { a }") {
             .Ok(document) => document.to_text()
             .Err(error) => "${error.code}: ${error.message}"
         }

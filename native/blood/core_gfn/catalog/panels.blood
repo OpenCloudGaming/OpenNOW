@@ -1,24 +1,11 @@
 /// Fetching a CMS panels document by its persisted query, from `fetch_panels_document` in `gfn.rs`.
 namespace core_gfn.gfn
 
-/// Rust sends these to the live service whatever the endpoints say, so tests use [[fetch_panels_at]].
-const PANELS_URL: str = "https://games.geforce.com/graphql"
 const PANELS_FAILED: str = "GFN storefront query failed"
 
-pub fn fetch_panels_document(
-    requests: core_gfn.store_requests.StoreRequests
-    client: base.http.Client
-    token: str
-    variables: core_app.json.Value
-    request_type: str
-    sha: str
-    fallback_query: str
-) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { ServiceError } {
-    fetch_panels_at(PANELS_URL, requests, client, token, variables, request_type, sha, fallback_query)?
-}
-
 /// The document `sha` names. A server that no longer knows it answers 400 and gets the whole query.
-priv fn fetch_panels_at(
+/// Rust always asks the live service; `endpoint` is that same address outside tests.
+pub fn fetch_panels_document(
     endpoint: str
     requests: core_gfn.store_requests.StoreRequests
     client: base.http.Client
