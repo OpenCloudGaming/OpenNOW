@@ -8,6 +8,7 @@ pub const F_GETFL: i32 = 3
 pub const F_SETFL: i32 = 4
 pub const SIGKILL: i32 = 9
 priv const SIGPIPE_BIT: u64 = 4096
+priv const SIG_BLOCK: i32 = 0
 priv const WNOHANG: i32 = 1
 priv const SPAWN_SETSIGDEF: i16 = 4
 priv const SPAWN_SETSIGMASK: i16 = 8
@@ -34,6 +35,7 @@ pub shareable extern service Process {
     fn spawn(mut pid: i32, program: u64, actions: u64, attributes: u64, argv: u64, environment: u64) -> i32 = "posix_spawnp";
     fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
     fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn thread_signal_mask(how: i32, set: u64, previous: u64) -> i32 = "pthread_sigmask";
     fn queued(fd: i32, request: u64, mut bytes: i32) -> i32 = "ioctl";
     fn copy_f32(@ptr mut to: [u8], @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
     fn statx(directory: i32, path: u64, flags: i32, mask: u32, out: u64) -> i32 = "statx";
@@ -177,6 +179,17 @@ pub fn Child.release(move c: Child) needs { C, Process } {
 pub fn set_nonblocking(fd: i32) -> bool needs { C } {
     let flags = C.fcntl(fd, F_GETFL, 0)
     flags >= 0 && C.fcntl(fd, F_SETFL, (flags | O_NONBLOCK).to_i64()) >= 0
+}
+
+/// `write` to a pipe whose reader may be gone. That fails with `EPIPE`; the calling thread has
+/// `SIGPIPE` blocked from then on, because its default is to end the whole process.
+pub fn write_pipe(fd: i32, bytes: [u8]) -> i64 needs { C, Process } {
+    let s = Scratch.new()
+    defer s.release()
+    let set = s.reserve(SIGNAL_SET_BYTES)
+    store_u64(set, SIGPIPE_BIT)
+    let _ = Process.thread_signal_mask(SIG_BLOCK, set, 0)
+    C.write(fd, bytes, bytes.len())
 }
 
 /// How many bytes wait in the pipe `fd` belongs to. `.Err` carries `errno`.

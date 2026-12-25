@@ -1,0 +1,205 @@
+namespace platform_linux
+
+/// What only the audio tests need from C.
+priv shareable extern service AudioTestC {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn setenv(name: std.ffi.CStr, value: u64, overwrite: i32) -> i32 = "setenv";
+}
+
+priv extern service AudioTestSymbols {
+    @c_symbol("opennow_linux_test_alsa_blocked")
+    fn blocked() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>;
+    @c_symbol("opennow_linux_test_alsa_suspended")
+    fn suspended() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>;
+    @c_symbol("opennow_linux_test_alsa_underrun")
+    fn underrun() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>;
+    @c_symbol("opennow_linux_test_alsa_recover")
+    fn recover() -> std.ffi.CFn<fn(u64, i32, i32) -> i32>;
+}
+
+@c_fn("opennow_linux_test_alsa_blocked")
+priv fn alsa_blocked(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -11 }
+
+@c_fn("opennow_linux_test_alsa_suspended")
+priv fn alsa_suspended(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -86 }
+
+@c_fn("opennow_linux_test_alsa_underrun")
+priv fn alsa_underrun(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -32 }
+
+@c_fn("opennow_linux_test_alsa_recover")
+priv fn alsa_recover(_pcm: u64, code: i32, _silent: i32) -> i32 { if code == -32 { -19 } else { 0 } }
+
+/// alsa-lib keeps its hints as `NAME..|DESC..|IOID..` text, so a description can add the direction.
+priv const TEST_ALSA_CONFIG: str = """
+pcm.opennow_test_output {
+    type null
+    hint {
+        show on
+        description "OpenNOW isolated\ntest output"
+    }
+}
+pcm.opennow_test_input {
+    type null
+    hint { show on description "OpenNOW test input|IOIDInput" }
+}
+pcm.opennow_test_failing_output {
+    type file
+    slave.pcm "null"
+    file "/dev/full"
+    format "raw"
+    hint { show on description "OpenNOW output that fails once its buffer fills" }
+}
+pcm.opennow_test_recording {
+    @args [ FD ]
+    @args.FD { type string }
+    type file
+    slave.pcm "null"
+    file { @func concat strings [ "/proc/self/fd/" $$FD ] }
+    format "raw"
+}
+pcm.null { type null }
+"""
+
+/// Points alsa-lib at the outputs above. False, after saying so, on a machine without alsa-lib.
+/// Every test sets the same config, so it does not matter whose copy alsa-lib reads.
+priv fn use_test_alsa_config() -> bool needs { Host, AudioTestC } {
+    match try open_alsa() {
+        .Ok(library) => library.release(),
+        .Err(e) => {
+            sys.log("SKIPPED an ALSA test: $e")
+            return false
+        },
+    }
+    let fd = AudioTestC.memfd_create(c"opennow-alsa.conf", 0)
+    assert fd >= 0
+    let bytes = std.bytes.of_str(TEST_ALSA_CONFIG)
+    assert sys.C.write(fd, bytes, bytes.len()) == bytes.len().to_i64()
+    let s = sys.Scratch.new()
+    defer s.release()
+    assert AudioTestC.setenv(c"ALSA_CONFIG_PATH", s.put_str("/proc/self/fd/$fd"), 1) == 0
+    true
+}
+
+priv fn failure_of<T>(result: Result<T, Error>) -> str {
+    match result { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+/// The message `open_audio_sink` fails with, or "" when it opened.
+priv fn open_failure(config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>) -> str needs { Host } {
+    match move try open_audio_sink(config, muted) {
+        .Ok(sink) => {
+            sink.release()
+            ""
+        },
+        .Err(e) => e.message(),
+    }
+}
+
+test "ALSA backpressure and suspend do not pin the audio worker" {
+    provide { std.Unsafe } { provide { Host, AudioTestC, AudioTestSymbols } {
+        if !use_test_alsa_config() { return }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let sink = AlsaSink.open(AudioConfig { alsa_device: "null", ..AudioConfig.default() }, muted)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(960, 0.0)
+        sink.fns.recover = AudioTestSymbols.recover().raw()
+
+        let start = std.sys.Clock.now()
+        sink.fns.writei = AudioTestSymbols.blocked().raw()
+        assert failure_of(try sink.write(pcm, { => std.sys.Clock.now() - start >= 1_000_000_000 })) == "Alsa output stalled: PCM output did not complete within 250 ms"
+        assert std.sys.Clock.now() - start < 1_000_000_000
+        sink.fns.writei = AudioTestSymbols.suspended().raw()
+        assert failure_of(try sink.write(pcm, { => false })) == "Alsa device was lost: PCM output was suspended"
+        sink.fns.writei = AudioTestSymbols.underrun().raw()
+        assert failure_of(try sink.write(pcm, { => false })) == "Alsa device was lost: No such device"
+        assert failure_of(try sink.write(pcm, { => true })) == "queue is closed"
+    } }
+}
+
+test "ALSA plays the samples it is given, and silence while muted" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() { return }
+        let recording = AudioTestC.memfd_create(c"opennow-recording", 0)
+        assert recording >= 0
+        defer { let _ = sys.C.close(recording) }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let sink = AlsaSink.open(AudioConfig { alsa_device: "opennow_test_recording:$recording", ..AudioConfig.default() }, muted)?
+        defer sink.release()
+        assert sink.write(Vec.filled<f32>(9_600, 0.25), { => false })? == .Accepted
+        muted.with { m => m.store(true, .Release) }
+        assert sink.write(Vec.filled<f32>(96_000, 0.25), { => false })? == .Accepted
+
+        let s = sys.Scratch.new()
+        defer s.release()
+        let buffer = s.reserve(500_000)
+        let count = sys.C.read(recording, buffer, 500_000)
+        assert count > 9_600 * 4
+        let played = sys.load_bytes(buffer, count.to_u64())
+        assert played.view_of()[0..38_400] == sys.f32_bytes(Vec.filled<f32>(9_600, 0.25)).view_of()
+        assert played.view_of()[38_400..played.len()].all({ byte => byte == 0 })
+    } }
+}
+
+test "a missing ALSA output never opens the default one" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() { return }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let config = AudioConfig { output_device: "alsa:opennow-test-missing-device", ..AudioConfig.default() }
+        assert open_failure(config, muted) == "Session is unavailable: no requested audio backend opened: Session is unavailable: The selected audio output device is unavailable or ambiguous. Select another device or System default."
+        assert open_failure(AudioConfig { alsa_device: "opennow_test_missing_output", preference: .AlsaOnly, ..AudioConfig.default() }, muted) == "Session is unavailable: no requested audio backend opened: Alsa is unavailable: No such file or directory"
+        assert open_failure(AudioConfig { alsa_device: "null\u{0}x", preference: .AlsaOnly, ..AudioConfig.default() }, muted).ends_with("invalid media format: ALSA device contains an embedded NUL")
+    } }
+}
+
+test "a selected ALSA output opens and survives enumeration" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() { return }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let config = AudioConfig { output_device: "alsa:opennow_test_output", ..AudioConfig.default() }
+        let sink = open_audio_sink(config, muted)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(960, 0.0)
+        assert sink.backend() == .Alsa
+        assert sink.write(pcm, { => false })? == .Accepted
+        let devices = alsa_devices()?
+        require_device(config.output_device, devices)?
+        assert devices.contains(AudioOutputDevice { id: "alsa:opennow_test_output", name: "OpenNOW isolated — test output (ALSA)" })
+        assert !devices.any({ device => device.id == "alsa:null" || device.id == "alsa:opennow_test_input" })
+        assert sink.write(pcm, { => false })? == .Accepted
+        assert open_failure(AudioConfig { output_device: "alsa:missing", ..config.clone() }, muted) != ""
+        assert sink.write(pcm, { => false })? == .Accepted
+    } }
+}
+
+test "a fixed audio output forbids fallback" {
+    provide { std.Unsafe } { provide { Host } {
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        for name in ["pipewire:usb.speakers", "alsa:front:CARD=USB"] {
+            let config = AudioConfig { output_device: name.clone(), ..AudioConfig.default() }
+            config.validate()?
+            for current in [AudioBackend.PipeWire, AudioBackend.Alsa] {
+                match move try open_audio_fallback(config, current, muted) {
+                    .Ok(sink) => {
+                        sink.release()
+                        assert false
+                    },
+                    .Err(e) => assert e.message() == "Session is unavailable: Fixed audio output device forbids fallback",
+                }
+            }
+        }
+        for preference in [AudioBackendPreference.PipeWireOnly, AudioBackendPreference.AlsaOnly] {
+            match move try open_audio_fallback(AudioConfig { preference, ..AudioConfig.default() }, .PipeWire, muted) {
+                .Ok(sink) => {
+                    sink.release()
+                    assert false
+                },
+                .Err(e) => assert e.message() == "Session is unavailable: audio preference forbids fallback",
+            }
+        }
+    } }
+}

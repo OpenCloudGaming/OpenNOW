@@ -152,7 +152,7 @@ fn PipeWireSink.release(move p: PipeWireSink) needs { Host } {
 enum PipeWrite { Wrote { bytes: u64 }, Interrupted, WouldBlock, Failed { reason: str } }
 
 priv fn pipe_write(fd: i32, bytes: [u8]) -> PipeWrite needs { Host } {
-    let written = sys.C.write(fd, bytes, bytes.len())
+    let written = sys.write_pipe(fd, bytes)
     if written >= 0 { return .Wrote { bytes: written.to_u64() } }
     match sys.errno() {
         sys.EINTR => .Interrupted,
