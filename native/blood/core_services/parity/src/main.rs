@@ -554,7 +554,7 @@ mod push {
         }
 
         fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, PushError> {
-            self.0.set_read_timeout(Some(timeout)).unwrap();
+            self.0.set_read_timeout(Some(timeout)).map_err(|_| PushError::new("push_transport_failed", ""))?;
             let mut buffer = vec![0; 16 * 1024];
             match self.0.read(&mut buffer) {
                 Ok(0) => Err(PushError::new("push_transport_closed", "")),

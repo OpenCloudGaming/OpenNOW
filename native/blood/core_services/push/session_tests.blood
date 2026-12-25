@@ -352,7 +352,8 @@ test "a server that never finishes the handshake is given up and tried again" {
             let config = w.config()
             // This server does not speak TLS.
             config.endpoints.messages_port = w.web.port
-            config.timing.connect_ms = 200
+            // `localhost` may be `::1` first, and the next address is tried after 300 ms.
+            config.timing.connect_ms = 1_000
             w.registry.want(.Some(config))
             scope {
                 let worker = fork { w.work() }

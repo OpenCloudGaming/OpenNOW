@@ -35,10 +35,13 @@ class Socket:
             return b""
 
     def write(self, data):
+        # macOS holds 8 KiB, and a time limit in the middle of a frame would spoil the rest.
+        self.stream.settimeout(5)
         try:
             self.stream.sendall(data)
         except OSError:
             pass
+        self.stream.settimeout(0.02)
 
     def close(self):
         self.stream.close()
