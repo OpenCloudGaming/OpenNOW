@@ -1,0 +1,46 @@
+/// Port of `startup.rs`: cancelling a session start from another thread.
+namespace engine
+
+/// Raising the epoch cancels every token taken before it, and none taken after.
+pub linear struct EngineCancellation { priv epoch: std.sync.Shared<std.sync.Atomic<u64>> }
+
+pub linear struct StartupToken {
+    priv owner: EngineCancellation
+    priv epoch: u64
+}
+
+pub fn EngineCancellation.new() -> EngineCancellation {
+    EngineCancellation { epoch: std.sync.Shared.new_atomic<u64>(0) }
+}
+
+pub fn EngineCancellation.share(c: EngineCancellation) -> EngineCancellation {
+    EngineCancellation { epoch: c.epoch.share() }
+}
+
+pub fn EngineCancellation.release(move c: EngineCancellation) {
+    let EngineCancellation { epoch } = move c
+    std.sync.Shared.release_atomic(move epoch)
+}
+
+pub fn EngineCancellation.cancel(c: EngineCancellation) {
+    let _ = std.sync.Shared.with(c.epoch) { e => e.fetch_add(1, .AcqRel) }
+}
+
+priv fn EngineCancellation.current(c: EngineCancellation) -> u64 {
+    std.sync.Shared.with(c.epoch) { e => e.load(.Acquire) }
+}
+
+pub fn EngineCancellation.token(c: EngineCancellation) -> StartupToken {
+    StartupToken { owner: c.share(), epoch: c.current() }
+}
+
+pub fn StartupToken.share(t: StartupToken) -> StartupToken {
+    StartupToken { owner: t.owner.share(), epoch: t.epoch }
+}
+
+pub fn StartupToken.release(move t: StartupToken) {
+    let StartupToken { owner, .. } = move t
+    owner.release()
+}
+
+pub fn StartupToken.is_cancelled(t: StartupToken) -> bool { t.owner.current() != t.epoch }
