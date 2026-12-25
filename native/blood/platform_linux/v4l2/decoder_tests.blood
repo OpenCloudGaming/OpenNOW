@@ -333,6 +333,30 @@ test "v4l2 an empty event queue is not a decoder failure" {
     } }
 }
 
+test "v4l2 event dequeue keeps device loss apart from other errors" {
+    provide { std.Unsafe } { provide { Host } {
+        for case in [
+            (25i32, "V4l2 I/O failed: Inappropriate ioctl for device (os error 25)")
+            (9, "V4l2 I/O failed: Bad file descriptor (os error 9)")
+        ] {
+            let state = Shared.new_mutex(FakeV4l2State { fail_request: v4l2.VIDIOC_DQEVENT, fail_code: case.0 })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                let decoder = idle_decoder("/dev/video7", v4l2_stream(64, 48)?)
+                defer decoder.release()
+                assert (try decoder.handle_events()) is .Err(e) && e is .Io { .. } && e.message() == case.1
+            }
+        }
+        let state = Shared.new_mutex(FakeV4l2State { fail_request: v4l2.VIDIOC_DQEVENT, fail_code: 19 })
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = idle_decoder("/dev/video7", v4l2_stream(64, 48)?)
+            defer decoder.release()
+            assert (try decoder.handle_events()) is .Err(e) && e is .DeviceLost { subsystem, .. } && subsystem == .V4l2
+        }
+    } }
+}
+
 test "v4l2 a source change is kept when the event queue becomes empty" {
     provide { std.Unsafe } { provide { Host } {
         let state = Shared.new_mutex(FakeV4l2State { events: 1 })
