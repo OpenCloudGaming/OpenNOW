@@ -439,3 +439,22 @@ test "a connection can move to another thread" {
         }
     }
 }
+
+test "a new section follows the data channels without a gap" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5021)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5022)?
+        defer b.free()
+        let c = webrtc.change.SdpChange.new()
+        let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "one" })
+        let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "two" })
+        let audio = a.rtc.add_media(mut c, .Audio, .SendOnly, .None, .None)
+        join_sdp(mut a, mut b, move c)?
+        for r in [0u64, 1] {
+            let session = if r == 0 { a.rtc.session.medias[0] } else { b.rtc.session.medias[0] }
+            assert session.mid == audio && session.index == 1
+        }
+        assert a.rtc.session.app is .Some((_, 0)) && b.rtc.session.app is .Some((_, 0))
+    }
+}
