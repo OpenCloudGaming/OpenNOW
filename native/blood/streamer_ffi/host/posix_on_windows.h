@@ -9,6 +9,7 @@ typedef CONDITION_VARIABLE pthread_cond_t;
 typedef HANDLE pthread_t;
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 #define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
+typedef unsigned useconds_t;
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
 

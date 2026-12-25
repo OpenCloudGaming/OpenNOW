@@ -10,7 +10,9 @@
 #include <time.h>
 #ifdef _WIN32
 #include "posix_on_windows.h"
+#define CLIP "C:/opennow-host-clip.mkv"
 #else
+#define CLIP "/tmp/opennow-host-clip.mkv"
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -140,7 +142,7 @@ static void commands(OpenNowStreamer *h, struct shell *s) {
         {"bare", "{\"id\":\"bare\",\"type\":\"setAudioMuted\"}"},
         {"odd", "{\"id\":\"odd\",\"type\":\"no-such-command\"}"},
         {"start", "{\"id\":\"start\",\"type\":\"start\"}"},
-        {"clip", "{\"id\":\"clip\",\"type\":\"clip-save\",\"outputPath\":\"/tmp/opennow-host-clip.mkv\"}"},
+        {"clip", "{\"id\":\"clip\",\"type\":\"clip-save\",\"outputPath\":\"" CLIP "\"}"},
         {"stop", "{\"id\":\"stop\",\"type\":\"stop\"}"},
     };
     for (size_t i = 0; i < sizeof asks / sizeof *asks; i++) {

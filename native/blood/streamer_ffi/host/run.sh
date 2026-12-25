@@ -16,10 +16,18 @@ Linux) library=libopennow_streamer_ffi.so compiler=(cc) options=(-L{} -lopennow_
 *) library=opennow_streamer_ffi.dll compiler=(clang -D_CRT_SECURE_NO_WARNINGS) options=({}/opennow_streamer_ffi.lib) ;;
 esac
 
-build() { (cd "$1" && blood build streamer_ffi --release --emit cdylib -o "$2/$library"); }
+build() {
+    cd "$1"
+    if [[ $(uname -s) == Darwin ]]; then
+        # Blood's own --release build for the oldest arm64 processors stops Apple's linker. This is the build that ships.
+        MACOSX_DEPLOYMENT_TARGET=13.0 platform_macos/build.sh streamer_ffi cdylib "$(uname -m)" "$2/$library"
+    else
+        blood build streamer_ffi --release --emit cdylib -o "$2/$library"
+    fi
+}
 link() { "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" "${options[@]//\{\}/$1}" -o "$1/host"; }
 
-build "$blood_root" "$work/good"
+(build "$blood_root" "$work/good")
 link "$work/good"
 "$work/good/host" run >"$work/good/output"
 cat "$work/good/output"
@@ -35,7 +43,7 @@ fi
 rm -rf "$work/source"
 cp -r "$blood_root" "$work/source"
 python3 "$here/add_faults.py" "$work/source/streamer_ffi/streamer.blood"
-build "$work/source" "$work/faulty"
+(build "$work/source" "$work/faulty")
 link "$work/faulty"
 echo "--- faults"
 rm -f "$work/faulty/log"

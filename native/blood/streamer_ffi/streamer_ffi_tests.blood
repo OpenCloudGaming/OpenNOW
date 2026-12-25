@@ -14,7 +14,8 @@ test "a command crosses to the engine and its answer comes back through the call
         assert said(r.ask("bare", r#"{"id":"bare","type":"setAudioMuted"}"#), "code") == "missing-muted"
         let devices = r.ask("audio", r#"{"id":"audio","type":"audioDevices"}"#)
         assert said(devices, "type") == "audioDevices" && std.json.encode(devices.get("devices") ?? .Null) == "[]"
-        assert said(r.ask("clip", r#"{"id":"clip","type":"clip-save","outputPath":"/tmp/opennow-ffi-clip.mkv"}"#), "code") == "replay-not-enabled"
+        let folder = if std.os.target() is .Windows { "C:/" } else { "/tmp/" }
+        assert said(r.ask("clip", "{\"id\":\"clip\",\"type\":\"clip-save\",\"outputPath\":\"${folder}opennow-ffi-clip.mkv\"}"), "code") == "replay-not-enabled"
         assert said(r.ask("replay", r#"{"id":"replay","type":"replay-stop"}"#), "type") == "replay-stopped"
         assert said(r.ask("", "not json"), "code") == "invalid-command"
     } }
