@@ -1,0 +1,197 @@
+namespace engine.rtsp
+
+const NOT_OURS: [u8; 8] = [0; 8]
+
+const TEXT: u8 = 1
+const CLOSE: u8 = 8
+const PING: u8 = 9
+const PONG: u8 = 10
+
+/// The seat's end, frame by frame: a real WebSocket would answer the client's pings on its own.
+linear struct Wire { stream: base.net.Stream, data: std.bytes.Bytes }
+
+fn Wire.send(mut w: Wire, opcode: u8, payload: [u8]) needs { base.net.Online } fails { base.net.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x80 | opcode)
+    if payload.len() < 126 { out.push_byte(payload.len().to_u8()) } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    w.stream.write_all(out, soon(), never)?
+}
+
+/// The next frame. The client's are short and masked.
+fn Wire.read(mut w: Wire) -> (u8, Vec<u8>) needs { base.net.Online } fails { base.net.Error } {
+    loop {
+        if w.data.len() >= 6 {
+            let size = (w.data.byte(1) & 0x7f).to_u64()
+            if w.data.len() >= 6 + size {
+                let opcode = w.data.byte(0) & 0x0f
+                let payload: Vec<u8> = []
+                for i in 0..size { payload.push(w.data.byte(6 + i) ^ w.data.byte(2 + i % 4)) }
+                w.data.consume(6 + size)
+                return (opcode, payload)
+            }
+        }
+        if w.stream.read(mut w.data, 4096, soon(), never)? is .Closed { fail .Cancelled }
+    }
+}
+
+/// A streaming session with the seat's end of its connection.
+linear struct Live { active: ActiveNvstRtspSession, ping: NvstControlPing, peer: Wire }
+
+fn live() -> Live needs { std.sys.Threads, Online } fails { base.net.Error } {
+    let link = linked(7)?
+    let Link { client, far } = move link
+    let ping = NvstControlPing.new()
+    match move try ActiveNvstRtspSession.spawn(move client, ping.share()) {
+        .Ok(active) => Live { active: move active, ping: move ping, peer: Wire { stream: move far, data: std.bytes.Bytes.new() } }
+        .Err(_) => { ping.release(); base.net.Stream.close(move far); fail .Cancelled }
+    }
+}
+
+/// Ends the session and says whether it said goodbye, how long that took and what ping was left.
+fn Live.finish(move l: Live) -> (bool, std.time.Duration, Option<f64>) needs { base.net.Online } {
+    let Live { active, ping, peer } = move l
+    let started = engine.time.now()
+    active.shutdown()
+    let took = engine.time.since(started, engine.time.now())
+    let closed = false
+    loop {
+        match try peer.read() { .Ok((opcode, _)) => if opcode == CLOSE { closed = true; break }, .Err(_) => break }
+    }
+    let left = ping.ping_ms(engine.time.now())
+    let Wire { stream, .. } = move peer
+    base.net.Stream.close(move stream)
+    ping.release()
+    (closed, took, left)
+}
+
+fn Live.milliseconds(l: Live) -> Option<f64> needs { std.sys.Clock } { l.ping.ping_ms(engine.time.now()) }
+
+/// Waits for the client's next ping and returns its payload.
+fn Live.next_ping(mut l: Live) -> Vec<u8> needs { base.net.Online } fails { base.net.Error } {
+    let (opcode, payload) = l.peer.read()?
+    if opcode == PING { payload } else { [] }
+}
+
+/// The client answers our own ping, so it has read everything sent before it.
+fn Live.catch_up(mut l: Live) -> bool needs { base.net.Online } fails { base.net.Error } {
+    l.peer.send(PING, [1u8, 2, 3])?
+    let (opcode, payload) = l.peer.read()?
+    opcode == PONG && payload == [1u8, 2, 3]
+}
+
+fn Live.soon(l: Live, done: (Live) -> bool) -> bool needs { std.sys.Clock } {
+    let until = engine.time.after(engine.time.now(), std.time.seconds(1))
+    while !done(l) {
+        if engine.time.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    true
+}
+
+fn Live.answered(l: Live) -> bool needs { std.sys.Clock } { l.soon({ x => x.milliseconds().is_some() }) }
+
+fn Live.ended(l: Live) -> bool needs { std.sys.Clock } { l.soon({ x => std.sys.Thread.is_finished(x.active.worker) }) }
+
+test "ping times are shared, expire after five seconds and can be cleared" {
+    let ping = NvstControlPing.new()
+    let other = ping.share()
+    defer { ping.release(); other.release() }
+    let sent = std.time.Instant { ns: 1000 }
+    let received = engine.time.after(sent, std.time.nanos(4750000))
+    assert ping.ping_ms(sent).is_none()
+    ping.record(sent, received)
+    assert other.ping_ms(received) == .Some(4.75) && other.ping_ms(sent).is_none()
+    assert ping.ping_ms(engine.time.after(received, std.time.seconds(4))) == .Some(4.75)
+    assert ping.ping_ms(engine.time.after(received, std.time.seconds(5))).is_none()
+    assert other.ping_ms(received).is_none()
+    ping.record(sent, received)
+    other.clear()
+    assert ping.ping_ms(received).is_none()
+    ping.record(sent, sent)
+    assert ping.ping_ms(sent) == .Some(0.0)
+}
+
+/// Each script returns what it saw, one character per check, so that a failure never leaks the session.
+fn answers_and_peer_close(mut l: Live) -> str needs { base.net.Online } fails { base.net.Error } {
+    let out = "${l.catch_up()?}"
+    let payload = l.next_ping()?
+    l.peer.send(PONG, NOT_OURS)?
+    out.push(" ${l.catch_up()?} ${payload.len()} ${l.milliseconds().is_none()}")
+    l.peer.send(PONG, payload)?
+    out.push(" ${l.answered()} ${(l.milliseconds() ?? 5000.0) < 1000.0} ${l.catch_up()?}")
+    l.peer.send(CLOSE, [])?
+    out.push(" ${l.ended()} ${l.milliseconds().is_none()}")
+    out
+}
+
+test "keepalive uses WebSocket pings, and ends when the seat closes" {
+    provide { Bench } {
+        let l = live()?
+        let seen = try answers_and_peer_close(mut l)
+        let (_, took, left) = l.finish()
+        assert seen? == "true true 8 true true true true true true"
+        assert took < std.time.seconds(1) && left.is_none()
+    }
+}
+
+fn number(data: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for byte in data { n = n * 256 + byte.to_u64() }
+    n
+}
+
+fn late_answers(mut l: Live) -> str needs { base.net.Online } fails { base.net.Error } {
+    let first = l.next_ping()?
+    l.peer.send(PONG, first)?
+    let out = "${l.answered()}"
+    let missing = l.next_ping()?
+    l.peer.send(PONG, NOT_OURS)?
+    let next = l.next_ping()?
+    out.push(" ${number(next) == number(missing) + 1} ${l.milliseconds().is_none()}")
+    l.peer.send(PONG, missing)?
+    out.push(" ${l.catch_up()?} ${l.milliseconds().is_none()}")
+    l.peer.send(PONG, next)?
+    out.push(" ${l.answered()} ${!std.sys.Thread.is_finished(l.active.worker)}")
+    out
+}
+
+test "a missed ping clears the time, a late answer is ignored and the session goes on" {
+    provide { Bench } {
+        let l = live()?
+        let seen = try late_answers(mut l)
+        let (closed, took, left) = l.finish()
+        assert seen? == "true true true true true true true"
+        assert closed && took < std.time.seconds(1) && left.is_none()
+    }
+}
+
+test "ending a session says goodbye at once, without TEARDOWN, with a ping unanswered" {
+    provide { Bench } {
+        let l = live()?
+        let asked = try l.next_ping()
+        let (closed, took, left) = l.finish()
+        assert asked?.len() == 8 && closed && took < std.time.seconds(1) && left.is_none()
+    }
+}
+
+fn endless_answer(mut l: Live) -> bool needs { base.net.Online } fails { base.net.Error } {
+    let payload = l.next_ping()?
+    l.peer.send(PONG, payload)?
+    let answered = l.answered()
+    l.peer.send(TEXT, std.text.repeat("x", MAX_CONTROL_RESPONSE_BYTES))?
+    l.peer.send(TEXT, "x")?
+    answered && l.ended() && l.milliseconds().is_none()
+}
+
+test "an answer without end stops the keepalive" {
+    provide { Bench } {
+        let l = live()?
+        let stopped = try endless_answer(mut l)
+        let _ = l.finish()
+        assert stopped?
+    }
+}

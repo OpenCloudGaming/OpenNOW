@@ -1,0 +1,145 @@
+namespace engine.rtsp
+
+const CONTEXT: str = r#"{"session":{"sessionId":"session","serverIp":"seat.nvidiagrid.net","rtspsEndpoints":["rtsps://seat.nvidiagrid.net:322/session"],"iceServers":[],"mediaConnectionInfo":{"ip":"203.0.113.2","port":17181,"usage":2},"connectionInfo":[{"ip":"203.0.113.2","port":17181,"usage":2},{"ip":"seat.partner.example","port":17999,"usage":17},{"ip":"203.0.113.2","port":0,"usage":17},{"ip":"203.0.113.2","port":17182,"usage":17},{"ip":"203.0.113.2","port":322,"usage":16}],"negotiatedStreamProfile":{"codec":"AV1","fps":120,"colorQuality":"10bit_444"}},"settings":{"transportMode":"nvst","codec":"H264","resolution":"2560x1440","fps":60,"maxBitrateMbps":75},"shortcuts":{}}"#
+
+const OFFER: str = "v=0\r\na=x-nv-general.nativeRtcOnBundlePort:1\r\na=x-nv-general.pingVersion:6\r\na=x-nv-general.iceUserNameFragmentV2:seat-ufrag\r\na=x-nv-general.icePasswordV2:seat-password\r\na=x-nv-general.dtlsFingerprintV2:AA:BB\r\na=x-nv-general.rtcpOnSctp:1\r\na=x-nv-video[0].refPicInvalidation:1\r\nm=video 0 RTP/AVP\r\na=control:streamid=video/0/0\r\n"
+
+priv fn local() -> LocalBundle {
+    LocalBundle { client_port: 49000, mjolnir_port: 49005, ice_username_fragment: "our-ufrag", ice_password: "our-password", dtls_fingerprint: "CC:DD" }
+}
+
+priv fn answer(cseq: u64, headers: str, body: str, status: u16 = 200) -> Vec<base.ws.Message> {
+    [.Text("RTSP/1.0 $status Response\r\nCSeq: $cseq\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body")]
+}
+
+priv fn way(_bundle: std.sys.SocketAddr, _video: str) -> Result<MediaRoute, NvstRtspError> {
+    .Ok(MediaRoute { local_address: "192.0.2.7", video_packet_size: 1392 })
+}
+
+const SETUP_HEADERS: str = "Transport: unicast;source=198.51.100.4;X-GS-ServerPort=5004-5005\r\nX-Nv-Ping: 6\r\nX-Nv-Ping-Payload: 00ff\r\n"
+
+priv linear struct Negotiation { outcome: Result<Negotiated, NvstRtspError>, bout: Bout }
+
+/// Runs OPTIONS, DESCRIBE and SETUP against a seat with this offer; `more` answers what follows.
+priv fn negotiation(offer: str, setup_headers: str, more: Vec<Vec<base.ws.Message>>) -> Negotiation needs { std.sys.Threads, Online } fails { base.net.Error, std.json.Bad } {
+    let context = protocol.SessionContext.parse(CONTEXT)?
+    let script: Vec<Vec<base.ws.Message>> = [answer(1, "", ""), answer(2, "Session: rtsp-session;timeout=60\r\n", offer), answer(3, setup_headers, "")]
+    for m in more { script.push(m.clone()) }
+    let Bout { client, seat } = scripted(0, move script)?
+    let common: Vec<(str, str)> = [("X-GS-Version", "14.2"), ("Host", "seat"), ("x-nv-sessionid", "session")]
+    let outcome = try negotiate_handoff(mut client, context, local(), "rtsps://seat", common, way)
+    Negotiation { outcome: move outcome, bout: Bout { client: move client, seat: move seat } }
+}
+
+priv fn refusal(offer: str, setup_headers: str) -> str needs { std.sys.Threads, Online } fails { base.net.Error, std.json.Bad } {
+    let n = negotiation(offer, setup_headers, [])?
+    let Negotiation { outcome, bout } = move n
+    let Bout { client, seat } = move bout
+    client.release()
+    let _ = seat.requests()
+    match move outcome { .Ok(_) => "accepted", .Err(e) => e.code.clone() }
+}
+
+test "a negotiated session hands over the seat's peers, keys and credentials, then plays and says goodbye" {
+    provide { Bench } {
+        let n = negotiation(OFFER, SETUP_HEADERS, [answer(4, "", ""), answer(5, "", "")])?
+        let Negotiation { outcome, bout } = move n
+        let Bout { client, seat } = move bout
+        let made = match move outcome {
+            .Ok(m) => move m
+            .Err(e) => { client.release(); let _ = seat.requests(); fail e }
+        }
+        let Negotiated { rtsp_session, disable_play, announce_body, handoff, media_config } = move made
+        let common: Vec<(str, str)> = [("X-GS-Version", "14.2")]
+        let p = PreparedNvstRtspSession {
+            client: move client, ping: NvstControlPing.new(), target: "rtsps://seat", common_headers: common, rtsp_session: rtsp_session.clone()
+            disable_play, announce_body: announce_body.clone(), announced: false, handoff: handoff.clone(), media_config
+        }
+        let announced = try p.announce()
+        let again = try p.announce()
+        let started = try p.finish()
+        let ended = match move started { .Ok(active) => { active.shutdown(); true }, .Err(_) => false }
+        let seen = seat.requests()
+        assert announced.is_ok() && again.is_ok() && ended
+        assert rtsp_session == "rtsp-session" && !disable_play
+        assert seen.len() == 5
+        let firsts: Vec<str> = []
+        for request in seen { firsts.push(engine.text.before(request, "\r\n").clone()) }
+        assert firsts == ["OPTIONS rtsps://seat RTSP/1.0", "DESCRIBE rtsps://seat RTSP/1.0", "SETUP streamid=video/0/0 RTSP/1.0", "ANNOUNCE rtsps://seat RTSP/1.0", "PLAY rtsps://seat RTSP/1.0"]
+        assert seen[1].contains("\r\nAccept: application/sdp\r\nx-nv-abtesting: 2\r\n")
+        assert seen[2].contains("\r\nSession: rtsp-session\r\nx-nv-ping: 6\r\nTransport: \r\n")
+        assert seen[3].contains("\r\nSession: rtsp-session\r\nContent-Type: application/sdp\r\n") && seen[3].ends_with(announce_body)
+        let text = std.json.encode(handoff)
+        for part in [
+            r#""clientUdpPort":49000"#, r#""mjolnirUdpPort":49005"#, r#""unifiedSocket":false"#, r#""packetSize":1392"#
+            r#""videoPeerIp":"198.51.100.4""#, r#""videoPeerPort":5004"#, r#""videoPeerPortEnd":5005"#, r#""bundlePeerIp":"203.0.113.2""#
+            r#""bundlePeerPort":17182"#, r#""pingPayload":"00ff""#, r#""remoteIcePassword":"seat-password""#, r#""localIcePassword":"our-password""#
+            r#""remoteDtlsFingerprint":"AA:BB""#, r#""rtcpOnSctp":true"#, r#""codec":"AV1""#, r#""srtpProfile":"AEAD_AES_256_GCM_8""#, r#""refPicInvalidation":true"#
+            r#""streamRecoveryType":null"#, r#""timeoutMs":8000"#
+        ] { assert text.contains(part) }
+        // The receiver accepts what negotiation hands over.
+        let _ = transport.NvstVideoConfig.from_legacy_handoff(handoff, .None)?
+    }
+}
+
+test "negotiation names what a seat left out" {
+    provide { Bench } {
+        assert refusal(std.text.replace(OFFER, "nativeRtcOnBundlePort:1", "nativeRtcOnBundlePort:0"), SETUP_HEADERS)? == "nvst-legacy-transport-unsupported"
+        assert refusal(std.text.replace(OFFER, "m=video", "m=other"), SETUP_HEADERS)? == "missing-video-control"
+        assert refusal(std.text.replace(OFFER, "icePasswordV2", "other"), SETUP_HEADERS)? == "missing-ice-credentials"
+        assert refusal(OFFER, "Transport: unicast;source=198.51.100.4;X-GS-ServerPort=5004\r\n")? == "missing-ice-credentials"
+        assert refusal(OFFER, SETUP_HEADERS)? == "accepted"
+    }
+}
+
+test "the bundle peer is CloudMatch's bundle mapping, else its video one" {
+    let session = protocol.SessionContext.parse(CONTEXT)?.session
+    let .Some(bundle) = bundle_endpoint(session) else { fail NotFound {} }
+    assert bundle.ip == "203.0.113.2" && bundle.port == 17182 && bundle.source == "cloudmatch-bundle"
+    assert connection_usage_summary(session) == "2:17181,17:17999,17:0,17:17182,16:322"
+    session.connection_info = .None
+    let .Some(media) = bundle_endpoint(session) else { fail NotFound {} }
+    assert media.port == 17181 && media.source == "cloudmatch-media"
+    session.media_connection_info = .None
+    assert bundle_endpoint(session).is_none()
+}
+
+priv fn endpoints(codes: Vec<str>, mut asked: Vec<str>) -> str needs { protocol.log.LogSink } {
+    let list: Vec<Option<str>> = []
+    for code in codes { list.push(.Some(code.clone())) }
+    let result = try try_signaling_endpoints(list, { endpoint =>
+        asked.push(endpoint.clone())
+        if endpoint == "ok" { Result<str, NvstRtspError>.Ok("ok") } else { .Err(NvstRtspError.new(endpoint, "failed")) }
+    })
+    match result { .Ok(s) => s, .Err(e) => "${e.code}: ${e.message}" }
+}
+
+test "endpoints are tried in order until one works, and only connection failures move on" {
+    provide { protocol.log.LogSink } {
+        let asked: Vec<str> = []
+        assert endpoints(["nvst-service-unavailable", "ok", "unused"], mut asked) == "ok"
+        assert asked == ["nvst-service-unavailable", "ok"]
+        assert endpoints(["nvst-service-unavailable", "nvst-connect-timeout"], mut asked) == "nvst-connect-timeout: All 2 NVST signaling endpoints failed (1:nvst-service-unavailable, 2:nvst-connect-timeout); last: failed"
+        assert endpoints([], mut asked).starts_with("missing-rtsps-endpoint: ")
+        for code in ["nvst-offer-unsupported", "invalid-rtsps-endpoint", "missing-ice-credentials", "nvst-signaling-forbidden", "nvst-signaling-rejected", "nvst-rtsp-failed"] {
+            let tried: Vec<str> = []
+            assert endpoints([code.clone(), "ok"], mut tried) == "$code: failed" && tried.len() == 1
+        }
+    }
+}
+
+test "waiting for the transport ends when it is ready, fails or runs out of time" {
+    provide { std.sys.Clock.Live } {
+        let calls: u64 = 0
+        wait_authenticated_transport({ => calls += 1; Result<bool, NvstRtspError>.Ok(calls > 1) }, std.time.seconds(1))?
+        assert calls == 2
+        match try wait_authenticated_transport({ => Result<bool, NvstRtspError>.Ok(false) }, std.time.millis(1)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "nvst-transport-ready-timeout"
+        }
+        match try wait_authenticated_transport({ => Result<bool, NvstRtspError>.Err(NvstRtspError.new("nvst-start-aborted", "stopped")) }, std.time.seconds(20)) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "nvst-start-aborted"
+        }
+    }
+}

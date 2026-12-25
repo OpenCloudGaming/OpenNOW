@@ -1,0 +1,104 @@
+/// A connected client and seat, for the RTSPS tests.
+namespace engine.rtsp
+
+bundle Bench = { base.net.Live, base.tls.Issuer, protocol.log.LogSink, std.sys.Threads.Live, std.tasks.PoolTasks }
+
+linear struct Pair { client: RtspClient, peer: Peer }
+
+/// The seat's end of the WebSocket.
+linear struct Peer { socket: base.ws.Socket }
+
+fn soon() -> base.net.Deadline needs { std.sys.Clock } { base.net.Deadline.after(std.time.seconds(6)) }
+
+linear struct Link { client: RtspClient, far: base.net.Stream }
+
+/// A client on a fresh connection. The upgrade is skipped: the TLS tests cover it.
+fn linked(cseq: u64) -> Link needs { base.net.Online } fails { base.net.Error } {
+    let server = match move try base.fixture.Server.new() { .Ok(s) => s, .Err(e) => fail .Io(e.kind) }
+    defer base.fixture.Server.release(move server)
+    let near = base.net.Stream.connect([std.sys.SocketAddr.localhost(server.port)], soon(), never)?
+    let far = match move try server.accept() {
+        .Ok(s) => s
+        .Err(e) => { base.net.Stream.close(move near); fail e }
+    }
+    let socket = base.ws.Socket.over(move near, true, socket_options([]), std.bytes.Bytes.new())
+    Link { client: RtspClient { socket: move socket, cseq, buffer: "", startup: .None }, far: move far }
+}
+
+fn socket_pair(cseq: u64) -> Pair needs { base.net.Online } fails { base.net.Error } {
+    let link = linked(cseq)?
+    let Link { client, far } = move link
+    let wide = base.ws.Options { max_message: MAX_REQUEST_RESPONSE_BYTES * 2, max_queue: MAX_REQUEST_RESPONSE_BYTES * 4 }
+    Pair { client: move client, peer: Peer { socket: base.ws.Socket.over(move far, false, wide, std.bytes.Bytes.new()) } }
+}
+
+fn RtspClient.begin_startup(mut c: RtspClient, move budget: StartupBudget) {
+    if move std.mem.replace(mut c.startup, .Some(move budget)) is .Some(old) { old.release() }
+}
+
+fn Peer.release(move p: Peer) needs { base.net.Online } {
+    let Peer { socket } = move p
+    base.ws.Socket.release(move socket)
+}
+
+fn Peer.read(mut p: Peer) -> base.ws.Message needs { base.net.Online } fails { base.ws.Error } { p.socket.read(soon(), never)? }
+
+fn Peer.read_text(mut p: Peer) -> str needs { base.net.Online } fails { base.ws.Error } {
+    match p.read()? { .Text(text) => text, other => "not text: ${other}" }
+}
+
+fn Peer.send(mut p: Peer, message: base.ws.Message) needs { base.net.Online } fails { base.ws.Error } {
+    if !(p.socket.send(message)?) { p.socket.flush(soon(), never)? }
+}
+
+/// The seat on its own thread. It waits for one request per entry of `replies` and sends that entry's
+/// messages, then waits for the client to go: release the client before [[Seat.requests]].
+linear struct Seat { worker: std.sys.Thread<Vec<str>> }
+
+linear struct Bout { client: RtspClient, seat: Seat }
+
+priv linear struct Script { peer: Peer, replies: Vec<Vec<base.ws.Message>>, cancel: Option<engine.EngineCancellation> }
+
+/// `cancel` is cancelled once the first request arrives.
+fn scripted(cseq: u64, move replies: Vec<Vec<base.ws.Message>>, move cancel: Option<engine.EngineCancellation> = .None) -> Bout needs { std.sys.Threads, base.net.Online } fails { base.net.Error } {
+    let pair = match move try socket_pair(cseq) {
+        .Ok(p) => move p
+        .Err(e) => { if move cancel is .Some(c) { c.release() }; fail e }
+    }
+    let Pair { client, peer } = move pair
+    match move std.sys.Thread.spawn(move Script { peer: move peer, replies: move replies, cancel: move cancel }, { move s => perform(move s) }) {
+        .Ok(worker) => Bout { client: move client, seat: Seat { worker: move worker } }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            end_script(move arg)
+            client.release()
+            fail .Io(error.kind)
+        }
+    }
+}
+
+priv fn end_script(move s: Script) needs { base.net.Online } {
+    let Script { peer, cancel, .. } = move s
+    if move cancel is .Some(c) { c.release() }
+    peer.release()
+}
+
+priv fn perform(move s: Script) -> Vec<str> needs { base.net.Online } {
+    let seen: Vec<str> = []
+    if (try s.converse(mut seen)).is_ok() { while (try s.peer.read()).is_ok() {} }
+    end_script(move s)
+    seen
+}
+
+priv fn Script.converse(mut s: Script, mut seen: Vec<str>) needs { base.net.Online } fails { base.ws.Error } {
+    for reply in s.replies.clone() {
+        seen.push(s.peer.read_text()?)
+        if s.cancel is .Some(c) { c.cancel() }
+        for message in reply { s.peer.send(message)? }
+    }
+}
+
+fn Seat.requests(move s: Seat) -> Vec<str> {
+    let Seat { worker } = move s
+    std.sys.Thread.join(move worker)
+}

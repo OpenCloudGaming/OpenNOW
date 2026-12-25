@@ -47,7 +47,7 @@ priv fn field_shape(field: str) -> str {
     "$kind:key-spacing-${name != bare}"
 }
 
-priv fn is_ip(s: str) -> bool {
+fn is_ip(s: str) -> bool {
     (try std.sys.Ipv4Addr.parse(s)).is_ok() || (try std.sys.Ipv6Addr.parse(s)).is_ok()
 }
 

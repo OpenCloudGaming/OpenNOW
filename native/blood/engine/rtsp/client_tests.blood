@@ -1,0 +1,134 @@
+namespace engine.rtsp
+
+priv fn failure(result: Result<RtspResponse, NvstRtspError>) -> NvstRtspError {
+    match result { .Ok(r) => NvstRtspError.new("answered", "status ${r.status}"), .Err(e) => e.clone() }
+}
+
+priv fn describe(mut c: RtspClient) -> Result<RtspResponse, NvstRtspError> needs { Online } {
+    try c.request("DESCRIBE", "rtsps://seat.nvidiagrid.net:322", [], "")
+}
+
+priv fn refused() -> base.ws.Error { .Net(.Connect(.Other { code: 111 })) }
+
+test "startup cancellation and its deadline interrupt a request to a silent seat" {
+    provide { Bench } {
+        for cancel in [true, false] {
+            let cancellation = engine.EngineCancellation.new()
+            defer cancellation.release()
+            let Bout { client, seat } = scripted(7, [[]], if cancel { .Some(cancellation.share()) } else { .None })?
+            client.begin_startup(StartupBudget.new(cancellation.token(), if cancel { std.time.seconds(5) } else { std.time.millis(200) }))
+            let started = engine.time.now()
+            let error = failure(try client.request("OPTIONS", "rtsps://test:322", [], ""))
+            let took = engine.time.since(started, engine.time.now())
+            client.release()
+            let seen = seat.requests()
+            assert seen.len() == 1 && seen[0].starts_with("OPTIONS ")
+            assert error.code == (if cancel { "nvst-start-aborted" } else { "nvst-startup-timeout" })
+            assert took < std.time.seconds(1)
+        }
+    }
+}
+
+priv fn in_chunks(text: str, size: u64, binary: bool) -> Vec<base.ws.Message> {
+    let out: Vec<base.ws.Message> = []
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        out.push(if binary { .Binary(bytes[at..end].to_vec()) } else { .Text(std.text.from_utf8_lossy(bytes[at..end])) })
+        at = end
+    }
+    out
+}
+
+test "DESCRIBE takes large answers as text or binary, whole or split" {
+    provide { Bench } {
+        let body = std.text.repeat("a=x-nv-test:description\r\n", 12000)
+        assert body.len() > MAX_CONTROL_RESPONSE_BYTES
+        let answer = "RTSP/1.0 200 OK\r\nCSeq: 8\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        for (binary, chunk) in [(false, 1000000u64), (true, 1000000u64), (false, 16384u64), (true, 16384u64)] {
+            let Bout { client, seat } = scripted(7, [in_chunks(answer, chunk, binary)])?
+            let result = describe(mut client)
+            let drained = client.buffer.is_empty()
+            client.release()
+            let seen = seat.requests()
+            assert seen[0].starts_with("DESCRIBE ") && seen[0].contains("\r\nCSeq: 8\r\n")
+            let response = result?
+            assert response.status == 200 && response.body == body && drained
+        }
+    }
+}
+
+test "a request refuses an answer without end and a message over the limit" {
+    provide { Bench } {
+        let split: Vec<base.ws.Message> = [.Text(std.text.repeat("x", MAX_REQUEST_RESPONSE_BYTES)), .Text("x")]
+        let whole: Vec<base.ws.Message> = [.Text(std.text.repeat("x", MAX_REQUEST_RESPONSE_BYTES + 1))]
+        for (reply, text, drained) in [(split, "DESCRIBE response exceeds request buffer limit", false), (whole, "Space limit exceeded", true)] {
+            let Bout { client, seat } = scripted(7, [reply.clone()])?
+            let error = failure(describe(mut client))
+            let empty = client.buffer.is_empty()
+            client.release()
+            let _ = seat.requests()
+            assert error.code == "nvst-rtsp-failed" && error.message.contains(text) && empty == drained
+        }
+    }
+}
+
+test "a request's own deadline bounds a partial answer" {
+    provide { Bench } {
+        let Pair { client, peer } = socket_pair(0)?
+        defer { client.release(); peer.release() }
+        peer.send(.Text("RTSP/1.0 200 OK\r\nCSeq: 1\r\n"))?
+        let started = engine.time.now()
+        let error = failure(try client.request_with_timeout("SETUP", "streamid=video/0/0", [], "", std.time.millis(80)))
+        assert error.code == "nvst-rtsp-timeout"
+        assert engine.time.since(started, engine.time.now()) < std.time.seconds(1)
+    }
+}
+
+test "answers at the size limit are read, and larger ones refused before their body" {
+    let prefix = "RTSP/1.0 200 OK\r\nCSeq: 8\r\nContent-Length: "
+    let size = MAX_REQUEST_RESPONSE_BYTES - prefix.len() - "$MAX_REQUEST_RESPONSE_BYTES".len() - 4
+    let buffer = "$prefix$size\r\n\r\n${std.text.repeat("x", size)}"
+    assert buffer.len() == MAX_REQUEST_RESPONSE_BYTES
+    let .Some(response) = take_rtsp_response(mut buffer, 8)? else { fail NotFound {} }
+    assert response.body.len() == size && buffer.is_empty()
+    let declared = "$prefix$MAX_REQUEST_RESPONSE_BYTES\r\n\r\n"
+    match try take_rtsp_response(mut declared, 8) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("response exceeds request buffer limit")
+    }
+    let bounded = "${prefix}262144\r\n\r\n"
+    assert take_rtsp_response(mut bounded, 8)?.is_none()
+}
+
+test "only temporary connection failures are retried, three times at most" {
+    provide { protocol.log.LogSink } {
+        let attempts: u64 = 0
+        let value = connect_with_retry({ =>
+            attempts += 1
+            if attempts < 3 { Result<u64, base.ws.Error>.Err(refused()) } else { .Ok(42) }
+        })?
+        assert value == 42 && attempts == 3
+        for (error, tries, code) in [
+            (refused(), 3u64, "nvst-connect-failed"),
+            (base.ws.Error.Http { status: 503, location: .None }, 3u64, "nvst-service-unavailable"),
+            (base.ws.Error.Http { status: 403, location: .None }, 1u64, "nvst-signaling-forbidden"),
+        ] {
+            attempts = 0
+            match try connect_with_retry({ => attempts += 1; Result<u64, base.ws.Error>.Err(error.clone()) }) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.code == code && attempts == tries
+            }
+        }
+    }
+}
+
+test "HTTP refusals say what failed without quoting the answer" {
+    let busy = rtsp_connect_error(.Http { status: 503, location: .None })
+    assert busy.code == "nvst-service-unavailable" && busy.message.contains("HTTP 503")
+    for status in [400u16, 401, 403, 404] {
+        let code = rtsp_connect_error(.Http { status, location: .None }).code
+        assert code == (if status == 401 || status == 403 { "nvst-signaling-forbidden" } else { "nvst-signaling-rejected" })
+    }
+}

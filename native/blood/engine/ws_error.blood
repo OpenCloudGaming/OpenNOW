@@ -1,0 +1,50 @@
+/// What a WebSocket failure reads as in Rust.
+namespace engine
+
+/// `tungstenite::Error` as text.
+pub fn socket_error_text(e: base.ws.Error) -> str {
+    match e {
+        .ConnectionClosed => "Connection closed normally"
+        .AlreadyClosed => "Trying to work with closed connection"
+        .Net(cause) => "IO error: ${network_text(cause)}"
+        .Capacity { size, limit } => "Space limit exceeded: Message too long: $size > $limit"
+        .Protocol(name) => "WebSocket protocol error: ${protocol_text(name)}"
+        .WriteBufferFull => "Write buffer is full"
+        .Utf8 => "UTF-8 encoding error: invalid utf-8 sequence"
+        .Url => "URL error: URL scheme not supported"
+        .Http { status, .. } => "HTTP error: $status"
+        .HttpFormat => "HTTP format error: invalid format"
+    }
+}
+
+priv fn network_text(e: base.net.Error) -> str {
+    match e {
+        .TimedOut => "timed out"
+        .Cancelled => "operation interrupted"
+        .Dns => "failed to lookup address information"
+        .Connect(kind) | .Io(kind) => std.sys.IoKind.message(kind)
+        .Tls(why) => why.clone()
+    }
+}
+
+priv fn protocol_text(name: str) -> str {
+    match name {
+        "MissingConnectionUpgradeHeader" => "No \"Connection: upgrade\" header"
+        "MissingUpgradeWebSocketHeader" => "No \"Upgrade: websocket\" header"
+        "SecWebSocketAcceptKeyMismatch" => "Key mismatch in \"Sec-WebSocket-Accept\" header"
+        "SecWebSocketSubProtocolError" => "SubProtocol error"
+        "SendAfterClosing" => "Sending after closing is not allowed"
+        "ReceivedAfterClosing" => "Remote sent after having closed"
+        "NonZeroReservedBits" => "Reserved bits are non-zero"
+        "UnmaskedFrameFromClient" => "Received an unmasked frame from client"
+        "MaskedFrameFromServer" => "Received a masked frame from server"
+        "FragmentedControlFrame" => "Fragmented control frame"
+        "ControlFrameTooBig" => "Control frame too big (payload must be 125 bytes or less)"
+        "UnexpectedContinueFrame" => "Continue frame but nothing to continue"
+        "ExpectedFragment" => "While waiting for more fragments received"
+        "ResetWithoutClosingHandshake" => "Connection reset without closing handshake"
+        "InvalidOpcode" => "Encountered invalid opcode"
+        "InvalidCloseSequence" => "Invalid close sequence"
+        _ => name.clone()
+    }
+}

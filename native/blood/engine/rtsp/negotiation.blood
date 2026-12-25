@@ -280,3 +280,15 @@ priv fn push_quality_control(mut pending: Vec<Attribute>, control: str, fields: 
         pending.push(Attribute { name, value: "${base * 5 % 256}" })
     }
 }
+
+/// How the seat says it recovers from lost frames, with only the values it offered.
+pub fn recovery_policy(sdp: str, mut notes: Notes) -> std.json.Value {
+    let out = engine.json.Object.new()
+    for (key, name) in [("refPicInvalidation", "video[0].refPicInvalidation"), ("enableRecoveryMode", "general.enableRecoveryMode"), ("enableIntraRefreshInRecoveryMode", "general.enableIntraRefreshInRecoveryMode")] {
+        out.set(key, match offered_bool(sdp, name, mut notes) { .Some(b) => engine.json.boolean(b), .None => std.json.Value.Null })
+    }
+    for (key, name) in [("streamRecoveryType", "video[0].streamRecoveryType"), ("framesWithInvalidRefThreshold", "video[0].framesWithInvalidRefThreshold"), ("recoveryModeTriggerThresholdMs", "general.recoveryModeTriggerThresholdMs"), ("encoderLtrFeatureSetting", "video[0].encoderLtrFeatureSetting")] {
+        out.set(key, match offered_u32(sdp, name, mut notes) { .Some(n) => std.json.Value.from_u64(n.to_u64()), .None => std.json.Value.Null })
+    }
+    out.finish()
+}

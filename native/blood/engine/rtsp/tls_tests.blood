@@ -1,0 +1,173 @@
+namespace engine.rtsp
+
+/// How the seat treats a connection.
+@derive(Copy, Eq) priv enum Conduct { SilentTcp, SilentTls, Serve, Redirect }
+
+priv linear struct TlsSeat { server: base.fixture.Server, tls: base.tls.Config, conduct: Conduct, asked: Option<engine.EngineCancellation> }
+
+/// What a client sees of a [[TlsSeat]] running on its own thread.
+priv linear struct Host { url: str, trust: base.tls.Config, worker: std.sys.Thread<str> }
+
+priv linear struct Made { server: base.fixture.Server, tls: base.tls.Config, trust: base.tls.Config }
+
+priv fn prepare(names: str, versions: (i64, i64)) -> Made needs { Online, base.tls.Issuer } fails { base.tls.Error } {
+    let id = base.tls.self_signed(names)?
+    let server = match move try base.fixture.Server.new() { .Ok(s) => move s, .Err(_) => fail base.tls.Error { reason: "no socket" } }
+    let trust = match move try base.tls.Config.client(.Pem(id.cert.clone())) { .Ok(c) => move c, .Err(e) => { base.fixture.Server.release(move server); fail e } }
+    let tls = match move try base.tls.Config.server(id.cert, id.key) {
+        .Ok(c) => move c
+        .Err(e) => { base.fixture.Server.release(move server); base.tls.Config.release(move trust); fail e }
+    }
+    tls.set_versions(versions.0, versions.1)
+    Made { server: move server, tls: move tls, trust: move trust }
+}
+
+/// A seat with a certificate for `names`. `asked` is cancelled once the client has sent something.
+priv fn host(names: str, conduct: Conduct, versions: (i64, i64), move asked: Option<engine.EngineCancellation>) -> Host needs { std.sys.Threads, Online, base.tls.Issuer } fails { base.tls.Error, std.sys.IoError } {
+    let made = match move try prepare(names, versions) { .Ok(m) => move m, .Err(e) => { if move asked is .Some(c) { c.release() }; fail e } }
+    let Made { server, tls, trust } = move made
+    let url = "rtsps://127.0.0.1:${server.port}"
+    match move std.sys.Thread.spawn(move TlsSeat { server: move server, tls: move tls, conduct, asked: move asked }, { move s => attend(move s) }) {
+        .Ok(worker) => Host { url, trust: move trust, worker: move worker }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.release()
+            base.tls.Config.release(move trust)
+            fail error
+        }
+    }
+}
+
+/// What the seat saw.
+priv fn Host.finish(move h: Host) -> str needs { base.tls.Native } {
+    let Host { trust, worker, .. } = move h
+    base.tls.Config.release(move trust)
+    std.sys.Thread.join(move worker)
+}
+
+priv fn TlsSeat.release(move s: TlsSeat) needs { base.net.Online } {
+    let TlsSeat { server, tls, asked, .. } = move s
+    base.fixture.Server.release(move server)
+    base.tls.Config.release(move tls)
+    if move asked is .Some(c) { c.release() }
+}
+
+priv fn attend(move s: TlsSeat) -> str needs { base.net.Online } {
+    let seen = match try s.serve() { .Ok(text) => text, .Err(e) => e.detail() }
+    s.release()
+    seen
+}
+
+priv fn TlsSeat.accept(s: TlsSeat) -> base.net.Stream needs { base.net.Online } fails { base.ws.Error } {
+    let stream = match move try s.server.accept() { .Ok(x) => move x, .Err(e) => fail .Net(e) }
+    if s.conduct == .SilentTcp { return move stream }
+    match try stream.accept_tls(s.tls, soon()) {
+        .Ok(_) => move stream
+        .Err(e) => { base.net.Stream.close(move stream); fail .Net(e) }
+    }
+}
+
+priv fn TlsSeat.serve(s: TlsSeat) -> str needs { base.net.Online } fails { base.ws.Error } {
+    let stream = s.accept()?
+    if s.conduct == .SilentTcp || s.conduct == .SilentTls {
+        let data = std.bytes.Bytes.new()
+        while (try stream.read(mut data, 4096, soon(), never)) is .Ok(.Data(_)) {
+            if s.asked is .Some(c) { c.cancel() }
+        }
+        base.net.Stream.close(move stream)
+        return "${data.len() > 0}"
+    }
+    let head = read_head(mut stream)
+    if s.conduct == .Redirect {
+        let moved = "HTTP/1.1 302 Found\r\nLocation: wss://127.0.0.1:${s.server.port}/redirected\r\nContent-Length: 0\r\n\r\n"
+        let _ = try stream.write_all(moved, soon(), never)
+        base.net.Stream.close(move stream)
+        stream = s.accept()?
+        head = read_head(mut stream)
+    }
+    let version = stream.tls_version()
+    let key = ""
+    let named = false
+    for line in head.split("\r\n") {
+        if engine.text.strip_prefix(line, "Sec-WebSocket-Key: ") is .Some(k) { key = k.clone() }
+        if line == "x-nv-sessionid: tls-version-test" { named = true }
+    }
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${base.ws.accept_key(key)}\r\n\r\n"
+    let _ = try stream.write_all(answer, soon(), never)
+    let peer = Peer { socket: base.ws.Socket.over(move stream, false, socket_options([]), std.bytes.Bytes.new()) }
+    let request = try peer.read_text()
+    let sent = try peer.send(.Text("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"))
+    peer.release()
+    sent?
+    "$version named=$named redirected=${head.starts_with("GET /redirected ")} ${engine.text.before(request?, "Request-Id")}"
+}
+
+/// The head of a request, or as much of it as came.
+priv fn read_head(mut stream: base.net.Stream) -> str needs { base.net.Online } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(data)
+        if text.contains("\r\n\r\n") || text.len() > 8192 { return text }
+        if !((try stream.read(mut data, 4096, soon(), never)) is .Ok(.Data(_))) { return text }
+    }
+}
+
+const BOTH: (i64, i64) = (0x0303, 0x0304)
+
+/// Connects and asks once; returns the failure code or the answer's status.
+priv fn visit(url: str, trust: base.tls.Config, move budget: StartupBudget) -> str needs { Online } {
+    let connected = match move try RtspClient.connect(url, "tls-version-test", trust, move budget) {
+        .Ok(c) => move c
+        .Err(e) => return e.code.clone()
+    }
+    let Connected { client, target } = move connected
+    let answer = try client.request("OPTIONS", target, [], "")
+    client.release()
+    match answer { .Ok(r) => "${r.status}", .Err(e) => e.code.clone() }
+}
+
+test "RTSPS works over TLS 1.2 and 1.3, prefers 1.3 and follows a redirect" {
+    provide { Bench } {
+        for (versions, expected, conduct) in [((0x0303i64, 0x0303i64), "TLSv1.2", Conduct.Serve), ((0x0304i64, 0x0304i64), "TLSv1.3", Conduct.Serve), (BOTH, "TLSv1.3", Conduct.Serve), (BOTH, "TLSv1.3", Conduct.Redirect)] {
+            let seat = host("IP:127.0.0.1", conduct, versions, .None)?
+            let cancellation = engine.EngineCancellation.new()
+            let status = visit(seat.url, seat.trust, StartupBudget.new(cancellation.token(), std.time.seconds(5)))
+            cancellation.release()
+            let url = seat.url.clone()
+            let seen = seat.finish()
+            assert seen == "$expected named=true redirected=${conduct == .Redirect} OPTIONS $url RTSP/1.0\r\nCSeq: 1\r\n"
+            assert status == "200"
+        }
+    }
+}
+
+test "startup cancellation and its deadline interrupt connecting to a silent seat" {
+    provide { Bench } {
+        for conduct in [Conduct.SilentTcp, Conduct.SilentTls] {
+            for cancel in [true, false] {
+                let cancellation = engine.EngineCancellation.new()
+                defer cancellation.release()
+                let seat = host("IP:127.0.0.1", conduct, BOTH, if cancel { .Some(cancellation.share()) } else { .None })?
+                let started = engine.time.now()
+                let code = visit(seat.url, seat.trust, StartupBudget.new(cancellation.token(), if cancel { std.time.seconds(5) } else { std.time.millis(200) }))
+                let took = engine.time.since(started, engine.time.now())
+                let seen = seat.finish()
+                assert seen == "true" && took < std.time.seconds(1)
+                assert code == (if cancel { "nvst-start-aborted" } else { "nvst-startup-timeout" })
+            }
+        }
+    }
+}
+
+test "a certificate for another host is refused" {
+    provide { Bench } {
+        let seat = host("DNS:localhost", .Serve, BOTH, .None)?
+        let cancellation = engine.EngineCancellation.new()
+        let code = visit(seat.url, seat.trust, StartupBudget.new(cancellation.token(), std.time.seconds(5)))
+        cancellation.release()
+        // A failed connection is retried, and the seat takes one.
+        let seen = seat.finish()
+        assert code == "nvst-connect-failed" || code == "nvst-signaling-rejected"
+        assert !seen.contains("OPTIONS")
+    }
+}

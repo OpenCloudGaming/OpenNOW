@@ -1,0 +1,386 @@
+/// Negotiates a session with one of the seat's RTSPS endpoints, the port of `prepare_owned_nvst`.
+namespace engine.rtsp
+
+/// A dead media leg otherwise leaves its last frame on screen while audio goes on. The official
+/// receiver gives up after the same eight seconds.
+pub const VIDEO_TIMEOUT_MS: u64 = 8000
+
+/// The sockets this session reserved, and what the seat is told about them.
+pub struct LocalBundle {
+    pub client_port: u16
+    pub mjolnir_port: u16
+    pub ice_username_fragment: str
+    pub ice_password: str
+    pub dtls_fingerprint: str
+}
+
+/// The way to the media peer: our address on it, and the video packet size it carries.
+pub struct MediaRoute {
+    pub local_address: str
+    pub video_packet_size: u64
+}
+
+/// A negotiated session that has not started playing. Releasing it tells the seat to end it.
+pub linear struct PreparedNvstRtspSession {
+    client: RtspClient
+    ping: NvstControlPing
+    target: str
+    common_headers: Vec<(str, str)>
+    rtsp_session: str
+    disable_play: bool
+    announce_body: str
+    announced: bool
+    pub handoff: std.json.Value
+    pub media_config: platform.MediaStreamConfig
+}
+
+pub fn video_startup_timeout_ms() -> u64 { if std.os.target() is .Windows { 60000 } else { VIDEO_TIMEOUT_MS } }
+
+/// Polls `ready` every 10 ms until it says yes, fails or `timeout` passes.
+pub fn wait_authenticated_transport(ready: () -> Result<bool, NvstRtspError> from { ready }, timeout: std.time.Duration) needs { std.sys.Clock } fails { NvstRtspError } {
+    let deadline = engine.time.after(engine.time.now(), timeout)
+    loop {
+        match ready() { .Ok(true) => return, .Ok(false) => {}, .Err(e) => fail e.clone() }
+        let left = remaining(deadline)
+        if left.ns == 0 {
+            fail NvstRtspError.new("nvst-transport-ready-timeout", "NVST transport did not authenticate before the startup deadline")
+        }
+        std.sys.Clock.sleep(shorter(left, std.time.millis(10)))
+    }
+}
+
+/// `route` is asked for the way to the bundle peer and to the video peer's address.
+pub fn prepare_owned_nvst(
+    context: protocol.SessionContext, local: LocalBundle, tls: base.tls.Config, move token: engine.StartupToken,
+    route: (std.sys.SocketAddr, str) -> Result<MediaRoute, NvstRtspError> from { route },
+) -> PreparedNvstRtspSession needs { Online } fails { NvstRtspError } {
+    let startup = StartupBudget.new(move token, REQUEST_TIMEOUT)
+    defer startup.release()
+    startup.check()?
+    let endpoints: Vec<Option<str>> = []
+    if context.session.extra.get("rtspsEndpoints") is .Some(.List { items }) {
+        for i in 0..items.len() { endpoints.push(items[i].as_str()) }
+    }
+    let session_id = engine.text.trim(context.session.session_id)
+    if session_id.is_empty() { fail NvstRtspError.new("invalid-session", "NVST negotiation requires a session ID") }
+    try_signaling_endpoints(endpoints, { endpoint => try prepare_on_endpoint(context, local, tls, session_id, endpoint, startup.share(), route) })?
+}
+
+/// Tries the endpoints in order. Only a failure to reach one moves on to the next.
+fn try_signaling_endpoints<T: ?Discard>(endpoints: Vec<Option<str>>, handshake: (str) -> Result<T, NvstRtspError> from { handshake }) -> T needs { protocol.log.LogSink } fails { NvstRtspError } {
+    let total = endpoints.len()
+    let summary = ""
+    let last = NvstRtspError.new("missing-rtsps-endpoint", "CloudMatch did not provide an RTSPS endpoint for NVST")
+    if total == 0 { fail last }
+    for i in 0..total {
+        let at = i + 1
+        protocol.log.log_line("INFO", "rtsps", "signaling-attempt endpoint=$at/$total")
+        let attempt = match endpoints[i] {
+            .Some(endpoint) => handshake(endpoint)
+            .None => Result<T, NvstRtspError>.Err(NvstRtspError.new("invalid-rtsps-endpoint", "RTSPS endpoint is not a URL string"))
+        }
+        match move attempt {
+            .Ok(session) => return move session
+            .Err(e) => {
+                protocol.log.log_line("WARN", "rtsps", "signaling-failed endpoint=$at/$total code=${e.code}")
+                match e.code {
+                    "nvst-connect-failed" | "nvst-connect-timeout" | "nvst-network-failed" | "nvst-rtsp-timeout" | "nvst-service-unavailable" => {}
+                    _ => fail e
+                }
+                if i > 0 { summary.push(", ") }
+                summary.push("$at:${e.code}")
+                last = e
+            }
+        }
+    }
+    fail NvstRtspError.new(last.code, "All $total NVST signaling endpoints failed ($summary); last: ${last.message}")
+}
+
+priv struct BundleEndpoint { ip: str, port: u32, source: str }
+
+/// The ICE and DTLS peer. CloudMatch's BUNDLE connection (usage 17) wins over the VIDEO one (usage 2),
+/// which alliance seats publish as a separate NAT mapping.
+fn bundle_endpoint(session: protocol.Session) -> Option<BundleEndpoint> {
+    if session.connection_info is .Some(list) {
+        for i in 0..list.len() {
+            let c = list[i]
+            let ip = (c.ip ?? "").clone()
+            if c.usage == 17 && c.port >= 1 && c.port <= 65535 && is_ip(ip) {
+                return .Some(BundleEndpoint { ip, port: c.port, source: "cloudmatch-bundle" })
+            }
+        }
+    }
+    let .Some(media) = session.media_connection_info else { return .None }
+    .Some(BundleEndpoint { ip: media.ip.clone(), port: media.port, source: "cloudmatch-media" })
+}
+
+fn connection_usage_summary(session: protocol.Session) -> str {
+    let out = ""
+    if session.connection_info is .Some(list) {
+        for i in 0..list.len() { out.push("${if i > 0 { "," } else { "" }}${list[i].usage}:${list[i].port}") }
+    }
+    out
+}
+
+priv fn write_notes(notes: Notes) needs { protocol.log.LogSink } {
+    for note in notes.lines { protocol.log.log_line(note.level, note.area, note.message) }
+}
+
+/// Logs the notes even when the step failed.
+priv fn noted<T>(move result: Result<T, NvstRtspError>, mut notes: Notes) -> T needs { protocol.log.LogSink } fails { NvstRtspError } {
+    write_notes(notes)
+    notes = Notes.new()
+    move result?
+}
+
+priv fn prepare_on_endpoint(
+    context: protocol.SessionContext, local: LocalBundle, tls: base.tls.Config, session_id: str, endpoint: str,
+    move startup: StartupBudget, route: (std.sys.SocketAddr, str) -> Result<MediaRoute, NvstRtspError> from { route },
+) -> PreparedNvstRtspSession needs { Online } fails { NvstRtspError } {
+    let stage = protocol.log.Stage.begin("rtsps.connect")
+    let connected = try RtspClient.connect(endpoint, session_id, tls, move startup)
+    if connected.is_ok() { stage.complete() }
+    protocol.log.Stage.end(move stage)
+    let Connected { client, target } = move connected?
+    let host = engine.text.strip_prefix(target, "rtsps://") ?? target.clone()
+    let common: Vec<(str, str)> = [("X-GS-Version", "14.2"), ("Host", host), ("x-nv-sessionid", session_id.clone())]
+    match move try negotiate_handoff(mut client, context, local, target, common, route) {
+        .Ok(n) => {
+            let Negotiated { rtsp_session, disable_play, announce_body, handoff, media_config } = move n
+            PreparedNvstRtspSession {
+                client: move client, ping: NvstControlPing.new(), target, common_headers: common, rtsp_session, disable_play
+                announce_body, announced: false, handoff: move handoff, media_config
+            }
+        }
+        .Err(e) => { client.release(); fail e }
+    }
+}
+
+priv struct Negotiated {
+    rtsp_session: str
+    disable_play: bool
+    announce_body: str
+    handoff: std.json.Value
+    media_config: platform.MediaStreamConfig
+}
+
+priv fn missing_credentials(message: str) -> NvstRtspError { NvstRtspError.new("missing-ice-credentials", message) }
+
+priv fn is_on(sdp: str, name: str) -> bool { (sdp_attribute(sdp, name) ?? "") == "1" }
+
+priv fn negotiate_handoff(
+    mut client: RtspClient, context: protocol.SessionContext, local: LocalBundle, target: str, common: Vec<(str, str)>,
+    route: (std.sys.SocketAddr, str) -> Result<MediaRoute, NvstRtspError> from { route },
+) -> Negotiated needs { Online } fails { NvstRtspError } {
+    let notes = Notes.new()
+    let options = client.request("OPTIONS", target, common, "")?
+    noted(try ensure_rtsp_ok("OPTIONS", options, mut notes), mut notes)?
+    let describe_headers = common.clone()
+    describe_headers.push(("Accept", "application/sdp"))
+    describe_headers.push(("x-nv-abtesting", "2"))
+    let describe = client.request("DESCRIBE", target, describe_headers, "")?
+    noted(try ensure_rtsp_ok("DESCRIBE", describe, mut notes), mut notes)?
+    let offer = describe.body.clone()
+    protocol.log.log_line("INFO", "rtsps", "describe-shape ${describe_media_shape(offer)}")
+    let stream = engine.media_stream_config(context)
+    let announced = announce_stream(context, stream)
+    protocol.log.log_line("INFO", "nvst-color", "color=${stream.color_quality.protocol_name()} hdr=${stream.hdr} announce=${quoted_list(announce_color_lines(announced))}")
+
+    let rtsp_session = engine.text.trim(engine.text.before(describe.header("session") ?? "", ";"))
+    if rtsp_session.is_empty() { fail NvstRtspError.new("nvst-rtsp-failed", "DESCRIBE did not include a session") }
+    let .Some(video_control) = media_control(offer, "video") else {
+        fail NvstRtspError.new("missing-video-control", "DESCRIBE did not include a video control stream")
+    }
+    let qos = video_qos_offers(offer)
+    qos.validate()?
+    let max_report = qos_messages_size(offer, transport.MIN_CONTROL_REPORT_BYTES, transport.MAX_CONTROL_REPORT_BYTES)?
+    let described_ping_version = engine.text.parse_u8(sdp_attribute(offer, "general.pingVersion") ?? "") ?? 6
+    if !is_on(offer, "general.nativeRtcOnBundlePort") {
+        fail NvstRtspError.new("nvst-legacy-transport-unsupported", "This seat requires the retired multi-socket NVST transport")
+    }
+    let rtcp_on_sctp = is_on(offer, "general.rtcpOnSctp")
+    let microphone_available = negotiate_microphone(offer)
+
+    let setup_headers = common.clone()
+    setup_headers.push(("Session", rtsp_session.clone()))
+    setup_headers.push(("x-nv-ping", "$described_ping_version"))
+    let bundle = bundle_endpoint(context.session)
+    let described_unified = offered_bool(offer, "general.enableUnifiedSocket", mut notes) ?? false
+    write_notes(notes)
+    notes = Notes.new()
+    let source = match bundle { .Some(b) => b.source.clone(), .None => "setup" }
+    protocol.log.log_line("INFO", "rtsps", "bundle-route source=$source unified_socket=$described_unified server_bundle_port=${sdp_attribute(offer, "general.serverBundlePort") ?? ""} rtc_video_on_native_bundle=${sdp_attribute(offer, "general.rtcVideoOnNativeBundle") ?? ""} connection_usages=[${connection_usage_summary(context.session)}]")
+    let setup = client.setup_video(video_control, target, setup_headers, if described_unified { local.client_port } else { local.mjolnir_port }, fallback_peer(bundle))?
+
+    let bundle_ip = match bundle { .Some(b) => b.ip.clone(), .None => setup.peer.ip.clone() }
+    let bundle_port = match bundle { .Some(b) => b.port, .None => setup.peer.port.to_u32() }
+    if bundle_port == 0 || bundle_port > 65535 { fail NvstRtspError.new("invalid-media-peer", "NVST media peer port is invalid") }
+    let bundle_peer = std.sys.SocketAddr.parse_ip(bundle_ip, bundle_port.to_u16()) catch {
+        _ => fail NvstRtspError.new("invalid-media-peer", "NVST media peer is not an IP address")
+    }
+    let bundle_peer_ip = std.sys.SocketAddr.ip(bundle_peer).text()
+    let unified = described_unified || setup.bundle_fallback
+    let video = if unified { VideoPeer { ip: bundle_peer_ip.clone(), port: bundle_port.to_u16(), port_end: bundle_port.to_u16() } } else { setup.peer.clone() }
+    let video_local_port = if unified { local.client_port } else { local.mjolnir_port }
+    let way = route(bundle_peer, video.ip)?
+    protocol.log.log_line("INFO", "transport", "NVST media route local=${way.local_address} bundlePort=${local.client_port} videoPort=$video_local_port bundlePeer=${bundle_peer.text()} videoPeer=${video.ip}:${video.port} unifiedSocket=$unified")
+
+    let setup_payload = setup.response.header("x-nv-ping-payload")
+    let ping_version = engine.text.parse_u8(setup.response.header("x-nv-ping") ?? "") ?? described_ping_version
+    if ping_version == 6 && setup_payload.is_none() {
+        fail missing_credentials("SETUP selected ping version 6 without an X-Nv-Ping-Payload")
+    }
+    let bundle_username: Option<str> = if ping_version == 6 { bundle_natt_username(offer) } else { .None }
+    let described_ufrag = sdp_attribute(offer, "general.iceUserNameFragmentV2")
+    if described_ufrag.is_none() { described_ufrag = sdp_attribute(offer, "general.iceUsernameFragment") }
+    let .Some(remote_ufrag) = resolve_remote_ufrag(setup_payload, described_ufrag, bundle_username, ping_version) else {
+        fail missing_credentials("NVST negotiation did not provide a remote ICE username fragment")
+    }
+    let ping_payload = setup_payload ?? "PING"
+    let remote_password = sdp_attribute(offer, "general.icePasswordV2")
+    if remote_password.is_none() { remote_password = sdp_attribute(offer, "general.iceUsernamePwd") }
+    let .Some(password) = remote_password else { fail missing_credentials("DESCRIBE did not return NVST ICE credentials") }
+    let fingerprint = sdp_attribute(offer, "general.dtlsFingerprintV2")
+    if fingerprint.is_none() { fingerprint = sdp_attribute(offer, "general.dtlsFingerprint") }
+    let key = runtime_key(offer) ?? random_runtime_key()
+    let srtp_profile = advertised_srtp_profile(setup.response, offer) ?? "AEAD_AES_256_GCM_8"
+    let salt = ""
+    std.text.push_hex_u64_upper(mut salt, key.key_id.to_u64(), 24)
+
+    let audio = engine.json.Object.new()
+    audio.set_u64("payloadType", 111)
+    audio.set_str("codec", "opus")
+    audio.set_u64("clockRateHz", 48000)
+    audio.set_u64("channels", 2)
+    audio.set_str("mid", "0")
+    let out = engine.json.Object.new()
+    out.set_u64("clientUdpPort", local.client_port.to_u64())
+    out.set_u64("packetSize", way.video_packet_size)
+    out.set("mjolnirUdpPort", if unified { std.json.Value.Null } else { std.json.Value.from_u64(local.mjolnir_port.to_u64()) })
+    out.set_bool("unifiedSocket", unified)
+    out.set_str("videoPeerIp", video.ip)
+    out.set_u64("videoPeerPort", video.port.to_u64())
+    out.set_u64("videoPeerPortEnd", video.port_end.to_u64())
+    out.set_str("srtpAesKeyHex", key.key_hex)
+    out.set_u64("srtpKeyId", key.key_id.to_u64())
+    out.set_str("srtpSaltHex", salt)
+    out.set_str("srtpProfile", srtp_profile)
+    out.set_str("pingPayload", ping_payload)
+    out.set_u64("pingVersion", ping_version.to_u64())
+    out.set_str("localIceUsernameFragment", local.ice_username_fragment)
+    out.set_str("localIcePassword", local.ice_password)
+    out.set_str("remoteIceUsernameFragment", remote_ufrag)
+    out.set_str("remoteIcePassword", password)
+    out.set_str("localDtlsFingerprint", local.dtls_fingerprint)
+    out.set("remoteDtlsFingerprint", match fingerprint { .Some(f) => engine.json.text(f), .None => std.json.Value.Null })
+    out.set_bool("rtcpOnSctp", rtcp_on_sctp)
+    out.set_u64("hidDeviceMask", match sdp_attribute(offer, "ri.hidDeviceMask") { .Some(mask) => parse_hid_device_mask(mask).to_u64(), .None => 0 })
+    out.set_bool("microphoneOnBundle", microphone_available)
+    out.set_str("codec", announced.codec)
+    out.set("audioTrack", audio.finish())
+    out.set_u64("timeoutMs", VIDEO_TIMEOUT_MS)
+    out.set_u64("startupTimeoutMs", video_startup_timeout_ms())
+    qos.add_to_handoff(mut out)
+    if max_report is .Some(n) { out.set_u64("maxQosMessagesSize", n) }
+    if bundle_username is .Some(username) { out.set_str("bundleNattRemoteUsername", username) }
+    out.set_str("bundlePeerIp", bundle_peer_ip)
+    out.set_u64("bundlePeerPort", bundle_port.to_u64())
+    out.set("recoveryPolicy", recovery_policy(offer, mut notes))
+    write_notes(notes)
+    notes = Notes.new()
+
+    // Only the shape of the transport is logged, never SDP, media keys or ICE credentials.
+    protocol.log.log_line("INFO", "nvst-handoff", "video_local_port=$video_local_port bundle_local_port=${local.client_port} video_peer_port=${video.port} video_peer_port_end=${video.port_end} bundle_peer_port=$bundle_port same_peer_host=${bundle_peer_ip == video.ip} unified_socket=$unified ping_version=$ping_version ping_bytes=${ping_payload.len()} legacy_ping_payload=${ping_payload == "PING"} srtp_profile=$srtp_profile rtcp_on_sctp=$rtcp_on_sctp sockets_retained=true reachability=unverified video_startup_timeout_ms=${video_startup_timeout_ms()} video_idle_timeout_ms=$VIDEO_TIMEOUT_MS")
+
+    let body = build_announce(announced, AnnounceParams {
+        key: key.key_hex.clone(), key_id: key.key_id, port: local.client_port, address: way.local_address.clone()
+        ufrag: local.ice_username_fragment.clone(), password: local.ice_password.clone(), fingerprint: local.dtls_fingerprint.clone()
+        video_port: video.port, video_packet_size: way.video_packet_size, rtcp_on_sctp, microphone_available
+        qos_timings_v5: qos.uses_v5_timings(), unified_socket: unified
+    })
+    let effective = noted(try negotiated_announce(body, offer, mut out, mut notes), mut notes)?
+    Negotiated {
+        rtsp_session, disable_play: is_on(offer, "general.disablePlay"), announce_body: omit_server_announce_attributes(effective, offer)
+        handoff: out.finish(), media_config: stream
+    }
+}
+
+/// The CloudMatch bundle peer, for seats that leave Transport out of their SETUP answer.
+priv fn fallback_peer(bundle: Option<BundleEndpoint>) -> Option<VideoPeer> {
+    let .Some(b) = bundle else { return .None }
+    if b.port == 0 || b.port > 65535 || !is_ip(b.ip) { return .None }
+    .Some(VideoPeer { ip: b.ip.clone(), port: b.port.to_u16(), port_end: b.port.to_u16() })
+}
+
+fn announce_stream(context: protocol.SessionContext, stream: platform.MediaStreamConfig) -> AnnounceStream {
+    let accepted = engine.accepted_profile(context)
+    let (width, height) = resolution(accepted, context.settings)
+    AnnounceStream {
+        width, height, fps: negotiated_fps(accepted, context.settings), bitrate_kbps: advertised_bitrate_kbps(context.settings)
+        codec: negotiated_codec(accepted, context.settings)
+        dynamic_streaming_mode: negotiated_dynamic_streaming_mode(accepted, context.settings)
+        bit_depth: stream.color_quality.bit_depth(), is_444: stream.color_quality.is_444(), hdr: stream.hdr
+    }
+}
+
+priv fn quoted_list(lines: Vec<str>) -> str {
+    let out = "["
+    for i in 0..lines.len() { out.push("${if i > 0 { ", " } else { "" }}\"${lines[i]}\"") }
+    out.push("]")
+    out
+}
+
+/// For seats that leave the key to us.
+priv fn random_runtime_key() -> RuntimeKey needs { base.crypto.Native } {
+    let key_hex = ""
+    for byte in base.crypto.random_bytes(32) { std.text.push_hex_u64_upper(mut key_hex, byte.to_u64(), 2) }
+    RuntimeKey { key_hex, key_id: base.crypto.random_u32() }
+}
+
+pub fn PreparedNvstRtspSession.check_startup(p: PreparedNvstRtspSession) needs { std.sys.Clock } fails { NvstRtspError } {
+    p.client.check_startup()?
+}
+
+priv fn PreparedNvstRtspSession.session_headers(p: PreparedNvstRtspSession) -> Vec<(str, str)> {
+    let headers = p.common_headers.clone()
+    headers.push(("Session", p.rtsp_session.clone()))
+    headers
+}
+
+pub fn PreparedNvstRtspSession.announce(mut p: PreparedNvstRtspSession) needs { Online } fails { NvstRtspError } {
+    if p.announced { return }
+    let headers = p.session_headers()
+    headers.push(("Content-Type", "application/sdp"))
+    let answer = p.client.request("ANNOUNCE", p.target, headers, p.announce_body)?
+    let notes = Notes.new()
+    noted(try ensure_rtsp_ok("ANNOUNCE", answer, mut notes), mut notes)?
+    p.announced = true
+}
+
+/// Starts playback and keeps the connection alive from then on.
+pub fn PreparedNvstRtspSession.finish(move p: PreparedNvstRtspSession) -> ActiveNvstRtspSession needs { std.sys.Threads, Online } fails { NvstRtspError } {
+    match try p.play() { .Ok(_) => {}, .Err(e) => { p.release(); fail e } }
+    let PreparedNvstRtspSession { client, ping, .. } = move p
+    client.end_startup()
+    ActiveNvstRtspSession.spawn(move client, move ping)?
+}
+
+priv fn PreparedNvstRtspSession.play(mut p: PreparedNvstRtspSession) needs { Online } fails { NvstRtspError } {
+    p.announce()?
+    if !p.disable_play {
+        let answer = p.client.request("PLAY", p.target, p.session_headers(), "")?
+        let notes = Notes.new()
+        noted(try ensure_rtsp_ok("PLAY", answer, mut notes), mut notes)?
+    }
+    p.check_startup()?
+}
+
+/// Ends the session on the seat, waiting at most a second for its answer.
+pub fn PreparedNvstRtspSession.release(move p: PreparedNvstRtspSession) needs { Online } {
+    p.client.end_startup()
+    let _ = try p.client.request_with_timeout("TEARDOWN", p.target, p.session_headers(), "", std.time.seconds(1))
+    let _ = try p.client.socket.close(.None)
+    let PreparedNvstRtspSession { client, ping, .. } = move p
+    client.release()
+    ping.release()
+}

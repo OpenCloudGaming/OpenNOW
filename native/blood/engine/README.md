@@ -6,7 +6,10 @@ Port of `opennow-streamer-core`.
 |---|---|
 | `text.blood`, `json.blood` | Rust `str` and `serde_json::Map` rules the port keeps |
 | `rtsp/sdp.blood`, `qos.blood`, `response.blood`, `endpoint.blood`, `announce.blood` | the parsing and building parts of `nvst_rtsp.rs`, and `nvst_rtsp_color.rs` |
-| `rtsp/negotiation.blood` | `nvst_rtsp_negotiation.rs`, except `recovery_policy` |
+| `rtsp/negotiation.blood` | `nvst_rtsp_negotiation.rs` |
+| `rtsp/budget.blood`, `client.blood`, `setup.blood`, `session.blood`, `active.blood` | the connection, video SETUP, negotiation and keepalive in `nvst_rtsp.rs` |
+| `ws_error.blood` | the text of tungstenite's errors |
+| `stream_config.blood` | `media_stream_config` from `lib.rs` |
 | `events.blood` | `EventSender` from `lib.rs` |
 | `telemetry.blood`, `queue_drops.blood`, `decode_progress.blood`, `startup.blood` | the Rust files of the same names |
 | `rtsp/diagnostics.blood` | `nvst_rtsp_transport_diagnostics.rs` |
@@ -16,9 +19,11 @@ Port of `opennow-streamer-core`.
 | `time.blood` | `Instant` arithmetic |
 | `parity/` | runs the ported code and the Rust source on the same generated inputs: `parity/rust/run.sh` |
 
-Not ported yet: the RTSPS client and session, `recovery_policy`, the signaling connection, WebRTC input
-and the session worker, the microphone, and the engine itself. The two tests in `startup.rs` that drive
-`Engine` come with it.
+Not ported yet: the signaling connection, WebRTC input and the session worker, the microphone, and the
+engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
+
+Known gap: a DNS lookup cannot be interrupted. Rust stops waiting for one at the five-second connect
+limit or on cancel; here a name server that never answers can hold up a session start or its cancellation.
 
 ## Interface changes
 
@@ -33,3 +38,7 @@ and the session worker, the microphone, and the engine itself. The two tests in 
 - `nvst_answer` takes an `AnswerStream` with the five values it reads from `MediaStreamConfig`.
 - `Progress.observe_timings` and `presented` replace `observe_feedback`.
 - `RemoteCandidate` stands in for the transport crate's `IceCandidate`.
+- `prepare_owned_nvst` takes the reserved ports with their ICE and DTLS identity as a `LocalBundle`, the TLS
+  settings, and `route`, which gives our address towards the media peer and the video packet size.
+- `RtspClient`, `NvstControlPing`, `PreparedNvstRtspSession` and `ActiveNvstRtspSession` are linear. Where Rust
+  drops them, call `release`, or `shutdown` for the active session.

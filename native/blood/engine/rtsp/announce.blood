@@ -88,10 +88,13 @@ pub fn negotiated_dynamic_streaming_mode(profile: Option<view std.json.Value>, s
 /// NVST color encoding, matching the official wire format: depth is literal (8 or 10) and chroma
 /// is the 4:4:4 flag. `chroma_format_idc` values are not the wire enum: seats end a 10-bit session
 /// that carries them with 0x800e8605. `dynamicRangeMode` is sent only for HDR.
-priv fn push_color_lines(mut lines: Vec<str>, stream: AnnounceStream) {
-    lines.push("a=x-nv-video[0].bitDepth:${stream.bit_depth}")
-    lines.push("a=x-nv-video[0].chromaFormat:${flag(stream.is_444)}")
+fn announce_color_lines(stream: AnnounceStream) -> Vec<str> {
+    let lines: Vec<str> = [
+        "a=x-nv-video[0].bitDepth:${stream.bit_depth}",
+        "a=x-nv-video[0].chromaFormat:${flag(stream.is_444)}",
+    ]
     if stream.hdr { lines.push("a=x-nv-video[0].dynamicRangeMode:1") }
+    lines
 }
 
 priv fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
@@ -205,7 +208,7 @@ pub fn build_announce(stream: AnnounceStream, params: AnnounceParams) -> str {
         lines.push("a=x-nv-general.rtcMicOnNativeBundle:1")
         lines.push("a=x-nv-mic.micSsrcConfig.senderSsrc:1")
     }
-    push_color_lines(mut lines, stream)
+    for line in announce_color_lines(stream) { lines.push(line.clone()) }
     lines.push("t=0 0")
     lines.push("m=video ${params.video_port}")
     lines.push("c=IN IP4 0.0.0.0")
