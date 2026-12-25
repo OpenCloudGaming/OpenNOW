@@ -16,6 +16,7 @@ pub bundle Host = {
     platform_windows.win.State,
     platform_windows.win.User,
     platform_windows.win.Procedures,
+    platform_windows.DecoderEntry,
 }
 
 /// Rust's `video_log!`: the log file and standard error.

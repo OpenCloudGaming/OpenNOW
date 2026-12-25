@@ -40,20 +40,51 @@ fn acquire_decoder_worker() needs { Host } fails { BackendError } {
     }
 }
 
+/// The decoder thread. Nobody waits for it: a driver that never returns would freeze Qt's render thread.
+/// It owns everything it uses, so releasing this only closes the handle.
+linear struct DecoderThread { handle: u64 }
+
+fn DecoderThread.is_finished(t: DecoderThread) -> bool needs { Host } { win.Kernel.wait(t.handle, 0) == 0 }
+
+fn DecoderThread.release(move t: DecoderThread) needs { Host } {
+    let DecoderThread { handle } = move t
+    let _ = win.Kernel.close_handle(handle)
+}
+
+pub shareable extern service DecoderEntry {
+    @c_symbol("on_windows_decode_worker")
+    fn address() -> std.ffi.CFn<fn(u64)>;
+}
+
+/// `address` is a boxed `DecodeWorker`.
+@target(os: "windows")
+@c_fn("on_windows_decode_worker")
+priv fn decode_worker_entry(address: u64) {
+    provide { std.Unsafe } { provide { Host } {
+        if std.hot.try_box_into_inner<DecodeWorker>(address) is .Some(worker) { run_decode_worker(move worker) }
+    } }
+}
+
 /// Starts the thread. The caller holds a worker place, which the thread gives back when it ends.
-fn DecodeWorker.start(move w: DecodeWorker) -> std.sys.Thread<()> needs { Host } fails { BackendError } {
-    let options = std.sys.Thread.Options { name: .Some("opennow-mf-video-decode") }
-    match move std.sys.Thread.spawn(move w, options, { move worker => run_decode_worker(move worker) }) {
-        .Ok(thread) => move thread
+fn DecodeWorker.start(move w: DecodeWorker) -> DecoderThread needs { Host } fails { BackendError } {
+    let address = match move std.hot.try_box_new_shared<DecodeWorker>(move w) {
+        .Ok(boxed) => boxed
         .Err(refused) => {
-            let std.sys.Thread.SpawnError { arg, error } = move refused
-            DecodeWorker.release(move arg)
-            fail .Startup { message: "start embedded decoder worker: $error" }
+            DecodeWorker.release(move refused)
+            fail .Startup { message: "start embedded decoder worker: out of memory" }
         }
     }
+    let handle = win.State.start_worker(DecoderEntry.address().raw(), address)
+    if handle == 0 {
+        let reason = win.last_error().text()
+        if std.hot.try_box_into_inner<DecodeWorker>(address) is .Some(unused) { DecodeWorker.release(move unused) }
+        fail .Startup { message: "start embedded decoder worker: $reason" }
+    }
+    DecoderThread { handle }
 }
 
 fn run_decode_worker(move worker: DecodeWorker) needs { Host } {
+    let _ = win.Kernel.set_thread_description(win.Kernel.current_thread(), win.wide("opennow-mf-video-decode"))
     let _ = win.Kernel.set_thread_priority(win.Kernel.current_thread(), win.THREAD_PRIORITY_ABOVE_NORMAL.to_i32())
     match move try worker.open_decoder() {
         .Ok(decoder) => {
@@ -73,7 +104,6 @@ fn run_decode_worker(move worker: DecodeWorker) needs { Host } {
     // The render thread must wake to see a failed start.
     if !worker.link.is_stopping() { worker.notify() }
     DecodeWorker.release(move worker)
-    win.State.release_worker()
 }
 
 linear struct DecodeState {
@@ -200,34 +230,4 @@ fn DecodeWorker.report_loss(w: DecodeWorker, what: str, message: str) needs { Ho
     let _ = w.link.events.push(.DeviceLost { subsystem: .VideoDecode, message: message.clone() })
     let _ = w.link.events.push(.KeyFrameRequired)
     w.notify()
-}
-
-/// Keeps a stopping thread to be joined later, because a broken driver may never let it finish and the
-/// render thread must not wait.
-fn retire_thread(move thread: std.sys.Thread<()>) needs { Host } {
-    if thread.is_finished() {
-        std.sys.Thread.join(move thread)
-        return
-    }
-    match move std.hot.try_box_new_shared<std.sys.Thread<()>>(move thread) {
-        .Ok(address) => {
-            win.State.lock(win.THREAD_SLOT)
-            defer win.State.unlock(win.THREAD_SLOT)
-            let waiting = std.json.decode<Vec<u64>>(win.load_state(win.THREAD_SLOT)) ?? []
-            waiting.push(address)
-            win.store_state(win.THREAD_SLOT, std.json.encode(waiting))
-        }
-        .Err(refused) => std.sys.Thread.join(move refused)
-    }
-}
-
-/// Joins retired threads that have ended.
-fn reap_threads() needs { Host } {
-    win.State.lock(win.THREAD_SLOT)
-    let waiting = std.json.decode<Vec<u64>>(win.load_state(win.THREAD_SLOT)) ?? []
-    win.store_state(win.THREAD_SLOT, "")
-    win.State.unlock(win.THREAD_SLOT)
-    for address in waiting {
-        if std.hot.try_box_into_inner<std.sys.Thread<()>>(address) is .Some(thread) { retire_thread(move thread) }
-    }
 }

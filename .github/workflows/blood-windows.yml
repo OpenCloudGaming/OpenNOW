@@ -23,9 +23,22 @@ env:
 
 jobs:
   platform-windows:
-    name: platform_windows
-    runs-on: blacksmith-8vcpu-windows-2025
-    timeout-minutes: 40
+    name: platform_windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: blacksmith-8vcpu-windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      # Blood has no Windows ARM64 release. The x64 one runs emulated and builds ARM64 tests with this.
+      BLOOD_NATIVE_TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: pwsh
@@ -38,21 +51,23 @@ jobs:
           persist-credentials: false
 
       - name: Start Windows Media Foundation installation
+        if: matrix.arch == 'x64'
         run: .github/scripts/windows-media-foundation-background.ps1 Start
 
       - name: Setup Windows build tools
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.arch }}
 
       - name: Install LLVM
         run: |
           $ErrorActionPreference = "Stop"
-          choco install llvm -y --no-progress
           $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "lld-link.exe"))) { choco install llvm -y --no-progress }
           foreach ($tool in "clang.exe", "lld-link.exe") {
             if (-not (Test-Path (Join-Path $llvmBin $tool))) { throw "LLVM installation is missing $tool" }
           }
+          & (Join-Path $llvmBin "clang.exe") --version
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install Blood
@@ -70,6 +85,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "blood does not run" }
 
       - name: Finish Windows Media Foundation installation
+        if: matrix.arch == 'x64'
         run: |
           .github/scripts/windows-media-foundation-background.ps1 Wait
           .github/scripts/ensure-windows-media-foundation.ps1
@@ -116,7 +132,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           blood check
           blood lint
-          blood build . --cdylib --target x86_64-pc-windows-msvc --emit-header out/windows_proof.h -o out/windows_proof.dll
+          blood build . --cdylib --target ${{ matrix.target }} --emit-header out/windows_proof.h -o out/windows_proof.dll
 
       - name: Run the proof from C
         if: ${{ !cancelled() }}
@@ -124,14 +140,6 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $ErrorActionPreference = "Stop"
-          clang.exe -std=c11 -Wall -O2 --target=x86_64-pc-windows-msvc driver.c -o out/driver.exe
+          clang.exe -std=c11 -Wall -O2 --target=${{ matrix.target }} driver.c -o out/driver.exe
           Push-Location out
           .\driver.exe
-
-      - name: Link the proof DLL for ARM64
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        working-directory: native/blood/platform_windows/proof
-        run: |
-          blood build . --cdylib --target aarch64-pc-windows-msvc -o out/windows_proof_arm64.dll
-          exit $LASTEXITCODE

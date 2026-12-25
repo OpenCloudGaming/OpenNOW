@@ -31,7 +31,7 @@ linear struct Pipeline {
     owner_thread: u32
     resources: AdoptedResources
     link: DecodeLink
-    worker: std.sys.Thread<()>
+    worker: DecoderThread
     runtime: MediaRuntime
     presented_generation: u64 = 0
     sequence: u64 = 0
@@ -41,7 +41,7 @@ fn Pipeline.release(move p: Pipeline) needs { Host } {
     let Pipeline { resources, link, worker, runtime, .. } = move p
     link.stop()
     link.discard_decoded()
-    retire_thread(move worker)
+    DecoderThread.release(move worker)
     AdoptedResources.release(move resources)
     DecodeLink.release(move link)
     MediaRuntime.stop(move runtime)
@@ -68,7 +68,6 @@ pub fn D3d11FrameProducer.new(
 ) -> (D3d11FrameProducer, D3d11FrameSubmitter) needs { Host } fails { BackendError } {
     errdefer std.sync.Sink.release(move frame_ready)
     format.validate()?
-    reap_threads()
     acquire_decoder_worker()?
     errdefer win.State.release_worker()
     let runtime = MediaRuntime.start()?

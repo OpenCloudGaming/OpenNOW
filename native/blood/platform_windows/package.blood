@@ -21,6 +21,7 @@ Package {
             "GetCurrentThread"
             "GetCurrentThreadId"
             "SwitchToThread"
+            "SetThreadDescription"
             "SetThreadPriority"
             "timeBeginPeriod"
             "timeEndPeriod"

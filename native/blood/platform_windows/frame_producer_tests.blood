@@ -139,3 +139,119 @@ test "vendor numbers print like the Rust log" {
     assert hex4(0x2) == "0002"
     assert hex4(0x12345) == "12345"
 }
+
+/// A device manager whose `OpenDeviceHandle` does not return until its gate opens, like a driver that
+/// hangs. `memory` is the COM object: method table, whether a call arrived, gate, then the methods.
+struct StuckDriver { memory: Vec<u8> }
+
+const STUCK_METHODS: u64 = 24
+
+fn StuckDriver.new() -> StuckDriver needs { Host, FakeMethods } {
+    let driver = StuckDriver { memory: Vec.filled(STUCK_METHODS + 8 * 8, 0) }
+    let address = driver.address()
+    store_word(address, address + STUCK_METHODS)
+    for slot in 1u64..3 { store_word(address + STUCK_METHODS + slot * 8, FakeMethods.count().raw()) }
+    store_word(address + STUCK_METHODS + 6 * 8, FakeMethods.open_device_handle().raw())
+    driver
+}
+
+fn StuckDriver.address(mut d: StuckDriver) -> u64 needs { Host } { win.Memory.copy_out(mut d.memory.view_of_mut(), 0, 0) }
+
+fn store_word(address: u64, value: u64) needs { win.Memory } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..8 { bytes.push(((value >> (i * 8)) & 255).to_u8()) }
+    let _ = win.Memory.copy_in(address, bytes.view_of(), 8)
+}
+
+shareable extern service FakeMethods {
+    @c_symbol("on_windows_fake_count")
+    fn count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("on_windows_fake_open_device_handle")
+    fn open_device_handle() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+}
+
+@target(os: "windows")
+@c_fn("on_windows_fake_count")
+priv fn fake_count(this: u64) -> u32 { 1 }
+
+@target(os: "windows")
+@c_fn("on_windows_fake_open_device_handle")
+priv fn fake_open_device_handle(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Memory, std.sys.Clock.Live } {
+        store_word(this + 8, 1)
+        while win.load_u64(this + 16) == 0 { std.time.sleep(std.time.millis(1)) }
+    } }
+    win.E_POINTER
+}
+
+test "a decoder thread stuck in the driver holds up neither stopping nor the next start" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host, FakeMethods } {
+        let drivers: Vec<StuckDriver> = []
+        for _ in 0..4 { drivers.push(StuckDriver.new()) }
+        let slowest: u64 = 0
+        for i in 0u64..4 {
+            let address = drivers[i].address()
+            let started = std.sys.Clock.now()
+            let (link, thread, runtime) = start_stuck_worker(address)?
+            let start_time = std.sys.Clock.now() - started
+            let stuck = wait_until({ => win.load_u64(address + 8) == 1 })
+            let still_starting = (try link.poll_startup(thread.is_finished())) is .Ok(false)
+            let stopping = std.sys.Clock.now()
+            link.stop()
+            link.discard_decoded()
+            DecoderThread.release(move thread)
+            DecodeLink.release(move link)
+            MediaRuntime.stop(move runtime)
+            assert stuck && still_starting
+            slowest = std.num.max(slowest, std.num.max(start_time, std.sys.Clock.now() - stopping))
+        }
+        protocol.log.LogSink.stderr("stuck decoder threads: slowest start or stop took ${slowest / 1000} us")
+        assert slowest < 1_000_000_000
+        assert (try acquire_decoder_worker()) is .Err(_)
+        for driver in mut drivers { store_word(driver.address() + 16, 1) }
+        // Each thread gives its place back once the driver returns.
+        for _ in 0..4 { assert wait_until({ => (try acquire_decoder_worker()) is .Ok(_) }) }
+        for _ in 0..4 { win.State.release_worker() }
+        for driver in drivers { win.keep_alive(driver.memory) }
+    } }
+}
+
+/// Whether `ready` comes true within five seconds.
+fn wait_until(ready: () -> bool) -> bool needs { Host } {
+    for _ in 0..5000 {
+        if ready() { return true }
+        std.time.sleep(std.time.millis(1))
+    }
+    false
+}
+
+fn start_stuck_worker(manager: u64) -> (DecodeLink, DecoderThread, MediaRuntime) needs { Host } fails { BackendError } {
+    acquire_decoder_worker()?
+    errdefer win.State.release_worker()
+    let runtime = MediaRuntime.start()?
+    errdefer MediaRuntime.stop(move runtime)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let link = DecodeLink.new()
+    errdefer DecodeLink.release(move link)
+    let thread = DecodeWorker.start(stuck_worker(link, ready.sink(), manager)?)?
+    (move link, move thread, move runtime)
+}
+
+fn stuck_worker(link: DecodeLink, move frame_ready: std.sync.Sink<()>, manager: u64) -> DecodeWorker
+    needs { Host } fails { BackendError } {
+    errdefer std.sync.Sink.release(move frame_ready)
+    let runtime = MediaRuntime.start()?
+    DecodeWorker {
+        link: link.share(), runtime: move runtime, manager: adopt_manager(manager), adapter_luid: 0
+        format: sdr_stream(.H264), mode: .Hardware, frame_ready: move frame_ready
+    }
+}
+
+fn adopt_manager(address: u64) -> win.Com<win.IMFDXGIDeviceManager> {
+    match move try win.Com.adopt<win.IMFDXGIDeviceManager>(address) {
+        .Ok(manager) => move manager
+        .Err(_) => assert false
+    }
+}

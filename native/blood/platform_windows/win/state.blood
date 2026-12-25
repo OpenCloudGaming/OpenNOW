@@ -9,6 +9,9 @@ pub shareable extern service State {
     fn store(slot: u32, @ptr value: [u8], length: u64) = "on_windows_state_store";
     fn acquire_worker(limit: i32) -> i32 = "on_windows_worker_acquire";
     fn release_worker() = "on_windows_worker_release";
+    /// Runs a `@c_fn` on a thread that releases its worker place when it ends. Returns the thread's
+    /// handle, or 0 with the reason in `last_error`.
+    fn start_worker(entry: u64, context: u64) -> u64 = "on_windows_worker_start";
     /// Non-zero the first time this process passes `bit`.
     fn report_once(bit: u32) -> i32 = "on_windows_report_once";
 }
@@ -16,8 +19,6 @@ pub shareable extern service State {
 pub const ADAPTER_SLOT: u32 = 0
 /// The first of two slots: D3D11 devices, then D3D11-on-12 devices.
 pub const FORMAT_SLOT: u32 = 1
-/// Decoder threads that were told to stop and have not been joined yet.
-pub const THREAD_SLOT: u32 = 3
 
 /// What the slot holds, or empty text. The caller holds the slot's lock.
 pub fn load_state(slot: u32) -> str needs { State } {
