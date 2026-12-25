@@ -1,0 +1,75 @@
+/// A bounded queue between producers and one consumer thread that drops its oldest value when full.
+/// Closing it empties it: work still waiting belongs to a stream that has ended.
+namespace platform
+
+@derive(Copy, Eq, Show)
+enum PushResult { Queued, DroppedOldest, Closed }
+
+struct QueueState<T> {
+    values: std.VecDeque<T>
+    closed: bool = false
+}
+
+/// A handle: each thread takes its own [[BoundedQueue.share]] and releases it.
+linear struct BoundedQueue<T> {
+    capacity: u64
+    state: Shared<std.sync.Mutex<QueueState<T>>>
+    bell: Shared<std.sync.Semaphore>
+}
+
+fn BoundedQueue.new<T: std.Storable + std.Portable>(capacity: u64) -> BoundedQueue<T> {
+    assert capacity > 0
+    BoundedQueue<T> {
+        capacity
+        state: Shared.new_mutex(QueueState<T> { values: std.VecDeque.with_capacity<T>(capacity) })
+        bell: Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+fn BoundedQueue.share<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> BoundedQueue<T> {
+    BoundedQueue<T> { capacity: q.capacity, state: q.state.share(), bell: q.bell.share() }
+}
+
+fn BoundedQueue.release<T: std.Storable + std.Portable>(move q: BoundedQueue<T>) {
+    let BoundedQueue { state, bell, .. } = move q
+    Shared.release_mutex(move state)
+    Shared.release(move bell)
+}
+
+/// Wakes the consumer. One permit is enough: it looks at the queue again before it waits.
+priv fn ring(bell: Shared<std.sync.Semaphore>) { bell.with { b => if b.available_permits() == 0 { b.release(1) } } }
+
+priv fn wait_for(bell: Shared<std.sync.Semaphore>) { bell.with { b => b.acquire(1) } }
+
+priv fn QueueState.push<T: std.Storable + std.Portable>(mut s: QueueState<T>, capacity: u64, move value: T) -> PushResult {
+    if s.closed { return .Closed }
+    let full = s.values.len() == capacity
+    if full { let _ = s.values.pop_front() }
+    s.values.push_back(move value)
+    if full { .DroppedOldest } else { .Queued }
+}
+
+fn BoundedQueue.push<T: std.Storable + std.Portable>(q: BoundedQueue<T>, move value: T) -> PushResult {
+    let result = q.state.with_mutex { mut state => state.push(q.capacity, move value) }
+    ring(q.bell)
+    result
+}
+
+/// Waits for the next value, or `None` once the queue is closed.
+fn BoundedQueue.pop<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> Option<T> {
+    loop {
+        let (value, closed) = q.state.with_mutex { mut state => (state.values.pop_front(), state.closed) }
+        if value.is_some() || closed { return value }
+        wait_for(q.bell)
+    }
+}
+
+fn BoundedQueue.clear<T: std.Storable + std.Portable>(q: BoundedQueue<T>) { q.state.with_mutex { mut state => state.values.clear() } }
+
+fn BoundedQueue.close<T: std.Storable + std.Portable>(q: BoundedQueue<T>) {
+    q.state.with_mutex { mut state =>
+        state.closed = true
+        state.values.clear()
+    }
+    ring(q.bell)
+}

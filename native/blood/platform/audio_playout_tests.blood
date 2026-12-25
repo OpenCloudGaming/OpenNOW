@@ -1,0 +1,50 @@
+namespace platform
+
+test "ordinary audio is bit exact and underruns are silent" {
+    let audio = AudioPlayoutBuffer.new(11_520)
+    assert audio.push([0.25f32, -0.25, 0.5, -0.5]) == 0
+    let output: [f32; 6] = [1.0; 6]
+    audio.fill(mut output)
+    assert output == [0.25, -0.25, 0.5, -0.5, 0.0, 0.0]
+}
+
+test "overflow keeps the newest complete stereo frames" {
+    let audio = AudioPlayoutBuffer.new(4)
+    let _ = audio.push([1.0f32, 2.0])
+    assert audio.push([3.0f32, 4.0, 5.0, 6.0]) == 2
+    let output: [f32; 4] = [0.0; 4]
+    audio.fill(mut output)
+    assert output == [3.0, 4.0, 5.0, 6.0]
+}
+
+test "a sustained backlog recovers without underruns or channel skew" {
+    let audio = AudioPlayoutBuffer.new(11_520)
+    let packet: Vec<f32> = []
+    for _ in 0..480 {
+        packet.push(0.25)
+        packet.push(-0.5)
+    }
+    for _ in 0..11 { let _ = audio.push(packet) }
+    let output: [f32; 960] = [0.0; 960]
+    for _ in 0..600 {
+        let _ = audio.push(packet)
+        audio.fill(mut output)
+        for frame in 0..480 { assert output[frame * 2] == 0.25 && output[frame * 2 + 1] == -0.5 }
+    }
+    assert audio.len / CHANNELS == TARGET_FRAMES
+    assert !audio.recovering
+}
+
+test "a short burst does not resample and clear resets recovery" {
+    let audio = AudioPlayoutBuffer.new(11_520)
+    let _ = audio.push(Vec.filled(11_520, 0.5f32))
+    let output: [f32; 960] = [0.0; 960]
+    for _ in 0..10 { audio.fill(mut output) }
+    assert !audio.recovering
+    audio.high_frames = PERSISTENT_FRAMES
+    audio.recovering = true
+    audio.clear()
+    assert audio.high_frames == 0
+    assert !audio.recovering
+    assert audio.is_empty()
+}

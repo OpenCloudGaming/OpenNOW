@@ -1,0 +1,91 @@
+/// The rolling buffer behind "save clip": the last seconds of compressed media, always starting at a
+/// keyframe. The media threads feed it and never wait for it.
+namespace platform
+
+priv const MAX_FRAMES: u64 = 32_768
+priv const FRAME_OVERHEAD: u64 = 256
+
+struct ReplayFrame {
+    frame: EncodedFrame
+    /// Nanoseconds since the buffer started.
+    time_ns: u64
+}
+
+priv fn ReplayFrame.bytes(f: ReplayFrame) -> u64 { frame_bytes(f.frame) }
+
+priv fn frame_bytes(f: EncodedFrame) -> u64 { f.data.len() + f.mid.len() + FRAME_OVERHEAD }
+
+/// Frames taken for one export. Until it is released its bytes count against the replay budget, also
+/// for the next session, and no second export can start.
+pub linear struct ReplaySnapshot {
+    frames: std.VecDeque<ReplayFrame>
+    cancelled: Shared<std.sync.Atomic<bool>>
+    reserved: Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ReplaySnapshot.release(move s: ReplaySnapshot) {
+    let ReplaySnapshot { frames, cancelled, reserved } = move s
+    frames.clear()
+    reserved.with { r => r.store(0, .Release) }
+    Shared.release_atomic(move cancelled)
+    Shared.release_atomic(move reserved)
+}
+
+@derive(Eq)
+struct ReplayClock {
+    timestamp: u64
+    rate: u32
+    time_ns: u64
+    codec: MediaCodec
+}
+
+/// Moves to the frame's timestamp, or returns `None` when it does not continue this clock.
+fn ReplayClock.advance(mut c: ReplayClock, frame: EncodedFrame) -> Option<u64> {
+    if frame.clock_rate_hz == 0 || c.rate != frame.clock_rate_hz || c.codec != frame.codec { return .None }
+    let delta: u64 = if c.timestamp <= 0xFFFF_FFFF && frame.timestamp <= 0xFFFF_FFFF {
+        frame.timestamp.wrapping_sub(c.timestamp) & 0xFFFF_FFFF
+    } else if frame.timestamp >= c.timestamp {
+        frame.timestamp - c.timestamp
+    } else {
+        return .None
+    }
+    let rate = c.rate.to_u64()
+    if delta > rate * 10 { return .None }
+    c.time_ns += (delta * 1_000_000_000 + rate / 2) / rate
+    c.timestamp = frame.timestamp
+    .Some(c.time_ns)
+}
+
+struct ReplayBuffer {
+    config: protocol.ReplayBufferConfig
+    frames: std.VecDeque<ReplayFrame>
+    bytes: u64 = 0
+    origin: std.time.Instant
+    video: Option<ReplayClock> = .None
+    audio: Option<ReplayClock> = .None
+    latest_ns: u64 = 0
+}
+
+fn ReplayBuffer.new(config: protocol.ReplayBufferConfig, origin: std.time.Instant) -> ReplayBuffer {
+    ReplayBuffer { config, frames: std.VecDeque.new<ReplayFrame>(), origin }
+}
+
+fn ReplayBuffer.reset(mut b: ReplayBuffer, now: std.time.Instant) { b = ReplayBuffer.new(b.config, now) }
+
+priv fn ReplayBuffer.pop_front(mut b: ReplayBuffer) { if b.frames.pop_front() is .Some(frame) { b.bytes -= frame.bytes() } }
+
+priv fn ReplayBuffer.starts_at_keyframe(b: ReplayBuffer) -> bool {
+    match b.frames.front() { .Some(first) => first.frame.keyframe && !first.frame.is_audio(), .None => true }
+}
+
+priv fn ReplayBuffer.over_limit(b: ReplayBuffer, budget: u64) -> bool {
+    if b.bytes > budget || b.frames.len() > MAX_FRAMES { return true }
+    match b.frames.front() { .Some(first) => b.latest_ns.saturating_sub(first.time_ns) > b.config.duration_secs * 1_000_000_000, .None => false }
+}
+
+/// The frame's time: by its sender's clock, which starts at the first arrival. `None` means its clock broke.
+priv fn ReplayBuffer.time_of(mut b: ReplayBuffer, frame: EncodedFrame, now: std.time.Instant) -> Option<u64> {
+    let audio = frame.is_audio()
+    let clock = std.mem.replace(mut (if audio { b.audio } else { b.video }), .None)
+    .None
+}

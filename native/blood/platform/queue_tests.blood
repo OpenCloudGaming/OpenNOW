@@ -1,0 +1,60 @@
+namespace platform
+
+test "drops the oldest value at capacity" {
+    let queue = BoundedQueue.new<u32>(2)
+    assert queue.push(1) == .Queued
+    assert queue.push(2) == .Queued
+    assert queue.push(3) == .DroppedOldest
+    assert queue.pop() == .Some(2)
+    assert queue.pop() == .Some(3)
+    queue.release()
+}
+
+test "close wakes the consumer and rejects producers" {
+    let queue = BoundedQueue.new<u32>(1)
+    let _ = queue.push(1)
+    queue.close()
+    assert queue.pop() == .None
+    assert queue.push(2) == .Closed
+    queue.release()
+}
+
+test "clear empties the queue and leaves it open" {
+    let queue = BoundedQueue.new<u32>(2)
+    let _ = queue.push(1)
+    queue.clear()
+    assert queue.push(2) == .Queued
+    assert queue.pop() == .Some(2)
+    queue.release()
+}
+
+priv fn sum_until_closed(move queue: BoundedQueue<u32>) -> u32 {
+    let sum: u32 = 0
+    loop {
+        let .Some(value) = queue.pop() else { break }
+        sum += value
+    }
+    queue.release()
+    sum
+}
+
+test "a waiting consumer wakes for every value and for the close" {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+        let queue = BoundedQueue.new<u32>(1_000)
+        let consumer = match move std.sys.Thread.spawn(queue.share(), { move shared => sum_until_closed(move shared) }) {
+            .Ok(consumer) => consumer
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                arg.release()
+                queue.release()
+                fail error
+            }
+        }
+        for value in 1..=500u32 { let _ = queue.push(value) }
+        while queue.state.with_mutex({ state => !state.values.is_empty() }) { std.time.sleep(std.time.millis(1)) }
+        queue.close()
+        let sum = std.sys.Thread.join(move consumer)
+        queue.release()
+        assert sum == 125_250
+    }
+}

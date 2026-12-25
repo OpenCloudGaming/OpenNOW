@@ -1,0 +1,135 @@
+/// Compressed video cannot use a queue that drops its oldest value: every delta left may depend on
+/// the frame removed. Admission and the loss generation share one lock.
+namespace platform
+
+struct VideoPacket {
+    frame: EncodedFrame
+    generation: u64
+    reset_decoder: bool
+}
+
+@derive(Copy, Eq, Show)
+struct VideoPush {
+    dropped: u64
+    request_keyframe: bool
+}
+
+priv struct VideoQueueState {
+    frames: std.VecDeque<VideoPacket>
+    generation: u64 = 1
+    waiting_for_keyframe: bool = true
+    request_pending: bool = false
+    closed: bool = false
+}
+
+/// A handle: each thread takes its own [[VideoQueue.share]] and releases it.
+linear struct VideoQueue {
+    capacity: u64
+    state: Shared<std.sync.Mutex<VideoQueueState>>
+    bell: Shared<std.sync.Semaphore>
+}
+
+fn VideoQueue.new(capacity: u64) -> VideoQueue {
+    assert capacity > 0
+    VideoQueue {
+        capacity
+        state: Shared.new_mutex(VideoQueueState { frames: std.VecDeque.with_capacity<VideoPacket>(capacity) })
+        bell: Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+fn VideoQueue.share(q: VideoQueue) -> VideoQueue { VideoQueue { capacity: q.capacity, state: q.state.share(), bell: q.bell.share() } }
+
+fn VideoQueue.release(move q: VideoQueue) {
+    let VideoQueue { state, bell, .. } = move q
+    Shared.release_mutex(move state)
+    Shared.release(move bell)
+}
+
+priv fn VideoQueueState.invalidate(mut s: VideoQueueState) -> u64 {
+    let dropped = s.frames.len()
+    s.frames.clear()
+    s.generation = s.generation.wrapping_add(1)
+    s.waiting_for_keyframe = true
+    s.request_pending = false
+    dropped
+}
+
+priv fn VideoQueueState.holds_keyframe(s: VideoQueueState) -> bool {
+    for at in 0..s.frames.len() { if s.frames.get(at) is .Some(packet) && packet.frame.keyframe { return true } }
+    false
+}
+
+priv fn VideoQueueState.admit(mut s: VideoQueueState, capacity: u64, move frame: EncodedFrame) -> Option<VideoPush> {
+    if s.closed { return .None }
+    let dropped: u64 = 0
+    if !s.waiting_for_keyframe && (!frame.contiguous || s.frames.len() == capacity) {
+        if frame.contiguous && !frame.keyframe && s.holds_keyframe() {
+            s.waiting_for_keyframe = true
+            s.request_pending = true
+            return .Some(VideoPush { dropped: 1, request_keyframe: true })
+        }
+        dropped += s.invalidate()
+    }
+    if s.waiting_for_keyframe && !frame.keyframe {
+        let request_keyframe = !s.request_pending
+        s.request_pending = true
+        return .Some(VideoPush { dropped: dropped + 1, request_keyframe })
+    }
+    if s.waiting_for_keyframe && !s.frames.is_empty() { dropped += s.invalidate() }
+    let reset_decoder = s.waiting_for_keyframe
+    s.waiting_for_keyframe = false
+    s.request_pending = false
+    s.frames.push_back(VideoPacket { frame: move frame, generation: s.generation, reset_decoder })
+    .Some(VideoPush { dropped, request_keyframe: false })
+}
+
+/// Returns `None` once the queue is closed.
+fn VideoQueue.push(q: VideoQueue, move frame: EncodedFrame) -> Option<VideoPush> {
+    let pushed = q.state.with_mutex { mut state => state.admit(q.capacity, move frame) }
+    ring(q.bell)
+    pushed
+}
+
+/// Waits for the next frame, or `None` once the queue is closed.
+fn VideoQueue.pop_packet(q: VideoQueue) -> Option<VideoPacket> {
+    loop {
+        let (packet, closed) = q.state.with_mutex { mut state => (state.frames.pop_front(), state.closed) }
+        if packet.is_some() || closed { return packet }
+        wait_for(q.bell)
+    }
+}
+
+/// A frame after a local loss is a discontinuity for its decoder too. The sender's ids, its
+/// timestamps and what recording sees stay as they were.
+fn VideoQueue.pop(q: VideoQueue) -> Option<EncodedFrame> {
+    let packet = q.pop_packet()?
+    let VideoPacket { frame, reset_decoder, .. } = move packet
+    if reset_decoder { frame.contiguous = false }
+    .Some(move frame)
+}
+
+/// Runs `enqueue` only if nothing was lost since `generation`, and lets no loss happen meanwhile. It
+/// may hand over compressed data, never decode or touch the GPU.
+fn VideoQueue.submit_if_current<T: std.Storable>(q: VideoQueue, generation: u64, enqueue: || -> T) -> Option<T> {
+    q.state.with_mutex { state => if state.closed || state.generation != generation { Option<T>.None } else { Option<T>.Some(enqueue()) } }
+}
+
+fn VideoQueue.clear(q: VideoQueue) { q.state.with_mutex { mut state => let _ = state.invalidate() } }
+
+/// The caller has asked for a keyframe itself. Deltas are dropped until it arrives, without asking
+/// again for each one.
+fn VideoQueue.hold_keyframe_request(q: VideoQueue) {
+    q.state.with_mutex { mut state =>
+        state.waiting_for_keyframe = true
+        state.request_pending = true
+    }
+}
+
+fn VideoQueue.close(q: VideoQueue) {
+    q.state.with_mutex { mut state =>
+        let _ = state.invalidate()
+        state.closed = true
+    }
+    ring(q.bell)
+}

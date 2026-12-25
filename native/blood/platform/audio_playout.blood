@@ -1,0 +1,89 @@
+/// Stereo playout between the decoder and the device callback, which recovers gently from a backlog.
+///
+/// Ordinary packets are copied unchanged. Only a backlog above 60 ms that lasts 200 ms turns on a
+/// catch-up resample of at most 2%, until 40 ms is left. Filling a device buffer allocates nothing
+/// and never skips audible sound, and both channels always read the same fractional position.
+namespace platform
+
+priv const CHANNELS: u64 = 2
+priv const TARGET_FRAMES: u64 = 48_000 * 40 / 1_000
+priv const HIGH_FRAMES: u64 = 48_000 * 60 / 1_000
+priv const PERSISTENT_FRAMES: u64 = 48_000 * 200 / 1_000
+
+pub struct AudioPlayoutBuffer {
+    /// A ring of `samples.len()` slots, `len` of them filled from `head`.
+    priv samples: Vec<f32>
+    priv head: u64 = 0
+    priv len: u64 = 0
+    priv high_frames: u64 = 0
+    priv recovering: bool = false
+}
+
+pub fn AudioPlayoutBuffer.new(capacity: u64) -> AudioPlayoutBuffer {
+    assert capacity >= CHANNELS && capacity % CHANNELS == 0
+    AudioPlayoutBuffer { samples: Vec.filled(capacity, 0.0f32) }
+}
+
+pub fn AudioPlayoutBuffer.is_empty(b: AudioPlayoutBuffer) -> bool { b.len == 0 }
+
+priv fn AudioPlayoutBuffer.sample(b: AudioPlayoutBuffer, at: u64) -> f32 { b.samples[(b.head + at) % b.samples.len()] }
+
+priv fn AudioPlayoutBuffer.skip(mut b: AudioPlayoutBuffer, count: u64) {
+    b.head = (b.head + count) % b.samples.len()
+    b.len -= count
+}
+
+/// Adds samples, dropping the oldest ones that no longer fit. Returns how many were dropped.
+pub fn AudioPlayoutBuffer.push(mut b: AudioPlayoutBuffer, samples: [f32]) -> u64 {
+    let whole = samples.len / CHANNELS * CHANNELS
+    let capacity = b.samples.len()
+    let overflow = (b.len + whole).saturating_sub(capacity)
+    b.skip(std.num.min(overflow, b.len))
+    for at in whole.saturating_sub(capacity)..whole {
+        let slot = (b.head + b.len) % capacity
+        b.samples[slot] = samples[at]
+        b.len += 1
+    }
+    overflow
+}
+
+pub fn AudioPlayoutBuffer.clear(mut b: AudioPlayoutBuffer) {
+    b.head = 0
+    b.len = 0
+    b.high_frames = 0
+    b.recovering = false
+}
+
+/// Fills a device buffer, with silence where there is nothing left to play.
+pub fn AudioPlayoutBuffer.fill(mut b: AudioPlayoutBuffer, mut destination: [f32]) {
+    let frames = destination.len / CHANNELS
+    let backlog = (b.len / CHANNELS).saturating_sub(frames)
+    if backlog > HIGH_FRAMES {
+        b.high_frames += frames
+        if b.high_frames >= PERSISTENT_FRAMES { b.recovering = true }
+    } else {
+        b.high_frames = 0
+    }
+    if backlog <= TARGET_FRAMES { b.recovering = false }
+    let extra: u64 = if b.recovering { std.num.min(frames / 50, backlog.saturating_sub(TARGET_FRAMES)) } else { 0 }
+    if extra == 0 {
+        let ready = std.num.min(b.len, frames * CHANNELS)
+        for at in 0..ready { destination[at] = b.sample(at) }
+        for at in ready..frames * CHANNELS { destination[at] = 0.0 }
+        b.skip(ready)
+    } else {
+        let consumed = frames + extra
+        for frame in 0..frames {
+            let position = frame.to_f64() * consumed.to_f64() / frames.to_f64()
+            let first = position.to_u64()
+            let fraction = (position - first.to_f64()).to_f32()
+            for channel in 0..CHANNELS {
+                let a = b.sample(first * CHANNELS + channel)
+                let next = b.sample((first + 1) * CHANNELS + channel)
+                destination[frame * CHANNELS + channel] = a + (next - a) * fraction
+            }
+        }
+        b.skip(consumed * CHANNELS)
+    }
+    if destination.len % CHANNELS != 0 { destination[destination.len - 1] = 0.0 }
+}
