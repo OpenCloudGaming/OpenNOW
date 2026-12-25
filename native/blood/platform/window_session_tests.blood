@@ -158,13 +158,52 @@ test "a session's Linux decoder may fail to start, or half way, and software goe
 @target(os: "linux")
 test "a session shows on a real X server, through Vulkan where it can" {
     provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
-        if std.sys.Env.var_non_empty("DISPLAY").is_none() {
+        let turn = x_server_turn()
+        if turn.is_none() {
+            end_turn(move turn)
             platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
             return
         }
+        defer end_turn(move turn)
         let .Some(s) = show_session(c"x11", LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: true, fallback_reason: .None }, false)? else { return }
         log_showing(s)
         // Without a Vulkan driver SDL draws instead, and the session says so.
         assert s.problems.is_empty() && (s.backends == ["Linux decoder/Vulkan"] && s.notes.is_empty() || s.backends == ["Linux decoder/SDL NV12"] && s.notes.len() == 1)
+    } }
+}
+
+test "a lost Linux decoder hands H.264 to software, and ends every session that has none" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
+        for codec in [MediaVideoCodec.H264, .H265, .Av1] {
+            let r = Rig.new(MediaStreamConfig { codec, ..MediaStreamConfig.new() })
+            defer r.release()
+            let f = WindowFeed {
+                feed: LinuxFeed { pipeline: r.session.pipeline.share(), media: r.media.share() }, pictures: WindowPictures.new(), gave_up: Shared.new_atomic<bool>(false)
+            }
+            defer f.release()
+            f.give_up("hardware decoder lost")
+            f.give_up("lost again")
+            let goes_on = codec == .H264 && !platform_linux.HARDWARE_ONLY
+            assert f.has_given_up() == goes_on && r.session.pipeline.is_stopped() != goes_on
+            let asked = match move r.commands.try_recv() {
+                .Ok(command) => match move command {
+                    .Window(sent) => match move sent {
+                        .FallBack { reason } => reason
+                        other => {
+                            other.release()
+                            "another window command"
+                        }
+                    }
+                    other => {
+                        other.release()
+                        "another command"
+                    }
+                }
+                .Err(_) => ""
+            }
+            if goes_on { assert asked == "hardware decoder lost" && r.next().is_none() } else {
+                assert asked == "" && r.next() == .Some(.DecoderError { codec: codec.label(), message: "hardware decoder lost" })
+            }
+        }
     } }
 }

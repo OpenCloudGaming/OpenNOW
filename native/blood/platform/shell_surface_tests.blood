@@ -14,10 +14,13 @@ test "inside the shell, the window is a child that can take input" {
 @target(os: "linux")
 test "the window moves into another window of a real X server, and says when it cannot" {
     provide { std.sys.Host, std.Unsafe } { provide { WindowBench, XWindowCalls, ShellWindowCalls, ShellAppKit } {
-        if std.sys.Env.var_non_empty("DISPLAY").is_none() {
+        let turn = x_server_turn()
+        if turn.is_none() {
+            end_turn(move turn)
             platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
             return
         }
+        defer end_turn(move turn)
         let .Some(p) = probe(c"x11") else { return }
         let w = window_on(p, WindowSettings {}, WINDOW_BORDERLESS)?
         let shell = SdlWindowCalls.create_window(p.sdl.create_window, c"Shell", 0, 0, 640, 480, 0)

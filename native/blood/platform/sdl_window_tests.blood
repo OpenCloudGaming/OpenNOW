@@ -144,10 +144,13 @@ test "SDL's events reach the stream, and server cursors reach SDL" {
 @target(os: "linux")
 test "the window works on a real X server" {
     provide { std.sys.Host, std.Unsafe } { provide { WindowBench } {
-        if std.sys.Env.var_non_empty("DISPLAY").is_none() {
+        let turn = x_server_turn()
+        if turn.is_none() {
+            end_turn(move turn)
             platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
             return
         }
+        defer end_turn(move turn)
         let .Some(p) = probe(c"x11") else { return }
         use_window(p, 2)?
         let format = platform_linux.StreamFormat.video_default(40, 32)?

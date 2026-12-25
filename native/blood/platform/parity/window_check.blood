@@ -14,8 +14,9 @@ priv const FRAME_NS: u64 = 16_666_667
 priv const LONGEST_FRAMES: u32 = 600
 priv const WS_SHELL: u32 = 0x10cf_0000
 priv const SHELL_ENDS: u32 = 0x8000
-/// Prints the Mac's displays and its screen, small, as base64.
-priv const LOOK: str = "system_profiler SPDisplaysDataType; screencapture -x /tmp/window-check.png && sips -Z 900 -s format jpeg -s formatOptions 45 /tmp/window-check.png --out /tmp/window-check.jpg >/dev/null && echo SCREEN && base64 -i /tmp/window-check.jpg"
+/// Prints the Mac's screen, small, as base64.
+priv const LOOK: str = "screencapture -x /tmp/window-check.png && sips -Z 900 -s format jpeg -s formatOptions 45 /tmp/window-check.png --out /tmp/window-check.jpg >/dev/null && echo SCREEN && base64 -i /tmp/window-check.jpg"
+priv const PATCH: str = "/tmp/window-check.bmp"
 
 /// Asks for the session and feeds it.
 priv linear struct Player {
@@ -64,32 +65,45 @@ priv fn Player.place(p: Player, x: i32, visible: bool) -> protocol.RenderSurface
     protocol.RenderSurface { rect: .Some(rect), screen_rect: .Some(rect), visible, window_handle: if p.shell == 0 { .None } else { .Some("${p.shell}") } }
 }
 
-/// Why macOS showed nothing is only to be seen on its screen.
-priv fn look_at_screen() needs { std.sys.Process, std.sys.Stdio } {
+priv fn shell(script: str) -> str needs { std.sys.Process } {
     let command = std.sys.command("/bin/sh")
-    command.args = ["-c", LOOK]
+    command.args = ["-c", script.clone()]
     command.timeout_ns = 60_000_000_000
-    match try std.sys.Process.run_status(command) {
-        .Ok(output) => std.sys.Stdio.eprintln("${output.stdout}\n${output.stderr}")
-        .Err(e) => std.sys.Stdio.eprintln("no look at the screen: $e")
-    }
+    match try std.sys.Process.run_status(command) { .Ok(output) => "${output.stdout}\n${output.stderr}", .Err(e) => "$e" }
 }
 
-priv fn Player.play(p: Player) -> Seen needs { platform.Host, std.sys.Process } {
+/// Whether the clip's grey is on the Mac's screen at `x`, halfway down the picture. Beside it the window is black.
+priv fn grey_at(x: i32) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let _ = shell("rm -f $PATCH; screencapture -x -R$x,230,8,8 /tmp/window-patch.png && sips -s format bmp /tmp/window-patch.png --out $PATCH")
+    let file: Vec<u8> = std.sys.Fs.read_os(std.path.OsPath.from_str(PATCH)) catch { _ => return false }
+    if file.len() < 64 { return false }
+    let at = file[10].to_u64() + file[11].to_u64() * 256
+    if at + 3 > file.len() { return false }
+    let (blue, green, red) = (file[at], file[at + 1], file[at + 2])
+    let (least, most) = (std.num.min(std.num.min(blue, green), red), std.num.max(std.num.max(blue, green), red))
+    least >= 90 && most <= 170 && most - least <= 12
+}
+
+priv fn Player.play(p: Player) -> Seen needs { platform.Host, std.sys.Process, std.sys.Fs } {
     let seen = Seen {}
     let played: Result<(), platform.MediaError> = try p.play_session(mut seen)
     if played is .Err(e) { seen.problems.push(e.message) }
     seen
 }
 
-priv fn Player.play_session(p: Player, mut seen: Seen) needs { platform.Host, std.sys.Process } fails { platform.MediaError } {
+priv fn Player.play_session(p: Player, mut seen: Seen) needs { platform.Host, std.sys.Process, std.sys.Fs } fails { platform.MediaError } {
     let device = protocol.AudioOutputDevice.new("") catch { _ => fail platform.MediaError { message: "no default sound device" } }
     p.runtime.update_surface(p.place(10, true))?
     let stream = platform.MediaStreamConfig { width: 64, height: 64, ..platform.MediaStreamConfig.new() }
     let session = p.runtime.start_with_audio_device(p.to_feedback, stream, "auto", device)?
     let sink = session.sink()
     p.feed(sink, mut seen, "first picture", { s => !s.shown.is_empty() })
-    if std.os.target() is .MacOs && !seen.problems.is_empty() { look_at_screen() }
+    // A virtual Mac shows pictures without ever saying so. The picture covers 150 to 510 now, and 210 to 570 later.
+    let silent = std.os.target() is .MacOs && seen.shown.is_empty() && grey_at(170)
+    if silent {
+        seen.problems.clear()
+        seen.shown.push("VideoToolbox/Metal, seen on the screen because macOS reported no display times")
+    }
     let used: Result<(), platform.MediaError> = try {
         p.runtime.update_surface(p.place(40, true))?
         session.set_paused(true)
@@ -101,7 +115,9 @@ priv fn Player.play_session(p: Player, mut seen: Seen) needs { platform.Host, st
     if seen.problems.is_empty() {
         let before = seen.accepted
         p.feed(sink, mut seen, "after pausing, hiding and moving", { s => s.accepted >= before + 30 })
+        if silent && (grey_at(170) || !grey_at(540)) { seen.problems.push("the picture did not move with its window") }
     }
+    if std.os.target() is .MacOs && !seen.problems.is_empty() { std.sys.Stdio.eprintln(shell(LOOK)) }
     sink.release()
     session.stop()
 }
@@ -126,7 +142,7 @@ priv fn run_shell(ready: std.sync.Sink<u64>) needs { platform.RawInputCalls } {
     if window != 0 { let _ = platform.RawInputCalls.destroy_window(window) }
 }
 
-fn check_window() -> u8 needs { platform.Host, platform.StreamWindowCalls, std.sys.Env, std.sys.Process } {
+fn check_window() -> u8 needs { platform.Host, platform.StreamWindowCalls, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let opened = std.sync.Channel.new<u64>(1)
     let shell_thread = std.sys.Thread.spawn<std.sync.Sink<u64>, ()>(opened.sink(), std.sys.Thread.Options { name: .Some("shell") }) { move ready =>
         run_shell(ready)
@@ -149,7 +165,7 @@ fn check_window() -> u8 needs { platform.Host, platform.StreamWindowCalls, std.s
     if seen.shown.is_empty() || !seen.problems.is_empty() { 1 } else { 0 }
 }
 
-priv fn show_clip(shell: u64) -> Seen needs { platform.Host, platform.StreamWindowCalls, std.sys.Env, std.sys.Process } {
+priv fn show_clip(shell: u64) -> Seen needs { platform.Host, platform.StreamWindowCalls, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let created = match move (try platform.create_runtime()) { .Ok(pair) => pair, .Err(e) => return Seen { problems: [e.message] } }
     let (host, runtime) = move created
     let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()

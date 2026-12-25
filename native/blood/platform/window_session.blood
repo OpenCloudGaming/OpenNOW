@@ -480,7 +480,7 @@ fn WindowFeed.release(move f: WindowFeed) needs { MediaHost } {
     Shared.release_atomic(move gave_up)
 }
 
-priv fn WindowFeed.has_given_up(f: WindowFeed) -> bool { f.gave_up.with { flag => flag.load(.Acquire) } }
+fn WindowFeed.has_given_up(f: WindowFeed) -> bool { f.gave_up.with { flag => flag.load(.Acquire) } }
 
 /// Hands the session to software. Only H.264 has that; any other session ends here.
 fn WindowFeed.give_up(f: WindowFeed, move reason: str) {

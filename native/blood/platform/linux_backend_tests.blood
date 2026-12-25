@@ -39,6 +39,9 @@ priv fn embedded(requested: str, stream: MediaStreamConfig, backends: [protocol.
     select_embedded_path(requested, .None, false, stream, backends)
 }
 
+/// What a refusal says about going on without the decoder.
+priv const NO_DECODER: str = if platform_linux.HARDWARE_ONLY { "hardware-only build cannot use OpenH264/SDL fallback" } else { "using OpenH264/SDL fallback" }
+
 test "an explicit decoder for the streamer's window is used" {
     let c = snapshot(true, true, true, ["x11"])
     assert c.select(.Some("vulkan"), "x11").path == .Hardware(.VulkanOnly)
@@ -47,7 +50,7 @@ test "an explicit decoder for the streamer's window is used" {
     assert c.select(.Some("hardware"), "x11").path == .Hardware(.HardwareOnly)
     let unknown = c.select(.Some("quartz"), "x11")
     assert unknown.path == .Software
-    assert (unknown.fallback_reason ?? "") == "video backend \"quartz\" is not supported on Linux; using OpenH264/SDL fallback"
+    assert (unknown.fallback_reason ?? "") == "video backend \"quartz\" is not supported on Linux; $NO_DECODER"
 }
 
 test "without a choice the streamer's window lets the decoder pick" {
@@ -70,7 +73,7 @@ test "an explicit decoder that misses a codec is refused" {
     for i in 0..c.decoders.len() { if c.decoders[i].name == "vulkan-video-av1" { c.decoders[i].available = false } }
     let selected = c.select(.Some("vulkan"), "x11")
     assert selected.path == .Software
-    assert (selected.fallback_reason ?? "") == "av1: vulkan-video-av1 probe; using OpenH264/SDL fallback"
+    assert (selected.fallback_reason ?? "") == "av1: vulkan-video-av1 probe; $NO_DECODER"
 }
 
 test "an explicit window system beats the displays" {

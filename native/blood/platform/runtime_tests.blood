@@ -242,7 +242,11 @@ test "the streamer's own program describes the machine and refuses HDR" {
         let device = protocol.AudioOutputDevice.new("")?
         let created = match move (try create_runtime()) {
             .Ok(pair) => pair,
-            .Err(e) => return assert std.os.target() is .MacOs && e.message.contains("process main thread"),
+            .Err(e) => {
+                // A build that may not decode in software needs a graphics card.
+                let refused = platform_linux.HARDWARE_ONLY && std.os.target() is .Linux && e.message.starts_with(HARDWARE_ONLY_ERROR)
+                return assert refused || std.os.target() is .MacOs && e.message.contains("process main thread")
+            }
         }
         let (host, runtime) = move created
         defer runtime.release()

@@ -4,7 +4,8 @@ Port of `native/opennow-streamer/crates/opennow-streamer-platform`. Names, limit
 the Rust crate. It covers what the Qt application uses inside its own process, and what the separate
 `opennow-streamer` program needs: to describe the machine, and to show sessions in a window of its own. The
 hardware decoders of Linux, Windows and macOS draw there, and where they fail, software takes over: OpenH264 for
-H.264, and Media Foundation's software decoders for H.265 and AV1 on Windows. The window has run on Linux only.
+H.264, and Media Foundation's software decoders for H.265 and AV1 on Windows. The window has run
+on Linux, and on a virtual Mac through VideoToolbox and Metal with H.264.
 
 ## Libraries to ship
 
@@ -79,7 +80,8 @@ Some tests need more than the package, and say `SKIPPED` without it:
   test draws with SDL instead where there is no Vulkan driver.
 
 The parity program also plays a short clip in the streamer's real window, to see how this machine shows it. It
-prints the decoders used, and ends with an error unless a picture appeared and pausing, hiding and moving worked:
+prints the decoders used, and ends with an error unless a picture appeared and pausing, hiding and moving worked.
+On a Mac that never says when a picture was displayed, as virtual ones do, it looks at the screen instead:
 
 ```sh
 OPENNOW_NATIVE_EXTERNAL_RENDERER=1 /tmp/platform-blood window

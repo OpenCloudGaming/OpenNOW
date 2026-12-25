@@ -78,13 +78,24 @@ priv fn t_moves_by(queue: CapturedInputQueue, x: i32, y: i32) -> bool needs { st
     true
 }
 
+/// A server has one mouse, and tests that open windows lock and move it. Those tests take turns.
+fn x_server_turn() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(display) = std.sys.Env.var_non_empty("DISPLAY") else { return .None }
+    let file = "${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"}/opennow-x-tests${std.text.replace(display, "/", "-")}.lock"
+    match move (try std.sys.Fs.lock_path(file)) { .Ok(turn) => .Some(move turn), .Err(_) => .None }
+}
+
+fn end_turn(move turn: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } { match move turn { .Some(held) => held.release(), .None => () } }
+
 @target(os: "linux")
 test "a real X server's mouse reaches the queue once, and disabling lets go of its buttons" {
-    let display = provide { std.sys.Host } { std.sys.Env.var_non_empty("DISPLAY") }
-    if display.is_none() {
+    let turn = provide { std.sys.Host } { x_server_turn() }
+    if turn.is_none() {
+        provide { std.sys.Host } { end_turn(move turn) }
         std.test.skip("needs an X server: run the tests with xvfb-run")
         return
     }
+    defer { provide { std.sys.Host } { end_turn(move turn) } }
     provide { std.Unsafe } { provide { XInputHost, XTestCalls } {
         let opened = platform_linux.sys.Library.open([c"libXtst.so.6"])
         assert opened.is_ok()
