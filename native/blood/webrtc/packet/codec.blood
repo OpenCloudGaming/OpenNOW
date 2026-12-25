@@ -43,15 +43,25 @@ pub fn CodecPacketizer.is_marker(p: CodecPacketizer, last: bool) -> bool {
     match p { .Opus | .G711 => false, .H264(_) | .H265(_) => last }
 }
 
-/// A depacketizer made of functions, the counterpart of Rust's `Boxed`.
+/// Joins packets unchanged, with frame edges set by plain bytes. Only for testing the buffer, in place of
+/// Rust's `Boxed`. It holds no functions, because an `Rtc` must be able to move to another thread.
 @derive(Copy)
-pub struct CustomDepacketizer {
-    pub depacketize: fn([u8], mut Vec<u8>, mut webrtc.format.CodecExtra) -> Result<(), PacketError>
-    pub is_partition_head: fn([u8]) -> bool
-    pub is_partition_tail: fn(bool, [u8]) -> bool
+pub struct FakeDepacketizer {
+    /// A frame starts where the first byte, masked with the first value, equals the second.
+    pub head: (u8, u8)
+    /// A frame ends at a packet holding this byte, or else at the RTP marker.
+    pub tail: Option<u8> = .None
+    /// A packet with this second byte is refused.
+    pub refused: Option<u8> = .None
 }
 
-pub enum CodecDepacketizer { Opus, G711, H264(H264Depacketizer), H265(H265Depacketizer), Custom(CustomDepacketizer) }
+priv fn FakeDepacketizer.is_partition_head(f: FakeDepacketizer, packet: [u8]) -> bool { !packet.is_empty() && packet[0] & f.head.0 == f.head.1 }
+priv fn FakeDepacketizer.is_partition_tail(f: FakeDepacketizer, marker: bool, packet: [u8]) -> bool {
+    match f.tail { .Some(last) => packet.any(|b| b == last), .None => marker }
+}
+priv fn FakeDepacketizer.refuses(f: FakeDepacketizer, packet: [u8]) -> bool { packet.len() > 1 && f.refused == .Some(packet[1]) }
+
+pub enum CodecDepacketizer { Opus, G711, H264(H264Depacketizer), H265(H265Depacketizer), Fake(FakeDepacketizer) }
 
 pub fn CodecDepacketizer.new(codec: webrtc.format.Codec) -> CodecDepacketizer fails { PacketError } {
     match codec {
@@ -77,7 +87,7 @@ pub fn CodecDepacketizer.for_spec(spec: webrtc.format.CodecSpec) -> CodecDepacke
 pub fn CodecDepacketizer.out_size_hint(d: CodecDepacketizer, packets_size: u64) -> u64 {
     match d {
         .H264(_) | .H265(_) => packets_size.saturating_add((packets_size / 1200 + 1).saturating_mul(4)),
-        .Opus | .G711 | .Custom(_) => packets_size,
+        .Opus | .G711 | .Fake(_) => packets_size,
     }
 }
 
@@ -104,10 +114,12 @@ pub fn CodecDepacketizer.depacketize(mut d: CodecDepacketizer, packet: [u8], mut
             d = .H265(move h)
             r
         }
-        .Custom(c) => {
-            d = .Custom(c)
-            let run = c.depacketize
-            run(packet, mut out, mut extra)
+        .Fake(f) => {
+            d = .Fake(f)
+            if f.refuses(packet) { .Err(.ErrShortPacket) } else {
+                out.push_bytes(packet)
+                .Ok(())
+            }
         }
     }
     result?
@@ -119,10 +131,7 @@ pub fn CodecDepacketizer.is_partition_head(d: CodecDepacketizer, packet: [u8]) -
         .Opus | .G711 => true,
         .H264(h) => h.is_partition_head(packet),
         .H265(h) => h.is_partition_head(packet),
-        .Custom(c) => {
-            let run = c.is_partition_head
-            run(packet)
-        }
+        .Fake(f) => f.is_partition_head(packet),
     }
 }
 
@@ -132,9 +141,6 @@ pub fn CodecDepacketizer.is_partition_tail(d: CodecDepacketizer, marker: bool, p
         .Opus | .G711 => true,
         .H264(_) => marker,
         .H265(h) => h.is_partition_tail(marker, packet),
-        .Custom(c) => {
-            let run = c.is_partition_tail
-            run(marker, packet)
-        }
+        .Fake(f) => f.is_partition_tail(marker, packet),
     }
 }

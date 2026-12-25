@@ -4,24 +4,22 @@ Package {
     entry: "webrtc.parity.main"
     ffi: Ffi {
         symbols: [
-            "opennow_dtls_*"
-            "opennow_unix_time_ns"
+            "ASN1_*"
+            "BIO_*"
+            "BN_*"
+            "DTLS_method"
+            "ERR_*"
+            "EVP_*"
+            "SSL_*"
+            "X509_*"
+            "GetSystemTimePreciseAsFileTime"
+            "memcpy"
+            "opennow_dtls_accept_certificate"
+            "timespec_get"
         ]
-        linux: Link {
-            c_sources: ["crypto/dtls_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["ssl", "crypto"]
-        }
-        macos: Link {
-            c_sources: ["crypto/dtls_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["ssl", "crypto"]
-        }
-        windows: Link {
-            c_sources: ["crypto/dtls_shim.c"]
-            c_flags: ["-std=c11", "-O2"]
-            libs: ["libssl", "libcrypto"]
-        }
+        linux: Link { libs: ["ssl", "crypto"] }
+        macos: Link { libs: ["ssl", "crypto"] }
+        windows: Link { libs: ["libssl", "libcrypto", "kernel32"] }
     }
     deps: [
         Dep { name: "base", allow_ffi: true }

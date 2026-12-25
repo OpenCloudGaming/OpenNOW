@@ -71,7 +71,6 @@ pub struct IceAgent {
     priv nominated_send: Option<u64> = .None
     priv stats: IceAgentStats
     priv timing: StunTiming
-    priv local_preference: fn(webrtc.Candidate, u64) -> u32
     priv mtu: u64 = webrtc.net.DATAGRAM_MTU_TARGET
     priv mtu_warn: u64 = webrtc.net.DATAGRAM_MTU_WARN
 }
@@ -93,7 +92,6 @@ pub fn IceAgent.new(move local_credentials: webrtc.IceCreds, move rng: webrtc.Rn
         discovered_recv: []
         stats: IceAgentStats {}
         timing: StunTiming {}
-        local_preference: default_local_preference
     }
 }
 
@@ -127,8 +125,6 @@ pub fn IceAgent.set_max_stun_rto(mut a: IceAgent, timeout: u64) {
 
 pub fn IceAgent.set_max_stun_retransmits(mut a: IceAgent, num: u64) { a.timing.max_retransmits = num }
 
-/// Replaces [[default_local_preference]] for candidates added from now on.
-pub fn IceAgent.set_local_preference(mut a: IceAgent, f: fn(webrtc.Candidate, u64) -> u32) { a.local_preference = f }
 
 priv fn IceAgent.forget_next_attempts(mut a: IceAgent) {
     for p in mut a.candidate_pairs { p.next_attempt = .None }
@@ -164,8 +160,7 @@ pub fn IceAgent.add_local_candidate(mut a: IceAgent, move c: webrtc.Candidate) -
     if a.ice_lite && !(c.kind is .Host) { return .None }
     let same_kind: u64 = 0
     for v in a.local_candidates { if v.kind == c.kind && v.addr.is_v6() == ipv6 { same_kind += 1 } }
-    let calculate = a.local_preference
-    let pref = calculate(c, same_kind)
+    let pref = default_local_preference(c, same_kind)
     c.local_preference = .Some(pref)
     c.set_ufrag(a.local_credentials.ufrag)
 

@@ -419,3 +419,23 @@ test "the peer's limit on message size holds, and none means no limit" {
         }
     }
 }
+
+priv fn poll_and_free(move rtc: Rtc) -> bool needs { Native } {
+    let quiet = (try rtc.poll_output()) is .Ok(.Timeout(_))
+    rtc.free()
+    quiet
+}
+
+test "a connection can move to another thread" {
+    provide { Native, std.sys.Threads.Live } {
+        let rtc = RtcConfig.new().build(T0)?
+        match move std.sys.Thread.spawn(move rtc, std.sys.Thread.Options {}, { move r => poll_and_free(move r) }) {
+            .Ok(worker) => { assert std.sys.Thread.join(move worker) }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.free()
+                assert false
+            }
+        }
+    }
+}

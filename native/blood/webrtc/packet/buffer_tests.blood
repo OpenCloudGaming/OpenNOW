@@ -1,39 +1,14 @@
 namespace webrtc.packet
 
-priv fn join_as_is(packet: [u8], mut out: Vec<u8>, mut _extra: webrtc.format.CodecExtra) -> Result<(), PacketError> {
-    out.push_bytes(packet)
-    .Ok(())
-}
-
-priv fn starts_with_one(packet: [u8]) -> bool { !packet.is_empty() && packet[0] == 1 }
-priv fn holds_nine(_marker: bool, packet: [u8]) -> bool {
-    for byte in packet {
-        if byte == 9 { return true }
-    }
-    false
-}
-priv fn has_vp8_start(packet: [u8]) -> bool { !packet.is_empty() && packet[0] & 0x10 != 0 }
-priv fn has_vp9_start(packet: [u8]) -> bool { !packet.is_empty() && packet[0] & 0x08 != 0 }
-priv fn has_marker(marker: bool, _packet: [u8]) -> bool { marker }
-
 /// Frames that start with 1 and end with a packet holding 9.
 priv fn test_buffer(hold_back: u64) -> DepacketizingBuffer {
-    let depack = CustomDepacketizer {
-        depacketize: join_as_is
-        is_partition_head: starts_with_one
-        is_partition_tail: holds_nine
-    }
-    DepacketizingBuffer.new(.Custom(depack), hold_back)
+    DepacketizingBuffer.new(.Fake(FakeDepacketizer { head: (0xff, 1), tail: .Some(9) }), hold_back)
 }
 
 /// Frames whose first packet has the start bit of VP8 or VP9 and whose last has the marker.
 priv fn marked_buffer(vp9: bool, hold_back: u64) -> DepacketizingBuffer {
-    let depack = CustomDepacketizer {
-        depacketize: join_as_is
-        is_partition_head: if vp9 { has_vp9_start } else { has_vp8_start }
-        is_partition_tail: has_marker
-    }
-    DepacketizingBuffer.new(.Custom(depack), hold_back)
+    let start: u8 = if vp9 { 0x08 } else { 0x10 }
+    DepacketizingBuffer.new(.Fake(FakeDepacketizer { head: (start, start) }), hold_back)
 }
 
 priv fn meta_at(seq: u64, time: u64, marker: bool) -> RtpMeta {

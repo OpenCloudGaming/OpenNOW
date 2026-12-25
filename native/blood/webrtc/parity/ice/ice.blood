@@ -255,7 +255,7 @@ priv fn answer(mut agents: Vec<webrtc.ice.IceAgent>, line: str) -> str needs { w
         "write" => write(w)?,
         "candidate" => candidate(w)?,
         "preference" => {
-            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, _ => return "err" }
+            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, webrtc.IceError.BadCandidate(_) => return "err" }
             "ok ${webrtc.ice.default_local_preference(c, num(w[1])?)}"
         }
         "timing" => timing(w)?,

@@ -16,7 +16,7 @@ priv enum DtlsState { Idle, Handshaking, Connected, Closed }
 /// One DTLS 1.2 association. OpenSSL times its retransmissions with the system clock, so `now` only
 /// says when to ask it again. `linear`: the owner calls [[Dtls.free]].
 pub linear struct Dtls {
-    priv raw: std.ffi.MutPtr<u8>
+    priv raw: DtlsRaw
     priv state: DtlsState
     priv active: bool
     priv local: webrtc.crypto.Fingerprint
@@ -31,23 +31,23 @@ pub linear struct Dtls {
 
 priv const DTLS_HANDSHAKE_TIMEOUT: u64 = 40 * NS_PER_SEC
 priv const DTLS_FLIGHT_RETRIES: u64 = 4
-priv const DTLS_MAX_RECORD: i32 = 16384
+priv const DTLS_MAX_RECORD: u64 = 16384
 priv const DTLS_RECORD_HEADER: u64 = 13
 priv const DTLS_APPLICATION_DATA: u8 = 23
 
 pub fn Dtls.new(mtu: u64) -> Dtls needs { Native } fails { webrtc.crypto.DtlsError } {
     let digest: [u8; 32] = [0; 32]
-    let .Some(raw) = Shim.dtls_new(mtu.to_u32(), mut digest) else { fail .Crypto(dtls_error_text()) }
+    let .Some(raw) = dtls_new(mtu, mut digest) else { fail .Crypto(dtls_error_text()) }
     Dtls {
         raw, state: .Idle, active: false, mtu
         local: webrtc.crypto.Fingerprint { hash_func: "sha-256", bytes: digest[..].to_vec() }
-        rx: Vec.zeroed_u8(DTLS_MAX_RECORD.to_u64()), packets: std.VecDeque.new(), events: std.VecDeque.new(), retransmits: 0, connect_deadline: .None
+        rx: Vec.zeroed_u8(DTLS_MAX_RECORD), packets: std.VecDeque.new(), events: std.VecDeque.new(), retransmits: 0, connect_deadline: .None
     }
 }
 
 pub fn Dtls.free(move d: Dtls) needs { Native } {
     let Dtls { raw, state: _, active: _, local: _, mtu: _, rx: _, packets: _, events: _, retransmits: _, connect_deadline: _ } = move d
-    Shim.dtls_free(raw)
+    dtls_free(raw)
 }
 
 pub fn Dtls.local_fingerprint(d: Dtls) -> webrtc.crypto.Fingerprint { webrtc.crypto.Fingerprint { hash_func: d.local.hash_func.clone(), bytes: d.local.bytes.clone() } }
@@ -57,14 +57,6 @@ pub fn Dtls.is_active(d: Dtls) -> bool { d.active }
 /// Closed, with nothing left to send.
 pub fn Dtls.is_closed(d: Dtls) -> bool { d.state is .Closed && d.packets.is_empty() }
 
-priv fn dtls_error_text() -> str needs { Native } {
-    let raw: [u8; 256] = [0; 256]
-    let n = Shim.dtls_error(mut raw, 256).to_u64()
-    let s = "DTLS error: "
-    for i in 0..n { s.push_byte(raw[i] & 127) }
-    s
-}
-
 /// Picks the role and, as the client, sends the first flight.
 pub fn Dtls.start(mut d: Dtls, active: bool, now: u64) needs { Native } fails { webrtc.crypto.DtlsError } {
     if !(d.state is .Idle) { return }
@@ -72,11 +64,11 @@ pub fn Dtls.start(mut d: Dtls, active: bool, now: u64) needs { Native } fails { 
     d.state = .Handshaking
     d.connect_deadline = .Some(after(now, DTLS_HANDSHAKE_TIMEOUT))
     let started = if active {
-        Shim.dtls_start(d.raw, 1, c"SRTP_AES128_CM_SHA1_80:SRTP_AEAD_AES_128_GCM:SRTP_AEAD_AES_256_GCM")
+        dtls_start(d.raw, true, c"SRTP_AES128_CM_SHA1_80:SRTP_AEAD_AES_128_GCM:SRTP_AEAD_AES_256_GCM")
     } else {
-        Shim.dtls_start(d.raw, 0, c"SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80")
+        dtls_start(d.raw, false, c"SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80")
     }
-    if started != 1 { fail .Crypto(dtls_error_text()) }
+    if !started { fail .Crypto(dtls_error_text()) }
     d.advance()?
 }
 
@@ -84,7 +76,7 @@ pub fn Dtls.start(mut d: Dtls, active: bool, now: u64) needs { Native } fails { 
 pub fn Dtls.handle_receive(mut d: Dtls, packet: [u8]) needs { Native } fails { webrtc.crypto.DtlsError } {
     if d.state is .Idle | .Closed || packet.is_empty() { return }
     d.retransmits = 0
-    if Shim.dtls_input(d.raw, packet, packet.len().to_i32()) != 1 { fail .Crypto(dtls_error_text()) }
+    if !dtls_input(d.raw, packet) { fail .Crypto(dtls_error_text()) }
     d.advance()?
 }
 
@@ -95,8 +87,7 @@ pub fn Dtls.send(mut d: Dtls, data: [u8]) -> bool needs { Native } fails { webrt
         .Closed => { fail .Closed }
         .Connected => {}
     }
-    let sent = Shim.dtls_write(d.raw, data, data.len().to_i32())
-    if sent != 1 { fail .Crypto(dtls_error_text()) }
+    if !dtls_write(d.raw, data) { fail .Crypto(dtls_error_text()) }
     d.collect_output()
     true
 }
@@ -111,7 +102,7 @@ pub fn Dtls.close(mut d: Dtls) needs { Native } fails { webrtc.crypto.DtlsError 
         d.packets.clear()
         return
     }
-    if Shim.dtls_shutdown(d.raw) != 1 { fail .Crypto(dtls_error_text()) }
+    if !dtls_shutdown(d.raw) { fail .Crypto(dtls_error_text()) }
     d.collect_output()
 }
 
@@ -120,8 +111,7 @@ pub fn Dtls.poll_event(mut d: Dtls) -> Option<DtlsEvent> { d.events.pop_front() 
 
 pub fn Dtls.poll_timeout(d: Dtls, now: u64) -> Option<u64> needs { Native } {
     if !(d.state is .Handshaking) { return .None }
-    let left = Shim.dtls_timeout(d.raw)
-    let resend: Option<u64> = if left < 0 { .None } else { .Some(after(now, left.to_u64() * NS_PER_US)) }
+    let resend: Option<u64> = match dtls_timeout(d.raw) { .Some(left) => .Some(after(now, left)), .None => .None }
     earliest(resend, d.connect_deadline)
 }
 
@@ -130,9 +120,8 @@ pub fn Dtls.handle_timeout(mut d: Dtls, now: u64) needs { Native } fails { webrt
     if d.connect_deadline is .Some(at) {
         if now >= at { fail .Crypto("DTLS error: timeout: connect") }
     }
-    let fired = Shim.dtls_handle_timeout(d.raw)
-    if fired < 0 { fail .Crypto(dtls_error_text()) }
-    if fired > 0 {
+    let .Some(fired) = dtls_handle_timeout(d.raw) else { fail .Crypto(dtls_error_text()) }
+    if fired {
         d.retransmits += 1
         if d.retransmits > DTLS_FLIGHT_RETRIES { fail .Crypto("DTLS error: timeout: handshake") }
         d.collect_output()
@@ -142,45 +131,44 @@ pub fn Dtls.handle_timeout(mut d: Dtls, now: u64) needs { Native } fails { webrt
 /// Lets OpenSSL act on what arrived, and gathers the events and packets that come of it.
 priv fn Dtls.advance(mut d: Dtls) needs { Native } fails { webrtc.crypto.DtlsError } {
     if d.state is .Handshaking {
-        let done = Shim.dtls_handshake(d.raw)
-        if done < 0 {
+        let step = dtls_handshake(d.raw)
+        if step is .Failed | .Closed {
             let text = dtls_error_text()
             d.collect_output()
             fail .Crypto(move text)
         }
         d.collect_output()
-        if done == 0 { return }
+        if step is .Waiting { return }
         d.finish_handshake()?
     }
     loop {
-        let n = Shim.dtls_read(d.raw, mut d.rx, DTLS_MAX_RECORD)
-        if n > 0 {
-            d.events.push_back(.ApplicationData(d.rx[..n.to_u64()].to_vec()))
-        } else if n == 0 {
-            break
-        } else if n == -2 {
-            d.events.push_back(.CloseNotify)
-            d.close()?
-            break
-        } else {
-            fail .Crypto(dtls_error_text())
+        let (step, n) = dtls_read(d.raw, mut d.rx)
+        match step {
+            .Done => { d.events.push_back(.ApplicationData(d.rx[..n].to_vec())) }
+            .Waiting => { break }
+            .Closed => {
+                d.events.push_back(.CloseNotify)
+                d.close()?
+                break
+            }
+            .Failed => { fail .Crypto(dtls_error_text()) }
         }
     }
     d.collect_output()
 }
 
 priv fn Dtls.finish_handshake(mut d: Dtls) needs { Native } fails { webrtc.crypto.DtlsError } {
-    if Shim.dtls_has_extended_master_secret(d.raw) != 1 {
+    if !dtls_has_extended_master_secret(d.raw) {
         fail .Crypto("DTLS error: extended master secret was not negotiated")
     }
     let digest: [u8; 32] = [0; 32]
-    if Shim.dtls_peer_fingerprint(d.raw, mut digest) != 1 { fail .Crypto("DTLS error: the peer sent no certificate") }
+    if !dtls_peer_fingerprint(d.raw, mut digest) { fail .Crypto("DTLS error: the peer sent no certificate") }
     d.events.push_back(.PeerFingerprint(digest))
-    let profile = Shim.dtls_srtp_profile(d.raw)
+    let profile = dtls_srtp_profile(d.raw)
     let len: u64 = match profile { 1 => 60, 7 => 56, 8 => 88, _ => 0 }
     if len > 0 {
         let material: Vec<u8> = Vec.filled(len, 0)
-        if Shim.dtls_export_srtp(d.raw, mut material, len.to_i32()) != 1 { fail .Crypto(dtls_error_text()) }
+        if !dtls_export_srtp(d.raw, mut material) { fail .Crypto(dtls_error_text()) }
         d.events.push_back(.KeyingMaterial { material, profile })
     }
     d.events.push_back(.Connected)
@@ -194,7 +182,7 @@ priv fn Dtls.collect_output(mut d: Dtls) needs { Native } {
     let all: Vec<u8> = []
     let buf: [u8; 2048] = [0; 2048]
     loop {
-        let n = Shim.dtls_output(d.raw, mut buf, 2048).to_u64()
+        let n = dtls_output(d.raw, mut buf)
         if n == 0 { break }
         all.push_bytes(buf[..n])
     }

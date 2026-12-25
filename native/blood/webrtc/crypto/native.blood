@@ -1,31 +1,112 @@
 /// The C code behind this package. Every function that can reach it says `needs { webrtc.Native }`.
 namespace webrtc
 
-/// OpenSSL's ciphers and hashes from `base`, and its DTLS through this package's shim. Provide it once at
-/// the program's root, export or test.
-pub bundle Native = { Shim, base.crypto.Native }
+/// OpenSSL's ciphers and hashes from `base`, and its DTLS. Provide it once at the program's root, export
+/// or test.
+pub bundle Native = { DtlsNative, base.crypto.Native }
 
-/// `crypto/dtls_shim.c`.
-pub shareable extern service Shim {
-    priv fn dtls_new(mtu: u32, @ptr mut fingerprint: [u8]) -> Option<std.ffi.MutPtr<u8>> = "opennow_dtls_new"
-    priv fn dtls_free(d: std.ffi.MutPtr<u8>) = "opennow_dtls_free"
-    priv fn dtls_start(d: std.ffi.MutPtr<u8>, active: i32, profiles: std.ffi.CStr) -> i32 = "opennow_dtls_start"
-    priv fn dtls_handshake(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_handshake"
-    priv fn dtls_has_extended_master_secret(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_has_extended_master_secret"
-    priv fn dtls_input(d: std.ffi.MutPtr<u8>, @ptr data: [u8], len: i32) -> i32 = "opennow_dtls_input"
-    priv fn dtls_read(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_read"
-    priv fn dtls_write(d: std.ffi.MutPtr<u8>, @ptr data: [u8], len: i32) -> i32 = "opennow_dtls_write"
-    priv fn dtls_output(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_output"
-    priv fn dtls_timeout(d: std.ffi.MutPtr<u8>) -> i64 = "opennow_dtls_timeout"
-    priv fn dtls_handle_timeout(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_handle_timeout"
-    priv fn dtls_srtp_profile(d: std.ffi.MutPtr<u8>) -> u32 = "opennow_dtls_srtp_profile"
-    priv fn dtls_export_srtp(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], len: i32) -> i32 = "opennow_dtls_export_srtp"
-    priv fn dtls_peer_fingerprint(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8]) -> i32 = "opennow_dtls_peer_fingerprint"
-    priv fn dtls_shutdown(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_shutdown"
-    priv fn dtls_error(@ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_error"
+/// An argument this package always passes as NULL.
+@repr(transparent) @derive(Copy) pub struct Unused { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SslMethod { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SslCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Ssl { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Bio { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Cert { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CertName { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Asn1 { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Key { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct KeyCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct BigNum { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SrtpProfile { priv raw: u64 }
 
-    priv fn unix_time() -> u64 = "opennow_unix_time_ns"
+/// OpenSSL 3's libssl for DTLS and libcrypto for its certificate, and the wall clock.
+pub shareable extern service DtlsNative {
+    priv fn method() -> SslMethod = "DTLS_method";
+    priv fn ctx_new(method: SslMethod) -> Option<SslCtx> = "SSL_CTX_new";
+    priv fn ctx_free(ctx: SslCtx) = "SSL_CTX_free";
+    priv fn ctx_ctrl(ctx: SslCtx, op: i32, arg: std.ffi.CLong, none: Option<Unused>) -> std.ffi.CLong = "SSL_CTX_ctrl";
+    priv fn ctx_ctrl_text(ctx: SslCtx, op: i32, arg: std.ffi.CLong, text: std.ffi.CStr) -> std.ffi.CLong = "SSL_CTX_ctrl";
+    priv fn ctx_ciphers(ctx: SslCtx, list: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list";
+    priv fn ctx_options(ctx: SslCtx, options: u64) -> u64 = "SSL_CTX_set_options";
+    priv fn ctx_verify(ctx: SslCtx, mode: i32, callback: std.ffi.CFn<fn(i32, u64) -> i32>) = "SSL_CTX_set_verify";
+    priv fn ctx_use_cert(ctx: SslCtx, cert: Cert) -> i32 = "SSL_CTX_use_certificate";
+    priv fn ctx_use_key(ctx: SslCtx, key: Key) -> i32 = "SSL_CTX_use_PrivateKey";
+    @c_symbol("opennow_dtls_accept_certificate") priv fn accept_certificate() -> std.ffi.CFn<fn(i32, u64) -> i32>;
+
+    priv fn ssl_new(ctx: SslCtx) -> Option<Ssl> = "SSL_new";
+    priv fn ssl_free(ssl: Ssl) = "SSL_free";
+    priv fn ssl_ctrl(ssl: Ssl, op: i32, arg: std.ffi.CLong, none: Option<Unused>) -> std.ffi.CLong = "SSL_ctrl";
+    priv fn ssl_ctrl_out(ssl: Ssl, op: i32, arg: std.ffi.CLong, @ptr mut out: [u8]) -> std.ffi.CLong = "SSL_ctrl";
+    priv fn set_bio(ssl: Ssl, input: Bio, output: Bio) = "SSL_set_bio";
+    priv fn set_connect(ssl: Ssl) = "SSL_set_connect_state";
+    priv fn set_accept(ssl: Ssl) = "SSL_set_accept_state";
+    priv fn set_srtp(ssl: Ssl, profiles: std.ffi.CStr) -> i32 = "SSL_set_tlsext_use_srtp";
+    priv fn do_handshake(ssl: Ssl) -> i32 = "SSL_do_handshake";
+    priv fn read(ssl: Ssl, @ptr mut out: [u8], cap: i32) -> i32 = "SSL_read";
+    priv fn write(ssl: Ssl, @ptr data: [u8], len: i32) -> i32 = "SSL_write";
+    priv fn shutdown(ssl: Ssl) -> i32 = "SSL_shutdown";
+    priv fn get_error(ssl: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    priv fn srtp_profile(ssl: Ssl) -> Option<SrtpProfile> = "SSL_get_selected_srtp_profile";
+    priv fn export(ssl: Ssl, mut out: [u8], label: [u8], context: Option<Unused>, context_len: std.ffi.CSize, use_context: i32) -> i32 = "SSL_export_keying_material";
+    priv fn peer_cert(ssl: Ssl) -> Option<Cert> = "SSL_get1_peer_certificate";
+
+    priv fn bio_mem() -> SslMethod = "BIO_s_mem";
+    priv fn bio_new(method: SslMethod) -> Option<Bio> = "BIO_new";
+    priv fn bio_ctrl(bio: Bio, op: i32, arg: std.ffi.CLong, none: Option<Unused>) -> std.ffi.CLong = "BIO_ctrl";
+    priv fn bio_free(bio: Bio) -> i32 = "BIO_free";
+    priv fn bio_read(bio: Bio, @ptr mut out: [u8], cap: i32) -> i32 = "BIO_read";
+    priv fn bio_write(bio: Bio, @ptr data: [u8], len: i32) -> i32 = "BIO_write";
+
+    priv fn key_ctx_new(id: i32, engine: Option<Unused>) -> Option<KeyCtx> = "EVP_PKEY_CTX_new_id";
+    priv fn key_ctx_free(ctx: KeyCtx) = "EVP_PKEY_CTX_free";
+    priv fn keygen_init(ctx: KeyCtx) -> i32 = "EVP_PKEY_keygen_init";
+    priv fn keygen_curve(ctx: KeyCtx, nid: i32) -> i32 = "EVP_PKEY_CTX_set_ec_paramgen_curve_nid";
+    priv fn keygen_encoding(ctx: KeyCtx, encoding: i32) -> i32 = "EVP_PKEY_CTX_set_ec_param_enc";
+    priv fn keygen(ctx: KeyCtx, mut key: Option<Key>) -> i32 = "EVP_PKEY_keygen";
+    priv fn key_free(key: Key) = "EVP_PKEY_free";
+
+    priv fn cert_new() -> Option<Cert> = "X509_new";
+    priv fn cert_free(cert: Cert) = "X509_free";
+    priv fn cert_version(cert: Cert, version: std.ffi.CLong) -> i32 = "X509_set_version";
+    priv fn cert_serial(cert: Cert) -> Asn1 = "X509_get_serialNumber";
+    priv fn cert_not_before(cert: Cert) -> Asn1 = "X509_getm_notBefore";
+    priv fn cert_not_after(cert: Cert) -> Asn1 = "X509_getm_notAfter";
+    priv fn time_from_now(time: Asn1, seconds: std.ffi.CLong) -> Option<Asn1> = "X509_gmtime_adj";
+    priv fn cert_subject(cert: Cert) -> CertName = "X509_get_subject_name";
+    priv fn cert_issuer(cert: Cert, name: CertName) -> i32 = "X509_set_issuer_name";
+    priv fn name_add(name: CertName, field: std.ffi.CStr, kind: i32, text: std.ffi.CStr, len: i32, at: i32, set: i32) -> i32 = "X509_NAME_add_entry_by_txt";
+    priv fn cert_key(cert: Cert, key: Key) -> i32 = "X509_set_pubkey";
+    priv fn cert_sign(cert: Cert, key: Key, md: Unused) -> i32 = "X509_sign";
+    priv fn cert_digest(cert: Cert, md: Unused, @ptr mut out: [u8], mut len: u32) -> i32 = "X509_digest";
+    priv fn sha256() -> Unused = "EVP_sha256";
+    priv fn number(@ptr bytes: [u8], len: i32, into: Option<Unused>) -> Option<BigNum> = "BN_bin2bn";
+    priv fn number_free(n: BigNum) = "BN_free";
+    priv fn number_store(n: BigNum, into: Asn1) -> Option<Asn1> = "BN_to_ASN1_INTEGER";
+
+    priv fn err_clear() = "ERR_clear_error";
+    priv fn err_peek() -> std.ffi.CULong = "ERR_peek_error";
+    priv fn err_text(code: std.ffi.CULong, @ptr mut out: [u8], cap: std.ffi.CSize) = "ERR_error_string_n";
+
+    priv fn copy_profile(@ptr mut out: [u8], from: SrtpProfile, len: std.ffi.CSize) -> Unused = "memcpy";
+    @target(os = "linux", os = "macos") priv fn timespec(@ptr mut out: [i64], base: i32) -> i32 = "timespec_get";
+    @target(os = "windows") priv fn file_time(mut ticks: u64) = "GetSystemTimePreciseAsFileTime";
 }
 
+/// WebRTC certificates are self-signed. The caller compares the fingerprint with the SDP instead.
+@c_fn("opennow_dtls_accept_certificate")
+priv fn accept_certificate(_ok: i32, _store: u64) -> i32 { 1 }
+
 /// Nanoseconds since 1970 on the wall clock.
-pub fn unix_time_ns() -> u64 needs { Shim } { Shim.unix_time() }
+pub fn unix_time_ns() -> u64 needs { DtlsNative } {
+    if std.os.target() is .Windows { return windows_time_ns() }
+    let now: [i64; 2] = [0; 2]
+    assert DtlsNative.timespec(mut now, 1) == 1
+    now[0].to_u64() * NS_PER_SEC + now[1].to_u64()
+}
+
+/// Windows counts 100 ns steps since 1601.
+priv fn windows_time_ns() -> u64 needs { DtlsNative } {
+    let ticks: u64 = 0
+    DtlsNative.file_time(mut ticks)
+    (ticks - 116_444_736_000_000_000) * 100
+}

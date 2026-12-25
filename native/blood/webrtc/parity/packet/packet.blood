@@ -66,22 +66,9 @@ priv fn Case.spec(c: Case) -> webrtc.format.CodecSpec {
     webrtc.format.CodecSpec { codec, clock_rate, format }
 }
 
-priv fn starts_with_one(packet: [u8]) -> bool { !packet.is_empty() && packet[0] == 1 }
-priv fn holds_nine(_marker: bool, packet: [u8]) -> bool {
-    for b in packet {
-        if b == 9 { return true }
-    }
-    false
-}
-priv fn join_unless_seven(packet: [u8], mut out: Vec<u8>, mut _extra: webrtc.format.CodecExtra) -> Result<(), webrtc.packet.PacketError> {
-    if packet.len() > 1 && packet[1] == 7 { return .Err(.ErrShortPacket) }
-    out.push_bytes(packet)
-    .Ok(())
-}
-
 priv fn Case.depacketizer(c: Case) -> webrtc.packet.CodecDepacketizer fails { webrtc.packet.PacketError } {
     if c.is(1, "test") {
-        return .Custom(webrtc.packet.CustomDepacketizer { depacketize: join_unless_seven, is_partition_head: starts_with_one, is_partition_tail: holds_nine })
+        return .Fake(webrtc.packet.FakeDepacketizer { head: (0xff, 1), tail: .Some(9), refused: .Some(7) })
     }
     match move webrtc.packet.CodecDepacketizer.for_spec(c.spec())? {
         .H264(h) => {
