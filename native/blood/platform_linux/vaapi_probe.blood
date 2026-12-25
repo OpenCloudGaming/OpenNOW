@@ -1,0 +1,144 @@
+/// Which render node decodes which HEVC and AV1 colour depths over VA-API.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub struct VaapiColorSupport { pub eight_bit_420: bool = false, pub ten_bit_420: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum VaapiDepth { EightBit420, TenBit420 }
+
+/// A `VAProfile` and the render target format its pictures need.
+@derive(Copy, Eq, Show)
+pub struct VaapiQuery { pub profile: i32, pub rt_format: u32 }
+
+priv const RT_FORMAT_YUV420: u32 = 0x1
+priv const RT_FORMAT_YUV420_10: u32 = 0x100
+priv const ENTRYPOINT_VLD: i32 = 1
+priv const CONFIG_ATTRIB_RT_FORMAT: u32 = 0
+
+/// The 8-bit and 10-bit queries of a codec; `.None` for H.264, which this probe does not cover.
+pub fn vaapi_color_queries(codec: VideoCodec) -> Option<(VaapiQuery, VaapiQuery)> {
+    match codec {
+        .H264 => .None,
+        .H265 => .Some((VaapiQuery { profile: 17, rt_format: RT_FORMAT_YUV420 }, VaapiQuery { profile: 18, rt_format: RT_FORMAT_YUV420_10 })),
+        .Av1 => .Some((VaapiQuery { profile: 32, rt_format: RT_FORMAT_YUV420 }, VaapiQuery { profile: 32, rt_format: RT_FORMAT_YUV420_10 })),
+    }
+}
+
+pub fn VaapiDepth.query(d: VaapiDepth, codec: VideoCodec) -> Option<VaapiQuery> {
+    let .Some(queries) = vaapi_color_queries(codec) else { return .None }
+    .Some(if d == .EightBit420 { queries.0 } else { queries.1 })
+}
+
+@derive(Copy)
+struct VaapiLibrary {
+    get_display: u64
+    initialize: u64
+    terminate: u64
+    max_entrypoints: u64
+    query_entrypoints: u64
+    get_attributes: u64
+}
+
+priv fn VaapiLibrary.load() -> Option<VaapiLibrary> needs { sys.C } {
+    let .Ok(va) = sys.open_library([c"libva.so.2"]) else { return .None }
+    let .Ok(drm) = sys.open_library([c"libva-drm.so.2"]) else { return .None }
+    let l = VaapiLibrary {
+        get_display: sys.symbol(drm, c"vaGetDisplayDRM")
+        initialize: sys.symbol(va, c"vaInitialize")
+        terminate: sys.symbol(va, c"vaTerminate")
+        max_entrypoints: sys.symbol(va, c"vaMaxNumEntrypoints")
+        query_entrypoints: sys.symbol(va, c"vaQueryConfigEntrypoints")
+        get_attributes: sys.symbol(va, c"vaGetConfigAttributes")
+    }
+    if l.get_display == 0 || l.initialize == 0 || l.terminate == 0 || l.max_entrypoints == 0 || l.query_entrypoints == 0 || l.get_attributes == 0 {
+        return .None
+    }
+    .Some(l)
+}
+
+/// An initialized `VADisplay` and the render node it reads.
+linear struct VaapiDisplay { library: VaapiLibrary, handle: u64, fd: i32 }
+
+priv fn VaapiLibrary.display(l: VaapiLibrary, path: str) -> Option<VaapiDisplay> needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let fd = sys.C.open(s.put_str(path), sys.O_RDWR | sys.O_CLOEXEC, 0)
+    if fd < 0 { return .None }
+    let handle = ffmpeg.Calls.va_display(l.get_display, fd)
+    let version = s.put_i32s([0, 0])
+    if handle == 0 || ffmpeg.Calls.va_initialize(l.initialize, handle, version, version + 4) != 0 {
+        let _ = sys.C.close(fd)
+        return .None
+    }
+    .Some(VaapiDisplay { library: l, handle, fd })
+}
+
+pub fn VaapiDisplay.supports(d: VaapiDisplay, query: VaapiQuery) -> bool needs { Host } {
+    let maximum = ffmpeg.Calls.on(d.library.max_entrypoints, d.handle)
+    if maximum < 1 || maximum > 1024 { return false }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let entrypoints = s.reserve(maximum.to_u64() * 4)
+    let counter = s.put_i32s([0])
+    if ffmpeg.Calls.va_entrypoints(d.library.query_entrypoints, d.handle, query.profile, entrypoints, counter) != 0 { return false }
+    let count = sys.load_i32(counter)
+    if count < 0 || count > maximum || !sys.load_i32_all(entrypoints, count.to_u64()).contains(ENTRYPOINT_VLD) { return false }
+    let attribute = s.put_u32s([CONFIG_ATTRIB_RT_FORMAT, std.u32.MAX])
+    if ffmpeg.Calls.va_attributes(d.library.get_attributes, d.handle, query.profile, ENTRYPOINT_VLD, attribute, 1) != 0 { return false }
+    let value = sys.load_u32(attribute + 4)
+    value != std.u32.MAX && value & query.rt_format != 0
+}
+
+/// `vaTerminate` must run before the render node is closed.
+pub fn VaapiDisplay.release(move d: VaapiDisplay) needs { Host } {
+    let VaapiDisplay { library, handle, fd } = move d
+    let _ = ffmpeg.Calls.on(library.terminate, handle)
+    let _ = sys.C.close(fd)
+}
+
+priv fn render_nodes() -> Vec<str> { ["/dev/dri/renderD$index" for index in 128..192] }
+
+/// The first path that `supports` accepts. `.None` from it means the node could not be opened.
+priv fn select_render_node(candidates: [str], supports: str -> Option<bool>) -> Option<str> {
+    for path in candidates { if supports(path) == .Some(true) { return .Some(path.clone()) } }
+    .None
+}
+
+priv fn color_support_from(codec: VideoCodec, supported: VaapiQuery -> bool) -> VaapiColorSupport {
+    let .Some(queries) = vaapi_color_queries(codec) else { return VaapiColorSupport {} }
+    let eight = supported(queries.0)
+    let ten = supported(queries.1)
+    VaapiColorSupport { eight_bit_420: eight, ten_bit_420: ten }
+}
+
+/// The depths of `codec` that any render node decodes, together.
+pub fn vaapi_probe_color_support(codec: VideoCodec) -> VaapiColorSupport needs { Host } {
+    let found = VaapiColorSupport {}
+    let .Some(queries) = vaapi_color_queries(codec) else { return found }
+    let .Some(library) = VaapiLibrary.load() else { return found }
+    let _ = select_render_node(render_nodes()) { path =>
+        let opened = library.display(path)
+        if move opened is .Some(display) {
+            found.eight_bit_420 = found.eight_bit_420 || display.supports(queries.0)
+            found.ten_bit_420 = found.ten_bit_420 || display.supports(queries.1)
+            display.release()
+            .Some(found.eight_bit_420 && found.ten_bit_420)
+        } else { .None }
+    }
+    found
+}
+
+/// The first render node that decodes `codec` at `depth`.
+pub fn vaapi_device_for_profile(codec: VideoCodec, depth: VaapiDepth) -> Option<str> needs { Host } {
+    let .Some(query) = depth.query(codec) else { return .None }
+    let .Some(library) = VaapiLibrary.load() else { return .None }
+    select_render_node(render_nodes()) { path =>
+        let opened = library.display(path)
+        if move opened is .Some(display) {
+            let answer = display.supports(query)
+            display.release()
+            .Some(answer)
+        } else { .None }
+    }
+}

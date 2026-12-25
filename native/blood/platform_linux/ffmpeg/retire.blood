@@ -1,0 +1,59 @@
+/// Frees a GPU copy that had not finished when its decoder closed.
+namespace platform_linux.ffmpeg
+
+/// Everything the unfinished copy uses, with the Vulkan functions that free it.
+@repr(C) @derive(Copy)
+pub struct CopyRetirement {
+    pub device: u64 = 0,
+    pub wait: u64 = 0,
+    pub wait_idle: u64 = 0,
+    pub fence: u64 = 0,
+    pub command_pool: u64 = 0,
+    pub destroy_fence: u64 = 0,
+    pub destroy_command_pool: u64 = 0,
+    pub destroy_semaphore: u64 = 0,
+    pub destroy_image: u64 = 0,
+    pub free_memory: u64 = 0,
+    pub semaphore: u64 = 0,
+    pub images: [u64; 2] = [0; 2],
+    pub memory: [u64; 2] = [0; 2],
+    pub source: u64 = 0,
+    pub frame_free: u64 = 0,
+    pub owner: u64 = 0,
+    pub buffer_unref: u64 = 0,
+}
+
+/// Starts a thread that waits for the copy and then frees it. False when no thread could start; the
+/// resources then stay allocated, because the GPU may still write them.
+pub fn CopyRetirement.start(r: CopyRetirement) -> bool needs { platform_linux.Host } {
+    let address = platform_linux.sys.C.malloc(std.mem.size_of<CopyRetirement>())
+    if address == 0 { return false }
+    r.store(address)
+    State.detach(Symbols.retire_copy().raw(), address) == 0
+}
+
+@c_fn("opennow_linux_retire_copy")
+priv fn retire_copy(address: u64) {
+    provide { std.Unsafe } { provide { platform_linux.Host } {
+        CopyRetirement.load(address).run()
+        platform_linux.sys.C.free(address)
+    } }
+}
+
+/// Only a signaled fence or a lost device proves the GPU is done with the source and the images.
+pub fn CopyRetirement.run(r: CopyRetirement) needs { platform_linux.Host } {
+    while true {
+        let code = platform_linux.vk.Raw.wait_for_fences(r.wait, r.device, 1, [r.fence], 1, 1_000_000_000)
+        if code == platform_linux.vk.SUCCESS || code == platform_linux.vk.ERROR_DEVICE_LOST { break }
+        let none: [platform_linux.sys.PollFd; 1] = [platform_linux.sys.PollFd {}]
+        let _ = platform_linux.sys.C.poll(mut none, 0, 10)
+    }
+    if r.destroy_fence != 0 { platform_linux.vk.Raw.destroy_fence(r.destroy_fence, r.device, r.fence, 0) }
+    if r.destroy_command_pool != 0 { platform_linux.vk.Raw.destroy_command_pool(r.destroy_command_pool, r.device, r.command_pool, 0) }
+    if r.destroy_semaphore != 0 { platform_linux.vk.Raw.destroy_semaphore(r.destroy_semaphore, r.device, r.semaphore, 0) }
+    if r.destroy_image != 0 { for image in r.images { platform_linux.vk.Raw.destroy_image(r.destroy_image, r.device, image, 0) } }
+    if r.free_memory != 0 { for block in r.memory { platform_linux.vk.Raw.free_memory(r.free_memory, r.device, block, 0) } }
+    dispose(r.frame_free, r.source)
+    if r.wait_idle != 0 { let _ = platform_linux.vk.Raw.device_wait_idle(r.wait_idle, r.device) }
+    dispose(r.buffer_unref, r.owner)
+}

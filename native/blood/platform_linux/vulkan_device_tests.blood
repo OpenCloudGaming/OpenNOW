@@ -89,7 +89,7 @@ test "capability checks require the exact profile, dimensions and a live device"
         let owner = SharedVulkanDevice { cell: Shared.new(DeviceCell {
             library: ffmpeg.Library {}, device: 0, profiles
             info: VulkanDeviceInfo { instance: 0, physical_device: 0, device: 0, graphics_queue: 0, graphics_queue_family_index: 0, graphics_queue_index: 0, api_version: 0 }
-            failed: std.sync.Atomic.new(false), copy_queue: (0, 0)
+            failed: std.sync.Atomic.new(false), retiring: std.sync.Atomic.new(false), copy_queue: (0, 0)
         }) }
         defer owner.release()
         assert owner.supports(.H265, true, 3840, 2160) && !owner.supports(.H265, true, 4096, 2160)
@@ -115,7 +115,7 @@ test "candidates are tried best score first, in Vulkan's order within a score" {
 }
 
 test "log text matches Rust's formatting" {
-    assert hex(0x10de) == "0x10de" && hex(0) == "0x0" && hex(std.u32.MAX) == "0xffffffff"
+    assert "0x${sys.hex(0x10de, 1)}" == "0x10de" && sys.hex(0, 1) == "0"
     assert debug_name(PixelFormat.P010) == "P010"
 }
 

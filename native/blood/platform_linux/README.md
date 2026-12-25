@@ -16,6 +16,9 @@ keeps its Rust name, arguments and error cases.
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
 | `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
 | `frame_producer/` | Decoded frames as RGBA textures in Qt's command buffer. `producer` is what `platform` calls, `renderer` records, `direct`, `dmabuf` and `sand` bring each kind of frame to the GPU |
+| `ffmpeg/` | FFmpeg bindings. `generated.blood` comes from `tools/ffgen.py`, `fixtures.blood` from `tools/fixturegen.py`; `state.c` holds the log callback |
+| `ffmpeg_decoder`, `vaapi_probe` | Decoding through libavcodec, and which render node suits it |
+| `vulkan_device`, `vulkan_select`, `vulkan_copy` | The device shared with Qt, how it is chosen, and the copies the presenter keeps |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
 | `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
 
@@ -50,3 +53,16 @@ keeps its Rust name, arguments and error cases.
 - The cache of imported DMA-BUFs is the set of imports the frame slots hold, which is what Rust's `Weak` map kept.
 - When building a pipeline or importing a buffer fails half way, the frame producer destroys what it had made. Rust
   leaked some of it.
+- `VulkanVideoFrame.with_cpu_nv12_fallback` is the `cpu_nv12_fallback` field, and `download_nv12` is on
+  `DecodedVideoFrame`.
+- A Vulkan copy the GPU has not confirmed is waited for on a thread that starts when the decoder closes,
+  where Rust started one per decoder.
+- The unused `exportable_vulkan_frames` branch of FFmpeg's `get_format` is gone; Rust never turned it on.
+
+## FFmpeg
+
+The libraries are opened as `libavcodec.so.63`, `libavutil.so.61` and `libswscale.so.10`, so they must be
+where the dynamic loader looks for the streamer. Tests that need them pass without checking anything when
+they are missing. To run those, link the static libraries of the bundled build into shared ones with
+these names and point `LD_LIBRARY_PATH` at them. After an FFmpeg update, run `tools/ffgen.py` with the new
+headers and change the names in `ffmpeg/ffmpeg.blood`.

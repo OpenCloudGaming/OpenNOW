@@ -23,6 +23,8 @@ priv struct DeviceCell {
     /// Indexed by `format_profile_index`.
     profiles: [Option<ProfileLimits>; 12]
     failed: std.sync.Atomic<bool>
+    /// A retirement thread waits for the device in place of the last `release`.
+    retiring: std.sync.Atomic<bool>
     copy_queue: (u32, u32)
 }
 
@@ -39,7 +41,7 @@ pub fn SharedVulkanDevice.release(move d: SharedVulkanDevice) needs { Host } {
     let SharedVulkanDevice { cell } = move d
     Shared.release_with(move cell) { move last =>
         if last.device != 0 {
-            wait_idle(last.info.instance, last.info.device)
+            if !last.retiring.load(.Acquire) { wait_idle(last.info.instance, last.info.device) }
             ffmpeg.dispose(last.library.buffer_unref, last.device)
         }
     }
@@ -63,6 +65,12 @@ pub fn SharedVulkanDevice.invalidate(d: SharedVulkanDevice) { d.cell.with { c =>
 /// A new `AVBufferRef` to the device, which the caller frees; 0 when FFmpeg is out of memory.
 pub fn SharedVulkanDevice.retain(d: SharedVulkanDevice) -> u64 needs { Host } {
     d.cell.with { c => ffmpeg.Calls.retain(c.library.buffer_ref, c.device) }
+}
+
+/// `retain` for a thread that waits for the device before it frees the reference.
+pub fn SharedVulkanDevice.retain_for_retirement(d: SharedVulkanDevice) -> u64 needs { Host } {
+    d.cell.with { c => c.retiring.store(true, .Release) }
+    d.retain()
 }
 
 priv fn limits_of(c: DeviceCell, codec: VideoCodec, format: PixelFormat) -> Option<ProfileLimits> {
@@ -254,18 +262,6 @@ pub fn vulkan_context(device: u64) -> u64 needs { Host } {
     sys.load_u64(sys.load_u64(device + ffmpeg.AVBUFFERREF_DATA) + ffmpeg.AVHWDEVICECONTEXT_HWCTX)
 }
 
-priv fn hex(value: u32) -> str {
-    let digits = "0123456789abcdef"
-    let out = "0x"
-    let started = false
-    for i in 0..8 {
-        let digit = (value >> (28 - i * 4).to_u32()) & 15
-        started = started || digit != 0 || i == 7
-        if started { out.push_byte(std.text.byte(digits, digit.to_u64())) }
-    }
-    out
-}
-
 /// Reserves Qt's queue on a new device and asks which pictures it decodes.
 priv fn initialize(library: ffmpeg.Library, entry: vk.Entry, device: u64) -> DeviceCell needs { Host } fails { Error } {
     let vulkan = vulkan_context(device)
@@ -277,7 +273,7 @@ priv fn initialize(library: ffmpeg.Library, entry: vk.Entry, device: u64) -> Dev
     let properties = instance.get_physical_device_properties(physical)
     if !physical_device_allowed(properties.device_type) { fail unavailable("hardware-only build forbids software Vulkan devices") }
     let api = properties.api_version
-    sys.log("embedded Vulkan adapter=${vk.fixed_text(properties.device_name)} vendor=${hex(properties.vendor_id)} device=${hex(properties.device_id)} driver=${properties.driver_version} api=${vk.api_version_major(api)}.${vk.api_version_minor(api)}.${vk.api_version_patch(api)}")
+    sys.log("embedded Vulkan adapter=${vk.fixed_text(properties.device_name)} vendor=0x${sys.hex(properties.vendor_id.to_u64(), 1)} device=0x${sys.hex(properties.device_id.to_u64(), 1)} driver=${properties.driver_version} api=${vk.api_version_major(api)}.${vk.api_version_minor(api)}.${vk.api_version_patch(api)}")
 
     let table = vulkan + ffmpeg.AVVULKANDEVICECONTEXT_QF
     let count = std.num.clamp(sys.load_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_QF), 0, 64)
@@ -330,6 +326,7 @@ priv fn initialize(library: ffmpeg.Library, entry: vk.Entry, device: u64) -> Dev
             graphics_queue_family_index: family, graphics_queue_index: reserved, api_version: vk.API_VERSION_1_3
         }
         failed: std.sync.Atomic.new(false)
+        retiring: std.sync.Atomic.new(false)
         copy_queue: (copy_family, 0)
     }
 }

@@ -1,9 +1,14 @@
-/* Process-wide state of the FFmpeg decoder. FFmpeg's log callback takes a va_list and no context,
- * and Blood has no process globals, so the last lines each thread logged are kept here. */
+/* What the FFmpeg decoder needs from C. FFmpeg's log callback takes a va_list and no context, and
+ * Blood has no process globals, so the last lines each thread logged are kept here. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LINES 8
@@ -60,3 +65,33 @@ uint64_t opennow_linux_ffmpeg_log_take(uint8_t *out, uint64_t bytes) {
 
 /* Sets `bits` for the rest of the process and returns the ones that were set before. */
 uint32_t opennow_linux_ffmpeg_mark(uint32_t bits) { return atomic_fetch_or(&seen, bits); }
+
+int32_t opennow_linux_ffmpeg_processors(void) {
+    cpu_set_t set;
+    return sched_getaffinity(0, sizeof set, &set) ? 2 : CPU_COUNT(&set);
+}
+
+/* Runs `entry(context)` on a thread nobody joins, which Blood's threads cannot do. Returns 0, or the
+ * error when the thread could not start. */
+static void *detached(void *job) {
+    uint64_t entry = ((uint64_t *)job)[0], context = ((uint64_t *)job)[1];
+    free(job);
+    ((void (*)(uint64_t))(uintptr_t)entry)(context);
+    return NULL;
+}
+
+int32_t opennow_linux_ffmpeg_detach(uint64_t entry, uint64_t context) {
+    uint64_t *job = malloc(2 * sizeof *job);
+    if (!job) return ENOMEM;
+    job[0] = entry;
+    job[1] = context;
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, detached, job);
+    if (error) {
+        free(job);
+        return error;
+    }
+    pthread_setname_np(thread, "vulkan-retire");
+    pthread_detach(thread);
+    return 0;
+}

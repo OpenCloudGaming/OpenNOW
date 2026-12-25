@@ -1,0 +1,436 @@
+/// Tests that need FFmpeg pass without checking anything when its libraries are missing. Point
+/// `LD_LIBRARY_PATH` at them to run the rest; README.md says how.
+namespace platform_linux
+
+priv const FF_CODECS: [VideoCodec; 3] = [.H264, .H265, .Av1]
+priv const FF_MODES: [FfmpegMode; 5] = [.Vulkan, .Cuda, .Vaapi, .V4l2Request, .Software]
+
+priv fn ff_library() -> Option<ffmpeg.Library> needs { Host } { (try ffmpeg.Library.load()).ok() }
+
+priv fn ff_symbol(name: std.ffi.CStr) -> u64 needs { Host } {
+    match sys.open_library([c"libavutil.so.61"]) { .Ok(library) => sys.symbol(library, name), .Err(_) => 0 }
+}
+
+/// A frame with CPU buffers of its own.
+priv fn ff_frame(l: ffmpeg.Library, pixel: i32, width: i32, height: i32) -> ffmpeg.Frame needs { Host } {
+    let frame = l.new_frame()
+    sys.store_i32(frame.raw + ffmpeg.AVFRAME_FORMAT, pixel)
+    sys.store_i32(frame.raw + ffmpeg.AVFRAME_WIDTH, width)
+    sys.store_i32(frame.raw + ffmpeg.AVFRAME_HEIGHT, height)
+    let code = ffmpeg.Calls.new_packet(ff_symbol(c"av_frame_get_buffer"), frame.raw, 32)
+    assert code == 0
+    frame
+}
+
+/// A decoder that converts hand-made frames and is never sent a packet.
+priv fn ff_converter(l: ffmpeg.Library, format: StreamFormat, mode: FfmpegMode, wanted: i32) -> FfmpegDecoder {
+    let d = unopened(.H264, format, mode, .None)
+    d.library = l
+    d.wanted = wanted
+    d
+}
+
+priv fn ff_refusal(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode) -> str needs { Host } {
+    match move (try FfmpegDecoder.open(codec, format, mode)) {
+        .Ok(d) => {
+            d.release()
+            "opened"
+        },
+        .Err(e) => e.message(),
+    }
+}
+
+test "VA-API picture errors are recoverable and others are not" {
+    assert vaapi_picture_error(ffmpeg.AVERROR_INVALIDDATA) && vaapi_picture_error(ffmpeg.EIO)
+    assert !vaapi_picture_error(ffmpeg.ENOMEM) && !vaapi_picture_error(ffmpeg.AVERROR_EOF)
+}
+
+test "software decoders open with low delay and a bounded thread pool" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let format = StreamFormat.video_default(64, 64)?
+        for codec in [VideoCodec.H264, VideoCodec.H265] {
+            let d = FfmpegDecoder.open(codec, format, .Software)?
+            defer d.release()
+            let threads = sys.load_i32(d.context + ffmpeg.AVCODECCONTEXT_THREAD_COUNT)
+            let kind = sys.load_i32(d.context + ffmpeg.AVCODECCONTEXT_THREAD_TYPE)
+            let flags = sys.load_i32(d.context + ffmpeg.AVCODECCONTEXT_FLAGS)
+            assert threads >= 2 && threads <= 4
+            assert flags & ffmpeg.AV_CODEC_FLAG_LOW_DELAY != 0
+            assert kind & ffmpeg.FF_THREAD_SLICE != 0 && kind & ffmpeg.FF_THREAD_FRAME == 0
+            assert probe_ffmpeg_software(codec)?.starts_with("FFmpeg software ${codec.label()} via libavcodec ")
+        }
+    } }
+}
+
+test "the probe streams decode to a full HD frame" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let format = StreamFormat.video_default(1920, 1080)?
+        for codec in [VideoCodec.H264, VideoCodec.H265] {
+            let d = FfmpegDecoder.open(codec, format, .Software)?
+            defer d.release()
+            let result = try d.probe_frame()
+            result?
+        }
+    } }
+}
+
+test "a decode probe insists on the hardware format and reports a refused format" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let format = StreamFormat.video_default(1920, 1080)?
+        let d = FfmpegDecoder.open(.H264, format, .Software)?
+        defer d.release()
+        d.wanted = ffmpeg.AV_PIX_FMT_CUDA
+        let missing = try d.probe_frame()
+        assert missing is .Err(e) && e.message().contains("did not produce a hardware frame")
+
+        // Asking `get_format` for CUDA, which software decoding never offers, refuses every format.
+        let refusing = FfmpegDecoder.open(.H264, format, .Software)?
+        defer refusing.release()
+        refusing.selection = sys.C.calloc(1, 16)
+        sys.store_i32(refusing.selection, ffmpeg.AV_PIX_FMT_CUDA)
+        sys.store_u64(refusing.context + ffmpeg.AVCODECCONTEXT_OPAQUE, refusing.selection)
+        sys.store_u64(refusing.context + ffmpeg.AVCODECCONTEXT_GET_FORMAT, ffmpeg.Symbols.select_format().raw())
+        let refused = try refusing.probe_frame()
+        assert refused is .Err(e) && e.message().contains("probe packet submission failed")
+    } }
+}
+
+test "decode keeps the packet's timestamp, reports a new size once, and drains on flush" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let d = FfmpegDecoder.open(.H264, StreamFormat.video_default(1280, 720)?, .Software)?
+        defer d.release()
+        let packet = EncodedVideoFrame.new(ffmpeg.PROBE_H264.to_vec(), 1_234_567, true)?
+        let sizes: Vec<(u32, u32, u64, u64)> = []
+        for flushing in [false, true] {
+            let frames = if flushing { d.flush()? } else { d.decode(packet)? }
+            frames.drain_with { move frame =>
+                sizes.push((frame.format.width, frame.format.height, frame.timestamp_us, frame.planes.len()))
+                assert (try frame.validate()).is_ok()
+                assert frame.dmabuf is .None && frame.vulkan is .None
+                frame.release()
+            }
+        }
+        let change = d.take_format_change()
+        assert d.take_format_change() is .None && !d.reset_in_place()
+        assert sizes == [(1920u32, 1080u32, 1_234_567u64, 2u64)].to_vec()
+        assert change is .Some(format) && format.width == 1920 && format.height == 1080
+    } }
+}
+
+test "garbage is a decode error, not a trap" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let d = FfmpegDecoder.open(.H264, StreamFormat.video_default(64, 64)?, .Software)?
+        defer d.release()
+        let packet = EncodedVideoFrame.new([0u8, 0, 0, 1, 0x65, 0xff, 0xff, 0xff, 0x12].to_vec(), 1, true)?
+        let message = match move (try d.decode(packet)) {
+            .Ok(frames) => {
+                release_frames(move frames)
+                "decoded"
+            },
+            .Err(e) => e.message(),
+        }
+        assert message.starts_with("Ffmpeg operation failed: FFmpeg software h264 packet submission failed: Invalid data found")
+        assert message.contains(" (FFmpeg: ")
+    } }
+}
+
+test "software AV1 requires a CPU decoder" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let format = StreamFormat.video_default(64, 64)?
+        if find_software(l, .Av1) == 0 {
+            assert ff_refusal(.Av1, format, .Software).contains("requires FFmpeg built with libdav1d or libaom-av1")
+            return
+        }
+        let d = FfmpegDecoder.open(.Av1, format, .Software)?
+        defer d.release()
+        let packet = EncodedVideoFrame.new([
+            0x12u8, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0x9b, 0x5f, 0x20, 0x08, 0x32,
+            0x0e, 0x10, 0x00, 0xc0, 0x00, 0x00, 0x02, 0x80, 0x00, 0x00, 0x0a, 0x05, 0x77, 0x64, 0x80,
+        ].to_vec(), 12_345, true)?
+        let count: u64 = 0
+        for flushing in [false, true] {
+            let frames = if flushing { d.flush()? } else { d.decode(packet)? }
+            frames.drain_with { move frame =>
+                assert frame.format.width == 64 && frame.format.height == 64 && frame.timestamp_us == 12_345
+                count += 1
+                frame.release()
+            }
+        }
+        assert count == 1
+    } }
+}
+
+test "every decode mode rejects corruption before it looks at the hardware" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let format = StreamFormat.video_default(2, 2)?
+        for (mode, pixel) in [
+            (FfmpegMode.Software, ffmpeg.AV_PIX_FMT_NV12), (.Vulkan, ffmpeg.AV_PIX_FMT_VULKAN), (.Vaapi, ffmpeg.AV_PIX_FMT_VAAPI),
+            (.Cuda, ffmpeg.AV_PIX_FMT_CUDA), (.V4l2Request, ffmpeg.AV_PIX_FMT_DRM_PRIME),
+        ] {
+            for (flags, errors) in [(ffmpeg.AV_FRAME_FLAG_CORRUPT, 0i32), (0, 1)] {
+                let d = ff_converter(l, format, mode, pixel)
+                defer d.release()
+                let frame = l.new_frame()
+                sys.store_i32(frame.raw + ffmpeg.AVFRAME_FORMAT, pixel)
+                sys.store_i32(frame.raw + ffmpeg.AVFRAME_FLAGS, flags)
+                sys.store_i32(frame.raw + ffmpeg.AVFRAME_DECODE_ERROR_FLAGS, errors)
+                let expected = if mode == .V4l2Request { Subsystem.V4l2 } else { Subsystem.Ffmpeg }
+                match move (try d.convert(frame.raw)) {
+                    .Ok(output) => {
+                        output.release()
+                        assert false
+                    },
+                    .Err(e) => { assert e is .ReferenceLost { subsystem, .. } && subsystem == expected },
+                }
+                assert d.format_change is .None && d.configured == format
+                frame.release()
+            }
+        }
+    } }
+}
+
+test "planes lose their stride padding and chroma is interleaved" {
+    provide { std.Unsafe } { provide { Host } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let room = s.reserve(64)
+        let _ = sys.C.copy_in(room, [1, 2, 3, 4, 9, 9, 5, 6, 7, 8, 9, 9], 12)
+        let _ = sys.C.copy_in(room + 16, [20, 21, 0, 22, 23, 0], 6)
+        let _ = sys.C.copy_in(room + 32, [30, 31, 0, 32, 33, 0], 6)
+        let luma = pack_plane(room, 6, 4, 2)?
+        assert luma.stride == 4 && luma.data == [1u8, 2, 3, 4, 5, 6, 7, 8].to_vec()
+        let chroma = interleave_chroma(room + 16, 3, room + 32, 3, 2, 2)?
+        assert chroma.stride == 4 && chroma.rows == 2 && chroma.data == [20u8, 30, 21, 31, 22, 32, 23, 33].to_vec()
+        assert pack_plane(room, 4, 4, 1)?.data == [1u8, 2, 3, 4].to_vec()
+        assert (try pack_plane(room, 3, 4, 1)).is_err() && (try pack_plane(0, 4, 4, 1)).is_err()
+        assert (try interleave_chroma(room, 3, room, 1, 2, 2)).is_err()
+    } }
+}
+
+test "a VA-API render node is required only where a profile was negotiated" {
+    for codec in [VideoCodec.H265, VideoCodec.Av1] {
+        assert vaapi_required_depth(codec, .Vaapi, .Nv12) == .Some(.EightBit420)
+        assert vaapi_required_depth(codec, .Vaapi, .P010) == .Some(.TenBit420)
+    }
+    assert vaapi_required_depth(.H264, .Vaapi, .P010) == .Some(.TenBit420)
+    assert vaapi_required_depth(.H264, .Vaapi, .Nv12) is .None
+    assert vaapi_required_depth(.H265, .Vulkan, .P010) is .None && vaapi_required_depth(.H265, .Software, .Nv12) is .None
+    for format in [PixelFormat.Nv24, PixelFormat.P410, PixelFormat.I420] { assert vaapi_required_depth(.H265, .Vaapi, format) is .None }
+}
+
+/// A 256x144 SAND128 frame, its layout, and the descriptor it exports.
+priv fn ff_request_frame(l: ffmpeg.Library) -> (ffmpeg.Frame, u64, i32) needs { Host } {
+    let frame = l.new_frame()
+    let raw = frame.raw
+    let buffer = ffmpeg.Calls.retain(ff_symbol(c"av_buffer_allocz"), ffmpeg.SIZEOF_AVDRMFRAMEDESCRIPTOR)
+    let at = sys.load_u64(buffer + ffmpeg.AVBUFFERREF_DATA)
+    sys.store_u64(raw + ffmpeg.AVFRAME_BUF, buffer)
+    sys.store_u64(raw + ffmpeg.AVFRAME_DATA, at)
+    sys.store_i32(raw + ffmpeg.AVFRAME_FORMAT, ffmpeg.AV_PIX_FMT_DRM_PRIME)
+    sys.store_i32(raw + ffmpeg.AVFRAME_WIDTH, 256)
+    sys.store_i32(raw + ffmpeg.AVFRAME_HEIGHT, 144)
+    sys.store_u64(raw + ffmpeg.AVFRAME_PTS, 123_456)
+    let s = sys.Scratch.new()
+    let fd = sys.C.open(s.put_str("/dev/zero"), sys.O_RDONLY | sys.O_CLOEXEC, 0)
+    s.release()
+    assert fd >= 0
+    let object = at + ffmpeg.AVDRMFRAMEDESCRIPTOR_OBJECTS
+    let layer = at + ffmpeg.AVDRMFRAMEDESCRIPTOR_LAYERS
+    let planes = layer + ffmpeg.AVDRMLAYERDESCRIPTOR_PLANES
+    sys.store_i32(at + ffmpeg.AVDRMFRAMEDESCRIPTOR_NB_OBJECTS, 1)
+    sys.store_i32(object + ffmpeg.AVDRMOBJECTDESCRIPTOR_FD, fd)
+    sys.store_u64(object + ffmpeg.AVDRMOBJECTDESCRIPTOR_SIZE, 256 * 256)
+    sys.store_u64(object + ffmpeg.AVDRMOBJECTDESCRIPTOR_FORMAT_MODIFIER, 0x0700_0000_0000_0004 | (256 << 8))
+    sys.store_i32(at + ffmpeg.AVDRMFRAMEDESCRIPTOR_NB_LAYERS, 1)
+    sys.store_u32(layer + ffmpeg.AVDRMLAYERDESCRIPTOR_FORMAT, FOURCC_NV12)
+    sys.store_i32(layer + ffmpeg.AVDRMLAYERDESCRIPTOR_NB_PLANES, 2)
+    sys.store_u64(planes + ffmpeg.AVDRMPLANEDESCRIPTOR_PITCH, 256)
+    sys.store_u64(planes + ffmpeg.SIZEOF_AVDRMPLANEDESCRIPTOR + ffmpeg.AVDRMPLANEDESCRIPTOR_PITCH, 256)
+    sys.store_u64(planes + ffmpeg.SIZEOF_AVDRMPLANEDESCRIPTOR + ffmpeg.AVDRMPLANEDESCRIPTOR_OFFSET, 144 * 128)
+    (frame, at, fd)
+}
+
+priv fn ff_refuses(l: ffmpeg.Library, frame: u64, format: StreamFormat) -> bool needs { Host } {
+    match move (try retain_request_frame(l, frame, 0, format)) {
+        .Ok(output) => {
+            output.release()
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+test "a request frame keeps its DRM memory until the picture is released" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let format = StreamFormat.video_default(256, 144)?
+        let (frame, at, fd) = ff_request_frame(l)
+        defer frame.release()
+        let count = ff_symbol(c"av_buffer_get_ref_count")
+        let buffer = sys.load_u64(frame.raw + ffmpeg.AVFRAME_BUF)
+        let output = retain_request_frame(l, frame.raw, 999, format)?
+        assert output.timestamp_us == 123_456 && output.format == format && output.is_gpu_only() && !output.is_vulkan()
+        assert ffmpeg.Calls.on(count, buffer) == 2
+        output.release()
+        assert ffmpeg.Calls.on(count, buffer) == 1
+
+        for (source, expected) in [(ffmpeg.AVCHROMA_LOC_LEFT, ChromaLocation.Left), (ffmpeg.AVCHROMA_LOC_CENTER, .Center), (ffmpeg.AVCHROMA_LOC_TOPLEFT, .TopLeft)] {
+            sys.store_i32(frame.raw + ffmpeg.AVFRAME_CHROMA_LOCATION, source)
+            let placed = retain_request_frame(l, frame.raw, 0, format)?
+            assert placed.format.chroma_location == expected
+            placed.release()
+        }
+
+        let modifier = at + ffmpeg.AVDRMFRAMEDESCRIPTOR_OBJECTS + ffmpeg.AVDRMOBJECTDESCRIPTOR_FORMAT_MODIFIER
+        let fourcc = at + ffmpeg.AVDRMFRAMEDESCRIPTOR_LAYERS + ffmpeg.AVDRMLAYERDESCRIPTOR_FORMAT
+        sys.store_u64(modifier, 0)
+        assert !ff_refuses(l, frame.raw, format)
+        sys.store_u64(modifier, 0x0900_0000_0000_0001)
+        assert ff_refuses(l, frame.raw, format)
+        sys.store_u64(modifier, 0)
+        sys.store_u32(fourcc, 0x3033_3050)
+        assert ff_refuses(l, frame.raw, format)
+        sys.store_u32(fourcc, FOURCC_NV12)
+        sys.store_u64(frame.raw + ffmpeg.AVFRAME_CROP_LEFT, 2)
+        assert ff_refuses(l, frame.raw, format)
+        sys.store_u64(frame.raw + ffmpeg.AVFRAME_CROP_LEFT, 0)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_FLAGS, ffmpeg.AV_FRAME_FLAG_CORRUPT)
+        assert ff_refuses(l, frame.raw, format)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_FLAGS, 0)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_FORMAT, ffmpeg.AV_PIX_FMT_NV12)
+        assert ff_refuses(l, frame.raw, format)
+        assert ffmpeg.Calls.on(count, buffer) == 1
+        let _ = sys.C.close(fd)
+    } }
+}
+
+test "request decode refuses 10-bit and HDR before it looks for a device" {
+    provide { std.Unsafe } { provide { Host } {
+        let format = StreamFormat.video_default(256, 144)?
+        assert (try validate_request_profile(format)).is_ok()
+        for codec in FF_CODECS {
+            assert ff_refusal(codec, StreamFormat { pixel_format: .P010, ..format }, .V4l2Request).contains("8-bit 4:2:0 SDR")
+            assert ff_refusal(codec, StreamFormat { color_transfer: .Pq, ..format }, .V4l2Request) != "opened"
+        }
+    } }
+}
+
+test "unspecified colours keep what was negotiated and explicit ones win" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let defaults = StreamFormat {
+            pixel_format: .P010, color_transfer: .Pq, color_primaries: .Bt2020, color_matrix: .Bt2020, color_range: .Full
+            ..StreamFormat.video_default(1920, 1080)?
+        }
+        let frame = l.new_frame()
+        let set = [
+            (ffmpeg.AVFRAME_COLOR_TRC, ffmpeg.AVCOL_TRC_BT709), (ffmpeg.AVFRAME_COLOR_PRIMARIES, ffmpeg.AVCOL_PRI_BT709),
+            (ffmpeg.AVFRAME_COLORSPACE, ffmpeg.AVCOL_SPC_BT709), (ffmpeg.AVFRAME_COLOR_RANGE, ffmpeg.AVCOL_RANGE_MPEG),
+        ]
+        assert decoded_metadata(frame.raw, defaults) == defaults
+        for (field, value) in set { sys.store_i32(frame.raw + field, value) }
+        let sdr = decoded_metadata(frame.raw, defaults)
+        assert sdr.color_transfer == .Sdr && sdr.color_primaries == .Bt709 && sdr.color_matrix == .Bt709 && sdr.color_range == .Limited
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_COLOR_TRC, ffmpeg.AVCOL_TRC_ARIB_STD_B67)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_COLORSPACE, ffmpeg.AVCOL_SPC_BT2020_CL)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_CHROMA_LOCATION, ffmpeg.AVCHROMA_LOC_TOPLEFT)
+        let hlg = decoded_metadata(frame.raw, defaults)
+        assert hlg.color_transfer == .Hlg && hlg.color_matrix == .Bt2020 && hlg.chroma_location == .TopLeft
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_CHROMA_LOCATION, ffmpeg.AVCHROMA_LOC_BOTTOM)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_COLOR_PRIMARIES, ffmpeg.AVCOL_PRI_SMPTE432)
+        sys.store_i32(frame.raw + ffmpeg.AVFRAME_COLOR_TRC, ffmpeg.AVCOL_TRC_LINEAR)
+        let odd = decoded_metadata(frame.raw, defaults)
+        assert odd.chroma_location == defaults.chroma_location && odd.color_primaries == .Bt2020 && odd.color_transfer == .Pq
+        frame.release()
+    } }
+}
+
+test "CPU pictures keep their chroma location and carry no GPU parts" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let format = StreamFormat.video_default(4, 4)?
+        let d = ff_converter(l, format, .Software, ffmpeg.AV_PIX_FMT_NONE)
+        defer d.release()
+        for (source, expected) in [(ffmpeg.AVCHROMA_LOC_CENTER, ChromaLocation.Center), (ffmpeg.AVCHROMA_LOC_LEFT, .Left), (ffmpeg.AVCHROMA_LOC_TOPLEFT, .TopLeft)] {
+            let frame = ff_frame(l, ffmpeg.AV_PIX_FMT_NV12, 4, 4)
+            defer frame.release()
+            sys.store_i32(frame.raw + ffmpeg.AVFRAME_CHROMA_LOCATION, source)
+            let output = d.convert(frame.raw)?
+            assert output.planes.len() == 2 && output.dmabuf is .None && output.vulkan is .None
+            assert output.format.chroma_location == expected && d.configured.chroma_location == expected
+            assert d.take_format_change() is .Some(change) && change.chroma_location == expected
+            output.release()
+        }
+    } }
+}
+
+test "swscale converts what cannot be repacked, at the picture's own size" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let d = ff_converter(l, StreamFormat.video_default(6, 4)?, .Software, ffmpeg.AV_PIX_FMT_NONE)
+        defer d.release()
+        for width in [6i32, 10] {
+            // 4:2:2 has twice the chroma rows, so it cannot be repacked.
+            let frame = ff_frame(l, 4, width, 4)
+            defer frame.release()
+            for (index, value) in [(0u64, 100u8), (1, 90), (2, 160)] {
+                let bytes = Vec.filled<u8>(plane_stride(frame.raw, index) * 4, value)
+                let _ = sys.C.copy_in(plane_address(frame.raw, index), bytes, bytes.len())
+            }
+            let output = d.convert(frame.raw)?
+            assert output.format.width == width.to_u32() && output.planes[0].stride == width.to_u64() && output.planes[1].rows == 2
+            assert output.planes[0].data.view_of().all { b => b == 100 }
+            assert output.planes[1].data[0] == 90 && output.planes[1].data[1] == 160
+            output.release()
+        }
+    } }
+}
+
+test "4:4:4 never opens a decoder without the shared device" {
+    provide { std.Unsafe } { provide { Host } {
+        for pixel_format in [PixelFormat.Nv24, PixelFormat.P410] {
+            let format = StreamFormat { pixel_format, ..StreamFormat.video_default(1920, 1080)? }
+            for mode in FF_MODES { assert ff_refusal(.H265, format, mode).contains("4:4:4 requires shared Vulkan Video") }
+        }
+    } }
+}
+
+test "only 8-bit SDR 4:2:0 may go through the CPU" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let sdr = StreamFormat.video_default(1920, 1080)?
+        assert cpu_conversion_allowed(l, sdr, ffmpeg.AV_PIX_FMT_NV12) && cpu_conversion_allowed(l, sdr, ffmpeg.AV_PIX_FMT_YUV420P)
+        for pixel in [ffmpeg.AV_PIX_FMT_P010LE, ffmpeg.AV_PIX_FMT_YUV420P10LE, ffmpeg.AV_PIX_FMT_NV24, ffmpeg.AV_PIX_FMT_P410LE, ffmpeg.AV_PIX_FMT_YUV444P, ffmpeg.AV_PIX_FMT_NB] {
+            assert !cpu_conversion_allowed(l, sdr, pixel)
+        }
+        for other in [StreamFormat { color_transfer: .Pq, ..sdr }, StreamFormat { color_transfer: .Hlg, ..sdr }, StreamFormat { pixel_format: .P010, ..sdr }, StreamFormat { pixel_format: .Nv24, ..sdr }] {
+            assert !cpu_conversion_allowed(l, other, ffmpeg.AV_PIX_FMT_NV12)
+        }
+        let empty = l.new_frame()
+        let mapped = try map_hardware_frame_to_dmabuf(l, empty.raw, 0, sdr, .Vaapi)
+        empty.release()
+        match move mapped {
+            .Ok(output) => {
+                output.release()
+                assert false
+            },
+            .Err(e) => { assert e.message().contains("FFmpeg VAAPI frame DMA-BUF export failed") },
+        }
+    } }
+}
+
+test "HDR and 10-bit never open decoders that convert on the CPU" {
+    provide { std.Unsafe } { provide { Host } {
+        for transfer in [ColorTransfer.Sdr, ColorTransfer.Pq, ColorTransfer.Hlg] {
+            let format = StreamFormat { pixel_format: .P010, color_transfer: transfer, ..StreamFormat.video_default(1920, 1080)? }
+            for mode in [FfmpegMode.Cuda, FfmpegMode.Software] { assert ff_refusal(.H265, format, mode).contains("HDR/10-bit requires") }
+        }
+    } }
+}

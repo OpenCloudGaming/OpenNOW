@@ -1,0 +1,107 @@
+namespace platform_linux
+
+priv fn copies(visible: (u32, u32), coded: (u32, u32), step: u32, format: PixelFormat) -> bool {
+    (try validate_copy_granularity(visible, coded, vk.Extent3D { width: step, height: step, depth: 1 }, format)).is_ok()
+}
+
+priv fn accepts_source(source: [i32], format: PixelFormat) -> bool { (try validate_source_formats(source, format)).is_ok() }
+
+test "4:4:4 snapshots keep full resolution chroma" {
+    for format in [PixelFormat.Nv24, PixelFormat.P410] {
+        let odd = plane_extent(1919, 1079, 1, format)
+        assert odd.width == 1919 && odd.height == 1079 && odd.depth == 1
+        assert copies((1920, 1084), (1920, 1088), 4, format) && !copies((1920, 1082), (1920, 1088), 4, format)
+    }
+    assert plane_extent(1920, 1080, 1, .Nv12).width == 960 && plane_extent(1920, 1080, 1, .P010).height == 540
+    assert plane_extent(1920, 1080, 0, .Nv12).width == 1920
+}
+
+test "transfer granularity checks both visible planes" {
+    assert copies((1920, 1080), (1920, 1088), 4, .Nv12) && !copies((1920, 1082), (1920, 1088), 4, .Nv12)
+    assert copies((1920, 1080), (1920, 1080), 0, .Nv12) && !copies((1920, 1080), (1920, 1088), 0, .Nv12)
+}
+
+test "snapshot sources must match the negotiated depth and chroma" {
+    let eight = [vk.FORMAT_R8_UNORM, vk.FORMAT_R8G8_UNORM]
+    let sixteen = [vk.FORMAT_R16_UNORM, vk.FORMAT_R16G16_UNORM]
+    let packed = [vk.FORMAT_R10X6_UNORM_PACK16, vk.FORMAT_R10X6G10X6_UNORM_2PACK16]
+    assert accepts_source([vk.FORMAT_G8_B8R8_2PLANE_420_UNORM], .Nv12) && accepts_source(eight, .Nv12)
+    assert !accepts_source(sixteen, .Nv12) && !accepts_source(packed, .Nv12) && !accepts_source([vk.FORMAT_G8_B8R8_2PLANE_444_UNORM], .Nv12)
+    assert accepts_source([vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16], .P010) && accepts_source(sixteen, .P010) && accepts_source(packed, .P010)
+    assert !accepts_source([vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16], .P010)
+    assert !accepts_source([vk.FORMAT_R16_UNORM, vk.FORMAT_R8G8_UNORM], .P010)
+    assert accepts_source([vk.FORMAT_G8_B8R8_2PLANE_444_UNORM], .Nv24) && accepts_source(eight, .Nv24) && !accepts_source(sixteen, .Nv24)
+    assert accepts_source([vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16], .P410) && accepts_source(sixteen, .P410) && accepts_source(packed, .P410)
+    assert !accepts_source([vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16], .P410) && !accepts_source(eight, .P410)
+    assert !accepts_source([], .Nv12) && !accepts_source([vk.FORMAT_G8_B8R8_2PLANE_420_UNORM], .I420)
+}
+
+test "snapshot waits deduplicate shared semaphores" {
+    assert source_waits([9, 9], [3, 5]) == [(9u64, 5u64)].to_vec()
+    assert source_waits([9, 9], [5, 3]) == [(9u64, 5u64)].to_vec()
+    assert source_waits([10, 9], [5, 3]) == [(9u64, 3u64), (10, 5)].to_vec()
+    assert snapshot_families(2, 2) == [2u32].to_vec() && snapshot_families(2, 3) == [2u32, 3].to_vec()
+}
+
+test "aliased source signals use one original maximum" {
+    provide { std.Unsafe } { provide { Host } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let picture = s.reserve(ffmpeg.SIZEOF_AVVKFRAME)
+        let semaphores = picture + ffmpeg.AVVKFRAME_SEM
+        let values = picture + ffmpeg.AVVKFRAME_SEM_VALUE
+        sys.store_u64(semaphores, 9)
+        sys.store_u64(semaphores + 8, 9)
+        update_source_signals(picture, [(9, 6)])
+        assert sys.load_u64(values) == 6 && sys.load_u64(values + 8) == 6 && sys.load_u64(values + 16) == 0
+        sys.store_u64(semaphores + 8, 10)
+        update_source_signals(picture, [(9, 4), (10, 6)])
+        assert sys.load_u64(values) == 4 && sys.load_u64(values + 8) == 6
+    } }
+}
+
+/// `device` is three numbers: waits so far, what the third wait returns, and frees after that wait.
+@c_fn("opennow_linux_test_wait")
+priv fn test_wait(device: u64, _count: u32, _fences: u64, _all: u32, _timeout: u64) -> i32 {
+    provide { sys.C } {
+        let waits = sys.load_u64(device) + 1
+        sys.store_u64(device, waits)
+        if waits < 3 { vk.TIMEOUT } else { sys.load_i32(device + 8) }
+    }
+}
+
+@c_fn("opennow_linux_test_destroy")
+priv fn test_destroy(device: u64, _handle: u64, _allocator: u64) {
+    provide { sys.C } { if sys.load_u64(device) == 3 { sys.store_u64(device + 16, sys.load_u64(device + 16) + 1) } }
+}
+
+priv extern service RetireTestSymbols {
+    @c_symbol("opennow_linux_test_wait") fn wait() -> std.ffi.CFn<fn(u64, u32, u64, u32, u64) -> i32>;
+    @c_symbol("opennow_linux_test_destroy") fn destroy() -> std.ffi.CFn<fn(u64, u64, u64)>;
+}
+
+test "retirement frees nothing until the copy finishes or the device is lost" {
+    provide { std.Unsafe } { provide { Host, RetireTestSymbols } {
+        for (last, detached) in [(vk.SUCCESS, false), (vk.ERROR_DEVICE_LOST, false), (vk.SUCCESS, true)] {
+            let s = sys.Scratch.new()
+            defer s.release()
+            let device = s.put_u64s([0, 0, 0])
+            sys.store_i32(device + 8, last)
+            let destroy = RetireTestSymbols.destroy().raw()
+            let job = ffmpeg.CopyRetirement {
+                device, wait: RetireTestSymbols.wait().raw(), fence: 1, command_pool: 2, destroy_fence: destroy, destroy_command_pool: destroy
+                destroy_semaphore: destroy, destroy_image: destroy, free_memory: destroy
+            }
+            if detached {
+                assert job.start()
+                let none: [sys.PollFd; 1] = [sys.PollFd {}]
+                let turns: u64 = 0
+                while sys.load_u64(device + 16) < 7 && turns < 500 {
+                    let _ = sys.C.poll(mut none, 0, 10)
+                    turns += 1
+                }
+            } else { job.run() }
+            assert sys.load_u64(device) == 3 && sys.load_u64(device + 16) == 7
+        }
+    } }
+}

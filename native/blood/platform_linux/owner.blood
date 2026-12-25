@@ -13,6 +13,8 @@ pub linear enum FrameOwner {
     Nothing
     /// Memory a C function frees, such as an `AVFrame`.
     Native { cell: Shared<NativeCell> }
+    /// A GPU copy that goes back to its decoder's pool.
+    Snapshot { slot: Shared<Mutex<Snapshot>> }
 }
 
 /// `release` is a `@c_fn`, or a function native code handed over, that takes `context` back.
@@ -24,6 +26,7 @@ pub fn FrameOwner.share(o: FrameOwner) -> FrameOwner {
     match o {
         .Nothing => .Nothing,
         .Native { cell } => .Native { cell: cell.share() },
+        .Snapshot { slot } => .Snapshot { slot: slot.share() },
     }
 }
 
@@ -32,6 +35,7 @@ pub fn FrameOwner.context(o: FrameOwner) -> u64 {
     match o {
         .Nothing => 0,
         .Native { cell } => cell.with { c => c.context },
+        .Snapshot { .. } => 0,
     }
 }
 
@@ -39,5 +43,6 @@ pub fn FrameOwner.release(move o: FrameOwner) needs { Host } {
     match move o {
         .Nothing => {},
         .Native { cell } => Shared.release_with(move cell) { move last => sys.Callback.release(last.release, last.context) },
+        .Snapshot { slot } => release_snapshot(move slot),
     }
 }

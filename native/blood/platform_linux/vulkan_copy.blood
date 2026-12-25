@@ -1,0 +1,520 @@
+/// Copies decoded Vulkan pictures into images the presenter can keep, on the GPU.
+namespace platform_linux
+
+priv const MAX_SNAPSHOTS: u64 = 12
+priv const COPY_TIMEOUT_NS: u64 = 1_000_000_000
+
+/// Two images that hold one picture, and the timeline semaphore that says when it is there. The pool
+/// writes `written` and `value` only while nobody else holds the snapshot. It lives in a `Mutex` because
+/// Blood does not let one `Shared` value hold another without one.
+pub linear struct Snapshot {
+    priv owner: SharedVulkanDevice
+    priv device: vk.Device
+    priv images: [u64; 2]
+    priv memory: [u64; 2]
+    priv pixel_format: PixelFormat
+    priv width: u32
+    priv height: u32
+    priv semaphore: u64
+    priv written: bool
+    priv value: u64
+}
+
+priv fn Snapshot.destroy(move s: Snapshot) needs { Host } {
+    let Snapshot { owner, device, images, memory, semaphore, .. } = move s
+    device.destroy_semaphore(semaphore)
+    for image in images { device.destroy_image(image) }
+    for block in memory { device.free_memory(block) }
+    owner.release()
+}
+
+pub fn release_snapshot(move slot: Shared<Mutex<Snapshot>>) needs { Host } {
+    Shared.release_mutex_with(move slot) { move last => last.destroy() }
+}
+
+pub linear struct VulkanCopyPool {
+    priv library: ffmpeg.Library
+    priv owner: SharedVulkanDevice
+    priv instance: vk.Instance
+    priv device: vk.Device
+    priv queue: u64
+    priv queue_family: u32
+    priv queue_index: u32
+    priv granularity: vk.Extent3D
+    priv command_pool: u64
+    priv command: u64
+    priv fence: u64
+    priv failed: bool
+    priv slots: Vec<Shared<Mutex<Snapshot>>>
+    /// The slot and the source of a copy the GPU has not confirmed.
+    priv pending: Option<(u64, ffmpeg.Frame)>
+}
+
+priv fn vulkan_failure(operation: str, code: i32) -> Error {
+    let reason = "$operation: ${vk.result_name(code)}"
+    if code == vk.ERROR_DEVICE_LOST { .DeviceLost { subsystem: .Vulkan, reason } } else { Error.backend(.Vulkan, reason) }
+}
+
+priv fn broken(move reason: str) -> Error { Error.backend(.Vulkan, reason) }
+
+/// Takes `owner` over. A lost device is marked so that no other decoder starts on it.
+pub fn VulkanCopyPool.new(library: ffmpeg.Library, move owner: SharedVulkanDevice) -> VulkanCopyPool needs { Host } fails { Error } {
+    match move (try copy_objects(owner)) {
+        .Ok(o) => VulkanCopyPool {
+            library, owner, instance: o.instance, device: o.device, queue: o.queue, queue_family: o.queue_family
+            queue_index: o.queue_index, granularity: o.granularity, command_pool: o.command_pool, command: o.command, fence: o.fence
+            failed: false, slots: Vec.new_linear<Shared<Mutex<Snapshot>>>(), pending: .None
+        },
+        .Err(e) => {
+            if e is .DeviceLost { .. } { owner.invalidate() }
+            owner.release()
+            fail e
+        },
+    }
+}
+
+priv struct CopyObjects {
+    instance: vk.Instance
+    device: vk.Device
+    queue: u64
+    queue_family: u32
+    queue_index: u32
+    granularity: vk.Extent3D
+    command_pool: u64
+    command: u64
+    fence: u64
+}
+
+priv fn copy_objects(owner: SharedVulkanDevice) -> CopyObjects needs { Host } fails { Error } {
+    let info = owner.info()
+    let entry = match vk.Entry.load() { .Ok(entry) => entry, .Err(reason) => fail broken(reason.clone()) }
+    let instance = entry.instance(info.instance)
+    let device = instance.device(info.device)
+    let (queue_family, queue_index) = owner.copy_queue()
+    let families = instance.queue_families(info.physical_device)
+    if queue_family.to_u64() >= families.len() { fail Error.unavailable(.Vulkan, "snapshot copy queue family is invalid") }
+    let command_pool = match try device.create_command_pool(vk.CommandPoolCreateInfo {
+        flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: queue_family
+    }) { .Ok(pool) => pool, .Err(e) => fail vulkan_failure("create snapshot command pool", e.code) }
+    let command = match try device.allocate_command_buffer(command_pool) {
+        .Ok(command) => command,
+        .Err(e) => {
+            device.destroy_command_pool(command_pool)
+            fail vulkan_failure("allocate snapshot command buffer", e.code)
+        },
+    }
+    let fence = match try device.create_fence(vk.FenceCreateInfo {}) {
+        .Ok(fence) => fence,
+        .Err(e) => {
+            device.destroy_command_pool(command_pool)
+            fail vulkan_failure("create snapshot fence", e.code)
+        },
+    }
+    CopyObjects {
+        instance, device, queue: device.get_device_queue(queue_family, queue_index), queue_family, queue_index
+        granularity: families[queue_family.to_u64()].min_image_transfer_granularity, command_pool, command, fence
+    }
+}
+
+/// The picture in `frame`, an `AVFrame` on the shared device, as a frame that owns its own images.
+pub fn VulkanCopyPool.snapshot(mut p: VulkanCopyPool, frame: u64, fallback_timestamp_us: u64) -> DecodedVideoFrame needs { Host } fails { Error } {
+    match move (try copy_frame(mut p, frame, fallback_timestamp_us)) {
+        .Ok(copied) => copied,
+        .Err(e) => {
+            if e is .DeviceLost { .. } {
+                p.failed = true
+                p.owner.invalidate()
+            }
+            fail e
+        },
+    }
+}
+
+/// Where FFmpeg keeps the parts of a Vulkan frame.
+@derive(Copy)
+priv struct SourceFrame {
+    picture: u64
+    frames: u64
+    vulkan_frames: u64
+    context: u64
+    vulkan_device: u64
+}
+
+priv fn copy_frame(mut p: VulkanCopyPool, frame: u64, fallback_timestamp_us: u64) -> DecodedVideoFrame needs { Host } fails { Error } {
+    if p.failed { fail broken("Vulkan snapshot device is no longer usable") }
+    if sys.load_i32(frame + ffmpeg.AVFRAME_FORMAT) != ffmpeg.AV_PIX_FMT_VULKAN {
+        fail Error.unavailable(.Vulkan, "snapshot source is not a Vulkan frame")
+    }
+    let pool = sys.load_u64(frame + ffmpeg.AVFRAME_HW_FRAMES_CTX)
+    let frames = if pool == 0 { 0 } else { sys.load_u64(pool + ffmpeg.AVBUFFERREF_DATA) }
+    if frames == 0 { fail broken("missing Vulkan frame pool") }
+    let .Some(pixel_format) = pixel_format_of(sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT)) else {
+        fail Error.unavailable(.Vulkan, "embedded Vulkan supports only NV12, P010, NV24 and P410 images")
+    }
+    let vulkan_frames = sys.load_u64(frames + ffmpeg.AVHWFRAMESCONTEXT_HWCTX)
+    if vulkan_frames == 0 { fail broken("missing Vulkan frame pool metadata") }
+    let context = sys.load_u64(frames + ffmpeg.AVHWFRAMESCONTEXT_DEVICE_CTX)
+    if context == 0 { fail broken("missing Vulkan frame device") }
+    let vulkan_device = sys.load_u64(context + ffmpeg.AVHWDEVICECONTEXT_HWCTX)
+    if vulkan_device == 0 { fail broken("missing Vulkan device metadata") }
+    let info = p.owner.info()
+    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_INST) != info.instance
+        || sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_PHYS_DEV) != info.physical_device
+        || sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV) != info.device {
+        fail broken("Vulkan decoder replaced the adopted device")
+    }
+    let source = SourceFrame { picture: sys.load_u64(frame + ffmpeg.AVFRAME_DATA), frames, vulkan_frames, context, vulkan_device }
+    if source.picture == 0 || sys.load_u32(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_USAGE) & vk.IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
+        fail Error.unavailable(.Vulkan, "Vulkan decoder output cannot be copied on the GPU")
+    }
+    let width = sys.load_u32(frame + ffmpeg.AVFRAME_WIDTH)
+    let height = sys.load_u32(frame + ffmpeg.AVFRAME_HEIGHT)
+    let format = StreamFormat { width, height, pixel_format, ..StreamFormat.video_default(2, 2)? }
+    format.validate()?
+    let coded_width = sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_WIDTH)
+    let coded_height = sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_HEIGHT)
+    if coded_width < width.to_i32() || coded_height < height.to_i32() {
+        fail Error.unavailable(.Vulkan, "Vulkan output extent exceeds its decoder images")
+    }
+    validate_copy_granularity((width, height), (coded_width.to_u32(), coded_height.to_u32()), p.granularity, pixel_format)?
+    let index = p.free_slot(width, height, pixel_format)?
+    let lock = sys.load_u64(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_LOCK_FRAME)
+    if lock == 0 { fail broken("FFmpeg frame lock is unavailable") }
+    let unlock = sys.load_u64(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_UNLOCK_FRAME)
+    if unlock == 0 { fail broken("FFmpeg frame unlock is unavailable") }
+    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_LOCK_QUEUE) == 0 { fail broken("FFmpeg queue lock is unavailable") }
+    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE) == 0 { fail broken("FFmpeg queue unlock is unavailable") }
+    let retained = match move p.library.retain_frame(frame) { .Ok(kept) => kept, .Err(_) => fail broken("retain snapshot source failed") }
+    ffmpeg.Calls.frame_lock(lock, frames, source.picture)
+    let submitted = try p.submit_copy(source, index)
+    if submitted is .Ok(signals) { update_source_signals(source.picture, signals) }
+    ffmpeg.Calls.frame_lock(unlock, frames, source.picture)
+    if submitted is .Err(e) {
+        retained.release()
+        fail e.clone()
+    }
+    let waited = p.device.wait_for_fences([p.fence], 1, COPY_TIMEOUT_NS)
+    if waited != vk.SUCCESS {
+        p.failed = true
+        p.owner.invalidate()
+        let earlier = std.mem.replace(mut p.pending, .Some((index, move retained)))
+        if move earlier is .Some(old) {
+            let (_, unconfirmed) = move old
+            unconfirmed.release()
+        }
+        fail vulkan_failure("wait for GPU presentation snapshot", waited)
+    }
+    retained.release()
+
+    let slot = p.slots[index].share()
+    let (images, semaphore, value) = slot.with_mutex { mut s =>
+        s.written = true
+        s.value += 1
+        (s.images, s.semaphore, s.value)
+    }
+    let formats = plane_formats(pixel_format)
+    let same_family = p.queue_family == info.graphics_queue_family_index
+    let planes: Vec<VulkanImage> = []
+    for i in 0..2 {
+        let extent = plane_extent(width, height, i, pixel_format)
+        planes.push(VulkanImage {
+            image: images[i], format: formats[i], width: extent.width, height: extent.height
+            layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, access: vk.ACCESS_SHADER_READ_BIT.to_u64()
+            semaphore, semaphore_value: value
+            queue_family: if same_family { p.queue_family } else { vk.QUEUE_FAMILY_IGNORED }
+        })
+    }
+    checked_frame(DecodedVideoFrame {
+        format, planes: [], dmabuf: .None
+        vulkan: .Some(VulkanVideoFrame {
+            instance: info.instance, physical_device: info.physical_device, device: info.device
+            queue_families: snapshot_families(p.queue_family, info.graphics_queue_family_index)
+            image_usage: vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, image_flags: 0, images: planes
+            queue_lock: QueueLock {}, completed_gpu_copy: true, owner: .Snapshot { slot }
+        })
+        timestamp_us: frame_timestamp(frame, fallback_timestamp_us)
+    })?
+}
+
+/// `frame` when it is valid; otherwise releases it and fails.
+pub fn checked_frame(move frame: DecodedVideoFrame) -> DecodedVideoFrame needs { Host } fails { Error } {
+    if (try frame.validate()) is .Err(e) {
+        frame.release()
+        fail e.clone()
+    }
+    frame
+}
+
+/// The frame's own presentation time, or `fallback` when it has none.
+pub fn frame_timestamp(frame: u64, fallback: u64) -> u64 needs { sys.C } {
+    let pts = sys.load_u64(frame + ffmpeg.AVFRAME_PTS).to_i64()
+    if pts < 0 { fallback } else { pts.to_u64() }
+}
+
+/// The formats that can be shown without a CPU copy, by `AVPixelFormat`.
+pub fn pixel_format_of(format: i32) -> Option<PixelFormat> {
+    match format {
+        ffmpeg.AV_PIX_FMT_NV12 => .Some(.Nv12),
+        ffmpeg.AV_PIX_FMT_P010LE => .Some(.P010),
+        ffmpeg.AV_PIX_FMT_NV24 => .Some(.Nv24),
+        ffmpeg.AV_PIX_FMT_P410LE => .Some(.P410),
+        _ => .None,
+    }
+}
+
+priv fn Snapshot.fits(s: Snapshot, width: u32, height: u32, pixel_format: PixelFormat) -> bool {
+    s.width == width && s.height == height && s.pixel_format == pixel_format
+}
+
+/// The index of a snapshot of this shape that nobody shows, made if there is none.
+priv fn VulkanCopyPool.free_slot(mut p: VulkanCopyPool, width: u32, height: u32, pixel_format: PixelFormat) -> u64 needs { Host } fails { Error } {
+    for i in 0..p.slots.len() {
+        let fits = p.slots[i].with_mutex { mut s => s.fits(width, height, pixel_format) }
+        if fits && p.slots[i].strong_count() == 1 { return i }
+    }
+    let kept = Vec.new_linear<Shared<Mutex<Snapshot>>>()
+    let old = std.mem.replace(mut p.slots, Vec.new_linear<Shared<Mutex<Snapshot>>>())
+    old.drain_with { move slot =>
+        let fits = slot.with_mutex { mut s => s.fits(width, height, pixel_format) }
+        if fits || slot.strong_count() > 1 { kept.push_linear(move slot) } else { release_snapshot(move slot) }
+    }
+    let empty = std.mem.replace(mut p.slots, move kept)
+    empty.drain_with { move slot => release_snapshot(move slot) }
+    if p.slots.len() >= MAX_SNAPSHOTS { fail broken("bounded Vulkan presentation snapshot pool exhausted") }
+    let made = p.allocate(width, height, pixel_format)?
+    p.slots.push_linear(Shared.new_mutex(move made))
+    p.slots.len() - 1
+}
+
+priv fn VulkanCopyPool.allocate(p: VulkanCopyPool, width: u32, height: u32, pixel_format: PixelFormat) -> Snapshot needs { Host } fails { Error } {
+    let slot = Snapshot {
+        owner: p.owner.share(), device: p.device.clone(), images: [0; 2], memory: [0; 2], pixel_format, width, height
+        semaphore: 0, written: false, value: 0
+    }
+    if (try p.fill(mut slot)) is .Err(e) {
+        slot.destroy()
+        fail e.clone()
+    }
+    slot
+}
+
+priv fn VulkanCopyPool.fill(p: VulkanCopyPool, mut slot: Snapshot) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let timeline = vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE, initial_value: 0 }.put(mut s)
+    slot.semaphore = p.device.create_semaphore(vk.SemaphoreCreateInfo { p_next: timeline }) catch {
+        vk.Failure { code } => fail vulkan_failure("create snapshot timeline", code),
+    }
+    let info = p.owner.info()
+    let memory = p.instance.get_physical_device_memory_properties(info.physical_device)
+    let families = snapshot_families(p.queue_family, info.graphics_queue_family_index)
+    let formats = plane_formats(slot.pixel_format)
+    for i in 0..2 {
+        slot.images[i] = p.device.create_image(vk.ImageCreateInfo {
+            image_type: vk.IMAGE_TYPE_2D, format: formats[i], extent: plane_extent(slot.width, slot.height, i, slot.pixel_format)
+            mip_levels: 1, array_layers: 1, samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL
+            usage: vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+            sharing_mode: if families.len() == 1 { vk.SHARING_MODE_EXCLUSIVE } else { vk.SHARING_MODE_CONCURRENT }
+            queue_family_index_count: families.len().to_u32(), p_queue_family_indices: s.put_u32s(families)
+        }) catch { vk.Failure { code } => fail vulkan_failure("allocate GPU snapshot image", code) }
+        let needed = p.device.get_image_memory_requirements(slot.images[i])
+        let kind = std.u32.MAX
+        for k in 0..memory.memory_type_count {
+            let local = memory.memory_types[k.to_u64()].property_flags & vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
+            if kind == std.u32.MAX && local && needed.memory_type_bits & (1u32 << k) != 0 { kind = k }
+        }
+        if kind == std.u32.MAX { fail Error.unavailable(.Vulkan, "GPU snapshot has no device-local memory type") }
+        slot.memory[i] = p.device.allocate_memory(vk.MemoryAllocateInfo { allocation_size: needed.size, memory_type_index: kind }) catch {
+            vk.Failure { code } => fail vulkan_failure("allocate GPU snapshot memory", code),
+        }
+        p.device.bind_image_memory(slot.images[i], slot.memory[i], 0) catch {
+            vk.Failure { code } => fail vulkan_failure("bind GPU snapshot image", code),
+        }
+    }
+}
+
+/// Records and submits the copy of `source` into slot `index`. Returns the timeline value each of
+/// FFmpeg's semaphores reaches when the copy is done.
+priv fn VulkanCopyPool.submit_copy(p: VulkanCopyPool, source: SourceFrame, index: u64) -> Vec<(u64, u64)> needs { Host } fails { Error } {
+    let images = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_IMG, 8)
+    let layouts = sys.load_i32_all(source.picture + ffmpeg.AVVKFRAME_LAYOUT, 8)
+    let semaphores = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_SEM, 8)
+    let values = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_SEM_VALUE, 8)
+    let families = sys.load_u32_all(source.picture + ffmpeg.AVVKFRAME_QUEUE_FAMILY, 8)
+    let count: u64 = 0
+    while count < 8 && images[count] != 0 { count += 1 }
+    let gap = false
+    for i in count..8 { gap = gap || images[i] != 0 }
+    let layers = sys.load_i32(source.vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_NB_LAYERS)
+    if count == 0 || count > 2 || layers != 1 || gap || (count == 2 && images[0] == images[1]) {
+        fail Error.unavailable(.Vulkan, "unsupported Vulkan decoder image topology")
+    }
+    for i in 0..count {
+        if semaphores[i] == 0 || values[i] == std.u64.MAX || layouts[i] == vk.IMAGE_LAYOUT_UNDEFINED || layouts[i] == vk.IMAGE_LAYOUT_PREINITIALIZED
+            || (families[i] != vk.QUEUE_FAMILY_IGNORED && families[i] != p.queue_family) {
+            fail Error.unavailable(.Vulkan, "Vulkan decoder image lacks compatible queue sharing or timeline synchronization")
+        }
+    }
+    let (targets, target_semaphore, target_value, written, pixel_format, width, height) = p.slots[index].with_mutex { mut s =>
+        (s.images, s.semaphore, s.value, s.written, s.pixel_format, s.width, s.height)
+    }
+    validate_source_formats(sys.load_i32_all(source.vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_FORMAT, count), pixel_format)?
+    p.device.reset_fences([p.fence]) catch { vk.Failure { code } => fail vulkan_failure("reset snapshot fence", code) }
+    p.device.reset_command_buffer(p.command, 0) catch { vk.Failure { code } => fail vulkan_failure("reset snapshot commands", code) }
+    p.device.begin_command_buffer(p.command, vk.CommandBufferBeginInfo { flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }) catch {
+        vk.Failure { code } => fail vulkan_failure("begin snapshot commands", code),
+    }
+    let before: Vec<vk.ImageMemoryBarrier> = []
+    let after: Vec<vk.ImageMemoryBarrier> = []
+    for i in 0..count {
+        before.push(color_barrier(images[i], layouts[i], vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, vk.ACCESS_TRANSFER_READ_BIT))
+        after.push(color_barrier(images[i], vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layouts[i], vk.ACCESS_TRANSFER_READ_BIT, 0))
+    }
+    let previous = if written { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_UNDEFINED }
+    for target in targets {
+        before.push(color_barrier(target, previous, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, vk.ACCESS_TRANSFER_WRITE_BIT))
+        after.push(color_barrier(target, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.ACCESS_TRANSFER_WRITE_BIT, 0))
+    }
+    p.device.cmd_pipeline_barrier(p.command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, [], [], before)
+    for i in 0..2 {
+        let aspect = if count == 2 { vk.IMAGE_ASPECT_COLOR_BIT } else if i == 0 { vk.IMAGE_ASPECT_PLANE_0_BIT } else { vk.IMAGE_ASPECT_PLANE_1_BIT }
+        p.device.cmd_copy_image(p.command, images[if count == 1 { 0 } else { i }], vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, targets[i], vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [vk.ImageCopy {
+            src_subresource: vk.ImageSubresourceLayers { aspect_mask: aspect, layer_count: 1 }
+            dst_subresource: vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }
+            extent: plane_extent(width, height, i, pixel_format)
+        }])
+    }
+    p.device.cmd_pipeline_barrier(p.command, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, [], [], after)
+    p.device.end_command_buffer(p.command) catch { vk.Failure { code } => fail vulkan_failure("finish snapshot commands", code) }
+
+    if target_value == std.u64.MAX { fail broken("snapshot timeline exhausted") }
+    let waits = source_waits(semaphores.view_of()[0..count], values.view_of()[0..count])
+    let signaled = [(w.0, w.1 + 1) for w in waits]
+    let wait_semaphores = [w.0 for w in waits]
+    let signal_semaphores = wait_semaphores.clone()
+    signal_semaphores.push(target_semaphore)
+    let signal_values = [v.1 for v in signaled]
+    signal_values.push(target_value + 1)
+    let s = sys.Scratch.new()
+    defer s.release()
+    let timeline = vk.TimelineSemaphoreSubmitInfo {
+        wait_semaphore_value_count: waits.len().to_u32(), p_wait_semaphore_values: s.put_u64s([w.1 for w in waits])
+        signal_semaphore_value_count: signal_values.len().to_u32(), p_signal_semaphore_values: s.put_u64s(signal_values)
+    }.put(mut s)
+    let submission = vk.SubmitInfo {
+        p_next: timeline
+        wait_semaphore_count: waits.len().to_u32(), p_wait_semaphores: s.put_u64s(wait_semaphores)
+        p_wait_dst_stage_mask: s.put_u32s(Vec.filled<u32>(waits.len(), vk.PIPELINE_STAGE_ALL_COMMANDS_BIT))
+        command_buffer_count: 1, p_command_buffers: s.put_u64s([p.command])
+        signal_semaphore_count: signal_semaphores.len().to_u32(), p_signal_semaphores: s.put_u64s(signal_semaphores)
+    }
+    let lock = sys.load_u64(source.vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_LOCK_QUEUE)
+    let unlock = sys.load_u64(source.vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE)
+    sys.Callback.queue(lock, source.context, p.queue_family, p.queue_index)
+    let result = try p.device.queue_submit(p.queue, [submission], p.fence)
+    sys.Callback.queue(unlock, source.context, p.queue_family, p.queue_index)
+    if result is .Err(e) { fail vulkan_failure("submit GPU presentation snapshot", e.code) }
+    signaled
+}
+
+priv fn color_barrier(image: u64, old_layout: i32, new_layout: i32, src_access_mask: u32, dst_access_mask: u32) -> vk.ImageMemoryBarrier {
+    vk.ImageMemoryBarrier {
+        src_access_mask, dst_access_mask, old_layout, new_layout, image
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        subresource_range: vk.ImageSubresourceRange { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, level_count: 1, layer_count: 1 }
+    }
+}
+
+/// Frees the pool. A copy the GPU has not confirmed is handed to a thread that waits for it, so this
+/// never blocks; the snapshots that are on screen stay with their frames.
+pub fn VulkanCopyPool.release(move p: VulkanCopyPool) needs { Host } {
+    let VulkanCopyPool { library, owner, device, command_pool, fence, slots, pending, .. } = move p
+    if move pending is .Some(waiting) {
+        let (index, source) = move waiting
+        let job = ffmpeg.CopyRetirement {
+            device: device.handle, wait: device.fns.wait_for_fences, wait_idle: device.fns.device_wait_idle, fence, command_pool
+            destroy_fence: device.fns.destroy_fence, destroy_command_pool: device.fns.destroy_command_pool
+            destroy_semaphore: device.fns.destroy_semaphore, destroy_image: device.fns.destroy_image, free_memory: device.fns.free_memory
+            source: source.into_raw(), frame_free: library.frame_free
+            owner: owner.retain_for_retirement(), buffer_unref: library.buffer_unref
+        }
+        if move (try slots.remove(index)) is .Ok(slot) { abandon_snapshot(move slot, mut job) }
+        if !job.start() {
+            owner.invalidate()
+            sys.log("OpenNOW: Vulkan snapshot retirement unavailable; device disabled and pending resources quarantined")
+        }
+    } else {
+        device.destroy_fence(fence)
+        device.destroy_command_pool(command_pool)
+    }
+    slots.drain_with { move slot => release_snapshot(move slot) }
+    owner.release()
+}
+
+/// Moves the handles of a snapshot that was never published into `job`, which destroys them.
+priv fn abandon_snapshot(move slot: Shared<Mutex<Snapshot>>, mut job: ffmpeg.CopyRetirement) needs { Host } {
+    Shared.release_mutex_with(move slot) { move last =>
+        let Snapshot { owner, images, memory, semaphore, .. } = move last
+        job.images = images
+        job.memory = memory
+        job.semaphore = semaphore
+        owner.release()
+    }
+}
+
+/// The highest value to wait for on each semaphore, in semaphore order.
+priv fn source_waits(semaphores: [u64], values: [u64]) -> Vec<(u64, u64)> {
+    let waits: Vec<(u64, u64)> = []
+    for i in 0..semaphores.len() {
+        let at: u64 = 0
+        while at < waits.len() && waits[at].0 < semaphores[i] { at += 1 }
+        if at < waits.len() && waits[at].0 == semaphores[i] {
+            waits[at].1 = std.num.max(waits[at].1, values[i])
+        } else {
+            let _ = try waits.insert(at, (semaphores[i], values[i]))
+        }
+    }
+    waits
+}
+
+/// Tells FFmpeg which values the semaphores of its `AVVkFrame` reach.
+priv fn update_source_signals(picture: u64, signals: [(u64, u64)]) needs { sys.C } {
+    let semaphores = sys.load_u64_all(picture + ffmpeg.AVVKFRAME_SEM, 8)
+    for i in 0..8 {
+        for signal in signals {
+            if signal.0 == semaphores[i] { sys.store_u64(picture + ffmpeg.AVVKFRAME_SEM_VALUE + i * 8, signal.1) }
+        }
+    }
+}
+
+priv fn snapshot_families(copy: u32, graphics: u32) -> Vec<u32> { if copy == graphics { [copy] } else { [copy, graphics] } }
+
+/// A copy queue may only copy parts of an image in steps of its granularity.
+priv fn validate_copy_granularity(visible: (u32, u32), coded: (u32, u32), granularity: vk.Extent3D, pixel_format: PixelFormat) fails { Error } {
+    for divisor in [1u32, if pixel_format.is_444() { 1 } else { 2 }] {
+        for (shown, whole, step) in [(visible.0, coded.0, granularity.width), (visible.1, coded.1, granularity.height)] {
+            if shown / divisor != whole / divisor && (step == 0 || shown / divisor % step != 0) {
+                fail Error.unavailable(.Vulkan, "visible Vulkan planes violate copy queue transfer granularity")
+            }
+        }
+    }
+}
+
+priv fn plane_extent(width: u32, height: u32, index: u64, pixel_format: PixelFormat) -> vk.Extent3D {
+    let divisor: u32 = if index == 0 || pixel_format.is_444() { 1 } else { 2 }
+    vk.Extent3D { width: width / divisor, height: height / divisor, depth: 1 }
+}
+
+priv fn validate_source_formats(source: [i32], pixel_format: PixelFormat) fails { Error } {
+    let .Some(multiplane) = decode_output_format(pixel_format) else {
+        fail Error.unavailable(.Vulkan, "unsupported Vulkan snapshot pixel format")
+    }
+    let planes = plane_formats(pixel_format)
+    let whole = source.len() == 1 && source[0] == multiplane
+    let split = source.len() == 2 && source[0] == planes[0] && source[1] == planes[1]
+    let packed = source.len() == 2 && pixel_format.is_ten_bit()
+        && source[0] == vk.FORMAT_R10X6_UNORM_PACK16 && source[1] == vk.FORMAT_R10X6G10X6_UNORM_2PACK16
+    if !whole && !split && !packed {
+        fail Error.unavailable(.Vulkan, "Vulkan source image formats do not match the negotiated depth and chroma planes")
+    }
+}

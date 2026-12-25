@@ -27,7 +27,14 @@ pub shareable extern service Calls {
     @indirect fn pixel_descriptor(fp: u64, format: i32) -> u64;
     @indirect fn scaler_new(fp: u64, from_width: i32, from_height: i32, from_format: i32, to_width: i32, to_height: i32, to_format: i32, flags: i32, from_filter: u64, to_filter: u64, parameters: u64) -> u64;
     @indirect fn scale(fp: u64, scaler: u64, data: u64, strides: u64, from: i32, rows: i32, to: u64, to_strides: u64) -> i32;
+    /// `lock_frame` and `unlock_frame` of a Vulkan frame pool.
     @indirect fn frame_lock(fp: u64, frames: u64, frame: u64);
+
+    /// `cuCtxPushCurrent`, `cuCtxPopCurrent` and `cuvidGetDecoderCaps` go through `on`.
+    @indirect fn va_display(fp: u64, fd: i32) -> u64;
+    @indirect fn va_initialize(fp: u64, display: u64, major: u64, minor: u64) -> i32;
+    @indirect fn va_entrypoints(fp: u64, display: u64, profile: i32, out: u64, count: u64) -> i32;
+    @indirect fn va_attributes(fp: u64, display: u64, profile: i32, entrypoint: i32, attributes: u64, count: i32) -> i32;
 }
 
 /// The parts written in C, in `state.c`.
@@ -35,6 +42,10 @@ pub shareable extern service State {
     fn log_install(set_callback: u64, format_line: u64, get_level: u64) = "opennow_linux_ffmpeg_log_install";
     fn log_take(mut out: [u8]) -> u64 = "opennow_linux_ffmpeg_log_take";
     fn mark(bits: u32) -> u32 = "opennow_linux_ffmpeg_mark";
+    /// The processors this process may run on.
+    fn processors() -> i32 = "opennow_linux_ffmpeg_processors";
+    /// Runs a `@c_fn` on a thread nobody joins. Returns 0 when it started.
+    fn detach(entry: u64, context: u64) -> i32 = "opennow_linux_ffmpeg_detach";
 }
 
 @derive(Copy)
@@ -214,6 +225,12 @@ pub fn Frame.release(move f: Frame) needs { platform_linux.sys.C, Calls } {
     dispose(free, raw)
 }
 
+/// Gives up ownership without freeing.
+pub fn Frame.into_raw(move f: Frame) -> u64 {
+    let Frame { raw, .. } = move f
+    raw
+}
+
 /// Hands the frame to a `FrameOwner`, which frees it.
 pub fn Frame.into_owner(move f: Frame) -> platform_linux.FrameOwner needs { platform_linux.sys.C, Symbols } {
     let Frame { raw, free } = move f
@@ -228,6 +245,8 @@ pub shareable extern service Symbols {
     fn release_frame() -> std.ffi.CFn<fn(u64)>;
     @c_symbol("opennow_linux_select_format")
     fn select_format() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("opennow_linux_retire_copy")
+    fn retire_copy() -> std.ffi.CFn<fn(u64)>;
 }
 
 /// `cell` holds a frame and the address of `av_frame_free`.

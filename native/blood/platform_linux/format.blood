@@ -199,6 +199,8 @@ pub linear struct VulkanVideoFrame {
     /// writes them again until the last owner is released. Their timeline semaphore still has to be
     /// waited on for visibility on Qt's queue.
     pub completed_gpu_copy: bool = false
+    /// `owner` is an 8-bit SDR `AVFrame` that `download_nv12` can fetch.
+    pub cpu_nv12_fallback: bool = false
     pub owner: FrameOwner
 }
 
