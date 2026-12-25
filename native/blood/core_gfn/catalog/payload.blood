@@ -6,12 +6,31 @@ pub const CATALOG_BUDGET: u64 = 4194304
 pub const ERROR_BUDGET: u64 = 16384
 const MAX_ERRORS: u64 = 4
 
+/// The document of a GraphQL answer, or the error it stands for. `token` is what the request was
+/// signed with; it never reaches an error text.
+pub fn catalog_payload(move response: base.http.Response, token: Option<str>) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    catalog_payload_with_budget(move response, token, CATALOG_BUDGET)?
+}
+
+pub fn catalog_payload_with_budget(move response: base.http.Response, token: Option<str>, max_bytes: u64) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let status = response.status
+    if !response.is_success() {
+        let body = (base.http.Response.bytes_within(move response, ERROR_BUDGET) catch { _ => .None }) ?? []
+        fail payload_error(status, core_gfn.cloudmatch.status_text(status), body, token)
+    }
+    let read = base.http.Response.bytes_within(move response, max_bytes) catch { _ => fail core_gfn.gfn.ServiceError.new("network_error", "Catalog response could not be read") }
+    let .Some(body) = read else { fail too_large() }
+    payload_from_body(body, max_bytes)?
+}
+
+priv fn too_large() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("catalog_response_too_large", "Catalog response exceeds the receive budget")
+}
+
 /// The document of a successful answer. `body` holds at most one byte more than `max_bytes`, which
 /// is how an oversized answer shows.
 pub fn payload_from_body(body: [u8], max_bytes: u64) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
-    if body.len() > max_bytes {
-        fail core_gfn.gfn.ServiceError.new("catalog_response_too_large", "Catalog response exceeds the receive budget")
-    }
+    if body.len() > max_bytes { fail too_large() }
     match move try core_app.json.parse(body) {
         .Ok(payload) => {
             if payload.index("errors").is_array() && payload.index("errors").len() > 0 {

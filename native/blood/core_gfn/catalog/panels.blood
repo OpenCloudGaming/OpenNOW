@@ -1,0 +1,50 @@
+/// Fetching a CMS panels document by its persisted query, from `fetch_panels_document` in `gfn.rs`.
+namespace core_gfn.gfn
+
+/// Rust sends these to the live service whatever the endpoints say, so tests use [[fetch_panels_at]].
+const PANELS_URL: str = "https://games.geforce.com/graphql"
+const PANELS_FAILED: str = "GFN storefront query failed"
+
+pub fn fetch_panels_document(
+    requests: core_gfn.store_requests.StoreRequests
+    client: base.http.Client
+    token: str
+    variables: core_app.json.Value
+    request_type: str
+    sha: str
+    fallback_query: str
+) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { ServiceError } {
+    fetch_panels_at(PANELS_URL, requests, client, token, variables, request_type, sha, fallback_query)?
+}
+
+/// The document `sha` names. A server that no longer knows it answers 400 and gets the whole query.
+priv fn fetch_panels_at(
+    endpoint: str
+    requests: core_gfn.store_requests.StoreRequests
+    client: base.http.Client
+    token: str
+    variables: core_app.json.Value
+    request_type: str
+    sha: str
+    fallback_query: str
+) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { ServiceError } {
+    core_app.requests.check()?
+    let url = panels_url(endpoint, variables, request_type, sha, std.text.to_hex(base.crypto.random_bytes(16)))
+    let response = requests.send(client, panels_request(url, token)?, PANELS_FAILED)?
+    if response.status == 400 {
+        base.http.Response.release(move response)
+        core_app.requests.check()?
+        response = requests.send(client, panels_request(panels_fallback_url(url, fallback_query), token)?, PANELS_FAILED)?
+    }
+    if !response.is_success() { fail refused(PANELS_FAILED, move response) }
+    let payload = json_body("Invalid GFN storefront query response", move response)?
+    if graphql_error_message(payload) is .Some(message) { fail ServiceError.new("graphql_error", message) }
+    payload
+}
+
+priv fn panels_request(url: str, token: str) -> base.http.Request fails { ServiceError } {
+    let request = base.http.Request.get(url)
+    for (name, value) in graphql_headers(token)? { request.header(name, value) }
+    request.set_header("content-type", "application/graphql")
+    request
+}

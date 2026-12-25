@@ -1,0 +1,59 @@
+namespace core_gfn.gfn.catalog
+
+/// `catalog_payload` of one answer from a local server: the document or the error.
+priv fn received(answer: str, token: Option<str>, budget: u64) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> needs { base.net.Online, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, base.http.Error } {
+    let server = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move server)
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+    defer base.http.Client.release(move client)
+    scope {
+        let serving = fork { server.answer(1) { _ => answer.clone() } }
+        let sent = try client.send(base.http.Request.get(server.url()))
+        let _ = std.tasks.Task.join_ok(move serving)
+        match move sent {
+            .Ok(response) => try catalog_payload_with_budget(move response, token, budget)
+            .Err(error) => fail error
+        }
+    }
+}
+
+test "catalog http error details are redacted and bounded" {
+    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = std.text.repeat("x", 2000)
+        let body = "{\"errors\":[{\"message\":\"Syntax error: fixture-access-value Bearer fixture-bearer https://example.invalid/private fixture@example.invalid\\nnext\"},{\"message\":\"$long\"},{\"message\":\"third\"},{\"message\":\"fourth\"},{\"message\":\"fifth-must-not-appear\"}]}"
+        let result = received(base.fixture.response(400, "", body), .Some("fixture-access-value"), CATALOG_BUDGET)?
+        let .Err(error) = result else { assert false; return }
+        assert error.code == "upstream_error"
+        assert error.message.contains("Syntax error:")
+        assert error.message.contains("fourth")
+        for private in ["fixture-access-value", "fixture-bearer", "example.invalid", "fifth-must-not-appear", "\n"] { assert !error.message.contains(private) }
+        assert error.message.len() <= 4 * 480 + 100
+    }
+}
+
+test "catalog http error fallback preserves status without raw bodies" {
+    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = std.text.repeat("x", 16 * 1024)
+        for (status, body, code, message) in [
+            (401u16, "{\"error\":\"invalid_token\"}", "http_unauthorized", "Catalog query failed (401 Unauthorized): invalid_token"),
+            (400u16, "{\"error\":\"invalid_grant\"}", "upstream_error", "Catalog query failed (400 Bad Request): invalid_grant"),
+            (400u16, "\"private-raw-body\"", "upstream_error", "Catalog query failed (400 Bad Request)"),
+            (400u16, "{\"errors\":[{\"message\":\"$long\"}]}", "upstream_error", "Catalog query failed (400 Bad Request)"),
+        ] {
+            let result = received(base.fixture.response(status, "", body), .None, CATALOG_BUDGET)?
+            let .Err(error) = result else { assert false; return }
+            assert error.code == code
+            assert error.message == message
+        }
+    }
+}
+
+test "an answer is refused past its budget or when it breaks off" {
+    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert received(base.fixture.response(200, "", "{\"a\":1}"), .None, 7)? is .Ok(_)
+        let large = received(base.fixture.response(200, "", "{\"a\":1}"), .None, 6)?
+        assert large is .Err(over) && over.code == "catalog_response_too_large"
+        let broken = received("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 9\r\n\r\n{\"a\"", .None, 100)?
+        assert broken is .Err(cut) && cut.code == "network_error" && cut.message == "Catalog response could not be read"
+    }
+}
