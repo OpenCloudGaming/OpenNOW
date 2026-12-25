@@ -3,7 +3,6 @@ namespace webrtc.streams
 /// The largest datagram this package makes; packet buffers have this size.
 pub const MAX_PACKET_SIZE: u64 = 2000
 
-priv const RTX_CACHE_PACKETS: u64 = 2000
 priv const RTX_CACHE_AGE: u64 = 3 * webrtc.NS_PER_SEC
 /// Retransmissions stop above this share of the bytes sent in the last second.
 priv const RTX_RATIO_CAP: f32 = 0.15
@@ -41,12 +40,13 @@ pub struct StreamTx {
 
 struct TxMedia { is_audio: bool, cname: str }
 
-pub fn StreamTx.new(ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, enable_stats: bool) -> StreamTx {
+/// `cache_packets` is how many sent packets are kept for retransmission.
+pub fn StreamTx.new(ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64, enable_stats: bool) -> StreamTx {
     let zero = webrtc.rtp.SeqNo.new(0)
     StreamTx {
         ssrc, rtx, midrid, seq_no: zero, media: .None, clock_rate: .None, seq_no_rtx: zero, last_sent_seq_no: zero
         last_sent: webrtc.ALREADY_HAPPENED, rtp_and_wallclock: .None, queue: std.VecDeque.new(), released: 0, resends: std.VecDeque.new()
-        rtx_cache: RtxCache.new(RTX_CACHE_PACKETS, RTX_CACHE_AGE), rtx_ratio: 0.0, rtx_ratio_at: webrtc.ALREADY_HAPPENED
+        rtx_cache: RtxCache.new(cache_packets, RTX_CACHE_AGE), rtx_ratio: 0.0, rtx_ratio_at: webrtc.ALREADY_HAPPENED
         last_sender_report: webrtc.ALREADY_HAPPENED, pending_request_keyframe: .None, remote_acked_ssrc: false, remote_acked_rtx_ssrc: false
         stats: TxStats { losses: if enable_stats { .Some([]) } else { .None } }
     }
@@ -72,7 +72,7 @@ priv enum NextPacket { Regular, Resend(u64) }
 
 /// Writes the next packet into `buf` and takes it off the queue. A missing payload type drops it.
 @overflow(wrap)
-pub fn StreamTx.poll_packet(mut s: StreamTx, now: u64, exts: webrtc.rtp.ExtensionMap, twcc: Option<u16>, params: [webrtc.format.PayloadParams], mut buf: Vec<u8>) -> Option<PacketReceipt> {
+pub fn StreamTx.poll_packet(mut s: StreamTx, now: u64, now_unix: u64, exts: webrtc.rtp.ExtensionMap, twcc: Option<u16>, params: [webrtc.format.PayloadParams], mut buf: Vec<u8>) -> Option<PacketReceipt> {
     let next: NextPacket = .Regular
     if s.next_resend(now) is .Some(slot) { next = .Resend(slot) } else if s.released == 0 { return .None }
 
@@ -114,7 +114,7 @@ pub fn StreamTx.poll_packet(mut s: StreamTx, now: u64, exts: webrtc.rtp.Extensio
         ext.rid_repair = .None
         s.clock_rate = .Some(param.spec.rtp_clock_rate())
     }
-    if exts.id_of(.AbsoluteSendTime).is_some() { ext.abs_send_time = .Some(now) }
+    if exts.id_of(.AbsoluteSendTime).is_some() { ext.abs_send_time = .Some(now_unix) }
     ext.transport_cc = twcc
     header.ext_vals = ext
 

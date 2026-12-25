@@ -40,9 +40,9 @@ pub fn Streams.expect_rx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webr
     at
 }
 
-pub fn Streams.declare_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid) -> u64 {
+pub fn Streams.declare_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64) -> u64 {
     if s.find_tx(ssrc) is .Some(i) { return i }
-    s.tx.push(StreamTx.new(ssrc, rtx, midrid, s.enable_stats))
+    s.tx.push(StreamTx.new(ssrc, rtx, midrid, cache_packets, s.enable_stats))
     s.tx.len() - 1
 }
 
@@ -232,7 +232,9 @@ pub fn Streams.reset_receive_buffers(mut s: Streams, mid: webrtc.media.Mid, high
 priv struct HighestEntry { ssrc: webrtc.rtp.Ssrc, seq_no: webrtc.rtp.SeqNo }
 
 /// The highest sequence number seen for every SSRC, which outlives the streams.
-pub struct HighestSeq { priv entries: Vec<HighestEntry> = [] }
+pub struct HighestSeq { priv entries: Vec<HighestEntry> }
+
+pub fn HighestSeq.new() -> HighestSeq { HighestSeq { entries: [] } }
 
 pub fn HighestSeq.get(h: HighestSeq, ssrc: webrtc.rtp.Ssrc) -> Option<webrtc.rtp.SeqNo> {
     for e in h.entries { if e.ssrc == ssrc { return .Some(e.seq_no) } }

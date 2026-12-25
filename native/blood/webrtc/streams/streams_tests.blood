@@ -92,7 +92,7 @@ test "reports use the interval of the stream's kind" {
     assert rx.receiver_report_at(INTERVALS) == NOW + 750 * MS
     rx.set_rtx(ssrc(8))
     assert rx.receiver_report_at(INTERVALS) == NOW + 500 * MS
-    let tx = StreamTx.new(ssrc(42), .None, midrid(), false)
+    let tx = StreamTx.new(ssrc(42), .None, midrid(), 50, false)
     assert tx.sender_report_at(INTERVALS) == webrtc.NOT_HAPPENING
     tx.media = .Some(TxMedia { is_audio: true, cname: "c" })
     tx.last_sender_report = NOW
@@ -101,7 +101,7 @@ test "reports use the interval of the stream's kind" {
 
 test "a sent packet is repeated on request, up to the retransmission share" {
     let all = Streams.new(true)
-    let at = all.declare_tx(ssrc(1), .Some(ssrc(2)), midrid())
+    let at = all.declare_tx(ssrc(1), .Some(ssrc(2)), midrid(), 1000)
     all.set_tx_media(midrid().mid, false, "cname")
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
@@ -114,18 +114,18 @@ test "a sent packet is repeated on request, up to the retransmission share" {
     assert feedback.len() == 2 && feedback.pop_front() is .Some(.SenderReport(_)) && feedback.pop_front() is .Some(.SourceDescription(_))
     for n in 0..10u64 {
         assert all.next_to_send() == .Some(at)
-        let .Some(r) = all.tx[at].poll_packet(NOW, exts, .None, [video()], mut buf) else { assert false }
+        let .Some(r) = all.tx[at].poll_packet(NOW, UNIX, exts, .None, [video()], mut buf) else { assert false }
         assert r.seq_no.value == n && r.payload_size == 1000 && r.header.ssrc == ssrc(1)
     }
     assert all.next_to_send().is_none()
 
     all.tx[at].handle_rtcp(UNIX, .Nack { ssrc: ssrc(1), reports: [webrtc.rtp.NackEntry { pid: 3, blp: 3 }] })
-    let .Some(r) = all.tx[at].poll_packet(NOW + 100 * MS, exts, .None, [video()], mut buf) else { assert false }
+    let .Some(r) = all.tx[at].poll_packet(NOW + 100 * MS, UNIX, exts, .None, [video()], mut buf) else { assert false }
     assert r.header.ssrc == ssrc(2) && r.header.payload_type == webrtc.media.Pt.new(97) && r.header.sequence_number == 0 && r.payload_size == 1002
     assert buf[r.header.header_len] == 0 && buf[r.header.header_len + 1] == 3
-    let .Some(second) = all.tx[at].poll_packet(NOW + 160 * MS, exts, .None, [video()], mut buf) else { assert false }
+    let .Some(second) = all.tx[at].poll_packet(NOW + 160 * MS, UNIX, exts, .None, [video()], mut buf) else { assert false }
     assert second.seq_no.value == 1 && buf[second.header.header_len + 1] == 4
-    assert all.tx[at].poll_packet(NOW + 220 * MS, exts, .None, [video()], mut buf).is_none()
+    assert all.tx[at].poll_packet(NOW + 220 * MS, UNIX, exts, .None, [video()], mut buf).is_none()
     assert all.next_to_send().is_none()
 
     let .Some(stats) = all.tx[at].take_stats(NOW) else { assert false }
@@ -134,8 +134,8 @@ test "a sent packet is repeated on request, up to the retransmission share" {
 
 test "streams with packets take turns" {
     let all = Streams.new(false)
-    let a = all.declare_tx(ssrc(1), .None, midrid())
-    let b = all.declare_tx(ssrc(3), .None, webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("1") })
+    let a = all.declare_tx(ssrc(1), .None, midrid(), 50)
+    let b = all.declare_tx(ssrc(3), .None, webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("1") }, 50)
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
     let feedback: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
@@ -148,18 +148,18 @@ test "streams with packets take turns" {
     for i in 0..4u64 {
         let .Some(k) = all.next_to_send() else { assert false }
         order.push(k)
-        assert all.tx[k].poll_packet(NOW + i, exts, .None, [video()], mut buf).is_some()
+        assert all.tx[k].poll_packet(NOW + i, UNIX, exts, .None, [video()], mut buf).is_some()
     }
     assert order == [a, b, a, b]
 }
 
 test "an unknown payload type drops the packet instead of blocking the queue" {
-    let s = StreamTx.new(ssrc(1), .None, midrid(), false)
+    let s = StreamTx.new(ssrc(1), .None, midrid(), 50, false)
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
     write(mut s, 0, [1])
     s.released = 1
-    assert s.poll_packet(NOW, exts, .None, [], mut buf).is_none() && s.queue.is_empty() && !s.is_ready()
+    assert s.poll_packet(NOW, UNIX, exts, .None, [], mut buf).is_none() && s.queue.is_empty() && !s.is_ready()
 }
 
 test "loss is weighed by the packets each report covers" {

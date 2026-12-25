@@ -1,0 +1,154 @@
+namespace webrtc.media
+
+/// Which rids a media section uses.
+@derive(Eq)
+pub enum Rids { None, Any, Specific(Vec<Rid>) }
+
+pub fn Rids.contains(r: Rids, rid: Rid) -> bool {
+    match r { .None => false, .Any => true, .Specific(v) => v.contains(rid) }
+}
+
+pub fn Rids.is_specific(r: Rids) -> bool { r is .Specific(_) }
+
+pub fn Rids.add(mut r: Rids, rid: Rid) {
+    let all: Vec<Rid> = if r is .Specific(v) { v.clone() } else { [] }
+    if !all.contains(rid) { all.push(rid) }
+    r = .Specific(move all)
+}
+
+priv struct Depayloader { pt: Pt, rid: Option<Rid>, buffer: webrtc.packet.DepacketizingBuffer }
+priv struct MediaPayloader { pt: Pt, rid: Option<Rid>, payloader: webrtc.packet.Payloader }
+
+/// Frames that may wait before [[Media.queue_frame]] refuses more.
+priv const MAX_WAITING_FRAMES: u64 = 101
+
+/// One audio or video section of a session, mirroring `str0m::media::Media`: what was negotiated for it,
+/// and the splitting and joining of its frames.
+pub struct Media {
+    pub mid: Mid
+    pub cname: str
+    pub index: u64
+    pub msid: webrtc.sdp.Msid
+    pub kind: MediaKind
+    /// Change it with [[Media.set_direction]].
+    pub direction: Direction
+    pub rids_rx: Rids = .Any
+    pub rids_tx: Rids = .None
+    /// The payload types both sides have, in the order the peer prefers.
+    pub remote_pts: Vec<Pt> = []
+    pub stopped: bool = false
+    pub remote_exts: webrtc.rtp.ExtensionMap
+    pub remote_created: bool = false
+    pub simulcast: Option<webrtc.sdp.Simulcast> = .None
+    pub need_open_event: bool = true
+    pub need_changed_event: bool = false
+    priv depayloaders: Vec<Depayloader> = []
+    priv payloaders: Vec<MediaPayloader> = []
+    priv to_payload: std.VecDeque<webrtc.packet.ToPayload> = std.VecDeque.new()
+}
+
+/// A section with a random cname and stream identity.
+pub fn Media.new(mid: Mid, index: u64, kind: MediaKind, direction: Direction, move exts: webrtc.rtp.ExtensionMap, mut rng: webrtc.Rng) -> Media {
+    let cname = random_id(mut rng, 20)
+    let stream_id = random_id(mut rng, 20)
+    let track_id = random_id(mut rng, 20)
+    Media { mid, cname, index, msid: webrtc.sdp.Msid { stream_id, track_id }, kind, direction, remote_exts: exts }
+}
+
+/// Stopped, or without a payload type both sides have.
+pub fn Media.disabled(m: Media) -> bool { m.stopped || m.remote_pts.is_empty() }
+
+pub fn Media.set_direction(mut m: Media, dir: Direction) {
+    m.need_changed_event = m.direction != dir
+    m.direction = dir
+}
+
+/// Fixed once: later negotiation does not change them.
+pub fn Media.set_remote_pts(mut m: Media, move pts: Vec<Pt>) { if m.remote_pts.is_empty() { m.remote_pts = pts } }
+
+/// Queues a frame for splitting.
+pub fn Media.queue_frame(mut m: Media, move frame: webrtc.packet.ToPayload) fails { webrtc.RtcError } {
+    if m.to_payload.len() >= MAX_WAITING_FRAMES { fail .WriteWithoutPoll }
+    m.to_payload.push_back(move frame)
+}
+
+pub fn Media.has_waiting_frame(m: Media) -> bool { !m.to_payload.is_empty() }
+
+pub fn Media.take_frame(mut m: Media) -> Option<webrtc.packet.ToPayload> { m.to_payload.pop_front() }
+
+/// Splits a frame into packets of at most `mtu` bytes, numbered from `seq_no` on.
+pub fn Media.packetize(mut m: Media, frame: webrtc.packet.ToPayload, params: [webrtc.format.PayloadParams], mtu: u64, mut seq_no: webrtc.rtp.SeqNo) -> Vec<webrtc.rtp.RtpWrite> fails { webrtc.RtcError } {
+    let at = match m.payloaders.find_index(|p| p.pt == frame.pt && p.rid == frame.rid) {
+        .Some(i) => i,
+        .None => {
+            let .Some(i) = params.find_index(|p| p.pt == frame.pt) else { fail .UnknownPt(frame.pt) }
+            let made = match try webrtc.packet.Payloader.new(params[i].spec) {
+                .Ok(p) => move p,
+                .Err(error) => { fail .Packet { mid: m.mid, pt: frame.pt, error } }
+            }
+            m.payloaders.push(MediaPayloader { pt: frame.pt, rid: frame.rid, payloader: made })
+            m.payloaders.len() - 1
+        }
+    }
+    m.payloaders[at].payloader.push_sample(frame, mtu, m.kind.is_audio(), mut seq_no)
+}
+
+/// Adds a packet to the frame it is part of. `hold_back` is how many frames may wait for a missing one.
+/// A codec that has no depacketizer here drops the packet.
+pub fn Media.depayload(mut m: Media, rid: Option<Rid>, move packet: webrtc.rtp.RtpPacket, hold_back: u64, spec: webrtc.format.CodecSpec) {
+    if !m.direction.is_receiving() { return }
+    let pt = packet.header.payload_type
+    let at = match m.depayloaders.find_index(|d| d.pt == pt && d.rid == rid) {
+        .Some(i) => i,
+        .None => {
+            let .Some(depack) = (try webrtc.packet.CodecDepacketizer.for_spec(spec)).ok() else { return }
+            m.depayloaders.push(Depayloader { pt, rid, buffer: webrtc.packet.DepacketizingBuffer.new(move depack, hold_back) })
+            m.depayloaders.len() - 1
+        }
+    }
+    let meta = webrtc.packet.RtpMeta { received: packet.timestamp, time: packet.time, seq_no: packet.seq_no, header: packet.header, last_sender_info: packet.last_sender_info }
+    // The packet fills its place in the sequence of the stream's other payload types too.
+    for i in 0..m.depayloaders.len() {
+        if m.depayloaders[i].pt != pt && m.depayloaders[i].rid == rid { m.depayloaders[i].buffer.push_padding(meta) }
+    }
+    let webrtc.rtp.RtpPacket { payload, seq_no: _, time: _, header: _, timestamp: _, last_sender_info: _, nackable: _ } = move packet
+    m.depayloaders[at].buffer.push(meta, move payload)
+}
+
+/// The next whole frame.
+pub fn Media.poll_frame(mut m: Media, params: [webrtc.format.PayloadParams]) -> Option<MediaData> fails { webrtc.RtcError } {
+    for i in 0..m.depayloaders.len() {
+        let pt = m.depayloaders[i].pt
+        let popped = match try m.depayloaders[i].buffer.pop() {
+            .Ok(f) => move f,
+            .Err(error) => { fail .Packet { mid: m.mid, pt, error } }
+        }
+        let .Some(frame) = move popped else { continue }
+        let .Some(at) = params.find_index(|p| p.pt == pt) else { return .None }
+        let codec = params[at]
+        return .Some(MediaData {
+            mid: m.mid, pt, rid: m.depayloaders[i].rid, params: codec, time: frame.time.rebase(codec.spec.clock_rate)
+            network_time: frame.first_network_time(), seq_start: frame.seq_start(), seq_end: frame.seq_end(), contiguous: frame.contiguous
+            ext_vals: frame.ext_vals(), codec_extra: frame.codec_extra, last_sender_info: frame.first_sender_info()
+            audio_start_of_talk_spurt: codec.spec.codec.is_audio() && frame.start_of_talkspurt(), data: std.mem.take(mut frame.data)
+        })
+    }
+    .None
+}
+
+/// The simulcast layers as [[MediaAdded]] reports them.
+pub fn Media.public_simulcast(m: Media) -> Option<Simulcast> {
+    let .Some(s) = m.simulcast else { return .None }
+    .Some(Simulcast { send: public_layers(s.send), recv: public_layers(s.recv) })
+}
+
+priv fn public_layers(layers: [webrtc.sdp.SimulcastLayer]) -> Vec<SimulcastLayer> {
+    let out: Vec<SimulcastLayer> = []
+    for l in layers { out.push(SimulcastLayer { rid: Rid.from_str(l.restriction_id.id), attributes: l.attributes.clone() }) }
+    out
+}
+
+/// Starts the frame assembly of one payload type again.
+pub fn Media.reset_depayloader(mut m: Media, pt: Pt, rid: Option<Rid>) { m.depayloaders.retain(|d| d.pt != pt || d.rid != rid) }
+
+pub fn Media.reset_depayloaders_for_rid(mut m: Media, rid: Option<Rid>) { m.depayloaders.retain(|d| d.rid != rid) }
