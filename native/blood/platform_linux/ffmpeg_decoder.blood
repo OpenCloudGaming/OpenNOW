@@ -573,7 +573,7 @@ priv fn FfmpegDecoder.convert_cpu(mut d: FfmpegDecoder, source: u64, decoded: u6
     let format = StreamFormat { width, height, pixel_format: .Nv12, ..metadata }
     format.validate()?
     d.note_format(format)
-    DecodedVideoFrame { format, planes, dmabuf: .None, vulkan: .None, timestamp_us: frame_timestamp(decoded, d.last_timestamp_us) }
+    DecodedVideoFrame.from_planes(format, move planes, frame_timestamp(decoded, d.last_timestamp_us))
 }
 
 priv fn new_scaler(l: av.Library, pixel: i32, width: u32, height: u32) -> u64 needs { Host } {

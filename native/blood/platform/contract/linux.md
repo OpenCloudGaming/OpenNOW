@@ -47,6 +47,7 @@ pub fn AudioPacket.new(move data: Vec<u8>, rtp_timestamp: u32, clock_rate_hz: u3
 
 pub struct FramePlane { pub data: Vec<u8>, pub stride: u64, pub rows: u64 }
 pub linear struct DecodedVideoFrame
+pub fn DecodedVideoFrame.from_planes(format: StreamFormat, move planes: Vec<FramePlane>, timestamp_us: u64) -> DecodedVideoFrame
 pub fn DecodedVideoFrame.format(f: DecodedVideoFrame) -> StreamFormat
 pub fn DecodedVideoFrame.timestamp_us(f: DecodedVideoFrame) -> u64
 pub fn DecodedVideoFrame.planes(f: DecodedVideoFrame) -> [FramePlane]
@@ -191,7 +192,8 @@ Notes:
 
 - `Host` holds no `std.Unsafe`, so a `std.sys.Thread` may capture it. The root that provides it still
   writes `provide { std.Unsafe } { provide { platform_linux.Host } { .. } }`.
-- `platform` never builds a `DecodedVideoFrame`, so its DMA-BUF and Vulkan parts stay private. The Rust
+- `platform` builds a `DecodedVideoFrame` only from CPU planes, for its tests. `from_planes` checks nothing;
+  `validate` does. The DMA-BUF and Vulkan parts stay private. The Rust
   field reads became the accessors above. `is_gpu_only` is true when the frame has a DMA-BUF or a
   Vulkan image and no CPU planes. `is_vulkan` matches Rust's `frame.vulkan.is_some()`.
 - `SessionConfig` and `AudioConfig` lost their handle fields, `vulkan_device` and `muted`. They are

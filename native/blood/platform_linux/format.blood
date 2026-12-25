@@ -234,6 +234,11 @@ pub linear struct DecodedVideoFrame {
     pub timestamp_us: u64
 }
 
+/// A picture in memory. Decoders check theirs with `validate`; this does not.
+pub fn DecodedVideoFrame.from_planes(format: StreamFormat, move planes: Vec<FramePlane>, timestamp_us: u64) -> DecodedVideoFrame {
+    DecodedVideoFrame { format, planes: move planes, dmabuf: .None, vulkan: .None, timestamp_us }
+}
+
 pub fn DecodedVideoFrame.format(f: DecodedVideoFrame) -> StreamFormat { f.format }
 pub fn DecodedVideoFrame.timestamp_us(f: DecodedVideoFrame) -> u64 { f.timestamp_us }
 pub fn DecodedVideoFrame.planes(f: DecodedVideoFrame) -> [FramePlane] { f.planes.view_of() }

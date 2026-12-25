@@ -144,7 +144,7 @@ fn MediaCodecDecoder.parse_result(mut d: MediaCodecDecoder, response: [u8], subm
             FramePlane { data: mediacodec.next_bytes(mut fields, y_bytes)?, stride, rows },
             FramePlane { data: mediacodec.next_bytes(mut fields, uv_bytes)?, stride, rows: rows / 2 },
         ]
-        frames.push_linear(DecodedVideoFrame { format: d.format, planes, dmabuf: .None, vulkan: .None, timestamp_us })
+        frames.push_linear(DecodedVideoFrame.from_planes(d.format, move planes, timestamp_us))
     }
     mediacodec.finish(fields)?
     if status == STATUS_END {
