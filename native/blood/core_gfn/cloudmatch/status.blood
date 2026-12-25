@@ -2,7 +2,7 @@
 namespace core_gfn.cloudmatch
 
 /// `503 Service Unavailable`.
-priv fn status_text(status: u16) -> str {
+pub fn status_text(status: u16) -> str {
     let reason = match status {
         100 => "Continue"
         101 => "Switching Protocols"

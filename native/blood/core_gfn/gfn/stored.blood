@@ -1,0 +1,122 @@
+/// Accounts as JSON. A saved sign-in is compared with its stored text, so its members keep the
+/// order the Rust structs declare them in, which is not sorted.
+namespace core_gfn.gfn
+
+priv fn text_member(mut out: str, key: str, value: str) {
+    if !out.ends_with("{") { out.push(",") }
+    out.push("\"$key\":${core_app.json.string(value).to_text()}")
+}
+
+priv fn opt_text_member(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(text) { text_member(mut out, key, text) }
+}
+
+priv fn number_member(mut out: str, key: str, value: Option<u64>) {
+    if value is .Some(number) { out.push(",\"$key\":$number") }
+}
+
+/// The text the credential store holds for this sign-in. It contains the account's tokens.
+pub fn AuthSession.to_text(session: AuthSession) -> str {
+    let provider = session.provider
+    let tokens = session.tokens
+    let user = session.user
+    let out = "{\"provider\":{"
+    text_member(mut out, "idpId", provider.idp_id)
+    text_member(mut out, "code", provider.code)
+    text_member(mut out, "displayName", provider.display_name)
+    text_member(mut out, "streamingServiceUrl", provider.streaming_service_url)
+    out.push(",\"priority\":${provider.priority}},\"tokens\":{")
+    text_member(mut out, "accessToken", tokens.access_token)
+    opt_text_member(mut out, "refreshToken", tokens.refresh_token)
+    opt_text_member(mut out, "idToken", tokens.id_token)
+    number_member(mut out, "idTokenExpiresAt", tokens.id_token_expires_at)
+    number_member(mut out, "expiresAt", .Some(tokens.expires_at))
+    text_member(mut out, "authClientId", tokens.auth_client_id)
+    opt_text_member(mut out, "clientToken", tokens.client_token)
+    number_member(mut out, "clientTokenExpiresAt", tokens.client_token_expires_at)
+    number_member(mut out, "clientTokenLifetimeMs", tokens.client_token_lifetime_ms)
+    out.push("},\"user\":{")
+    text_member(mut out, "userId", user.user_id)
+    text_member(mut out, "displayName", user.display_name)
+    opt_text_member(mut out, "email", user.email)
+    opt_text_member(mut out, "avatarUrl", user.avatar_url)
+    text_member(mut out, "membershipTier", user.membership_tier)
+    out.push("}}")
+    out
+}
+
+/// The member is missing or has another type.
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn text_of(value: core_app.json.Ref, key: str) -> str fails { Unreadable } {
+    match value.index(key).as_str() { .Some(text) => text.to_owned(), .None => fail Unreadable {} }
+}
+
+priv fn opt_text_of(value: core_app.json.Ref, key: str) -> Option<str> fails { Unreadable } {
+    if value.index(key).is_null() { .None } else { .Some(text_of(value, key)?) }
+}
+
+priv fn opt_u64_of(value: core_app.json.Ref, key: str) -> Option<u64> fails { Unreadable } {
+    if value.index(key).is_null() { return .None }
+    match value.index(key).as_u64() { .Some(number) => .Some(number), .None => fail Unreadable {} }
+}
+
+/// Reads a stored sign-in; unknown members are ignored. `None` when it is not one.
+pub fn AuthSession.from_value(value: core_app.json.Value) -> Option<AuthSession> { (try session_of(value)).ok() }
+
+priv fn session_of(value: core_app.json.Value) -> AuthSession fails { Unreadable } {
+    let provider = value.index("provider")
+    let tokens = value.index("tokens")
+    let user = value.index("user")
+    let .Some(priority) = provider.index("priority").as_i64() else { fail Unreadable {} }
+    let .Some(expires_at) = tokens.index("expiresAt").as_u64() else { fail Unreadable {} }
+    AuthSession {
+        provider: LoginProvider {
+            idp_id: text_of(provider, "idpId")?
+            code: text_of(provider, "code")?
+            display_name: text_of(provider, "displayName")?
+            streaming_service_url: text_of(provider, "streamingServiceUrl")?
+            priority
+        }
+        tokens: AuthTokens {
+            access_token: text_of(tokens, "accessToken")?
+            refresh_token: opt_text_of(tokens, "refreshToken")?
+            id_token: opt_text_of(tokens, "idToken")?
+            id_token_expires_at: opt_u64_of(tokens, "idTokenExpiresAt")?
+            expires_at
+            auth_client_id: text_of(tokens, "authClientId")?
+            client_token: opt_text_of(tokens, "clientToken")?
+            client_token_expires_at: opt_u64_of(tokens, "clientTokenExpiresAt")?
+            client_token_lifetime_ms: opt_u64_of(tokens, "clientTokenLifetimeMs")?
+        }
+        user: AuthUser {
+            user_id: text_of(user, "userId")?
+            display_name: text_of(user, "displayName")?
+            email: opt_text_of(user, "email")?
+            avatar_url: opt_text_of(user, "avatarUrl")?
+            membership_tier: text_of(user, "membershipTier")?
+        }
+    }
+}
+
+pub fn LoginProvider.to_value(provider: LoginProvider) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("idpId", core_app.json.string(provider.idp_id))
+        .with("code", core_app.json.string(provider.code))
+        .with("displayName", core_app.json.string(provider.display_name))
+        .with("streamingServiceUrl", core_app.json.string(provider.streaming_service_url))
+        .with("priority", core_app.json.i64(provider.priority))
+        .into_value()
+}
+
+/// The session as the app may see it: the account and its provider, never a token.
+pub fn AuthSession.public(session: AuthSession) -> core_app.json.Value {
+    let user = core_app.json.Object.new()
+        .with("userId", core_app.json.string(session.user.user_id))
+        .with("displayName", core_app.json.string(session.user.display_name))
+        .with("membershipTier", core_app.json.string(session.user.membership_tier))
+    if session.user.email is .Some(email) { let _ = user.insert("email", core_app.json.string(email)) }
+    if session.user.avatar_url is .Some(url) { let _ = user.insert("avatarUrl", core_app.json.string(url)) }
+    core_app.json.Object.new().with("user", move user.into_value()).with("provider", session.provider.to_value()).into_value()
+}

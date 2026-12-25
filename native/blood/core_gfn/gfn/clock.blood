@@ -1,0 +1,97 @@
+/// This computer's clock against the server's.
+namespace core_gfn.gfn
+
+const CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 60 * 1000
+const MIN_DISCOVERY_RETRY_S: u64 = 30
+const MAX_DISCOVERY_RETRY_S: u64 = 3600
+
+priv fn digits(s: [u8], from: u64, count: u64) -> Option<u64> {
+    let total: u64 = 0
+    for i in from..from + count {
+        if !std.text.is_ascii_digit(s[i]) { return .None }
+        total = total * 10 + (s[i] - '0').to_u64()
+    }
+    .Some(total)
+}
+
+priv fn month_number(name: str) -> Option<u64> {
+    for m in 1..=12u64 { if "JanFebMarAprMayJunJulAugSepOctNovDec"[(m - 1) * 3..m * 3] == name { return .Some(m) } }
+    .None
+}
+
+/// Unix seconds of a date whose weekday, 1 for Monday, must be right. Years are 1970 to 9999.
+priv fn seconds_of(weekday: u64, day: Option<u64>, month: Option<u64>, year: Option<u64>, time: [Option<u64>; 3]) -> Option<u64> {
+    let d = day ?? 0
+    let m = month ?? 0
+    let y = year ?? 0
+    let hour = time[0] ?? 99
+    let minute = time[1] ?? 99
+    let second = time[2] ?? 99
+    if hour > 23 || minute > 59 || second > 59 || y < 1970 || y > 9999 { return .None }
+    let dm = d.to_u8()
+    let mm = m.to_u8()
+    if dm < 1 || dm > 31 || mm < 1 || mm > 12 { return .None }
+    let date = std.time.date(y.to_i32(), mm, dm) catch { std.Malformed { .. } => return .None }
+    let days = std.time.days_from_civil(date).to_u64()
+    if (days + 3) % 7 + 1 != weekday { return .None }
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// Unix seconds of an HTTP date in any of its three forms, as the `httpdate` crate reads them.
+pub fn parse_http_date(value: str) -> Option<u64> {
+    let text = core_services.text.trim(value)
+    let s: [u8] = text
+    for c in s { if c > 127 { return .None } }
+    for i in 0..7u64 {
+        let short = WEEKDAYS[i][..3]
+        if s.len() == 29 && text.starts_with("$short, ") {
+            if s[7] != ' ' || s[11] != ' ' || s[16] != ' ' || s[19] != ':' || s[22] != ':' || !text.ends_with(" GMT") { return .None }
+            return seconds_of(i + 1, digits(s, 5, 2), month_number(text[8..11]), digits(s, 12, 4), [digits(s, 17, 2), digits(s, 20, 2), digits(s, 23, 2)])
+        }
+        let long = "${WEEKDAYS[i]}, "
+        if text.starts_with(long) && s.len() == long.len() + 22 {
+            let r: [u8] = s[long.len()..]
+            if r[2] != '-' || r[6] != '-' || r[12] != ':' || r[15] != ':' || !text.ends_with(" GMT") { return .None }
+            let year: Option<u64> = match digits(r, 7, 2) { .Some(y) => .Some(if y < 70 { y + 2000 } else { y + 1900 }), .None => .None }
+            return seconds_of(i + 1, digits(r, 0, 2), month_number(text[long.len() + 3..long.len() + 6]), year, [digits(r, 10, 2), digits(r, 13, 2), digits(r, 16, 2)])
+        }
+        if s.len() == 24 && text.starts_with("$short ") {
+            if s[7] != ' ' || s[10] != ' ' || s[13] != ':' || s[16] != ':' || s[19] != ' ' { return .None }
+            let day = if s[8] == ' ' { digits(s, 9, 1) } else { digits(s, 8, 2) }
+            return seconds_of(i + 1, day, month_number(text[4..7]), digits(s, 20, 4), [digits(s, 11, 2), digits(s, 14, 2), digits(s, 17, 2)])
+        }
+    }
+    .None
+}
+
+/// How far this computer's clock is ahead of the server's `Date` header.
+pub fn clock_skew_ms(date: str, now_ms: u64) -> Option<i64> {
+    match parse_http_date(date) { .Some(seconds) => .Some(now_ms.to_i64() - (seconds * 1000).to_i64()), .None => .None }
+}
+
+/// The error for a clock too wrong to sign in with.
+pub fn clock_skew_error(skew_ms: i64) -> Option<ServiceError> {
+    let distance = if skew_ms < 0 { (-(skew_ms + 1)).to_u64() + 1 } else { skew_ms.to_u64() }
+    if distance <= CLOCK_SKEW_TOLERANCE_MS.to_u64() { return .None }
+    let minutes = distance / 60_000 + (if distance % 60_000 == 0 { 0 } else { 1 })
+    let direction = if skew_ms > 0 { "ahead of" } else { "behind" }
+    .Some(ServiceError.new(
+        "system_clock_wrong",
+        "This computer's clock is $minutes minutes $direction GeForce NOW. Set the date and time automatically, then sign in again.",
+    ))
+}
+
+/// How long to wait before asking for providers again after a 429, from its `Retry-After` header.
+pub fn discovery_retry_ms(retry_after: str, now_ms: u64) -> u64 {
+    let digits: view str = if retry_after.starts_with("+") { retry_after[1..] } else { retry_after }
+    let asked: u64 = MIN_DISCOVERY_RETRY_S * 1000
+    let stated: Option<u64> = if digits.starts_with("+") { .None } else { try std.num.parse_u64(digits) }
+    if stated is .Some(seconds) {
+        asked = std.num.min(seconds, MAX_DISCOVERY_RETRY_S) * 1000
+    } else if parse_http_date(retry_after) is .Some(seconds) {
+        if seconds * 1000 >= now_ms { asked = seconds * 1000 - now_ms }
+    }
+    std.num.clamp(asked, MIN_DISCOVERY_RETRY_S * 1000, MAX_DISCOVERY_RETRY_S * 1000)
+}

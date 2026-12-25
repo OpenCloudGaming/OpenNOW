@@ -1,0 +1,216 @@
+/// What account tokens say: who they belong to, when they expire and whether they must be renewed.
+namespace core_gfn.gfn
+
+const TOKEN_REFRESH_WINDOW_MS: u64 = 10 * 60 * 1000
+const CLIENT_TOKEN_REFRESH_WINDOW_MS: u64 = 5 * 60 * 1000
+const MAX_LIFETIME_SECONDS: u64 = 366 * 24 * 3600
+const MAX_JWT_BYTES: u64 = 64 * 1024
+
+/// The credential NVIDIA's service APIs take.
+pub fn AuthTokens.service_token(tokens: AuthTokens) -> view str {
+    match tokens.id_token { .Some(token) => token, .None => tokens.access_token }
+}
+
+/// When the credential for `purpose` expires, in Unix milliseconds; 0 when that is unknown.
+pub fn AuthTokens.expiry(tokens: AuthTokens, purpose: TokenPurpose) -> u64 {
+    if purpose is .StarfleetAccess { return tokens.expires_at }
+    let .Some(token) = tokens.id_token else { return tokens.expires_at }
+    if tokens.id_token_expires_at is .Some(expiry) { return expiry }
+    jwt_expiry(token) ?? 0
+}
+
+pub fn AuthTokens.needs_refresh(tokens: AuthTokens, purpose: TokenPurpose, now_ms: u64) -> bool {
+    tokens.expiry(purpose) <= std.u64.saturating_add(now_ms, TOKEN_REFRESH_WINDOW_MS)
+}
+
+/// Whether the client token is missing, or expires too soon to rely on.
+pub fn AuthTokens.needs_client_token(tokens: AuthTokens, now_ms: u64) -> bool {
+    let token = tokens.client_token ?? ""
+    let expiry = tokens.client_token_expires_at ?? 0
+    token.is_empty() || expiry <= now_ms + CLIENT_TOKEN_REFRESH_WINDOW_MS
+}
+
+priv fn seconds_to_ms(seconds: u64) -> Option<u64> {
+    if seconds > std.u64.MAX / 1000 { .None } else { .Some(seconds * 1000) }
+}
+
+priv fn after(now_ms: u64, duration_ms: u64) -> Option<u64> {
+    if duration_ms > std.u64.MAX - now_ms { .None } else { .Some(now_ms + duration_ms) }
+}
+
+priv fn lifetime_ms(seconds: Option<u64>) -> Option<u64> {
+    let .Some(n) = seconds else { return .None }
+    if n == 0 || n > MAX_LIFETIME_SECONDS { .None } else { .Some(n * 1000) }
+}
+
+/// How long a token answer says its token lives, when that is believable.
+pub fn token_lifetime(payload: core_app.json.Value) -> Option<u64> { lifetime_ms(payload.index("expires_in").as_u64()) }
+
+pub fn token_expiry(payload: core_app.json.Value, now_ms: u64) -> u64 {
+    match token_lifetime(payload) { .Some(duration) => after(now_ms, duration) ?? 0, .None => 0 }
+}
+
+priv fn jwt_part(encoded: str) -> Option<core_app.json.Value> {
+    let decoded = std.enc.base64_decode_vec(encoded, .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    (try core_app.json.parse(decoded)).ok()
+}
+
+priv fn jwt_claims(token: str) -> Option<core_app.json.Value> {
+    if token.len() > MAX_JWT_BYTES { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 { .None } else { jwt_part(parts[1]) }
+}
+
+pub fn jwt_expiry(token: str) -> Option<u64> {
+    let .Some(claims) = jwt_claims(token) else { return .None }
+    match claims.index("exp").as_u64() { .Some(seconds) => seconds_to_ms(seconds), .None => .None }
+}
+
+/// When a token received just now expires on this computer's clock, which may disagree with the
+/// issuer's: its lifetime counts from now when the token states one.
+pub fn received_jwt_expiry(token: str, now_ms: u64) -> Option<u64> {
+    let .Some(claims) = jwt_claims(token) else { return .None }
+    let .Some(expiry) = claims.index("exp").as_u64() else { return .None }
+    let issued = claims.index("iat").as_u64() ?? std.u64.MAX
+    if issued <= expiry && lifetime_ms(.Some(expiry - issued)) is .Some(lifetime) { return after(now_ms, lifetime) }
+    seconds_to_ms(expiry)
+}
+
+pub fn gravatar_url(email: str, size: u32) -> str needs { base.crypto.Native } {
+    let address = core_gfn.text.to_lowercase(core_services.text.trim(email))
+    "https://www.gravatar.com/avatar/${std.enc.hex_str(base.crypto.md5(address))}?s=$size&d=identicon"
+}
+
+priv fn owned_text(value: core_app.json.Ref) -> Option<str> {
+    match value.as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+}
+
+/// The user the claims or the user-info answer describe, apart from the membership tier.
+priv fn user_from_claims(move user_id: str, claims: core_app.json.Value, move membership_tier: str) -> AuthUser needs { base.crypto.Native } {
+    let email = owned_text(claims.index("email"))
+    let name = owned_text(claims.index("preferred_username"))
+    let avatar_url = owned_text(claims.index("picture"))
+    if email is .Some(address) {
+        if name.is_none() { name = .Some(address.split("@")[0].clone()) }
+        if avatar_url.is_none() { avatar_url = .Some(gravatar_url(address, 80)) }
+    }
+    AuthUser { user_id, display_name: name ?? "User", email, avatar_url, membership_tier }
+}
+
+pub fn user_from_jwt(token: str) -> Option<AuthUser> needs { base.crypto.Native } {
+    let parts = token.split(".")
+    if parts.len() < 2 { return .None }
+    let .Some(claims) = jwt_part(parts[1]) else { return .None }
+    let .Some(user_id) = claims.index("sub").as_str() else { return .None }
+    .Some(user_from_claims(user_id.to_owned(), claims, claims.index("gfn_tier").str_or("")))
+}
+
+/// The user a user-info answer describes.
+pub fn user_from_info(payload: core_app.json.Value) -> AuthUser needs { base.crypto.Native } fails { ServiceError } {
+    user_from_claims(required_string(payload, "sub")?, payload, "")
+}
+
+pub fn required_string(payload: core_app.json.Value, key: str) -> str fails { ServiceError } {
+    let text = payload.index(key).str_or("")
+    if text.is_empty() { fail ServiceError.new("invalid_upstream_response", "Response did not include $key") }
+    text
+}
+
+pub fn required_param(params: core_app.json.Value, key: str) -> str fails { ServiceError } {
+    let text = params.index(key).str_or("")
+    if text.is_empty() { fail ServiceError.invalid("Missing $key") }
+    text
+}
+
+/// The tokens of a completed QR sign-in.
+pub fn login_tokens(payload: core_app.json.Value, client_id: str, now_ms: u64) -> AuthTokens fails { ServiceError } {
+    let access_token = required_string(payload, "access_token")?
+    let id_token = owned_text(payload.index("id_token"))
+    AuthTokens {
+        access_token
+        refresh_token: owned_text(payload.index("refresh_token"))
+        id_token_expires_at: match id_token { .Some(token) => received_jwt_expiry(token, now_ms), .None => .None }
+        id_token
+        expires_at: token_expiry(payload, now_ms)
+        auth_client_id: client_id.clone()
+        client_token: owned_text(payload.index("client_token"))
+        client_token_expires_at: .None
+        client_token_lifetime_ms: .None
+    }
+}
+
+/// `old` with what a renewal answer replaced. An ID token the answer leaves out keeps its own
+/// expiry, and a new client token has no known expiry until it is fetched again.
+pub fn refreshed_tokens(old: AuthTokens, payload: core_app.json.Value, now_ms: u64) -> AuthTokens fails { ServiceError } {
+    let tokens = old.clone()
+    tokens.access_token = required_string(payload, "access_token")?
+    tokens.expires_at = token_expiry(payload, now_ms)
+    if owned_text(payload.index("refresh_token")) is .Some(token) { tokens.refresh_token = .Some(token.clone()) }
+    if owned_text(payload.index("id_token")) is .Some(token) {
+        tokens.id_token_expires_at = received_jwt_expiry(token, now_ms)
+        tokens.id_token = .Some(token.clone())
+    } else if tokens.id_token_expires_at.is_none() && old.id_token is .Some(token) {
+        tokens.id_token_expires_at = jwt_expiry(token)
+    }
+    if owned_text(payload.index("client_token")) is .Some(token) {
+        if old.client_token != .Some(token.clone()) {
+            tokens.client_token_expires_at = .None
+            tokens.client_token_lifetime_ms = .None
+        }
+        tokens.client_token = .Some(token.clone())
+    }
+    tokens
+}
+
+/// Whether the error proves that the sign-in itself was revoked, so retrying is pointless.
+pub fn is_definitive_auth_revocation(error: ServiceError) -> bool {
+    if error.code == "session_revoked" { return true }
+    if error.code != "upstream_error" && error.code != "http_unauthorized" { return false }
+    let message = std.text.ascii_lower_str(error.message)
+    message.contains("invalid_grant") || message.contains("invalid_token") || message.contains("revoked")
+}
+
+/// The one error for a renewal in which every available mechanism failed.
+pub fn refresh_failure(errors: Vec<ServiceError>) -> ServiceError {
+    if errors.is_empty() { return ServiceError.new("session_refresh_failed", "Session has no refresh mechanism") }
+    let revoked = true
+    let messages: Vec<str> = []
+    for error in errors {
+        if !is_definitive_auth_revocation(error) { revoked = false }
+        messages.push(error.message.clone())
+    }
+    ServiceError.new(if revoked { "session_revoked" } else { "session_refresh_failed" }, std.text.join(messages, " | "))
+}
+
+/// The error for an unsuccessful HTTP answer. Its body may echo credentials, so only the known
+/// OAuth error names are quoted from it.
+pub fn ServiceError.response(context: str, status: u16, body: [u8]) -> ServiceError {
+    let message = "$context (${core_gfn.cloudmatch.status_text(status)})"
+    if (status == 400 || status == 401) && body.len() <= 16 * 1024 {
+        if (try core_app.json.parse(body)) is .Ok(payload) {
+            let detail = payload.index("error").str_or("")
+            if detail == "invalid_grant" || detail == "invalid_token" || detail == "token_revoked" { message = "$message: $detail" }
+        }
+    }
+    ServiceError { code: if status == 401 { "http_unauthorized" } else { "upstream_error" }, message }
+}
+
+/// Who a bug report comes from: a chosen user name, else the email address.
+pub fn bug_report_identity(user: AuthUser, provider: LoginProvider) -> core_app.json.Value {
+    let email = core_services.text.trim(user.email ?? "").to_owned()
+    let name = core_services.text.trim(user.display_name).to_owned()
+    let derived = !email.is_empty() && email.split("@")[0] == name
+    let named = !name.is_empty() && name != "User" && !derived
+    let basis = if named { "username" } else if !email.is_empty() { "email" } else { "none" }
+    let reporter: core_app.json.Value = if named { core_app.json.string(name) } else if !email.is_empty() { core_app.json.string(email) } else { .Null }
+    core_app.json.Object.new()
+        .with("userId", core_app.json.string(user.user_id))
+        .with("providerIdpId", core_app.json.string(provider.idp_id))
+        .with("providerCode", core_app.json.string(provider.code))
+        .with("providerName", core_app.json.string(provider.display_name))
+        .with("reporter", move reporter)
+        .with("reporterBasis", core_app.json.string(basis))
+        .with("alliancePartner", core_app.json.bool(is_alliance_provider(provider.code)))
+        .with("membershipTier", core_app.json.string(user.membership_tier))
+        .into_value()
+}
