@@ -317,6 +317,11 @@ class CIWorkflowTest(unittest.TestCase):
                         if workflow.name == "qt-sdk-macos-qualification.yml":
                             self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
                                           source)
+                        elif workflow.name == "blood-macos-13.yml":
+                            # Runs what it built for Intel, which needs an Intel Mac. The builds do not.
+                            self.assertIn("          - arch: x86_64\n            runner: macos-15-intel\n", source)
+                            self.assertIn("    needs: intel-blood\n    runs-on: macos-15-intel\n", source)
+                            self.assertEqual(source.count("macos-15-intel"), 2)
                         else:
                             self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
                             self.assertIn("            macos-arch: x86_64\n", source)
