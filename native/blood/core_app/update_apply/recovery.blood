@@ -1,6 +1,6 @@
 namespace core_app.update_apply
 
-priv fn record_install_boot(directory: str) needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+priv fn record_install_boot(directory: str) needs { Sys, std.sys.Process, std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
     let boot = InstallBoot { schema_version: 1, boot_id: current_boot_id()? }
     atomic_json(join(directory, "install-boot.json"), boot.to_json())?
 }
@@ -69,7 +69,7 @@ priv fn classify_recovery(outcome: UpdateOutcome, running_version: str, rebooted
 }
 
 /// Whether the system has restarted since the installation. Without a record, that starts counting now.
-priv fn reboot_completed(directory: str) -> bool needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+priv fn reboot_completed(directory: str) -> bool needs { Sys, std.sys.Process, std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
     let path = join(directory, "install-boot.json")
     let missing = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Err(e) && if e.kind is .NotFound { true } else { fail core_app.Failure.new(core_app.io_text(e)) }
     if missing {
@@ -84,7 +84,7 @@ priv fn reboot_completed(directory: str) -> bool needs { std.sys.Fs, std.sys.Clo
     previous.boot_id != current_boot_id()?
 }
 
-priv fn current_boot_id() -> str needs { std.sys.Fs } fails { core_app.Failure } {
+priv fn current_boot_id() -> str needs { std.sys.Fs, std.sys.Process, Sys } fails { core_app.Failure } {
     match std.os.target() {
         .Linux => {
             let id = boot_id()?
@@ -93,7 +93,7 @@ priv fn current_boot_id() -> str needs { std.sys.Fs } fails { core_app.Failure }
             if !valid { fail core_app.Failure.new("The operating system boot identifier is invalid.") }
             id
         }
-        .Windows => fail core_app.Failure.new("Windows restart detection is not ported to Blood yet")
+        .Windows => windows_boot_id()?
         _ => fail core_app.Failure.new("Managed reboot recovery is not supported on this platform.")
     }
 }

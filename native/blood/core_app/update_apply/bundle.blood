@@ -73,7 +73,7 @@ priv fn copy_tree(source: str, destination: str, mut budget: CopyBudget, policy:
     while (try directories.pop()) is .Ok(pair) { preserve_permissions(pair.0, pair.1)? }
 }
 
-priv fn create_copied_directory(path: str, policy: CopyPolicy) needs { std.sys.Fs } fails { core_app.Failure } {
+priv fn create_copied_directory(path: str, policy: CopyPolicy) needs { std.sys.Fs, Sys } fails { core_app.Failure } {
     if policy == .UserData { create_private_directory(path)? } else { create_dir(path)? }
 }
 

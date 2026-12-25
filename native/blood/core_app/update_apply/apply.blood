@@ -402,7 +402,7 @@ priv fn restart_and_acknowledge(plan: Plan, directory: str, timeout_ms: u64) nee
         return
     }
     let stopped = try application.stop()
-    OwnedApplication.release(move application)
+    OwnedApplication.discard(move application)
     fail failed_restart(error.message, stopped) { message =>
         try write_outcome(directory, plan, .Failed, message, .Some(plan.version.clone()), .Some(identity.clone()))
     }
@@ -444,11 +444,4 @@ priv fn failed_restart(error: str, stopped: Result<(), core_app.Failure>, record
     let message = "$error; $shutdown; rollback was not attempted while updated processes may still be running"
     let _ = record(message)
     .ProcessesMayBeRunning(message)
-}
-
-/// Whether Windows Installer owns the installation at `target`.
-priv fn windows_managed(target: str) -> bool fails { core_app.Failure } {
-    if std.os.windows() { fail core_app.Failure.new("Windows updates are not ported to Blood yet") }
-    let _ = target
-    false
 }

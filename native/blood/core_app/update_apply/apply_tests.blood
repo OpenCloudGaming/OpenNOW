@@ -193,7 +193,6 @@ test "apply does not roll back an interrupted startup whose process is unknown" 
     }
 }
 
-@target(os: "linux", os: "macos")
 test "apply does not roll back under an interrupted application that still runs" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
@@ -223,7 +222,6 @@ test "apply recovers an interrupted replacement whose target is gone" {
     }
 }
 
-@target(os: "linux", os: "macos")
 test "apply rolls back the whole directory when a started application stays silent" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
@@ -239,7 +237,6 @@ test "apply rolls back the whole directory when a started application stays sile
     }
 }
 
-@target(os: "linux", os: "macos")
 test "apply completes only with an acknowledgement and keeps settings" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
@@ -269,7 +266,6 @@ test "apply completes only with an acknowledgement and keeps settings" {
     }
 }
 
-@target(os: "linux", os: "macos")
 test "apply refuses an acknowledgement that does not come from the updated application" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?

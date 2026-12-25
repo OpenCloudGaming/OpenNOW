@@ -4,11 +4,27 @@ namespace core_app.update_apply
 priv const FIXTURE_SOURCE: str = r#"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#define getpid (int)GetCurrentProcessId
+static void start_child(char **argv) {
+    STARTUPINFOA startup = {sizeof startup};
+    PROCESS_INFORMATION child;
+    SetEnvironmentVariableA("OPENNOW_FIXTURE_CHILD_PID", NULL);
+    CreateProcessA(argv[0], NULL, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child);
+}
+static void wait_ms(int ms) { Sleep(ms); }
+#else
 #include <unistd.h>
+static void start_child(char **argv) {
+    if (!fork()) { unsetenv("OPENNOW_FIXTURE_CHILD_PID"); execv(argv[0], argv); _exit(1); }
+}
+static void wait_ms(int ms) { usleep(ms * 1000); }
+#endif
 int main(int argc, char **argv) {
     char *path = getenv("OPENNOW_FIXTURE_CHILD_PID");
     char *lifetime = getenv("OPENNOW_FIXTURE_LIFETIME_MS");
-    if (path && !fork()) { unsetenv("OPENNOW_FIXTURE_CHILD_PID"); execv(argv[0], argv); _exit(1); }
+    if (path) start_child(argv);
     if (!path) {
         char *report = getenv("OPENNOW_FIXTURE_REPORT");
         if (report) {
@@ -20,7 +36,7 @@ int main(int argc, char **argv) {
             rename(temporary, report);
         }
     }
-    usleep((lifetime ? atoi(lifetime) : 900) * 1000);
+    wait_ms(lifetime ? atoi(lifetime) : 900);
     return 0;
 }
 "#
@@ -29,8 +45,8 @@ int main(int argc, char **argv) {
 priv fn build_fixture(directory: str) -> str needs { std.sys.Fs, std.sys.Process } fails { core_app.Failure, std.sys.IoError } {
     let source = join(directory, "fixture.c")
     std.sys.write_text(source, FIXTURE_SOURCE)?
-    let program = join(directory, "fixture")
-    let command = std.sys.command("cc")
+    let program = join(directory, if std.os.target() is .Windows { "fixture.exe" } else { "fixture" })
+    let command = std.sys.command(if std.os.target() is .Windows { "clang" } else { "cc" })
     command.args = [source, "-o", program.clone()]
     let output = std.sys.Process.run_status(command)?
     if !(output.status is .Code { code: 0 }) { fail core_app.Failure.new("cc: ${output.stderr}") }
@@ -60,7 +76,6 @@ priv fn reported_child(report: str) -> ProcessIdentity needs { std.sys.Fs, std.s
     captured_identity(pid)?
 }
 
-@target(os: "linux", os: "macos")
 test "process ownership covers descendants and stopping ends the whole tree" {
     provide { std.sys.Host, std.sys.ProcSys, Sys } {
         let directory = std.r#test.TempDir.with_prefix("process")?

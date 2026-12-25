@@ -155,7 +155,7 @@ priv fn installer_failure_message(kind: InstallKind, code: i32) -> str {
 }
 
 /// Refuses unless the package manager has exactly this package installed and it owns the application.
-priv fn verify_installed(kind: InstallKind, identity: Identity, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+priv fn verify_installed(kind: InstallKind, identity: Identity, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sys } fails { core_app.Failure } {
     match kind {
         .DebianPackage => {
             let format = "--showformat=$${db:Status-Status}\t$${Version}\t$${Architecture}"
@@ -168,7 +168,7 @@ priv fn verify_installed(kind: InstallKind, identity: Identity, target: str) nee
                 fail core_app.Failure.new("Installed OpenNOW DEB does not own the application")
             }
         }
-        .WindowsMsi => fail core_app.Failure.new(if std.os.windows() { "Windows Installer updates are not ported to Blood yet" } else { "MSI updates require Windows" })
+        .WindowsMsi => verify_msi(identity, target)?
         _ => fail core_app.Failure.new("Not a managed package")
     }
 }

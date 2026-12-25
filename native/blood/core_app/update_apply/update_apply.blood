@@ -37,6 +37,14 @@ pub fn compatible_package_extension() -> str needs { Host } fails { core_app.Fai
     match std.os.target() {
         .Linux => if is_set("APPIMAGE") { "appimage" } else { "deb" }
         .MacOs => "dmg"
-        _ => fail core_app.Failure.new("Windows updates are not ported to Blood yet")
+        _ => {
+            let path = environment_path("OPENNOW_APP_EXECUTABLE")? ?? fail core_app.Failure.new("Missing trusted application executable")
+            windows_package_extension(windows_managed(installation_target(.WindowsMsi, canonical_file(path)?)?)?)?
+        }
     }
+}
+
+priv fn windows_package_extension(msi_registered: bool) -> str fails { core_app.Failure } {
+    if msi_registered { fail core_app.Failure.new(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) }
+    "zip"
 }

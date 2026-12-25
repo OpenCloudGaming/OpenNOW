@@ -97,8 +97,10 @@ priv fn copy_synced_bounded(source: str, destination: str, maximum: u64, policy:
     }
     defer std.sys.Fs.close_quiet(move output)
     errdefer remove_file_quietly(destination)
+    let windows = std.os.target() is .Windows
+    if policy == .UserData && windows { preserve_permissions(source, destination)? }
     let copied = copy_bounded(input, output, maximum)?
-    if policy == .UserData { preserve_permissions(source, destination)? }
+    if policy == .UserData && !windows { preserve_permissions(source, destination)? }
     std.sys.Fs.sync(output, .Stable) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
     copied
 }

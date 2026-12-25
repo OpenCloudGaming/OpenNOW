@@ -32,11 +32,11 @@ fn run_helper(plan: &Path) -> Result<(), String> {
 '''
 
 
-def copy_core():
-    copy = OUT / "root/native/opennow-core"
-    shutil.rmtree(OUT / "root", ignore_errors=True)
+def copy_core(out):
+    copy = out / "root/native/opennow-core"
+    shutil.rmtree(out / "root", ignore_errors=True)
     shutil.copytree(ROOT / "native/opennow-core", copy, ignore=shutil.ignore_patterns("target"))
-    (OUT / "root/opennow-qt").symlink_to(ROOT / "opennow-qt")
+    (out / "root/opennow-qt").symlink_to(ROOT / "opennow-qt")
     with open(copy / "src/update_apply/integration_tests.rs", "a") as tests:
         tests.write(RUN_HELPER)
     return copy / "Cargo.toml"
@@ -217,7 +217,7 @@ def main():
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
     OUT.mkdir(exist_ok=True)
-    driver.MANIFEST = copy_core()
+    driver.MANIFEST = copy_core(OUT)
     os.environ["OPENNOW_UPDATE_TEST_TARGET_DIR"] = str(OUT / "helper-target")
     run = driver.run
 

@@ -55,7 +55,6 @@ test "bundle profile copies keep restrictive permissions and ownership" {
     }
 }
 
-@target(os: "linux", os: "macos")
 test "bundle copies share one entry and byte budget" {
     provide { std.sys.Host, std.os.Libc, Sys } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
@@ -76,7 +75,7 @@ test "bundle copies share one entry and byte budget" {
 
 @target(os: "linux", os: "macos")
 test "bundle transaction directory is private at creation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Sys } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
         defer std.r#test.TempDir.close_quiet(move directory)
         let transaction = join(directory.path(), "transaction")

@@ -3,14 +3,14 @@ namespace core_app.update_apply
 priv const MAX_ACL_BYTES: u64 = 65_536
 
 /// Creates a directory only its owner can enter.
-priv fn create_private_directory(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
-    if std.os.target() is .Windows { fail core_app.Failure.new("Private update directories are not ported to Windows yet") }
+priv fn create_private_directory(path: str) needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if std.os.target() is .Windows { return create_private_windows(path)? }
     std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
 }
 
 /// Gives `destination` the owner, permissions and access list of `source`.
 priv fn preserve_permissions(source: str, destination: str) needs { std.os.Libc, Sys } fails { core_app.Failure } {
-    if std.os.target() is .Windows { fail core_app.Failure.new("Preserving user-data permissions is not ported to Windows yet") }
+    if std.os.target() is .Windows { return preserve_windows(source, destination)? }
     let stat = std.os.lstat(source) catch { e => fail core_app.Failure.new(errno_text(e)) }
     let mode = std.sys.stat_mode(stat).to_u32()
     if mode & TYPE_MASK == TYPE_LINK { fail core_app.Failure.new("Cannot preserve permissions through a user-data symlink") }

@@ -15,6 +15,10 @@ Package {
             "AssignProcessToJobObject"
             "CFRelease"
             "CloseHandle"
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW"
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+            "CreateDirectoryW"
+            "CreateFileW"
             "CreateJobObjectW"
             "CredDeleteW"
             "CredFree"
@@ -22,12 +26,19 @@ Package {
             "CredWriteW"
             "GetExitCodeProcess"
             "GetLastError"
+            "GetNamedSecurityInfoW"
             "GetProcessTimes"
+            "GetVolumeInformationByHandleW"
             "IsProcessInJob"
+            "LocalFree"
+            "MsiEnumRelatedProductsW"
+            "MsiGetProductInfoW"
+            "NtQueryInformationProcess"
             "OpenProcess"
             "QueryFullProcessImageNameW"
             "QueryInformationJobObject"
             "SecKeychain*"
+            "SetNamedSecurityInfoW"
             "TerminateJobObject"
             "__error"
             "chmod"
@@ -49,6 +60,6 @@ Package {
             "umask"
         ]
         macos: Link { frameworks: ["CoreFoundation", "Security"] }
-        windows: Link { libs: ["advapi32"] }
+        windows: Link { libs: ["advapi32", "msi", "ntdll"] }
     }
 }

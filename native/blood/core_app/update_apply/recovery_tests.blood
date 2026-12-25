@@ -39,8 +39,8 @@ test "recovery never claims success before a proven reboot" {
 }
 
 test "recovery counts a reboot only from a recorded boot" {
-    if !std.os.linux() { return }
-    provide { std.sys.Host, base.crypto.Native } {
+    if !std.os.linux() && !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("recovery")?
         defer std.r#test.TempDir.close_quiet(move directory)
         assert !reboot_completed(directory.path())?

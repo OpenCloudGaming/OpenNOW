@@ -140,6 +140,15 @@ fn OwnedApplication.stop(mut application: OwnedApplication) needs { std.sys.Fs, 
     }
 }
 
+/// Gives up an application that was stopped. On Windows this also ends what the application started in the
+/// moment before `assign_job`, which only the job `std` creates every child in has.
+fn OwnedApplication.discard(move application: OwnedApplication) needs { std.sys.Process, Sys } {
+    if !(std.os.target() is .Windows) { return OwnedApplication.release(move application) }
+    let OwnedApplication { child, identity: _, job } = move application
+    if job != 0 { close_job(job) }
+    std.sys.IoChild.abort(move child)
+}
+
 /// Gives the application up without stopping it.
 fn OwnedApplication.release(move application: OwnedApplication) needs { std.sys.Process, Sys } {
     let OwnedApplication { child, identity: _, job } = move application

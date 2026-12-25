@@ -48,6 +48,35 @@ pub shareable extern service Sys {
     fn end_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
     @target(os = "windows")
     fn query_job(job: u64, class: u32, mut info: WindowsJobAccounting, size: u32, returned: u64) -> i32 = "QueryInformationJobObject";
+    @target(os = "windows")
+    fn open_file(@ptr name: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    @target(os = "windows")
+    fn volume_flags(file: u64, name: u64, name_size: u32, serial: u64, component: u64, mut flags: u32, system: u64, system_size: u32) -> i32 = "GetVolumeInformationByHandleW";
+    @target(os = "windows")
+    fn create_directory(@ptr name: [u16], attributes: WindowsSecurityAttributes) -> i32 = "CreateDirectoryW";
+    @target(os = "windows")
+    fn read_descriptor(@ptr text: [u16], revision: u32, mut descriptor: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    @target(os = "windows")
+    fn security_of(@ptr name: [u16], kind: i32, info: u32, mut owner: u64, mut group: u64, mut access: u64, audit: u64, mut descriptor: u64) -> u32 = "GetNamedSecurityInfoW";
+    @target(os = "windows")
+    fn set_security(@ptr name: [u16], kind: i32, info: u32, owner: u64, group: u64, access: u64, audit: u64) -> u32 = "SetNamedSecurityInfoW";
+    @target(os = "windows")
+    fn free_local(memory: u64) -> u64 = "LocalFree";
+    @target(os = "windows")
+    fn query_process(process: u64, class: i32, @ptr mut info: [u64], size: u32, mut returned: u32) -> i32 = "NtQueryInformationProcess";
+    @target(os = "windows")
+    fn related_product(@ptr family: [u16], reserved: u32, index: u32, @ptr mut product: [u16]) -> u32 = "MsiEnumRelatedProductsW";
+    @target(os = "windows")
+    fn product_property(@ptr product: [u16], @ptr property: [u16], @ptr mut value: [u16], mut length: u32) -> u32 = "MsiGetProductInfoW";
+}
+
+/// `SECURITY_ATTRIBUTES`.
+@repr(C)
+@derive(Copy)
+priv struct WindowsSecurityAttributes {
+    size: u32
+    descriptor: u64
+    inherit: i32
 }
 
 /// `struct proc_bsdinfo`.
