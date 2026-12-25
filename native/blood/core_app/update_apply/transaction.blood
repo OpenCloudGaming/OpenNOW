@@ -431,10 +431,3 @@ priv fn hex64(value: u64) -> str {
     }
     out
 }
-
-/// `path.with_extension(extension)`.
-priv fn with_extension(path: str, extension_text: str) -> str {
-    let old = extension(path)
-    let stem: view str = if old.is_empty() { path[..] } else { path[..path.len() - old.len() - 1] }
-    "$stem.$extension_text"
-}

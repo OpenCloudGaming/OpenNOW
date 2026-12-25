@@ -67,6 +67,15 @@ priv fn extension(path: str) -> str {
     ""
 }
 
+/// `Path::with_extension`, for a path without a trailing separator.
+fn with_extension(path: str, new: str) -> str {
+    if file_name(path) is .None { return path.clone() }
+    let old = extension(path)
+    let dotted = !old.is_empty() || (path.ends_with(".") && (file_name(path) ?? "").len() > 1)
+    let stem: view str = if dotted { path[..path.len() - old.len() - 1] } else { path[..] }
+    "$stem.$new"
+}
+
 fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
 
 fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }

@@ -8,7 +8,7 @@ pub fn main() -> u8 fails { std.sys.IoError, core_app.Failure, std.Malformed } {
         let directory = core_app.files.parent(plan) ?? fail core_app.Failure.new("no directory")
         std.sys.write_text(core_app.files.join(directory, "candidate-started"), "${std.sys.Process.pid()}")?
         if core_app.files.exists(core_app.files.join(directory, "reject-startup")) { return 9 }
-        let patch = std.sys.EnvPatch.new().set("OPENNOW_APP_PID", "${std.sys.Process.pid()}")?.set("APPIMAGE", own)?
+        let patch = std.sys.EnvPatch.new().set("OPENNOW_APP_PID", "${std.sys.Process.pid()}")?.set("OPENNOW_APP_EXECUTABLE", own)?.set("APPIMAGE", own)?
         let acknowledged = provide { std.sys.Env.Overlay(move patch), std.os.Libc, std.sys.ProcSys, base.crypto.Native, core_app.update_apply.Sys } {
             core_app.update_apply.acknowledge_startup_from_env("1.2.3")?
         }

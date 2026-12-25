@@ -1,0 +1,11 @@
+namespace core_app
+
+/// The command line after the program's name. Paths here are text, so an argument that is not Unicode is refused.
+fn arguments() -> Vec<str> needs { std.sys.Env } fails { core_app.Failure } {
+    let out: Vec<str> = []
+    while std.os.arg_bytes(out.len()) is .Some(raw) {
+        let text = std.text.from_utf8_slice(raw) catch { std.Malformed => fail core_app.Failure.new("Arguments must be valid Unicode") }
+        out.push(text)
+    }
+    out
+}

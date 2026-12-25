@@ -1,0 +1,83 @@
+name: Blood updates
+
+# Updates, the update service and the release programs, compared with Rust on the systems they run on.
+
+on:
+  push:
+    branches: [capy/blood-backend]
+    paths:
+      - "native/blood/core_app/update_apply/**"
+      - "native/blood/core_app/updater*"
+      - "native/blood/core_app/bin/**"
+      - "native/blood/core_app/parity/update/**"
+      - ".github/workflows/blood-update.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: blood-update-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_CPU: generic
+  PYTHONUTF8: "1"
+
+jobs:
+  compare:
+    name: updates (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+
+      # Git Bash puts its own `link` before Microsoft's linker.
+      - name: Name the linker for Rust
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV"
+
+      # The LibreSSL of macOS cannot sign with Ed25519.
+      - name: Put OpenSSL 3 first
+        if: runner.os == 'macOS'
+        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch dependencies
+        run: |
+          (cd native/blood && blood pkg fetch)
+          cargo fetch --locked --manifest-path native/opennow-core/Cargo.toml
+          cargo fetch --locked --manifest-path native/opennow-streamer/Cargo.toml
+          echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+
+      - name: Carry out signed updates with Rust and Blood mixed
+        working-directory: native/blood/core_app/parity/update
+        run: |
+          "$PYTHON" helper.py
+
+      - name: Compare the update services
+        if: ${{ !cancelled() }}
+        working-directory: native/blood/core_app/parity/update
+        run: |
+          "$PYTHON" updater.py 200
+
+      - name: Compare the release programs
+        if: ${{ !cancelled() }}
+        working-directory: native/blood/core_app/parity/update
+        run: |
+          "$PYTHON" programs.py 200

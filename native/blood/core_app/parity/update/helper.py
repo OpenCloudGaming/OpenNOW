@@ -4,6 +4,8 @@
 The tests are the four of native/opennow-core/src/update_apply/integration_tests.rs, driven by
 opennow-qt/tests/run_update_helper_integration.py. They are built from a copy of the crate in which the two that call
 `run_helper` start the helper program instead, so every test goes through the helper under test.
+
+On Linux the cores that prepare an update are mixed as well, and both must refuse the same spoiled updates.
 """
 
 import base64
@@ -23,6 +25,7 @@ from workspace import copy_workspace
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
 OUT = pathlib.Path(tempfile.gettempdir()) / "opennow-update-helper-parity"
+SUFFIX = ".exe" if os.name == "nt" else ""
 DRIVER = ROOT / "opennow-qt/tests/run_update_helper_integration.py"
 RUN_HELPER = '''
 fn run_helper(plan: &Path) -> Result<(), String> {
@@ -36,7 +39,7 @@ def copy_core(out):
     copy = out / "root/native/opennow-core"
     shutil.rmtree(out / "root", ignore_errors=True)
     shutil.copytree(ROOT / "native/opennow-core", copy, ignore=shutil.ignore_patterns("target"))
-    (out / "root/opennow-qt").symlink_to(ROOT / "opennow-qt")
+    shutil.copytree(ROOT / "opennow-qt", out / "root/opennow-qt")
     with open(copy / "src/update_apply/integration_tests.rs", "a") as tests:
         tests.write(RUN_HELPER)
     return copy / "Cargo.toml"
@@ -49,7 +52,7 @@ def build_blood(key):
     subprocess.run(stamp, check=True)
     built = []
     for program in ("update_helper", "update_candidate", "update_core"):
-        built.append(str(OUT / program))
+        built.append(str(OUT / f"{program}{SUFFIX}"))
         subprocess.run(["blood", "build", f"core_app.{program}.main", "-o", built[-1]], cwd=copy, check=True)
     return built
 
@@ -235,6 +238,8 @@ def main():
             print(f"== {name}", flush=True)
             run(command, {**environment, "OPENNOW_TEST_UPDATE_HELPER": used_helper, "OPENNOW_TEST_UPDATE_CANDIDATE": application})
 
+        if not sys.platform.startswith("linux"):
+            return
         cores = (build_rust_core(driver.MANIFEST, environment), core)
         updated = check_updates(cores, (rust[0], helper), environment)
         refused = check_refusals(cores, helper, environment)

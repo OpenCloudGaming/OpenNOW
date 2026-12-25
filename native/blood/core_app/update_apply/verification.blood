@@ -32,13 +32,18 @@ priv fn pinned_key(encoded: str) -> VerifyingKey fails { core_app.Failure } {
     decode_verifying_key(trimmed)?
 }
 
+/// `VerifyingKey::from_bytes` for 32 bytes, which refuses what is not a curve point.
+fn VerifyingKey.from_bytes(bytes: [u8]) -> Option<VerifyingKey> {
+    if bytes.len() == 32 && is_curve_point(bytes) { .Some(VerifyingKey { bytes: bytes.to_vec() }) } else { .None }
+}
+
 pub fn decode_verifying_key(encoded: str) -> VerifyingKey fails { core_app.Failure } {
     let .Some(bytes) = decode_base64(encoded) else {
         fail core_app.Failure.new("Pinned update signing key is not valid base64")
     }
     if bytes.len() != 32 { fail core_app.Failure.new("Pinned update signing key has the wrong length") }
-    if !is_curve_point(bytes) { fail core_app.Failure.new("Pinned update signing key is invalid") }
-    VerifyingKey { bytes: move bytes }
+    let .Some(key) = VerifyingKey.from_bytes(bytes) else { fail core_app.Failure.new("Pinned update signing key is invalid") }
+    key
 }
 
 /// The prime 2^255 - 19, and the curve constant `d`.
@@ -77,7 +82,7 @@ priv fn times(a: uint.U256, b: uint.U256, field: uint.U256) -> uint.U256 fails {
 }
 
 /// Standard base64 with required padding and no stray bits, as the `base64` crate's `STANDARD` reads it.
-priv fn decode_base64(text: str) -> Option<Vec<u8>> {
+fn decode_base64(text: str) -> Option<Vec<u8>> {
     (try std.enc.base64_decode_vec_with(text, .Standard, .Strict)).ok()
 }
 
@@ -177,7 +182,7 @@ pub fn verify_package(path: str, manifest: UpdateManifest) -> () needs { std.sys
 }
 
 /// The length and SHA-256 of what is left to read, refusing more than `maximum` bytes.
-priv fn hash_file(fd: std.os.Fd, maximum: u64) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+fn hash_file(fd: std.os.Fd, maximum: u64) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
     let hasher = base.crypto.Hasher.new(.Sha256)
     errdefer discard_hasher(move hasher)
     let total: u64 = 0

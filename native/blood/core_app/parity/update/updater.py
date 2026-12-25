@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import pathlib
+import platform
 import random
 import shutil
 import subprocess
@@ -32,6 +33,9 @@ SEED = bytes([7]) * 32
 API = '"https://api.github.com/repos/OpenCloudGaming/OpenNOW/releases"'
 DOWNLOADS = '"https://github.com/OpenCloudGaming/OpenNOW/releases/download/"'
 SUFFIX = ".exe" if os.name == "nt" else ""
+SYSTEM, PACKAGE = {"win32": ("Windows", "zip"), "darwin": ("macOS", "dmg")}.get(sys.platform, ("Linux", "deb"))
+PROCESSOR = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+OTHER_PROCESSOR = {"arm64": "x64", "x64": "arm64"}[PROCESSOR]
 
 
 def redirect_to_site(*paths):
@@ -135,7 +139,7 @@ def scenario(rng, work):
         if body != "absent":
             release["body"] = body
         if rng.random() < 0.85:
-            name = f"OpenNOW-Qt-{tag.lstrip('v').replace('+', '_')}-Linux-{rng.choice(['x64'] * 8 + ['arm64', 'amd64'])}.{rng.choice(['deb'] * 8 + ['DEB', 'AppImage'])}"
+            name = f"OpenNOW-Qt-{tag.lstrip('v').replace('+', '_')}-{SYSTEM}-{rng.choice([PROCESSOR] * 8 + [OTHER_PROCESSOR, 'amd64'])}.{rng.choice([PACKAGE] * 8 + [PACKAGE.upper(), 'AppImage'])}"
             data = rng.randbytes(rng.choice([1, 1000, 131_072, 300_000]))
             manifest = signed(work, name, tag.lstrip("v") if rng.random() < 0.5 else tag, data)
             url = f"{SITE}/download/{tag}/{name}"
@@ -151,7 +155,7 @@ def scenario(rng, work):
             elif fault == "version":
                 manifest = signed(work, name, rng.choice(["1.1.0", "9.9.9"]), data)
             elif fault == "name":
-                manifest = signed(work, "OpenNOW-Qt-other-Linux-x64.deb", tag, data)
+                manifest = signed(work, f"OpenNOW-Qt-other-{SYSTEM}-{PROCESSOR}.{PACKAGE}", tag, data)
             elif fault == "size":
                 size += 1
             elif fault == "hash":
@@ -243,6 +247,11 @@ def requests(rng):
 class Program:
     def __init__(self, path):
         environment = {name: value for name, value in os.environ.items() if name not in ("APPIMAGE", "FLATPAK_ID", "OPENNOW_APP_EXECUTABLE", "OPENNOW_APP_PID")}
+        if os.name == "nt":
+            application = OUT / "installed/OpenNOW.exe"
+            application.parent.mkdir(exist_ok=True)
+            application.write_bytes(b"MZ")
+            environment["OPENNOW_APP_EXECUTABLE"] = str(application)
         self.process = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=environment)
 
     def ask(self, request):
