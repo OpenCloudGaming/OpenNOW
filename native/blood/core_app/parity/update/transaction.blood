@@ -1,0 +1,23 @@
+/// What the parity programs need of the transaction files, which are private to `update_apply`.
+namespace core_app.update_apply
+
+pub fn transaction_text(kind: str, path: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    match kind {
+        "plan" => read_plan(path)?.to_json().to_text()
+        "outcome" => if read_outcome(path)? is .Some(outcome) { outcome.to_json().to_text() } else { "null" }
+        _ => {
+            let bytes = read_metadata(path, MAX_METADATA_BYTES)?
+            let ack = parse_acknowledgement(bytes) catch { e => fail invalid_metadata(e) }
+            ack.to_json().to_text()
+        }
+    }
+}
+
+pub fn hold(directory: str) -> Option<TransactionLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(join(directory, "apply.lock"), .ReadWriteCreate)?
+    acquire_lock(move file)?
+}
+
+pub fn is_held(directory: str) -> bool needs { std.sys.Fs } fails { core_app.Failure } {
+    helper_is_running(PreparedUpdate { plan_path: join(directory, "plan.json"), outcome_path: join(directory, "outcome.json"), version: "" })?
+}

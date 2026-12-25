@@ -3,26 +3,21 @@
 
 import collections
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
 
+from workspace import copy_workspace
+
 HERE = pathlib.Path(__file__).resolve().parent
-WORKSPACE = HERE.parents[2]
 OUT = HERE / "out"
 RUST = HERE / "rust/target/release/opennow-update-parity"
 BLOOD = OUT / "blood-parity"
 
 
 def build_blood():
-    """`blood build` leaves out files named `*_test.blood`, so build a copy in which none are."""
-    copy = OUT / "workspace"
-    shutil.rmtree(copy, ignore_errors=True)
-    shutil.copytree(WORKSPACE, copy, ignore=shutil.ignore_patterns(".blood", "out", "target"))
-    for path in copy.rglob("*_test.blood"):
-        path.rename(path.with_name(path.stem + "_module.blood"))
-    subprocess.run(["blood", "build", "core_app.update_parity.main", "-o", BLOOD], cwd=copy, check=True)
+    copy_workspace(OUT / "workspace")
+    subprocess.run(["blood", "build", "core_app.update_parity.main", "-o", BLOOD], cwd=OUT / "workspace", check=True)
 
 
 DECODER = ("corrupt deflate stream", "incomplete deflate stream", "File is larger than its declared uncompressed size")
@@ -74,15 +69,37 @@ def compare(mode, cases, *more):
     return not different
 
 
+def locks_agree():
+    """Each program holds `apply.lock` in turn while both are asked whether a helper runs."""
+    agree = True
+    for holder in (RUST, BLOOD):
+        with tempfile.TemporaryDirectory() as directory:
+            def answers():
+                return [subprocess.run([asker, "is-held", directory], capture_output=True, text=True, check=True).stdout.strip()
+                        for asker in (RUST, BLOOD)]
+            process = subprocess.Popen([holder, "hold", directory], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            process.stdout.readline()
+            held = answers()
+            process.communicate()
+            freed = answers()
+        print(f"lock held by {holder.name}: Rust says {held[0]}, Blood says {held[1]}; released: {freed[0]}, {freed[1]}")
+        agree = agree and held == ["true"] * 2 and freed == ["false"] * 2
+    return agree
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=HERE / "rust", check=True)
     build_blood()
     subprocess.run([RUST, "generate", OUT], check=True)
     memory = "/dev/shm" if pathlib.Path("/dev/shm").is_dir() else None
+    if not locks_agree():
+        sys.exit("lock: a helper and a core of different languages do not see each other")
     with tempfile.TemporaryDirectory(dir=memory) as work:
-        results = [compare("manifest", OUT / "manifests.bin"), compare("case", OUT / "manifests.bin"), compare("archive", OUT / "archives.bin", work)]
+        results = [compare("manifest", OUT / "manifests.bin"), compare("case", OUT / "manifests.bin"), compare("archive", OUT / "archives.bin", work),
+                   compare("transaction", OUT / "transactions.bin", work)]
     sys.exit(0 if all(results) else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

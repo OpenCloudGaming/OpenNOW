@@ -1,0 +1,29 @@
+/// Stands in for the core in helper.py: prepares an update of a running application and starts the helper.
+namespace core_app.update_core
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, core_app.update_apply.Sys } { run()? }
+}
+
+fn run() -> u8 needs { core_app.update_apply.Host, std.sys.Stdio } fails { std.sys.IoError } {
+    match try prepare(std.os.args()) {
+        .Ok(line) => std.sys.Stdio.write_out("$line\n")?
+        .Err(e) => std.sys.Stdio.write_out("refused: $e\n")?
+    }
+    0
+}
+
+/// PACKAGE VERSION APPLICATION PID DATA_DIR
+fn prepare(arguments: Vec<str>) -> str needs { core_app.update_apply.Host } fails { core_app.Failure } {
+    let prepared = core_app.update_apply.prepare_update(core_app.update_apply.PrepareRequest {
+        package: arguments[0].clone()
+        expected_version: arguments[1].clone()
+        application_executable: arguments[2].clone()
+        application_pid: core_app.text.parse_u32(arguments[3]) ?? 0
+        core_pid: std.sys.Process.pid()
+        kind: core_app.update_apply.detect_install_kind(arguments[2], arguments[0])?
+        data_dir: arguments[4].clone()
+    })?
+    let _ = core_app.update_apply.launch_prepared_update(prepared)?
+    "started: ${prepared.outcome_path}"
+}

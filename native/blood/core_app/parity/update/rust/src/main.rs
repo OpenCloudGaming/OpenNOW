@@ -3,6 +3,7 @@
 
 mod archives;
 mod generate;
+mod transactions;
 
 mod update_apply;
 
@@ -92,6 +93,20 @@ fn main() {
                 println!("{index} {}", line.replace('\n', "\\n"));
             }
         }
+        "transaction" => {
+            let bytes = std::fs::read(&arguments[1]).unwrap();
+            let path = std::path::Path::new(&arguments[2]).join("rust.json");
+            for (index, pair) in records(&bytes).chunks(2).enumerate() {
+                std::fs::write(&path, pair[1]).unwrap();
+                let line = match update_apply::metadata(std::str::from_utf8(pair[0]).unwrap(), &path) {
+                    Ok(text) => format!("ok: {text}"),
+                    Err(error) => format!("refused: {error}"),
+                };
+                println!("{index} {}", line.replace('\n', "\\n"));
+            }
+        }
+        "hold" => update_apply::hold(std::path::Path::new(&arguments[1])),
+        "is-held" => println!("{}", update_apply::is_held(std::path::Path::new(&arguments[1])).unwrap()),
         "case" => {
             for block in 0..0x1100u32 {
                 let mut out = block.to_string();

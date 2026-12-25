@@ -34,6 +34,7 @@ pub fn all(directory: &Path) {
     std::fs::create_dir_all(directory).unwrap();
     std::fs::write(directory.join("manifests.bin"), manifests()).unwrap();
     std::fs::write(directory.join("archives.bin"), crate::archives::archives()).unwrap();
+    std::fs::write(directory.join("transactions.bin"), crate::transactions::transactions()).unwrap();
 }
 
 fn signed(random: &mut Random, key: &SigningKey) -> UpdateManifest {
@@ -152,7 +153,7 @@ const VALUES: [&str; 26] = [
 
 fn text_of(random: &mut Random, manifest: &UpdateManifest) -> Vec<u8> {
     let string = |text: &str| serde_json::to_string(text).unwrap();
-    let mut fields = vec![
+    let fields = vec![
         ("schemaVersion".to_owned(), manifest.schema_version.to_string()),
         ("version".to_owned(), string(&manifest.version)),
         ("asset".to_owned(), string(&manifest.asset)),
@@ -160,26 +161,33 @@ fn text_of(random: &mut Random, manifest: &UpdateManifest) -> Vec<u8> {
         ("sha256".to_owned(), string(&manifest.sha256)),
         ("signature".to_owned(), string(&manifest.signature)),
     ];
+    let text = scramble(random, fields);
+    damage(random, text)
+}
+
+/// Writes a struct as an object or an array, often with one field wrong.
+pub fn scramble(random: &mut Random, mut fields: Vec<(String, String)>) -> String {
+    let count = fields.len();
     let array = random.below(12) == 0;
     match random.below(14) {
         0 => {
-            fields.remove(random.below(6));
+            fields.remove(random.below(count));
         }
         1 => {
-            let copy = fields[random.below(6)].clone();
-            fields.insert(random.below(7), copy);
+            let copy = fields[random.below(count)].clone();
+            fields.insert(random.below(count + 1), copy);
         }
         2 => {
-            let at = random.below(6);
+            let at = random.below(count);
             let value = random.pick(&VALUES).to_owned();
-            fields.insert(random.below(7), (fields[at].0.clone(), value));
+            fields.insert(random.below(count + 1), (fields[at].0.clone(), value));
         }
-        3 | 4 => fields[random.below(6)].1 = random.pick(&VALUES).to_owned(),
+        3 | 4 => fields[random.below(count)].1 = random.pick(&VALUES).to_owned(),
         5 => {
             let name = random.pick(&["extra", "schema_version", "Version", "", "a\nb", "\u{e9}"]);
-            fields.insert(random.below(7), (name.to_owned(), random.pick(&VALUES).to_owned()));
+            fields.insert(random.below(count + 1), (name.to_owned(), random.pick(&VALUES).to_owned()));
         }
-        6 => fields.swap(random.below(6), random.below(6)),
+        6 => fields.swap(random.below(count), random.below(count)),
         _ => {}
     }
     fields.sort_by_key(|_| 0);
@@ -198,6 +206,10 @@ fn text_of(random: &mut Random, manifest: &UpdateManifest) -> Vec<u8> {
     }
     out.push_str(space);
     out.push(if array { ']' } else { '}' });
+    out
+}
+
+pub fn damage(random: &mut Random, mut out: String) -> Vec<u8> {
     out.push_str(random.pick(&["", "", "", "", "\n", " ", "x", "{}", ","]));
     let mut bytes = out.into_bytes();
     if random.below(6) == 0 {

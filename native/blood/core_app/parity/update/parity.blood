@@ -8,14 +8,34 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, base.crypto.Native } fails { std.sys.IoError } {
     let arguments = std.os.args()
     if arguments.len() < 2 { return 2 }
+    if arguments[0] == "hold" || arguments[0] == "is-held" { return lock(arguments[0], arguments[1])? }
     let bytes = std.sys.Fs.read(arguments[1])?
     match arguments[0] {
         "manifest" => std.sys.Stdio.write_out(manifests(bytes))?
         "case" => std.sys.Stdio.write_out(cases())?
         "archive" => std.sys.Stdio.write_out(archives(bytes, arguments[2])?)?
+        "transaction" => std.sys.Stdio.write_out(transactions(bytes, arguments[2])?)?
         _ => return 2
     }
     0
+}
+
+priv fn transactions(bytes: [u8], work: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let path = "$work/blood.json"
+    let at: u64 = 0
+    let index: u64 = 0
+    while at < bytes.len() {
+        let kind = std.text.from_utf8_lossy(next_record(bytes, mut at))
+        std.sys.Fs.write_atomic(path, next_record(bytes, mut at))?
+        let result = match try core_app.update_apply.transaction_text(kind, path) {
+            .Ok(text) => "ok: $text"
+            .Err(e) => "refused: $e"
+        }
+        out.push_str("$index ${result.replace("\n", "\\n")}\n")
+        index += 1
+    }
+    out
 }
 
 priv fn manifests(bytes: [u8]) -> std.bytes.Bytes needs { base.crypto.Native } {
@@ -105,4 +125,18 @@ priv fn tree(root: str, prefix: str, mut out: str) needs { std.sys.Fs } fails { 
             _ => out.push(" $shown $mode ${stat.len} ${std.hash.crc32(std.sys.Fs.read(path)?)}")
         }
     }
+}
+
+/// Holds the transaction in a directory until standard input ends, or says whether someone does.
+priv fn lock(mode: str, directory: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == "is-held" {
+        std.sys.Stdio.write_out("${core_app.update_apply.is_held(directory) catch { _ => return 1 }}\n")?
+        return 0
+    }
+    let .Some(held) = core_app.update_apply.hold(directory)? else { return 1 }
+    defer core_app.update_apply.TransactionLock.release(move held)
+    std.sys.Stdio.write_out("held\n")?
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? != 0 { input.clear() }
+    0
 }
