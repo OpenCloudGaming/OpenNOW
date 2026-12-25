@@ -224,7 +224,7 @@ test "a failed decoder ends the session, and a lost one asks for a keyframe" {
 test "colour is never reduced to fit a decoder" {
     provide { std.Unsafe } { provide { MediaHost } {
         let device: Option<platform_linux.SharedVulkanDevice> = .None
-        defer { if move device is .Some(d) { d.release() } }
+        defer { if move device is .Some(d) { foreign(move d) } }
         for (color_quality, preference, expected) in [
             (MediaColorQuality.EightBit444, platform_linux.DecoderPreference.VulkanOnly, "4:4:4")
             (.TenBit444, .VulkanOnly, "4:4:4"), (.TenBit420, .CudaOnly, "10-bit"), (.EightBit420, .VulkanOnly, "attached shared device")

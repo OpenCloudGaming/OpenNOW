@@ -65,15 +65,18 @@ test "behind another window only the release of a sent button counts" {
 }
 
 test "the structures have the sizes Windows expects" {
+    assert std.mem.size_of<MouseInput>() == 40
     assert std.mem.size_of<WindowClass>() == 72
     assert std.mem.size_of<RawInputDevice>() == 16
     assert std.mem.size_of<RawInput>() == 48
     assert std.mem.size_of<WindowMessage>() == 48
 }
 
+/// `INPUT` for a mouse. Its union starts at a multiple of eight.
 @repr(C) @derive(Copy)
 priv struct MouseInput {
     kind: u32 = 0
+    padding: u32 = 0
     x: i32
     y: i32
     data: u32 = 0
@@ -99,7 +102,6 @@ test "Windows delivers a moved mouse to the reader, which stops when asked" {
         controller.set_capture(true, true)
         std.sys.Clock.sleep(std.time.millis(100))
         controller.set_foreground_owner(RawInputCalls.foreground_window())
-        assert std.mem.size_of<MouseInput>() == 40
         assert SendInputCall.send(1, MouseInput { x: 9, y: 4, flags: 1 }, 40) == 1
         let moved: Option<CapturedInput> = .None
         for _ in 0..200 {
