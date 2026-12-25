@@ -32,7 +32,7 @@ priv fn push_unicode_escape(mut out: str, c: u32) {
     let shift: u32 = 20
     while shift > 0 && c >> shift == 0 { shift -= 4 }
     while true {
-        out.push_byte(digits.byte(((c >> shift) & 15).to_u64()))
+        out.push_byte(digits.byte(((c >> shift) & 15).to_u64()) & 127)
         if shift == 0 { break }
         shift -= 4
     }

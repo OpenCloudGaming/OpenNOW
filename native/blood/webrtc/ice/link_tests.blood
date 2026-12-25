@@ -1,0 +1,548 @@
+/// Two agents that talk to each other, as in Rust's tests.
+namespace webrtc.ice
+
+priv struct Mapping { inside: std.sys.SocketAddr, remote: std.sys.SocketAddr, port: u16 }
+
+priv struct Nat {
+    external: std.sys.IpAddr
+    symmetric: bool
+    mappings: Vec<Mapping>
+    rng: webrtc.Rng
+}
+
+priv fn Nat.outside_port(mut n: Nat, inside: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> u16 {
+    for m in n.mappings { if m.inside == inside && m.remote == remote { return m.port } }
+    let port = if n.symmetric { n.rng.next_u16() } else { inside.port() }
+    n.mappings.push(Mapping { inside, remote, port })
+    port
+}
+
+/// Lets in only what answers something sent before.
+priv fn Nat.inside(n: Nat, from_addr: std.sys.SocketAddr, to: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    if n.external != to.ip() { return .None }
+    for m in n.mappings { if m.remote == from_addr && m.port == to.port() { return .Some(m.inside) } }
+    .None
+}
+
+priv struct Peer {
+    agent: IceAgent
+    start: u64
+    time: u64
+    events: Vec<(u64, IceAgentEvent)>
+    turns: u64 = 0
+    drop_sent: bool = false
+    /// None or one.
+    nat: Vec<Nat>
+}
+
+priv fn peer_from(name: str, start: u64) -> Peer {
+    let seed = name.byte(0).to_u64()
+    let creds = webrtc.IceCreds { ufrag: "ufrag${name}", pass: "password${name}" }
+    Peer { agent: IceAgent.new(creds, webrtc.Rng.new(seed)), start, time: start, events: [], nat: [] }
+}
+
+/// The left one controls.
+priv fn peers() -> (Peer, Peer) {
+    let l = peer_from("L", 1_000 * webrtc.NS_PER_SEC)
+    let r = peer_from("R", 1_000 * webrtc.NS_PER_SEC)
+    l.agent.set_controlling(true)
+    (move l, move r)
+}
+
+priv fn addr(s: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.unspecified(0) }
+priv fn host(s: str) -> webrtc.Candidate { candidate(.Host, addr(s), addr(s), addr(s), .Udp) }
+
+priv fn Peer.behind(mut p: Peer, ip: str, symmetric: bool) {
+    p.nat = [Nat { external: std.sys.IpAddr.parse(ip) ?? addr("").ip(), symmetric, mappings: [], rng: webrtc.Rng.new(99) }]
+}
+
+priv fn Peer.add_local(mut p: Peer, c: webrtc.Candidate) -> webrtc.Candidate {
+    let added = p.agent.add_local_candidate(c.clone())
+    assert added.is_some()
+    p.agent.local_candidate(added ?? 0).to_owned()
+}
+
+priv fn Peer.add_host(mut p: Peer, s: str) -> webrtc.Candidate { p.add_local(host(s)) }
+priv fn Peer.add_relay(mut p: Peer, s: str, local: str) -> webrtc.Candidate { p.add_local(candidate(.Relayed, addr(s), addr(s), addr(local), .Udp)) }
+
+/// Goes through SDP text, as signalling does.
+priv fn Peer.add_remote(mut p: Peer, c: webrtc.Candidate) fails { webrtc.IceError } {
+    p.agent.add_remote_candidate(webrtc.Candidate.from_sdp_string(c.to_sdp_string())?)
+}
+
+/// What a STUN server would tell. The candidate is not added to the agent.
+priv fn Peer.server_reflexive(mut p: Peer, server: str, base: str) -> webrtc.Candidate {
+    let seen = addr(base)
+    for n in mut p.nat { seen = std.sys.SocketAddr.from_ip(n.external, n.outside_port(addr(base), addr(server))) }
+    candidate(.ServerReflexive, seen, addr(base), addr(base), .Udp)
+}
+
+priv fn Peer.connected(p: Peer) -> bool { p.agent.state().is_connected() }
+priv fn Peer.disconnected(p: Peer) -> bool { p.agent.state().is_disconnected() }
+
+priv fn Peer.saw_state(p: Peer, s: webrtc.IceConnectionState) -> bool {
+    for (_, e) in p.events { if e == .IceConnectionStateChange(s) { return true } }
+    false
+}
+
+priv fn Peer.assert_timed_out(p: Peer) {
+    let (at, e) = p.events[p.events.len() - 1]
+    assert e == .IceConnectionStateChange(.Disconnected)
+    assert at > p.agent.ice_timeout()
+}
+
+/// The addresses of every nomination so far.
+priv fn Peer.nominations(p: Peer) -> Vec<(std.sys.SocketAddr, std.sys.SocketAddr)> {
+    let out: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)> = []
+    for (_, e) in p.events { if e is .NominatedSend { source, destination, .. } { out.push((source, destination)) } }
+    out
+}
+
+priv fn Peer.discovered(p: Peer, s: str) -> bool {
+    for (_, e) in p.events { if e is .DiscoveredRecv { source, .. } { if source == addr(s) { return true } } }
+    false
+}
+
+priv fn Peer.owns_relay(p: Peer, a: std.sys.SocketAddr) -> bool {
+    for c in p.agent.local_candidates { if !c.discarded && c.addr == a && c.kind is .Relayed { return true } }
+    false
+}
+
+/// Where a datagram comes out, or `.None` when it is lost. Port 9999 answers nobody.
+priv fn route(mut f: Peer, t: Peer, source: std.sys.SocketAddr, destination: std.sys.SocketAddr) -> Option<(std.sys.SocketAddr, std.sys.SocketAddr)> {
+    if source.port() == 9999 || destination.port() == 9999 { return .None }
+    let from_relay = f.owns_relay(source)
+    let seen = source
+    if !from_relay {
+        for n in mut f.nat { seen = std.sys.SocketAddr.from_ip(n.external, n.outside_port(source, destination)) }
+    }
+    if t.owns_relay(destination) { return .Some((seen, destination)) }
+    if t.nat.is_empty() { return .Some((seen, destination)) }
+    let .Some(inside) = t.nat[0].inside(seen, destination) else { return .None }
+    .Some((seen, inside))
+}
+
+/// Records the events of `t` and passes its credentials to `f`.
+priv fn drain(mut f: Peer, mut t: Peer, time: u64) {
+    while t.agent.poll_event() is .Some(e) {
+        if e is .IceRestart(creds) { f.agent.set_remote_credentials(creds.clone()) }
+        t.events.push((time - t.start, move e))
+    }
+}
+
+priv fn advance(mut p: Peer) { p.time = p.agent.poll_timeout() ?? p.time }
+
+priv fn step(mut f: Peer, mut t: Peer) needs { webrtc.Native } fails { StunError } {
+    t.turns += 1
+    if t.turns > 100 { fail .Parse("Test looped more than 100 times") }
+    let delivered = false
+    if f.agent.poll_transmit() is .Some(sent) {
+        let message = StunMessage.parse(sent.contents)?
+        if route(mut f, t, sent.source, sent.destination) is .Some((source, destination)) {
+            if !f.drop_sent {
+                t.agent.handle_packet(t.time, StunPacket { proto: sent.proto, source, destination, message: move message })
+                delivered = true
+            }
+        }
+    }
+    if !delivered { t.agent.handle_timeout(t.time) }
+    let time = t.time
+    advance(mut f)
+    advance(mut t)
+    drain(mut f, mut t, time)
+}
+
+priv fn progress(mut a: Peer, mut b: Peer) needs { webrtc.Native } fails { StunError } {
+    if a.turns % 2 == b.turns % 2 { step(mut b, mut a)? } else { step(mut a, mut b)? }
+}
+
+priv fn connect(mut a: Peer, mut b: Peer) needs { webrtc.Native } fails { StunError } {
+    while !(a.connected() && b.connected()) { progress(mut a, mut b)? }
+}
+
+priv fn disconnect(mut a: Peer, mut b: Peer) needs { webrtc.Native } fails { StunError } {
+    while !(a.disconnected() && b.disconnected()) { progress(mut a, mut b)? }
+}
+
+priv fn stats(sent: u64, success: u64, received: u64, discovered: u64, nominations: u64) -> IceAgentStats {
+    IceAgentStats { bind_request_sent: sent, bind_success_recv: success, bind_request_recv: received, discovered_recv_count: discovered, nomination_send_count: nominations }
+}
+
+/// Both ends with a host candidate the other one knows.
+priv fn host_peers() -> (Peer, Peer) fails { webrtc.IceError } {
+    let (l, r) = peers()
+    r.add_remote(l.add_host("1.1.1.1:1000"))?
+    l.add_remote(r.add_host("2.2.2.2:1000"))?
+    (move l, move r)
+}
+
+test "drop host" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        r.add_remote(l.add_host("1.1.1.1:9999"))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        disconnect(mut l, mut r)?
+        assert l.agent.stats() == stats(9, 0, 0, 0, 0)
+        assert r.agent.stats() == stats(9, 0, 0, 0, 0)
+    }
+}
+
+test "host host disconnect" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        l.drop_sent = true
+        while l.connected() || r.connected() { progress(mut l, mut r)? }
+        l.assert_timed_out()
+        r.assert_timed_out()
+        assert l.agent.stats() == stats(11, 2, 11, 1, 1)
+        assert r.agent.stats() == stats(11, 2, 2, 1, 1)
+    }
+}
+
+test "host host" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        assert l.agent.stats() == stats(2, 2, 2, 1, 1)
+        assert r.agent.stats() == stats(3, 2, 2, 1, 1)
+    }
+}
+
+test "role conflict resolves to one controlled side" {
+    provide { webrtc.Native } {
+        for controlling in [true, false] {
+            let (l, r) = host_peers()?
+            l.agent.set_controlling(controlling)
+            r.agent.set_controlling(controlling)
+            connect(mut l, mut r)?
+            assert l.agent.controlling() != r.agent.controlling()
+            assert l.agent.stats().nomination_send_count > 0 || r.agent.stats().nomination_send_count > 0
+        }
+    }
+}
+
+test "happy path very early timestamp" {
+    provide { webrtc.Native } {
+        let l = peer_from("L", 0)
+        let r = peer_from("R", 0)
+        l.agent.set_controlling(true)
+        r.add_remote(l.add_host("1.1.1.1:1000"))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        connect(mut l, mut r)?
+        assert l.connected() && r.connected()
+    }
+}
+
+test "no respond to stun request on invalidated candidate" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        assert l.agent.invalidate_candidate(host("1.1.1.1:1000"))
+        r.agent.handle_timeout(r.agent.poll_timeout() ?? 0)
+        let .Some(sent) = r.agent.poll_transmit() else { fail StunError.Parse("no check") }
+        assert l.agent.poll_transmit().is_none()
+        l.agent.handle_packet(l.time, StunPacket { proto: .Udp, source: addr("2.2.2.2:1000"), destination: addr("1.1.1.1:1000"), message: StunMessage.parse(sent.contents)? })
+        assert l.agent.poll_transmit().is_none()
+    }
+}
+
+test "migrates to new candidates after invalidation without timeout" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        let (l_time, r_time) = (l.time, r.time)
+        r.add_remote(l.add_host("8.8.8.8:1000"))?
+        assert l.agent.invalidate_candidate(host("1.1.1.1:1000"))
+        assert r.agent.invalidate_candidate(host("1.1.1.1:1000"))
+        let forth = (addr("8.8.8.8:1000"), addr("2.2.2.2:1000"))
+        let back = (addr("2.2.2.2:1000"), addr("8.8.8.8:1000"))
+        while !(l.nominations().contains(forth) && r.nominations().contains(back)) { progress(mut l, mut r)? }
+        assert l.time - l_time < l.agent.ice_timeout()
+        assert r.time - r_time < r.agent.ice_timeout()
+    }
+}
+
+test "re adding invalidated candidate" {
+    provide { webrtc.Native } {
+        for local in [true, false] {
+            let (l, r) = host_peers()?
+            connect(mut l, mut r)?
+            let c = host(if local { "1.1.1.1:1000" } else { "2.2.2.2:1000" })
+            assert l.agent.invalidate_candidate(c)
+            disconnect(mut l, mut r)?
+            if local { l.add_local(c) } else { l.add_remote(c)? }
+            l.turns = 0
+            r.turns = 0
+            connect(mut l, mut r)?
+            assert l.connected() && r.connected()
+        }
+    }
+}
+
+test "ice lite no connection" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        l.agent.set_ice_lite(true)
+        r.add_remote(l.add_host("1.1.1.1:9999"))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        disconnect(mut l, mut r)?
+        assert l.time - l.start > 8 * webrtc.NS_PER_SEC
+        assert l.agent.stats() == stats(0, 0, 0, 0, 0)
+        assert r.agent.stats() == stats(9, 0, 0, 0, 0)
+    }
+}
+
+test "ice lite no immediate disconnect" {
+    provide { webrtc.Native } {
+        let (l, _) = peers()
+        l.agent.set_ice_lite(true)
+        l.add_host("1.1.1.1:1000")
+        l.add_remote(host("2.2.2.2:2000"))?
+        l.agent.handle_timeout(l.time)
+        assert !l.disconnected()
+    }
+}
+
+test "prflx host" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        l.behind("4.4.4.4", false)
+        r.add_remote(l.add_host("3.3.3.3:1000"))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        connect(mut l, mut r)?
+        assert l.agent.stats() == stats(2, 2, 1, 1, 1)
+        assert r.agent.stats() == stats(3, 1, 2, 1, 1)
+    }
+}
+
+test "ice lite disconnect reconnect" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        r.agent.set_ice_lite(true)
+        connect(mut l, mut r)?
+        l.drop_sent = true
+        while l.connected() || r.connected() { progress(mut l, mut r)? }
+        l.drop_sent = false
+        l.add_remote(host("2.2.2.2:1000"))?
+        connect(mut l, mut r)?
+        assert l.connected() && r.connected()
+    }
+}
+
+test "trickle host host" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        r.add_remote(l.add_host("3.3.3.3:9999"))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        for _ in 0..10 { progress(mut l, mut r)? }
+        l.add_host("1.1.1.1:1000")
+        connect(mut l, mut r)?
+        assert l.connected() && r.connected()
+    }
+}
+
+test "candidate pair of same kind does not get nominated" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        r.behind("4.4.4.4", false)
+        r.add_remote(l.add_relay("1.1.1.1:1000", "9.9.9.9:2000"))?
+        l.add_remote(r.add_local(r.server_reflexive("8.8.8.8:3478", "3.3.3.3:1000")))?
+        l.add_remote(r.add_host("3.3.3.3:1000"))?
+        connect(mut l, mut r)?
+        r.add_remote(l.add_relay("1.1.1.1:1001", "9.9.9.9:2000"))?
+        while !r.discovered("1.1.1.1:1001") { progress(mut l, mut r)? }
+        for (source, _) in l.nominations() { assert source != addr("1.1.1.1:1001") }
+        for (_, destination) in r.nominations() { assert destination != addr("1.1.1.1:1001") }
+        assert !l.nominations().is_empty() && !r.nominations().is_empty()
+    }
+}
+
+test "no disconnect when replacing pflx with real candidate" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        let c1 = l.add_host("1.1.1.1:1000")
+        let c3 = l.add_relay("2.2.2.2:1000", "9.9.9.9:2000")
+        l.add_remote(r.add_host("1.1.1.1:1001"))?
+        l.add_remote(r.add_relay("2.2.2.2:1001", "9.9.9.9:2000"))?
+        while !r.connected() { progress(mut l, mut r)? }
+        r.add_remote(c1)?
+        r.add_remote(c3)?
+        for _ in 0..50 { progress(mut l, mut r)? }
+        assert !r.saw_state(.Disconnected)
+    }
+}
+
+priv struct Sent { transmit: webrtc.net.Transmit, request: bool, success: bool, use_candidate: bool }
+
+priv fn take_message(mut p: Peer) -> Sent fails { StunError } {
+    let .Some(transmit) = p.agent.poll_transmit() else { fail .Parse("agent should emit a transmit") }
+    let m = StunMessage.parse(transmit.contents)?
+    let (request, success, use_candidate) = (m.is_binding_request(), m.is_successful_binding_response(), m.attrs.use_candidate)
+    Sent { transmit: move transmit, request, success, use_candidate }
+}
+
+priv fn hand_over(mut f: Peer, mut t: Peer, sent: Sent) needs { webrtc.Native } fails { StunError } {
+    let message = StunMessage.parse(sent.transmit.contents)?
+    t.agent.handle_packet(t.time, StunPacket { proto: sent.transmit.proto, source: sent.transmit.source, destination: sent.transmit.destination, message: move message })
+    drain(mut f, mut t, t.time)
+    advance(mut f)
+    advance(mut t)
+}
+
+priv fn without_network(mut f: Peer, mut t: Peer) needs { webrtc.Native } {
+    f.agent.handle_timeout(f.time)
+    drain(mut t, mut f, f.time)
+    advance(mut f)
+    advance(mut t)
+}
+
+test "pair replacement in attempt window stays connected" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        let c1 = l.add_host("1.1.1.1:1000")
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        without_network(mut l, mut r)
+        without_network(mut r, mut l)
+        l.events.clear()
+        r.events.clear()
+
+        without_network(mut l, mut r)
+        let request = take_message(mut l)?
+        hand_over(mut l, mut r, request)?
+        assert request.request && !request.use_candidate
+        let reply = take_message(mut r)?
+        hand_over(mut r, mut l, reply)?
+        assert reply.success
+        assert !l.nominations().is_empty()
+
+        without_network(mut l, mut r)
+        let nominate = take_message(mut l)?
+        hand_over(mut l, mut r, nominate)?
+        assert nominate.request && nominate.use_candidate
+
+        without_network(mut r, mut l)
+        assert r.connected()
+        let nominate_reply = take_message(mut r)?
+        assert nominate_reply.success
+        let reverse = take_message(mut r)?
+        assert reverse.request
+
+        r.add_remote(c1)?
+        without_network(mut r, mut l)
+        assert r.connected()
+        assert !r.saw_state(.Checking)
+
+        hand_over(mut r, mut l, nominate_reply)?
+        hand_over(mut r, mut l, reverse)?
+        let reverse_reply = take_message(mut l)?
+        hand_over(mut l, mut r, reverse_reply)?
+        assert reverse_reply.success
+        for _ in 0..20 {
+            if l.connected() && r.connected() { break }
+            progress(mut l, mut r)?
+        }
+        assert l.connected()
+        assert r.connected()
+        assert !r.saw_state(.Checking)
+    }
+}
+
+test "identical host and server reflexive candidates make one pair" {
+    provide { webrtc.Native } {
+        let (l, r) = peers()
+        r.add_remote(l.add_host("1.1.1.1:1000"))?
+        l.add_remote(r.add_local(r.server_reflexive("8.8.8.8:3478", "2.2.2.2:1000")))?
+        l.add_remote(r.add_host("2.2.2.2:1000"))?
+        connect(mut l, mut r)?
+        assert l.agent.candidate_pairs.len() == 1
+        assert r.agent.candidate_pairs.len() == 1
+    }
+}
+
+test "prefers ipv4 to ipv4 relay candidate over ipv4 to ipv6" {
+    provide { webrtc.Native } {
+        for controlling in [true, false] {
+            let (l, r) = peers()
+            l.agent.set_controlling(controlling)
+            r.agent.set_controlling(!controlling)
+            r.add_remote(l.add_relay("7.7.7.7:5000", "1.1.1.1:5000"))?
+            r.add_remote(l.add_relay("[::7]:5000", "1.1.1.1:5000"))?
+            l.add_remote(r.add_host("5.5.5.5:3000"))?
+            l.add_remote(r.add_host("[::2]:3000"))?
+            connect(mut l, mut r)?
+            assert l.nominations().contains((addr("7.7.7.7:5000"), addr("5.5.5.5:3000")))
+            assert r.nominations().contains((addr("5.5.5.5:3000"), addr("7.7.7.7:5000")))
+        }
+    }
+}
+
+test "changed timing config takes effect immediately" {
+    provide { webrtc.Native } {
+        let idle = 60 * webrtc.NS_PER_SEC
+        let normal = 3 * webrtc.NS_PER_SEC
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        l.agent.set_initial_stun_rto(idle)
+        l.agent.set_max_stun_rto(idle)
+        r.agent.set_initial_stun_rto(idle)
+        r.agent.set_max_stun_rto(idle)
+        for _ in 0..10 { progress(mut l, mut r)? }
+        let now = (l.agent.poll_timeout() ?? 0) - idle
+        l.agent.set_initial_stun_rto(normal)
+        l.agent.set_max_stun_rto(normal)
+        assert l.agent.poll_timeout() == .Some(now + normal)
+    }
+}
+
+test "new candidates after disconnected should transition to checking" {
+    provide { webrtc.Native } {
+        let (l, r) = host_peers()?
+        connect(mut l, mut r)?
+        l.drop_sent = true
+        r.drop_sent = true
+        disconnect(mut l, mut r)?
+        l.drop_sent = false
+        r.drop_sent = false
+        r.add_remote(l.add_host("5.5.5.5:1000"))?
+        l.add_remote(r.add_host("6.6.6.6:1000"))?
+        l.events.clear()
+        r.events.clear()
+        connect(mut l, mut r)?
+        assert l.saw_state(.Checking)
+        assert r.saw_state(.Checking)
+    }
+}
+
+test "symmetric nat" {
+    provide { webrtc.Native } {
+        for both in [true, false] {
+            let (l, r) = peers()
+            l.behind("5.5.5.5", true)
+            r.behind("6.6.6.6", both)
+            r.add_remote(l.add_host("1.1.1.1:1000"))?
+            l.add_remote(r.add_host("2.2.2.2:1000"))?
+            r.add_remote(l.server_reflexive("8.8.8.8:3478", "1.1.1.1:1000"))?
+            l.add_remote(r.server_reflexive("8.8.8.8:3478", "2.2.2.2:1000"))?
+            r.add_remote(l.add_relay("3.3.3.3:1000", "1.1.1.1:1000"))?
+            l.add_remote(r.add_relay("4.4.4.4:1000", "2.2.2.2:1000"))?
+            connect(mut l, mut r)?
+            assert l.nominations().contains((addr("1.1.1.1:1000"), addr("4.4.4.4:1000")))
+            let found = false
+            for (source, destination) in r.nominations() {
+                if source == addr("4.4.4.4:1000") && destination.ip() == addr("5.5.5.5:1").ip() { found = true }
+            }
+            assert found
+        }
+    }
+}
+
+test "server reflexive candidates differ by server only on a symmetric nat" {
+    for symmetric in [true, false] {
+        let (l, _) = peers()
+        l.behind("4.4.4.4", symmetric)
+        let c1 = l.server_reflexive("8.8.8.8:3478", "1.1.1.1:1000")
+        let c2 = l.server_reflexive("9.9.9.9:3478", "1.1.1.1:1000")
+        assert (c1 == c2) != symmetric
+    }
+}

@@ -33,8 +33,8 @@ priv fn hex(b: [u8]) -> str {
     let digits: view str = "0123456789abcdef"
     let out = std.text.with_capacity(b.len() * 2)
     for x in b {
-        out.push_byte(digits.byte((x >> 4).to_u64()))
-        out.push_byte(digits.byte((x & 15).to_u64()))
+        out.push_byte(digits.byte((x >> 4).to_u64()) & 127)
+        out.push_byte(digits.byte((x & 15).to_u64()) & 127)
     }
     out
 }

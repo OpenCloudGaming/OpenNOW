@@ -74,6 +74,7 @@ pub struct Attributes {
     pub network_cost: Option<(u16, u16)> = .None
 }
 
+@derive(Copy)
 pub struct ErrorCode { pub code: u16, pub reason: [u8] }
 
 /// A STUN message that borrows its text and data from the datagram it was read from.
@@ -284,7 +285,7 @@ priv fn put_padding(mut out: [u8], mut at: u64, len: u64) fails { StunError } {
 priv fn hex4(v: u16) -> str {
     let digits: view str = "0123456789abcdef"
     let out = ""
-    for i in 0..4 { out.push_byte(digits.byte(((v >> (12 - 4 * i.to_u16())) & 15).to_u64())) }
+    for i in 0..4 { out.push_byte(digits.byte(((v >> (12 - 4 * i.to_u16())) & 15).to_u64()) & 127) }
     out
 }
 

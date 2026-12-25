@@ -84,7 +84,7 @@ pub fn random_id(len: u64) -> str needs { webrtc.Native } fails { webrtc.crypto.
         webrtc.random_bytes(mut pool)?
         for b in pool {
             // 240 is the largest multiple of 60 in a byte, so every character is equally likely.
-            if b < 240 && out.len() < len { out.push_byte(ID_CHARS[(b % 60).to_u64()]) }
+            if b < 240 && out.len() < len { out.push_byte(ID_CHARS[(b % 60).to_u64()] & 127) }
         }
     }
     out
@@ -221,6 +221,6 @@ pub fn push_hex(mut out: str, v: u64, width: u64) {
     while n > width && n > 1 && v >> (4 * (n - 1)) == 0 { n -= 1 }
     while n > 0 {
         n -= 1
-        out.push_byte(digits.byte((v >> (4 * n)) & 15))
+        out.push_byte(digits.byte((v >> (4 * n)) & 15) & 127)
     }
 }

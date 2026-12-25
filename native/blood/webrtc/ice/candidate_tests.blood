@@ -1,0 +1,105 @@
+namespace webrtc
+
+priv fn at(s: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.unspecified(0) }
+
+/// The text without the foundation.
+priv fn no_hash(c: Candidate) -> str {
+    let s = c.to_sdp_string()
+    let end = s.find(" 1 ") ?? 0
+    "candidate:---${s[end..]}"
+}
+
+test "sdp text reads back" {
+    let passive = Candidate.host(at("1.2.3.4:9876"), .Tcp)?
+    passive.tcptype = .Some(.Passive)
+    for c in [Candidate.host(at("1.2.3.4:9876"), .Udp)?, Candidate.host(at("1.2.3.4:9876"), .Tcp)?, passive] {
+        let back = Candidate.from_sdp_string(c.to_sdp_string())?
+        assert back.proto == c.proto
+        assert back.tcptype == c.tcptype
+        assert back.to_sdp_string() == c.to_sdp_string()
+    }
+}
+
+test "reads every field" {
+    let c = Candidate.from_sdp_string("candidate:12044049749558888150 1 udp 2130706175 1.2.3.4 9876 typ host ufrag ufrag")?
+    assert c.ufrag == .Some("ufrag")
+    assert "${c.addr}" == "1.2.3.4:9876"
+    assert "${c.base_addr()}" == "1.2.3.4:9876"
+    assert c.kind == .Host
+    assert c.proto == .Udp
+    assert c.priority() == 2130706175
+    assert c.component_id == 1
+    assert c.raddr == .None
+    assert !c.discarded
+}
+
+test "to string" {
+    let c = Candidate.host(at("1.2.3.4:9876"), .Udp)?
+    assert no_hash(c) == "candidate:--- 1 udp 2130706175 1.2.3.4 9876 typ host"
+    c.set_ufrag("ufrag")
+    assert no_hash(c) == "candidate:--- 1 udp 2130706175 1.2.3.4 9876 typ host ufrag ufrag"
+    c.raddr = .Some(at("5.5.5.5:5555"))
+    assert no_hash(c) == "candidate:--- 1 udp 2130706175 1.2.3.4 9876 typ host raddr 5.5.5.5 rport 5555 ufrag ufrag"
+    let relay = Candidate.relayed(at("1.2.3.4:9876"), at("7.8.9.0:2345"), .SslTcp)?
+    assert no_hash(relay) == "candidate:--- 1 ssltcp 16776959 1.2.3.4 9876 typ relay raddr 0.0.0.0 rport 0"
+}
+
+test "new from sdp string" {
+    let c = Candidate.from_sdp_string("candidate:fffeff7e5e895846293d220a 1 udp 2130706175 1.2.3.4 9876 typ host ufrag myuserfrag")?
+    assert c.ufrag == .Some("myuserfrag")
+    assert "${c.addr}" == "1.2.3.4:9876"
+}
+
+test "spoofed raddr" {
+    let addr = at("1.2.3.4:9876")
+    let base = at("5.6.7.8:4321")
+    assert Candidate.host(addr, .Udp)?.raddr.is_none()
+    assert Candidate.relayed(addr, at("7.8.9.0:2345"), .Udp)?.raddr.is_some()
+    let srflx = Candidate.server_reflexive(addr, base, .Udp)?
+    assert srflx.raddr.is_some()
+    assert srflx.raddr != .Some(base)
+    assert webrtc.ice.peer_reflexive(.Udp, addr, base, 1000, .None, "ufrag").raddr.is_none()
+}
+
+test "bad candidate" { assert (try Candidate.from_sdp_string("candidate:12344 bad value")) is .Err(_) }
+
+test "tcp candidates sanity" {
+    let c = Candidate.host(at("1.2.3.4:9876"), .Tcp)?
+    assert !c.to_sdp_string().contains("tcptype")
+    c.tcptype = .Some(.Passive)
+    assert c.to_sdp_string().contains("tcptype passive")
+    c.tcptype = .Some(.Active)
+    assert c.to_sdp_string().contains("tcptype active")
+    c.tcptype = .Some(.So)
+    assert c.to_sdp_string().contains("tcptype so")
+}
+
+test "lexical ordering of sdp follows priority" {
+    let lines = [
+        Candidate.host(at("1.1.1.1:0"), .Udp)?.to_sdp_string(),
+        Candidate.host(at("2.2.2.2:0"), .Udp)?.to_sdp_string(),
+        Candidate.server_reflexive(at("3.3.3.3:0"), at("4.4.4.4:0"), .Udp)?.to_sdp_string(),
+        Candidate.server_reflexive(at("5.5.5.5:0"), at("6.6.6.6:0"), .Udp)?.to_sdp_string(),
+        Candidate.relayed(at("8.8.8.8:0"), at("9.9.9.9:0"), .Udp)?.to_sdp_string(),
+        Candidate.relayed(at("7.7.7.7:0"), at("9.9.9.9:0"), .Udp)?.to_sdp_string(),
+    ]
+    lines.sort_by { a, b => a.cmp(b) }
+    let kinds: [str; 6] = ["relay", "relay", "srflx", "srflx", "host", "host"]
+    for i in 0..6 { assert lines[i].contains(kinds[i]) }
+}
+
+test "srflx candidate disallows mixed ip versions" {
+    let .Err(e) = try Candidate.server_reflexive(at("10.0.0.1:1000"), at("[::1]:1000"), .Udp) else { fail IceError.BadCandidate("accepted") }
+    assert "${e}" == "ICE bad candidate: addr and base are different IP versions"
+}
+
+test "credentials have rust's lengths and alphabet" {
+    provide { Native } {
+        let a = IceCreds.new()?
+        assert a.ufrag.len() == 16
+        assert a.pass.len() == 22
+        let alphabet: view str = "abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789"
+        for i in 0..22 { assert alphabet.contains(a.pass[i..i + 1]) }
+        assert a.pass != IceCreds.new()?.pass
+    }
+}
