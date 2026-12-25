@@ -33,6 +33,9 @@ timer delay while retaining coalesced requests. It does not start a polling rend
 Startup also defaults `QT_D3D_MAX_FRAME_LATENCY` to `1`, preserving explicit overrides. Qt
 creates its swapchains with a limit of two, and lowering that on a live swapchain does not
 take back the second slot of its waitable object, so frames kept queuing one refresh longer.
+Startup also defaults `QT_DISABLE_AUDIO_PREPARE` to `1`, preserving explicit overrides. The
+first `SoundEffect` otherwise makes Qt keep a silent stream open at the smallest audio period
+the device offers, and Windows holds the processor at boost speed until the application exits.
 
 During a stream, fixed-refresh presentation requests a maximum queue latency of one
 through the Qt swapchain's waitable interface. Cloud G-Sync can select tearing-enabled,

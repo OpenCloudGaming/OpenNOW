@@ -118,6 +118,10 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     // so every stream frame would still queue for one extra refresh.
     if (!qEnvironmentVariableIsSet("QT_D3D_MAX_FRAME_LATENCY"))
         qputenv("QT_D3D_MAX_FRAME_LATENCY", "1");
+    // The first SoundEffect makes Qt keep a silent stream open at the smallest audio period
+    // the device offers. Windows holds the processor at boost speed for as long as it runs.
+    if (!qEnvironmentVariableIsSet("QT_DISABLE_AUDIO_PREPARE"))
+        qputenv("QT_DISABLE_AUDIO_PREPARE", "1");
 #endif
     qputenv("QT_TLS_BACKEND", "schannel");
     QElapsedTimer startupTimer;
