@@ -14,6 +14,12 @@ pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
     try { metadata(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
 }
 
+/// `fs::canonicalize`. `Fs.resolve` alone also accepts a path that does not exist.
+pub fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = metadata(path)?
+    std.sys.Fs.resolve(path)?
+}
+
 /// Copies the file open as `from`, starting at `at`, to the end of `to`.
 pub fn copy_from(from: std.os.Fd, at: u64, to: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     let buffer = std.bytes.Bytes.with_capacity(COPY_BYTES)
@@ -34,4 +40,36 @@ pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoErro
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// `Url::from_file_path`: the `file:` URL of an absolute path, or `.None` for a relative one.
+pub fn file_url(path: str) -> Option<str> { file_url_in(std.path.host_flavor(), path) }
+
+priv fn file_url_in(flavor: std.path.PathFlavor, path: str) -> Option<str> {
+    let out = "file://"
+    let rest = path.clone()
+    if flavor is .Windows {
+        if rest.starts_with("\\\\?\\UNC\\") { rest = "\\\\${rest[8..]}" } else if rest.starts_with("\\\\?\\") { rest = rest[4..].clone() }
+        rest = rest.replace("\\", "/")
+        if rest.starts_with("//") {
+            let server = rest[2..2 + (rest[2..].find("/") ?? return .None)].clone()
+            let host = std.url.parse("https://$server/") catch { _ => return .None }
+            out.push(host.host)
+            rest = rest[2 + server.len()..].clone()
+        } else {
+            if rest.len() < 3 || !std.text.is_ascii_alpha(rest.byte(0)) || rest.byte(1) != ':' || rest.byte(2) != '/' { return .None }
+            out.push("/${std.text.ascii_upper_str(rest[..2].clone())}")
+            rest = rest[2..].clone()
+        }
+    } else if !rest.starts_with("/") { return .None }
+    let set = if flavor is .Windows { core_services.text.PATH_SEGMENT } else { "${core_services.text.PATH_SEGMENT}\\" }
+    let empty = true
+    for segment in rest.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        empty = false
+        out.push("/")
+        out.push(core_services.text.percent_encode(segment, set))
+    }
+    if empty { out.push("/") }
+    .Some(out)
 }

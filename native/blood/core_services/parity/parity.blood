@@ -2,9 +2,9 @@
 /// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
 namespace core_services.parity
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty } { run() } }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.os.Libc, core_services.media.Sys } { run() } }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } {
     try {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let redactor = core_services.diagnostics.Redactor.new()
@@ -30,7 +30,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Onl
 }
 
 priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
-    needs { std.sys.Fs, std.sys.Env, base.net.Online } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure } {
+    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -49,6 +49,8 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "drop-evidence" { return .Some(core_services.diagnostics.embedded_drop_evidence(value).to_text()) }
     if operation == "log-files" { return .Some(log_files(value)?) }
     if operation == "analytics" { return .Some(analytics(value)?) }
+    if operation == "thanks" { return .Some(thanks(value)) }
+    if operation == "media" { return .Some(media(value)?) }
     if operation == "reports" { return .Some(reports(value)?) }
     if operation == "profiles" { return .Some(profiles(value)?) }
     .None
@@ -190,7 +192,7 @@ priv fn analytics(input: core_app.json.Value) -> str
 }
 
 priv fn reports(input: core_app.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Env, base.net.Online } fails { std.sys.IoError, core_app.Failure } {
+    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, core_app.Failure } {
     let reporter = core_services.bug_reports.BugReporter.new()
     defer core_services.bug_reports.BugReporter.release(move reporter)
     let out = "${core_services.bug_reports.enabled(input.index("settings").to_value())}"
@@ -233,4 +235,77 @@ priv fn reports(input: core_app.json.Value) -> str
     left.sort()
     out.push("\n${std.text.join(left, " ")}")
     out
+}
+
+priv fn text_or_message(answer: std.Result<str, core_app.Failure>) -> str {
+    match answer { .Ok(text) => text.clone(), .Err(e) => e.message.clone() }
+}
+
+priv fn thanks(input: core_app.json.Value) -> str {
+    let payload = input.index("payload").to_value()
+    let out: Vec<str> = []
+    out.push(text_or_message(try { core_services.community.normalize_queue(payload)?.to_text() }))
+    out.push(text_or_message(try { core_services.community.normalize_server_mapping(payload)?.to_text() }))
+    out.push(text_or_message(try core_services.community.build_community_proxy_url(input.index("user").str_or(""), input.index("password").str_or(""))))
+    out.push(text_or_message(try core_services.community.normalize_community_proxy_url(input.index("url").str_or(""))))
+    out.push(core_app.json.array(core_services.thanks.parse_supporters(input.index("html").str_or(""))).to_text())
+    let people = input.index("people")
+    for i in 0..people.len() {
+        let one = core_app.json.array([people.index_at(i).to_value()]).to_text()
+        out.push(text_or_message(try { core_app.json.array(core_services.thanks.parse_contributors(one)?).to_text() }))
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn media(input: core_app.json.Value) -> str needs { core_services.media.Host } fails { std.sys.IoError, core_app.Failure, std.Malformed } {
+    let current = std.sys.Fs.resolve(".")?
+    let pictures = "$current/${input.index("root").str_or("")}-pictures"
+    let root = "$pictures/OpenNOW"
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENNOW_PICTURES_DIR", pictures)])?) } {
+        let service = core_services.media.MediaService.new()?
+        let files = input.index("files")
+        for i in 0..files.len() {
+            let name = files.index_at(i).str_or("")
+            core_services.files.write("$root/$name", name)?
+        }
+        let out: Vec<str> = []
+        let titles = input.index("titles")
+        for i in 0..titles.len() {
+            let listed = service.list(core_app.json.Object.new().with("gameTitle", titles.index_at(i).to_value()).into_value())?
+            let items: Vec<(str, core_app.json.Value)> = []
+            for j in 0..listed.index("items").len() {
+                let item = listed.index("items").index_at(j).to_value()
+                item.set("createdAtMs", core_app.json.u64(0))
+                items.push((item.to_text(), item.clone()))
+            }
+            items.sort_by({ a, b => a.0.cmp(b.0) })
+            let sorted: Vec<core_app.json.Value> = []
+            for item in items { sorted.push(item.1.clone()) }
+            let shown = listed.clone()
+            shown.set("items", core_app.json.array(move sorted))
+            out.push(shown.to_text())
+            out.push(core_app.json.string(core_services.media.sanitized_title(titles.index_at(i).str_or(""))).to_text())
+        }
+        let paths = input.index("paths")
+        for i in 0..paths.len() {
+            let path = paths.index_at(i).str_or("").replace("ROOT", root)
+            let request = core_app.json.Object.new().with("outputPath", core_app.json.string(path)).into_value()
+            out.push(text_or_message(try { service.validate_recording_target(request)?.to_text() }))
+        }
+        let ids = input.index("ids")
+        let kinds: Vec<str> = ["screenshot", "recording", "x"]
+        for i in 0..ids.len() {
+            let request = core_app.json.Object.new()
+                .with("confirmed", core_app.json.bool(true))
+                .with("kind", core_app.json.string(kinds[i % 3]))
+                .with("id", ids.index_at(i).to_value())
+                .into_value()
+            out.push(text_or_message(try { service.delete(request)?.to_text() }))
+        }
+        let left: Vec<str> = []
+        for folder in ["Screenshots", "Recordings"] { for entry in std.sys.Fs.list("$root/$folder")? { left.push(entry.name.clone()) } }
+        left.sort()
+        out.push(core_app.json.strings(left).to_text())
+        "${std.text.join(out, "\n").replace(root, "ROOT")}\n"
+    }
 }

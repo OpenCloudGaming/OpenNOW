@@ -1,0 +1,317 @@
+/// The screenshots and recordings in the user's `Pictures/OpenNOW` directory.
+namespace core_services.media
+
+const LIST_LIMIT: u64 = 100
+
+/// Everything the public functions reach.
+pub bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, base.crypto.Native, Sys }
+
+pub struct MediaService {
+    /// `.None` when there is no pictures directory, which refuses every request.
+    priv root: Option<str>
+}
+
+pub fn MediaService.new() -> MediaService needs { Host } fails { std.sys.IoError } {
+    let override_value = std.sys.Env.var("OPENNOW_PICTURES_DIR")
+    let profile = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" })
+    let .Some(pictures) = pictures_directory(override_value, profile) else { return MediaService { root: .None } }
+    let root = core_services.files.join(pictures, "OpenNOW")
+    std.sys.Fs.make_dir_all(core_services.files.join(root, "Screenshots"))?
+    std.sys.Fs.make_dir_all(core_services.files.join(root, "Recordings"))?
+    MediaService { root: .Some(root) }
+}
+
+priv fn available_root(m: MediaService) -> str fails { core_app.Failure } {
+    m.root.clone() ?? fail core_app.Failure.new("No pictures directory is available for the media library")
+}
+
+pub fn MediaService.root(m: MediaService) -> core_app.json.Value fails { core_app.Failure } {
+    core_app.json.Object.new().with("path", core_app.json.string(available_root(m)?)).into_value()
+}
+
+/// A free path for a new recording of `params.gameTitle`.
+pub fn MediaService.recording_target(m: MediaService, params: core_app.json.Value) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    let title = sanitized_title(params.index("gameTitle").str_or(""))
+    if title.is_empty() { title = "opennow" }
+    let timestamp = core_services.now_ms()
+    let directory = directory_for_kind(m, "recording")?
+    for number in 0..1000 {
+        let suffix = if number == 0 { "" } else { "-$number" }
+        let stem = "OpenNOW-$title-$timestamp$suffix"
+        let path = core_services.files.join(directory, "$stem.mkv")
+        if core_app.files.exists(path) || core_app.files.exists(core_services.files.join(directory, ".$stem.mkv.part")) { continue }
+        return core_app.json.Object.new()
+            .with("path", core_app.json.string(path))
+            .with("thumbnailPath", core_app.json.string(core_services.files.join(directory, "$stem-thumb.jpg")))
+            .into_value()
+    }
+    fail core_app.Failure.new("Could not allocate a unique recording file name")
+}
+
+/// Accepts `params.outputPath` only when it names a new recording directly in the recordings directory.
+pub fn MediaService.validate_recording_target(m: MediaService, params: core_app.json.Value) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    let path = params.index("outputPath").str_or("")
+    if path.is_empty() { fail core_app.Failure.new("Native recording requires an outputPath") }
+    let name = file_name(path)
+    if !name.starts_with("OpenNOW-") || name.contains("..") { fail core_app.Failure.new("Recording output file name is invalid") }
+    if extension(name) != "mkv" || core_app.files.exists(path) { fail core_app.Failure.new("Recording output must be a new .mkv file") }
+    let recordings = directory_for_kind(m, "recording")?
+    let expected = core_services.files.canonicalize(recordings) catch {
+        e => fail core_app.Failure.new("Could not validate recordings directory: ${core_app.io_text(e)}")
+    }
+    let parent = core_app.files.parent(path) ?? fail core_app.Failure.new("Recording output has no parent directory")
+    let actual = core_services.files.canonicalize(parent) catch {
+        e => fail core_app.Failure.new("Could not validate recording output directory: ${core_app.io_text(e)}")
+    }
+    if actual != expected { fail core_app.Failure.new("Recording output is outside the OpenNOW recordings directory") }
+    if core_app.files.exists(core_services.files.join(recordings, ".$name.part")) {
+        fail core_app.Failure.new("Recording output is already being written")
+    }
+    core_app.json.Object.new().with("outputPath", core_app.json.string(path)).into_value()
+}
+
+/// The newest hundred items, or those whose name contains `params.gameTitle`.
+pub fn MediaService.list(m: MediaService, params: core_app.json.Value) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    let filter = sanitized_title(params.index("gameTitle").str_or(""))
+    let found: Vec<Item> = []
+    collect(m, .Screenshot, mut found)?
+    collect(m, .Recording, mut found)?
+    if !filter.is_empty() { found.retain({ item => std.text.ascii_lower_str(item.name).contains(filter) }) }
+    found.sort_by({ a, b => b.created_ms.cmp(a.created_ms) })
+    let items: Vec<core_app.json.Value> = []
+    let screenshots: u64 = 0
+    for item in found {
+        if items.len() == LIST_LIMIT { break }
+        if item.kind == .Screenshot { screenshots += 1 }
+        items.push(item_value(item))
+    }
+    let recordings = items.len() - screenshots
+    core_app.json.Object.new()
+        .with("items", core_app.json.array(move items))
+        .with("screenshots", core_app.json.u64(screenshots))
+        .with("recordings", core_app.json.u64(recordings))
+        .with("rootPath", core_app.json.string(available_root(m)?))
+        .into_value()
+}
+
+/// Sizes and hashes of the newest screenshot and recording made at or after `since_ms`, for the
+/// acceptance manifest. It names no directory.
+pub fn MediaService.acceptance_evidence(m: MediaService, since_ms: Option<u64>) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    let listed = m.list(.Null)?
+    let screenshot = newest_evidence(listed, "screenshot", since_ms ?? 0)?
+    let recording = newest_evidence(listed, "recording", since_ms ?? 0)?
+    let complete = screenshot.is_object() && recording.index("thumbnail").is_object()
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("sinceMs", if since_ms is .Some(since) { core_app.json.string("$since") } else { .Null })
+        .with("screenshot", move screenshot)
+        .with("recording", move recording)
+        .with("complete", core_app.json.bool(complete))
+        .into_value()
+}
+
+/// Deletes one item, and a recording's thumbnail with it.
+pub fn MediaService.delete(m: MediaService, params: core_app.json.Value) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    if !params.index("confirmed").is_true() { fail core_app.Failure.new("Media deletion requires explicit confirmation") }
+    if !params.index("kind").is_string() { fail core_app.Failure.new("media.delete requires kind") }
+    let kind = params.index("kind").str_or("")
+    let id = params.index("id").str_or("")
+    if id.is_empty() { fail core_app.Failure.new("media.delete requires an id") }
+    if !is_safe_id(id) { fail core_app.Failure.new("Invalid media id") }
+    let directory = directory_for_kind(m, kind)?
+    let path = core_services.files.join(directory, id)
+    if !core_services.files.is_file(path) { fail core_app.Failure.new("Media item was not found") }
+    core_app.files.remove_file(path) catch { e => fail core_app.Failure.new("Could not delete media: ${core_app.io_text(e)}") }
+    if kind == "recording" {
+        let _ = try core_app.files.remove_file(core_services.files.join(directory, "${stem(id)}-thumb.jpg"))
+    }
+    core_app.json.Object.new()
+        .with("deleted", core_app.json.bool(true))
+        .with("id", core_app.json.string(id))
+        .with("kind", core_app.json.string(kind))
+        .into_value()
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Screenshot, Recording }
+
+priv struct Item {
+    kind: Kind
+    name: str
+    path: str
+    thumbnail_url: str
+    created_ms: u64
+    size: u64
+}
+
+priv fn item_value(item: Item) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("id", core_app.json.string(item.name))
+        .with("kind", core_app.json.string(if item.kind == .Recording { "recording" } else { "screenshot" }))
+        .with("fileName", core_app.json.string(item.name))
+        .with("filePath", core_app.json.string(item.path))
+        .with("mediaUrl", core_app.json.string(core_services.files.file_url(item.path) ?? ""))
+        .with("thumbnailUrl", core_app.json.string(item.thumbnail_url))
+        .with("createdAtMs", core_app.json.u64(item.created_ms))
+        .with("sizeBytes", core_app.json.u64(item.size))
+        .into_value()
+}
+
+priv fn collect(m: MediaService, kind: Kind, mut found: Vec<Item>) needs { Host } fails { core_app.Failure } {
+    let directory = core_services.files.join(available_root(m)?, if kind == .Recording { "Recordings" } else { "Screenshots" })
+    let listing = std.sys.Fs.list_lossless(directory) catch {
+        e => fail core_app.Failure.new("Could not read media directory: ${core_app.io_text(e)}")
+    }
+    for entry in listing.entries {
+        let name = entry.name.clone()
+        let path = core_services.files.join(directory, name)
+        if !core_services.files.is_file(path) || !allowed_extension(kind, name) || stem(name).ends_with("-thumb") { continue }
+        let read: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(metadata) = read else { continue }
+        let created = created_ns(path) ?? metadata.modified.ns
+        let thumbnail = if kind == .Recording { core_services.files.join(directory, "${stem(name)}-thumb.jpg") } else { path }
+        let thumbnail_url = if core_services.files.is_file(thumbnail) { core_services.files.file_url(thumbnail) ?? "" } else { "" }
+        found.push(Item {
+            kind
+            name
+            path
+            thumbnail_url
+            created_ms: std.num.max(created / 1_000_000, 0).to_u64()
+            size: metadata.len
+        })
+    }
+}
+
+/// `null` when there is no such item.
+priv fn newest_evidence(listed: core_app.json.Value, kind: str, since_ms: u64) -> core_app.json.Value
+    needs { Host } fails { core_app.Failure } {
+    let items = listed.index("items")
+    for i in 0..items.len() {
+        let item = items.index_at(i)
+        if !item.index("kind").is_str(kind) || (item.index("createdAtMs").as_u64() ?? 0) < since_ms { continue }
+        let path = item.index("filePath").str_or("")
+        let (size, digest) = digest_regular_file(path)?
+        let thumbnail: core_app.json.Value = .Null
+        if kind == "recording" {
+            let name = "${stem(item.index("fileName").str_or(""))}-thumb.jpg"
+            let beside = core_services.files.join(core_app.files.parent(path) ?? ".", name)
+            if core_app.files.exists(beside) {
+                let (thumbnail_size, thumbnail_digest) = digest_regular_file(beside)?
+                thumbnail = core_app.json.Object.new()
+                    .with("fileName", core_app.json.string(name))
+                    .with("sizeBytes", core_app.json.u64(thumbnail_size))
+                    .with("sha256", core_app.json.string(thumbnail_digest))
+                    .into_value()
+            }
+        }
+        return core_app.json.Object.new()
+            .with("kind", core_app.json.string(kind))
+            .with("fileName", item.index("fileName").to_value())
+            .with("createdAtMs", item.index("createdAtMs").to_value())
+            .with("sizeBytes", core_app.json.u64(size))
+            .with("sha256", core_app.json.string(digest))
+            .with("thumbnail", move thumbnail)
+            .into_value()
+    }
+    .Null
+}
+
+priv fn digest_regular_file(path: str) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let metadata = std.sys.Fs.lstat(path) catch { e => fail core_app.Failure.new("Could not inspect media evidence: ${core_app.io_text(e)}") }
+    if !(metadata.kind is .File) { fail core_app.Failure.new("Media evidence must be a regular, non-symlink file") }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail core_app.Failure.new("Could not open media evidence: ${core_app.io_text(e)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = base.crypto.Hasher.new(.Sha256)
+    let buffer = std.bytes.Bytes.with_capacity(64 * 1024)
+    let failed: Option<core_app.Failure> = .None
+    loop {
+        buffer.clear()
+        match try std.sys.Fs.read_some(fd, mut buffer) {
+            .Ok(count) => { if count == 0 { break } }
+            .Err(e) => {
+                failed = .Some(core_app.Failure.new("Could not hash media evidence: ${core_app.io_text(e)}"))
+                break
+            }
+        }
+        hasher.update(buffer.view_of())
+    }
+    let digest = base.crypto.Hasher.finish_hex(move hasher)
+    if failed is .Some(failure) { fail failure.clone() }
+    (metadata.len, digest)
+}
+
+priv fn directory_for_kind(m: MediaService, kind: str) -> str fails { core_app.Failure } {
+    let root = available_root(m)?
+    match kind {
+        "screenshot" => core_services.files.join(root, "Screenshots")
+        "recording" => core_services.files.join(root, "Recordings")
+        _ => fail core_app.Failure.new("Unsupported media kind")
+    }
+}
+
+/// An empty override turns the media library off.
+priv fn pictures_directory(override_value: Option<str>, profile: Option<str>) -> Option<str> needs { std.sys.Fs, Sys } {
+    if override_value is .Some(chosen) { return absolute(chosen) }
+    let home = profile.clone()?
+    if home.is_empty() || !std.path.OsPath.from_str(home).is_absolute() { return .None }
+    .Some(core_services.files.join(home, "Pictures"))
+}
+
+/// Whether `id` is a single file name: not a path, a drive or a parent directory.
+priv fn is_safe_id(id: str) -> bool {
+    if id.contains("..") { return false }
+    let windows = std.os.target() is .Windows
+    if windows && id.len() >= 2 && id.byte(1) == ':' { return false }
+    let parts = (if windows { id.replace("\\", "/") } else { id.clone() }).split("/")
+    if parts[0].is_empty() || parts[0] == "." { return false }
+    for i in 1..parts.len() { if !parts[i].is_empty() && parts[i] != "." { return false } }
+    true
+}
+
+/// `Path::file_name`, or nothing.
+priv fn file_name(path: str) -> str {
+    let name = std.path.OsPath.from_str(path).file_name()
+    if name is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+}
+
+/// `Path::extension` of a file name, or nothing.
+priv fn extension(name: str) -> str {
+    let at = std.text.rfind(name, ".") ?? return ""
+    if at == 0 { "" } else { name[at + 1..].clone() }
+}
+
+/// `Path::file_stem` of a file name.
+priv fn stem(name: str) -> str {
+    let at = std.text.rfind(name, ".") ?? return name.clone()
+    if at == 0 { name.clone() } else { name[..at].clone() }
+}
+
+priv fn allowed_extension(kind: Kind, name: str) -> bool {
+    match (kind, std.text.ascii_lower_str(extension(name))) {
+        (.Screenshot, "png" | "jpg" | "jpeg" | "webp") => true
+        (.Recording, "mp4" | "webm" | "mkv" | "mov" | "avi") => true
+        _ => false
+    }
+}
+
+/// Lowercase letters and digits, with a dash for every other character but none at the ends.
+pub fn sanitized_title(value: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let decoded = std.text.decode_char(value, at)
+        let b = value.byte(at)
+        if std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b)) } else { out.push("-") }
+        at += decoded.len
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && out.byte(from) == '-' { from += 1 }
+    while to > from && out.byte(to - 1) == '-' { to -= 1 }
+    out[from..to].clone()
+}

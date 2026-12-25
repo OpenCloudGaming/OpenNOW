@@ -119,3 +119,22 @@ pub fn on_one_line(s: str, limit: u64) -> str {
     }
     take_chars(out, limit)
 }
+
+/// `percent_encoding::utf8_percent_encode` with the control characters, everything outside ASCII and
+/// the bytes of `also` encoded.
+pub fn percent_encode(s: str, also: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < 0x20 || b >= 0x7F || std.bytes.find_byte_opt(also, b).is_some() {
+            out.push("%")
+            out.push(std.text.ascii_upper_str(std.text.fmt_hex_u64(b.to_u64(), 2)))
+        } else { out.push_byte(b) }
+    }
+    out
+}
+
+/// The bytes the `url` crate encodes in a path segment, beside those [[percent_encode]] always does.
+pub const PATH_SEGMENT: str = " \"#<>?^`{}/%"
+/// The same for a user name or password.
+pub const USERINFO: str = " \"#<>?^`{}/:;=@[\\]|"

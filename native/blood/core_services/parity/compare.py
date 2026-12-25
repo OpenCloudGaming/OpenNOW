@@ -219,6 +219,44 @@ def reports(rng, number):
             "install": rng.choice(["0" * 32, "0" * 31, "aB" * 16, "g" * 32, ""]), "account": rng.choice(SCALARS + [{}, {"b": 1, "a": None}, []])}
 
 
+NAMES = ["zone-a", "player", "p@ss/word", "a b:c", "\u00e9\U0001f3ae", "%41", "[x]^|~`{}", "", "'\"<>\\", "\t\x7f"]
+
+
+def thanks(rng):
+    host = "altaria.proxy.rlwy.net:51545"
+    url = rng.choice([f"http://a:b@{host}", f"http://a:b@{host}/", f"http://a:@{host}", f"http://:b@{host}", f"http://a:b@{host}/x", f"https://a:b@{host}",
+                      f"http://a:b@{host}/?", f"http://a:b@{host}/#", f"HTTP://a b:c\u00e9%zz@ALTARIA.proxy.rlwy.net:51545", "http://a:b@altaria.proxy.rlwy.net", "", "x",
+                      f" http://a:b@{host} ", f"http://a:b:c@{host}/."])
+    zone = lambda: rng.choice([None, 1, [], "x"]) if rng.random() < 0.1 else {
+        key: rng.choice(SCALARS) for key in ("QueuePosition", "Last Updated", "Region", "eta", "title", "region", "is4080Server", "is5080Server", "nuked", "other")
+        if rng.random() < 0.8}
+    payload = {"status": rng.choice([True] * 9 + [False, 1, None]), "data": rng.choice([{name: zone() for name in rng.sample(NAMES, rng.randint(0, 6))}] * 9 + [None, []])}
+    link = lambda: rng.choice(["/player", "//github.com/x", "https://github.com/a?b=1&amp;c=2", "https://AVATARS.githubusercontent.com/u/2", "https://evil.example/", "http://github.com/x",
+                               "javascript:x", " /a b ", "", "https://github.com:443/x", "https://user-images.githubusercontent.com/\u00e9", "https://github.com.evil/x", "/a&quot;b"])
+    label = lambda: rng.choice(["@player", "@@ x ", "a&amp;lt;b", "", "Private Sponsor", "\u00e9", "@", "a&#39;b"])
+    piece = lambda: rng.choice([f'<a class="x" href="{link()}">', f'<A HREF="{link()}">', f'<img alt="{label()}" src="{link()}">', f'<img\n aria-label="{label()}" x src="{link()}">',
+                                f'<img src="{link()}" alt="{label()}">', "</a>", "private \u017fponsor", "PRIVATE SPONSOR", "text", "</DIV>", "<div>", "\n"])
+    html = "".join(rng.choice(['<div class="d-flex mb-1 mr-1">', '<DIV class="d-flex mb-1 mr-1" id=1>', '<div class="d-flex">']) + "".join(piece() for _ in range(rng.randint(0, 4)))
+                   + rng.choice(["</div>", "</div>", "</div>", ""]) for _ in range(rng.choice([0, 1, 2, 5, 120])))
+    people = [{key: rng.choice(values) for key, values in {
+        "login": ["a", " b ", "x[bot]", "GitHub-Copilot", "", None, 1, "claudette", "\u00e9"], "avatar_url": [link(), "https://github.com/a.png", "https://github.com/a.png", None],
+        "html_url": ["https://github.com/a", "https://github.com/a", link()], "contributions": [0, 5, -1, 1.0, None, 2**64 - 1], "type": ["User", "User", "Bot", None, 2]}.items() if rng.random() < 0.9}
+        for _ in range(rng.randint(0, 4))]
+    return {"payload": payload, "user": rng.choice(NAMES), "password": rng.choice(NAMES), "url": url, "html": html, "people": people}
+
+
+def media(rng, number):
+    stems = ["shot", "OpenNOW-game-1", "OpenNOW-game-1-thumb", "a b%#", "\u00e9", ".hidden", "x.y", "", "Game-Two", "q?^"]
+    ends = [".png", ".PNG", ".jpg", ".webp", ".mkv", ".mp4", ".MKV", ".txt", "", ".", "-thumb.jpg", ".mkv.part"]
+    name = lambda: (rng.choice(stems) + rng.choice(ends)) or "x"
+    files = sorted({f"{rng.choice(['Screenshots', 'Recordings'])}/{name()}" for _ in range(rng.randint(0, 9))} - {"Screenshots/.", "Recordings/."})
+    paths = ["ROOT/" + rng.choice(["Recordings/", "Recordings/../Recordings/", "Screenshots/", "", "./Recordings//", "missing/"])
+             + rng.choice(["OpenNOW-new.mkv", "OpenNOW-game-1.mkv", "OpenNOW-a..b.mkv", "new.mkv", "OpenNOW-new.mp4", "OpenNOW-new.mkv/", "OpenNOW-", "OpenNOW-.mkv", ""]) for _ in range(3)]
+    ids = [rng.choice([file.split("/")[1] for file in files] * 2 + ["", "..", ".", "a/b", "/x", "x/", "missing.png", None, 1]) for _ in range(6)]
+    return {"root": f"media-{number}", "files": files, "paths": paths + rng.choice([[], ["OpenNOW-x.mkv"], [""], ["/OpenNOW-x.mkv"]]), "ids": ids,
+            "titles": ["", rng.choice(["Game Two", "--", "OPENNOW", "x\u00e9y", line(rng)])]}
+
+
 def pin_record(rng, pin):
     log_n, r, p, size = rng.choice([(1, 1, 1, 32), (4, 8, 1, 32), (4, 1, 2, 64), (3, 2, 1, 10), (4, 8, 1, 9)])
     salt = rng.randbytes(rng.choice([0, 8, 16]))
@@ -303,6 +341,8 @@ def cases(rng, count):
     for number in range(count // 4):
         yield "analytics", json.dumps(analytics(rng))
         yield "reports", json.dumps(reports(rng, number))
+        yield "thanks", json.dumps(thanks(rng))
+        yield "media", json.dumps(media(rng, number))
     for operation, fields in FIELDS.items():
         for _ in range(count // 4):
             yield operation, json.dumps(document(rng, fields))

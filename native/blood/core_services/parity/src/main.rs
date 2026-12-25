@@ -192,6 +192,87 @@ mod reports {
     }
 }
 
+mod community {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/community.rs"));
+
+    pub fn parity(input: &Value) -> String {
+        let text = |key: &str| input[key].as_str().unwrap();
+        [
+            normalize_queue(&input["payload"]).map(|value| value.to_string()),
+            normalize_server_mapping(&input["payload"]).map(|value| value.to_string()),
+            build_community_proxy_url(text("user"), text("password")),
+            normalize_community_proxy_url(text("url")),
+        ]
+        .map(|answer| answer.unwrap_or_else(|error| error))
+        .join("\n")
+    }
+}
+
+mod thanks {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/thanks.rs"));
+
+    pub fn parity(input: &str) -> String {
+        let input: Value = serde_json::from_str(input).unwrap();
+        let mut output = super::community::parity(&input);
+        output.push_str(&format!("\n{}", json!(parse_supporters(input["html"].as_str().unwrap()))));
+        for person in input["people"].as_array().unwrap() {
+            output.push_str(&match serde_json::from_value::<Contributor>(person.clone()) {
+                Ok(person) => format!("\n{}", json!(normalize_contributor(person).into_iter().collect::<Vec<_>>())),
+                Err(_) => "\nGitHub contributors response was invalid".to_owned(),
+            });
+        }
+        output
+    }
+}
+
+mod media {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/media.rs"));
+
+    /// The names, paths, URLs and answers for one directory of files.
+    pub fn parity(input: &str) -> String {
+        let input: Value = serde_json::from_str(input).unwrap();
+        let root = env::current_dir().unwrap().join(input["root"].as_str().unwrap());
+        for folder in ["Screenshots", "Recordings"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in input["files"].as_array().unwrap() {
+            fs::write(root.join(file.as_str().unwrap()), file.as_str().unwrap()).unwrap();
+        }
+        let service = MediaService { root: Some(root.clone()) };
+        let mut output = String::new();
+        let mut answer = |result: Result<Value, String>| {
+            let text = result.map_or_else(|error| error, |value| value.to_string());
+            output.push_str(&text.replace(root.to_str().unwrap(), "ROOT"));
+            output.push('\n');
+        };
+        for title in input["titles"].as_array().unwrap() {
+            let mut listed = service.list(&json!({"gameTitle":title})).unwrap();
+            let items = listed["items"].as_array_mut().unwrap();
+            for item in items.iter_mut() {
+                item["createdAtMs"] = json!(0);
+            }
+            items.sort_by_key(Value::to_string);
+            answer(Ok(listed));
+            answer(Ok(json!(sanitized_title(title.as_str().unwrap()))));
+        }
+        for path in input["paths"].as_array().unwrap() {
+            let path = path.as_str().unwrap().replace("ROOT", root.to_str().unwrap());
+            answer(service.validate_recording_target(&json!({"outputPath":path})));
+        }
+        for (id, kind) in input["ids"].as_array().unwrap().iter().zip(["screenshot", "recording", "x"].iter().cycle()) {
+            answer(service.delete(&json!({"confirmed":true, "kind":kind, "id":id})));
+        }
+        let mut left = [root.join("Screenshots"), root.join("Recordings")]
+            .iter()
+            .flat_map(|directory| fs::read_dir(directory).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        answer(Ok(json!(left)));
+        output
+    }
+}
+
 mod console_profiles {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/console_profiles.rs"));
 
@@ -247,6 +328,8 @@ fn main() {
         let text = String::from_utf8(unhex(hex)).unwrap();
         let answer = match operation {
             "analytics" => analytics::parity(&text),
+            "thanks" => thanks::parity(&text),
+            "media" => media::parity(&text),
             "reports" => reports::parity(&text),
             "profiles" => console_profiles::parity(&text),
             _ => diagnostics::parity(operation, &text).expect("unknown operation"),
