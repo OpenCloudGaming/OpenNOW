@@ -17,6 +17,10 @@ With the `build` feature, all targets build the FFmpeg `n9.0.3` release
   stored `pic->flags & HEVC_FRAME_FLAG_LONG_REF` (0 or 4) in a one-bit field,
   so every reference reached the driver as short-term and pictures predicted
   from a long-term reference decoded wrongly.
+- `0003-vulkan-release-frames-mapped-to-drm.patch`: after a picture's DMA-BUF
+  mapping was gone, the frames context still held the picture. Releasing it later
+  could wait for the picture pool's lock while holding it, which hung decoding.
+  Backported from FFmpeg `f9808ae2ce`.
 
 Linux `aarch64` targets then apply every
 `patches/v4l2-request/*.patch` in name order with `patch -p1 --fuzz=0`:

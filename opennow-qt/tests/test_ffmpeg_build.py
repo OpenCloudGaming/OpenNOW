@@ -140,6 +140,7 @@ class FFmpegBuildContractTest(unittest.TestCase):
             tool.chmod(0o755)
         common = sorted(path.name for path in (CRATE / "patches/common").glob("*.patch"))
         self.assertIn("0001-vulkan-hevc-long-term-reference-flag.patch", common)
+        self.assertIn("0003-vulkan-release-frames-mapped-to-drm.patch", common)
         names = sorted(path.name for path in (CRATE / "patches/v4l2-request").glob("*.patch"))
         self.assertGreaterEqual(len(names), 3)
         for arch, clone_status, patch_status in (("aarch64", 0, 0), ("aarch64", 1, 0),
