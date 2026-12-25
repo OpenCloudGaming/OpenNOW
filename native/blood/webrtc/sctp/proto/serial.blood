@@ -1,0 +1,31 @@
+/// Serial number arithmetic of RFC 1982 and the padding rule every SCTP element shares.
+namespace webrtc.sctp.proto
+
+pub fn sna32lt(a: u32, b: u32) -> bool {
+    (a < b && b - a < 0x8000_0000) || (a > b && a - b > 0x8000_0000)
+}
+
+pub fn sna32lte(a: u32, b: u32) -> bool { a == b || sna32lt(a, b) }
+
+pub fn sna32gt(a: u32, b: u32) -> bool {
+    (a < b && b - a >= 0x8000_0000) || (a > b && a - b <= 0x8000_0000)
+}
+
+pub fn sna32gte(a: u32, b: u32) -> bool { a == b || sna32gt(a, b) }
+
+pub fn sna16lt(a: u16, b: u16) -> bool {
+    (a < b && b - a < 0x8000) || (a > b && a - b > 0x8000)
+}
+
+pub fn sna16lte(a: u16, b: u16) -> bool { a == b || sna16lt(a, b) }
+
+pub fn sna16gt(a: u16, b: u16) -> bool {
+    (a < b && b - a >= 0x8000) || (a > b && a - b <= 0x8000)
+}
+
+/// Zero bytes needed after `len` bytes to reach a multiple of four.
+pub fn padding_size(len: u64) -> u64 { (4 - len % 4) % 4 }
+
+pub fn push_zeros(mut out: Vec<u8>, count: u64) {
+    for _i in 0..count { out.push_byte(0) }
+}

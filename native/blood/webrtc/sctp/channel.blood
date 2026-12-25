@@ -1,0 +1,135 @@
+/// Pairs channel ids with SCTP stream ids, mirroring `str0m::channel::ChannelHandler`.
+namespace webrtc.channel
+
+priv struct ChannelAllocation {
+    id: ChannelId
+    /// Unknown until we know whether we are the client, or while an earlier use of the id is reset.
+    stream_id: Option<u16> = .None
+    /// The stream id both sides agreed on, if any.
+    negotiated: Option<u16> = .None
+    /// Held until the stream is opened.
+    config: Option<ChannelConfig> = .None
+}
+
+pub struct ChannelHandler {
+    priv allocations: Vec<ChannelAllocation>
+    priv next_id: u64
+    /// Ids of closed streams whose reset is not finished, once for each generation.
+    priv held: Vec<u16>
+}
+
+pub fn ChannelHandler.new() -> ChannelHandler { ChannelHandler { allocations: [], next_id: 0, held: [] } }
+
+/// Reserves a channel. [[ChannelHandler.confirm]] makes it real. A negotiated stream id must be unused.
+pub fn ChannelHandler.new_channel(mut h: ChannelHandler, config: ChannelConfig) -> ChannelId {
+    if config.negotiated is .Some(id) {
+        let exists = h.allocations.any { a => a.stream_id == .Some(id) || a.negotiated == .Some(id) }
+        assert !exists
+    }
+    let id = take_id(mut h)
+    h.allocations.push(ChannelAllocation { id, negotiated: config.negotiated })
+    id
+}
+
+priv fn take_id(mut h: ChannelHandler) -> ChannelId {
+    let id = ChannelId { value: h.next_id }
+    h.next_id += 1
+    id
+}
+
+pub fn ChannelHandler.confirm(mut h: ChannelHandler, id: ChannelId, move config: ChannelConfig) {
+    let at = h.allocations.find_index { a => a.id == id }
+    assert at.is_some()
+    if at is .Some(i) { h.allocations[i].config = .Some(move config) }
+}
+
+pub fn ChannelHandler.channel_id_by_stream_id(h: ChannelHandler, stream_id: u16) -> Option<ChannelId> {
+    for a in h.allocations { if a.stream_id == .Some(stream_id) { return .Some(a.id) } }
+    .None
+}
+
+pub fn ChannelHandler.stream_id_by_channel_id(h: ChannelHandler, id: ChannelId) -> Option<u16> {
+    for a in h.allocations { if a.id == id { return a.stream_id } }
+    .None
+}
+
+/// Gives confirmed channels their stream id and opens them. Call it after [[webrtc.sctp.RtcSctp.handle_timeout]].
+pub fn ChannelHandler.handle_timeout(mut h: ChannelHandler, mut sctp: webrtc.sctp.RtcSctp) {
+    if !sctp.is_inited() { return }
+    do_allocations(mut h, sctp)
+    open_channels(mut h, mut sctp)
+}
+
+priv fn need_allocation(h: ChannelHandler) -> bool {
+    for a in h.allocations {
+        if a.stream_id.is_some() { continue }
+        if a.negotiated is .Some(want) { if h.held.contains(want) { continue } }
+        return true
+    }
+    false
+}
+
+priv fn do_allocations(mut h: ChannelHandler, sctp: webrtc.sctp.RtcSctp) {
+    if !need_allocation(h) { return }
+    let taken = h.held.clone()
+    for a in h.allocations { if a.stream_id is .Some(id) { taken.push(id) } }
+    // RFC 8831: the client uses even ids, the server odd ones.
+    let base: u16 = if sctp.is_client() { 0 } else { 1 }
+    for a in mut h.allocations {
+        if a.stream_id.is_some() { continue }
+        if a.negotiated is .Some(want) {
+            if !taken.contains(want) {
+                a.stream_id = .Some(want)
+                taken.push(want)
+            }
+            continue
+        }
+        let proposed = base
+        while taken.contains(proposed) && proposed < 0xFFFD { proposed += 2 }
+        if taken.contains(proposed) { continue }
+        a.stream_id = .Some(proposed)
+        taken.push(proposed)
+    }
+}
+
+priv fn open_channels(mut h: ChannelHandler, mut sctp: webrtc.sctp.RtcSctp) {
+    for a in mut h.allocations {
+        let .Some(stream_id) = a.stream_id else { continue }
+        match move std.mem.replace(mut a.config, .None) {
+            .Some(config) => { sctp.open_stream(stream_id, move config) }
+            .None => {}
+        }
+    }
+}
+
+/// Due at once while a channel can be given a stream id or opened.
+pub fn ChannelHandler.poll_timeout(h: ChannelHandler, sctp: webrtc.sctp.RtcSctp) -> Option<u64> {
+    if !sctp.is_inited() { return .None }
+    let need_open = h.allocations.any { a => a.config.is_some() && a.stream_id.is_some() }
+    if need_open || need_allocation(h) { .Some(webrtc.ALREADY_HAPPENED) } else { .None }
+}
+
+/// Makes a channel for a stream the peer opened, if there is none.
+pub fn ChannelHandler.ensure_channel_id_for(mut h: ChannelHandler, stream_id: u16) {
+    if h.channel_id_by_stream_id(stream_id).is_some() { return }
+    let id = take_id(mut h)
+    h.allocations.push(ChannelAllocation { id, stream_id: .Some(stream_id) })
+}
+
+pub fn ChannelHandler.close_channel(h: ChannelHandler, id: ChannelId, mut sctp: webrtc.sctp.RtcSctp) {
+    if h.stream_id_by_channel_id(id) is .Some(stream_id) { sctp.close_stream(stream_id) }
+}
+
+/// A reset finished. The id is free once this was called for every generation that held it.
+pub fn ChannelHandler.stream_reset_complete(mut h: ChannelHandler, stream_id: u16) {
+    if h.held.find_index({ x => x == stream_id }) is .Some(i) { let _ = h.held.try_remove(i) }
+}
+
+/// No reset can finish any more, so no id needs to be held.
+pub fn ChannelHandler.association_lost(mut h: ChannelHandler) { h.held.clear() }
+
+/// Forgets a closed channel. With `reset_pending` its stream id stays unused until the reset finishes.
+pub fn ChannelHandler.remove_channel(mut h: ChannelHandler, id: ChannelId, reset_pending: bool) {
+    if reset_pending { if h.stream_id_by_channel_id(id) is .Some(stream_id) { h.held.push(stream_id) } }
+    h.allocations.retain { a => a.id != id }
+}

@@ -1,0 +1,71 @@
+/// A map keyed by stream id. The peer picks the ids, so this uses a direct index instead of a hash.
+namespace webrtc.sctp.proto
+
+pub struct ByStream<T> {
+    /// `slot[id]` is one more than the position in `ids` and `items`, or zero.
+    priv slot: Vec<u32>
+    pub ids: Vec<u16>
+    pub items: Vec<T>
+}
+
+pub fn ByStream.new<T>() -> ByStream<T> { ByStream<T> { slot: [], ids: [], items: [] } }
+
+/// Where the entry of `id` is in `items`, until the next insert or remove.
+pub fn ByStream.find<T>(m: ByStream<T>, id: u16) -> Option<u64> {
+    let at = id.to_u64()
+    if at >= m.slot.len() || m.slot[at] == 0 { return .None }
+    .Some(m.slot[at].to_u64() - 1)
+}
+
+pub fn ByStream.contains<T>(m: ByStream<T>, id: u16) -> bool { m.find(id).is_some() }
+
+/// Adds an entry for an `id` that has none, and returns its position.
+pub fn ByStream.add<T>(mut m: ByStream<T>, id: u16, move x: T) -> u64 {
+    let at = id.to_u64()
+    while m.slot.len() <= at { m.slot.push(0) }
+    m.ids.push(id)
+    m.items.push(move x)
+    m.slot[at] = m.items.len().to_u32()
+    m.items.len() - 1
+}
+
+pub fn ByStream.remove<T>(mut m: ByStream<T>, id: u16) -> Option<T> {
+    let .Some(i) = m.find(id) else { return .None }
+    m.slot[id.to_u64()] = 0
+    let last = m.ids.len() - 1
+    if i != last { m.slot[m.ids[last].to_u64()] = (i + 1).to_u32() }
+    let _ = m.ids.swap_remove(i) ?? 0
+    try { .Some(m.items.swap_remove(i)?) } catch { _ => .None }
+}
+
+pub fn ByStream.clear<T>(mut m: ByStream<T>) {
+    m.slot.clear()
+    m.ids.clear()
+    m.items.clear()
+}
+
+/// How many times each stream id was added.
+pub struct StreamCounts { priv counts: ByStream<u64> }
+
+pub fn StreamCounts.new() -> StreamCounts { StreamCounts { counts: ByStream.new() } }
+
+pub fn StreamCounts.add(mut c: StreamCounts, id: u16) {
+    match c.counts.find(id) {
+        .Some(i) => { c.counts.items[i] += 1 }
+        .None => { let _ = c.counts.add(id, 1) }
+    }
+}
+
+pub fn StreamCounts.contains(c: StreamCounts, id: u16) -> bool { c.counts.contains(id) }
+
+/// Takes back one addition of `id`, if there is one.
+pub fn StreamCounts.take_one(mut c: StreamCounts, id: u16) -> bool {
+    let .Some(i) = c.counts.find(id) else { return false }
+    c.counts.items[i] -= 1
+    if c.counts.items[i] == 0 { let _ = c.counts.remove(id) }
+    true
+}
+
+pub fn StreamCounts.remove_all(mut c: StreamCounts, id: u16) { let _ = c.counts.remove(id) }
+
+pub fn StreamCounts.clear(mut c: StreamCounts) { c.counts.clear() }

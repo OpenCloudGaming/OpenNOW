@@ -1,0 +1,103 @@
+/// Retransmission timers and the round-trip estimate they use.
+namespace webrtc.sctp.proto
+
+pub const ACK_INTERVAL_MS: u64 = 200
+pub const RTO_INITIAL_MS: u64 = 3000
+pub const RTO_MIN_MS: u64 = 1000
+pub const RTO_MAX_MS: u64 = 60000
+
+@derive(Copy, Eq)
+pub enum Timer { T1Init, T1Cookie, T2Shutdown, T3Rtx, Reconfig, Ack }
+
+/// In the order in which Rust handles timers that expire together.
+pub const TIMERS: [Timer; 6] = [.T1Init, .T1Cookie, .T2Shutdown, .T3Rtx, .Reconfig, .Ack]
+
+priv fn index(t: Timer) -> u64 {
+    match t { .T1Init => 0, .T1Cookie => 1, .T2Shutdown => 2, .T3Rtx => 3, .Reconfig => 4, .Ack => 5 }
+}
+
+pub struct TimerTable {
+    priv at: [Option<u64>; 6]
+    priv retrans: [u64; 6]
+    /// The next expiry does not count towards the back-off.
+    priv no_error_count: [bool; 6]
+}
+
+pub fn TimerTable.new() -> TimerTable {
+    TimerTable { at: [.None; 6], retrans: [0; 6], no_error_count: [false; 6] }
+}
+
+pub fn TimerTable.next_timeout(t: TimerTable) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..6 { next = webrtc.earliest(next, t.at[i]) }
+    next
+}
+
+/// Doubles `interval_ms` for every expiry since the last stop, except for the ack timer.
+pub fn TimerTable.start(mut t: TimerTable, timer: Timer, now: u64, interval_ms: u64) {
+    let i = index(timer)
+    let ms = if timer == .Ack {
+        interval_ms
+    } else if t.retrans[i] < 31 {
+        std.num.min(interval_ms << t.retrans[i], RTO_MAX_MS)
+    } else {
+        RTO_MAX_MS
+    }
+    t.at[i] = .Some(webrtc.after(now, ms * webrtc.NS_PER_MS))
+}
+
+/// Starts the timer unless it already runs towards `now` or later.
+pub fn TimerTable.restart_if_stale(mut t: TimerTable, timer: Timer, now: u64, interval_ms: u64) {
+    if t.at[index(timer)] is .Some(at) { if at >= now { return } }
+    t.start(timer, now, interval_ms)
+}
+
+pub fn TimerTable.stop(mut t: TimerTable, timer: Timer) {
+    let i = index(timer)
+    t.at[i] = .None
+    t.retrans[i] = 0
+    t.no_error_count[i] = false
+}
+
+/// Stops the timer but keeps its back-off, and leaves the next expiry out of it.
+pub fn TimerTable.pause(mut t: TimerTable, timer: Timer) {
+    t.at[index(timer)] = .None
+    t.no_error_count[index(timer)] = true
+}
+
+/// Clears the timer if it has expired, and says whether it had.
+pub fn TimerTable.take_expired(mut t: TimerTable, timer: Timer, now: u64) -> bool {
+    let i = index(timer)
+    let .Some(at) = t.at[i] else { return false }
+    if at > now { return false }
+    if t.no_error_count[i] { t.no_error_count[i] = false } else { t.retrans[i] += 1 }
+    t.at[i] = .None
+    true
+}
+
+pub struct RtoManager { priv srtt: u64, priv rttvar: f64, priv rto: u64 }
+
+pub fn RtoManager.new() -> RtoManager { RtoManager { srtt: 0, rttvar: 0.0, rto: RTO_INITIAL_MS } }
+
+pub fn RtoManager.rto(m: RtoManager) -> u64 { m.rto }
+
+/// Takes a round trip measured between two instants. Returns the smoothed value in milliseconds.
+pub fn RtoManager.measure(mut m: RtoManager, since: u64, now: u64) -> u64 {
+    m.set_new_rtt(elapsed_ms(since, now))
+}
+
+pub fn RtoManager.set_new_rtt(mut m: RtoManager, rtt: u64) -> u64 {
+    if m.srtt == 0 {
+        m.srtt = rtt
+        m.rttvar = rtt.to_f64() / 2.0
+    } else {
+        let diff = if m.srtt > rtt { m.srtt - rtt } else { rtt - m.srtt }
+        m.rttvar = (6.0 * m.rttvar + 2.0 * diff.to_f64()) / 8.0
+        m.srtt = (7 * m.srtt + rtt) / 8
+    }
+    m.rto = std.num.min(std.num.max(m.srtt + (4.0 * m.rttvar).to_u64(), RTO_MIN_MS), RTO_MAX_MS)
+    m.srtt
+}
+
+/// Whole milliseconds between two instants.
+pub fn elapsed_ms(since: u64, now: u64) -> u64 { webrtc.since(now, since) / webrtc.NS_PER_MS }

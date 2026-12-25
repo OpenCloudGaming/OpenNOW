@@ -1,0 +1,196 @@
+/// The variable-length parameters of INIT, HEARTBEAT and RE-CONFIG chunks.
+namespace webrtc.sctp.proto
+
+pub const PARAM_HEADER: u64 = 4
+
+pub const PT_HEARTBEAT_INFO: u16 = 1
+pub const PT_STATE_COOKIE: u16 = 7
+pub const PT_OUT_SSN_RESET_REQ: u16 = 13
+pub const PT_RECONFIG_RESP: u16 = 16
+pub const PT_RANDOM: u16 = 32770
+pub const PT_CHUNK_LIST: u16 = 32771
+pub const PT_REQ_HMAC_ALGO: u16 = 32772
+pub const PT_SUPPORTED_EXT: u16 = 32776
+pub const PT_FORWARD_TSN_SUPP: u16 = 49152
+
+@derive(Copy, Eq, Show)
+pub enum ReconfigResult {
+    SuccessNop
+    SuccessPerformed
+    Denied
+    ErrorWrongSsn
+    ErrorRequestAlreadyInProgress
+    ErrorBadSequenceNumber
+    InProgress
+    Unknown
+}
+
+pub fn ReconfigResult.from_u32(v: u32) -> ReconfigResult {
+    match v {
+        0 => .SuccessNop,
+        1 => .SuccessPerformed,
+        2 => .Denied,
+        3 => .ErrorWrongSsn,
+        4 => .ErrorRequestAlreadyInProgress,
+        5 => .ErrorBadSequenceNumber,
+        6 => .InProgress,
+        _ => .Unknown,
+    }
+}
+
+pub fn ReconfigResult.to_wire(r: ReconfigResult) -> u32 {
+    match r {
+        .SuccessNop => 0,
+        .SuccessPerformed => 1,
+        .Denied => 2,
+        .ErrorWrongSsn => 3,
+        .ErrorRequestAlreadyInProgress => 4,
+        .ErrorBadSequenceNumber => 5,
+        .InProgress => 6,
+        .Unknown => 7,
+    }
+}
+
+/// Asks the peer to forget the sequence numbers of these streams once it has everything up to
+/// `sender_last_tsn`. An empty list means all streams.
+@derive(Eq)
+pub struct OutgoingReset {
+    pub request_sequence_number: u32 = 0
+    pub response_sequence_number: u32 = 0
+    pub sender_last_tsn: u32 = 0
+    pub stream_identifiers: Vec<u16> = []
+}
+
+pub fn OutgoingReset.affects(r: OutgoingReset, stream_id: u16) -> bool {
+    r.stream_identifiers.is_empty() || r.stream_identifiers.contains(stream_id)
+}
+
+@derive(Copy, Eq)
+pub struct ReconfigResponse { pub response_sequence_number: u32, pub result: ReconfigResult }
+
+@derive(Eq)
+pub enum Param {
+    ForwardTsnSupported
+    SupportedExtensions(Vec<u8>)
+    Random(Vec<u8>)
+    RequestedHmacAlgorithm(Vec<u16>)
+    ChunkList(Vec<u8>)
+    StateCookie(Vec<u8>)
+    HeartbeatInfo(Vec<u8>)
+    OutgoingReset(OutgoingReset)
+    ReconfigResponse(ReconfigResponse)
+    /// A type this side does not know, but whose sender allows it to be skipped.
+    Unknown { typ: u16, value: Vec<u8> }
+}
+
+pub fn Param.typ(p: Param) -> u16 {
+    match p {
+        .ForwardTsnSupported => PT_FORWARD_TSN_SUPP,
+        .SupportedExtensions(_) => PT_SUPPORTED_EXT,
+        .Random(_) => PT_RANDOM,
+        .RequestedHmacAlgorithm(_) => PT_REQ_HMAC_ALGO,
+        .ChunkList(_) => PT_CHUNK_LIST,
+        .StateCookie(_) => PT_STATE_COOKIE,
+        .HeartbeatInfo(_) => PT_HEARTBEAT_INFO,
+        .OutgoingReset(_) => PT_OUT_SSN_RESET_REQ,
+        .ReconfigResponse(_) => PT_RECONFIG_RESP,
+        .Unknown { typ, value: _ } => typ,
+    }
+}
+
+/// The length this parameter has when written, which can be less than the length it was read with.
+/// Chunk parsing steps by this value, as Rust does.
+pub fn Param.value_length(p: Param) -> u64 {
+    match p {
+        .ForwardTsnSupported => 0,
+        .SupportedExtensions(v) | .Random(v) | .ChunkList(v) | .StateCookie(v) | .HeartbeatInfo(v) => v.len(),
+        .RequestedHmacAlgorithm(v) => 2 * v.len(),
+        .OutgoingReset(r) => 12 + 2 * r.stream_identifiers.len(),
+        .ReconfigResponse(_) => 8,
+        .Unknown { typ: _, value } => value.len(),
+    }
+}
+
+/// Reads the parameter at the front of `raw`; bytes after it are ignored.
+pub fn Param.parse(raw: [u8]) -> Param fails { ProtoError } {
+    if raw.len() < PARAM_HEADER { fail .ParamHeaderTooShort }
+    let typ = std.bytes.load_u16_be(raw, 0)
+    let len = std.bytes.load_u16_be(raw, 2).to_u64()
+    let known = typ == PT_FORWARD_TSN_SUPP || typ == PT_SUPPORTED_EXT || typ == PT_RANDOM || typ == PT_REQ_HMAC_ALGO
+        || typ == PT_CHUNK_LIST || typ == PT_STATE_COOKIE || typ == PT_HEARTBEAT_INFO || typ == PT_OUT_SSN_RESET_REQ
+        || typ == PT_RECONFIG_RESP
+    if !known && typ < 0x8000 { fail .ParamTypeUnhandled(typ) }
+    if len < PARAM_HEADER || raw.len() < len { fail .ParamHeaderTooShort }
+    let value: [u8] = raw[PARAM_HEADER..len]
+    match typ {
+        PT_FORWARD_TSN_SUPP => .ForwardTsnSupported,
+        PT_SUPPORTED_EXT => .SupportedExtensions(value.to_vec()),
+        PT_RANDOM => .Random(value.to_vec()),
+        PT_REQ_HMAC_ALGO => .RequestedHmacAlgorithm(parse_hmac(value)?),
+        PT_CHUNK_LIST => .ChunkList(value.to_vec()),
+        PT_STATE_COOKIE => .StateCookie(value.to_vec()),
+        PT_HEARTBEAT_INFO => .HeartbeatInfo(value.to_vec()),
+        PT_OUT_SSN_RESET_REQ => .OutgoingReset(parse_outgoing_reset(value)?),
+        PT_RECONFIG_RESP => .ReconfigResponse(parse_reconfig_response(value)?),
+        _ => Param.Unknown { typ, value: value.to_vec() },
+    }
+}
+
+priv fn parse_hmac(value: [u8]) -> Vec<u16> fails { ProtoError } {
+    let algorithms: Vec<u16> = []
+    let at: u64 = 0
+    while at + 1 < value.len() {
+        let a = std.bytes.load_u16_be(value, at)
+        if a != 1 && a != 3 { fail .InvalidAlgorithmType }
+        algorithms.push(a)
+        at += 2
+    }
+    algorithms
+}
+
+priv fn parse_outgoing_reset(value: [u8]) -> OutgoingReset fails { ProtoError } {
+    if value.len() < 12 { fail .SsnResetRequestParamTooShort }
+    if value.len() % 2 != 0 { fail .SsnResetRequestParamInvalidLength }
+    let ids: Vec<u16> = []
+    let at: u64 = 12
+    while at < value.len() {
+        ids.push(std.bytes.load_u16_be(value, at))
+        at += 2
+    }
+    OutgoingReset {
+        request_sequence_number: std.bytes.load_u32_be(value, 0)
+        response_sequence_number: std.bytes.load_u32_be(value, 4)
+        sender_last_tsn: std.bytes.load_u32_be(value, 8)
+        stream_identifiers: ids
+    }
+}
+
+priv fn parse_reconfig_response(value: [u8]) -> ReconfigResponse fails { ProtoError } {
+    if value.len() < 8 { fail .ReconfigRespParamTooShort }
+    ReconfigResponse {
+        response_sequence_number: std.bytes.load_u32_be(value, 0)
+        result: ReconfigResult.from_u32(std.bytes.load_u32_be(value, 4))
+    }
+}
+
+/// Appends the parameter without padding.
+pub fn Param.write(p: Param, mut out: Vec<u8>) {
+    out.push_u16_be(p.typ())
+    out.push_u16_be((p.value_length() + PARAM_HEADER).to_u16())
+    match p {
+        .ForwardTsnSupported => {}
+        .SupportedExtensions(v) | .Random(v) | .ChunkList(v) | .StateCookie(v) | .HeartbeatInfo(v) => { out.push_bytes(v) }
+        .RequestedHmacAlgorithm(v) => { for a in v { out.push_u16_be(a) } }
+        .OutgoingReset(r) => {
+            out.push_u32_be(r.request_sequence_number)
+            out.push_u32_be(r.response_sequence_number)
+            out.push_u32_be(r.sender_last_tsn)
+            for id in r.stream_identifiers { out.push_u16_be(id) }
+        }
+        .ReconfigResponse(r) => {
+            out.push_u32_be(r.response_sequence_number)
+            out.push_u32_be(r.result.to_wire())
+        }
+        .Unknown { typ: _, value } => { out.push_bytes(value) }
+    }
+}

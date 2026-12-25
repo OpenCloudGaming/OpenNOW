@@ -1,0 +1,269 @@
+/// Puts the fragments of one stream back together and hands out whole messages in order.
+namespace webrtc.sctp.proto
+
+/// The fragments of one message, in serial order.
+pub struct Fragments {
+    pub ssn: u16
+    pub payload_type: PayloadProtocolIdentifier
+    pub chunks: Vec<DataChunk>
+}
+
+/// A whole message taken from a stream.
+pub struct Message { pub payload_type: PayloadProtocolIdentifier, pub data: Vec<u8> }
+
+pub fn Fragments.len(f: Fragments) -> u64 {
+    let n: u64 = 0
+    for c in f.chunks { n += c.size }
+    n
+}
+
+priv fn insert_by_tsn(mut chunks: Vec<DataChunk>, move c: DataChunk) {
+    let at = chunks.len()
+    while at > 0 && !sna32lt(chunks[at - 1].tsn, c.tsn) { at -= 1 }
+    chunks.insert(at, move c) ?? ()
+}
+
+priv fn add_fragment(mut f: Fragments, move c: DataChunk) -> bool {
+    for x in f.chunks { if x.tsn == c.tsn { return false } }
+    insert_by_tsn(mut f.chunks, move c)
+    f.is_complete()
+}
+
+pub fn Fragments.is_complete(f: Fragments) -> bool {
+    let n = f.chunks.len()
+    if n == 0 || !f.chunks[0].beginning_fragment || !f.chunks[n - 1].ending_fragment { return false }
+    for i in 1..n { if f.chunks[i].tsn != f.chunks[i - 1].tsn.wrapping_add(1) { return false } }
+    true
+}
+
+/// Whether a fragment this message still needs is at or before `cumulative_tsn`, so it never comes.
+priv fn misses_tsn_through(f: Fragments, cumulative_tsn: u32) -> bool {
+    let n = f.chunks.len()
+    if n == 0 { return false }
+    if !f.chunks[0].beginning_fragment && sna32lte(f.chunks[0].tsn.wrapping_sub(1), cumulative_tsn) { return true }
+    for i in 1..n {
+        let missing = f.chunks[i - 1].tsn.wrapping_add(1)
+        if missing != f.chunks[i].tsn && sna32lte(missing, cumulative_tsn) { return true }
+    }
+    !f.chunks[n - 1].ending_fragment && sna32lte(f.chunks[n - 1].tsn.wrapping_add(1), cumulative_tsn)
+}
+
+priv fn into_message(move f: Fragments) -> Message {
+    let payload_type = f.payload_type
+    let total = f.len()
+    let data: Vec<u8> = []
+    if f.chunks.len() == 1 {
+        data = std.mem.replace(mut f.chunks[0].user_data, [])
+    } else {
+        data.reserve(total)
+        for c in f.chunks { data.push_bytes(c.user_data) }
+    }
+    Message { payload_type, data }
+}
+
+pub struct ReassemblyQueue {
+    pub next_ssn: u16
+    /// By sequence number; some may be incomplete.
+    pub ordered: Vec<Fragments>
+    /// Complete messages only.
+    pub unordered: Vec<Fragments>
+    pub unordered_chunks: Vec<DataChunk>
+    pub n_bytes: u64
+    priv max_message_size: u64
+}
+
+pub fn ReassemblyQueue.new(max_message_size: u32) -> ReassemblyQueue {
+    ReassemblyQueue { next_ssn: 0, ordered: [], unordered: [], unordered_chunks: [], n_bytes: 0, max_message_size: max_message_size.to_u64() }
+}
+
+/// Adds a chunk. Returns whether that completed a message.
+pub fn ReassemblyQueue.push(mut q: ReassemblyQueue, move c: DataChunk) -> bool fails { ProtoError } {
+    if c.unordered {
+        if unordered_size_with(q, c) > q.max_message_size { fail .InboundPacketTooLarge }
+        q.n_bytes += c.size
+        insert_by_tsn(mut q.unordered_chunks, move c)
+        return take_complete_unordered(mut q)
+    }
+    let ssn = c.stream_sequence_number
+    let found = q.ordered.find_index { f => f.ssn == ssn }
+    let existing = match found { .Some(i) => q.ordered[i].len(), .None => 0 }
+    if existing + c.size > q.max_message_size { fail .InboundPacketTooLarge }
+    if sna16lt(ssn, q.next_ssn) { return false }
+    q.n_bytes += c.size
+    if found is .Some(i) { return add_fragment(mut q.ordered[i], move c) }
+    let f = Fragments { ssn, payload_type: c.payload_type, chunks: [] }
+    let complete = add_fragment(mut f, move c)
+    let at = q.ordered.len()
+    while at > 0 && !sna16lt(q.ordered[at - 1].ssn, ssn) { at -= 1 }
+    q.ordered.insert(at, move f) ?? ()
+    complete
+}
+
+/// The size of the run of fragments `c` would join.
+priv fn unordered_size_with(q: ReassemblyQueue, c: DataChunk) -> u64 {
+    let total = c.size
+    let n = q.unordered_chunks.len()
+    if !c.beginning_fragment {
+        let want = c.tsn.wrapping_sub(1)
+        let i = n
+        while i > 0 && q.unordered_chunks[i - 1].tsn != want { i -= 1 }
+        while i > 0 && q.unordered_chunks[i - 1].tsn == want {
+            total += q.unordered_chunks[i - 1].size
+            want = want.wrapping_sub(1)
+            if q.unordered_chunks[i - 1].beginning_fragment { break }
+            i -= 1
+        }
+    }
+    if !c.ending_fragment {
+        let want = c.tsn.wrapping_add(1)
+        let i = n
+        while i > 0 && q.unordered_chunks[i - 1].tsn != want { i -= 1 }
+        if i > 0 {
+            i -= 1
+            while i < n && q.unordered_chunks[i].tsn == want {
+                total += q.unordered_chunks[i].size
+                want = want.wrapping_add(1)
+                if q.unordered_chunks[i].ending_fragment { break }
+                i += 1
+            }
+        }
+    }
+    total
+}
+
+/// Moves the first whole unordered message to `unordered`, if there is one.
+priv fn take_complete_unordered(mut q: ReassemblyQueue) -> bool {
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    for i in 0..q.unordered_chunks.len() {
+        if q.unordered_chunks[i].beginning_fragment {
+            start = .Some(i)
+        } else {
+            if start.is_none() { continue }
+            if q.unordered_chunks[i].tsn != q.unordered_chunks[i - 1].tsn.wrapping_add(1) {
+                start = .None
+                continue
+            }
+        }
+        if q.unordered_chunks[i].ending_fragment {
+            end = .Some(i)
+            break
+        }
+    }
+    let .Some(from) = start else { return false }
+    let .Some(to) = end else { return false }
+    let chunks: Vec<DataChunk> = Vec.with_capacity(to + 1 - from)
+    for i in from..to + 1 { chunks.push(std.mem.replace(mut q.unordered_chunks[i], DataChunk {})) }
+    for i in to + 1..q.unordered_chunks.len() { q.unordered_chunks.swap(i, i - chunks.len()) }
+    q.unordered_chunks.truncate(q.unordered_chunks.len() - chunks.len())
+    let payload_type = chunks[0].payload_type
+    q.unordered.push(Fragments { ssn: 0, payload_type, chunks })
+    true
+}
+
+pub fn ReassemblyQueue.is_readable(q: ReassemblyQueue) -> bool {
+    if !q.unordered.is_empty() { return true }
+    !q.ordered.is_empty() && q.ordered[0].is_complete() && sna16lte(q.ordered[0].ssn, q.next_ssn)
+}
+
+/// Takes the next message, unordered ones first.
+pub fn ReassemblyQueue.read(mut q: ReassemblyQueue) -> Option<Message> {
+    let taken: Option<Fragments> = .None
+    if !q.unordered.is_empty() {
+        taken = q.unordered.try_remove(0)
+    } else {
+        if !q.is_readable() { return .None }
+        if q.ordered[0].ssn == q.next_ssn { q.next_ssn = q.next_ssn.wrapping_add(1) }
+        taken = q.ordered.try_remove(0)
+    }
+    match move taken {
+        .Some(f) => {
+            subtract(mut q, f.len())
+            .Some(into_message(move f))
+        }
+        .None => .None,
+    }
+}
+
+priv fn subtract(mut q: ReassemblyQueue, n: u64) { q.n_bytes = webrtc.since(q.n_bytes, n) }
+
+/// Drops incomplete messages up to `last_ssn` and moves on to the one after it.
+pub fn ReassemblyQueue.forward_ordered(mut q: ReassemblyQueue, last_ssn: u16) {
+    let dropped: u64 = 0
+    for f in q.ordered { if sna16lte(f.ssn, last_ssn) && !f.is_complete() { dropped += f.len() } }
+    subtract(mut q, dropped)
+    q.ordered.retain { f => !sna16lte(f.ssn, last_ssn) || f.is_complete() }
+    if sna16lte(q.next_ssn, last_ssn) { q.next_ssn = last_ssn.wrapping_add(1) }
+}
+
+/// As [[ReassemblyQueue.forward_ordered]], for a skip that was kept across a stream reset. Messages
+/// with TSNs after `new_cumulative_tsn` are left alone.
+pub fn ReassemblyQueue.forward_ordered_bounded(mut q: ReassemblyQueue, last_ssn: u16, new_cumulative_tsn: u32) {
+    let first_unaffected: Option<u16> = .None
+    let dropped: u64 = 0
+    for f in q.ordered {
+        if !sna16lte(f.ssn, last_ssn) { continue }
+        let affected = misses_tsn_through(f, new_cumulative_tsn)
+        if f.is_complete() {
+            affected = true
+            for c in f.chunks { if sna32gt(c.tsn, new_cumulative_tsn) { affected = false } }
+        } else if affected {
+            dropped += f.len()
+        }
+        if !affected {
+            match first_unaffected {
+                .Some(first) => { if sna16lt(f.ssn, first) { first_unaffected = .Some(f.ssn) } }
+                .None => { first_unaffected = .Some(f.ssn) }
+            }
+        }
+    }
+    subtract(mut q, dropped)
+    q.ordered.retain { f => !sna16lte(f.ssn, last_ssn) || f.is_complete() || !misses_tsn_through(f, new_cumulative_tsn) }
+    let next = first_unaffected ?? last_ssn.wrapping_add(1)
+    if sna16lt(q.next_ssn, next) { q.next_ssn = next }
+}
+
+priv fn is_covered(f: Fragments, cumulative_tsn: u32) -> bool {
+    if !f.is_complete() { return misses_tsn_through(f, cumulative_tsn) }
+    for c in f.chunks { if !sna32lte(c.tsn, cumulative_tsn) { return false } }
+    true
+}
+
+/// How far a kept skip to `last_ssn` can be applied now without passing a message that may still come.
+pub fn ReassemblyQueue.applicable_forward_ordered(q: ReassemblyQueue, last_ssn: u16, new_cumulative_tsn: u32, peer_last_tsn: u32) -> Option<u16> {
+    if sna16gt(q.next_ssn, last_ssn) { return .Some(last_ssn) }
+    let first_later_tsn: Option<u32> = .None
+    for f in q.ordered {
+        if f.ssn == last_ssn && (f.ssn == q.next_ssn || is_covered(f, new_cumulative_tsn)) { return .Some(last_ssn) }
+        if f.ssn != last_ssn && !sna16gt(f.ssn, last_ssn) { continue }
+        for c in f.chunks {
+            match first_later_tsn {
+                .Some(first) => { if sna32lt(c.tsn, first) { first_later_tsn = .Some(c.tsn) } }
+                .None => { first_later_tsn = .Some(c.tsn) }
+            }
+        }
+    }
+    if first_later_tsn is .Some(first) { if sna32lte(first, peer_last_tsn) { return .Some(last_ssn) } }
+    let reached: Option<u16> = .None
+    for f in q.ordered {
+        if (f.ssn != q.next_ssn && !sna16gt(f.ssn, q.next_ssn)) || !sna16lt(f.ssn, last_ssn) { continue }
+        if !is_covered(f, new_cumulative_tsn) && (f.chunks.is_empty() || !sna32lte(f.chunks[0].tsn, peer_last_tsn)) { continue }
+        match reached {
+            .Some(last) => { if sna16gt(f.ssn, last) { reached = .Some(f.ssn) } }
+            .None => { reached = .Some(f.ssn) }
+        }
+    }
+    reached
+}
+
+/// Drops unordered fragments up to `new_cumulative_tsn`; whole messages stay.
+pub fn ReassemblyQueue.forward_unordered(mut q: ReassemblyQueue, new_cumulative_tsn: u32) {
+    let n: u64 = 0
+    let dropped: u64 = 0
+    while n < q.unordered_chunks.len() && !sna32gt(q.unordered_chunks[n].tsn, new_cumulative_tsn) {
+        dropped += q.unordered_chunks[n].size
+        n += 1
+    }
+    subtract(mut q, dropped)
+    q.unordered_chunks.drop_front(n)
+}
