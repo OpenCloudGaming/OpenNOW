@@ -12,7 +12,7 @@ fn resolve_host(host: str) -> std.sys.IpAddr fails { TransportError } {
     let octets: [u8; 4] = [0; 4]
     let count: u64 = 0
     for piece in std.text.split(label, "-") {
-        let octet = std.num.parse_u8(piece) catch { _ => { count = 5; break } }
+        let octet = std.num.parse_u8(piece) catch { std.Malformed { .. } => { count = 5; break }, std.Overflow { .. } => { count = 5; break } }
         if count < 4 { octets[count] = octet }
         count += 1
     }
@@ -81,7 +81,7 @@ fn parse_candidate(raw: str, endpoint: Option<std.sys.SocketAddr>) -> Option<web
 
 /// Whether `address` means nothing outside the server's own network.
 priv fn is_unreachable(address: str) -> bool {
-    let ip = std.sys.IpAddr.parse(address) catch { _ => return true }
+    let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => return true }
     match address_class(ip) { "public" | "multicast" => false, _ => true }
 }
 

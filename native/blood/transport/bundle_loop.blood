@@ -365,7 +365,8 @@ priv fn BundleLoop.receive_rtp(mut b: BundleLoop, w: ReceiverWorker, move packet
     let now = std.perf.now_ns()
     let ssrc = packet.header.ssrc.value
     let payload_type = packet.header.payload_type.value
-    if w.config.audio_track is .Some(track) && matches_audio_track(track, payload_type, ssrc) {
+    let audio = if w.config.audio_track is .Some(track) { matches_audio_track(track, payload_type, ssrc) } else { false }
+    if audio {
         b.audio.streams.authenticate(mut b.rtc, ssrc)
         b.audio.jitter.push(AudioPacket {
             ssrc

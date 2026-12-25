@@ -131,7 +131,7 @@ priv fn TransportWorker.receive_media(mut w: TransportWorker, move data: webrtc.
     let ssrc: Option<u32> = if w.rtc.stream_rx_ssrc(data.mid, data.rid) is .Some(source) { .Some(source.value) } else { .None }
     if is_video {
         w.traffic.video.assembled(keyframe, data.contiguous)
-        if w.video.mid is .Some(mid) && mid != data.mid { fail ended("multiple video tracks are unsupported") }
+        if (w.video.mid ?? data.mid) != data.mid { fail ended("multiple video tracks are unsupported") }
         w.video.mid = .Some(data.mid)
         let oversized = data.data.len() > MAX_VIDEO_BYTES
         if w.video.ssrc != ssrc || !data.contiguous || oversized { w.video.reference_ready = false }

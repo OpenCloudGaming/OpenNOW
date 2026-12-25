@@ -147,7 +147,7 @@ priv fn rtcp_feedback(sdp: str, kind: str) -> u64 {
     let count: u64 = 0
     for line in std.text.lines(sdp) {
         if !line.starts_with("a=rtcp-fb:") { continue }
-        let space = std.text.find(line, " ") catch { _ => continue }
+        let space = std.text.find(line, " ") catch { std.NotFound {} => continue }
         if std.text.trim_view(after(line, space + 1)) == kind { count += 1 }
     }
     count
