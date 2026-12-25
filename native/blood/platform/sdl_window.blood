@@ -244,17 +244,19 @@ fn StreamWindow.handle(mut w: StreamWindow, event: SdlEvent, stream: Extent) nee
 }
 
 /// Does to the mouse what the input rules asked for.
-priv fn StreamWindow.carry_out(mut w: StreamWindow) needs { SdlWindowCalls } {
+priv fn StreamWindow.carry_out(mut w: StreamWindow) needs { WindowHost } {
     for step in w.input.take_pointer_steps() {
         match step {
             .Lock => {
                 let _ = SdlWindowCalls.set_on(w.sdl.grab, w.window, 1)
                 let _ = SdlWindowCalls.set(w.sdl.relative_mouse, 1)
                 let _ = SdlWindowCalls.set(w.sdl.show_cursor, 0)
+                protocol.log.diagnostic("INFO", "stream-window", "External SDL mouse control mode: locked relative")
             }
             .Unlock => {
                 let _ = SdlWindowCalls.set(w.sdl.relative_mouse, 0)
                 let _ = SdlWindowCalls.set_on(w.sdl.grab, w.window, 0)
+                protocol.log.diagnostic("INFO", "stream-window", "External SDL mouse control mode: absolute cursor")
             }
             .Show => { let _ = SdlWindowCalls.set(w.sdl.show_cursor, 1) }
             .Hide => { let _ = SdlWindowCalls.set(w.sdl.show_cursor, 0) }
@@ -281,7 +283,7 @@ priv fn StreamWindow.close_pad(mut w: StreamWindow, instance: i32) needs { SdlWi
     w.pads = left
 }
 
-fn StreamWindow.pause_input(mut w: StreamWindow) needs { SdlWindowCalls } {
+fn StreamWindow.pause_input(mut w: StreamWindow) needs { WindowHost } {
     w.input.pause()
     w.carry_out()
 }
@@ -299,12 +301,12 @@ fn StreamWindow.resume_input(mut w: StreamWindow) needs { WindowHost } {
     w.open_pads()
 }
 
-fn StreamWindow.release_input(mut w: StreamWindow) needs { SdlWindowCalls } {
+fn StreamWindow.release_input(mut w: StreamWindow) needs { WindowHost } {
     w.input.release()
     w.carry_out()
 }
 
-fn StreamWindow.toggle_pointer_lock(mut w: StreamWindow) needs { SdlWindowCalls } {
+fn StreamWindow.toggle_pointer_lock(mut w: StreamWindow) needs { WindowHost } {
     w.input.toggle_pointer_lock()
     w.carry_out()
 }
@@ -325,6 +327,8 @@ fn StreamWindow.apply_cursor(mut w: StreamWindow, message: [u8], stream: Extent)
     if message.len() < 2 || message[0] > 1 { return }
     let (message_type, cursor_id) = (message[0], message[1])
     let was_visible = w.input.cursor == .Visible
+    let state = if cursor_state_for_message(message_type, cursor_id) == .Hidden { "Hidden" } else { "Visible" }
+    protocol.log.diagnostic("INFO", "cursor", "GFN cursor applied: sourceType=$message_type cursorId=$cursor_id state=$state bytes=${message.len()}")
     let drawn = w.input.apply_cursor(message_type, cursor_id, w.settings.draws_cursor)
     w.carry_out()
     if !drawn { return }
@@ -346,7 +350,7 @@ priv fn StreamWindow.cursor_for(mut w: StreamWindow, message_type: u8, cursor_id
     if message_type == 1 {
         match try w.sdl.custom_cursor(message) {
             .Ok(cursor) => { made = cursor }
-            .Err(e) => protocol.log.log_async("WARN", "cursor", "custom cursor $cursor_id could not be decoded: ${e.message}")
+            .Err(e) => protocol.log.diagnostic("WARN", "cursor", "GFN custom cursor $cursor_id could not be decoded: ${e.message}")
         }
     } else if known.is_none() { made = SdlWindowCalls.make(w.sdl.system_cursor, system_cursor_for(cursor_id)) }
     if known is .Some(at) {

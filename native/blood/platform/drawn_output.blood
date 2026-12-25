@@ -72,9 +72,9 @@ priv fn VulkanPainter.release(move v: VulkanPainter) needs { MediaHost } {
     presenter.drain_with { move none => foreign(move none) }
 }
 
-priv fn VulkanPainter.log_pacing(v: VulkanPainter, refresh: Option<u32>) needs { MediaHost } {
+priv fn VulkanPainter.log_pacing(v: VulkanPainter, what: str, refresh: Option<u32>) needs { MediaHost } {
     let display = match refresh { .Some(hz) => "${hz}Hz", .None => "unknown" }
-    protocol.log.log_async("INFO", "linux-present", "presentation pacing: stream=${v.fps}fps display=$display output=${v.pacer.presentation_hz().round()}Hz mode=${v.pacer.mode_name()}")
+    protocol.log.diagnostic("INFO", "linux-present", "Linux presentation $what: stream=${v.fps}fps display=$display output=${std.text.fmt_f64_fixed_ties_even(v.pacer.presentation_hz(), 1)}Hz mode=${v.pacer.mode_name()}")
 }
 
 priv fn VulkanPainter.resize(mut v: VulkanPainter, size: Extent) needs { MediaHost } fails { MediaError } {
@@ -152,7 +152,7 @@ fn DrawnOutput.open(output: OutputBuffers, settings: WindowSettings, stream: Med
             stream: Extent { width: std.num.max(stream.width, 1), height: std.num.max(stream.height, 1) }
             pacer: LinuxFramePacer.new(stream.fps, refresh, stream.cloud_gsync)
         }
-        painter.log_pacing(refresh)
+        painter.log_pacing("pacing", refresh)
         vulkan.push_linear(move painter)
     } else { match move (try WindowRenderer.open(surface.window)) { .Ok(ready) => renderer.push_linear(move ready), .Err(e) => { problem = .Some(e.message) } } }
     if problem.is_none() {
@@ -206,7 +206,7 @@ fn DrawnOutput.place(mut o: DrawnOutput, surface: protocol.RenderSurface) needs 
     let refresh = o.surface.window.refresh_rate()
     let fps = o.vulkan[0].fps
     if o.vulkan[0].pacer.reconfigure(fps, refresh) {
-        o.vulkan[0].log_pacing(refresh)
+        o.vulkan[0].log_pacing("pacing changed", refresh)
         o.pictures.clear()
     }
     let size = if o.surface.window.settings.external { o.surface.window.drawable_size() } else { Extent { width: rect.width, height: rect.height } }

@@ -85,6 +85,8 @@ linear struct WindowLoop {
     paused: bool = false
     /// Which decoder Linux sessions use. Found out for the first one.
     selection: Option<LinuxVideoSelection> = .None
+    /// How many more places of the picture go to the log.
+    logged_places: u32 = 12
     /// The Linux decoder failed once, so later sessions decode in software from the start.
     gave_up: Shared<std.sync.Atomic<bool>>
 }
@@ -162,6 +164,11 @@ priv fn WindowLoop.apply_window(mut w: WindowLoop, move asked: WindowCommand) ne
         }
         .Surface { surface, reply } => {
             w.surface = .Some(surface.clone())
+            if w.logged_places > 0 {
+                w.logged_places -= 1
+                let place = match surface.screen_rect { .Some(r) => "Some(RenderSurfaceRect { x: ${r.x}, y: ${r.y}, width: ${r.width}, height: ${r.height} })", .None => "None" }
+                protocol.log.diagnostic("INFO", "stream-window", "NVST surface-update visible=${surface.visible} rect=$place")
+            }
             let placed = w.place(surface)
             let _ = reply.try_send(placed)
             std.sync.Sink.release(move reply)

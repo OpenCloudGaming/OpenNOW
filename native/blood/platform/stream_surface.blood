@@ -44,7 +44,7 @@ fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, painter: Painter,
     if std.os.target() is .Linux && takes_input && sdl.driver_name() == "x11" {
         match move (try LinuxXInputController.start(captured.share())) {
             .Ok(controller) => mouse.push_linear(move controller)
-            .Err(e) => protocol.log.log_async("WARN", "raw-mouse", "Dedicated Linux XInput2 unavailable; retaining SDL raw motion: ${e.message}")
+            .Err(e) => protocol.log.diagnostic("WARN", "raw-mouse", "Dedicated Linux XInput2 unavailable; retaining SDL raw motion: ${e.message}")
         }
     }
     let owner: MouseOwner = if mouse.is_empty_linear() { .Sdl } else { .XInputWhileLocked }
@@ -65,12 +65,17 @@ fn StreamSurface.open(sdl: SdlVideo, settings: WindowSettings, painter: Painter,
             .Ok(controller) => {
                 raw_mouse.push_linear(move controller)
                 window.input.mouse_owner = .RawInput
+                protocol.log.diagnostic("INFO", "raw-mouse", "Dedicated Windows Raw Input mouse thread ready")
             }
-            .Err(e) => protocol.log.log_async("WARN", "raw-mouse", "Dedicated Windows Raw Input unavailable; retaining SDL motion: ${e.message}")
+            .Err(e) => protocol.log.diagnostic("WARN", "raw-mouse", "Dedicated Windows Raw Input unavailable; retaining SDL motion: ${e.message}")
         }
     }
     let surface = StreamSurface { window: move window, shell, no_shell, mouse: move mouse, raw_mouse: move raw_mouse, beside_shell, rests_hidden }
     surface.share_input()
+    if painter == .System {
+        let system = if std.os.target() is .MacOs { "macOS" } else { "SDL" }
+        protocol.log.diagnostic("INFO", "stream-window", "External $system stream window ready (native keyboard/mouse capture: $takes_input)")
+    }
     surface
 }
 
@@ -132,7 +137,7 @@ fn StreamSurface.hide(mut s: StreamSurface) needs { StreamHost } {
     s.share_input()
     if s.shell is .Some(shell) {
         let place = shell
-        if (try place.hide(s.window)) is .Err(e) { protocol.log.log_async("WARN", "stream-window", e.message) }
+        if (try place.hide(s.window)) is .Err(e) { protocol.log.diagnostic("WARN", "stream-window", e.message) }
         s.shell = .Some(place)
     }
     if s.beside_shell { s.window.hide() }

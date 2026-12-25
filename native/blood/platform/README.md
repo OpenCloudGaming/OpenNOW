@@ -89,6 +89,10 @@ OPENNOW_NATIVE_EXTERNAL_RENDERER=1 /tmp/platform-blood window
 
 On Windows, leave the variable out to test the usual window, which lies inside another. macOS and Linux need it.
 
+`streamer/parity/window_session.sh` plays whole sessions in the window of the Rust and the Blood program on an X
+server, against the stand-in seat in `streamer_ffi/host`. It compares the last picture on the screen, what the seat
+gets for keys, buttons, the wheel and the mouse, free and locked, and what the window does when it moves, hides and pauses.
+
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust
 crate, byte for byte:
 

@@ -21,6 +21,10 @@ elseif(processor MATCHES "x86_64|amd64|x64")
     enable_language(ASM_NASM)
     file(GLOB assembly CONFIGURE_DEPENDS "${codec}/common/x86/*.asm" "${codec}/decoder/core/x86/*.asm")
     list(FILTER assembly EXCLUDE REGEX "asm_inc")
+    # Visual Studio puts all objects in one folder, where this file and common/x86/dct.asm would be the same object.
+    list(REMOVE_ITEM assembly "${codec}/decoder/core/x86/dct.asm")
+    configure_file("${codec}/decoder/core/x86/dct.asm" decoder_dct.asm COPYONLY)
+    list(APPEND assembly "${CMAKE_CURRENT_BINARY_DIR}/decoder_dct.asm")
     # For every language, because Visual Studio projects leave out what is meant for NASM alone. The C++ reads none of them.
     target_compile_definitions(openh264 PRIVATE X86_ASM $<IF:$<BOOL:${WIN32}>,WIN64,UNIX64> $<$<BOOL:${APPLE}>:PREFIX>)
     target_include_directories(openh264 PRIVATE "${codec}/common/x86")
