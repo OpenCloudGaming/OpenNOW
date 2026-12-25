@@ -206,7 +206,6 @@ FocusScope {
                 {t:"Profile PIN", d:"Ask for a 4-digit PIN when switching to this profile", v:"Set up", route:"profile-pin"},
                 toggle(qsTr("Persistent in-game settings"), qsTr("Keep your in-game graphics settings between sessions for supported games and memberships. Applies to new sessions."), "enablePersistingInGameSettings"),
                 toggle("Discord Rich Presence", "Show what you're playing on Discord", "discordRichPresence"),
-                {t:qsTr("Usage statistics · Experimental"), d:qsTr("Send usage statistics to the developer, such as app starts, game sessions, and stream quality, identified by your account ID"), v:ShellStore.bugReports.enabled ? qsTr("On") : qsTr("Off"), action:"automatic-bug-reports"},
                 {t:"Sign out", d:"Removes the NVIDIA token from this PC; My games stay", v:"Sign out of NVIDIA", action:"sign-out", danger:true},
                 {t:"Game accounts", d:"Steam, Epic, Ubisoft and Xbox", v:qsTr("%1 detected").arg(ShellStore.actionableGameAccounts.length), route:"game-accounts"},
                 {t:"Persistent storage", d:ShellStore.subscription && ShellStore.subscription.storageAddon ? (ShellStore.subscription.storageAddon.regionName || "Cloud storage active") : "Manage cloud storage locations", v:"Open", route:"persistent-storage"}
@@ -622,8 +621,6 @@ FocusScope {
             shortcutEditorOpen = true
         } else if (row.action === "select-streamer") {
             streamerExecutableDialog.open()
-        } else if (row.action === "automatic-bug-reports") {
-            ShellStore.bugReports.setEnabled(!ShellStore.bugReports.enabled, "settings")
         } else if (row.action === "sign-out") {
             root.openWarning("sign-out")
         } else if (row.action === "anti-afk") {

@@ -1,7 +1,6 @@
 #![recursion_limit = "512"]
 
 mod account_connections;
-mod analytics;
 mod artwork_cache;
 mod catalog_types;
 mod cloudmatch;
@@ -39,7 +38,6 @@ mod version;
 use fs2::FileExt;
 use gfn::GfnService;
 use opennow_core::update_apply;
-use rand::RngCore;
 use serde_json::{Value, json};
 use settings::{SettingsStore, resolve_data_dir};
 use std::env;
@@ -67,7 +65,6 @@ struct AppCore {
     community: community::CommunityService,
     thanks: thanks::ThanksService,
     discord: discord::DiscordService,
-    analytics: Arc<analytics::AnalyticsService>,
 }
 
 fn main() {
@@ -148,14 +145,7 @@ fn run() -> Result<(), String> {
         thanks: thanks::ThanksService::new()
             .map_err(|error| format!("Could not initialize acknowledgements: {error}"))?,
         discord: discord::DiscordService::new(),
-        analytics: Arc::new(
-            analytics::AnalyticsService::new(&analytics::api_base_from_env(), &data_dir)
-                .map_err(|error| format!("Could not initialize analytics: {error}"))?,
-        ),
     });
-    if !usage_events_enabled(&core) {
-        core.analytics.wipe();
-    }
     let _master_log = core.diagnostics.watch_master_log().map_err(|error| {
         eprintln!("diagnostics: could not start the combined log: {error}");
     });
@@ -173,7 +163,6 @@ fn run() -> Result<(), String> {
         core.diagnostics
             .record("app", "retired-data", format!("cleanup failed: {error}"));
     }
-    let analytics_finished = core.analytics.start()?;
     reconcile_push(&core);
     let requests = Arc::new(requests::Requests::default());
     let stdin = io::stdin();
@@ -256,7 +245,14 @@ fn run() -> Result<(), String> {
                 &method,
                 format!("{outcome} durationMs={}", started.elapsed().as_millis()),
             );
-            observe_usage(&worker_core, &method, &params, &result);
+            if method == "session.create" {
+                let field = |key: &str| params[key].as_str().unwrap_or_default();
+                worker_core.diagnostics.record(
+                    "activity",
+                    "game_launch",
+                    format!("title={} appId={}", field("title"), field("appId")),
+                );
+            }
             let was_cancelled = permit.token.cancelled();
             if method == "session.create" {
                 complete_session_create(&id, &permit.token, &result, &worker_output, |session_id, accepted| {
@@ -281,7 +277,6 @@ fn run() -> Result<(), String> {
             drop(permit);
         }).map_err(|error| error.to_string())?;
     }
-    core.analytics.shutdown(&analytics_finished);
     core.diagnostics.record("app", "stop", "core input closed");
     Ok(())
 }
@@ -495,7 +490,7 @@ fn dispatch(
                 ));
             }
             Ok((
-                json!({"protocolVersion":PROTOCOL_VERSION, "coreVersion":version::APPLICATION_VERSION, "capabilities":["settings", "gfn.deviceAuth", "gfn.providers", "gfn.publicCatalog", "catalog.storePages.v1", "catalog.libraryPages.v1", "catalog.metadata.v1", "account.syncObservation.v1", "account.mutations.scoped.v1", "account.pushInvalidation.v1", "catalog.languages.v1", "queue.servers.v1", "auth.accountPicker.v1", "catalog.storeLocal.v2", "session.adReportIdentity.v1", "gfn.accountLibrary", "gfn.regions", "gfn.subscription", "gfn.cloudmatch", "sessionProxy", "session.terminalCleanup.v1", "session.allocationSettlement.v1", "catalogArtworkCache.v1", "nativeStreamer.v7", "nativeStreamer.ownedNvstNegotiation", "nativeStreamer.dynamicSurface", "nativeStreamer.acceptanceEvidence", "liveAcceptance.v1", "osCredentialStore", "electronAccountMigration", "redactedDiagnostics", "mediaLibrary", "githubUpdateDiscovery", "discordRpc", "automaticBugReports.v2", "social.capabilitySurface"]}),
+                json!({"protocolVersion":PROTOCOL_VERSION, "coreVersion":version::APPLICATION_VERSION, "capabilities":["settings", "gfn.deviceAuth", "gfn.providers", "gfn.publicCatalog", "catalog.storePages.v1", "catalog.libraryPages.v1", "catalog.metadata.v1", "account.syncObservation.v1", "account.mutations.scoped.v1", "account.pushInvalidation.v1", "catalog.languages.v1", "queue.servers.v1", "auth.accountPicker.v1", "catalog.storeLocal.v2", "session.adReportIdentity.v1", "gfn.accountLibrary", "gfn.regions", "gfn.subscription", "gfn.cloudmatch", "sessionProxy", "session.terminalCleanup.v1", "session.allocationSettlement.v1", "catalogArtworkCache.v1", "nativeStreamer.v7", "nativeStreamer.ownedNvstNegotiation", "nativeStreamer.dynamicSurface", "nativeStreamer.acceptanceEvidence", "liveAcceptance.v1", "osCredentialStore", "electronAccountMigration", "redactedDiagnostics", "mediaLibrary", "githubUpdateDiscovery", "discordRpc", "social.capabilitySurface"]}),
                 None,
             ))
         }
@@ -1182,150 +1177,11 @@ fn dispatch(
             .clear()
             .map(|value| (value, None))
             .map_err(|message| ("discord_rpc_failed".to_owned(), message)),
-        "analytics.track" => {
-            if let Some(surface) = analytics::ui_surface(params)
-                .map_err(|message| ("invalid_params".to_owned(), message))?
-            {
-                core.analytics.set_ui_surface(surface);
-            }
-            if params["event"] == "app_opened" {
-                return Ok((
-                    match core.analytics.open_app(&params["runtimeCapabilities"]) {
-                        Some(props) => track(core, "app_opened", Value::Object(props)),
-                        None => json!({"accepted":false,"reason":"already_sent"}),
-                    },
-                    None,
-                ));
-            }
-            let event = analytics::shell_event(params)
-                .map_err(|message| ("invalid_params".to_owned(), message))?;
-            Ok((track(core, event.name, Value::Object(event.props)), None))
-        }
         _ => Err((
             "method_not_found".to_owned(),
             format!("Unknown core method: {method}"),
         )),
     }
-}
-
-fn observe_usage(core: &AppCore, method: &str, params: &Value, result: &DispatchResult) {
-    match (method, result) {
-        ("session.create", _) => {
-            let field = |key: &str| params[key].as_str().unwrap_or_default();
-            core.diagnostics.record(
-                "activity",
-                "game_launch",
-                format!("title={} appId={}", field("title"), field("appId")),
-            );
-            core.analytics.observe_launch(field("appId"));
-            track(
-                core,
-                "game_launch_requested",
-                json!({"game_id":params["appId"], "game_title":params["title"],
-                    "store":params["store"], "zone":params["zone"]}),
-            );
-        }
-        ("session.stop", Ok(_)) => core.analytics.observe_launch(""),
-        ("auth.device.complete", Ok(_)) => observe_sign_in(core, false),
-        ("auth.session.get" | "auth.accounts.switch", Ok(_)) => observe_sign_in(core, true),
-        ("auth.logout" | "auth.accounts.logoutAll", Ok(_)) => core.analytics.observe_sign_out(),
-        ("settings.set", Ok((value, _))) if params["key"] == "automaticBugReports" => {
-            observe_consent(core, &value["value"], &params["source"])
-        }
-        _ => {}
-    }
-    if let Err((code, _)) = result
-        && let Some((event, props)) = core.analytics.failure(method, code)
-    {
-        track(core, event, props);
-    }
-}
-
-fn usage_events_enabled(core: &AppCore) -> bool {
-    analytics::enabled(&core.settings.lock().expect("settings poisoned").all())
-}
-
-fn track(core: &AppCore, event: &str, props: Value) -> Value {
-    if !usage_events_enabled(core) {
-        return json!({"accepted":false,"reason":"disabled"});
-    }
-    let install_id = match ensure_install_id(core) {
-        Ok(install_id) => install_id,
-        Err((_, message)) => return json!({"accepted":false,"reason":message}),
-    };
-    let identity = core.gfn.usage_identity();
-    let account = if identity.is_null() {
-        Value::Null
-    } else {
-        json!({"userId":identity["userId"], "providerIdpId":identity["providerIdpId"]})
-    };
-    let dropped = core.analytics.enqueue(
-        &install_id,
-        account,
-        event,
-        analytics::sanitize(event, &props),
-    );
-    if dropped % 100 == 1 {
-        core.diagnostics
-            .record("analytics", "queue-overflow", format!("dropped={dropped}"));
-    }
-    json!({"accepted":true})
-}
-
-fn observe_consent(core: &AppCore, value: &Value, source: &Value) {
-    let Some(value) = value.as_str().filter(|value| *value != "unset") else {
-        return;
-    };
-    if value == "disabled" {
-        core.analytics.wipe();
-    }
-    let Ok(install_id) = ensure_install_id(core) else {
-        return;
-    };
-    core.analytics.enqueue(
-        &install_id,
-        Value::Null,
-        "consent_changed",
-        analytics::sanitize(
-            "consent_changed",
-            &json!({"value":value, "source":source.as_str().unwrap_or("settings")}),
-        ),
-    );
-}
-
-fn observe_sign_in(core: &AppCore, restored: bool) {
-    let identity = core.gfn.usage_identity();
-    let Some(user_id) = identity["userId"].as_str() else {
-        return;
-    };
-    if !core.analytics.observe_sign_in(user_id) {
-        return;
-    }
-    track(
-        core,
-        "signed_in",
-        json!({"provider_code":identity["providerCode"], "alliance_partner":identity["alliancePartner"],
-            "membership_tier":identity["membershipTier"], "restored":restored}),
-    );
-}
-
-fn ensure_install_id(core: &AppCore) -> Result<String, (String, String)> {
-    let mut settings = core.settings.lock().expect("settings poisoned");
-    let current = settings.all()["telemetryInstallId"]
-        .as_str()
-        .unwrap_or_default()
-        .replace('-', "");
-    let install_id = if analytics::valid_install_id(&current) {
-        current
-    } else {
-        let mut bytes = [0_u8; 16];
-        rand::rng().fill_bytes(&mut bytes);
-        bytes.iter().map(|value| format!("{value:02x}")).collect()
-    };
-    settings
-        .set("telemetryInstallId", json!(install_id.clone()))
-        .map_err(|message| ("settings_write_failed".to_owned(), message))?;
-    Ok(install_id)
 }
 
 fn upstream_http_status(message: &str) -> Option<u16> {

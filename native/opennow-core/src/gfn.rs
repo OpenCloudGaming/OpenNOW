@@ -2762,13 +2762,6 @@ impl GfnService {
         self.state.lock().expect("GFN state poisoned").generation
     }
 
-    pub(crate) fn usage_identity(&self) -> Value {
-        let state = self.state.lock().expect("GFN state poisoned");
-        state.session.as_ref().map_or(Value::Null, |session| {
-            usage_identity(&session.user, &session.provider)
-        })
-    }
-
     pub(crate) fn push_scope(&self) -> Option<opennow_core::push::PushScope> {
         let state = self.state.lock().expect("GFN state poisoned");
         let session = state.session.as_ref()?;
@@ -3849,16 +3842,6 @@ fn lcars_headers(
     headers.insert("x-nv-client-identity", HeaderValue::from_static("GFN-PC"));
     headers.insert(USER_AGENT, HeaderValue::from_static(GFN_USER_AGENT));
     Ok(headers)
-}
-
-fn usage_identity(user: &AuthUser, provider: &LoginProvider) -> Value {
-    json!({
-        "userId": user.user_id,
-        "providerIdpId": provider.idp_id,
-        "providerCode": provider.code,
-        "alliancePartner": is_alliance_provider(&provider.code),
-        "membershipTier": user.membership_tier
-    })
 }
 
 fn user_from_jwt(token: &str) -> Option<AuthUser> {
@@ -5494,23 +5477,6 @@ pub(crate) mod tests {
         assert_eq!(user.display_name, "Player");
         assert_eq!(user.membership_tier, "ULTIMATE");
         assert!(user.avatar_url.unwrap().contains("gravatar.com/avatar/"));
-    }
-
-    #[test]
-    fn usage_events_identify_the_account_without_its_name_or_email() {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"sub":"1","email":"player@example.com","preferred_username":"Zortos"}"#);
-        let user = user_from_jwt(&format!("header.{payload}.signature")).unwrap();
-        let partner = LoginProvider {
-            code: "BPC".to_owned(),
-            display_name: "Boosteroid".to_owned(),
-            ..LoginProvider::default_nvidia()
-        };
-        assert_eq!(
-            usage_identity(&user, &partner),
-            json!({"userId":"1", "providerIdpId":partner.idp_id, "providerCode":"BPC",
-                "alliancePartner":true, "membershipTier":""})
-        );
     }
 
     #[test]

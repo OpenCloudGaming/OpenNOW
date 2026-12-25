@@ -604,7 +604,6 @@ and artwork only near the viewport, using the section's local category ID
 - `updater.highlights.get`, `updater.highlights.ack`
 - `social.capabilities.get`
 - `discord.activity.sync`, `discord.activity.clear`
-- `analytics.track`
 
 ### Session ad report snapshot identity
 
@@ -625,69 +624,28 @@ existing scope and termination semantics.
 
 ### Retired reporting data
 
-Bug reports and feedback were removed: the core no longer accepts
-`bug_report.submit`, `bug_report.incident`, or `feedback.submit`, no longer emits
-`bug_report.changed`, and no longer advertises `feedback` or `bugReports`. Earlier
-versions queued unsent reports, with account details and a compressed log, in
-`<data_dir>/reports/pending/`. The core deletes that directory at every start. A
-failed deletion is recorded in the diagnostics log and retried at the next start.
+Bug reports, feedback, and usage events were removed together with their service.
+The core no longer accepts `bug_report.submit`, `bug_report.incident`,
+`feedback.submit`, or `analytics.track`, no longer emits `bug_report.changed`, and
+no longer advertises `feedback`, `bugReports`, or `automaticBugReports.v2`.
 
-### Usage events (`automaticBugReports.v2`)
+Earlier versions queued unsent data that can hold account details: reports and
+compressed logs in `<data_dir>/reports/pending/`, and usage events in
+`<data_dir>/analytics/spool.jsonl`. The core deletes both at every start, along with
+their parent directories when nothing else is in them. A failed deletion is recorded
+in the diagnostics log and retried at the next start.
 
-The core sends usage events to `POST {base}/v1/events`, where `base` is
-`https://opennow-reports-production.up.railway.app` unless the
-`OPENNOW_REPORTS_API` environment variable names another `http(s)` origin when
-the core starts.
+The settings `automaticBugReports`, `errorReportingConsent`, and
+`telemetryInstallId` no longer exist: `settings.get` omits them and `settings.set`
+rejects them. Older settings files still load. A saved `automaticBugReports` or
+`errorReportingConsent` value stays in the file like any unknown key, so returning
+to an older version keeps an opt-out. The `telemetryInstallId` identifier is dropped
+at the next save.
 
-One setting, `automaticBugReports` (`unset`, `enabled`, `disabled`), labelled
-"Usage statistics", gates usage events. It keeps its earlier name so saved choices
-still apply. `unset` means the notice has not been answered and is treated as
-enabled while OpenNOW is experimental. Loading settings migrates the legacy
-`errorReportingConsent`: `denied` together with `unset` becomes `disabled`; the
-legacy key is otherwise inert. `settings.set` for `automaticBugReports` accepts an
-optional `source` (`signin_notice`, `first_run_sheet`, or `settings`, default
-`settings`). Every `enabled` or `disabled` write queues one anonymous
-`consent_changed` event (`account` is `null`) even when the new value is
-`disabled`. A `disabled` write first deletes the queued events and the event spool;
-the core does the same at startup when the setting is already `disabled`.
+`session.create` still records the launched title and app ID in the local
+diagnostics log.
 
-`analytics.track` takes `{event, props, uiSurface?}`. `uiSurface` is `desktop`
-or `console`; the core remembers it for events it emits itself. The shell may
-send these events, and the core keeps only the listed properties that pass
-validation (unknown events are `invalid_params`; invalid properties are dropped):
-
-| Event | Properties |
-| --- | --- |
-| `session_started` | `game_id`, `game_title`, `codec` (`h264`/`h265`/`av1`), `resolution` (`<w>x<h>`), `fps_target`, `hdr`, `decoder_backend`, `first_frame_ms`, `queue_wait_s` |
-| `session_ended` | `game_id`, `game_title`, `duration_s`, `outcome`, `error_code`, `recoveries`, `video_drop_count`, `avg_fps`, `avg_ping_ms`, `avg_packet_loss_pct`, `decoder_errors` |
-| `session_error` | `stage` (`create`, `poll`, `claim`, `prepare`, `start`, `stream`, `presentation`), `code`, `game_id` |
-| `frame_drops_detected` | `dropped`, `window_s`, `game_id`, `decoder_backend` |
-
-`outcome` is `clean` when the user ends a session that presented video, `user_stopped`
-when the user ends it before the first frame, `remote_ended` when the cloud
-session ends, and `error` when the stream had failed. Codes are
-`[a-z0-9_]{1,64}`; identifiers are `[A-Za-z0-9_.:-]{1,64}`; numbers are finite
-and non-negative.
-
-`{event:"app_opened", runtimeCapabilities}` is the one exception: the shell sends
-it once the native runtime handshake finishes, and the core sends `app_opened`
-once per run with `gpu_vendor` and `package_kind` derived from those
-capabilities and the installation. The core also emits `signed_in`
-(`auth.device.complete` with `restored:false`; a restored or switched account
-with `restored:true`), `game_launch_requested` (`session.create`, from its
-`appId`, `title`, `store`, and `zone`), `consent_changed`, and one event when
-`session.create`, `session.poll`, `session.claim`, `streamer.prepare`,
-`streamer.start` (`session_error`), or `catalog.library.list`
-(`library_load_failed`) fails with a code that is not a user action or account
-state. Each event gets `app_version`, `os`, `arch`, `ui_surface`, and `channel`.
-
-The result is `{accepted:true}` or `{accepted:false, reason}`. Events are
-queued in memory (at most 1,000; overflow drops the oldest and is logged in
-diagnostics) and sent as `{installId, account:{userId, providerIdpId}|null,
-events:[{event, ts, props}]}` batches of at most 100 events every 30 seconds,
-at 50 queued events, and at shutdown within one second. Failed batches are
-appended to `<data_dir>/analytics/spool.jsonl` (at most 1 MB, oldest batches
-dropped first) and resent after the next successful send or at the next start.
+### Diagnostics export evidence
 
 `diagnostics.export` optionally accepts `embeddedStream.drops` and
 `lastSessionReport.drops` from the Qt session owner. Each contains the cumulative

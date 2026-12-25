@@ -88,18 +88,6 @@ FocusScope {
             font.weight: Font.DemiBold
             lineHeight: 1.3
         }
-        Text {
-            objectName: "consoleBugReportNotice"
-            width: parent.width
-            visible: ShellStore.bugReports.enabled
-            wrapMode: Text.WordWrap
-            text: qsTr("Experimental: usage statistics are on. They go to the developer with your account ID. Turn this off in Settings → Account.")
-            color: Theme.accentColor("amber")
-            font.family: Theme.bodyFont
-            font.pixelSize: 16
-            font.weight: Font.DemiBold
-            lineHeight: 1.3
-        }
         Item { width: 1; height: 8 }
         ConsoleActionColumn {
             id: signInActions

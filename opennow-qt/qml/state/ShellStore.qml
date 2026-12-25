@@ -3,7 +3,6 @@ import QtQuick
 import "catalog"
 import "settings"
 import "account"
-import "reporting"
 
 QtObject {
     id: root
@@ -89,20 +88,6 @@ QtObject {
         acceptsScope: root.matchesAuthScope
         authScope: catalogOwner.authScope
         onAccessibilityAnnounced: message => root.accessibilityMessage = message
-    }
-
-    property BugReportState bugReports: BugReportState {
-        coreClient: CoreClient
-        setSetting: root.setSetting
-        ready: root.ready
-        signedIn: root.signedIn
-        settings: root.settings
-        sessionId: String(root.activeSession && root.activeSession.sessionId || "")
-        streaming: root.activeSession !== null && root.streamerStatus === "streaming"
-            && !root.streamerStopExpected
-        uiSurface: root.desktopUiActive ? "desktop" : "console"
-        gameId: String(root.activeSession && root.activeSession.appId || "")
-        decoderBackend: String(root.streamer && root.streamer.mediaBackend || "")
     }
 
     property alias settings: settingsOwner.settings
@@ -825,7 +810,6 @@ QtObject {
     property bool discordActivityRequested: false
     readonly property bool discordActivityWanted: Boolean(settings.discordRichPresence && activeSession)
     property double streamStartedAtMs: 0
-    property double launchRequestedAtMs: 0
     property string streamInputPauseRequestId: ""
     property string streamControlRequestId: ""
     property string streamControlAction: ""
@@ -2012,7 +1996,6 @@ QtObject {
             actionGeneration: catalogOwner.actionGeneration,
             requestContextKey: catalogOwner.requestContextKey,
             title: selectedGame.title || "GeForce NOW game",
-            store: String(selectedVariant && selectedVariant.store || ""),
             supportsInGameSettingsPersistence: Boolean(selectedVariant && selectedVariant.supportsInGameSettingsPersistence),
             accountLinked: Boolean(selectedVariant && selectedVariant.inLibrary),
             appLaunchMode: settings.steamBigPictureMode === true
@@ -2091,7 +2074,6 @@ QtObject {
 
     function requestNewSession() {
         streamState = "requesting"
-        launchRequestedAtMs = Date.now()
         pendingRequestedColorQuality = String(settings.colorQuality || "8bit_420")
         streamCreateRequestId = CoreClient.request("session.create",
             Object.assign({}, pendingLaunchParams, {
@@ -2283,8 +2265,6 @@ QtObject {
             streamerRecoveryExhausted = false
         }
         if (!activeSession) {
-            reportSessionEnd(previousSession, "remote_ended")
-            launchRequestedAtMs = 0
             cancelSessionRecovery()
             runtimeStreamProfile = ({})
             if (previousSession && streamer && streamer.status !== "stopped")
@@ -2783,7 +2763,6 @@ QtObject {
             return
         if (snapshot)
             streamer = snapshot
-        reportSessionEnd(activeSession, "remote_ended", true)
         const pendingRequests = [streamerPrepareRequestId, streamPollRequestId]
         streamerPrepareRequestId = ""
         streamPollRequestId = ""
@@ -3451,7 +3430,6 @@ QtObject {
         if (prepareRequestId !== "")
             CoreClient.cancel(prepareRequestId)
         cancelSessionRecovery()
-        reportSessionEnd(activeSession, "")
         if (activeSession && streamStartedAtMs > 0) {
             const snapshot = streamer || ({})
             sessionReportDropId = dropSessionId
@@ -3503,43 +3481,6 @@ QtObject {
             sessionId: activeSession.sessionId,
             streamingBaseUrl: activeSession.streamingBaseUrl
         }, 35000)
-    }
-
-    function reportSessionStart(fields) {
-        const profile = negotiatedStreamProfile
-        const firstFrameMs = fields.firstFrameLatencyMs !== undefined
-            ? fields.firstFrameLatencyMs : Number(streamer.firstFrameLatencyMs)
-        bugReports.observeFirstFrame({
-            game_id: String(activeSession.appId || ""),
-            game_title: selectedGame && selectedGame.title ? String(selectedGame.title) : "",
-            codec: String(profile.codec || streamer.codec || "").toLowerCase(),
-            resolution: profile.width && profile.height ? profile.width + "x" + profile.height : "",
-            fps_target: Number(profile.fps || 0) || undefined,
-            hdr: typeof profile.enableHdr === "boolean" ? profile.enableHdr : undefined,
-            decoder_backend: String(fields.mediaBackend || "").toLowerCase(),
-            first_frame_ms: Number.isFinite(firstFrameMs) ? firstFrameMs : undefined,
-            queue_wait_s: launchRequestedAtMs > 0 && streamStartedAtMs >= launchRequestedAtMs
-                ? (streamStartedAtMs - launchRequestedAtMs) / 1000 : undefined
-        })
-    }
-
-    function reportSessionEnd(session, cause, confirmedTermination) {
-        if (!session || streamStartedAtMs <= 0)
-            return
-        const snapshot = streamer || ({})
-        const sessionId = String(session.sessionId || "")
-        const failed = snapshot.status === "error" || streamerRecoveryExhausted
-        bugReports.observeSessionEnd(sessionId, {
-            game_id: String(session.appId || ""),
-            game_title: selectedGame && selectedGame.title ? String(selectedGame.title) : "",
-            duration_s: Math.max(0, Date.now() - streamStartedAtMs) / 1000,
-            outcome: confirmedTermination ? "remote_ended" : failed ? "error" : cause !== "" ? cause
-                : bugReports.startedSessionId === sessionId ? "clean" : "user_stopped",
-            error_code: failed ? bugReports.normalizedCode(snapshot.errorCode, "native_stream_error") : undefined,
-            recoveries: Number(streamerRecoveryCount || 0) + Number(sessionRecoveryCount || 0),
-            video_drop_count: Number(streamDropCounts.videoDropCount || 0),
-            decoder_errors: Number(snapshot.decoderErrorCount || 0)
-        })
     }
 
     function beginAddAccount() {
@@ -3713,8 +3654,8 @@ QtObject {
         return settingsOwner.beginConsoleSurfacePersistence()
     }
 
-    function setSetting(key, value, source) {
-        return settingsOwner.setSetting(key, value, source)
+    function setSetting(key, value) {
+        return settingsOwner.setSetting(key, value)
     }
 
     function resetSettings() {
@@ -3824,11 +3765,9 @@ QtObject {
                 lastError = qsTr("The embedded media runtime returned an invalid handshake")
                 streamerDetection = {available: false, availableCodecs: [], capabilities: ({})}
                 streamerDetectionMessage = lastError
-                bugReports.openApp({})
                 return
             }
             acceptNativeCapabilities(response.capabilities || ({}))
-            bugReports.openApp(nativeRuntimeCapabilities)
             if (activeSession && (!streamer || streamer.status === "starting"))
                 Qt.callLater(() => root.startNativeStreamer())
         } else if (pending.operation === "start") {
@@ -4034,7 +3973,6 @@ QtObject {
             if (!event.sessionId || event.sessionId === String(activeSession.sessionId)) {
                 observeNegotiatedColorFormat()
                 observeHdrDowngrade()
-                reportSessionStart(fields)
             }
         } else if (event.event === "backend-fallback") {
             fields.backendFallbackCount = Number(streamer && streamer.backendFallbackCount || 0) + 1
@@ -4049,8 +3987,6 @@ QtObject {
             if (!Number.isSafeInteger(Number(event.count)) || Number(event.count) <= 0)
                 return
             recordQueueDrop(event)
-            if (event.unit === "frames")
-                bugReports.observeFrameDrops(Number(event.count), event.sessionId)
             if ((event.media === "d3d11-video" || event.media === "video-decode")
                     && (!event.sessionId || String(event.sessionId) === connectionHealth.sessionId))
                 connectionHealth.acceptDecoderDrops(Number(event.count))
@@ -4067,8 +4003,6 @@ QtObject {
             fields.message = String(event.message || qsTr("Native media runtime failed"))
             fields.errorCode = String(event.code || "native_stream_error")
             fields.termination = event.termination || null
-            if (activeSession && !streamerStopExpected && !isRemoteSessionTermination(event.termination))
-                bugReports.observeStreamError(fields.errorCode, "stream")
         } else if (type === "input-ready") {
             fields.inputReady = true
             fields.inputUnavailableReason = null
@@ -4124,8 +4058,6 @@ QtObject {
                 fields.fullscreenToggleCount = Number(streamer && streamer.fullscreenToggleCount || 0) + 1
         }
         updateStreamerFields(fields)
-        if (type === "telemetry")
-            bugReports.observeTelemetry(event)
         if (type === "telemetry" && Object.prototype.hasOwnProperty.call(event, "packetLossPercent")
                 && (!event.sessionId || String(event.sessionId) === connectionHealth.sessionId))
             connectionHealth.acceptSample(event.packetLossPercent)
@@ -4138,7 +4070,6 @@ QtObject {
             root.lastError = message
             if (root.activeSession) {
                 root.updateStreamerFields({status: "error", message: message, errorCode: code})
-                root.bugReports.observeStreamError(code, "presentation")
                 if (code === "streamer_presentation_unsupported")
                     root.stopNativeStreamer("Decoded video cannot be presented on this graphics device")
             }
