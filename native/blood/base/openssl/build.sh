@@ -2,7 +2,8 @@
 # Builds static OpenSSL into base/vendor, where package.blood looks before the system's own copy.
 # usage: build.sh [OPENSSL_TARGET]
 # OPENNOW_OPENSSL_ARCHIVE names a downloaded release archive for offline builds.
-# On Windows run it from Git Bash inside a Visual Studio prompt, with Strawberry Perl and NASM.
+# On Windows run it from Git Bash inside a Visual Studio prompt, with Strawberry Perl and NASM,
+# or LLVM's clang-cl for ARM64, whose plain target has no assembly and so no AES instructions.
 set -euo pipefail
 
 version=3.5.9
@@ -14,7 +15,8 @@ case "$(uname -s)-$(uname -m)" in
     Linux-aarch64) target=linux-aarch64 ;;
     Darwin-arm64) target=darwin64-arm64-cc ;;
     Darwin-x86_64) target=darwin64-x86_64-cc ;;
-    MINGW*|MSYS*) target=VC-WIN64A ;;
+    # The Visual Studio prompt says what it builds for, which may not be this machine's processor.
+    MINGW*|MSYS*) if [ "${VSCMD_ARG_TGT_ARCH:-}" = arm64 ]; then target=VC-WIN64-CLANGASM-ARM; else target=VC-WIN64A; fi ;;
     *) target= ;;
 esac
 target="${1:-$target}"

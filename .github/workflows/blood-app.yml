@@ -6,7 +6,10 @@ on:
     branches: [capy/blood-backend]
     paths:
       - ".github/workflows/blood-app.yml"
+      - ".github/actions/setup-blood/**"
+      - "native/blood/base/**"
       - "native/blood/build.py"
+      - "native/blood/core_*/**"
       - "native/blood/ffmpeg.sh"
       - "native/blood/platform/libraries/**"
       - "native/blood/streamer/**"
@@ -49,6 +52,14 @@ jobs:
             options: -DNO_SOFT_RENDERING=ON
             # The other tests open windows or streams, which this build refuses without a real GPU.
             tests: -L ci-unit -E sonychain
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+            qt-host: linux_arm64
+            qt-arch: linux_gcc_arm64
+            target-arch: arm64
+            parallel: 8
+            generator: DEB
+            tests: ""
           - label: windows-x64
             os: blacksmith-8vcpu-windows-2025
             qt-host: windows
@@ -57,6 +68,14 @@ jobs:
             parallel: 8
             generator: ZIP
             tests: -L ci-unit
+          # Cross-built, as the released package is. The job below runs its tests on an ARM64 machine.
+          - label: windows-arm64
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_arm64_cross_compiled
+            target-arch: arm64
+            parallel: 8
+            generator: ZIP
           - label: macos-arm64
             os: blacksmith-6vcpu-macos-15
             qt-host: mac
@@ -90,7 +109,11 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-dependencies
         with:
-          arch: x86_64
+          arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+      - name: Map the Windows workspace to one path on every machine
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
       - name: Install Windows Media Foundation
         if: runner.os == 'Windows'
         shell: pwsh
@@ -106,12 +129,34 @@ jobs:
           rustup target add x86_64-apple-darwin
           bash .github/scripts/prepare-macos-target.sh
       - uses: ./.github/actions/setup-blood
-      - name: Find the MSVC linker for Cargo
+        with:
+          windows-arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
+      - name: Find the MSVC linkers for Cargo
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          foreach ($target in @("X86_64", "x64"), @("AARCH64", "arm64")) {
+            $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\$($target[1])\link.exe"
+            "CARGO_TARGET_$($target[0])_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+      - name: Install Qt's tools for the machine that builds
+        if: matrix.label == 'windows-arm64'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtshadertools
+          dir: ${{ runner.temp }}/qt-host
+          cache: true
+          cache-key-prefix: qt-blood-host-windows
+      - name: Remember them
+        if: matrix.label == 'windows-arm64'
+        shell: bash
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          echo "OPENNOW_QT_HOST_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -121,7 +166,7 @@ jobs:
           arch: ${{ matrix.qt-arch }}
           modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
           cache: true
-          cache-key-prefix: qt-blood-${{ matrix.qt-host }}
+          cache-key-prefix: qt-blood-${{ matrix.qt-host }}${{ matrix.label == 'windows-arm64' && '-arm64' || '' }}
       - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
           key: blood-app-${{ matrix.label }}
@@ -139,7 +184,11 @@ jobs:
         run: |
           args=(${{ matrix.options }})
           if [[ "$RUNNER_OS" == Windows ]]; then
+            cd /o
             args+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+            if [[ "${{ matrix.target-arch }}" == arm64 ]]; then
+              args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DOPENNOW_RUST_TARGET=aarch64-pc-windows-msvc "-DQT_HOST_PATH=$OPENNOW_QT_HOST_PATH")
+            fi
           elif [[ "$RUNNER_OS" == macOS ]]; then
             args+=(-DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DOPENNOW_MACOS_ADHOC_SIGN=ON)
           else
@@ -150,8 +199,22 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" "${args[@]}"
       - name: Build
         shell: bash
-        run: cmake --build build/app --config Release --parallel ${{ matrix.parallel }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          cmake --build build/app --config Release --parallel ${{ matrix.parallel }}
+      - name: Pack the tests for an ARM64 machine
+        if: matrix.label == 'windows-arm64'
+        shell: bash
+        run: cd /o && python .github/scripts/windows-test-bundle.py pack --build build/app --output windows-arm64-tests.zip --revision "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: matrix.label == 'windows-arm64'
+        with:
+          name: blood-app-windows-arm64-tests
+          path: windows-arm64-tests.zip
+          retention-days: 7
+          compression-level: 0
       - name: Test
+        if: matrix.label != 'windows-arm64'
         shell: bash
         run: ctest --test-dir build/app -C Release --output-on-failure --parallel ${{ matrix.parallel }} --no-tests=error -LE interactive-desktop $TESTS
         env:
@@ -160,6 +223,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
           cpack --config build/app/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B build/packages
           ls -l build/packages
       - uses: actions/upload-artifact@v4
@@ -171,3 +235,74 @@ jobs:
             build/packages/*.zip
           retention-days: 7
           compression-level: 0
+
+  windows-arm64-tests:
+    name: Application tests (windows-arm64)
+    needs: application
+    if: ${{ !cancelled() }}
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-app-windows-arm64-tests
+      - name: Map the workspace to the path the tests were built in
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
+      - name: Test
+        shell: bash
+        run: |
+          cd /o
+          python .github/scripts/windows-test-bundle.py unpack --archive windows-arm64-tests.zip --build build/app --revision "$GITHUB_SHA"
+          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit
+
+  # The other systems run these tests in the workflows of each package, and Intel Macs in blood-macos-13.yml.
+  core:
+    name: Core packages (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    concurrency:
+      group: blood-app-core-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+          - label: windows-arm64
+            os: windows-11-arm
+            windows-arch: arm64
+            # The x64 Blood runs emulated and builds ARM64 tests with this.
+            blood-target: aarch64-pc-windows-msvc
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          windows-arch: ${{ matrix.windows-arch || 'x64' }}
+      - name: Build Blood's tests for this processor
+        if: matrix.blood-target
+        shell: bash
+        run: echo "BLOOD_NATIVE_TARGET=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+      - name: Test every package
+        shell: bash
+        working-directory: native/blood
+        run: |
+          blood pkg fetch
+          failed=()
+          for package in base core_services core_gfn core_app; do
+            echo "== $package"
+            blood test "$package" --slowest 3 || failed+=("$package")
+          done
+          [ ${#failed[@]} -eq 0 ] || { echo "failed: ${failed[*]}"; exit 1; }

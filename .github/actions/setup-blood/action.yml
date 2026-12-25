@@ -1,6 +1,11 @@
 name: Set up Blood
 description: Install the pinned Blood toolchain and build the static OpenSSL that native/blood/base links
 
+inputs:
+  windows-arch:
+    description: What the Visual Studio environment builds for, as msvc-dev-cmd names it
+    default: x64
+
 runs:
   using: composite
   steps:
@@ -19,7 +24,7 @@ runs:
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@v1
       with:
-        arch: x64
+        arch: ${{ inputs.windows-arch }}
 
     - name: Install Blood, LLVM and NASM
       if: runner.os == 'Windows'
@@ -45,7 +50,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: native/blood/base/vendor
-        key: blood-openssl-${{ runner.os }}-${{ runner.arch }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('native/blood/base/openssl/build.sh') }}
+        key: blood-openssl-${{ runner.os }}-${{ runner.arch }}-${{ inputs.windows-arch }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('native/blood/base/openssl/build.sh') }}
 
     - name: Build OpenSSL
       shell: bash

@@ -17,7 +17,7 @@ LIBRARY = "opennow_streamer_ffi"
 OPENSSL = {
     ("Linux", "x86_64"): "linux-x86_64", ("Linux", "arm64"): "linux-aarch64",
     ("Darwin", "x86_64"): "darwin64-x86_64-cc", ("Darwin", "arm64"): "darwin64-arm64-cc",
-    ("Windows", "x86_64"): "VC-WIN64A", ("Windows", "arm64"): "VC-WIN64-ARM",
+    ("Windows", "x86_64"): "VC-WIN64A", ("Windows", "arm64"): "VC-WIN64-CLANGASM-ARM",
 }
 SHARED = {"Darwin": "lib{}.dylib", "Windows": "{}.dll"}.get(platform.system(), "lib{}.so")
 KEPT = {".blood", "vendor", "out", "lib"}
@@ -94,6 +94,8 @@ def main():
         if SYSTEM == "Windows":
             # Visual Studio's own generator mixes up the settings of C++ and NASM files.
             settings += ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
+            if options.arch != architecture(platform.machine()):
+                settings += ["-DCMAKE_SYSTEM_NAME=Windows", f"-DCMAKE_SYSTEM_PROCESSOR={options.arch.upper()}"]
         run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
         run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
         for name in "opennow-sdl2", "opennow-opus", "opennow-openh264":
@@ -106,9 +108,13 @@ def main():
         if SYSTEM == "Darwin":
             run(bash, work / "platform_macos/build.sh", entry, kind, options.arch, out / file, cwd=work, env=env)
         else:
-            if options.arch != architecture(platform.machine()):
+            target = []
+            if SYSTEM == "Windows" and options.arch == "arm64":
+                # Blood itself has no Windows ARM64 release, so the x64 one builds for it, on either processor.
+                target = ["--target", "aarch64-pc-windows-msvc"]
+            elif options.arch != architecture(platform.machine()):
                 sys.exit(f"build.py: cannot build for {options.arch} on this machine")
-            run("blood", "build", entry, "--emit", kind, "-o", out / file, cwd=work, env=env)
+            run("blood", "build", entry, "--emit", kind, *target, "-o", out / file, cwd=work, env=env)
         if name == LIBRARY and SYSTEM == "Windows":
             # Rust's name for the import library, which CMake links.
             shutil.copyfile(out / f"{name}.lib", out / f"{name}.dll.lib")
