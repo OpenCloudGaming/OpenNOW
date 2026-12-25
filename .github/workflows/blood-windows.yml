@@ -190,6 +190,7 @@ jobs:
           blood build platform.parity.main --target ${{ matrix.target }} -o "$env:RUNNER_TEMP/window-check.exe"
           & "$env:RUNNER_TEMP/window-check.exe" window
           $env:OPENNOW_NATIVE_EXTERNAL_RENDERER = "1"
+          $env:OPENNOW_NATIVE_INPUT_OWNER = "native"
           & "$env:RUNNER_TEMP/window-check.exe" window
 
       - name: Build the proof DLL
