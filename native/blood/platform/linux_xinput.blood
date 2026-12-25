@@ -1,0 +1,299 @@
+/// Reads the raw mouse through XInput2 on its own X connection and thread, so that a presenter waiting
+/// for the display can never delay input.
+namespace platform
+
+bundle XInputHost = { platform_linux.Host, XCalls, XSymbols, protocol.log.LogSink }
+
+linear struct LinuxXInputController {
+    mouse: RawMouse
+    stop_fd: i32
+    worker: std.sys.Thread<()>
+}
+
+priv linear struct XInputStart {
+    mouse: RawMouse
+    stop_fd: i32
+    ready: std.sync.Sink<Option<str>>
+}
+
+fn LinuxXInputController.start(move input: CapturedInputQueue) -> LinuxXInputController needs { XInputHost } fails { XError } {
+    let stop_fd = XSymbols.eventfd(0, platform_linux.sys.O_CLOEXEC | platform_linux.sys.O_NONBLOCK)
+    if stop_fd < 0 {
+        let code = platform_linux.sys.errno()
+        input.release()
+        fail XError { message: "failed to create XInput2 wake event: ${platform_linux.sys.errno_text(code)}" }
+    }
+    let mouse = RawMouse.new(move input)
+    let ready = std.sync.Channel.new<Option<str>>(1)
+    let start = XInputStart { mouse: mouse.share(), stop_fd, ready: ready.sink() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-xinput2") }
+    let spawned = std.sys.Thread.spawn(move start, options) { move start => run_xinput(move start) }
+    let worker = match move spawned {
+        .Ok(worker) => worker
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let XInputStart { mouse: unused, ready: sink, .. } = move arg
+            unused.release()
+            sink.release()
+            ready.release()
+            mouse.release()
+            let _ = platform_linux.sys.C.close(stop_fd)
+            fail XError { message: "failed to spawn XInput2 thread: ${error.kind.message()}" }
+        }
+    }
+    let answer = ready.recv() ?? .Some("XInput2 thread exited during initialization")
+    ready.release()
+    if answer is .Some(message) {
+        std.sys.Thread.join(move worker)
+        mouse.release()
+        let _ = platform_linux.sys.C.close(stop_fd)
+        fail XError { message }
+    }
+    LinuxXInputController { mouse: move mouse, stop_fd, worker: move worker }
+}
+
+fn LinuxXInputController.set_enabled(c: LinuxXInputController, enabled: bool) needs { XInputHost } {
+    if c.mouse.set_enabled(enabled) && !enabled { c.mouse.release_buttons() }
+}
+
+fn LinuxXInputController.stop(move c: LinuxXInputController) needs { XInputHost } {
+    let LinuxXInputController { mouse, stop_fd, worker } = move c
+    let _ = mouse.set_enabled(false)
+    mouse.release_buttons()
+    let _ = platform_linux.sys.C.write(stop_fd, [1u8, 0, 0, 0, 0, 0, 0, 0], 8)
+    std.sys.Thread.join(move worker)
+    mouse.release()
+    let _ = platform_linux.sys.C.close(stop_fd)
+}
+
+priv fn run_xinput(move start: XInputStart) needs { XInputHost } {
+    let XInputStart { mouse, stop_fd, ready } = move start
+    match move open_reader(move mouse) {
+        .Ok(reader) => {
+            let _ = ready.send(.None)
+            ready.release()
+            reader.run(stop_fd)
+            reader.close()
+        }
+        .Err(message) => {
+            let _ = ready.send(.Some(message))
+            ready.release()
+        }
+    }
+}
+
+priv linear struct XReader {
+    display: XDisplay
+    mouse: RawMouse
+    opcode: i32
+    device: i32
+    motion: Residual = Residual {}
+    drag: DragFallback = DragFallback {}
+}
+
+priv fn open_reader(move mouse: RawMouse) -> Result<XReader, str> needs { XInputHost } {
+    let display = match move (try XDisplay.open()) {
+        .Ok(display) => display
+        .Err(e) => {
+            mouse.release()
+            return .Err(e.message)
+        }
+    }
+    let problem = ""
+    let opcode: i32 = 0
+    match try display.select_raw_mouse() {
+        .Ok((selected, major, minor)) => {
+            opcode = selected
+            if display.connection() < 0 { problem = "XInput2 returned an invalid X11 connection" }
+            protocol.log.LogSink.stderr("Dedicated Linux XInput2 raw mouse thread ready (XI $major.$minor)")
+        }
+        .Err(e) => { problem = e.message }
+    }
+    if !problem.is_empty() {
+        display.close()
+        mouse.release()
+        return .Err(problem)
+    }
+    let device = display.pointer_device()
+    .Ok(XReader { display: move display, mouse: move mouse, opcode, device })
+}
+
+priv fn XReader.close(move r: XReader) needs { XInputHost } {
+    let XReader { display, mouse, .. } = move r
+    display.close()
+    mouse.release()
+}
+
+priv const X_READY: i16 = platform_linux.sys.POLLIN | platform_linux.sys.POLLERR | platform_linux.sys.POLLHUP | platform_linux.sys.POLLNVAL
+
+priv fn XReader.run(mut r: XReader, stop_fd: i32) needs { XInputHost } {
+    let fds: [platform_linux.sys.PollFd; 2] = [platform_linux.sys.PollFd { fd: r.display.connection(), events: platform_linux.sys.POLLIN }, platform_linux.sys.PollFd { fd: stop_fd, events: platform_linux.sys.POLLIN }]
+    loop {
+        // A round trip can move events from the socket to Xlib's queue, where poll does not see them.
+        let queued = r.display.pending()
+        let timeout: i32 = if queued { 0 } else if r.mouse.holds_any() { 4 } else { -1 }
+        if platform_linux.sys.C.poll(mut fds, 2, timeout) < 0 {
+            if platform_linux.sys.errno() == platform_linux.sys.EINTR { continue }
+            break
+        }
+        if fds[1].revents & platform_linux.sys.POLLIN != 0 { break }
+        if queued || fds[0].revents & X_READY != 0 { r.drain() }
+        r.reconcile(true)
+        if fds[0].revents & (platform_linux.sys.POLLERR | platform_linux.sys.POLLHUP | platform_linux.sys.POLLNVAL) != 0 { break }
+    }
+}
+
+priv fn XReader.drain(mut r: XReader) needs { XInputHost } {
+    while r.display.pending() {
+        let .Some(raw) = r.display.next_raw(r.opcode) else { continue }
+        if raw.kind == XI_RAW_BUTTON_PRESS || raw.kind == XI_RAW_BUTTON_RELEASE {
+            r.button(raw.detail, raw.kind == XI_RAW_BUTTON_PRESS)
+        } else if raw.kind == XI_RAW_MOTION && r.mouse.is_enabled() {
+            let (x, y) = r.motion.add(raw.x, raw.y)
+            r.mouse.motion(x, y)
+            r.drag.motion_seen = true
+        }
+    }
+}
+
+/// Raw events carry the physical button and the pointer query reports logical ones, so both go through
+/// the button map before they are compared.
+priv fn XReader.button(mut r: XReader, detail: i32, pressed: bool) needs { XInputHost } {
+    let map = r.display.button_map()
+    if !r.mouse.is_enabled() { return }
+    // Movement that raw motion did not carry goes before the release that ends the drag. The sampled
+    // buttons can already include events that wait behind this one, so those stay out.
+    if !pressed { r.reconcile(false) }
+    let logical = logical_button(map, detail)
+    if wheel_delta(logical) is .Some((x, y)) {
+        if pressed { r.mouse.wheel(x, y) }
+    } else if stream_button(logical) is .Some(button) {
+        r.mouse.button(button, pressed)
+    }
+    r.drag.check_untracked = true
+}
+
+/// The stream's number for an X button. The wheel's are not buttons to the stream.
+fn stream_button(detail: i32) -> Option<u8> { match detail { 1 => .Some(1), 2 => .Some(2), 3 => .Some(3), 8 => .Some(4), 9 => .Some(5), _ => .None } }
+
+/// The wheel arrives as buttons 4 and 5, and 6 and 7 when it tilts.
+fn wheel_delta(detail: i32) -> Option<(i16, i16)> {
+    match detail { 4 => .Some((0, 120)), 5 => .Some((0, -120)), 6 => .Some((-120, 0)), 7 => .Some((120, 0)), _ => .None }
+}
+
+/// A button the map does not hold keeps its number, and 0 means it is turned off.
+fn logical_button(map: [u8], detail: i32) -> i32 { if detail < 1 || detail.to_u64() > map.len { detail } else { map[detail.to_u64() - 1].to_i32() } }
+
+/// Where the pointer can move while a drag is captured, in root coordinates.
+@derive(Copy, Eq, Show)
+struct CaptureBounds {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+priv const EDGE_MARGIN: f64 = 64.0
+
+/// The capture window clipped to the screen, or the whole screen when the window is unknown or too
+/// small to move the pointer back into.
+fn CaptureBounds.of_window(window: Option<(f64, f64, f64, f64)>, width: f64, height: f64) -> CaptureBounds {
+    let screen = CaptureBounds { left: 0.0, top: 0.0, right: width, bottom: height }
+    let .Some((x, y, window_width, window_height)) = window else { return screen }
+    let bounds = CaptureBounds {
+        left: std.f64.max(x, 0.0), top: std.f64.max(y, 0.0), right: std.f64.min(x + window_width, width), bottom: std.f64.min(y + window_height, height)
+    }
+    if bounds.right - bounds.left < 4.0 * EDGE_MARGIN || bounds.bottom - bounds.top < 4.0 * EDGE_MARGIN { screen } else { bounds }
+}
+
+fn CaptureBounds.center(b: CaptureBounds) -> (f64, f64) { ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0) }
+
+fn CaptureBounds.near_edge(b: CaptureBounds, x: f64, y: f64) -> bool {
+    x < b.left + EDGE_MARGIN || y < b.top + EDGE_MARGIN || x > b.right - EDGE_MARGIN || y > b.bottom - EDGE_MARGIN
+}
+
+/// What stands in for raw events while a button is held.
+@derive(Copy)
+struct DragFallback {
+    last_position: Option<(f64, f64)> = .None
+    /// Raw motion arrived since the last sample, so it already carries the movement.
+    motion_seen: bool = false
+    /// In screen pixels, unlike the raw motion's own remainder.
+    residual: Residual = Residual {}
+    /// Look at the buttons once more although none is held: a second button pressed while the first was
+    /// down may never have sent a raw press.
+    check_untracked: bool = false
+}
+
+fn DragFallback.wants_sample(f: DragFallback, holds_any: bool) -> bool { holds_any || f.check_untracked }
+
+/// What carries the movement between two pointer samples.
+@derive(Copy, Eq, Show)
+enum FallbackMotion {
+    RawCarried
+    /// Raw motion for it waits in Xlib's queue.
+    RawQueued
+    /// Nothing does: send the change of position.
+    Pointer
+    /// This is the first sample of a drag.
+    Start
+}
+
+/// The movement's source, and whether button changes wait. The sample already includes the raw events
+/// still queued, so sending its buttons first would reverse their order.
+fn fallback_step(motion_seen: bool, queued: QueuedRaw, tracking: bool) -> (FallbackMotion, bool) {
+    let motion: FallbackMotion = if motion_seen { .RawCarried } else if queued.motion { .RawQueued } else if tracking { .Pointer } else { .Start }
+    (motion, queued.motion || queued.buttons)
+}
+
+/// Some X servers, seen on FreeBSD, stop raw events while a button is held. So as long as one is,
+/// compare with the server's buttons, and send movement that no raw motion carried. `sync_buttons` is
+/// false when only the movement is wanted.
+priv fn XReader.reconcile(mut r: XReader, sync_buttons: bool) needs { XInputHost } {
+    if !r.drag.wants_sample(r.mouse.holds_any()) {
+        r.drag = DragFallback {}
+        return
+    }
+    let .Some(sample) = r.display.query_pointer(r.device) else { return }
+    r.mouse.held.with_mutex { mut held => settle(r.display, r.mouse, mut held, mut r.drag, r.opcode, r.device, sample, sync_buttons) }
+}
+
+priv fn settle(
+    display: XDisplay, mouse: RawMouse, mut held: u8, mut drag: DragFallback, opcode: i32, device: i32, sample: PointerSample, sync_buttons: bool,
+) needs { XInputHost } {
+    if !mouse.is_enabled() { return }
+    let (motion, defer_buttons) = fallback_step(drag.motion_seen, display.queued_raw(opcode), drag.last_position.is_some())
+    match motion {
+        // Raw events have no position, so what the pointer did after the last one is lost: at most 4 ms.
+        .RawCarried => {
+            drag.motion_seen = false
+            drag.last_position = .Some((sample.x, sample.y))
+        }
+        .RawQueued | .Start => if drag.last_position.is_none() { drag.last_position = .Some((sample.x, sample.y)) }
+        .Pointer => drag.last_position = .Some(follow_pointer(display, mouse, mut drag, device, sample))
+    }
+    if !sync_buttons || defer_buttons { return }
+    drag.check_untracked = false
+    for pressed in [true, false] {
+        for detail in [1i32, 2, 3, 8, 9] {
+            let down = sample.buttons & (1u32 << detail.to_u32()) != 0
+            if stream_button(detail) is .Some(button) { if down == pressed { mouse.set_button(mut held, button, pressed) } }
+        }
+    }
+    if held == 0 { drag = DragFallback {} }
+}
+
+/// Sends the change of position, and returns where the next one starts. The pointer stops at the edge
+/// of the window but looking around must not, so near an edge it goes back to the middle.
+priv fn follow_pointer(display: XDisplay, mouse: RawMouse, mut drag: DragFallback, device: i32, sample: PointerSample) -> (f64, f64) needs { XInputHost } {
+    let (last_x, last_y) = drag.last_position ?? (sample.x, sample.y)
+    let (x, y) = drag.residual.add(sample.x - last_x, sample.y - last_y)
+    mouse.motion(x, y)
+    let (width, height) = display.screen_size()
+    let bounds = CaptureBounds.of_window(if sample.child == 0 { .None } else { display.geometry(sample.child) }, width, height)
+    if !bounds.near_edge(sample.x, sample.y) { return (sample.x, sample.y) }
+    let center = bounds.center()
+    display.warp_pointer(device, center.0, center.1)
+    // Where it landed, so that a warp the window cut short does not count as movement.
+    match display.query_pointer(device) { .Some(landed) => (landed.x, landed.y), .None => center }
+}

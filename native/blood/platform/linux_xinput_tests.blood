@@ -1,0 +1,132 @@
+namespace platform
+
+test "the pointer goes back to the middle of the capture window, not of the screen" {
+    let window = CaptureBounds.of_window(.Some((100.0, 50.0, 800.0, 600.0)), 1920.0, 1080.0)
+    assert window.center() == (500.0, 350.0)
+    assert !window.near_edge(500.0, 350.0)
+    assert window.near_edge(130.0, 350.0)
+    assert window.near_edge(500.0, 620.0)
+    let clipped = CaptureBounds.of_window(.Some((1500.0, 700.0, 800.0, 600.0)), 1920.0, 1080.0)
+    assert (clipped.right, clipped.bottom) == (1920.0, 1080.0)
+    let screen = CaptureBounds.of_window(.None, 1920.0, 1080.0)
+    assert screen.center() == (960.0, 540.0)
+    assert CaptureBounds.of_window(.Some((0.0, 0.0, 100.0, 100.0)), 1920.0, 1080.0) == screen
+}
+
+test "wheel buttons cover both axes and are no stream buttons" {
+    assert [4i32, 5, 6, 7].to_vec().map({ detail => wheel_delta(detail) }) == [.Some((0i16, 120i16)), .Some((0, -120)), .Some((-120, 0)), .Some((120, 0))]
+    assert wheel_delta(1).is_none() && wheel_delta(8).is_none()
+    assert [0i32, 1, 2, 3, 4, 7, 8, 9, 10].to_vec().map({ detail => stream_button(detail) })
+        == [.None, .Some(1u8), .Some(2), .Some(3), .None, .None, .Some(4), .Some(5), .None]
+}
+
+test "a pointer sample only stands in for movement that no raw event carries" {
+    let none = QueuedRaw {}
+    let motion = QueuedRaw { motion: true }
+    let buttons = QueuedRaw { buttons: true }
+    assert fallback_step(true, none, true) == (.RawCarried, false)
+    assert fallback_step(false, motion, true) == (.RawQueued, true)
+    assert fallback_step(false, none, true) == (.Pointer, false)
+    assert fallback_step(false, none, false) == (.Start, false)
+    assert fallback_step(true, motion, true) == (.RawCarried, true)
+    assert fallback_step(false, buttons, true) == (.Pointer, true)
+    assert fallback_step(true, buttons, true) == (.RawCarried, true)
+}
+
+test "one sample follows a button event although no button is held" {
+    let drag = DragFallback {}
+    assert !drag.wants_sample(false)
+    drag.check_untracked = true
+    assert drag.wants_sample(false)
+    drag.check_untracked = false
+    assert !drag.wants_sample(false)
+    assert drag.wants_sample(true)
+}
+
+test "raw buttons go through the server's button map" {
+    assert logical_button([1u8, 2, 3], 2) == 2
+    assert logical_button([3u8, 2, 1], 1) == 3
+    assert logical_button([3u8, 2, 1], 3) == 1
+    assert logical_button([1u8, 0, 3], 2) == 0
+    assert logical_button([1u8, 2, 3], 9) == 9
+    assert logical_button([], 1) == 1
+    assert logical_button([1u8, 2, 3], 0) == 0
+}
+
+priv shareable extern service XTestCalls {
+    @indirect fn motion(fp: u64, display: u64, x: i32, y: i32, delay_ms: u64) -> i32;
+    @indirect fn button(fp: u64, display: u64, button: u32, pressed: i32, delay_ms: u64) -> i32;
+}
+
+priv fn t_next(queue: CapturedInputQueue) -> Option<CapturedInput> needs { std.sys.Clock } {
+    for _ in 0..400 {
+        if queue.take() is .Some(input) { return .Some(input) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+/// Adds up the motion until `x` and `y` are reached, so that it does not matter how it was split.
+priv fn t_moves_by(queue: CapturedInputQueue, x: i32, y: i32) -> bool needs { std.sys.Clock } {
+    let (seen_x, seen_y) = (0i32, 0i32)
+    while (seen_x, seen_y) != (x, y) {
+        let .Some(input) = t_next(queue) else { return false }
+        let .MouseMove { delta_x, delta_y } = input else { return false }
+        seen_x += delta_x.to_i32()
+        seen_y += delta_y.to_i32()
+    }
+    true
+}
+
+test "a real X server's mouse reaches the queue once, and disabling lets go of its buttons" {
+    let display = provide { std.sys.Host } { std.sys.Env.var_non_empty("DISPLAY") }
+    if display.is_none() {
+        std.test.skip("needs an X server: run the tests with xvfb-run")
+        return
+    }
+    provide { std.Unsafe } { provide { XInputHost, XTestCalls } {
+        let opened = platform_linux.sys.Library.open([c"libXtst.so.6"])
+        assert opened.is_ok()
+        let .Ok(xtst) = move opened else { return }
+        defer xtst.release()
+        let fake = match xtst.symbols([c"XTestFakeRelativeMotionEvent", c"XTestFakeButtonEvent"]) { .Ok(at) => at, .Err(_) => [] }
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let screen = (try XDisplay.open())?
+        defer screen.close()
+        let controller = LinuxXInputController.start(queue.share())?
+        defer controller.stop()
+        let send: Vec<(u32, i32)> = [(1, 1), (1, 0), (4, 1), (4, 0), (9, 1)]
+
+        let _ = XTestCalls.motion(fake[0], screen.display, 50, 50, 0)
+        screen.flush()
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert queue.take() == .None
+
+        controller.set_enabled(true)
+        let _ = XTestCalls.motion(fake[0], screen.display, 7, -3, 0)
+        screen.flush()
+        assert t_moves_by(queue, 7, -3)
+
+        for (button, pressed) in send { let _ = XTestCalls.button(fake[1], screen.display, button, pressed, 0) }
+        screen.flush()
+        assert t_next(queue) == .Some(.MouseButton { button: 1, pressed: true })
+        assert t_next(queue) == .Some(.MouseButton { button: 1, pressed: false })
+        assert t_next(queue) == .Some(.MouseWheel { delta_x: 0, delta_y: 120 })
+        assert t_next(queue) == .Some(.MouseButton { button: 5, pressed: true })
+
+        for _ in 0..20 {
+            let _ = XTestCalls.motion(fake[0], screen.display, 4, 2, 0)
+            screen.flush()
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert t_moves_by(queue, 80, 40)
+
+        controller.set_enabled(false)
+        assert queue.take() == .Some(.MouseButton { button: 5, pressed: false })
+        let _ = XTestCalls.button(fake[1], screen.display, 9, 0, 0)
+        screen.flush()
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert queue.take() == .None
+    } }
+}

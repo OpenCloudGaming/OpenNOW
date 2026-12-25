@@ -1,0 +1,291 @@
+/// Xlib and libXi, opened at runtime so that a system without X11 still starts.
+namespace platform
+
+const X_GENERIC_EVENT: i32 = 35
+const X_EVENT_BYTES: u64 = 192
+/// Where `XGenericEventCookie` keeps its fields.
+const COOKIE_EXTENSION: u64 = 32
+const COOKIE_EVTYPE: u64 = 36
+const COOKIE_DATA: u64 = 48
+
+const XI_ALL_MASTER_DEVICES: i32 = 1
+const XI_RAW_BUTTON_PRESS: i32 = 15
+const XI_RAW_BUTTON_RELEASE: i32 = 16
+const XI_RAW_MOTION: i32 = 17
+
+shareable extern service XCalls {
+    @indirect fn open_display(fp: u64, name: u64) -> u64;
+    /// `XCloseDisplay`, `XConnectionNumber`, `XPending`, `XFlush`, `XDefaultScreen`.
+    @indirect fn display(fp: u64, display: u64) -> i32;
+    @indirect fn root_window(fp: u64, display: u64) -> u64;
+    /// `XDisplayWidth` and `XDisplayHeight`.
+    @indirect fn screen(fp: u64, display: u64, screen: i32) -> i32;
+    /// `XNextEvent`, `XGetEventData` and `XFreeEventData`, whose own result is `void`, leave junk here.
+    @indirect fn event(fp: u64, display: u64, event: u64) -> i32;
+    @indirect fn check_if_event(fp: u64, display: u64, event: u64, predicate: std.ffi.CFn<fn(u64, u64, u64) -> i32>, context: u64) -> i32;
+    @indirect fn query_extension(fp: u64, display: u64, name: std.ffi.CStr, mut opcode: i32, mut event: i32, mut error: i32) -> i32;
+    @indirect fn pointer_mapping(fp: u64, display: u64, @ptr mut map: [u8], count: i32) -> i32;
+    @indirect fn geometry(
+        fp: u64, display: u64, window: u64, mut root: u64, mut x: i32, mut y: i32, mut width: u32, mut height: u32, mut border: u32, mut depth: u32,
+    ) -> i32;
+    @indirect fn free(fp: u64, memory: u64) -> i32;
+    @indirect fn query_version(fp: u64, display: u64, mut major: i32, mut minor: i32) -> i32;
+    @indirect fn select_events(fp: u64, display: u64, window: u64, masks: u64, count: i32) -> i32;
+    @indirect fn client_pointer(fp: u64, display: u64, window: u64, mut device: i32) -> i32;
+    @indirect fn query_pointer(
+        fp: u64, display: u64, device: i32, window: u64, mut root: u64, mut child: u64, mut root_x: f64, mut root_y: f64, mut window_x: f64
+        mut window_y: f64, buttons: u64, modifiers: u64, group: u64,
+    ) -> i32;
+    @indirect fn warp_pointer(
+        fp: u64, display: u64, device: i32, from: u64, to: u64, from_x: f64, from_y: f64, from_width: u32, from_height: u32, x: f64, y: f64,
+    ) -> i32;
+}
+
+shareable extern service XSymbols {
+    @c_symbol("opennow_x11_scan_raw") fn scan_raw() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    fn eventfd(count: u32, flags: i32) -> i32 = "eventfd";
+}
+
+/// Raw events that wait in Xlib's queue, which a pointer sample must not overtake.
+@derive(Copy, Eq, Show)
+struct QueuedRaw {
+    motion: bool = false
+    buttons: bool = false
+}
+
+/// An `XCheckIfEvent` predicate that claims nothing, so the queue stays as it is. `context` points at
+/// the extension's opcode, whether motion was seen, and whether a button was.
+@c_fn("opennow_x11_scan_raw")
+fn scan_raw(display: u64, event: u64, context: u64) -> i32 {
+    provide { platform_linux.sys.C } {
+        if platform_linux.sys.load_i32(event) != X_GENERIC_EVENT || platform_linux.sys.load_i32(event + COOKIE_EXTENSION) != platform_linux.sys.load_i32(context) { return 0 }
+        match platform_linux.sys.load_i32(event + COOKIE_EVTYPE) {
+            XI_RAW_MOTION => platform_linux.sys.store_i32(context + 4, 1)
+            XI_RAW_BUTTON_PRESS | XI_RAW_BUTTON_RELEASE => platform_linux.sys.store_i32(context + 8, 1)
+            _ => ()
+        }
+        0
+    }
+}
+
+/// A connection to the X server that only the raw mouse thread uses.
+linear struct XDisplay {
+    xlib: platform_linux.sys.Library
+    xi: platform_linux.sys.Library
+    x: Vec<u64>
+    i: Vec<u64>
+    display: u64
+    root: u64
+    /// Reused for events, masks and what C writes back.
+    memory: u64
+}
+
+priv const EVENT_AT: u64 = 0
+priv const BUTTONS_AT: u64 = 192
+priv const MODIFIERS_AT: u64 = 208
+priv const GROUP_AT: u64 = 224
+priv const SCAN_AT: u64 = 240
+priv const MASK_AT: u64 = 256
+priv const MEMORY_BYTES: u64 = 288
+
+priv const CLOSE_DISPLAY: u64 = 1
+priv const CONNECTION_NUMBER: u64 = 2
+priv const DEFAULT_ROOT: u64 = 3
+priv const PENDING: u64 = 4
+priv const NEXT_EVENT: u64 = 5
+priv const GET_EVENT_DATA: u64 = 6
+priv const FREE_EVENT_DATA: u64 = 7
+priv const QUERY_EXTENSION: u64 = 8
+priv const FLUSH: u64 = 9
+priv const POINTER_MAPPING: u64 = 10
+priv const FREE: u64 = 11
+priv const CHECK_IF_EVENT: u64 = 12
+priv const DEFAULT_SCREEN: u64 = 13
+priv const DISPLAY_WIDTH: u64 = 14
+priv const DISPLAY_HEIGHT: u64 = 15
+priv const GEOMETRY: u64 = 16
+priv const XLIB_NAMES: [std.ffi.CStr; 17] = [
+    c"XOpenDisplay", c"XCloseDisplay", c"XConnectionNumber", c"XDefaultRootWindow", c"XPending", c"XNextEvent", c"XGetEventData", c"XFreeEventData"
+    c"XQueryExtension", c"XFlush", c"XGetPointerMapping", c"XFree", c"XCheckIfEvent", c"XDefaultScreen", c"XDisplayWidth", c"XDisplayHeight", c"XGetGeometry"
+]
+
+priv const QUERY_VERSION: u64 = 0
+priv const SELECT_EVENTS: u64 = 1
+priv const CLIENT_POINTER: u64 = 2
+priv const QUERY_POINTER: u64 = 3
+priv const WARP_POINTER: u64 = 4
+priv const XI_NAMES: [std.ffi.CStr; 5] = [c"XIQueryVersion", c"XISelectEvents", c"XIGetClientPointer", c"XIQueryPointer", c"XIWarpPointer"]
+
+@derive(Eq, Show)
+struct XError { message: str }
+
+fn XDisplay.open() -> XDisplay needs { platform_linux.sys.C, XCalls } fails { XError } {
+    let xlib = match move platform_linux.sys.Library.open([c"libX11.so.6", c"libX11.so"]) {
+        .Ok(library) => library
+        .Err(reason) => { fail XError { message: "could not load bundled X11 interface: $reason" } }
+    }
+    errdefer xlib.release()
+    let xi = match move platform_linux.sys.Library.open([c"libXi.so.6", c"libXi.so"]) {
+        .Ok(library) => library
+        .Err(reason) => { fail XError { message: "could not load XInput2: $reason" } }
+    }
+    errdefer xi.release()
+    let x = match xlib.symbols(XLIB_NAMES) { .Ok(at) => at, .Err(reason) => { fail XError { message: "could not load bundled X11 interface: $reason" } } }
+    let i = match xi.symbols(XI_NAMES) { .Ok(at) => at, .Err(reason) => { fail XError { message: "could not load XInput2: $reason" } } }
+    let display = XCalls.open_display(x[0], 0)
+    if display == 0 { fail XError { message: "XInput2 could not open DISPLAY" } }
+    let memory = platform_linux.sys.C.calloc(1, MEMORY_BYTES)
+    assert memory != 0
+    let root = XCalls.root_window(x[DEFAULT_ROOT], display)
+    XDisplay { xlib: move xlib, xi: move xi, x, i, display, root, memory }
+}
+
+fn XDisplay.close(move d: XDisplay) needs { platform_linux.sys.C, XCalls } {
+    let XDisplay { xlib, xi, x, display, memory, .. } = move d
+    let _ = XCalls.display(x[CLOSE_DISPLAY], display)
+    platform_linux.sys.C.free(memory)
+    xi.release()
+    xlib.release()
+}
+
+fn XDisplay.connection(d: XDisplay) -> i32 needs { XCalls } { XCalls.display(d.x[CONNECTION_NUMBER], d.display) }
+
+fn XDisplay.pending(d: XDisplay) -> bool needs { XCalls } { XCalls.display(d.x[PENDING], d.display) > 0 }
+
+fn XDisplay.flush(d: XDisplay) needs { XCalls } { let _ = XCalls.display(d.x[FLUSH], d.display) }
+
+/// Asks for raw mouse events, and returns XInput's opcode and version. The raw reader and the window
+/// have their own connections, and XI 2.0 stops raw events while the window grabs the pointer.
+fn XDisplay.select_raw_mouse(d: XDisplay) -> (i32, i32, i32) needs { platform_linux.sys.C, XCalls } fails { XError } {
+    let opcode: i32 = 0
+    let first_event: i32 = 0
+    let first_error: i32 = 0
+    let found = XCalls.query_extension(d.x[QUERY_EXTENSION], d.display, c"XInputExtension", mut opcode, mut first_event, mut first_error)
+    if found == 0 { fail XError { message: "XInput2 extension is unavailable" } }
+    let major: i32 = 2
+    let minor: i32 = 1
+    if XCalls.query_version(d.i[QUERY_VERSION], d.display, mut major, mut minor) != 0 || (major, minor) < (2, 1) {
+        fail XError { message: "XInput2 2.1 is required for raw mouse capture during pointer grabs (server reported $major.$minor)" }
+    }
+    let bits = (1u32 << XI_RAW_BUTTON_PRESS.to_u32()) | (1u32 << XI_RAW_BUTTON_RELEASE.to_u32()) | (1u32 << XI_RAW_MOTION.to_u32())
+    platform_linux.sys.store_u32(d.memory + MASK_AT + 16, bits)
+    platform_linux.sys.store_i32(d.memory + MASK_AT, XI_ALL_MASTER_DEVICES)
+    platform_linux.sys.store_i32(d.memory + MASK_AT + 4, 4)
+    platform_linux.sys.store_u64(d.memory + MASK_AT + 8, d.memory + MASK_AT + 16)
+    if XCalls.select_events(d.i[SELECT_EVENTS], d.display, d.root, d.memory + MASK_AT, 1) != 0 {
+        fail XError { message: "XInput2 could not select raw mouse events" }
+    }
+    d.flush()
+    (opcode, major, minor)
+}
+
+/// The device whose pointer this client sees.
+fn XDisplay.pointer_device(d: XDisplay) -> i32 needs { XCalls } {
+    let device: i32 = 0
+    if XCalls.client_pointer(d.i[CLIENT_POINTER], d.display, 0, mut device) != 0 && device > 0 { device } else { 2 }
+}
+
+@derive(Copy, Eq)
+struct RawEvent {
+    kind: i32
+    detail: i32
+    x: f64
+    y: f64
+}
+
+/// Takes the next event from the queue. `None` for one that is not a raw mouse event.
+fn XDisplay.next_raw(d: XDisplay, opcode: i32) -> Option<RawEvent> needs { platform_linux.sys.C, XCalls } {
+    let event = d.memory + EVENT_AT
+    let _ = XCalls.event(d.x[NEXT_EVENT], d.display, event)
+    if platform_linux.sys.load_i32(event) != X_GENERIC_EVENT || platform_linux.sys.load_i32(event + COOKIE_EXTENSION) != opcode { return .None }
+    if XCalls.event(d.x[GET_EVENT_DATA], d.display, event) == 0 { return .None }
+    let data = platform_linux.sys.load_u64(event + COOKIE_DATA)
+    let raw: Option<RawEvent> = if data == 0 { .None } else { .Some(read_raw(data)) }
+    let _ = XCalls.event(d.x[FREE_EVENT_DATA], d.display, event)
+    raw
+}
+
+/// Reads an `XIRawEvent`. Its values follow the bits set in its mask, one per axis.
+priv fn read_raw(data: u64) -> RawEvent needs { platform_linux.sys.C } {
+    let mask_bytes = platform_linux.sys.load_i32(data + 64)
+    let mask_at = platform_linux.sys.load_u64(data + 72)
+    let values_at = platform_linux.sys.load_u64(data + 88)
+    let out = RawEvent { kind: platform_linux.sys.load_i32(data + 36), detail: platform_linux.sys.load_i32(data + 56), x: 0.0, y: 0.0 }
+    if mask_bytes <= 0 || mask_at == 0 || values_at == 0 { return out }
+    let mask = platform_linux.sys.load_bytes(mask_at, 1)[0]
+    let value = values_at
+    if mask & 1 != 0 {
+        out.x = std.f64.from_bits(platform_linux.sys.load_u64(value))
+        value += 8
+    }
+    if mask & 2 != 0 { out.y = std.f64.from_bits(platform_linux.sys.load_u64(value)) }
+    out
+}
+
+fn XDisplay.queued_raw(d: XDisplay, opcode: i32) -> QueuedRaw needs { platform_linux.sys.C, XCalls, XSymbols } {
+    let scan = d.memory + SCAN_AT
+    platform_linux.sys.store_i32(scan, opcode)
+    platform_linux.sys.store_i32(scan + 4, 0)
+    platform_linux.sys.store_i32(scan + 8, 0)
+    let _ = XCalls.check_if_event(d.x[CHECK_IF_EVENT], d.display, d.memory + EVENT_AT, XSymbols.scan_raw(), scan)
+    QueuedRaw { motion: platform_linux.sys.load_i32(scan + 4) != 0, buttons: platform_linux.sys.load_i32(scan + 8) != 0 }
+}
+
+/// The logical number of each physical button.
+fn XDisplay.button_map(d: XDisplay) -> Vec<u8> needs { XCalls } {
+    let map = Vec.filled<u8>(256, 0)
+    let count = XCalls.pointer_mapping(d.x[POINTER_MAPPING], d.display, mut map.view_of_mut(), 256)
+    map.truncate(if count < 0 { 0 } else { count.to_u64() })
+    map
+}
+
+/// Where the pointer is on the screen, and which buttons are down.
+@derive(Copy)
+struct PointerSample {
+    /// One bit per X button number.
+    buttons: u32
+    x: f64
+    y: f64
+    /// The top-level window below the pointer, or 0 over the root window.
+    child: u64
+}
+
+fn XDisplay.query_pointer(d: XDisplay, device: i32) -> Option<PointerSample> needs { platform_linux.sys.C, XCalls } {
+    let root: u64 = 0
+    let child: u64 = 0
+    let (root_x, root_y, window_x, window_y) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    platform_linux.sys.store_u64(d.memory + BUTTONS_AT, 0)
+    platform_linux.sys.store_u64(d.memory + BUTTONS_AT + 8, 0)
+    let found = XCalls.query_pointer(
+        d.i[QUERY_POINTER], d.display, device, d.root, mut root, mut child, mut root_x, mut root_y, mut window_x, mut window_y, d.memory + BUTTONS_AT
+        d.memory + MODIFIERS_AT, d.memory + GROUP_AT,
+    ) != 0
+    let mask_at = platform_linux.sys.load_u64(d.memory + BUTTONS_AT + 8)
+    let buttons: u32 = 0
+    if mask_at != 0 {
+        let mask_bytes = platform_linux.sys.load_i32(d.memory + BUTTONS_AT)
+        let mask = platform_linux.sys.load_bytes(mask_at, if mask_bytes < 0 { 0 } else { std.num.min(mask_bytes.to_u64(), 4) })
+        for at in 0..mask.len() { buttons |= mask[at].to_u32() << (at * 8).to_u32() }
+        let _ = XCalls.free(d.x[FREE], mask_at)
+    }
+    if found { .Some(PointerSample { buttons, x: root_x, y: root_y, child }) } else { .None }
+}
+
+fn XDisplay.warp_pointer(d: XDisplay, device: i32, x: f64, y: f64) needs { XCalls } {
+    let _ = XCalls.warp_pointer(d.i[WARP_POINTER], d.display, device, 0, d.root, 0.0, 0.0, 0, 0, x, y)
+    d.flush()
+}
+
+fn XDisplay.screen_size(d: XDisplay) -> (f64, f64) needs { XCalls } {
+    let screen = XCalls.display(d.x[DEFAULT_SCREEN], d.display)
+    (XCalls.screen(d.x[DISPLAY_WIDTH], d.display, screen).to_f64(), XCalls.screen(d.x[DISPLAY_HEIGHT], d.display, screen).to_f64())
+}
+
+/// The position and size of a top-level window.
+fn XDisplay.geometry(d: XDisplay, window: u64) -> Option<(f64, f64, f64, f64)> needs { XCalls } {
+    let root: u64 = 0
+    let (x, y) = (0i32, 0i32)
+    let (width, height, border, depth) = (0u32, 0u32, 0u32, 0u32)
+    let found = XCalls.geometry(d.x[GEOMETRY], d.display, window, mut root, mut x, mut y, mut width, mut height, mut border, mut depth)
+    if found == 0 { .None } else { .Some((x.to_f64(), y.to_f64(), width.to_f64(), height.to_f64())) }
+}
