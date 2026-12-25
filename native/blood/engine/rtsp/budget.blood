@@ -2,16 +2,7 @@
 namespace engine.rtsp
 
 /// What the RTSPS client needs from the system.
-pub bundle Online = {
-    base.crypto.Native,
-    base.tls.Native,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.TlsRoots,
-    protocol.log.LogSink,
-}
+pub bundle Online = { base.net.Online, protocol.log.LogSink }
 
 pub linear struct StartupBudget {
     token: engine.StartupToken

@@ -22,9 +22,6 @@ Port of `opennow-streamer-core`.
 Not ported yet: the signaling connection, WebRTC input and the session worker, the microphone, and the
 engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
 
-Known gap: a DNS lookup cannot be interrupted. Rust stops waiting for one at the five-second connect
-limit or on cancel; here a name server that never answers can hold up a session start or its cancellation.
-
 ## Interface changes
 
 - RTSP negotiation steps take `mut notes: Notes` and add log lines to it instead of writing them. The
