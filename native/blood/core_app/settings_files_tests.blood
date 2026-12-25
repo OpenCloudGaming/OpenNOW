@@ -50,6 +50,7 @@ priv fn symlink(target: str, link: str) needs { TestLinks } fails { std.Malforme
 
 priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.mode & 0o777 }
 
+@target(os: "linux", os: "macos")
 test "settings files are private under umask 022" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         let dir = scratch()?
@@ -69,6 +70,7 @@ test "settings files are private under umask 022" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a writable load tightens every existing copy but a read-only load does not" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         let dir = scratch()?
@@ -100,6 +102,7 @@ test "a writable load tightens every existing copy but a read-only load does not
     }
 }
 
+@target(os: "linux", os: "macos")
 test "recovering from a backup tightens insecure files" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         for corrupt in [false, true] {
@@ -133,6 +136,7 @@ test "recovering from a backup tightens insecure files" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "symlinks and hard links are refused without touching their targets" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         for suffix in ["", ".tmp", ".bak", ".corrupt"] {
@@ -162,6 +166,7 @@ test "symlinks and hard links are refused without touching their targets" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "dangling symlinks are refused and their targets never created" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         for suffix in ["", ".tmp", ".bak"] {
@@ -180,6 +185,7 @@ test "dangling symlinks are refused and their targets never created" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a permission error while tightening does not replace the primary" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
         let dir = scratch()?

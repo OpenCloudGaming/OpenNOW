@@ -57,7 +57,7 @@ priv fn copy_tree(source: str, destination: str, mut budget: CopyBudget, policy:
                 }
                 .File => {
                     budget.copy_file(entry, path, policy)?
-                    if policy == .Bundle && !std.os.windows() {
+                    if policy == .Bundle && !(std.os.target() is .Windows) {
                         set_mode(path, if stat.mode & 0o111 != 0 { 0o755 } else { 0o644 })?
                     }
                 }
@@ -66,7 +66,7 @@ priv fn copy_tree(source: str, destination: str, mut budget: CopyBudget, policy:
         }
         if policy == .UserData { directories.push((from, to)) }
     }
-    if std.os.windows() && !links.is_empty() { fail core_app.Failure.new("Bundle symlinks require macOS or Unix") }
+    if std.os.target() is .Windows && !links.is_empty() { fail core_app.Failure.new("Bundle symlinks require macOS or Unix") }
     for link in links {
         std.sys.Fs.symlink(link.target, link.path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
     }

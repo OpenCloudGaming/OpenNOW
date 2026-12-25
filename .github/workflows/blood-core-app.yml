@@ -44,6 +44,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
 
+      # Git Bash puts its own `link` before Microsoft's linker.
+      - name: Name the linker for Rust
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV"
+
       - name: Build both programs
         id: build
         working-directory: native/blood
@@ -91,6 +96,9 @@ jobs:
         run: |
           "$PYTHON" native/blood/core_app/parity/core/settings_fuzz.py "$RUST_CORE" "$BLOOD_CORE" "$RUNNER_TEMP/settings" 1000
 
+      # Tests marked `@target` run on the systems they name. On Windows that leaves out what Rust also tests
+      # on Unix alone (settings file modes and links, bundle links and permissions) and the update tests that
+      # start programs or copy profiles, because applying updates is not ported to Windows yet.
       - name: Check and test the package
         if: ${{ !cancelled() }}
         working-directory: native/blood

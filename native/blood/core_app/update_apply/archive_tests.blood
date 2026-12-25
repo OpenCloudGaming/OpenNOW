@@ -46,7 +46,7 @@ test "archive extracts deflated package entries" {
         assert extraction(directory.path(), zip_bytes([("bin/app", text.clone(), 0o100755)], .Deflated)?, false)? == "ok"
         let app = join(directory.path(), "extracted/bin/app")
         assert std.sys.Fs.read_text(app)? == text
-        assert std.sys.Fs.stat(app)?.mode & 0o777 == 0o755
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.stat(app)?.mode & 0o777 == 0o755 }
     }
 }
 
@@ -85,8 +85,8 @@ test "archive rejects corruption without leaving a partial tree" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "archive keeps framework links and rejects links that escape" {
-    if std.os.windows() { return }
     provide { std.sys.Host } {
         let directory = std.r#test.TempDir.with_prefix("archive")?
         defer std.r#test.TempDir.close_quiet(move directory)

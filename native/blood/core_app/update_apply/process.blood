@@ -74,7 +74,7 @@ priv fn names_variable(entry: str, name: str) -> bool {
     for i in 0..name.len() {
         let a = entry.byte(i)
         let b = name.byte(i)
-        if a != b && !(std.os.windows() && std.text.ascii_lower(a) == std.text.ascii_lower(b)) { return false }
+        if a != b && !(std.os.target() is .Windows && std.text.ascii_lower(a) == std.text.ascii_lower(b)) { return false }
     }
     true
 }
@@ -97,7 +97,7 @@ fn OwnedApplication.start(program: Program) -> OwnedApplication needs { std.sys.
     let pid = child.pid()
     let job: u64 = 0
     let captured = try {
-        if std.os.windows() { job = assign_job(pid)? }
+        if std.os.target() is .Windows { job = assign_job(pid)? }
         captured_identity(pid)?
     }
     match move captured {
@@ -114,12 +114,12 @@ fn OwnedApplication.start(program: Program) -> OwnedApplication needs { std.sys.
 /// Whether `process` runs as part of this application.
 fn OwnedApplication.owns(application: OwnedApplication, process: ProcessIdentity) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
     if !process.is_running()? || process.started < application.identity.started { return false }
-    if std.os.windows() { job_contains(application.job, process.pid)? } else { process.group == application.identity.group }
+    if std.os.target() is .Windows { job_contains(application.job, process.pid)? } else { process.group == application.identity.group }
 }
 
 fn OwnedApplication.stop(mut application: OwnedApplication) needs { std.sys.Fs, std.sys.Clock, Sys } fails { core_app.Failure } {
     let identity = application.identity.clone()
-    if std.os.windows() {
+    if std.os.target() is .Windows {
         stop_job(application.job)?
     } else {
         if capture(identity.pid)? is .Some(current) && (current.started != identity.started || current.boot_id != identity.boot_id) {
@@ -130,7 +130,7 @@ fn OwnedApplication.stop(mut application: OwnedApplication) needs { std.sys.Fs, 
     let started = std.sys.Clock.now()
     loop {
         let exited = has_exited(mut application.child)?
-        let descendants = if std.os.windows() { job_is_active(application.job)? } else { group_is_running(identity.group)? }
+        let descendants = if std.os.target() is .Windows { job_is_active(application.job)? } else { group_is_running(identity.group)? }
         if exited && !descendants { return }
         if elapsed_ms(started) > 10_000 {
             fail core_app.Failure.new("Could not stop all updated application processes before rollback")
@@ -156,7 +156,7 @@ priv fn failed_start(mut child: std.sys.IoChild, pid: u32, error: str) -> Restar
 }
 
 priv fn stop_failed_start(mut child: std.sys.IoChild, pid: u32) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sys } fails { core_app.Failure } {
-    if !std.os.windows() { kill_group(pid)? }
+    if !(std.os.target() is .Windows) { kill_group(pid)? }
     if !has_exited(mut child)? {
         let killed = try std.sys.Process.kill(pid.to_u64(), SIGKILL)
         if killed is .Err(e) && !has_exited(mut child)? { fail core_app.Failure.new(errno_text(e)) }
@@ -164,7 +164,7 @@ priv fn stop_failed_start(mut child: std.sys.IoChild, pid: u32) needs { std.sys.
     let started = std.sys.Clock.now()
     loop {
         let exited = has_exited(mut child)?
-        let descendants = if std.os.windows() { false } else { group_is_running(pid)? }
+        let descendants = if std.os.target() is .Windows { false } else { group_is_running(pid)? }
         if exited && !descendants { return }
         if elapsed_ms(started) >= 10_000 { fail core_app.Failure.new("Failed startup process tree did not stop before the deadline") }
         pause(50)

@@ -87,8 +87,8 @@ test "apply never reaches Windows Installer" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "apply swaps every program and restores them all without an acknowledgement" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -116,8 +116,8 @@ test "apply swaps every program and restores them all without an acknowledgement
 }
 
 /// Linux refuses the file with a known error. macOS does not.
+@target(os: "linux", os: "macos")
 test "apply restores an AppImage that cannot start" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -193,8 +193,8 @@ test "apply does not roll back an interrupted startup whose process is unknown" 
     }
 }
 
+@target(os: "linux", os: "macos")
 test "apply does not roll back under an interrupted application that still runs" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -223,8 +223,8 @@ test "apply recovers an interrupted replacement whose target is gone" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "apply rolls back the whole directory when a started application stays silent" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -239,8 +239,8 @@ test "apply rolls back the whole directory when a started application stays sile
     }
 }
 
+@target(os: "linux", os: "macos")
 test "apply completes only with an acknowledgement and keeps settings" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -269,8 +269,8 @@ test "apply completes only with an acknowledgement and keeps settings" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "apply refuses an acknowledgement that does not come from the updated application" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
         let directory = std.r#test.TempDir.with_prefix("apply")?
         defer std.r#test.TempDir.close_quiet(move directory)

@@ -145,7 +145,18 @@ test "package verification rejects tampering and wrong filename" {
         let other = join(directory.path(), "Other.zip")
         std.sys.write_text(other, "valid package")?
         assert package_error(other, manifest).contains("name does not match")
-        std.sys.Fs.remove(package)?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "package verification rejects a symlink" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let directory = std.r#test.TempDir.with_prefix("package")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let manifest = signed_manifest("OpenNOW.zip", "valid package")?
+        let package = join(directory.path(), "OpenNOW.zip")
+        let other = join(directory.path(), "Other.zip")
+        std.sys.write_text(other, "valid package")?
         std.sys.Fs.symlink(other, package)?
         assert package_error(package, manifest).contains("size or file type")
     }

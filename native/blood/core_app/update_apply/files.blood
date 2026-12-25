@@ -69,7 +69,7 @@ priv fn set_mode(path: str, mode: u32) needs { Sys } fails { core_app.Failure } 
 }
 
 priv fn make_executable(path: str) needs { Sys } fails { core_app.Failure } {
-    if !std.os.windows() { set_mode(path, 0o755)? }
+    if !(std.os.target() is .Windows) { set_mode(path, 0o755)? }
 }
 
 /// The path itself when it is a regular file and not a link to one, with the links above it followed.

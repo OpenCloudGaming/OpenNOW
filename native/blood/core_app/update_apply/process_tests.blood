@@ -60,8 +60,8 @@ priv fn reported_child(report: str) -> ProcessIdentity needs { std.sys.Fs, std.s
     captured_identity(pid)?
 }
 
+@target(os: "linux", os: "macos")
 test "process ownership covers descendants and stopping ends the whole tree" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.sys.ProcSys, Sys } {
         let directory = std.r#test.TempDir.with_prefix("process")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -84,8 +84,8 @@ test "process ownership covers descendants and stopping ends the whole tree" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "process start that cannot be identified leaves nothing it forked running" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.sys.ProcSys, Sys } {
         let directory = std.r#test.TempDir.with_prefix("process")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -115,8 +115,8 @@ test "process identity of a running program has a bounded wait" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "process command output is bounded in size and time" {
-    if std.os.windows() { return }
     provide { std.sys.Host } {
         let sh = "/bin/sh"
         let output = command_output(sh, ["-c", "printf out; printf err >&2"], 5000)?

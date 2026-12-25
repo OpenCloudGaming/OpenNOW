@@ -9,8 +9,8 @@ priv fn copy_error(source: str, destination: str, mut budget: CopyBudget, policy
     match try copy_tree(source, destination, mut budget, policy) { .Ok(_) => "copied", .Err(e) => e.message.clone() }
 }
 
+@target(os: "linux", os: "macos")
 test "bundle copies framework symlinks and rejects escaping ones" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, Sys } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -32,8 +32,8 @@ test "bundle copies framework symlinks and rejects escaping ones" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "bundle profile copies keep restrictive permissions and ownership" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, Sys } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -55,8 +55,8 @@ test "bundle profile copies keep restrictive permissions and ownership" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "bundle copies share one entry and byte budget" {
-    if std.os.windows() { return }
     provide { std.sys.Host, std.os.Libc, Sys } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
         defer std.r#test.TempDir.close_quiet(move directory)
@@ -74,8 +74,8 @@ test "bundle copies share one entry and byte budget" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "bundle transaction directory is private at creation" {
-    if std.os.windows() { return }
     provide { std.sys.Host } {
         let directory = std.r#test.TempDir.with_prefix("bundle")?
         defer std.r#test.TempDir.close_quiet(move directory)
