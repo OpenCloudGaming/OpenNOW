@@ -85,15 +85,15 @@ jobs:
           python3 platform_linux/parity/decoders/compare_mediacodec.py "$rust/decoders-parity" "$RUNNER_TEMP/parity"
           python3 platform_linux/parity/decoders/compare_smoke.py "$rust/examples/mediacodec_smoke" "$RUNNER_TEMP/parity"
           python3 platform_linux/parity/h264/compare.py "$rust/h264-parity" "$RUNNER_TEMP/parity"
-      - name: Map pictures to DMA-BUFs on a mock Vulkan device
-        if: ${{ !cancelled() }}
-        run: |
-          # The Rust build in the step above leaves FFmpeg's headers there.
-          headers=$(ls -d "$CARGO_TARGET_DIR"/release/build/ffmpeg-sys-next-*/out/dist-*/include | head -1)
-          python3 platform_linux/tools/run_vulkan_drm_mock.py "$headers"
       - name: Compare the frame producer with Rust
         if: ${{ !cancelled() }}
         run: platform_linux/parity/frames/run.sh
       - name: Compare whole sessions with Rust
         if: ${{ !cancelled() }}
         run: python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
+      - name: Map pictures to DMA-BUFs on a mock Vulkan device
+        if: ${{ !cancelled() }}
+        run: |
+          # The session comparison's Rust build leaves FFmpeg's headers there.
+          headers=$(ls -d "$CARGO_TARGET_DIR"/release/build/ffmpeg-sys-next-*/out/dist-*/include | head -1)
+          python3 platform_linux/tools/run_vulkan_drm_mock.py "$headers"
