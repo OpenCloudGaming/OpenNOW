@@ -54,19 +54,21 @@ foreach(program opennow-core opennow-acceptance-verify opennow-update-helper)
         "${OPENNOW_BLOOD_OUT}/${program}${OPENNOW_CORE_SUFFIX}"
         "$<TARGET_FILE_DIR:opennow-qt>/${program}${OPENNOW_CORE_SUFFIX}")
 endforeach()
-# What the streamer opens at run time, from its own folder.
+# What the streamer opens at run time, from its own folder. Only the opennow-streamer program opens OpenH264.
 set(OPENNOW_BLOOD_RUNTIME_LIBRARIES)
 foreach(library opennow-sdl2 opennow-opus)
     list(APPEND OPENNOW_BLOOD_RUNTIME_LIBRARIES
         "${OPENNOW_BLOOD_OUT}/${CMAKE_SHARED_LIBRARY_PREFIX}${library}${CMAKE_SHARED_LIBRARY_SUFFIX}")
 endforeach()
+set(OPENNOW_BLOOD_OPENH264
+    "${OPENNOW_BLOOD_OUT}/${CMAKE_SHARED_LIBRARY_PREFIX}opennow-openh264${CMAKE_SHARED_LIBRARY_SUFFIX}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     foreach(library libavutil.so.61 libavcodec.so.63 libswscale.so.10)
         list(APPEND OPENNOW_BLOOD_RUNTIME_LIBRARIES "${OPENNOW_BLOOD_OUT}/${library}")
     endforeach()
 endif()
 list(APPEND OPENNOW_BLOOD_DEPLOY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-    ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} "$<TARGET_FILE_DIR:opennow-qt>")
+    ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} "${OPENNOW_BLOOD_OPENH264}" "$<TARGET_FILE_DIR:opennow-qt>")
 add_custom_target(opennow-core ALL
     ${OPENNOW_BLOOD_DEPLOY}
     COMMENT "Bundling the OpenNOW Blood application core"

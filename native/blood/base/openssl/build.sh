@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds static OpenSSL into base/vendor, where package.blood looks before the system's own copy.
 # usage: build.sh [OPENSSL_TARGET]
+# OPENNOW_OPENSSL_ARCHIVE names a downloaded release archive for offline builds.
 # On Windows run it from Git Bash inside a Visual Studio prompt, with Strawberry Perl and NASM.
 set -euo pipefail
 
@@ -23,7 +24,11 @@ stamp="$version $target ${MACOSX_DEPLOYMENT_TARGET:-}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-curl -fsSL --retry 3 -o "$work/openssl.tar.gz" "https://github.com/openssl/openssl/releases/download/openssl-$version/openssl-$version.tar.gz"
+if [ -n "${OPENNOW_OPENSSL_ARCHIVE:-}" ]; then
+    cp "$OPENNOW_OPENSSL_ARCHIVE" "$work/openssl.tar.gz"
+else
+    curl -fsSL --retry 5 --retry-all-errors -o "$work/openssl.tar.gz" "https://github.com/openssl/openssl/releases/download/openssl-$version/openssl-$version.tar.gz"
+fi
 if command -v sha256sum >/dev/null; then sum=$(sha256sum < "$work/openssl.tar.gz"); else sum=$(shasum -a 256 < "$work/openssl.tar.gz"); fi
 [ "${sum%% *}" = "$sha256" ] || { echo "the OpenSSL download does not match its checksum" >&2; exit 1; }
 tar -xzf "$work/openssl.tar.gz" -C "$work"

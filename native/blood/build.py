@@ -85,12 +85,12 @@ def main():
         run(bash, HERE / "ffmpeg.sh", HERE.parent / "opennow-streamer/vendor/ffmpeg-sys-next", out, env=env)
     if LIBRARY in options.names:
         libraries = options.work.resolve() / "libraries"
-        settings = ["-DCMAKE_BUILD_TYPE=Release", f"-DOPENNOW_SDL2_SOURCE={os.environ.get('OPENNOW_SDL2_SOURCE', '')}"]
+        settings = ["-DCMAKE_BUILD_TYPE=Release", *(f"-D{name}={os.environ.get(name, '')}" for name in ("OPENNOW_SDL2_SOURCE", "OPENNOW_OPENH264_SOURCE"))]
         if SYSTEM == "Darwin":
             settings += [f"-DCMAKE_OSX_ARCHITECTURES={options.arch}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
         run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
         run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
-        for name in "opennow-sdl2", "opennow-opus":
+        for name in "opennow-sdl2", "opennow-opus", "opennow-openh264":
             shutil.copy2(libraries / "lib" / SHARED.format(name), out)
     for name in options.names:
         if name == LIBRARY:
@@ -108,4 +108,5 @@ def main():
             shutil.copyfile(out / f"{name}.lib", out / f"{name}.dll.lib")
 
 
-main()
+if __name__ == "__main__":
+    main()
