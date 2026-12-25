@@ -81,6 +81,11 @@ keeps its Rust name, arguments and error cases.
   VA-API as unavailable, where the Rust program did not start.
 - A picture's VA-API buffers are destroyed as soon as it is submitted. Rust keeps them a little longer, and Intel's
   driver then fails streams with several slices per picture.
+- H.264 over VA-API submits each picture at the end of its own access unit. Rust waits for the first slice of the
+  next one, so it shows every picture one frame late and never shows the last. `parity/vaapi/one-picture-late.patch`
+  is the same fix for Rust.
+- Stopping a session waits at most 3 seconds for a video thread that is stuck in its decoder, then leaves the thread
+  behind and fails. A start that times out does not wait for it at all. Rust joins the thread without a limit.
 - When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
   reported that. The first context is also made once instead of twice.
 - `h264` turns input that made cros-codecs panic into decode errors.
@@ -143,13 +148,13 @@ with x264, damaged copies and synthetic slice headers.
 
 `parity/vaapi/` runs the Rust `vaapi.rs` and `VaApiDecoder` on a mock libva and compares every driver call,
 buffer and shown picture, with drivers that refuse things and calls that fail. Nothing is decoded, so pixels
-need a real GPU.
+need a real GPU. `build.sh` builds the Rust side with `one-picture-late.patch`.
 
 Both need `ffmpeg` with libx264, and the second `cc` and `libva-dev`. From `native/blood`:
 
 ```sh
 (cd platform_linux/parity/h264 && cargo build --release)
-(cd platform_linux/parity/vaapi && cargo build --release)
+platform_linux/parity/vaapi/build.sh
 BLOOD_CPU=generic blood build platform_linux.parity.main -o /tmp/linux-parity
 python3 platform_linux/parity/h264/compare.py platform_linux/parity/h264/target/release/h264-parity /tmp/linux-parity
 python3 platform_linux/parity/vaapi/compare.py platform_linux/parity/vaapi/target/release/vaapi-parity /tmp/linux-parity
@@ -214,12 +219,13 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
 machine's own hardware, and fails when that gives no pictures. `--embedded` asks for pictures the app can show, as the
-app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only.
+app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only. With `vaapi`, H.264 differs from a Rust
+crate without `parity/vaapi/one-picture-late.patch`.
 
 ## Staged crashes
 
 `parity/crash/run.py` builds a library with a session whose first decoder traps on purpose while opening, decoding,
-polling, flushing, resetting or closing. A C program loads it, as Qt loads the streamer, and the script checks that
+polling, flushing, resetting or closing, or never returns. A C program loads it, as Qt loads the streamer, and the script checks that
 the program lives, that the next decoder takes over, and which pictures and events come out. It needs `cc`,
 `ffmpeg` with libx264, and the FFmpeg libraries in `LD_LIBRARY_PATH`.
 

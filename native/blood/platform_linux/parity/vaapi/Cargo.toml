@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-cros-codecs = { package = "cros-codecs-extended", path = "../../../../opennow-streamer/vendor/cros-codecs-extended", features = ["vaapi"] }
+cros-codecs = { package = "cros-codecs-extended", path = "out/rust/native/opennow-streamer/vendor/cros-codecs-extended", features = ["vaapi"] }
 libc = "0.2"
 thiserror = "2"
 

@@ -18,6 +18,10 @@ if [ "${1:-}" != --inside ]; then
 fi
 shift
 trap 'kill $(jobs -p) 2>/dev/null; wait' EXIT
+# Without this WirePlumber would add the machine's own outputs.
+mkdir -p "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d"
+echo 'wireplumber.profiles = { main = { hardware.audio = disabled, hardware.bluetooth = disabled, hardware.video-capture = disabled } }' \
+    > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/no-hardware.conf"
 pipewire 2>"$XDG_RUNTIME_DIR/pipewire.log" &
 until pw-cli info 0 >/dev/null 2>&1; do sleep 0.05; done
 wireplumber 2>"$XDG_RUNTIME_DIR/wireplumber.log" &

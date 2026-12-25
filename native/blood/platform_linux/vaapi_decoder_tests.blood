@@ -414,6 +414,29 @@ test "whichever driver call fails, everything is freed" {
     } }
 }
 
+test "each picture is shown when its own access unit is decoded" {
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let node = FakeNode.new(0, 0)
+        defer node.release()
+        let d = VaApiDecoder.open_on(fake_functions(), [node.path()], StreamFormat.video_default(64, 64)?)?
+        defer d.release()
+        let units = small_stream_units()
+        for i in 0..units.len() {
+            let frames = d.decode(EncodedVideoFrame { data: units[i].0.clone(), timestamp_us: 1000 + i, keyframe: units[i].1 })?
+            let times: Vec<u64> = []
+            frames.drain_with { move frame =>
+                times.push(frame.timestamp_us)
+                frame.release()
+            }
+            assert times == [1000 + i]
+        }
+        let rest = d.flush()?
+        let left = rest.len_linear()
+        release_frames(move rest)
+        assert units.len() == 30 && left == 0
+    } }
+}
+
 test "a picture's buffers are gone before the next one's are made" {
     let stream = provide { std.sys.Host } { test_stream()? }
     provide { std.Unsafe } { provide { Host, FakeVa } {

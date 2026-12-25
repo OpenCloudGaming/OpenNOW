@@ -290,7 +290,7 @@ priv fn VideoWorker.set_decoder(mut w: VideoWorker, move next: Option<VideoDecod
     if std.mem.replace(mut w.decoder, move next) is .Some(previous) { previous.guarded_release(w.fault()) }
 }
 
-priv fn VideoWorker.fault(w: VideoWorker) -> Option<DecoderPoint> { DecoderFault.for_backend(w.config.fault, w.backend) }
+priv fn VideoWorker.fault(w: VideoWorker) -> Option<DecoderFault> { DecoderFault.for_backend(w.config.fault, w.backend) }
 
 priv fn VideoWorker.call_decoder(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) -> Result<Vec<DecodedVideoFrame>, Error> needs { Host } {
     let .Some(decoder) = std.mem.take(mut w.decoder) else { return .Err(Error.NotRunning) }

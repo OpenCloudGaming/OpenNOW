@@ -1,0 +1,47 @@
+diff --git a/native/opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs b/native/opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs
+index 5eb5dc19..67797bb6 100644
+--- a/native/opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs
++++ b/native/opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs
+@@ -448,6 +448,7 @@ impl VideoDecoder for VaApiDecoder {
+                 }
+             }
+         }
++        self.decoder.end_access_unit().map_err(decode_error)?;
+         output.extend(self.drain_events()?);
+         Ok(output)
+     }
+diff --git a/native/opennow-streamer/vendor/cros-codecs-extended/OPENNOW_PATCH.md b/native/opennow-streamer/vendor/cros-codecs-extended/OPENNOW_PATCH.md
+index 2ea26b27..efa03026 100644
+--- a/native/opennow-streamer/vendor/cros-codecs-extended/OPENNOW_PATCH.md
++++ b/native/opennow-streamer/vendor/cros-codecs-extended/OPENNOW_PATCH.md
+@@ -36,7 +36,9 @@ Three safety changes accompany the upstream logic:
+   references. Adaptive reference marking can otherwise leave a full DPB with no
+   bumpable picture after early output, causing the next storage operation to fail.
+ 
+-The existing one-picture lookahead for identifying slice boundaries is unchanged.
++`StatelessDecoder::<H264, _>::end_access_unit` submits the current picture without waiting for the
++first slice of the next one. OpenNOW decodes whole access units and calls it after each, because the
++one-picture lookahead that `decode` uses to find picture boundaries shows every picture one late.
+ No OpenNOW VA-API submission, Annex-B parsing, surface ownership, or device code
+ is changed.
+ 
+diff --git a/native/opennow-streamer/vendor/cros-codecs-extended/src/decoder/stateless/h264.rs b/native/opennow-streamer/vendor/cros-codecs-extended/src/decoder/stateless/h264.rs
+index adc9f994..c4dbd2d3 100644
+--- a/native/opennow-streamer/vendor/cros-codecs-extended/src/decoder/stateless/h264.rs
++++ b/native/opennow-streamer/vendor/cros-codecs-extended/src/decoder/stateless/h264.rs
+@@ -839,6 +839,15 @@ where
+     B: StatelessH264DecoderBackend,
+     B::Handle: Clone,
+ {
++    /// Submits the current picture at the end of its access unit. Otherwise only the first slice of
++    /// the next picture would, so every picture would be shown one picture late.
++    pub fn end_access_unit(&mut self) -> Result<(), DecodeError> {
++        if let Some(cur_pic) = self.codec.current_pic.take() {
++            self.finish_picture(cur_pic)?;
++        }
++        Ok(())
++    }
++
+     fn negotiation_possible(sps: &Sps, old_negotiation_info: &NegotiationInfo) -> bool {
+         let negotiation_info = NegotiationInfo::from(sps);
+         *old_negotiation_info != negotiation_info

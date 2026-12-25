@@ -167,11 +167,11 @@ pub fn run() -> u8 needs { platform_linux.Host, std.sys.Stdio } {
 }
 
 /// Plays `script` with a crash staged in `backend`, or none when there is no such backend, for
-/// `parity/crash`. A crash in `Decode` comes at `timestamp_us`.
+/// `parity/crash`. A crash in `Decode` comes at `timestamp_us`. At `Hang` the decoder never returns from there instead.
 pub fn crash(script: [u8], backend: str, point: str, timestamp_us: u64) needs { platform_linux.Host, std.sys.Stdio } {
     let at: platform_linux.DecoderPoint = match point {
         "Open" => .Open,
-        "Decode" => .Decode { timestamp_us },
+        "Decode" | "Hang" => .Decode { timestamp_us },
         "Poll" => .Poll,
         "Flush" => .Flush,
         "Reset" => .Reset,
@@ -179,7 +179,7 @@ pub fn crash(script: [u8], backend: str, point: str, timestamp_us: u64) needs { 
     }
     let backends: Vec<platform_linux.DecoderBackend> = [.Vulkan, .Cuda, .VaApi, .V4l2]
     let fault: Option<platform_linux.DecoderFault> = match backends.find({ b => name(b) == backend }) {
-        .Some(chosen) => .Some(platform_linux.DecoderFault { backend: chosen, point: at }),
+        .Some(chosen) => .Some(platform_linux.DecoderFault { backend: chosen, point: at, hangs: point == "Hang" }),
         .None => .None,
     }
     let input = Input { bytes: script.to_vec() }

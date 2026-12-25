@@ -64,7 +64,7 @@ pub struct SessionConfig {
     pub encoded_queue_depth: u64
     pub decoded_queue_depth: u64
     pub audio: Option<AudioConfig>
-    /// Only `parity/crash` sets it.
+    /// Only `parity/crash` and tests set it.
     fault: Option<DecoderFault> = .None
 }
 
@@ -201,6 +201,30 @@ pub fn LinuxSession.start_with_output_notifications(move config: SessionConfig, 
 }
 
 const WORKER_START_NS: u64 = 3_000_000_000
+const WORKER_STOP_NS: u64 = 3_000_000_000
+
+priv linear struct AbandonedWorker { worker: std.sys.Thread<Option<Error>> }
+priv const ABANDONED: std.hot.BoxKey<AbandonedWorker> = std.hot.box_key<AbandonedWorker>()
+
+/// Joins a video worker whose command queue is closed. One that is still busy after `limit` ns is stuck in its
+/// decoder and left behind: it holds shares of all it uses, and ends by itself if the decoder ever returns.
+priv fn end_video_worker(move worker: std.sys.Thread<Option<Error>>, limit: u64) -> Option<Error> needs { Host } {
+    let deadline = std.sys.Clock.now() + limit
+    while !worker.is_finished() {
+        if std.sys.Clock.now() >= deadline {
+            sys.log("The Linux video decoder is stuck, so its thread is left behind")
+            match move std.hot.try_box_new_shared_with_key<AbandonedWorker>(AbandonedWorker { worker: move worker }, ABANDONED) {
+                .Ok(_) => return .Some(Error.backend(.Session, "the video decoder did not stop in time")),
+                .Err(refused) => {
+                    let AbandonedWorker { worker: kept } = move refused
+                    return std.sys.Thread.join(move kept)
+                },
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Thread.join(move worker)
+}
 
 /// What a worker reported while starting, or `silent` when it said nothing in time.
 priv fn await_worker(move started: std.sync.Channel<Option<Error>>, move died: Error, move silent: Error) -> Option<Error> {
@@ -247,7 +271,7 @@ priv fn start_session(
         .Ok(audio) => audio,
         .Err(e) => {
             link.commands.close() { move _ => () }
-            let _ = std.sys.Thread.join(move worker)
+            let _ = end_video_worker(move worker, WORKER_STOP_NS)
             link.release()
             fail e
         },
@@ -293,7 +317,8 @@ priv fn start_video(config: SessionConfig, move vulkan_device: Option<SharedVulk
     if await_worker(move started, .WorkerPanic { worker: "video startup" },
         Error.backend(.Session, "video worker startup timed out and was cancelled")) is .Some(e) {
         link.commands.close() { move _ => () }
-        let _ = std.sys.Thread.join(move worker)
+        // One that said nothing has had its time.
+        let _ = end_video_worker(move worker, 0)
         fail e
     }
     worker
@@ -428,14 +453,15 @@ pub fn LinuxSession.recv_frame_timeout(s: LinuxSession, timeout: std.time.Durati
 pub fn LinuxSession.try_recv_event(s: LinuxSession) -> Option<BackendEvent> needs { Host } { s.video.events.try_pop() }
 pub fn LinuxSession.notify_output(s: LinuxSession) { s.video.decoded.notify_output() }
 
-/// Ends both workers and fails with the first thing that went wrong while they closed.
+/// Ends both workers and fails with the first thing that went wrong while they closed. Waits at most
+/// `WORKER_STOP_NS` for a stuck video decoder.
 pub fn LinuxSession.stop(move s: LinuxSession) needs { Host } fails { Error } {
     let LinuxSession { video, audio, video_generation, video_needs_keyframe, paused, submitting, video_worker, .. } = move s
     video.transition(.Stopping)
     video.commands.close() { move _ => () }
     // Joining a video worker that trapped raises its trap here, so the audio worker goes first.
     if move audio is .Some(link) { link.stop() }
-    let failure = std.sys.Thread.join(move video_worker)
+    let failure = end_video_worker(move video_worker, WORKER_STOP_NS)
     video.decoded.close() { move frame => frame.release() }
     if video.current() == .Failed { video.transition(.Stopping) }
     video.transition(.Stopped)

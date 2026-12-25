@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Crashes decoders on purpose in a session that a C program loaded, as Qt loads it, and checks that the session
+"""Crashes and hangs decoders on purpose in a session that a C program loaded, as Qt loads it, and checks that the session
 goes on.
 
 usage: run.py [--rounds N]
@@ -156,6 +156,9 @@ def main():
     check("without another decoder the session fails and says why", lines, pictures=everything[:14], errors=lambda errors: len(errors) == 1 and "decoder panicked: " in errors[0], stop=["stop Failed done"])
     lines, _ = play(start(V4L2_ONLY) + b"".join(frames), "V4l2", "Open")
     check("without another decoder a crash while opening fails the start", lines, pictures=[], stop=[])
+
+    lines, _ = play(script, "V4l2", "Hang", time_of(14))
+    check("a decoder that never returns does not hold up the end", lines, pictures=everything[:14], stop=["stop Running Session operation failed: the video decoder did not stop in time"])
 
     lines, _ = play(start(AUTOMATIC) + b"".join(frames[:12]), "V4l2", "Decode", time_of(5), options.rounds)
     hosts = [[int(word) for word in line.split() if word.isdigit()] for line in lines if line.startswith("host")]

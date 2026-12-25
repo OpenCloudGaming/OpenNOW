@@ -162,6 +162,10 @@ pub fn VaApiDecoder.decode(mut d: VaApiDecoder, frame: EncodedVideoFrame) -> Vec
             .Err(e) => fail h264_decode_error(e),
         }
     }
+    let commands: Vec<h264.Command> = []
+    let ended = try d.h264.end_access_unit(mut commands)
+    d.run(commands, [])?
+    if ended is .Err(e) { fail h264_decode_error(e) }
     d.drain_events(mut frames)?
     frames
 }

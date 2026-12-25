@@ -420,7 +420,7 @@ test "a decoder that cannot open fails the start with its reason" {
 }
 
 /// The pictures of the 64x64 test stream, each with whether it is a keyframe.
-priv fn small_stream_units() -> Vec<(Vec<u8>, bool)> {
+fn small_stream_units() -> Vec<(Vec<u8>, bool)> {
     let stream = av.SMALL_STREAM.to_vec()
     let starts: Vec<u64> = [i for i in 0..stream.len() - 3 if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1]
     starts.push(stream.len())
@@ -492,6 +492,48 @@ test "a software session decodes a stream in order across keyframes" {
         assert units.len() == 30 && admitted == 30
         assert delivered > 15 && total > delivered && wrong.is_empty()
         assert fresh == .Ok(.Queued) && stopped is .Ok(_)
+    } }
+}
+
+/// A software session whose decoder never returns from `point`.
+priv fn hanging_config(point: DecoderPoint) -> SessionConfig fails { Error } {
+    let config = SessionConfig.new(StreamFormat.video_default(64, 64)?)
+    config.decoder_preference = .SoftwareOnly
+    config.audio = .None
+    config.fault = .Some(DecoderFault { backend: .Ffmpeg, point, hangs: true })
+    config
+}
+
+test "stopping does not wait for a decoder that never returns" {
+    if HARDWARE_ONLY { return }
+    provide { std.Unsafe } { provide { Host } {
+        if !ff_software() { return }
+        let session = LinuxSession.start(hanging_config(.Decode { timestamp_us: 7 })?, .None, .None)?
+        let sent = try session.submit_video(EncodedVideoFrame { data: small_stream_units()[0].0.clone(), timestamp_us: 7, keyframe: true })
+        let started = std.sys.Clock.now()
+        while session.decode_timings().submissions_total == 0 && std.sys.Clock.now() - started < 5_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let asked = std.sys.Clock.now()
+        let stopped = try session.stop()
+        let took = std.sys.Clock.now() - asked
+        assert sent == .Ok(.Queued)
+        assert stopped == .Err(Error.backend(.Session, "the video decoder did not stop in time"))
+        assert took >= WORKER_STOP_NS && took < WORKER_STOP_NS + 2_000_000_000
+    } }
+}
+
+test "starting does not wait for a decoder that never opens" {
+    if HARDWARE_ONLY { return }
+    provide { std.Unsafe } { provide { Host } {
+        let asked = std.sys.Clock.now()
+        let message = match try LinuxSession.start(hanging_config(.Open)?, .None, .None) {
+            .Ok(session) => {
+                let _ = try session.stop()
+                "started"
+            },
+            .Err(e) => e.message(),
+        }
+        assert message == "Session operation failed: video worker startup timed out and was cancelled"
+        assert std.sys.Clock.now() - asked < WORKER_START_NS + 2_000_000_000
     } }
 }
 

@@ -555,6 +555,10 @@ pub fn Decoder.decode(mut d: Decoder, timestamp: u64, stream: [u8], mut out: Vec
     n.offset + n.size
 }
 
+/// Submits the current picture at the end of its access unit. Otherwise only the first slice of the next
+/// picture would, so every picture would be shown one picture late.
+pub fn Decoder.end_access_unit(mut d: Decoder, mut out: Vec<Command>) fails { DecodeError } { d.finish_picture(mut out)? }
+
 /// Shows everything decoded so far. Decoding resumes at the next key frame.
 pub fn Decoder.flush(mut d: Decoder, mut out: Vec<Command>) fails { DecodeError } {
     d.drain(mut out)?
