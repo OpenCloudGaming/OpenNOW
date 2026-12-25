@@ -1,0 +1,134 @@
+/// RTP identifiers, header and packet types, mirroring `str0m::rtp`.
+namespace webrtc.rtp
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct Ssrc { pub value: u32 }
+
+pub fn Ssrc.new(value: u32) -> Ssrc { Ssrc { value } }
+
+/// SSRC 0 is what a bandwidth probe uses before a stream exists.
+pub fn Ssrc.is_probe(s: Ssrc) -> bool { s.value == 0 }
+
+impl std.Show for Ssrc { fn show(x: Ssrc, mut s: str) { s.push_u64(x.value.to_u64()) } }
+
+/// An RTP sequence number extended with its rollover count.
+@derive(Copy, Eq, Hash, Ord)
+pub struct SeqNo { pub value: u64 }
+
+pub const SeqNo.MAX: SeqNo = SeqNo { value: 0xFFFF_FFFF_FFFF_FFFF }
+
+pub fn SeqNo.new(value: u64) -> SeqNo { SeqNo { value } }
+
+/// A start value in `1..=32767`, so the first packets cannot roll over.
+pub fn SeqNo.random(mut rng: webrtc.Rng) -> SeqNo { SeqNo { value: (rng.next_u16() % 32767 + 1).to_u64() } }
+
+/// Whether `other` directly follows `s`.
+pub fn SeqNo.is_next(s: SeqNo, other: SeqNo) -> bool { s.value < other.value && other.value - s.value == 1 }
+
+/// The current value, moving on to the next.
+pub fn SeqNo.inc(mut s: SeqNo) -> SeqNo {
+    let n = s
+    s.value += 1
+    n
+}
+
+pub fn SeqNo.as_u16(s: SeqNo) -> u16 { s.value.to_u16() }
+
+/// The rollover count.
+pub fn SeqNo.roc(s: SeqNo) -> u64 { s.value >> 16 }
+
+impl std.Show for SeqNo { fn show(x: SeqNo, mut s: str) { s.push_u64(x.value) } }
+
+@derive(Copy, Eq)
+pub enum VideoOrientation { Deg0, Deg90, Deg180, Deg270 }
+
+/// `capture_time` is Unix nanoseconds; `clock_offset` is NTP 32.32 fixed point.
+@derive(Copy, Eq)
+pub struct AbsCaptureTime { pub capture_time: u64, pub clock_offset: Option<i64> = .None }
+
+@derive(Copy, Eq)
+pub struct VideoTiming {
+    pub flags: u8
+    pub encode_start: u16
+    pub encode_finish: u16
+    pub packetize_complete: u16
+    pub last_left_pacer: u16
+}
+
+/// The header extensions of one packet. Rust's `user_values` has no counterpart: OpenNOW
+/// registers no custom extension.
+@derive(Copy, Eq)
+pub struct ExtensionValues {
+    pub audio_level: Option<i8> = .None
+    pub voice_activity: Option<bool> = .None
+    pub video_orientation: Option<VideoOrientation> = .None
+    pub video_content_type: Option<u8> = .None
+    pub tx_time_offs: Option<u32> = .None
+    pub abs_send_time: Option<u64> = .None
+    pub abs_capture_time: Option<AbsCaptureTime> = .None
+    pub transport_cc: Option<u16> = .None
+    pub play_delay_min: Option<webrtc.media.MediaTime> = .None
+    pub play_delay_max: Option<webrtc.media.MediaTime> = .None
+    pub video_timing: Option<VideoTiming> = .None
+    pub rid: Option<webrtc.media.Rid> = .None
+    pub rid_repair: Option<webrtc.media.Rid> = .None
+    pub mid: Option<webrtc.media.Mid> = .None
+    pub frame_mark: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub struct RtpHeader {
+    pub version: u8 = 2
+    pub has_padding: bool = false
+    pub has_extension: bool = true
+    pub csrc_count: u64 = 0
+    pub marker: bool = false
+    pub payload_type: webrtc.media.Pt = webrtc.media.Pt { value: 1 }
+    pub sequence_number: u16 = 0
+    pub timestamp: u32 = 0
+    pub ssrc: Ssrc = Ssrc { value: 0 }
+    pub csrc: [u32; 15] = [0; 15]
+    pub ext_vals: ExtensionValues = ExtensionValues {}
+    pub header_len: u64 = 16
+}
+
+/// What an RTCP sender report says about its stream. `ntp_time` is Unix nanoseconds.
+@derive(Copy, Eq)
+pub struct SenderInfo {
+    pub ssrc: Ssrc
+    pub ntp_time: u64
+    pub rtp_time: webrtc.media.MediaTime
+    pub sender_packet_count: u32
+    pub sender_octet_count: u32
+}
+
+/// One RTP packet, decrypted on the way in or not yet encrypted on the way out.
+pub struct RtpPacket {
+    pub seq_no: SeqNo
+    pub time: webrtc.media.MediaTime
+    pub header: RtpHeader
+    pub payload: Vec<u8>
+    /// When it arrived, or the wall clock given to [[RtpWrite]].
+    pub timestamp: u64
+    pub last_sender_info: Option<SenderInfo> = .None
+    pub nackable: bool = false
+}
+
+/// A packet for `Rtc.write_rtp`. Build it with [[RtpWrite.new]] and set the optional fields.
+pub struct RtpWrite {
+    pub pt: webrtc.media.Pt
+    pub seq_no: SeqNo
+    /// RTP time in the stream's clock rate.
+    pub time: u32
+    pub wallclock: u64
+    pub payload: Vec<u8>
+    pub marker: bool = false
+    pub ext_vals: ExtensionValues = ExtensionValues {}
+    pub nackable: bool = false
+    pub csrc_count: u64 = 0
+    pub csrc: [u32; 15] = [0; 15]
+}
+
+pub fn RtpWrite.new(pt: webrtc.media.Pt, seq_no: SeqNo, time: u32, wallclock: u64, move payload: Vec<u8>) -> RtpWrite {
+    RtpWrite { pt, seq_no, time, wallclock, payload }
+}

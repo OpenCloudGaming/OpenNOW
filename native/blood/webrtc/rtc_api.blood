@@ -1,0 +1,86 @@
+namespace webrtc
+
+/// One connection. Give it time and datagrams, then poll it until it answers [[Output.Timeout]].
+pub struct Rtc { priv last_now: u64 }
+
+/// What [[Rtc.media]] reports about one media section.
+@derive(Eq)
+pub struct MediaInfo {
+    pub mid: webrtc.media.Mid
+    pub kind: webrtc.media.MediaKind
+    pub direction: webrtc.media.Direction
+    /// Stopped, or no payload type is shared with the peer.
+    pub disabled: bool
+    pub remote_pts: Vec<webrtc.media.Pt>
+}
+
+pub fn RtcConfig.new() -> RtcConfig { not_ported("RtcConfig.new") }
+pub fn RtcConfig.build(move _c: RtcConfig, _now: u64) -> Rtc needs { Native } fails { RtcError } { not_ported("RtcConfig.build") }
+
+pub fn Rtc.is_alive(_r: Rtc) -> bool { not_ported("Rtc.is_alive") }
+pub fn Rtc.is_connected(_r: Rtc) -> bool { not_ported("Rtc.is_connected") }
+/// Drops the connection at once, without telling the peer.
+pub fn Rtc.disconnect(mut _r: Rtc) { not_ported("Rtc.disconnect") }
+/// Closes the connection in order. Keep polling until [[Event.Closed]].
+pub fn Rtc.close(mut _r: Rtc) needs { Native } fails { RtcError } { not_ported("Rtc.close") }
+
+pub fn Rtc.poll_output(mut _r: Rtc) -> Output needs { Native } fails { RtcError } { not_ported("Rtc.poll_output") }
+pub fn Rtc.handle_timeout(mut _r: Rtc, _now: u64) needs { Native } fails { RtcError } { not_ported("Rtc.handle_timeout") }
+pub fn Rtc.handle_receive(mut _r: Rtc, _now: u64, _packet: webrtc.net.Receive) needs { Native } fails { RtcError } { not_ported("Rtc.handle_receive") }
+/// Whether a datagram belongs to this connection.
+pub fn Rtc.accepts(_r: Rtc, _packet: webrtc.net.Receive) -> bool needs { Native } { not_ported("Rtc.accepts") }
+
+/// False when the candidate was already there or is not usable.
+pub fn Rtc.add_local_candidate(mut _r: Rtc, move _c: Candidate) -> bool { not_ported("Rtc.add_local_candidate") }
+pub fn Rtc.add_remote_candidate(mut _r: Rtc, move _c: Candidate) { not_ported("Rtc.add_remote_candidate") }
+pub fn Rtc.set_ice_controlling(mut _r: Rtc, _controlling: bool) { not_ported("Rtc.set_ice_controlling") }
+pub fn Rtc.local_ice_credentials(_r: Rtc) -> IceCreds { not_ported("Rtc.local_ice_credentials") }
+pub fn Rtc.set_local_ice_credentials(mut _r: Rtc, move _creds: IceCreds) { not_ported("Rtc.set_local_ice_credentials") }
+pub fn Rtc.set_remote_ice_credentials(mut _r: Rtc, move _creds: IceCreds) { not_ported("Rtc.set_remote_ice_credentials") }
+
+pub fn Rtc.local_dtls_fingerprint(_r: Rtc) -> webrtc.crypto.Fingerprint { not_ported("Rtc.local_dtls_fingerprint") }
+pub fn Rtc.set_remote_fingerprint(mut _r: Rtc, move _f: webrtc.crypto.Fingerprint) { not_ported("Rtc.set_remote_fingerprint") }
+/// `active` is the DTLS client.
+pub fn Rtc.start_dtls(mut _r: Rtc, _active: bool) needs { Native } fails { RtcError } { not_ported("Rtc.start_dtls") }
+pub fn Rtc.start_sctp(mut _r: Rtc, _client: bool) { not_ported("Rtc.start_sctp") }
+
+pub fn Rtc.create_data_channel(mut _r: Rtc, move _config: webrtc.channel.ChannelConfig) -> webrtc.channel.ChannelId { not_ported("Rtc.create_data_channel") }
+pub fn Rtc.close_data_channel(mut _r: Rtc, _id: webrtc.channel.ChannelId) { not_ported("Rtc.close_data_channel") }
+/// Whether the channel is open and can be written.
+pub fn Rtc.has_channel(_r: Rtc, _id: webrtc.channel.ChannelId) -> bool { not_ported("Rtc.has_channel") }
+/// False when the send buffer has no room; nothing was queued then.
+pub fn Rtc.channel_write(mut _r: Rtc, _id: webrtc.channel.ChannelId, _binary: bool, _data: [u8]) -> bool fails { RtcError } { not_ported("Rtc.channel_write") }
+pub fn Rtc.channel_buffered_amount(_r: Rtc, _id: webrtc.channel.ChannelId) -> u64 { not_ported("Rtc.channel_buffered_amount") }
+pub fn Rtc.channel_set_buffered_amount_low_threshold(mut _r: Rtc, _id: webrtc.channel.ChannelId, _threshold: u64) { not_ported("Rtc.channel_set_buffered_amount_low_threshold") }
+/// `.None` until the peer's settings are known.
+pub fn Rtc.channel_config(_r: Rtc, _id: webrtc.channel.ChannelId) -> Option<webrtc.channel.ChannelConfig> { not_ported("Rtc.channel_config") }
+
+pub fn Rtc.media(_r: Rtc, _mid: webrtc.media.Mid) -> Option<MediaInfo> { not_ported("Rtc.media") }
+pub fn Rtc.declare_media(mut _r: Rtc, _mid: webrtc.media.Mid, _kind: webrtc.media.MediaKind) { not_ported("Rtc.declare_media") }
+/// Traps when `mid` was not declared, as Rust panics.
+pub fn Rtc.expect_stream_rx(mut _r: Rtc, _ssrc: webrtc.rtp.Ssrc, _rtx: Option<webrtc.rtp.Ssrc>, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>) { not_ported("Rtc.expect_stream_rx") }
+pub fn Rtc.remove_stream_rx(mut _r: Rtc, _ssrc: webrtc.rtp.Ssrc) -> bool { not_ported("Rtc.remove_stream_rx") }
+pub fn Rtc.has_stream_rx(_r: Rtc, _ssrc: webrtc.rtp.Ssrc) -> bool { not_ported("Rtc.has_stream_rx") }
+pub fn Rtc.stream_rx_ssrc(_r: Rtc, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>) -> Option<webrtc.rtp.Ssrc> { not_ported("Rtc.stream_rx_ssrc") }
+/// Traps when `mid` was not declared, as Rust panics.
+pub fn Rtc.declare_stream_tx(mut _r: Rtc, _ssrc: webrtc.rtp.Ssrc, _rtx: Option<webrtc.rtp.Ssrc>, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>) { not_ported("Rtc.declare_stream_tx") }
+pub fn Rtc.remove_stream_tx(mut _r: Rtc, _ssrc: webrtc.rtp.Ssrc) -> bool { not_ported("Rtc.remove_stream_tx") }
+pub fn Rtc.has_stream_tx(_r: Rtc, _ssrc: webrtc.rtp.Ssrc) -> bool { not_ported("Rtc.has_stream_tx") }
+pub fn Rtc.stream_tx_ssrc(_r: Rtc, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>) -> Option<webrtc.rtp.Ssrc> { not_ported("Rtc.stream_tx_ssrc") }
+/// Queues one packet on a declared stream. An unknown `ssrc` is [[RtcError.NoSenderSource]].
+pub fn Rtc.write_rtp(mut _r: Rtc, _ssrc: webrtc.rtp.Ssrc, move _w: webrtc.rtp.RtpWrite) fails { RtcError } { not_ported("Rtc.write_rtp") }
+
+/// The payload types a frame for `mid` may use; `.None` when Rust's `writer(mid)` is `None`.
+pub fn Rtc.writer_params(_r: Rtc, _mid: webrtc.media.Mid) -> Option<Vec<webrtc.format.PayloadParams>> { not_ported("Rtc.writer_params") }
+/// Queues one whole frame.
+pub fn Rtc.write_media(mut _r: Rtc, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>, _pt: webrtc.media.Pt, _wallclock: u64, _time: webrtc.media.MediaTime, move _data: Vec<u8>) fails { RtcError } { not_ported("Rtc.write_media") }
+pub fn Rtc.is_request_keyframe_possible(_r: Rtc, _mid: webrtc.media.Mid, _kind: webrtc.media.KeyframeRequestKind) -> bool { not_ported("Rtc.is_request_keyframe_possible") }
+pub fn Rtc.request_keyframe(mut _r: Rtc, _mid: webrtc.media.Mid, _rid: Option<webrtc.media.Rid>, _kind: webrtc.media.KeyframeRequestKind) fails { RtcError } { not_ported("Rtc.request_keyframe") }
+
+pub fn Rtc.accept_offer(mut _r: Rtc, move _o: webrtc.change.SdpOffer) -> webrtc.change.SdpAnswer needs { Native } fails { RtcError } { not_ported("Rtc.accept_offer") }
+pub fn Rtc.accept_answer(mut _r: Rtc, move _pending: webrtc.change.SdpPendingOffer, move _a: webrtc.change.SdpAnswer) needs { Native } fails { RtcError } { not_ported("Rtc.accept_answer") }
+pub fn Rtc.add_media(mut _r: Rtc, mut _c: webrtc.change.SdpChange, _kind: webrtc.media.MediaKind, _dir: webrtc.media.Direction, _stream_id: Option<str>, _track_id: Option<str>) -> webrtc.media.Mid { not_ported("Rtc.add_media") }
+pub fn Rtc.set_direction(mut _r: Rtc, mut _c: webrtc.change.SdpChange, _mid: webrtc.media.Mid, _dir: webrtc.media.Direction) { not_ported("Rtc.set_direction") }
+pub fn Rtc.add_channel(mut _r: Rtc, mut _c: webrtc.change.SdpChange, move _config: webrtc.channel.ChannelConfig) -> webrtc.channel.ChannelId { not_ported("Rtc.add_channel") }
+/// `.None` when nothing needs an offer.
+pub fn Rtc.apply(mut _r: Rtc, move _c: webrtc.change.SdpChange) -> Option<(webrtc.change.SdpOffer, webrtc.change.SdpPendingOffer)> { not_ported("Rtc.apply") }

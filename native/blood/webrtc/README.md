@@ -1,0 +1,58 @@
+# webrtc
+
+ICE, DTLS, SCTP, SRTP, RTP and SDP without sockets or threads: the parts of `str0m` 0.23 that
+`transport` and `engine` use, with our two local patches (`native/opennow-streamer/vendor/str0m`).
+You feed it datagrams and the time, and poll it for datagrams, events and the next timeout.
+
+```blood
+let rtc = webrtc.RtcConfig.new().set_rtp_mode(true).build(now)?
+let _ = rtc.add_local_candidate(webrtc.Candidate.host(addr, .Udp)?)
+rtc.start_dtls(true)?
+loop {
+    match move rtc.poll_output()? {
+        .Timeout(at) => { break at }
+        .Transmit(t) => { send(t) }
+        .Event(e) => { handle(move e) }
+    }
+}
+```
+
+Everything that reaches OpenSSL says `needs { webrtc.Native }`. Provide it once at the root.
+
+## How it differs from the Rust interface
+
+| Rust | Blood | Why |
+|---|---|---|
+| `Instant`, `Duration` | `u64` nanoseconds; instants are `std.perf.now_ns()` | Blood has no such types |
+| `SystemTime` | `u64` Unix nanoseconds | same |
+| `Input::Timeout(now)` | `rtc.handle_timeout(now)` | the payload is a borrow |
+| `Input::Receive(now, r)`, `rtc.accepts(&input)` | `rtc.handle_receive(now, r)`, `rtc.accepts(r)` | same |
+| `rtc.direct_api().f(..)` | `rtc.f(..)` | Blood cannot return a mutable borrow |
+| `rtc.sdp_api().accept_offer(o)` | `rtc.accept_offer(o)` | same |
+| `let c = rtc.sdp_api(); c.add_media(..); c.apply()` | `let c = webrtc.change.SdpChange.new(); rtc.add_media(mut c, ..); rtc.apply(move c)` | same |
+| `rtc.channel(id)` is `Some` | `rtc.has_channel(id)` | same |
+| `rtc.channel(id)?.write(b, d)` | `rtc.channel_write(id, b, d)`; an unknown id is `WriteBeforeEstablished` | same |
+| `rtc.channel(id)?.buffered_amount()` | `rtc.channel_buffered_amount(id)`, 0 for an unknown id | same |
+| `declare_stream_tx(..).write_rtp(w)` | `rtc.declare_stream_tx(..)`, then `rtc.write_rtp(ssrc, w)` | same |
+| `stream_rx(&ssrc).is_some()` | `rtc.has_stream_rx(ssrc)` | same |
+| `stream_rx_by_mid(m, r).map(ssrc)` | `rtc.stream_rx_ssrc(m, r)` | same |
+| `rtc.writer(mid)` + `write` | `rtc.write_media(mid, rid, pt, wallclock, time, data)` | same |
+| `writer.request_keyframe(rid, kind)` | `rtc.request_keyframe(mid, rid, kind)` | same |
+| `Arc<[u8]>` payloads | `Vec<u8>`, moved | nothing shares them |
+| `mid.to_string()`, `Mid::from(s)` | `mid.to_text()`, `Mid.from_str(s)` | no `Deref`; `"$mid"` also works |
+| `*ssrc`, `*pt`, `*seq` | `.value` | same |
+| `SdpOffer: Deref<Target = Sdp>` | `offer.sdp` | same |
+| `media.attrs.push(direction.into())` | `line.set_direction(direction)` | no `Into` |
+| `install_process_default()` | nothing | OpenSSL is the only provider |
+
+## Left out
+
+Nothing OpenNOW reaches uses these: bandwidth estimation, the pacer and probes, raw packet events,
+custom header extensions, SNAP, TCP candidate gathering, DTLS 1.3, and packetizers other than Opus,
+G.711, H264 and H265. VP8, VP9, AV1 and H266 still negotiate in SDP and pass through RTP mode; in
+frame mode they fail with `PacketError.UnsupportedCodec`.
+
+## Not ported yet
+
+A declared call without its implementation goes through `webrtc.not_ported`, which stops the process and
+names the call. `rg not_ported webrtc` lists what is left.

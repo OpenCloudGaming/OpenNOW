@@ -1,0 +1,50 @@
+/// Errors of the whole connection, mirroring `str0m::RtcError` and the errors it wraps.
+namespace webrtc
+
+@derive(Eq)
+pub enum RtcError {
+    RemoteSdp(str)
+    Sdp(webrtc.sdp.SdpError)
+    Dtls(webrtc.crypto.DtlsError)
+    Packet { mid: webrtc.media.Mid, pt: webrtc.media.Pt, error: webrtc.packet.PacketError }
+    UnknownPt(webrtc.media.Pt)
+    UnknownRid(webrtc.media.Rid)
+    NoSenderSource
+    ResendRequiresRtxPt
+    NotSendingDirection(webrtc.media.Direction)
+    NotReceivingDirection
+    NoReceiverSource(Option<webrtc.media.Rid>)
+    FeedbackNotEnabled(webrtc.media.KeyframeRequestKind)
+    Ice(IceError)
+    Sctp(webrtc.sctp.SctpError)
+    ChangesOutOfOrder
+    WriteWithoutPoll
+}
+
+impl std.Show for RtcError {
+    fn show(x: RtcError, mut s: str) {
+        match x {
+            .RemoteSdp(msg) => { s.push("remote sdp: ${msg}") }
+            .Sdp(e) => { s.push("${e}") }
+            .Dtls(e) => { s.push("${e}") }
+            .Packet { mid, pt, error } => { s.push("${mid} ${pt} ${error}") }
+            .UnknownPt(pt) => { s.push("PT is unknown ${pt}") }
+            .UnknownRid(rid) => { s.push("RID is unknown ${rid}") }
+            .NoSenderSource => { s.push("No sender source") }
+            .ResendRequiresRtxPt => { s.push("When outgoing stream has RTX, write_rtp must be called with rtp_pt set") }
+            .NotSendingDirection(d) => { s.push("Direction does not allow sending: ${d}") }
+            .NotReceivingDirection => { s.push("Direction does not allow receiving") }
+            .NoReceiverSource(rid) => {
+                match rid {
+                    .Some(r) => { s.push("No receiver source (rid: Some(Rid(${r})))") }
+                    .None => { s.push("No receiver source (rid: None)") }
+                }
+            }
+            .FeedbackNotEnabled(kind) => { s.push("Requested feedback is not enabled: ${kind}") }
+            .Ice(e) => { s.push("${e}") }
+            .Sctp(e) => { s.push("${e}") }
+            .ChangesOutOfOrder => { s.push("Changes made out of order") }
+            .WriteWithoutPoll => { s.push("Consecutive calls to write() without poll_output() in between") }
+        }
+    }
+}

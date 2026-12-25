@@ -1,0 +1,11 @@
+namespace webrtc.sdp
+
+pub fn MediaType.is_media(t: MediaType) -> bool { t is .Audio | .Video }
+pub fn MediaType.is_channel(t: MediaType) -> bool { t is .Application }
+/// The section's `a=mid`; parsing refuses a section without one.
+pub fn MediaLine.mid(_l: MediaLine) -> webrtc.media.Mid { webrtc.not_ported("MediaLine.mid") }
+pub fn MediaLine.direction(_l: MediaLine) -> webrtc.media.Direction { webrtc.not_ported("MediaLine.direction") }
+/// Replaces the direction attribute.
+pub fn MediaLine.set_direction(mut _l: MediaLine, _d: webrtc.media.Direction) { webrtc.not_ported("MediaLine.set_direction") }
+pub fn MediaLine.rtp_params(_l: MediaLine) -> Vec<webrtc.format.PayloadParams> { webrtc.not_ported("MediaLine.rtp_params") }
+pub fn MediaLine.extmaps(_l: MediaLine) -> Vec<(u8, webrtc.rtp.Extension)> { webrtc.not_ported("MediaLine.extmaps") }

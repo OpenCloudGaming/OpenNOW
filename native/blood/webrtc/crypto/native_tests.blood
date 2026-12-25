@@ -1,0 +1,16 @@
+namespace webrtc.crypto
+
+test "openssl fills a buffer" {
+    provide { webrtc.Native } {
+        let a: [u8; 32] = [0; 32]
+        webrtc.random_bytes(mut a)?
+        let zero: [u8; 32] = [0; 32]
+        assert a != zero
+    }
+}
+
+test "fingerprints print the way they parse" {
+    let f = webrtc.crypto.Fingerprint.parse("sha-256 AB:01:ff")?
+    assert f.bytes == [0xAB, 0x01, 0xFF]
+    assert "${f}" == "sha-256 AB:01:FF"
+}

@@ -1,0 +1,9 @@
+namespace webrtc
+
+pub fn IceCreds.new() -> IceCreds needs { Native } fails { webrtc.crypto.DtlsError } { not_ported("IceCreds.new") }
+pub fn Candidate.host(_addr: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.host") }
+pub fn Candidate.server_reflexive(_addr: std.sys.SocketAddr, _base: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.server_reflexive") }
+pub fn Candidate.relayed(_addr: std.sys.SocketAddr, _local: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.relayed") }
+/// Reads `candidate:..`, with or without the leading `a=`.
+pub fn Candidate.from_sdp_string(_s: str) -> Candidate fails { IceError } { not_ported("Candidate.from_sdp_string") }
+pub fn Candidate.to_sdp_string(_c: Candidate) -> str { not_ported("Candidate.to_sdp_string") }

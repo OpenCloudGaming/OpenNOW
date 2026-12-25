@@ -1,0 +1,24 @@
+namespace webrtc.sctp
+
+/// Why a data channel call failed, mirroring `str0m::error::SctpError`.
+@derive(Eq)
+pub enum SctpError {
+    /// An association error, by the message `sctp-proto` prints.
+    Proto(str)
+    WriteBeforeEstablished
+    DcepOpenTooSmall
+    DcepIncorrectMessageType
+    DcepBadUtf8
+}
+
+impl std.Show for SctpError {
+    fn show(x: SctpError, mut s: str) {
+        match x {
+            .Proto(msg) => { s.push(msg) }
+            .WriteBeforeEstablished => { s.push("Write on a stream before it was established") }
+            .DcepOpenTooSmall => { s.push("DCEP open message too small") }
+            .DcepIncorrectMessageType => { s.push("DCEP incorrect message type") }
+            .DcepBadUtf8 => { s.push("DCEP bad UTF-8 string") }
+        }
+    }
+}

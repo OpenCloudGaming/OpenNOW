@@ -1,0 +1,22 @@
+namespace webrtc.media
+
+test "ids keep ASCII letters and digits and pad with nothing visible" {
+    assert "${Mid.from_str("video-0")}" == "video_0"
+    assert Mid.from_str("audio").to_text() == "audio"
+    assert Mid.from_str("0123456789abcdefXYZ").to_text() == "0123456789abcdef"
+    assert Rid.from_str("hi") == Rid.from_str("hi")
+    let rng = webrtc.Rng.new(7)
+    let m = Mid.new(mut rng)
+    assert m.to_text().len() == 3
+    assert m != Mid.new(mut rng)
+}
+
+test "media time rebases, compares and subtracts across clock rates" {
+    let a = MediaTime.from_90khz(90_000)
+    assert a == MediaTime.from_secs(1)
+    assert a.rebase(Frequency.FORTY_EIGHT_KHZ).numer() == 48_000
+    assert MediaTime.from_90khz(18446744073709551615).rebase(Frequency.MILLIS).numer() == 204963823041217240
+    assert MediaTime.from_millis(1500) > a
+    assert MediaTime.from_millis(1500).checked_sub(a) == .Some(MediaTime.from_millis(500))
+    assert a.checked_sub(MediaTime.from_millis(1500)).is_none()
+}

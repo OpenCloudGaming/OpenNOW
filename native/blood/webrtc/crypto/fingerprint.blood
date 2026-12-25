@@ -1,0 +1,53 @@
+/// Certificate fingerprints, mirroring `str0m::config::Fingerprint`.
+namespace webrtc.crypto
+
+priv const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+pub struct Fingerprint { pub hash_func: str, pub bytes: Vec<u8> }
+
+impl std.Eq for Fingerprint {
+    /// Compares the bytes without stopping at the first difference.
+    fn eq(a: Fingerprint, b: Fingerprint) -> bool {
+        if a.hash_func != b.hash_func || a.bytes.len() != b.bytes.len() { return false }
+        let diff: u8 = 0
+        for i in 0..a.bytes.len() { diff |= a.bytes[i] ^ b.bytes[i] }
+        diff == 0
+    }
+}
+
+impl std.Show for Fingerprint {
+    fn show(x: Fingerprint, mut s: str) {
+        s.push(x.hash_func)
+        s.push(" ")
+        for i in 0..x.bytes.len() {
+            if i > 0 { s.push(":") }
+            s.push_byte(HEX[x.bytes[i] >> 4] & 127)
+            s.push_byte(HEX[x.bytes[i] & 15] & 127)
+        }
+    }
+}
+
+pub struct BadFingerprint { pub message: str }
+
+impl std.Show for BadFingerprint { fn show(x: BadFingerprint, mut s: str) { s.push(x.message) } }
+
+/// Reads `sha-256 AB:CD:..`.
+pub fn Fingerprint.parse(text: str) -> Fingerprint fails { BadFingerprint } {
+    let space = text.find(" ") ?? text.len()
+    if space == text.len() { fail BadFingerprint { message: "Failed to split once" } }
+    let bytes: Vec<u8> = []
+    let rest = text[space + 1..].clone()
+    for hex in rest.split(":") {
+        if hex.is_empty() { fail BadFingerprint { message: "Failed to parse fingerprint: cannot parse integer from empty string" } }
+        let value: u64 = 0
+        for i in 0..hex.len() {
+            let c = hex.byte(i)
+            let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else if c == '+' && i == 0 && hex.len() > 1 { 0 } else { 255 }
+            if digit == 255 { fail BadFingerprint { message: "Failed to parse fingerprint: invalid digit found in string" } }
+            value = value * 16 + digit.to_u64()
+            if value > 255 { fail BadFingerprint { message: "Failed to parse fingerprint: number too large to fit in target type" } }
+        }
+        bytes.push(value.to_u8())
+    }
+    Fingerprint { hash_func: text[..space].clone(), bytes }
+}

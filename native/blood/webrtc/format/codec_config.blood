@@ -1,0 +1,14 @@
+namespace webrtc.format
+
+/// An empty list. [[CodecConfig.new_with_defaults]] has every codec str0m turns on.
+pub fn CodecConfig.empty() -> CodecConfig { CodecConfig { params: [] } }
+pub fn CodecConfig.new_with_defaults() -> CodecConfig { webrtc.not_ported("CodecConfig.new_with_defaults") }
+pub fn CodecConfig.clear(mut c: CodecConfig) { c.params.clear() }
+pub fn CodecConfig.add_config(mut _c: CodecConfig, _pt: webrtc.media.Pt, _resend: Option<webrtc.media.Pt>, _codec: Codec, _clock_rate: webrtc.media.Frequency, _channels: Option<u8>, _format: FormatParams) { webrtc.not_ported("CodecConfig.add_config") }
+pub fn CodecConfig.add_h264(mut _c: CodecConfig, _pt: webrtc.media.Pt, _resend: Option<webrtc.media.Pt>, _packetization_mode: bool, _profile_level_id: u32) { webrtc.not_ported("CodecConfig.add_h264") }
+/// Panics in Rust and traps here when the profile, tier or level is not a valid H.265 value.
+pub fn CodecConfig.add_h265(mut _c: CodecConfig, _pt: webrtc.media.Pt, _resend: Option<webrtc.media.Pt>, _profile_id: u8, _tier_flag: u8, _level_id: u8) { webrtc.not_ported("CodecConfig.add_h265") }
+pub fn CodecConfig.enable_opus(mut _c: CodecConfig, _enabled: bool) { webrtc.not_ported("CodecConfig.enable_opus") }
+pub fn CodecConfig.enable_pcmu(mut _c: CodecConfig, _enabled: bool) { webrtc.not_ported("CodecConfig.enable_pcmu") }
+pub fn CodecConfig.enable_h264(mut _c: CodecConfig, _enabled: bool) { webrtc.not_ported("CodecConfig.enable_h264") }
+pub fn CodecConfig.enable_h265(mut _c: CodecConfig, _enabled: bool) { webrtc.not_ported("CodecConfig.enable_h265") }

@@ -1,0 +1,13 @@
+/// The C library behind this package. Every function that can reach it says `needs { webrtc.Native }`.
+namespace webrtc
+
+/// OpenSSL's libssl and libcrypto. Provide it once at the program's root, export or test.
+pub shareable extern service Native {
+    priv fn rand_bytes(@ptr mut buf: [u8], num: i32) -> i32 = "RAND_bytes"
+}
+
+/// Fills `out` from OpenSSL's random generator.
+pub fn random_bytes(mut out: [u8]) needs { Native } fails { webrtc.crypto.DtlsError } {
+    let n = out.len().to_i32()
+    if Native.rand_bytes(mut out, n) != 1 { fail .Crypto("RAND_bytes failed") }
+}

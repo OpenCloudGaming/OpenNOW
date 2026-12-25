@@ -1,0 +1,24 @@
+/// Offers and answers, mirroring `str0m::change`.
+namespace webrtc.change
+
+@derive(Eq)
+pub struct SdpOffer { pub sdp: webrtc.sdp.Sdp }
+
+@derive(Eq)
+pub struct SdpAnswer { pub sdp: webrtc.sdp.Sdp }
+
+/// Changes to offer, gathered by the `Rtc.add_media` family and turned into an offer by `Rtc.apply`.
+pub struct SdpChange { priv changes: Vec<PendingChange> }
+
+/// The offer that waits for its answer in `Rtc.accept_answer`.
+pub struct SdpPendingOffer { priv change_id: u64, priv changes: Vec<PendingChange> }
+
+priv enum PendingChange { Direction { mid: webrtc.media.Mid, dir: webrtc.media.Direction } }
+
+pub fn SdpChange.new() -> SdpChange { SdpChange { changes: [] } }
+pub fn SdpChange.has_changes(c: SdpChange) -> bool { !c.changes.is_empty() }
+
+pub fn SdpOffer.from_sdp_string(_s: str) -> SdpOffer fails { webrtc.sdp.SdpError } { webrtc.not_ported("SdpOffer.from_sdp_string") }
+pub fn SdpAnswer.from_sdp_string(_s: str) -> SdpAnswer fails { webrtc.sdp.SdpError } { webrtc.not_ported("SdpAnswer.from_sdp_string") }
+pub fn SdpOffer.to_sdp_string(_o: SdpOffer) -> str { webrtc.not_ported("SdpOffer.to_sdp_string") }
+pub fn SdpAnswer.to_sdp_string(_a: SdpAnswer) -> str { webrtc.not_ported("SdpAnswer.to_sdp_string") }

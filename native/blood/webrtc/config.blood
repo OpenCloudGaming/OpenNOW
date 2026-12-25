@@ -1,0 +1,90 @@
+/// Connection settings, mirroring `str0m::RtcConfig`.
+namespace webrtc
+
+/// Settings for one [[Rtc]]. The builder calls of Rust are here too; the fields are public for the rest.
+pub struct RtcConfig {
+    pub local_ice_credentials: Option<IceCreds>
+    pub fingerprint_verification: bool = true
+    pub ice_lite: bool = false
+    pub initial_stun_rto: Option<u64> = .None
+    pub max_stun_rto: Option<u64> = .None
+    pub max_stun_retransmits: Option<u64> = .None
+    pub codec_config: webrtc.format.CodecConfig
+    pub exts: webrtc.rtp.ExtensionMap
+    pub stats_interval: Option<u64> = .None
+    pub rtcp_report_interval_audio: u64 = 5_000_000_000
+    pub rtcp_report_interval_video: u64 = 1_000_000_000
+    pub reordering_size_audio: u64 = 15
+    pub reordering_size_video: u64 = 30
+    pub send_buffer_audio: u64 = 50
+    pub send_buffer_video: u64 = 1000
+    pub rtp_mode: bool = false
+    pub mtu: u64 = webrtc.net.DATAGRAM_MTU_TARGET
+    pub mtu_warn: u64 = webrtc.net.DATAGRAM_MTU_WARN
+    /// Fixes the generator behind ids, SSRCs and jitter, for tests that replay a connection.
+    pub rng_seed: Option<u64> = .None
+}
+
+pub fn RtcConfig.set_ice_lite(move c: RtcConfig, enabled: bool) -> RtcConfig {
+    c.ice_lite = enabled
+    c
+}
+
+pub fn RtcConfig.set_local_ice_credentials(move c: RtcConfig, move creds: IceCreds) -> RtcConfig {
+    c.local_ice_credentials = .Some(move creds)
+    c
+}
+
+pub fn RtcConfig.clear_codecs(move c: RtcConfig) -> RtcConfig {
+    c.codec_config.clear()
+    c
+}
+
+pub fn RtcConfig.enable_opus(move c: RtcConfig, enabled: bool) -> RtcConfig {
+    c.codec_config.enable_opus(enabled)
+    c
+}
+
+pub fn RtcConfig.enable_h264(move c: RtcConfig, enabled: bool) -> RtcConfig {
+    c.codec_config.enable_h264(enabled)
+    c
+}
+
+pub fn RtcConfig.enable_h265(move c: RtcConfig, enabled: bool) -> RtcConfig {
+    c.codec_config.enable_h265(enabled)
+    c
+}
+
+/// Reports [[Event.PeerStats]] and the media stats this often, in nanoseconds. `.None` turns them off.
+pub fn RtcConfig.set_stats_interval(move c: RtcConfig, interval: Option<u64>) -> RtcConfig {
+    c.stats_interval = interval
+    c
+}
+
+pub fn RtcConfig.set_reordering_size_audio(move c: RtcConfig, size: u64) -> RtcConfig {
+    c.reordering_size_audio = size
+    c
+}
+
+pub fn RtcConfig.set_reordering_size_video(move c: RtcConfig, size: u64) -> RtcConfig {
+    c.reordering_size_video = size
+    c
+}
+
+/// `size` must not be zero.
+pub fn RtcConfig.set_send_buffer_audio(move c: RtcConfig, size: u64) -> RtcConfig {
+    assert size > 0
+    c.send_buffer_audio = size
+    c
+}
+
+pub fn RtcConfig.set_send_buffer_video(move c: RtcConfig, size: u64) -> RtcConfig {
+    c.send_buffer_video = size
+    c
+}
+
+/// RTP mode reports and takes single packets instead of whole frames.
+pub fn RtcConfig.set_rtp_mode(move c: RtcConfig, enabled: bool) -> RtcConfig {
+    c.rtp_mode = enabled
+    c
+}
