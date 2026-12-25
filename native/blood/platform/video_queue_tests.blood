@@ -24,13 +24,13 @@ test "an old keyframe cannot reopen a newer missing reference chain" {
     let _ = pushed(queue, 2, false)
     let _ = pushed(queue, 3, false)
     assert pushed(queue, 4, false) == VideoPush { dropped: 3, request_keyframe: true }
-    assert queue.submit_if_current(old, || true) == .None
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
     assert pushed(queue, 5, false) == VideoPush { dropped: 1, request_keyframe: false }
     let _ = pushed(queue, 6, true)
     let _ = pushed(queue, 7, false)
     let (id, fresh, reset) = popped(queue)
     assert id == 6 && reset
-    assert queue.submit_if_current(fresh, || true) == .Some(true)
+    assert queue.submit_if_current(fresh, 0u64, { move _ => true }) == .Some(true)
     let (delta, _, delta_reset) = popped(queue)
     assert delta == 7 && !delta_reset
     queue.release()
@@ -109,7 +109,7 @@ test "a recovery keyframe replaces the unconsumed chain after overflow" {
     assert pushed(queue, 3, false).request_keyframe
     let (_, old, _) = popped(queue)
     assert pushed(queue, 4, true) == VideoPush { dropped: 1, request_keyframe: false }
-    assert queue.submit_if_current(old, || true) == .None
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
     let (id, _, reset) = popped(queue)
     assert id == 4 && reset
     queue.release()
@@ -120,12 +120,12 @@ test "clear and close invalidate frames in flight" {
     let _ = pushed(queue, 1, true)
     let (_, old, _) = popped(queue)
     queue.clear()
-    assert queue.submit_if_current(old, || true) == .None
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
     assert pushed(queue, 2, false).request_keyframe
     let _ = pushed(queue, 3, true)
     let (_, new, _) = popped(queue)
     queue.close()
-    assert queue.submit_if_current(new, || true) == .None
+    assert queue.submit_if_current(new, 0u64, { move _ => true }) == .None
     assert queue.pop_packet().is_none()
     assert queue.push(queued(4, true)).is_none()
     queue.release()
@@ -145,8 +145,8 @@ test "a loss cannot interleave with downstream admission" {
     let queue = VideoQueue.new(2)
     let _ = pushed(queue, 1, true)
     let (_, generation, _) = popped(queue)
-    assert queue.submit_if_current(generation, || queue.state.with({ m => m.is_locked() })) == .Some(true)
+    assert queue.submit_if_current(generation, 0u64, { move _ => queue.state.with({ m => m.is_locked() }) }) == .Some(true)
     queue.clear()
-    assert queue.submit_if_current(generation, || true) == .None
+    assert queue.submit_if_current(generation, 0u64, { move _ => true }) == .None
     queue.release()
 }

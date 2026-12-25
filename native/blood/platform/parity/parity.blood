@@ -173,7 +173,7 @@ priv fn run_queue(q: platform.VideoQueue, operation: str, mut a: Args) -> str {
         }
         "queue-submit" => {
             let generation = int(mut a)
-            "${q.submit_if_current(generation, || true).is_some()}"
+            "${q.submit_if_current(generation, 0u64, { move _ => true }).is_some()}"
         }
         "queue-clear" => {
             q.clear()

@@ -2,7 +2,7 @@
 namespace platform
 
 /// Everything the package asks of the system it runs on.
-pub bundle Host = { MediaHost, platform_windows.Host }
+pub bundle Host = { MediaHost }
 
 /// Probing opens drivers, so a runtime keeps the answers. Release every share.
 linear struct VideoProbes {

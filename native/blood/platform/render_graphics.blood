@@ -9,7 +9,7 @@ shareable extern service GraphicsCalls {
     fn windows_thread() -> u32 = "GetCurrentThreadId";
 }
 
-pub bundle GraphicsHost = { platform_linux.Host, platform_macos.Host, GraphicsCalls }
+pub bundle GraphicsHost = { platform_linux.Host, platform_macos.Host, platform_windows.Host, protocol.log.LogSink, GraphicsCalls }
 
 /// Qt creates the render thread, so `std.sys.Thread` has no id for it.
 priv fn current_thread() -> u64 needs { GraphicsCalls } {
@@ -20,18 +20,19 @@ priv fn current_thread() -> u64 needs { GraphicsCalls } {
 pub linear enum GraphicsFrame {
     Linux { frame: platform_linux.LinuxGpuFrame, resources: platform_linux.LinuxGpuRenderResources }
     Metal(platform_macos.MetalFrame)
+    Windows(WindowsFrame)
 }
 
 /// What a session made on Qt's device.
-linear enum GraphicsRenderResources { Linux(platform_linux.LinuxGpuRenderResources) }
+linear enum GraphicsRenderResources { Linux(platform_linux.LinuxGpuRenderResources), Windows(D3d11Core) }
 
 impl SceneFrame<GraphicsRenderResources> for GraphicsFrame {
     fn resources(f: GraphicsFrame) -> Option<GraphicsRenderResources> {
-        match f { .Linux { resources, .. } => .Some(.Linux(resources.share())), .Metal(_) => .None }
+        match f { .Linux { resources, .. } => .Some(.Linux(resources.share())), .Metal(_) => .None, .Windows(frame) => .Some(.Windows(frame.core.share())) }
     }
 
     fn fits(f: GraphicsFrame, active: GraphicsRenderResources) -> bool {
-        match (f, active) { (.Linux { resources, .. }, .Linux(made)) => resources.same(made), (.Metal(_), _) => true }
+        match (f, active) { (.Linux { resources, .. }, .Linux(made)) => resources.same(made), (.Metal(_), _) => true, (.Windows(frame), .Windows(made)) => frame.core.id == made.id, _ => false }
     }
 }
 
@@ -45,6 +46,7 @@ pub fn GraphicsFrame.info(f: GraphicsFrame) -> GraphicsFrameInfo {
         .Metal(frame) => GraphicsFrameInfo {
             width: frame.width(), height: frame.height(), sequence: frame.sequence(), presentation_time_ns: frame.presentation_time_ns()
         },
+        .Windows(frame) => frame.info,
     }
 }
 
@@ -55,6 +57,7 @@ pub fn GraphicsFrame.release(move f: GraphicsFrame) needs { GraphicsHost } {
             GraphicsRenderResources.Linux(move resources).release()
         }
         .Metal(frame) => if std.os.target() is .MacOs { frame.release() } else { foreign(move frame) },
+        .Windows(frame) => frame.release(),
     }
 }
 
@@ -64,10 +67,25 @@ fn foreign<T: std.Storable + ?Discard>(move value: T) {
     match move std.hot.try_box_new(move value) { .Ok(_) => (), .Err(refused) => foreign(move refused) }
 }
 
+/// Takes `f` even when it fails.
+priv fn GraphicsFrame.acquire(move f: GraphicsFrame, context: GraphicsContext) -> GraphicsFrame needs { GraphicsHost } fails { GraphicsFrameError } {
+    match move f {
+        .Windows(frame) => {
+            if std.os.target() is .Windows { if (try frame.acquire(context)) is .Err(e) {
+                frame.release()
+                fail e
+            } }
+            .Windows(move frame)
+        }
+        other => other,
+    }
+}
+
 priv fn GraphicsFrame.record(f: GraphicsFrame, context: GraphicsContext, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsFrameError } {
     match f {
         .Linux { frame, .. } => if std.os.target() is .Linux { return record_linux(frame, context, command)? },
         .Metal(frame) => if std.os.target() is .MacOs { return record_metal(frame, context, command)? },
+        .Windows(frame) => if std.os.target() is .Windows { return frame.record(context, command)? },
     }
     fail .Failed("the frame was not decoded for this system")
 }
@@ -165,12 +183,13 @@ priv fn release_scene(move scene: Shared<std.sync.Mutex<Scene<GraphicsFrame, Gra
 }
 
 priv fn GraphicsRenderResources.release(move r: GraphicsRenderResources) needs { GraphicsHost } {
-    match move r { .Linux(made) => if std.os.target() is .Linux { made.release() } else { foreign(move made) } }
+    match move r { .Linux(made) => if std.os.target() is .Linux { made.release() } else { foreign(move made) }, .Windows(core) => core.release() }
 }
 
 priv fn GraphicsRenderResources.retire(r: GraphicsRenderResources) needs { GraphicsHost } fails { GraphicsRuntimeError } {
     match r {
         .Linux(made) => if std.os.target() is .Linux { made.retire() catch { e => fail .RecordFailed(e.message()) } },
+        .Windows(core) => core.retire(),
     }
 }
 
@@ -188,7 +207,16 @@ pub fn GraphicsFramePublisher.clear(p: GraphicsFramePublisher) needs { GraphicsH
 pub fn GraphicsFramePublisher.context(p: GraphicsFramePublisher) -> Option<GraphicsContextLease> { p.scene.with_mutex { scene => scene.lease() } }
 
 pub fn GraphicsFramePublisher.publish(p: GraphicsFramePublisher, lease: GraphicsContextLease, move frame: GraphicsFrame) -> GraphicsPublishOutcome needs { GraphicsHost } fails { GraphicsRuntimeError } {
-    let (left, refused) = p.scene.with_mutex { mut scene => scene.put(lease, move frame, true) }
+    p.offer(lease, move frame, true)?
+}
+
+/// Asks for a draw that starts a decoder. It has no picture yet, so it does not count as progress.
+fn GraphicsFramePublisher.publish_pending(p: GraphicsFramePublisher, lease: GraphicsContextLease, move frame: GraphicsFrame) -> GraphicsPublishOutcome needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    p.offer(lease, move frame, false)?
+}
+
+priv fn GraphicsFramePublisher.offer(p: GraphicsFramePublisher, lease: GraphicsContextLease, move frame: GraphicsFrame, decoded: bool) -> GraphicsPublishOutcome needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let (left, refused) = p.scene.with_mutex { mut scene => scene.put(lease, move frame, decoded) }
     let outcome = if left is .Some(_) { GraphicsPublishOutcome.Replaced } else { .Published }
     release_frame(move left)
     if refused is .Some(why) { fail why }
@@ -226,9 +254,29 @@ pub fn RenderThreadGraphics.acquire_latest(g: RenderThreadGraphics) -> GraphicsF
                 frame.release()
                 fail why
             }
-            GraphicsFrameToken { owner: g.id, epoch: lease.epoch, frame, recorded: false }
+            g.finish_acquire(lease, move frame, thread)?
         }
         .Err(e) => fail e,
+    }
+}
+
+/// Lets a frame that only promises a picture collect it. That can start a decoder, so it holds no lock, and
+/// the scene graph is checked again afterwards.
+priv fn RenderThreadGraphics.finish_acquire(g: RenderThreadGraphics, lease: GraphicsContextLease, move frame: GraphicsFrame, thread: u64) -> GraphicsFrameToken needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let acquired = try frame.acquire(lease.context)
+    let confirmed = g.scene.with_mutex { mut scene => try scene.confirm(lease, thread, acquired) }
+    match move acquired {
+        .Ok(ready) => {
+            if confirmed is .Err(why) {
+                ready.release()
+                fail why
+            }
+            GraphicsFrameToken { owner: g.id, epoch: lease.epoch, frame: move ready, recorded: false }
+        }
+        .Err(e) => {
+            confirmed?
+            fail e.at_runtime()
+        }
     }
 }
 

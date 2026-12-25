@@ -6,7 +6,7 @@ priv const AUDIO_QUEUE_CAPACITY: u64 = 10
 /// A quarter of a second of video, which a recovery burst can fill.
 priv fn video_queue_capacity(fps: u32) -> u64 { std.num.clamp((std.num.max(fps, 1).to_u64() + 3) / 4, 2, 60) }
 
-pub bundle MediaHost = { GraphicsHost, protocol.log.LogSink }
+pub bundle MediaHost = { GraphicsHost }
 
 
 /// What the network, decoder and control threads of a session share. Release every share.
@@ -29,13 +29,14 @@ linear struct MediaPipeline {
 linear enum NativeMedia {
     Linux(LinuxMedia)
     Mac(MacMedia)
+    Windows(WindowsMedia)
     /// Nothing decodes, in tests of what is built on a session.
     Absent
 }
 
-priv fn NativeMedia.share(n: NativeMedia) -> NativeMedia { match n { .Linux(media) => .Linux(media.share()), .Mac(media) => .Mac(media.share()), .Absent => .Absent } }
+priv fn NativeMedia.share(n: NativeMedia) -> NativeMedia { match n { .Linux(media) => .Linux(media.share()), .Mac(media) => .Mac(media.share()), .Windows(media) => .Windows(media.share()), .Absent => .Absent } }
 
-priv fn NativeMedia.release(move n: NativeMedia) needs { MediaHost } { match move n { .Linux(media) => media.release(), .Mac(media) => media.release(), .Absent => () } }
+priv fn NativeMedia.release(move n: NativeMedia) needs { MediaHost } { match move n { .Linux(media) => media.release(), .Mac(media) => media.release(), .Windows(media) => media.release(), .Absent => () } }
 
 fn MediaPipeline.new(
     move output: OutputBuffers, move feedback: std.sync.Sink<MediaFeedback>, move commands: std.sync.Sink<HostCommand>
@@ -179,7 +180,7 @@ pub fn MediaControl.stop(c: MediaControl) needs { MediaHost } { c.pipeline.stop(
 
 priv fn MediaPipeline.stop(p: MediaPipeline) needs { MediaHost } {
     if !p.close() { return }
-    match p.native { .Linux(media) => media.wake(), .Mac(media) => { let _ = media.ask(.Stop) }, .Absent => () }
+    match p.native { .Linux(media) => media.wake(), .Mac(media) => { let _ = media.ask(.Stop) }, .Windows(media) => { let _ = media.wake.try_send(()) }, .Absent => () }
     p.recording_tap.close(.Cut { reason: .Interrupted })
     p.replay_tap.stop()
     p.output.stop_microphone()
@@ -207,7 +208,7 @@ pub fn MediaSession.set_paused(s: MediaSession, paused: bool) needs { MediaHost 
     p.output.clear()
     s.frames.clear()
     if !paused { p.allow_keyframe_request() }
-    match p.native { .Linux(media) => media.set_paused(paused), .Mac(media) => media.set_paused(paused), .Absent => () }
+    match p.native { .Linux(media) => media.set_paused(paused), .Mac(media) => media.set_paused(paused), .Windows(media) => media.core.reset(), .Absent => () }
     let _ = ask_host(p.commands, .Pause { paused })
 }
 
