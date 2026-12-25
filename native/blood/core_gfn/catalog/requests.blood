@@ -1,0 +1,34 @@
+/// What every catalog call of [[GfnService]] shares: sending a query, reading through the Store cache
+/// and noticing that the catalog changed meanwhile. From `gfn/catalog.rs`.
+namespace core_gfn.gfn
+
+/// Sends a GraphQL query for the account `token` belongs to.
+pub fn GfnService.catalog_document(s: GfnService, client: base.http.Client, token: str, query: str, move variables: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    core_gfn.gfn.catalog.catalog_payload(post_graphql(s, client, token, query, move variables, "Catalog query failed")?, .Some(token.clone()))?
+}
+
+priv fn post_graphql(s: GfnService, client: base.http.Client, token: str, query: str, move variables: core_app.json.Value, context: str) -> base.http.Response needs { ServiceWork } fails { ServiceError } {
+    let request = base.http.Request.post(s.endpoints.graphql)
+    for (name, value) in graphql_headers(token)? { request.header(name, value) }
+    request.json(core_gfn.gfn.catalog.graphql_body(query, move variables).to_text())
+    s.requests.send(client, request, context)?
+}
+
+/// Rust's `load_with_policy` on the shared Store cache.
+priv fn load_cached(
+    s: GfnService
+    scope_value: core_app.json.Value
+    key: core_app.json.Value
+    refresh: bool
+    policy: core_gfn.store_cache.CachePolicy
+    fetch: () -> Result<core_app.json.Value, ServiceError>
+) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    match move s.store_cache.with({ cache => try cache.load_with_policy(scope_value, key, refresh, policy, fetch) }) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+priv fn proxy_scope(settings: core_app.json.Value) -> Option<str> needs { base.crypto.Native } fails { ServiceError } {
+    match proxy_config(settings)? { .Some(config) => .Some(config.cache_scope.clone()), .None => .None }
+}
