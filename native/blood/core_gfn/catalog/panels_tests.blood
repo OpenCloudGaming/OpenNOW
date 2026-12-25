@@ -22,7 +22,7 @@ priv fn fetch_with(answers: Vec<str>) -> (Vec<str>, str) needs { base.net.Online
 }
 
 test "a panels document falls back to its whole query once" {
-    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, base.net.WithHost, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (known, document) = fetch_with([base.fixture.response(200, "", "{\"data\":{}}")])?
         assert document == "{\"data\":{}}"
         assert known.len() == 1

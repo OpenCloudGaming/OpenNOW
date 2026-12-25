@@ -18,7 +18,7 @@ priv fn received(answer: str, token: Option<str>, budget: u64) -> Result<core_ap
 }
 
 test "catalog http error details are redacted and bounded" {
-    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks } {
         let long = std.text.repeat("x", 2000)
         let body = "{\"errors\":[{\"message\":\"Syntax error: fixture-access-value Bearer fixture-bearer https://example.invalid/private fixture@example.invalid\\nnext\"},{\"message\":\"$long\"},{\"message\":\"third\"},{\"message\":\"fourth\"},{\"message\":\"fifth-must-not-appear\"}]}"
         let result = received(base.fixture.response(400, "", body), .Some("fixture-access-value"), CATALOG_BUDGET)?
@@ -32,7 +32,7 @@ test "catalog http error details are redacted and bounded" {
 }
 
 test "catalog http error fallback preserves status without raw bodies" {
-    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks } {
         let long = std.text.repeat("x", 16 * 1024)
         for (status, body, code, message) in [
             (401u16, "{\"error\":\"invalid_token\"}", "http_unauthorized", "Catalog query failed (401 Unauthorized): invalid_token"),
@@ -49,7 +49,7 @@ test "catalog http error fallback preserves status without raw bodies" {
 }
 
 test "an answer is refused past its budget or when it breaks off" {
-    provide { std.sys.Host, std.sys.Threads.Live, base.net.Detach, base.crypto.Native, base.tls.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert received(base.fixture.response(200, "", "{\"a\":1}"), .None, 7)? is .Ok(_)
         let large = received(base.fixture.response(200, "", "{\"a\":1}"), .None, 6)?
         assert large is .Err(over) && over.code == "catalog_response_too_large"
