@@ -248,8 +248,8 @@ class Program:
     def __init__(self, path):
         environment = {name: value for name, value in os.environ.items() if name not in ("APPIMAGE", "FLATPAK_ID", "OPENNOW_APP_EXECUTABLE", "OPENNOW_APP_PID")}
         if os.name == "nt":
-            application = OUT / "installed/OpenNOW.exe"
-            application.parent.mkdir(exist_ok=True)
+            application = OUT / "installed/bin/OpenNOW.exe"
+            application.parent.mkdir(parents=True, exist_ok=True)
             application.write_bytes(b"MZ")
             environment["OPENNOW_APP_EXECUTABLE"] = str(application)
         self.process = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=environment)
@@ -320,7 +320,7 @@ def main():
     for (operation, text), count in sorted(kinds.items(), key=lambda item: -item[1]):
         if "OpenNOW " not in text:
             print(f"  {count:6} {operation}: {text}")
-    sys.exit(1 if different else 0)
+    sys.exit(1 if different or not downloaded else 0)
 
 
 if __name__ == "__main__":

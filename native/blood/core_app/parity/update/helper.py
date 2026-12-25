@@ -5,7 +5,8 @@ The tests are the four of native/opennow-core/src/update_apply/integration_tests
 opennow-qt/tests/run_update_helper_integration.py. They are built from a copy of the crate in which the two that call
 `run_helper` start the helper program instead, so every test goes through the helper under test.
 
-On Linux the cores that prepare an update are mixed as well, and both must refuse the same spoiled updates.
+On Linux and Windows the cores that prepare an update are mixed as well. On Linux both must refuse the same spoiled
+updates.
 """
 
 import base64
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 from workspace import copy_workspace
 
@@ -66,7 +68,7 @@ def build_rust_core(manifest, environment):
         f'opennow-core = {{ path = {json.dumps(str(manifest.parent))} }}\n')
     shutil.copyfile(manifest.with_name("Cargo.lock"), crate / "Cargo.lock")
     subprocess.run(["cargo", "build", "--quiet", "--offline", "--manifest-path", crate / "Cargo.toml"], env=environment, check=True)
-    return str(pathlib.Path(environment["CARGO_TARGET_DIR"]) / "debug/update-core")
+    return str(pathlib.Path(environment["CARGO_TARGET_DIR"]) / f"debug/update-core{SUFFIX}")
 
 
 def sign(package, version, seed_file):
@@ -125,6 +127,28 @@ class Installation:
     def close(self):
         self.running.kill()
         self.running.wait()
+
+
+class PortableInstallation(Installation):
+    """The same for the Windows ZIP, which holds the application, its core and its helper."""
+
+    def __init__(self, root, core, helper, environment):
+        self.root, self.environment = root, dict(environment)
+        programs = root / "installed/bin"
+        self.application, self.data = programs / "OpenNOW.exe", root / "settings"
+        self.package = root / "downloads/OpenNOW-1.2.3.zip"
+        for path in (self.data, self.package.parent, programs):
+            path.mkdir(parents=True)
+        self.core, self.helper = programs / "opennow-core.exe", programs / "opennow-update-helper.exe"
+        for source, target in ((core, self.core), (helper, self.helper), (environment["OPENNOW_TEST_UPDATE_PREVIOUS"], self.application)):
+            shutil.copy(source, target)
+        with zipfile.ZipFile(self.package, "w", zipfile.ZIP_DEFLATED) as package:
+            for source, target in ((core, self.core), (helper, self.helper), (environment["OPENNOW_TEST_UPDATE_CANDIDATE"], self.application)):
+                package.write(source, f"bin/{target.name}")
+        self.sign()
+        self.version, self.data_dir = "1.2.3", self.data
+        self.running = subprocess.Popen([self.application, "--hold"])
+        self.pid = self.running.pid
 
 
 def dead_process(installation):
@@ -190,12 +214,14 @@ def check_refusals(cores, helper, environment):
 
 
 def check_updates(cores, helpers, environment):
-    """Every core with every helper must carry an update through."""
+    """Every core with every helper must carry an update through. The core ends as soon as it started the helper."""
     agree = True
+    installed = PortableInstallation if os.name == "nt" else Installation
+    candidate = pathlib.Path(environment["OPENNOW_TEST_UPDATE_CANDIDATE"]).read_bytes()
     for core_name, core in zip(("Rust", "Blood"), cores):
         for helper_name, helper in zip(("Rust", "Blood"), helpers):
-            with tempfile.TemporaryDirectory() as directory:
-                installation = Installation(pathlib.Path(directory).resolve(), core, helper, environment)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+                installation = installed(pathlib.Path(directory).resolve(), core, helper, environment)
                 answer = installation.prepare()
                 status = message = None
                 installation.close()
@@ -203,15 +229,19 @@ def check_updates(cores, helpers, environment):
                 transaction = installation.transactions()[0] if installation.transactions() else None
                 while transaction and time.time() < deadline and status not in ("completed", "rolledBack", "failed"):
                     time.sleep(0.1)
-                    outcome = json.loads((transaction / "outcome.json").read_text())
+                    try:
+                        outcome = json.loads((transaction / "outcome.json").read_text())
+                    except PermissionError:
+                        continue
                     status, message = outcome["status"], outcome["message"]
                 done = answer.startswith("started") and status == "completed"
-                done = done and installation.application.read_bytes()[8:11] == b"AI\x02"
+                now = installation.application.read_bytes()
+                done = done and now[11:] == candidate[11:]
                 if transaction:
                     (transaction / "exit-fixture").touch()
-                    time.sleep(0.5)
+                    time.sleep(2 if os.name == "nt" else 0.5)
                 agree = agree and done
-                print(f"{'done' if done else 'FAILED'}  {core_name} core, {helper_name} helper: {answer.split(':')[0]}, {status}: {message}")
+                print(f"{'done' if done else 'FAILED'}  {core_name} core, {helper_name} helper: {answer.split(':')[0] if done else answer}, {status}: {message}")
     return agree
 
 
@@ -238,11 +268,11 @@ def main():
             print(f"== {name}", flush=True)
             run(command, {**environment, "OPENNOW_TEST_UPDATE_HELPER": used_helper, "OPENNOW_TEST_UPDATE_CANDIDATE": application})
 
-        if not sys.platform.startswith("linux"):
+        if sys.platform == "darwin":
             return
         cores = (build_rust_core(driver.MANIFEST, environment), core)
         updated = check_updates(cores, (rust[0], helper), environment)
-        refused = check_refusals(cores, helper, environment)
+        refused = os.name == "nt" or check_refusals(cores, helper, environment)
         if not (updated and refused):
             sys.exit(1)
 

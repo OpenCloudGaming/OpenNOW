@@ -17,7 +17,7 @@ kinds of result. It exits with 1 when a line differs.
 - `transaction`: the plan, outcome and acknowledgement files of an update.
 
 `./helper.py` runs the signed-package tests of the Rust helper with every mix of Rust and Blood helper and
-application. On Linux it also mixes the cores that prepare an update, and spoils updates in 17 ways that both must
+application. On Linux and Windows it also mixes the cores that prepare an update; on Linux it spoils updates in 17 ways that both must
 refuse with the same words. `./updater.py COUNT` drives both update services through generated releases, downloads and
 faults on a local server. `./programs.py COUNT` compares `opennow-update-manifest`, `opennow-license-report` and
 `opennow-acceptance-verify`. All three need `openssl` 3; `.github/workflows/blood-update.yml` runs them on Windows and
