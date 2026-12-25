@@ -80,9 +80,14 @@ jobs:
           "$python" transport/parity/compare.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
           "$python" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1 --scenarios
 
-      - name: Compare whole sessions with Rust
+      - name: Compare whole NVST sessions with Rust
         if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
         run: |
           python="$(command -v python3 || command -v python)"
           "$python" transport/parity/live.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
+
+      - name: Compare whole WebRTC sessions with Rust
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          python="$(command -v python3 || command -v python)"
           "$python" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1

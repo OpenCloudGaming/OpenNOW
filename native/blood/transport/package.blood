@@ -21,7 +21,8 @@ Package {
             "GetBestInterfaceEx"
             "GetIpInterfaceEntry"
             "GetIfEntry2"
+            "timeBeginPeriod"
         ]
-        windows: Link { libs: ["iphlpapi", "ws2_32"] }
+        windows: Link { libs: ["iphlpapi", "winmm", "ws2_32"] }
     }
 }

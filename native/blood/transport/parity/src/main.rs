@@ -101,6 +101,11 @@ fn allocations() -> (u64, u64) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let text = |at: usize| args.get(at).map(String::as_str);
+    // As in the app, which does this while it plays. Otherwise a wait of a few milliseconds can take 16.
+    #[cfg(windows)]
+    if matches!(text(0), Some("connect" | "peer" | "serve" | "serve-peer")) {
+        assert_eq!(unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) }, 0);
+    }
     match (text(0), text(1)) {
         (Some("generate"), Some(directory)) => {
             let seed = text(2).map_or(1, |seed| seed.parse().expect("seed"));

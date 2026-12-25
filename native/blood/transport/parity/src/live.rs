@@ -391,7 +391,11 @@ impl Server {
         }
     }
 
+    /// Leaves out empty messages. sctp-proto never sends them, and then nothing after one arrives on an ordered channel.
     fn tell(&mut self, label: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let id = self.channels[label];
         assert!(self.rtc.channel(id).unwrap().write(true, bytes).unwrap());
     }

@@ -98,7 +98,7 @@ def differences(rust, blood):
             yield f"{name}: sent {left} and {right} times"
     for name, lines in (("only rust", rust[2] - blood[2]), ("only blood", blood[2] - rust[2])):
         for line in sorted(lines):
-            yield f"{name} notes: {line[:200]}"
+            yield f"{name} notes: {line[:1000]}"
 
 
 def main():

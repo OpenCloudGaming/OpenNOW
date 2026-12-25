@@ -11,6 +11,11 @@
 ///     transport-parity peer FILE      be the client of `src/peer.rs`
 namespace transport.parity
 
+@target(os: "windows")
+shareable extern service WindowsTimer {
+    fn begin_period(milliseconds: u32) -> u32 = "timeBeginPeriod";
+}
+
 const DATAGRAM: u8 = 0
 const POLL_RECOVERY: u8 = 1
 const CONTROL: u8 = 2
@@ -352,6 +357,8 @@ priv fn decrypt(trace: Trace, bytes: [u8]) -> str needs { base.crypto.Native } f
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() == 2 && (args[0] == "connect" || args[0] == "peer" || args[0] == "offers") {
+        // As in the app, which does this while it plays. Otherwise a wait of a few milliseconds can take 16.
+        if std.os.target() is .Windows { provide { WindowsTimer } { assert WindowsTimer.begin_period(1) == 0 } }
         return provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, protocol.log.LogSink } {
             match args[0] { "peer" => connect_peer(args[1]), "offers" => offers(args[1]), _ => connect(args[1]) }
         }
