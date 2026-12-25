@@ -1,0 +1,167 @@
+/// Runs the V4L2 and MediaCodec decoders from commands on standard input and prints what they did, as
+/// `src/main.rs` does with the Rust crate.
+namespace platform_linux.parity.decoders
+
+priv linear enum Decoder {
+    MediaCodec(platform_linux.MediaCodecDecoder)
+    V4l2(platform_linux.V4l2Decoder)
+}
+
+priv fn hash(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { hash = (hash ^ byte.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    hash
+}
+
+/// The name of an enum value without its type, which is how Rust prints it.
+priv fn bare<T: std.Show>(value: T) -> str {
+    let shown = "$value"
+    shown[(shown.find(".") ?? 0) + 1..].clone()
+}
+
+priv fn describe(f: platform_linux.StreamFormat) -> str {
+    "${f.width}x${f.height} ${bare(f.pixel_format)} ${bare(f.color_range)} ${bare(f.color_matrix)} ${bare(f.color_transfer)} ${bare(f.color_primaries)} ${bare(f.chroma_location)}"
+}
+
+priv fn frames(move result: Result<Vec<platform_linux.DecodedVideoFrame>, platform_linux.Error>) -> Vec<str> needs { platform_linux.Host } {
+    match move result {
+        .Err(e) => ["error ${e.message()}"],
+        .Ok(frames) => {
+            let lines: Vec<str> = []
+            for frame in frames {
+                let line = "frame ${frame.timestamp_us} ${describe(frame.format)}"
+                for p in frame.planes { line.push(" ${p.stride}/${p.rows}/${p.data.len()}/${hash(p.data)}") }
+                lines.push(line)
+            }
+            platform_linux.release_frames(move frames)
+            lines
+        },
+    }
+}
+
+priv fn codec(name: str) -> platform_linux.VideoCodec {
+    match name { "h264" => .H264, "h265" => .H265, _ => .Av1 }
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+priv fn format(words: [str]) -> platform_linux.StreamFormat fails { platform_linux.Error } {
+    let format = platform_linux.StreamFormat.video_default(number(words[0]).to_u32(), number(words[1]).to_u32())?
+    if words[2] == "full" { format.color_range = .Full }
+    format
+}
+
+priv fn open(words: [str]) -> Decoder needs { platform_linux.Host } fails { platform_linux.Error } {
+    if words[0] == "mediacodec" {
+        return .MediaCodec(platform_linux.MediaCodecDecoder.open(codec(words[1]), format(words[2..])?, .Some(words[5].clone()))?)
+    }
+    let device: Option<str> = if words[4] == "-" { .None } else { .Some(words[4].clone()) }
+    .V4l2(platform_linux.V4l2Decoder.open(format(words[1..])?, device)?)
+}
+
+/// Commands that need no decoder, or `.None`.
+priv fn ask(words: [str]) -> Option<Vec<str>> needs { platform_linux.Host } {
+    match words[0] {
+        "probe" => match try platform_linux.probe_mediacodec() {
+            .Ok(name) => .Some(["codec $name"]),
+            .Err(e) => .Some(["error ${e.message}"]),
+        },
+        "devices" => .Some(["device ${d.description()}" for d in platform_linux.probe_v4l2_devices()]),
+        "request" => match try platform_linux.probe_v4l2_request_device(codec(words[1]), number(words[2]).to_u32(), number(words[3]).to_u32()) {
+            .Ok(found) => match found.max_dimensions {
+                .Some(size) => .Some(["request ${found.detail} up to ${size.0}x${size.1}"]),
+                .None => .Some(["request ${found.detail}"]),
+            },
+            .Err(e) => .Some(["error ${e.message}"]),
+        },
+        "sleep" => {
+            std.sys.Clock.sleep(std.time.millis(number(words[1]).to_i64()))
+            .Some([])
+        },
+        _ => .None,
+    }
+}
+
+priv fn show_change(change: Option<platform_linux.StreamFormat>) -> Vec<str> {
+    [match change { .Some(to) => "change ${describe(to)}", .None => "same" }]
+}
+
+/// Runs one command on an open decoder and gives the decoder back unless it was closed. Blood cannot
+/// change a value inside an enum, so both kinds of decoder have their own arm.
+priv fn step(move decoder: Decoder, words: [str]) -> (Option<Decoder>, Vec<str>) needs { platform_linux.Host } {
+    let data: Vec<u8> = if words[0] == "unit" { std.text.from_hex(words[3]) ?? [] } else { [0] }
+    let timestamp: u64 = if words[0] == "unit" { number(words[1]) } else { 0 }
+    let unit = match try platform_linux.EncodedVideoFrame.new(move data, timestamp, words[0] == "unit" && words[2] == "key") {
+        .Ok(unit) => unit,
+        .Err(e) => return (.Some(move decoder), ["error ${e.message()}"]),
+    }
+    match move decoder {
+        .MediaCodec(d) => {
+            let lines = match words[0] {
+                "unit" => frames(try d.decode(unit)),
+                "poll" => frames(try d.poll()),
+                "flush" => frames(try d.flush()),
+                "change" => show_change(d.take_format_change()),
+                _ => {
+                    let result = try d.close()
+                    d.release()
+                    return (.None, [match result { .Ok(_) => "closed", .Err(e) => "error ${e.message()}" }])
+                },
+            }
+            (.Some(.MediaCodec(move d)), lines)
+        },
+        .V4l2(d) => {
+            let lines = match words[0] {
+                "unit" => frames(try d.decode(unit)),
+                "poll" => frames(try d.poll()),
+                "flush" => frames(try d.flush()),
+                "change" => show_change(d.take_format_change()),
+                _ => {
+                    d.release()
+                    return (.None, ["closed"])
+                },
+            }
+            (.Some(.V4l2(move d)), lines)
+        },
+    }
+}
+
+priv fn drop_decoder(move decoder: Decoder) needs { platform_linux.Host } {
+    match move decoder { .MediaCodec(d) => d.release(), .V4l2(d) => d.release() }
+}
+
+priv fn say(lines: Vec<str>) needs { std.sys.Stdio } {
+    for line in lines { try { std.sys.Stdio.write_out("$line\n")? } catch { e => std.sys.Stdio.eprintln("$e") } }
+}
+
+pub fn run() -> u8 needs { platform_linux.Host, std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let script = std.text.from_utf8_lossy(input.into_vec())
+    let decoder: Option<Decoder> = .None
+    for line in script.lines() {
+        let words = line.split(" ")
+        say(["> ${std.text.join([words[i].clone() for i in 0..std.num.min(words.len(), 3)], " ")}"])
+        if ask(words) is .Some(lines) {
+            say(lines)
+            continue
+        }
+        if words[0] is "mediacodec" | "v4l2" {
+            if move decoder is .Some(old) { drop_decoder(move old) }
+            decoder = match try open(words) {
+                .Ok(new) => { say(["opened"]); .Some(move new) },
+                .Err(e) => { say(["error ${e.message()}"]); .None },
+            }
+            continue
+        }
+        decoder = match move decoder {
+            .Some(held) => {
+                let (kept, lines) = step(move held, words)
+                say(lines)
+                move kept
+            },
+            .None => { say(["no decoder"]); .None },
+        }
+    }
+    if move decoder is .Some(held) { drop_decoder(move held) }
+    0
+}
