@@ -6,6 +6,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 }
 
 fn run() -> u8 needs { core_app.update_apply.Host, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
     let .Err(e) = try apply() else { return 0 }
     std.sys.Stdio.eprintln("opennow-update-helper: $e")
     1
