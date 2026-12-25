@@ -10,10 +10,11 @@ rust=${2:-}
 mkdir -p "$work"/{good,faulty,rust}
 export BLOOD_CPU=${BLOOD_CPU:-generic}
 
+suffix=
 case $(uname -s) in
 Darwin) library=libopennow_streamer_ffi.dylib compiler=(cc) options=(-L{} -lopennow_streamer_ffi -Wl,-rpath,{} -pthread) ;;
 Linux) library=libopennow_streamer_ffi.so compiler=(cc) options=(-L{} -lopennow_streamer_ffi -Wl,-rpath,{} -pthread) ;;
-*) library=opennow_streamer_ffi.dll compiler=(clang -D_CRT_SECURE_NO_WARNINGS) options=({}/opennow_streamer_ffi.lib) ;;
+*) suffix=.exe library=opennow_streamer_ffi.dll compiler=(clang -D_CRT_SECURE_NO_WARNINGS) options=({}/opennow_streamer_ffi.lib) ;;
 esac
 
 build() {
@@ -25,7 +26,7 @@ build() {
         blood build streamer_ffi --release --emit cdylib -o "$2/$library"
     fi
 }
-link() { "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" "${options[@]//\{\}/$1}" -o "$1/host"; }
+link() { "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" "${options[@]//\{\}/$1}" -o "$1/host$suffix"; }
 
 (build "$blood_root" "$work/good")
 link "$work/good"

@@ -265,7 +265,7 @@ static int traps(struct shell *s) {
 
 int main(int argc, char **argv) {
     static struct shell s = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
 #ifdef SIGPIPE
     signal(SIGPIPE, SIG_DFL);
 #endif
