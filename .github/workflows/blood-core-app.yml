@@ -116,6 +116,11 @@ jobs:
           done
           "$PYTHON" core_app/parity/core/closed_pipe.py "${programs[@]}"
 
+      - name: Run the Rust program tests on the Blood core
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          sh native/blood/core_app/parity/core/cli_tests.sh "$RUNNER_TEMP/core/opennow_core.exe" "$RUNNER_TEMP/cli"
+
       # Tests marked `@target` run on the systems they name, and the log lists the ones left out. Windows
       # leaves out tests of Unix file modes, links and process groups, most of which Rust has on Unix alone.
       # Only Windows runs the test that reads a proxy from the registry.
