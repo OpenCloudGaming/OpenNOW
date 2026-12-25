@@ -1,0 +1,184 @@
+namespace platform_windows
+
+fn is_keyframe(value: i32) -> bool { value < 0 }
+
+fn push_video(q: BoundedQueue<i32>, value: i32) -> Option<PushOutcome> {
+    q.push_or_clear_on_overflow(value, is_keyframe(value), { v => is_keyframe(v) })
+}
+
+fn submit(q: BoundedQueue<i32>, mut gap: ReferenceGap, value: i32) -> GapAdmit {
+    let keyframe = is_keyframe(value)
+    let admitted = gap.admit(keyframe) { q.any { v => is_keyframe(v) } }
+    if admitted == .Admit {
+        match push_video(q, value) {
+            .Some(.Backpressured) => gap.record(.PreserveQueuedKeyframe)
+            .Some(.DroppedOldest) => if !keyframe { gap.record(.DiscardChain { dropped: 0 }) }
+            _ => {}
+        }
+    }
+    admitted
+}
+
+test "drops the oldest value when full" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    assert q.push(1) == .Some(.Queued)
+    assert q.push(2) == .Some(.Queued)
+    assert q.push(3) == .Some(.DroppedOldest)
+    assert q.try_pop() == .Some(2)
+    assert q.try_pop() == .Some(3)
+}
+
+test "video overflow discards the pending reference chain" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    assert push_video(q, 1) == .Some(.Queued)
+    assert push_video(q, 2) == .Some(.Queued)
+    assert push_video(q, 3) == .Some(.DroppedOldest)
+    assert q.try_pop() == .None
+}
+
+test "video overflow retains an incoming recovery keyframe" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    assert push_video(q, 1) == .Some(.Queued)
+    assert push_video(q, 2) == .Some(.Queued)
+    assert push_video(q, -3) == .Some(.DroppedOldest)
+    assert q.try_pop() == .Some(-3)
+    assert q.try_pop() == .None
+}
+
+test "video overflow keeps a queued keyframe when a delta does not fit" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    assert push_video(q, -1) == .Some(.Queued)
+    assert push_video(q, 2) == .Some(.Queued)
+    assert push_video(q, 3) == .Some(.Backpressured)
+    assert q.try_pop() == .Some(-1)
+    assert q.try_pop() == .Some(2)
+    assert q.try_pop() == .None
+}
+
+test "admit_compressed_frame preserves a queued keyframe" {
+    assert admit_compressed_frame(7, 7, false, true) == .PreserveQueuedKeyframe
+    assert admit_compressed_frame(7, 7, true, true) == .ReplaceWithKeyframe { dropped: 7 }
+    assert admit_compressed_frame(7, 7, false, false) == .DiscardChain { dropped: 8 }
+    assert admit_compressed_frame(3, 7, false, false) == .Append
+}
+
+test "a queue reports whether any value matches" {
+    let q = BoundedQueue.new<i32>(3)
+    defer BoundedQueue.release(move q)
+    let _ = q.push(1)
+    assert !q.any { v => is_keyframe(v) }
+    let _ = q.push(-2)
+    assert q.any { v => is_keyframe(v) }
+    assert q.try_pop() == .Some(1)
+    assert q.try_pop() == .Some(-2)
+    assert !q.any { v => is_keyframe(v) }
+}
+
+test "a stalled decoder does not request a keyframe per arrival" {
+    let q = BoundedQueue.new<i32>(3)
+    defer BoundedQueue.release(move q)
+    let gap = ReferenceGap.Intact
+    for value in [-1i32, 2, 3, 4] { assert submit(q, mut gap, value) == .Admit }
+    assert gap == .BehindQueuedKeyframe
+    for value in 5i32..300 { assert submit(q, mut gap, value) == .Discard }
+    assert q.try_pop() == .Some(-1)
+    assert submit(q, mut gap, 300) == .DiscardAndRequestKeyframe
+    assert submit(q, mut gap, 301) == .Discard
+    assert q.try_pop() == .Some(2)
+    assert q.try_pop() == .Some(3)
+    assert q.try_pop() == .None
+    assert submit(q, mut gap, 302) == .Discard
+    assert submit(q, mut gap, -303) == .Admit
+    assert gap == .Intact
+    assert submit(q, mut gap, 304) == .Admit
+    assert q.try_pop() == .Some(-303)
+    assert q.try_pop() == .Some(304)
+}
+
+test "a keyframe arriving behind a queued keyframe closes the gap" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    let gap = ReferenceGap.Intact
+    for value in [-1i32, 2, 3] { let _ = submit(q, mut gap, value) }
+    assert gap == .BehindQueuedKeyframe
+    assert submit(q, mut gap, -4) == .Admit
+    assert gap == .Intact
+    assert q.try_pop() == .Some(-4)
+    assert q.try_pop() == .None
+}
+
+test "a discarded chain drops deltas until a keyframe without new requests" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    let gap = ReferenceGap.Intact
+    for value in [1i32, 2, 3] { assert submit(q, mut gap, value) == .Admit }
+    assert gap == .KeyframeRequested
+    assert q.try_pop() == .None
+    assert submit(q, mut gap, 4) == .Discard
+    assert q.try_pop() == .None
+    assert submit(q, mut gap, -5) == .Admit
+    assert q.try_pop() == .Some(-5)
+}
+
+test "close discards values and rejects writes" {
+    let q = BoundedQueue.new<i32>(2)
+    defer BoundedQueue.release(move q)
+    let _ = q.push(1)
+    q.close()
+    assert q.is_closed()
+    assert q.try_pop() == .None
+    assert q.push(2) == .None
+}
+
+test "a timed pop returns without a value" {
+    let q = BoundedQueue.new<i32>(1)
+    defer BoundedQueue.release(move q)
+    provide { std.sys.Clock.Live } { assert q.pop_timeout(1_000_000) == .None }
+}
+
+test "a decoder wait does not consume input" {
+    let q = BoundedQueue.new<i32>(1)
+    defer BoundedQueue.release(move q)
+    let _ = q.push(7)
+    provide { std.sys.Clock.Live } { assert q.wait_for_decoder(1_000_000_000, true) }
+    assert q.try_pop() == .Some(7)
+}
+
+test "a decoder without input credits waits even with queued input" {
+    let q = BoundedQueue.new<i32>(1)
+    defer BoundedQueue.release(move q)
+    let _ = q.push(7)
+    provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        assert q.wait_for_decoder(20_000_000, false)
+        assert std.sys.Clock.now() - started >= 20_000_000
+    }
+    assert q.try_pop() == .Some(7)
+}
+
+test "closing the queue interrupts a decoder wait" {
+    let q = BoundedQueue.new<i32>(1)
+    defer BoundedQueue.release(move q)
+    let _ = q.push(7)
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let started = std.sys.Clock.now()
+        match std.sys.Thread.spawn(q.share(), { move shared =>
+            let _ = shared.wait_for_decoder(30_000_000_000, false)
+            BoundedQueue.release(move shared)
+        }) {
+            .Ok(waiter) => {
+                q.close()
+                std.sys.Thread.join(move waiter)
+            }
+            .Err(refused) => {
+                BoundedQueue.release(move refused.arg)
+                assert false
+            }
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}

@@ -1,2 +1,153 @@
 /// Port of opennow-streamer-platform-windows.
 namespace platform_windows
+
+/// Burst allowance for adaptive video delivery. The decoded presenter uses the same bound and trims
+/// stale frames, so ordinary game frame-rate changes are not treated as decoder loss.
+pub const ADAPTIVE_VIDEO_QUEUE_CAPACITY: u64 = 7
+
+@derive(Copy, Eq, Show)
+pub enum LifecycleState { Starting, Running, Reconfiguring, Recovering, Stopping, Stopped, Failed }
+
+pub fn LifecycleState.to_raw(s: LifecycleState) -> u8 {
+    match s {
+        .Starting => 0, .Running => 1, .Reconfiguring => 2, .Recovering => 3
+        .Stopping => 4, .Stopped => 5, .Failed => 6
+    }
+}
+
+pub fn LifecycleState.from_raw(raw: u8) -> LifecycleState {
+    match raw {
+        0 => .Starting, 1 => .Running, 2 => .Reconfiguring, 3 => .Recovering
+        4 => .Stopping, 5 => .Stopped, _ => .Failed
+    }
+}
+
+fn LifecycleState.label(s: LifecycleState) -> str {
+    match s {
+        .Starting => "Starting", .Running => "Running", .Reconfiguring => "Reconfiguring"
+        .Recovering => "Recovering", .Stopping => "Stopping", .Stopped => "Stopped", .Failed => "Failed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Subsystem { VideoDecode, VideoPresentation, Audio }
+
+fn Subsystem.label(s: Subsystem) -> str {
+    match s { .VideoDecode => "VideoDecode", .VideoPresentation => "VideoPresentation", .Audio => "Audio" }
+}
+
+/// The graphics API that owns the decode and presentation device. D3D12 goes through D3D11-on-12, so
+/// Media Foundation keeps the D3D11 device manager it needs.
+@derive(Copy, Eq, Show)
+pub enum WindowsGraphicsApi { D3d11, D3d12 }
+
+/// Which decoders Media Foundation may pick. A software decoder that can fill D3D11 surfaces must not
+/// be reported as hardware.
+@derive(Copy, Eq, Show)
+pub enum WindowsDecoderMode { Hardware, Software }
+
+/// The identity of a graphics adapter, never zero.
+@derive(Copy, Eq, Show)
+pub struct WindowsAdapterLuid { priv raw: u64 }
+
+pub fn WindowsAdapterLuid.new(raw: u64) -> Option<WindowsAdapterLuid> {
+    if raw == 0 { .None } else { .Some(WindowsAdapterLuid { raw }) }
+}
+
+pub fn WindowsAdapterLuid.get(l: WindowsAdapterLuid) -> u64 { l.raw }
+
+@derive(Eq, Show)
+pub enum BackendError {
+    UnsupportedPlatform
+    InvalidConfig { message: str }
+    InvalidFrame { message: str }
+    NotRunning { state: LifecycleState }
+    Startup { message: str }
+    Reconfigure { message: str }
+    DeviceLost { subsystem: Subsystem, message: str }
+    WorkerDisconnected
+}
+
+/// The text the Rust `Display` prints.
+pub fn BackendError.message(e: BackendError) -> str {
+    match e {
+        .UnsupportedPlatform => "the Windows media backend is unavailable on this platform"
+        .InvalidConfig(message) => "invalid backend configuration: $message"
+        .InvalidFrame(message) => "invalid media frame: $message"
+        .NotRunning(state) => "backend is not running (${state.label()})"
+        .Startup(message) => "backend startup failed: $message"
+        .Reconfigure(message) => "backend reconfiguration failed: $message"
+        .DeviceLost { subsystem, message } => "${subsystem.label()} device was lost: $message"
+        .WorkerDisconnected => "backend worker disconnected"
+    }
+}
+
+@derive(Eq, Show)
+pub enum BackendEvent {
+    StateChanged { state: LifecycleState }
+    FirstFramePresented
+    QueueOverflow { subsystem: Subsystem }
+    VideoFormatChanged { format: VideoFormat }
+    DeviceLost { subsystem: Subsystem, message: str }
+    DeviceRecovered { subsystem: Subsystem }
+    KeyFrameRequired
+    Fatal { error: BackendError }
+}
+
+@derive(Eq, Show)
+pub struct CapabilityProbe {
+    pub available: bool = false
+    pub h264_hardware_decode: bool = false
+    pub h265_hardware_decode: bool = false
+    pub av1_hardware_decode: bool = false
+    pub h265_hdr: bool = false
+    pub av1_hdr: bool = false
+    pub h265_10bit: bool = false
+    pub av1_10bit: bool = false
+    pub h265_444: bool = false
+    pub h265_10bit_444: bool = false
+    pub h265_hdr_444: bool = false
+    pub h264_software_decode: bool = false
+    pub h265_software_decode: bool = false
+    pub av1_software_decode: bool = false
+    pub d3d11_presentation: bool = false
+    pub wasapi_render: bool = false
+    pub reason: Option<str> = .None
+}
+
+pub fn CapabilityProbe.supports_format(
+    p: CapabilityProbe, codec: VideoCodec, pixel_format: VideoPixelFormat, hdr: bool,
+) -> bool {
+    if !p.d3d11_presentation { return false }
+    match (codec, pixel_format, hdr) {
+        (.H264, .Nv12, false) => p.h264_hardware_decode
+        (.H265, .Nv12, false) => p.h265_hardware_decode
+        (.Av1, .Nv12, false) => p.av1_hardware_decode
+        (.H265, .P010, false) => p.h265_10bit
+        (.Av1, .P010, false) => p.av1_10bit
+        (.H265, .Ayuv, false) => p.h265_444
+        (.H265, .Y410, false) => p.h265_10bit_444
+        (.H265, .Y410, true) => p.h265_hdr_444
+        (.H265, .P010, true) => p.h265_hdr
+        (.Av1, .P010, true) => p.av1_hdr
+        _ => false
+    }
+}
+
+pub fn CapabilityProbe.supports_hdr(p: CapabilityProbe, codec: VideoCodec) -> bool {
+    p.d3d11_presentation && match codec {
+        .H264 => false
+        .H265 => p.h265_hardware_decode && p.h265_hdr
+        .Av1 => p.av1_hardware_decode && p.av1_hdr
+    }
+}
+
+pub fn CapabilityProbe.bundled_backend_available(p: CapabilityProbe) -> bool {
+    (p.h264_hardware_decode || p.h265_hardware_decode || p.av1_hardware_decode)
+        && p.d3d11_presentation && p.wasapi_render
+}
+
+pub fn CapabilityProbe.software_backend_available(p: CapabilityProbe) -> bool {
+    (p.h264_software_decode || p.h265_software_decode || p.av1_software_decode)
+        && p.d3d11_presentation && p.wasapi_render
+}

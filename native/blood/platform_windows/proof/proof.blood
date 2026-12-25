@@ -93,6 +93,11 @@ pub fn window_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 {
     provide { DefaultProcedure } { DefaultProcedure.default_procedure(window, message, w, l) }
 }
 
+/// Blood frees a buffer after its last use and does not see raw addresses taken from it. Borrow it
+/// here once Windows is done with the address.
+@inline(never)
+fn keep_alive<T>(v: Vec<T>) {}
+
 fn wide(text: str) -> Vec<u16> {
     let units: Vec<u16> = []
     for c in text.chars() { units.push(c.to_u16()) }
@@ -137,6 +142,7 @@ fn d3d11_steps() -> u32 needs { std.Unsafe, ComCalls, Win32, Methods, Memory } {
     }
     let raw_texture: u64 = 0
     if Methods.create_texture(com_method(device.raw(), 5), device.raw(), desc, .Some(source), mut raw_texture) < 0 { return 6 }
+    keep_alive(pixels)
     let .Some(texture) = Com.adopt<ID3D11Texture2D>(raw_texture) else { return 7 }
     defer { let _ = Com.release(move texture) }
     let read_desc = TextureDesc { usage: 3, bind_flags: 0, cpu_access: 0x20000, ..desc }
@@ -204,7 +210,9 @@ fn window_steps() -> u32 needs { std.Unsafe, Win32, Callbacks, Memory } {
         style: 3, procedure: Callbacks.window_procedure().raw(), class_extra: 0, window_extra: 0,
         instance, icon: 0, cursor: 0, background: 0, menu: 0, name: Memory.wide_address(mut name, 0, 0),
     }
-    if Win32.register_class(class) == 0 { return 1 }
+    let registered = Win32.register_class(class)
+    keep_alive(name)
+    if registered == 0 { return 1 }
     let window = Win32.create_window(0, name, 0, 0x00CF0000, 0, 0, 64, 64, 0, 0, instance, 0)
     if window == 0 { return 2 }
     let answer = Win32.send(window, WM_NCHITTEST, 0, 0)

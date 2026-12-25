@@ -1,0 +1,230 @@
+namespace platform_windows
+
+pub const MAX_DECODE_WIDTH: u32 = 4096
+pub const MAX_DECODE_HEIGHT: u32 = 2304
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec { H264, H265, Av1 }
+
+pub fn VideoCodec.label(c: VideoCodec) -> str {
+    match c { .H264 => "H.264", .H265 => "H.265", .Av1 => "AV1" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VideoPixelFormat { Nv12, P010, Ayuv, Y410 }
+
+pub fn VideoPixelFormat.bit_depth(f: VideoPixelFormat) -> u8 {
+    match f { .Nv12 | .Ayuv => 8, .P010 | .Y410 => 10 }
+}
+
+/// Whether a decoder asked for `f` may hand over `output` without losing bit depth.
+pub fn VideoPixelFormat.supports_decoded_output(f: VideoPixelFormat, output: VideoPixelFormat) -> bool {
+    match f {
+        .Nv12 => true
+        .P010 => output is .P010 | .Y410
+        .Ayuv => output is .Ayuv | .Y410 | .Nv12
+        .Y410 => output is .Y410 | .P010
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VideoChromaFormat { Cs420, Cs444 }
+
+@derive(Copy, Eq, Show)
+pub enum VideoChromaSiting { Left, TopLeft }
+
+@derive(Copy, Eq, Show)
+pub enum VideoTransferFunction { Sdr, Pq, Hlg }
+
+@derive(Copy, Eq, Show)
+pub enum VideoColorPrimaries { Bt709, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub enum VideoColorMatrix { Bt601, Bt709, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub struct VideoFormat {
+    pub codec: VideoCodec
+    pub width: u32
+    pub height: u32
+    pub frame_rate_numerator: u32
+    pub frame_rate_denominator: u32
+    pub average_bitrate: u32
+    /// Preferred decoder output before the decoder reports its actual subtype.
+    pub pixel_format: VideoPixelFormat
+    pub chroma_format: VideoChromaFormat
+    pub chroma_siting: VideoChromaSiting
+    /// Whether decoded samples use the full 0-255 range rather than the studio range.
+    pub full_range: bool
+    pub transfer_function: VideoTransferFunction
+    pub color_primaries: VideoColorPrimaries
+    pub color_matrix: VideoColorMatrix
+}
+
+pub fn VideoFormat.validate(f: VideoFormat) fails { BackendError } {
+    f.validate_color()?
+    if f.width < 48 || f.width > MAX_DECODE_WIDTH || f.height < 48 || f.height > MAX_DECODE_HEIGHT {
+        fail .InvalidConfig {
+            message: "${f.codec.label()} dimensions must be at least 48x48 and no larger than 4096x2304",
+        }
+    }
+    let numerator = f.frame_rate_numerator.to_u64()
+    let denominator = f.frame_rate_denominator.to_u64()
+    if denominator == 0 || numerator < denominator || numerator > denominator * 360 {
+        fail .InvalidConfig { message: "video frame rate must be between 1 and 360 fps" }
+    }
+    if f.average_bitrate == 0 {
+        fail .InvalidConfig { message: "average video bitrate must be non-zero" }
+    }
+}
+
+pub fn VideoFormat.validate_color(f: VideoFormat) fails { BackendError } {
+    let bt2020_primaries = f.color_primaries == .Bt2020
+    let bt2020_matrix = f.color_matrix == .Bt2020
+    if f.transfer_function != .Sdr
+        && (f.pixel_format.bit_depth() != 10 || !bt2020_primaries || !bt2020_matrix) {
+        fail .InvalidConfig {
+            message: "HDR requires 10-bit decoder output with BT.2020 primaries and matrix",
+        }
+    }
+    if bt2020_primaries != bt2020_matrix {
+        fail .InvalidConfig { message: "decoder color primaries and YCbCr matrix are incompatible" }
+    }
+}
+
+/// The length of one frame. Call it only on a format that passed `validate`.
+pub fn VideoFormat.frame_duration_100ns(f: VideoFormat) -> i64 {
+    (10_000_000u64 * f.frame_rate_denominator.to_u64() / f.frame_rate_numerator.to_u64()).to_i64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioFormat { pub sample_rate: u32, pub channels: u16 }
+
+pub fn AudioFormat.validate(f: AudioFormat) fails { BackendError } {
+    if f.sample_rate < 8_000 || f.sample_rate > 192_000 {
+        fail .InvalidConfig { message: "PCM sample rate must be between 8 kHz and 192 kHz" }
+    }
+    if f.channels < 1 || f.channels > 8 {
+        fail .InvalidConfig { message: "PCM channel count must be between 1 and 8" }
+    }
+}
+
+/// A window handle that is never zero.
+@derive(Copy, Eq, Show)
+pub struct WindowHandle { priv raw: i64 }
+
+pub fn WindowHandle.new(raw: i64) -> Option<WindowHandle> {
+    if raw == 0 { .None } else { .Some(WindowHandle { raw }) }
+}
+
+pub fn WindowHandle.get(h: WindowHandle) -> i64 { h.raw }
+
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
+
+pub fn Bounds.validate(b: Bounds) fails { BackendError } {
+    if b.width == 0 || b.height == 0 {
+        fail .InvalidConfig { message: "surface bounds must be non-empty" }
+    }
+    if b.width > 0x7FFF_FFFF || b.height > 0x7FFF_FFFF {
+        fail .InvalidConfig { message: "surface bounds exceed Win32 coordinate limits" }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExistingWindow { pub hwnd: WindowHandle }
+
+@derive(Copy, Eq, Show)
+pub struct OwnedWindow { pub parent: Option<WindowHandle>, pub bounds: Bounds, pub visible: bool }
+
+pub fn OwnedWindow.has_same_parent(w: OwnedWindow, other: OwnedWindow) -> bool { w.parent == other.parent }
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceTarget {
+    /// A renderer window whose ownership, activation and input policy belong to the caller.
+    Existing { window: ExistingWindow }
+    /// An input-transparent, non-activating window this backend owns.
+    Owned { window: OwnedWindow }
+}
+
+pub fn SurfaceTarget.validate(s: SurfaceTarget) fails { BackendError } {
+    if s is .Owned(window) { window.bounds.validate()? }
+}
+
+@derive(Eq)
+pub struct EncodedVideoFrame {
+    pub codec: VideoCodec
+    pub data: Vec<u8>
+    pub timestamp_100ns: i64
+    pub duration_100ns: i64
+    pub key_frame: bool
+    /// Discard every decoder reference and decoded surface before accepting this recovery keyframe.
+    /// A clean-point flag alone does not make a decoder forget damaged H.264 references.
+    pub reset_decoder: bool
+}
+
+fn has_start_code(data: Vec<u8>) -> bool {
+    let n = data.len()
+    if n < 3 || data[0] != 0 || data[1] != 0 { return false }
+    data[2] == 1 || (n >= 4 && data[2] == 0 && data[3] == 1)
+}
+
+pub fn EncodedVideoFrame.validate(f: EncodedVideoFrame) fails { BackendError } {
+    if f.data.len() == 0 {
+        fail .InvalidFrame { message: "${f.codec.label()} access unit is empty" }
+    }
+    if f.codec != .Av1 && !has_start_code(f.data) {
+        fail .InvalidFrame { message: "${f.codec.label()} input must use Annex B start codes" }
+    }
+    if f.timestamp_100ns < 0 || f.duration_100ns <= 0 {
+        fail .InvalidFrame { message: "video timestamps must be non-negative with positive duration" }
+    }
+    if f.reset_decoder && !f.key_frame {
+        fail .InvalidFrame { message: "a decoder reset must be attached to a recovery keyframe" }
+    }
+}
+
+@derive(Eq)
+pub struct PcmFrame { pub samples: Vec<f32>, pub format: AudioFormat }
+
+pub fn PcmFrame.validate(f: PcmFrame) fails { BackendError } {
+    f.format.validate() catch {
+        e => fail .InvalidFrame { message: "PCM packet format is invalid: ${e.message()}" }
+    }
+    if f.samples.len() == 0 {
+        fail .InvalidFrame { message: "PCM frame must contain samples and at least one channel" }
+    }
+    if f.samples.len() % f.format.channels.to_u64() != 0 {
+        fail .InvalidFrame { message: "interleaved PCM sample count is not divisible by channel count" }
+    }
+    for sample in f.samples {
+        if !sample.is_finite() { fail .InvalidFrame { message: "PCM samples must be finite f32 values" } }
+    }
+    if f.frame_count() > f.format.sample_rate.to_u64() * 120 / 1_000 {
+        fail .InvalidFrame { message: "PCM packet exceeds the 120 ms Opus frame limit" }
+    }
+}
+
+/// Samples per channel. Call it only on a frame that passed `validate`.
+pub fn PcmFrame.frame_count(f: PcmFrame) -> u64 { f.samples.len() / f.format.channels.to_u64() }
+
+@derive(Copy, Eq, Show)
+pub struct BackendConfig {
+    pub video: VideoFormat
+    pub audio: AudioFormat
+    pub surface: SurfaceTarget
+    pub video_queue_capacity: u64
+    pub audio_queue_capacity: u64
+}
+
+pub fn BackendConfig.validate(c: BackendConfig) fails { BackendError } {
+    c.video.validate()?
+    c.audio.validate()?
+    c.surface.validate()?
+    if c.video_queue_capacity < 1 || c.video_queue_capacity > 32 {
+        fail .InvalidConfig { message: "video queue capacity must be between 1 and 32 frames" }
+    }
+    if c.audio_queue_capacity < 1 || c.audio_queue_capacity > 256 {
+        fail .InvalidConfig { message: "audio queue capacity must be between 1 and 256 packets" }
+    }
+}

@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: blood-windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -73,7 +73,18 @@ jobs:
           .github/scripts/windows-media-foundation-background.ps1 Wait
           .github/scripts/ensure-windows-media-foundation.ps1
 
+      - name: Check and test the package
+        working-directory: native/blood
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          blood check platform_windows
+          blood lint platform_windows
+          blood test platform_windows
+
       - name: Build the proof DLL
+        if: ${{ !cancelled() }}
         working-directory: native/blood/platform_windows/proof
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -84,6 +95,7 @@ jobs:
           blood build . --cdylib --target x86_64-pc-windows-msvc --emit-header out/windows_proof.h -o out/windows_proof.dll
 
       - name: Run the proof from C
+        if: ${{ !cancelled() }}
         working-directory: native/blood/platform_windows/proof
         run: |
           $PSNativeCommandUseErrorActionPreference = $true

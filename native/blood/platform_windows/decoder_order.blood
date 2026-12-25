@@ -1,0 +1,19 @@
+namespace platform_windows
+
+/// Where a hardware decoder search looks for Media Foundation activations.
+@derive(Copy, Eq, Show)
+pub enum DecoderCandidateSource {
+    /// Hardware decoders registered for the adapter Qt uses.
+    AdapterHardware
+    /// Hardware decoders without an adapter tag. Intel integrated GPUs often appear only here, and
+    /// skipping them would select Microsoft's software H.264 decoder.
+    UnscopedHardware
+    /// Every registered decoder. NVIDIA and AMD expose DXVA through Microsoft's decoder.
+    Registered
+}
+
+/// Decoders tagged with the adapter win. Otherwise untagged hardware comes before the registered
+/// list, because software decoding on an Intel integrated GPU cannot sustain the stream.
+pub fn decoder_candidate_sources(adapter_hardware_count: u64) -> [DecoderCandidateSource; 2] {
+    if adapter_hardware_count == 0 { [.UnscopedHardware, .Registered] } else { [.AdapterHardware, .Registered] }
+}
