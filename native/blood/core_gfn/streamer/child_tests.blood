@@ -1,0 +1,297 @@
+/// The child streamer: handshake, commands, failures, and that no process is left behind.
+/// Every child here is a small shell script.
+namespace core_gfn.streamer
+
+priv const READY: str = r#"printf '{"id":"hello","type":"ready","processId":%s,"capabilities":{"protocolVersion":8,"supportsOwnedNvstNegotiation":true,"videoBackends":[{"backend":"software","available":true,"codecs":[{"codec":"h264","available":true},{"codec":"av1","available":false,"reason":"not built"}]}]}}\n' $$
+"#
+
+/// Logs each command next to the script, answers the ones that need it, and leaves on shutdown.
+priv const OBEY: str = r#"while read -r line; do
+printf '%s\n' "$line" >> "$0.log"
+case "$line" in
+*'"type":"start"'*) printf '%s\n' '{"id":"start","type":"ok","transport":"nvst"}';;
+*'"type":"recording-start"'*) printf '%s\n' '{"id":"recording-control-0","type":"recording-started","path":"/clip.mkv"}';;
+*'"type":"shutdown"'*) exit 0;;
+esac
+done
+"#
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// Runs `body` with the path of an executable script, and removes it afterwards.
+priv fn with_script(text: str, body: |str| -> () from { body } fails E) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    std.r#test.with_temp_dir("opennow-streamer", { dir =>
+        let path = std.path.join(dir, "streamer")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+        let written = "#!/bin/sh\n$text"
+        let outcome = try std.sys.Fs.write_all(file, std.bytes.of_str(written).view_of())
+        std.sys.Fs.close(move file)?
+        if outcome is .Err(error) { fail error }
+        body(path)?
+    })?
+}
+
+priv fn settings_for(path: str) -> core_app.json.Value {
+    let settings = json(r#"{"transportMode":"nvst","codec":"H264","resolution":"1920x1080"}"#)
+    settings.set("nativeStreamerExecutablePath", core_app.json.string(path))
+    settings
+}
+
+priv fn ready_params() -> core_app.json.Value {
+    json(r#"{"session":{"status":2,"sessionId":"fixture","rtspsEndpoints":["rtsps://seat.nvidiagrid.net:322/session"]}}"#)
+}
+
+/// The report once its `key` reads `want`, or after two seconds.
+priv fn wait_until(service: StreamerService, key: str, want: str) -> core_app.json.Value needs { std.sys.Clock } {
+    for _ in 0..200 {
+        let report = service.status().index("streamer").to_value()
+        if report.index(key).is_str(want) { return report }
+        std.time.sleep(std.time.millis(10))
+    }
+    service.status().index("streamer").to_value()
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// The value, or null for an error.
+priv fn or_null(outcome: Result<core_app.json.Value, StreamerError>) -> core_app.json.Value {
+    match outcome { .Ok(value) => value.clone(), .Err(_) => core_app.json.null() }
+}
+
+priv fn seconds_since(started: u64) -> u64 { (std.perf.now_ns() - started) / 1_000_000_000 }
+
+priv fn start_script(text: str, label: str) -> StreamerChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, text)
+    spawn_child(command, label)?
+}
+
+test "recording_bridge_preserves_completion_and_unique_start_identity" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let child = start_script(r#"
+ask() { read -r line; id=${line#*'"id":"'}; id=${id%%'"'*}; }
+ask; printf '{"id":"%s","type":"recording-started","path":"/capture.mkv"}\n' "$id"
+ask; second=$id; printf '{"id":"%s","type":"recording-started","path":"/capture.mkv"}\n' "$id"
+ask; printf '{"id":"%s","type":"recording-stopped","requestId":"%s","path":"/capture.mkv","videoPackets":5,"audioPackets":3,"completion":{"kind":"cut","reason":"queue-overflow"}}\n' "$id" "$second"
+ask; printf '{"id":"%s","type":"error","message":"trailer failed"}\n' "$id"
+"#, "recording fixture")?
+        let state = Shared.new(Mutex.new(Snapshot {}))
+        let first = try execute_recording(mut child, state, true, .Some("/first.mkv"))
+        let second = try execute_recording(mut child, state, true, .Some("/second.mkv"))
+        let stopped = try execute_recording(mut child, state, false, .None)
+        let failed = try execute_recording(mut child, state, false, .None)
+        finish(move child)
+        Shared.release_mutex(move state)
+        assert first is .Ok(_)
+        assert second is .Ok(_)
+        let one = or_null(first)
+        let two = or_null(second)
+        assert one.index("requestId").is_string()
+        assert one.index("requestId").to_value() != two.index("requestId").to_value()
+        let end = or_null(stopped)
+        assert end.index("requestId").to_value() == two.index("requestId").to_value()
+        assert end.index("completion").to_value() == json(r#"{"kind":"cut","reason":"queue-overflow"}"#)
+        assert end.index("videoPackets").as_u64() == .Some(5)
+        assert end.index("audioPackets").as_u64() == .Some(3)
+        assert failed == .Err(StreamerError.new("recording_failed", "trailer failed"))
+    }
+}
+
+test "external_stream_window_is_the_native_input_owner" {
+    provide { std.sys.SystemEnv } {
+        let command = streamer_command("opennow-streamer", json(r#"{"nativeVideoBackend":"auto","decoderPreference":"auto","nativeCursorOverlay":true,"mouseSensitivity":1.0,"mouseAcceleration":1.0}"#))
+        let entries = command.env ?? []
+        assert entries.contains("OPENNOW_NATIVE_EXTERNAL_RENDERER=1")
+        assert entries.contains("OPENNOW_NATIVE_INPUT_OWNER=native")
+    }
+}
+
+test "crashed_child_is_reported_as_a_typed_streamer_failure" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let child = start_script("exit 23", "crash fixture")?
+        let _ = try child.process.wait_within(5_000_000_000)
+        let outcome = try ensure_child_running(mut child)
+        kill(move child)
+        assert outcome is .Err(_)
+        let .Err(failure) = outcome else { return }
+        assert failure.code == "streamer_exited"
+        assert failure.message == "Native streamer exited unexpectedly (exit status: 23)"
+    }
+}
+
+test "closed_child_protocol_is_not_misreported_as_a_timeout" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let child = start_script("exec 1>&-; read -r _", "closed fixture")?
+        let state = Shared.new(Mutex.new(Snapshot {}))
+        let outcome = try wait_for_child(mut child, "hello", 1_000_000_000, state)
+        kill(move child)
+        Shared.release_mutex(move state)
+        assert outcome is .Err(_)
+        let .Err(failure) = outcome else { return }
+        assert failure.code == "streamer_exited"
+    }
+}
+
+test "streamer_service_contains_a_crashing_child_and_publishes_error_state" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        with_script("read -r _line\n${READY}exit 23\n", { path =>
+            let service = StreamerService.new()
+            let started = try service.start(ready_params(), settings_for(path))
+            let report = wait_until(service, "status", "error")
+            service.release()
+            assert started is .Ok(_)
+            assert report.index("status").is_str("error")
+            assert report.index("errorCode").is_str("streamer_exited")
+            assert report.index("processId").is_null()
+        })?
+    }
+}
+
+test "detect_performs_a_protocol_handshake_and_reports_real_codecs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let script = "read -r _hello\n${READY}read -r _shutdown\nprintf '%s\\n' '{\"id\":\"shutdown\",\"type\":\"ok\"}'\n"
+        with_script(script, { path =>
+            let settings = core_app.json.Object.new().with("nativeStreamerExecutablePath", core_app.json.string(path)).into_value()
+            let detected = StreamerService.detect(settings)?
+            assert detected.index("protocolVersion").as_u64() == .Some(8)
+            assert detected.index("availableCodecs").to_value() == json(r#"["h264"]"#)
+            let capabilities = detected.index("capabilities")
+            assert capabilities.index("videoBackends").index_at(0).index("backend").is_str("software")
+        })?
+    }
+}
+
+test "a session outlives the call that started it, obeys commands, and leaves no process" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        with_script("read -r _hello\n$READY$OBEY", { path =>
+            let service = StreamerService.new()
+            let started = try service.start(ready_params(), settings_for(path))
+            let report = wait_until(service, "status", "streaming")
+            let again = try service.start(ready_params(), settings_for(path))
+            let paused = try service.set_input_paused(true)
+            let control = try service.control("toggle-fullscreen")
+            let surface = try service.update_surface(json("{}"))
+            let recording = try service.recording(json(r#"{"outputPath":"/clip.mkv"}"#), true)
+            let evidence = service.acceptance_snapshot()
+            let stopped = service.stop("done")
+            let idle = try service.set_input_paused(false)
+            let refused = try service.control("toggle-fullscreen")
+            service.release()
+            assert started is .Ok(_)
+            assert report.index("status").is_str("streaming")
+            let pid = report.index("processId").as_u64() ?? 0
+            assert pid > 0
+            assert !alive(pid)
+            assert again == .Err(StreamerError.new("streamer_busy", "A native streamer session is already running"))
+            assert paused == .Ok(json(r#"{"paused":true,"streamerRunning":true}"#))
+            assert control == .Ok(json(r#"{"action":"toggle-fullscreen","streamerRunning":true}"#))
+            assert surface == .Ok(json(r#"{"applied":true,"streamerRunning":true}"#))
+            assert recording == .Ok(json(r#"{"audioPackets":null,"completion":null,"enabled":true,"path":"/clip.mkv","requestId":"recording-control-0","streamerRunning":true,"videoPackets":null}"#))
+            assert evidence.index("inputPauseCount").as_u64() == .Some(1)
+            assert evidence.index("surfaceUpdateCount").as_u64() == .Some(1)
+            assert evidence.index("recordingStartCount").as_u64() == .Some(1)
+            assert stopped.index("streamer").index("status").is_str("stopped")
+            assert stopped.index("streamer").index("message").is_str("done")
+            assert idle == .Ok(json(r#"{"paused":false,"streamerRunning":false}"#))
+            assert refused == .Err(not_running())
+            let log = std.sys.Fs.read_text("$path.log")?
+            let lines = std.text.split(log, "\n")
+            assert lines.len() == 9
+            assert lines[1] == r#"{"id":"surface","surface":{"deviceScaleFactor":1.0,"rect":{"height":1080,"width":1920,"x":0,"y":0},"screenRect":{"height":1080,"width":1920,"x":0,"y":0},"visible":true},"type":"surface"}"#
+            assert lines[2] == r#"{"id":"input-paused","paused":true,"type":"input-paused"}"#
+            assert lines[3] == r#"{"id":"runtime-control","type":"fullscreen-toggle"}"#
+            assert lines[5] == r#"{"id":"recording-control-0","outputPath":"/clip.mkv","type":"recording-start"}"#
+            assert lines[6] == r#"{"id":"stop","reason":"done","type":"stop"}"#
+            assert lines[7] == r#"{"id":"shutdown","reason":"OpenNOW session ended","type":"shutdown"}"#
+        })?
+    }
+}
+
+test "release kills a child that ignores shutdown" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        with_script("trap '' TERM\nread -r _hello\n${READY}read -r _start\nprintf '%s\\n' '{\"id\":\"start\",\"type\":\"ok\"}'\nwhile :; do read -r _ || exec sleep 60; done\n", { path =>
+            let service = StreamerService.new()
+            let _ = try service.start(ready_params(), settings_for(path))
+            let report = wait_until(service, "status", "streaming")
+            let begun = std.perf.now_ns()
+            service.release()
+            let pid = report.index("processId").as_u64() ?? 0
+            assert pid > 0
+            assert !alive(pid)
+            assert seconds_since(begun) < 5
+        })?
+    }
+}
+
+test "a grandchild holding the pipes open does not hold up shutdown" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let child = start_script("sleep 30 & printf '{\"id\":\"pid\",\"pid\":%s}\\n' $!; read -r _", "grandchild fixture")?
+        let state = Shared.new(Mutex.new(Snapshot {}))
+        let answer = try wait_for_child(mut child, "pid", 5_000_000_000, state)
+        Shared.release_mutex(move state)
+        let begun = std.perf.now_ns()
+        kill(move child)
+        let took = seconds_since(begun)
+        let grandchild = or_null(answer).index("pid").as_u64() ?? 0
+        assert grandchild > 0
+        let _ = try std.sys.Process.kill(grandchild, 9)
+        assert took < 5
+    }
+}
+
+test "a message over 1 MiB ends the protocol and one at the limit does not" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let cases: [(u64, bool); 2] = [(0, true), (1, false)]
+        for (extra, accepted) in cases {
+            // `{"id":"big","pad":"` and `"}` take 21 bytes.
+            let pad: u64 = 1024 * 1024 - 21 + extra
+            let child = start_script("printf '{\"id\":\"big\",\"pad\":\"'; head -c $pad /dev/zero | tr '\\0' x; printf '\"}\\n'; read -r _", "large fixture")?
+            let state = Shared.new(Mutex.new(Snapshot {}))
+            let outcome = try wait_for_child(mut child, "big", 10_000_000_000, state)
+            let held = child.stdout.len()
+            kill(move child)
+            Shared.release_mutex(move state)
+            assert outcome is .Ok(_) == accepted
+            assert held == 0
+            if outcome is .Err(error) { assert error.code == "streamer_exited" }
+        }
+    }
+}
+
+test "a child that stops reading is given up on" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let child = start_script("exec sleep 60", "deaf fixture")?
+        let big = core_app.json.string(std.text.repeat("x", 1_000_000))
+        let begun = std.perf.now_ns()
+        let outcome = try write_child(mut child, big)
+        kill(move child)
+        assert outcome == .Err(StreamerError.new("streamer_io_failed", "Native streamer stopped reading its commands"))
+        assert seconds_since(begun) < 15
+    }
+}
+
+test "exits and settings read as Rust prints them" {
+    assert exit_text(.Code { code: 23 }) == "exit status: 23"
+    assert exit_text(.Signal { number: 9 }) == "signal: 9 (SIGKILL)"
+    assert exit_text(.Signal { number: 40 }) == "signal: 40"
+    assert plain_number(1.0) == "1"
+    assert plain_number(150.0) == "150"
+    assert plain_number(0.1) == "0.1"
+    assert plain_number(1.35) == "1.35"
+}
+
+test "recordings need an absolute mkv path" {
+    assert is_recording_path("/clips/one.mkv")
+    assert !is_recording_path("clips/one.mkv")
+    assert !is_recording_path("/clips/one.mp4")
+    assert !is_recording_path("/clips/one.MKV")
+    assert !is_recording_path("/clips/.mkv")
+}

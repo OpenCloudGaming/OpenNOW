@@ -1,0 +1,8 @@
+/// Why a backend the person picked cannot be used.
+namespace core_gfn.streamer
+
+/// Says so in the message until `core_services.diagnostics.native_runtime_evidence` exists to
+/// redact the reason the backend gave.
+priv fn probe_failure(_capabilities: core_app.json.Value, _requested: str) -> Option<str> {
+    .Some("The reason it gave is not ported to Blood yet.")
+}

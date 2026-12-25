@@ -1,0 +1,207 @@
+/// The session, settings and surface a streamer starts from.
+namespace core_gfn.streamer
+
+/// Rust's `==` on two members: an absent one equals null.
+priv fn same(a: core_app.json.Ref, b: core_app.json.Ref) -> bool { a.to_value() == b.to_value() }
+
+/// The session of a request whose seat is ready for media, or why there is none. `method` names
+/// the caller in the message.
+priv fn ready_session(params: core_app.json.Value, method: str) -> core_app.json.Value fails { StreamerError } {
+    let session = params.index("session")
+    if !session.is_object() { fail invalid("$method requires a ready session") }
+    let status = session.index("status").as_i64() ?? 0
+    if status != 2 && status != 3 { fail invalid("CloudMatch session is not ready for NVST media attachment") }
+    session.to_value()
+}
+
+/// The context the in-process streamer attaches with, checked against what this device decodes now.
+pub fn StreamerService.prepare_embedded(
+    params: core_app.json.Value,
+    settings: core_app.json.Value,
+) -> core_app.json.Value fails { StreamerError } {
+    let session = ready_session(params, "streamer.prepare")?
+    check_accepted_profile(session)?
+    let context = streamer_context(move session, settings)
+    let capabilities = params.index("runtimeCapabilities")
+    if !capabilities.is_null() { attach_capabilities(mut context, settings, capabilities.to_value())? }
+    if context.index("settings").index("enableHdr").is_true() {
+        // The codec is client-selected (CloudMatch no longer carries it, matching the official
+        // client), so HDR is validated against the normalized settings codec, not the raw profile.
+        let codec = context.index("settings").index("codec").str_or("")
+        let color = context.index("session").index("negotiatedStreamProfile").index("colorQuality").str_or("")
+        let hevc = (codec == "H265" || codec == "HEVC") && (color == "10bit_420" || color == "10bit_444")
+        if !hevc && !(codec == "AV1" && color == "10bit_420") {
+            fail invalid("The accepted HDR session requires 10-bit HEVC 4:2:0/4:4:4 or AV1 4:2:0")
+        }
+        if capabilities.is_null() {
+            fail invalid("Resuming HDR requires current embedded window output capabilities")
+        }
+    }
+    context.set("surface", core_app.json.null())
+    core_app.json.Object.new()
+        .with("protocolVersion", core_app.json.u64(PROTOCOL_VERSION))
+        .with("context", move context)
+        .into_value()
+}
+
+/// Refuses a session whose accepted transport or colour profile cannot be attached.
+priv fn check_accepted_profile(session: core_app.json.Value) -> () fails { StreamerError } {
+    let profile = session.index("negotiatedStreamProfile")
+    if session.index("transportMode").is_str("webrtc") {
+        if session.index("reportedNativeTransport").is_true() {
+            fail invalid("CloudMatch returned a native allocation for this WebRTC session")
+        }
+        if !core_gfn.cloudmatch.has_webrtc_endpoint(session) {
+            fail invalid("The WebRTC session has no valid signaling endpoint")
+        }
+        if !webrtc_profile_supported(profile) {
+            fail invalid("WebRTC compatibility requires H.264 8-bit or H.265 8/10-bit SDR 4:2:0")
+        }
+    }
+    if profile.index("enableHdrSource").is_str("server") && !profile.index("enableHdr").is_bool() {
+        fail invalid("CloudMatch returned an unsupported HDR mode")
+    }
+    let sourced = is_sourced(profile.index("bitDepthSource")) || is_sourced(profile.index("chromaFormatSource"))
+    if sourced && !profile.index("colorQuality").is_string() {
+        fail invalid("CloudMatch returned an incomplete or unsupported color profile")
+    }
+}
+
+priv fn is_sourced(source: core_app.json.Ref) -> bool {
+    source.is_str("request") || source.is_str("finalized") || source.is_str("server")
+}
+
+priv fn webrtc_profile_supported(profile: core_app.json.Ref) -> bool {
+    let codec = profile.index("codec")
+    let hevc = codec.is_str("H265")
+    if codec.is_string() {
+        if !hevc && !codec.is_str("H264") { return false }
+    } else if profile.index("codecSource").is_str("server") {
+        return false
+    }
+    if profile.index("enableHdr").is_true() { return false }
+    let color = profile.index("colorQuality")
+    !color.is_string() || color.is_str("8bit_420") || (hevc && color.is_str("10bit_420"))
+}
+
+/// Resolves the context's codec against the current capabilities, and refuses a session whose
+/// accepted mode or profile they can no longer decode.
+priv fn attach_capabilities(
+    mut context: core_app.json.Value,
+    settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+) -> () fails { StreamerError } {
+    let accepted = context.index("settings").to_value()
+    let profile = context.index("session").index("negotiatedStreamProfile").to_value()
+    let negotiated = accepted.clone()
+    if !accepted.index("transportMode").is_str("webrtc") && !profile.index("codec").is_string() {
+        negotiated.set("codec", core_app.json.string(settings.index("codec").str_or("auto")))
+    }
+    let resolved = StreamerService.embedded_session_settings(negotiated, capabilities)?
+    let codec = resolved.index("codec").str_or("h264")
+    if !same(resolved.index("resolution"), accepted.index("resolution")) || !same(resolved.index("fps"), accepted.index("fps")) {
+        fail StreamerError.new(
+            "streamer_mode_unavailable",
+            "This device cannot decode the accepted resolution and frame rate. Start a new session.",
+        )
+    }
+    if !profile_kept(profile, accepted, resolved, codec) {
+        let parts: Vec<str> = []
+        if profile.index("codec").as_str() is .Some(name) { parts.push(name.to_owned()) }
+        if profile.index("colorQuality").as_str() is .Some(color) { parts.push(color.to_owned()) }
+        if accepted.index("enableHdr").is_true() { parts.push("HDR") }
+        let named = std.text.join(parts, " ")
+        fail StreamerError.new(
+            "streamer_color_unavailable",
+            "This device cannot decode the accepted $named stream profile. Start a new session.",
+        )
+    }
+    let _ = context.update("settings", { mut target =>
+        target.set("codec", core_app.json.string(std.text.ascii_upper_str(codec)))
+        target.set("colorQuality", resolved.index("colorQuality").to_value())
+        target.set("nativeHdrSupported", resolved.index("nativeHdrSupported").to_value())
+    })
+}
+
+/// Whether the resolved settings deliver the accepted colour, range and codec unchanged.
+priv fn profile_kept(
+    profile: core_app.json.Value,
+    accepted: core_app.json.Value,
+    resolved: core_app.json.Value,
+    codec: str,
+) -> bool {
+    let color = profile.index("colorQuality")
+    if color.is_string() && !same(resolved.index("colorQuality"), color) { return false }
+    if !same(resolved.index("enableHdr"), accepted.index("enableHdr")) { return false }
+    let .Some(name) = profile.index("codec").as_str() else { return true }
+    (normalize_codec_name(name) ?? "") == codec
+}
+
+/// The session with the settings the streamer runs under: what the session negotiated wins over
+/// what the person asked for.
+priv fn streamer_context(move session: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value {
+    let webrtc = session.index("transportMode").is_str("webrtc")
+    let profile = session.index("negotiatedStreamProfile").to_value()
+    let requested = if webrtc { "H264" } else { settings.index("codec").str_or("auto") }
+    if std.text.eq_ignore_ascii_case(requested, "auto") { requested = "H264" }
+    let codec = std.text.ascii_upper_str(profile.index("codec").str_or(requested)).clone()
+    let normalized = settings.clone()
+    normalized.set("codec", core_app.json.string(codec))
+    normalized.set("enableHdr", core_app.json.bool(profile.index("enableHdr").is_true()))
+    normalized.set("nativeHdrSupported", core_app.json.bool(false))
+    if profile.index("colorQuality").is_string() {
+        normalized.set("colorQuality", profile.index("colorQuality").to_value())
+    }
+    normalized.set("transportMode", core_app.json.string(if webrtc { "webrtc" } else { "nvst" }))
+    if webrtc {
+        normalized.set("colorQuality", core_app.json.string(profile.index("colorQuality").str_or("8bit_420")))
+        normalized.set("enableHdr", core_app.json.bool(false))
+        normalized.set("microphoneMode", core_app.json.string("disabled"))
+        normalized.set("enableCloudGsync", core_app.json.bool(false))
+        normalized.set("nativeCloudGsyncMode", core_app.json.string("disabled"))
+        normalized.set("resolution", core_app.json.string("1920x1080"))
+        normalized.set("fps", core_app.json.u64(60))
+    }
+    let modes: [str; 2] = ["resolution", "fps"]
+    for key in modes {
+        if !profile.index(key).is_null() { normalized.set(key, profile.index(key).to_value()) }
+    }
+    if profile.is_null() {
+        session.set(
+            "negotiatedStreamProfile",
+            core_app.json.Object.new().with("codec", core_app.json.string(codec)).into_value(),
+        )
+    }
+    core_app.json.Object.new()
+        .with("session", move session)
+        .with("settings", move normalized)
+        .with("shortcuts", shortcuts(settings))
+        .into_value()
+}
+
+const SHORTCUTS: [(str, str); 9] = [
+    ("toggleStats", "shortcutToggleStats"),
+    ("togglePointerLock", "shortcutTogglePointerLock"),
+    ("toggleFullscreen", "shortcutToggleFullscreen"),
+    ("stopStream", "shortcutStopStream"),
+    ("toggleAntiAfk", "shortcutToggleAntiAfk"),
+    ("toggleMicrophone", "shortcutToggleMicrophone"),
+    ("screenshot", "shortcutScreenshot"),
+    ("toggleRecording", "shortcutToggleRecording"),
+    ("saveClip", "shortcutSaveClip"),
+]
+
+priv fn shortcuts(settings: core_app.json.Value) -> core_app.json.Value {
+    let out = core_app.json.Object.new()
+    for i in 0..SHORTCUTS.len() {
+        let _ = out.insert(SHORTCUTS[i].0, settings.index(SHORTCUTS[i].1).to_value())
+    }
+    out.into_value()
+}
+
+/// The size a surface falls back to: the context's resolution, or 1280x720.
+priv fn context_resolution(context: core_app.json.Value) -> (u64, u64) {
+    let named = context.index("settings").index("resolution").str_or("")
+    let .Some(size) = parse_resolution(named) else { return (1280, 720) }
+    if size.0 == 0 || size.1 == 0 { (1280, 720) } else { size }
+}

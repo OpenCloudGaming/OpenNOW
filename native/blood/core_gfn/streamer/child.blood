@@ -1,0 +1,277 @@
+/// The child streamer process: how it is started, and the JSON lines spoken over its pipes.
+///
+/// One thread owns a child and does all of its I/O, always with a time limit, so nothing can be
+/// stuck reading a pipe when the child has to be stopped.
+namespace core_gfn.streamer
+
+const PROTOCOL_LINE_LIMIT: u64 = 1024 * 1024
+const CHILD_START_TIMEOUT: u64 = 90_000_000_000
+const CAPABILITY_PROBE_TIMEOUT: u64 = 10_000_000_000
+/// How long a child may leave a full command pipe unread. Rust waits forever.
+const WRITE_STALL_TIMEOUT: u64 = 10_000_000_000
+const EXIT_GRACE: u64 = 2_000_000_000
+const POLL_INTERVAL: u64 = 20_000_000
+
+/// A running child. Linear: `finish` or `kill` it once.
+priv struct StreamerChild {
+    process: std.sys.IoChild
+    /// What its standard error lines are prefixed with in ours.
+    label: str
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    messages: std.VecDeque<core_app.json.Value>
+    /// The pipe reached its end.
+    stdout_ended: bool
+    /// No more messages are taken: the pipe ended, or the child broke the protocol.
+    closed: bool
+}
+
+/// `value` as Rust's `f64` prints between 0.1 and 150: `1`, not `1.0`.
+priv fn plain_number(value: f64) -> str {
+    let text = core_app.json.f64(value).to_text()
+    std.text.strip_suffix(text, ".0") ?? text
+}
+
+priv fn setting_between(settings: core_app.json.Value, key: str, low: f64, high: f64) -> str {
+    let value = settings.index(key).as_f64() ?? 1.0
+    plain_number(if value < low { low } else if value > high { high } else { value })
+}
+
+/// The variables the child is started with on top of ours.
+priv fn streamer_environment(settings: core_app.json.Value) -> Vec<(str, str)> {
+    let backend = lowercase_setting(settings, "nativeVideoBackend")
+    if backend == "auto" || backend == "" {
+        let preference = lowercase_setting(settings, "decoderPreference")
+        backend = if preference == "hardware" || preference == "software" { preference } else { "auto" }
+    }
+    let cursor = settings.index("nativeCursorOverlay").as_bool() ?? true
+    // The separate SDL stream window owns keyboard and mouse. Without INPUT_OWNER next to
+    // EXTERNAL_RENDERER the streamer turns capture off, to avoid doubling an embedded UI's events.
+    [
+        ("OPENNOW_NATIVE_EXTERNAL_RENDERER", "1"),
+        ("OPENNOW_NATIVE_INPUT_OWNER", "native"),
+        ("OPENNOW_NATIVE_VIDEO_BACKEND", backend),
+        ("OPENNOW_NATIVE_CURSOR_OVERLAY", if cursor { "1" } else { "0" }),
+        ("OPENNOW_MOUSE_SENSITIVITY", setting_between(settings, "mouseSensitivity", 0.1, 3.0)),
+        ("OPENNOW_MOUSE_ACCELERATION", setting_between(settings, "mouseAcceleration", 1.0, 150.0)),
+    ]
+}
+
+priv fn streamer_command(executable: str, settings: core_app.json.Value) -> std.sys.Command needs { std.sys.Env } {
+    let ours = streamer_environment(settings)
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        let replaced = false
+        for (name, _) in ours { if name == key { replaced = true } }
+        if !replaced { entries.push("$key=$value") }
+    }
+    for (key, value) in ours { entries.push("$key=$value") }
+    let command = std.sys.command(executable)
+    command.env = .Some(entries)
+    command
+}
+
+priv fn spawn_child(command: std.sys.Command, label: str) -> StreamerChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: true
+    }
+    StreamerChild {
+        process: std.sys.spawn_io(command, options)?
+        label: label.clone()
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+        messages: std.VecDeque.new()
+        stdout_ended: false
+        closed: false
+    }
+}
+
+/// Reads what the child wrote, waiting up to `timeout` for its output, and forwards its errors.
+priv fn pump(mut c: StreamerChild, timeout: u64) needs { std.sys.Stdio } {
+    if c.stdout_ended {
+        let _ = try c.process.wait_within(timeout)
+    } else {
+        let ended = try {
+            c.process.read_stdout_within(mut c.stdout, timeout)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => kind != .TimedOut,
+        }
+        if ended { c.stdout_ended = true }
+        take_messages(mut c)
+    }
+    let _ = forward_errors(mut c)
+}
+
+/// Queues every whole line that is JSON. A line over the limit or not UTF-8 ends the protocol,
+/// and whatever the child writes after that is thrown away.
+priv fn take_messages(mut c: StreamerChild) {
+    let start: u64 = 0
+    while !c.closed {
+        let end = std.bytes.find_byte(c.stdout.view_of(), start, c.stdout.len(), '\n')
+        if end == c.stdout.len() {
+            if end - start > PROTOCOL_LINE_LIMIT + 1 { c.closed = true }
+            if c.stdout_ended && end > start { take_line(mut c, start, end) }
+            if c.stdout_ended { c.closed = true }
+            break
+        }
+        let stop = if end > start && c.stdout.byte(end - 1) == '\r' { end - 1 } else { end }
+        take_line(mut c, start, stop)
+        start = end + 1
+    }
+    if c.closed { c.stdout.clear() } else { c.stdout.consume(start) }
+}
+
+priv fn take_line(mut c: StreamerChild, from: u64, to: u64) {
+    if c.closed || to - from > PROTOCOL_LINE_LIMIT { c.closed = true; return }
+    let .Ok(text) = (try c.stdout.to_str_range(from, to)) else { c.closed = true; return }
+    let parsed = try core_app.json.parse_str(text)
+    if parsed is .Ok(message) { c.messages.push_back(message.clone()) }
+}
+
+/// Copies the child's error lines to ours. False when there was nothing to read.
+priv fn forward_errors(mut c: StreamerChild) -> bool needs { std.sys.Stdio } {
+    let read: u64 = c.process.read_stderr_within(mut c.stderr, 0) ?? 0
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(c.stderr.view_of(), start, c.stderr.len(), '\n')
+        if end == c.stderr.len() && end - start <= PROTOCOL_LINE_LIMIT { break }
+        print_error_line(c, start, end)
+        start = if end == c.stderr.len() { end } else { end + 1 }
+    }
+    c.stderr.consume(start)
+    read > 0
+}
+
+priv fn print_error_line(c: StreamerChild, from: u64, to: u64) needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(c.stderr.view_range(from, to))
+    let text = line.into_str_lossy()
+    let shown = std.text.strip_suffix(text, "\r") ?? text
+    std.sys.Stdio.eprintln("${c.label}: $shown")
+}
+
+/// The answer to request `id`. Status messages that arrive first go to the report, others are dropped.
+priv fn wait_for_child(
+    mut c: StreamerChild,
+    id: str,
+    timeout: u64,
+    state: Shared<Mutex<Snapshot>>,
+) -> core_app.json.Value needs { std.sys.Stdio } fails { StreamerError } {
+    let started = std.perf.now_ns()
+    loop {
+        while c.messages.pop_front() is .Some(message) {
+            if message.index("id").is_str(id) { return message }
+            if message.index("type").is_str("status") {
+                let status = message.index("status").str_or("starting")
+                let text = message.index("message").str_or("")
+                Shared.with_mutex(state, { mut s =>
+                    s.status = status.clone()
+                    s.message = text.clone()
+                })
+            }
+        }
+        if c.closed {
+            fail StreamerError.new("streamer_exited", "Native streamer closed its protocol output while waiting for $id")
+        }
+        let waited = std.perf.now_ns().saturating_sub(started)
+        if waited >= timeout {
+            fail StreamerError.new("streamer_timeout", "Native streamer timed out waiting for $id")
+        }
+        pump(mut c, std.num.min(timeout - waited, POLL_INTERVAL))
+    }
+}
+
+priv fn write_child(mut c: StreamerChild, message: core_app.json.Value) -> () needs { std.sys.Stdio } fails { StreamerError } {
+    let line = message.to_vec()
+    line.push('\n')
+    let sent: u64 = 0
+    let progressed = std.perf.now_ns()
+    while sent < line.len() {
+        let step = try c.process.write_some(line.view_of()[sent..line.len()])
+        match step {
+            .Ok(count) => {
+                sent += count
+                progressed = std.perf.now_ns()
+            }
+            .Err(error) => {
+                if error.kind != .WouldBlock { fail child_io_error(error) }
+                if std.perf.now_ns().saturating_sub(progressed) >= WRITE_STALL_TIMEOUT {
+                    fail StreamerError.new("streamer_io_failed", "Native streamer stopped reading its commands")
+                }
+                pump(mut c, POLL_INTERVAL)
+            }
+        }
+    }
+}
+
+priv fn child_io_error(error: std.sys.IoError) -> StreamerError {
+    let gone = error.kind == .BrokenPipe || error.kind == .UnexpectedEof
+    StreamerError.new(if gone { "streamer_exited" } else { "streamer_io_failed" }, core_app.io_text(error))
+}
+
+priv fn exited(status: std.sys.Exit) -> StreamerError {
+    StreamerError.new("streamer_exited", "Native streamer exited unexpectedly (${exit_text(status)})")
+}
+
+priv fn ensure_child_running(mut c: StreamerChild) -> () fails { StreamerError } {
+    match try c.process.try_wait() {
+        .Ok(.None) => ()
+        .Ok(.Some(status)) => fail exited(status)
+        .Err(error) => fail internal("Could not inspect native streamer state: ${core_app.io_text(error)}")
+    }
+}
+
+/// Gives a child that was told to shut down two seconds to leave, then kills it. Reaps it either way.
+priv fn finish(move c: StreamerChild) needs { std.sys.Process, std.sys.Stdio } {
+    let started = std.perf.now_ns()
+    while std.perf.now_ns().saturating_sub(started) < EXIT_GRACE {
+        let status = c.process.try_wait() ?? .None
+        if status is .Some(_) { break }
+        pump(mut c, POLL_INTERVAL)
+    }
+    kill(move c)
+}
+
+/// Kills the child if it still runs, and reaps it.
+priv fn kill(move c: StreamerChild) needs { std.sys.Process, std.sys.Stdio } {
+    for _ in 0..64 { if !forward_errors(mut c) { break } }
+    let StreamerChild { process, label, stderr, .. } = move c
+    if !stderr.is_empty() { std.sys.Stdio.eprintln("$label: ${stderr.into_str_lossy()}") }
+    process.abort()
+}
+
+/// How a child ended, as Rust's `ExitStatus` prints it.
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => if std.os.target() is .Windows { "exit code: $code" } else { "exit status: $code" }
+        .Signal { number } => {
+            let name = signal_name(number)
+            if name == "" { "signal: $number" } else { "signal: $number ($name)" }
+        }
+        .Unknown => "unrecognised wait status"
+    }
+}
+
+const LINUX_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL",
+    "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT",
+    "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF",
+    "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+]
+
+const MACOS_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE", "SIGKILL",
+    "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGURG", "SIGSTOP", "SIGTSTP",
+    "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF",
+    "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2",
+]
+
+priv fn signal_name(number: u8) -> str {
+    let at = number.to_u64()
+    if at >= 32 { return "" }
+    if std.os.target() is .MacOs { MACOS_SIGNALS[at] } else { LINUX_SIGNALS[at] }
+}

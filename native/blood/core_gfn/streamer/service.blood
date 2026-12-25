@@ -1,52 +1,272 @@
 /// The `streamer.*` methods and the owner of the child streamer.
 namespace core_gfn.streamer
 
-/// Owns the child streamer and its worker thread. Linear: call `release` once, which stops both.
-pub struct StreamerService {
-    priv placeholder: Mutex<bool>
+priv struct Worker {
+    commands: std.sync.Sink<WorkerCommand>
+    thread: std.sys.Thread<()>
 }
 
-pub fn StreamerService.new() -> StreamerService { StreamerService { placeholder: Mutex.new(false) } }
+/// Owns the child streamer and its worker thread. Linear: call `release` once, which stops both.
+pub struct StreamerService {
+    priv state: Shared<Mutex<Snapshot>>
+    priv worker: Mutex<Option<Worker>>
+}
+
+pub fn StreamerService.new() -> StreamerService {
+    StreamerService { state: Shared.new(Mutex.new(Snapshot {})), worker: Mutex.new(.None) }
+}
 
 /// Stops the child, if any, and joins its worker.
 pub fn StreamerService.release(move s: StreamerService) {
-    let StreamerService { placeholder } = move s
-    let _ = Mutex.into_inner(move placeholder)
+    let StreamerService { state, worker } = move s
+    stop_worker(Mutex.into_inner(move worker), "OpenNOW core shutdown")
+    Shared.release_mutex(move state)
 }
 
-priv fn unported() -> StreamerError { internal("This streamer function is not ported to Blood yet") }
+priv fn stop_worker(move worker: Option<Worker>, reason: str) {
+    if move worker is .Some(Worker { commands, thread }) {
+        send(commands, .Stop { reason: reason.clone() })
+        std.sys.Thread.join(move thread)
+        std.sync.Sink.release(move commands)
+    }
+}
+
+/// Queues a command. False when the session has already ended.
+priv fn send(commands: std.sync.Sink<WorkerCommand>, move command: WorkerCommand) -> bool {
+    match std.sync.Sink.send(commands, move command) {
+        .Ok(_) => true
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            discard(move item)
+            false
+        }
+    }
+}
+
+/// Lets go of a session whose thread has ended by itself.
+priv fn reap_finished(s: StreamerService) {
+    let ended: Option<Worker> = Mutex.with(s.worker, { mut worker =>
+        let finished = match worker { .Some(running) => std.sys.Thread.is_finished(running.thread), .None => false }
+        if finished { std.mem.replace(mut worker, .None) } else { .None }
+    })
+    stop_worker(move ended, "")
+}
+
+/// Sends `command` to the running session. False when there is none.
+priv fn tell(s: StreamerService, move command: WorkerCommand) -> bool fails { StreamerError } {
+    let sent: Option<bool> = Mutex.with(s.worker, { mut worker =>
+        match worker {
+            .Some(running) => .Some(send(running.commands, move command))
+            .None => {
+                discard(move command)
+                .None
+            }
+        }
+    })
+    let .Some(open) = sent else { return false }
+    if !open { fail StreamerError.new("streamer_control_failed", "Native streamer control channel is closed") }
+    true
+}
+
+priv fn not_running() -> StreamerError { StreamerError.new("streamer_not_running", "Native streamer is not running") }
+
+priv fn resolve_executable(settings: core_app.json.Value) -> str needs { std.sys.Process } fails { StreamerError } {
+    let configured = settings.index("nativeStreamerExecutablePath").str_or("")
+    if !core_services.text.trim(configured).is_empty() { return configured }
+    let current = match try std.sys.Process.self_path() {
+        .Ok(path) => path
+        .Err(error) => fail StreamerError.new("streamer_not_found", core_app.io_text(error))
+    }
+    let windows = std.os.target() is .Windows
+    let folder = std.path.parent_in(std.path.host_flavor(), current) ?? "."
+    std.path.join_in(std.path.host_flavor(), folder, if windows { "opennow-streamer.exe" } else { "opennow-streamer" })
+}
+
+/// Following links, as `fs::metadata` does.
+priv fn file_at(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
 
 pub fn StreamerService.detect(settings: core_app.json.Value) -> core_app.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StreamerError } {
-    let _ = settings
-    fail unported()
+    let executable = resolve_executable(settings)?
+    let file = match try file_at(executable) {
+        .Ok(found) => found
+        .Err(error) => fail StreamerError.new("streamer_not_found", "Native streamer was not found at $executable: ${core_app.io_text(error)}")
+    }
+    if file.kind != .File { fail StreamerError.new("streamer_not_found", "Native streamer path is not a file: $executable") }
+    let capabilities = probe_capabilities(executable, settings)?
+    core_app.json.Object.new()
+        .with("available", core_app.json.bool(true))
+        .with("protocolVersion", core_app.json.u64(PROTOCOL_VERSION))
+        .with("path", core_app.json.string(executable))
+        .with("sizeBytes", core_app.json.u64(file.len))
+        .with("availableCodecs", core_app.json.strings(available_codecs(capabilities)))
+        .with("capabilities", move capabilities)
+        .into_value()
 }
 
 pub fn StreamerService.validate_codec(settings: core_app.json.Value) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StreamerError } {
-    let _ = settings
-    fail unported()
-}
-
-pub fn StreamerService.embedded_session_settings(settings: core_app.json.Value, capabilities: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
-    let _ = settings
-    let _ = capabilities
-    fail unported()
-}
-
-/// The effective session settings and every capability fallback applied to reach them.
-pub fn StreamerService.resolve_embedded_session(settings: core_app.json.Value, capabilities: core_app.json.Value) -> (core_app.json.Value, Vec<str>) fails { StreamerError } {
-    let _ = settings
-    let _ = capabilities
-    fail unported()
-}
-
-pub fn StreamerService.prepare_embedded(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
-    let _ = params
-    let _ = settings
-    fail unported()
+    if settings.index("enableHdr").is_true() { fail invalid("HDR requires current embedded window output capabilities") }
+    let requested = lowercase_setting(settings, "codec")
+    // Auto resolves when the session starts. Probe its H.264 baseline too: a hardware-only decoder
+    // policy can make even that unavailable.
+    if requested == "" || requested == "auto" { requested = "h264" }
+    let .Some(codec) = normalize_codec_name(requested) else { fail invalid("Unknown video codec") }
+    ensure_codec_available(StreamerService.detect(settings)?.index("capabilities").to_value(), codec)?
 }
 
 pub fn StreamerService.start(s: StreamerService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { StreamerError } {
-    let _ = params
-    let _ = settings
-    fail unported()
+    if params.index("session").index("transportMode").is_str("webrtc") {
+        fail invalid("WebRTC compatibility requires owned embedded stream preparation")
+    }
+    reap_finished(s)
+    let failed: Option<StreamerError> = Mutex.with(s.worker, { mut worker =>
+        if worker is .Some(_) {
+            return .Some(StreamerError.new("streamer_busy", "A native streamer session is already running"))
+        }
+        match try launch(s.state, params, settings) {
+            .Ok(started) => {
+                // The old value is `.None`, checked above; a linear value has to be consumed anyway.
+                stop_worker(std.mem.replace(mut worker, .Some(move started)), "")
+                .None
+            }
+            .Err(error) => .Some(error)
+        }
+    })
+    if failed is .Some(error) { fail error }
+    s.status()
+}
+
+priv fn launch(
+    state: Shared<Mutex<Snapshot>>,
+    params: core_app.json.Value,
+    settings: core_app.json.Value,
+) -> Worker needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { StreamerError } {
+    let executable = resolve_executable(settings)?
+    let installed = match try file_at(executable) { .Ok(file) => file.kind == .File, .Err(_) => false }
+    if !installed { fail StreamerError.new("streamer_not_found", "Native streamer is not installed at $executable") }
+    let session = ready_session(params, "streamer.start")?
+    let session_id = session.index("sessionId").str_or("")
+    if session_id.is_empty() { fail invalid("Missing session sessionId") }
+    let context = streamer_context(move session, settings)
+    let surface = normalize_surface(params.get("surface"), context_resolution(context))?
+    context.set("surface", move surface)
+    let now = (std.time.wall_ns() / 1_000_000).to_u64()
+    let microphone = settings.index("microphoneMode").str_or("disabled")
+    Shared.with_mutex(state, { mut report => begin_session(mut report, session_id, executable, microphone, now) })
+    let commands = std.sync.Channel.unbounded<WorkerCommand>()
+    let sink = commands.sink()
+    let job = WorkerJob {
+        command: streamer_command(executable, context.index("settings").to_value())
+        executable
+        context: move context
+        commands: move commands
+        state: state.share()
+    }
+    let options = std.sys.Thread.Options { name: .Some("opennow-streamer-coordinator") }
+    match std.sys.Thread.spawn(move job, options, work) {
+        .Ok(thread) => Worker { commands: move sink, thread: move thread }
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failure
+            let WorkerJob { commands: unused, state: shared, .. } = move arg
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.close_drain(move unused, { move command => discard(move command) })
+            Shared.release_mutex(move shared)
+            fail StreamerError.new("streamer_spawn_failed", core_app.io_text(error))
+        }
+    }
+}
+
+pub fn StreamerService.status(s: StreamerService) -> core_app.json.Value {
+    reap_finished(s)
+    Shared.with_mutex(s.state, { mut report => status_value(report) })
+}
+
+pub fn StreamerService.acceptance_snapshot(s: StreamerService) -> core_app.json.Value {
+    reap_finished(s)
+    Shared.with_mutex(s.state, { mut report => acceptance_value(report) })
+}
+
+/// Ends the session, if any, and waits for its child to be gone.
+pub fn StreamerService.stop(s: StreamerService, reason: str) -> core_app.json.Value {
+    let running: Option<Worker> = Mutex.with(s.worker, { mut worker => std.mem.replace(mut worker, .None) })
+    stop_worker(move running, reason)
+    Shared.with_mutex(s.state, { mut report =>
+        set_stopped(mut report, reason)
+        status_value(report)
+    })
+}
+
+pub fn StreamerService.set_input_paused(s: StreamerService, paused: bool) -> core_app.json.Value fails { StreamerError } {
+    reap_finished(s)
+    let running = tell(s, .InputPaused { paused })?
+    if running {
+        Shared.with_mutex(s.state, { mut report =>
+            if paused { report.input_pause_count = report.input_pause_count.saturating_add(1) }
+            else { report.input_resume_count = report.input_resume_count.saturating_add(1) }
+        })
+    }
+    core_app.json.Object.new()
+        .with("paused", core_app.json.bool(paused))
+        .with("streamerRunning", core_app.json.bool(running))
+        .into_value()
+}
+
+pub fn StreamerService.control(s: StreamerService, action: str) -> core_app.json.Value fails { StreamerError } {
+    let kind = match action {
+        "toggle-fullscreen" => "fullscreen-toggle"
+        "toggle-microphone" => "microphone-toggle"
+        "anti-afk-pulse" => "anti-afk-pulse"
+        _ => fail invalid("Unknown native streamer control action")
+    }
+    reap_finished(s)
+    if !tell(s, .Control { kind })? { fail not_running() }
+    core_app.json.Object.new()
+        .with("action", core_app.json.string(action))
+        .with("streamerRunning", core_app.json.bool(true))
+        .into_value()
+}
+
+pub fn StreamerService.update_surface(s: StreamerService, params: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
+    let surface = normalize_surface(params.get("surface"), (1280, 720))?
+    reap_finished(s)
+    let running = tell(s, .Surface { surface: move surface })?
+    if running {
+        Shared.with_mutex(s.state, { mut report => report.surface_update_count = report.surface_update_count.saturating_add(1) })
+    }
+    core_app.json.Object.new()
+        .with("applied", core_app.json.bool(running))
+        .with("streamerRunning", core_app.json.bool(running))
+        .into_value()
+}
+
+pub fn StreamerService.recording(s: StreamerService, params: core_app.json.Value, enabled: bool) -> core_app.json.Value fails { StreamerError } {
+    reap_finished(s)
+    let output_path: Option<str> = .None
+    if enabled {
+        let path = params.index("outputPath").str_or("")
+        if path.is_empty() { fail invalid("Native recording requires an outputPath") }
+        if !is_recording_path(path) { fail invalid("Native recording requires an absolute .mkv outputPath") }
+        output_path = .Some(path)
+    }
+    let replies = std.sync.Channel.new<Result<core_app.json.Value, StreamerError>>(1)
+    defer std.sync.Channel.release(move replies)
+    if !tell(s, .Recording { enabled, output_path, reply: replies.sink() })? { fail not_running() }
+    let result = match replies.recv_timeout(15_000_000_000) {
+        .Ok(.Ok(value)) => value
+        .Ok(.Err(error)) => fail error
+        .Err(_) => fail StreamerError.new("streamer_timeout", "Native streamer timed out finalizing the recording")
+    }
+    Shared.with_mutex(s.state, { mut report =>
+        if enabled { report.recording_start_count = report.recording_start_count.saturating_add(1) }
+        else { report.recording_stop_count = report.recording_stop_count.saturating_add(1) }
+    })
+    result
+}
+
+/// An absolute path to a `.mkv` file. On Windows `\clip.mkv` is not absolute: it names no drive.
+priv fn is_recording_path(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, path) { return false }
+    if flavor == .Windows && std.path.parse_win_prefix(std.bytes.of_str(path).view_of()).kind == .Rooted { return false }
+    (std.path.extension_in(flavor, path) ?? "") == "mkv"
 }
