@@ -654,7 +654,8 @@ pub fn serve(program: &str, scenario: &str, seed: u64) {
             for _ in 0..70 {
                 let text = format!("candidate:1 1 udp 1 127.0.0.1 {} typ host", 20_000 + rng.below(1000));
                 server.ask(&format!("candidate {}", hex(text)));
-                server.run(2);
+                // Long enough for either client to take each one before the next, also on Windows.
+                server.run(25);
             }
             server.until(5, "event disconnected");
         }
