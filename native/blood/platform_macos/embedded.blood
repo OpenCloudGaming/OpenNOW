@@ -333,9 +333,10 @@ priv struct SpatialSlot {
     resources: Option<SpatialResources>
 }
 
-/// What completion handlers report into. It stays boxed until the state is released, so a handler
-/// that arrives later finds nothing instead of freed memory.
+/// What completion handlers report into. The state and every recorded frame count as `users`, and
+/// the last one out frees it, so a frame the GPU finishes after the state is gone still counts.
 priv linear struct FrameContext {
+    users: Atomic<u64>
     telemetry: Telemetry
     scaling_failed: Atomic<bool>
 }
@@ -358,7 +359,7 @@ pub fn MetalState.new(device: Ref, telemetry: Telemetry) -> MetalState needs { C
     errdefer Cf.release(library)
     let cache = make_texture_cache(device)?
     errdefer Cf.release(cache)
-    let context = match move std.hot.try_box_new_shared<FrameContext>(FrameContext { telemetry: telemetry.share(), scaling_failed: Atomic.new(false) }) {
+    let context = match move std.hot.try_box_new_shared<FrameContext>(FrameContext { users: Atomic.new(1), telemetry: telemetry.share(), scaling_failed: Atomic.new(false) }) {
         .Ok(handle) => handle
         .Err(refused) => {
             FrameContext.release(move refused)
@@ -380,8 +381,17 @@ pub fn MetalState.new(device: Ref, telemetry: Telemetry) -> MetalState needs { C
 }
 
 priv fn FrameContext.release(move c: FrameContext) {
-    let FrameContext { telemetry, scaling_failed: _ } = move c
+    let FrameContext { users: _, telemetry, scaling_failed: _ } = move c
     Telemetry.release(move telemetry)
+}
+
+priv fn leave_context(handle: u64) {
+    let last = with_context<FrameContext, bool>(handle) { c => c.users.fetch_sub(1, .AcqRel) == 1 }
+    if last != .Some(true) { return }
+    match move std.hot.try_box_into_inner<FrameContext>(handle) {
+        .Some(context) => FrameContext.release(move context)
+        .None => ()
+    }
 }
 
 pub fn MetalState.release(move s: MetalState) needs { Cf, Metal } {
@@ -394,10 +404,7 @@ pub fn MetalState.release(move s: MetalState) needs { Cf, Metal } {
     Cf.release(s.cache)
     Cf.release(s.library)
     Cf.release(s.device)
-    match move std.hot.try_box_into_inner<FrameContext>(s.context) {
-        .Some(context) => FrameContext.release(move context)
-        .None => ()
-    }
+    leave_context(s.context)
 }
 
 priv fn SpatialSlot.release(s: SpatialSlot) needs { Cf } {
@@ -468,7 +475,9 @@ fn MetalState.record(mut s: MetalState, frame: DecodedFrame, command: Ref, frame
     let scaling = spatial.is_some()
     let done = Metal.block { finished =>
         frame_finished(finished, resources_in_use, context, scaling)
+        leave_context(context)
     }
+    let _ = with_context<FrameContext, ()>(context) { c => let _ = c.users.fetch_add(1, .AcqRel) }
     Metal.on_completed(command, done)
     objc.block_release(move done)
     s.generation = std.u64.wrapping_add(s.generation, 1)
