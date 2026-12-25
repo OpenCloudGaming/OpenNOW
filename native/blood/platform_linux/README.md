@@ -15,6 +15,7 @@ keeps its Rust name, arguments and error cases.
 | `sys/` | C calls, C memory helpers, runtime library loading |
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
 | `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
+| `frame_producer/` | Decoded frames as RGBA textures in Qt's command buffer. `producer` is what `platform` calls, `renderer` records, `direct`, `dmabuf` and `sand` bring each kind of frame to the GPU |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
 | `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
 
@@ -44,3 +45,8 @@ keeps its Rust name, arguments and error cases.
 - Rust caught a decoder panic and moved to the next decoder. Blood cannot catch a trap: the worker dies,
   the process and the other thread live on, and the next `submit_video` fails the session.
 - `DmaBufFrame.retain_owner` and `VulkanVideoFrame.retain_owner` are the public `owner` field.
+- `LinuxGpuFrameProducer.share` and `release` replace Rust's `Clone` and `Drop`. `LinuxFrameProducer.record_frame`
+  borrows a `Shared<Mutex<DecodedVideoFrame>>` instead of taking a cloned frame.
+- The cache of imported DMA-BUFs is the set of imports the frame slots hold, which is what Rust's `Weak` map kept.
+- When building a pipeline or importing a buffer fails half way, the frame producer destroys what it had made. Rust
+  leaked some of it.

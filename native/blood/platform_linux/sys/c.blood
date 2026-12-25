@@ -10,6 +10,9 @@ pub const PROT_READ: i32 = 1
 pub const PROT_WRITE: i32 = 2
 pub const MAP_SHARED: i32 = 1
 pub const MAP_FAILED: u64 = std.u64.MAX
+pub const SEEK_SET: i32 = 0
+pub const SEEK_CUR: i32 = 1
+pub const SEEK_END: i32 = 2
 pub const POLLIN: i16 = 1
 pub const POLLPRI: i16 = 2
 pub const POLLOUT: i16 = 4
@@ -57,6 +60,7 @@ pub shareable extern service C {
     fn ioctl(fd: i32, request: u64, argument: u64) -> i32 = "ioctl";
     fn mmap(address: u64, bytes: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
     fn munmap(address: u64, bytes: u64) -> i32 = "munmap";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
     fn poll(@ptr mut fds: [PollFd], count: u64, timeout_ms: i32) -> i32 = "poll";
     fn read(fd: i32, buffer: u64, bytes: u64) -> i64 = "read";
     fn write(fd: i32, @ptr buffer: [u8], bytes: u64) -> i64 = "write";

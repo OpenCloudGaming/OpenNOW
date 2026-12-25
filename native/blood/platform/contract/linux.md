@@ -148,9 +148,11 @@ pub struct RecordedGpuFrame { pub slot: u32, pub generation: u64, pub image: u64
 pub linear struct LinuxGpuFrameProducer
 pub fn LinuxGpuFrameProducer.new(slot_count: u32) -> LinuxGpuFrameProducer fails { Error }
 pub fn LinuxGpuFrameProducer.frame(p: LinuxGpuFrameProducer, move frame: DecodedVideoFrame) -> LinuxGpuFrame needs { Host } fails { Error }
+pub fn LinuxGpuFrameProducer.share(p: LinuxGpuFrameProducer) -> LinuxGpuFrameProducer
 pub fn LinuxGpuFrameProducer.release(move p: LinuxGpuFrameProducer) needs { Host }
 pub linear struct LinuxGpuRenderResources
 pub fn LinuxGpuRenderResources.same(a: LinuxGpuRenderResources, b: LinuxGpuRenderResources) -> bool
+pub fn LinuxGpuRenderResources.share(r: LinuxGpuRenderResources) -> LinuxGpuRenderResources
 pub fn LinuxGpuRenderResources.retire(r: LinuxGpuRenderResources) needs { Host } fails { Error }
 pub fn LinuxGpuRenderResources.release(move r: LinuxGpuRenderResources) needs { Host }
 pub linear struct LinuxGpuFrame

@@ -1,0 +1,173 @@
+/// The Vulkan device Qt lends the frame producer, and the images it makes there.
+namespace platform_linux
+
+/// Borrowed handles with their entry points. Nothing here is destroyed by the producer.
+pub struct RenderGpu {
+    pub instance: vk.Instance
+    pub physical: u64
+    pub device: vk.Device
+}
+
+/// The one mip level and array layer every image here has.
+pub const GPU_COLOR_RANGE: vk.ImageSubresourceRange = vk.ImageSubresourceRange {
+    aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT
+    level_count: 1
+    layer_count: 1
+}
+
+pub const GPU_COLOR_LAYER: vk.ImageSubresourceLayers = vk.ImageSubresourceLayers {
+    aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT
+    layer_count: 1
+}
+
+/// A failed Vulkan call. A lost device is told apart, because the session has to be rebuilt.
+pub fn RenderGpu.failure(context: str, code: i32) -> Error {
+    if code == vk.ERROR_DEVICE_LOST { return .DeviceLost { subsystem: .Vulkan, reason: context.clone() } }
+    Error.backend(.Vulkan, "$context: ${vk.result_name(code)}")
+}
+
+pub fn RenderGpu.memory_type(g: RenderGpu, type_bits: u32, required: u32) -> u32 needs { Host } fails { Error } {
+    let properties = g.instance.get_physical_device_memory_properties(g.physical)
+    for index in 0..properties.memory_type_count {
+        let usable = type_bits & (1u32 << index) != 0
+        if usable && properties.memory_types[index].property_flags & required == required { return index }
+    }
+    fail Error.unavailable(.Vulkan, "no compatible Vulkan memory type")
+}
+
+/// `context` names the call in the error.
+pub fn RenderGpu.create_view(g: RenderGpu, image: u64, format: i32, aspect: u32, context: str) -> u64 needs { Host } fails { Error } {
+    g.device.create_image_view(vk.ImageViewCreateInfo {
+        image
+        view_type: vk.IMAGE_VIEW_TYPE_2D
+        format
+        subresource_range: vk.ImageSubresourceRange { aspect_mask: aspect, level_count: 1, layer_count: 1 }
+    }) catch { vk.Failure { code } => fail RenderGpu.failure(context, code) }
+}
+
+/// A device-local image with optimal tiling.
+pub fn RenderGpu.create_image(g: RenderGpu, width: u32, height: u32, format: i32, usage: u32) -> GpuImage needs { Host } fails { Error } {
+    let image = g.device.create_image(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D
+        format
+        extent: vk.Extent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        tiling: vk.IMAGE_TILING_OPTIMAL
+        usage
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded GPU image", code) }
+    errdefer g.device.destroy_image(image)
+    let requirements = g.device.get_image_memory_requirements(image)
+    let memory_type = g.memory_type(requirements.memory_type_bits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    let memory = g.device.allocate_memory(vk.MemoryAllocateInfo {
+        allocation_size: requirements.size
+        memory_type_index: memory_type
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("allocate embedded GPU image", code) }
+    errdefer g.device.free_memory(memory)
+    g.device.bind_image_memory(image, memory, 0) catch {
+        vk.Failure { code } => fail RenderGpu.failure("bind embedded GPU image", code)
+    }
+    let view = g.create_view(image, format, vk.IMAGE_ASPECT_COLOR_BIT, "create embedded image view")?
+    GpuImage { image, memory, view }
+}
+
+pub fn RenderGpu.destroy_image(g: RenderGpu, image: GpuImage) needs { Host } { image.destroy(g.device) }
+
+/// Waits for `images` between two pipeline stages and changes their layouts.
+pub fn RenderGpu.image_barriers(g: RenderGpu, command: u64, from_stage: u32, to_stage: u32, images: [vk.ImageMemoryBarrier]) needs { Host } {
+    g.device.cmd_pipeline_barrier(command, from_stage, to_stage, 0, [], [], images)
+}
+
+/// The images and mapped staging buffer that carry software-decoded NV12 to the GPU. The buffer
+/// stays mapped, so a frame costs two copies and no mapping calls.
+@derive(Copy)
+pub struct CpuUpload {
+    pub luma: GpuImage
+    pub chroma: GpuImage
+    pub staging_buffer: u64
+    pub staging_memory: u64
+    pub staging_mapped: u64
+    pub initialized: bool
+}
+
+pub fn RenderGpu.create_cpu_upload(g: RenderGpu, width: u32, height: u32) -> CpuUpload needs { Host } fails { Error } {
+    let usage = vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    let luma = g.create_image(width, height, vk.FORMAT_R8_UNORM, usage)?
+    errdefer g.destroy_image(luma)
+    let chroma = g.create_image(width / 2, height / 2, vk.FORMAT_R8G8_UNORM, usage)?
+    errdefer g.destroy_image(chroma)
+    let buffer = g.device.create_buffer(vk.BufferCreateInfo {
+        size: width.to_u64() * height.to_u64() * 3 / 2
+        usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create NV12 upload buffer", code) }
+    errdefer g.device.destroy_buffer(buffer)
+    let requirements = g.device.get_buffer_memory_requirements(buffer)
+    let memory_type = g.memory_type(requirements.memory_type_bits, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT)?
+    let memory = g.device.allocate_memory(vk.MemoryAllocateInfo {
+        allocation_size: requirements.size
+        memory_type_index: memory_type
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("allocate NV12 upload buffer", code) }
+    errdefer g.device.free_memory(memory)
+    g.device.bind_buffer_memory(buffer, memory, 0) catch {
+        vk.Failure { code } => fail RenderGpu.failure("bind NV12 upload buffer", code)
+    }
+    let mapped = g.device.map_memory(memory, 0, requirements.size, 0) catch {
+        vk.Failure { code } => fail RenderGpu.failure("map NV12 upload buffer", code)
+    }
+    CpuUpload { luma, chroma, staging_buffer: buffer, staging_memory: memory, staging_mapped: mapped, initialized: false }
+}
+
+pub fn RenderGpu.destroy_cpu_upload(g: RenderGpu, upload: CpuUpload) needs { Host } {
+    if upload.staging_mapped != 0 { g.device.unmap_memory(upload.staging_memory) }
+    g.device.destroy_buffer(upload.staging_buffer)
+    g.device.free_memory(upload.staging_memory)
+    g.destroy_image(upload.chroma)
+    g.destroy_image(upload.luma)
+}
+
+/// Copies the planes into the staging buffer and records their upload.
+pub fn RenderGpu.upload_nv12(g: RenderGpu, command: u64, mut upload: CpuUpload, luma: FramePlane, chroma: FramePlane, width: u32, height: u32) needs { Host } fails { Error } {
+    if upload.staging_mapped == 0 { fail Error.backend(.Vulkan, "NV12 upload buffer is not mapped") }
+    let row_bytes = width.to_u64()
+    let rows = height.to_u64()
+    copy_plane_rows(luma, upload.staging_mapped, row_bytes, rows)
+    copy_plane_rows(chroma, upload.staging_mapped + row_bytes * rows, row_bytes, rows / 2)
+    let to_transfer = vk.ImageMemoryBarrier {
+        old_layout: if upload.initialized { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_UNDEFINED }
+        new_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        src_access_mask: if upload.initialized { vk.ACCESS_SHADER_READ_BIT } else { 0 }
+        dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        subresource_range: GPU_COLOR_RANGE
+    }
+    let before = if upload.initialized { vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT } else { vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT }
+    g.image_barriers(command, before, vk.PIPELINE_STAGE_TRANSFER_BIT, [
+        vk.ImageMemoryBarrier { image: upload.luma.image, ..to_transfer },
+        vk.ImageMemoryBarrier { image: upload.chroma.image, ..to_transfer },
+    ])
+    g.device.cmd_copy_buffer_to_image(command, upload.staging_buffer, upload.luma.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [
+        vk.BufferImageCopy { image_subresource: GPU_COLOR_LAYER, image_extent: vk.Extent3D { width, height, depth: 1 } },
+    ])
+    g.device.cmd_copy_buffer_to_image(command, upload.staging_buffer, upload.chroma.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [
+        vk.BufferImageCopy {
+            buffer_offset: row_bytes * rows
+            image_subresource: GPU_COLOR_LAYER
+            image_extent: vk.Extent3D { width: width / 2, height: height / 2, depth: 1 }
+        },
+    ])
+    let to_sample = vk.ImageMemoryBarrier {
+        old_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        new_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+        subresource_range: GPU_COLOR_RANGE
+    }
+    g.image_barriers(command, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, [
+        vk.ImageMemoryBarrier { image: upload.luma.image, ..to_sample },
+        vk.ImageMemoryBarrier { image: upload.chroma.image, ..to_sample },
+    ])
+    upload.initialized = true
+}
