@@ -14,11 +14,13 @@ Package {
         symbols: [
             "chmod"
             "chown"
+            "connect"
             "copyfile"
             "getxattr"
             "kill"
             "removexattr"
             "setxattr"
+            "socket"
             "symlink"
             "umask"
         ]

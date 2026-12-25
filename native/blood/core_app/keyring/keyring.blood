@@ -11,7 +11,7 @@ pub enum Error {
     NotText
 }
 
-pub service Keyring {
+pub shareable service Keyring {
     /// The secret saved for `account` under `service`, or `None` when there is none.
     fn get(service: str, account: str) -> Option<str> fails { Error }
     /// Saves a secret, replacing the one already there.

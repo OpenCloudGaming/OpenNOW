@@ -7,9 +7,10 @@ priv struct Item {
     secret: str
 }
 
-priv struct Contents {
-    items: Vec<Item>
-    faults: Faults
+/// What a [[Memory]] holds.
+pub struct Contents {
+    priv items: Vec<Item>
+    priv faults: Faults
 }
 
 /// How the store misbehaves.
@@ -27,30 +28,31 @@ pub struct Faults {
     pub limit_bytes: Option<u64> = .None
 }
 
-pub struct Memory {
-    priv contents: Mutex<Contents>
-}
+pub struct Memory { priv contents: Shared<Mutex<Contents>> }
 
-pub fn Memory.new() -> Memory { Memory { contents: Mutex.new(Contents { items: [], faults: Faults {} }) } }
+pub fn Memory.new() -> Memory { Memory { contents: Shared.new_mutex(Contents { items: [], faults: Faults {} }) } }
 
 pub fn Memory.release(move m: Memory) {
     let Memory { contents } = move m
-    let _ = Mutex.into_inner(move contents)
+    Shared.release_mutex(move contents)
 }
+
+/// Another handle to the same store, for [[Keyring.Memory]].
+pub fn Memory.share(m: Memory) -> Shared<Mutex<Contents>> { m.contents.share() }
 
 /// Replaces the store's faults; `Faults {}` makes it work again.
 pub fn Memory.fail_with(m: Memory, faults: Faults) {
-    m.contents.with { mut c => c.faults = faults.clone() }
+    m.contents.with_mutex { mut c => c.faults = faults.clone() }
 }
 
 /// What is saved, whatever the faults are.
 pub fn Memory.peek(m: Memory, service: str, account: str) -> Option<str> {
-    m.contents.with { mut c => find(c.items, service, account) }
+    m.contents.with_mutex { mut c => find(c.items, service, account) }
 }
 
 /// Saves a secret, whatever the faults are.
 pub fn Memory.put(m: Memory, service: str, account: str, secret: str) {
-    m.contents.with { mut c => store(mut c.items, service, account, secret) }
+    m.contents.with_mutex { mut c => store(mut c.items, service, account, secret) }
 }
 
 priv fn find(items: Vec<Item>, service: str, account: str) -> Option<str> {
@@ -83,34 +85,34 @@ priv fn utf16_bytes(text: str) -> u64 {
     n
 }
 
-pub layer Keyring.Memory(memory: view Memory): Keyring {
+pub layer Keyring.Memory(move contents: Shared<Mutex<Contents>>): Keyring {
     fn get(service: str, account: str) -> Option<str> fails { Error } {
-        memory.contents.with { mut c =>
+        contents.with_mutex { mut c =>
             check(c.faults, account)?
             find(c.items, service, account)
         }
     }
     fn set(service: str, account: str, secret: str) fails { Error } {
-        memory.contents.with { mut c =>
+        contents.with_mutex { mut c =>
             check(c.faults, account)?
             check_set(c.faults, service, secret)?
             if !c.faults.discard_writes { store(mut c.items, service, account, secret) }
         }
     }
     fn delete(service: str, account: str) fails { Error } {
-        memory.contents.with { mut c =>
+        contents.with_mutex { mut c =>
             check(c.faults, account)?
             remove(mut c.items, service, account)
         }
     }
     fn get_unlocked(service: str, account: str) -> Option<str> fails { Error } {
-        memory.contents.with { mut c =>
+        contents.with_mutex { mut c =>
             check(c.faults, account)?
             find(c.items, service, account)
         }
     }
     fn delete_unlocked(service: str, account: str) fails { Error } {
-        memory.contents.with { mut c =>
+        contents.with_mutex { mut c =>
             check(c.faults, account)?
             remove(mut c.items, service, account)
         }

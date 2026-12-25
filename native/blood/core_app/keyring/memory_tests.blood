@@ -3,7 +3,7 @@ namespace core_app.keyring
 test "the memory store keeps services and accounts apart and follows its faults" {
     let memory = Memory.new()
     defer memory.release()
-    provide { Keyring.Memory(memory) } {
+    provide { Keyring.Memory(memory.share()) } {
         Keyring.set("a", "user", "one")?
         Keyring.set("b", "user", "two")?
         Keyring.set("a", "user", "three")?

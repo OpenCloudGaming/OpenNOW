@@ -74,6 +74,24 @@ fn parity_vault(line: &str) -> String {
     format!("{answer} {}", json!(vault.warnings()))
 }
 
+/// The credential store as push registrations use it.
+fn parity_keyring(line: &str) -> String {
+    let request: Value = serde_json::from_str(line).unwrap();
+    let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
+    let entry = keyring::Entry::new(&text("service"), &text("account")).unwrap();
+    let answer = match request["op"].as_str().unwrap() {
+        "get" => entry.get_password().map(|secret| json!(secret)),
+        "set" => entry.set_password(&text("secret")).map(|()| Value::Null),
+        "set_bytes" => entry.set_secret(&parity_hex(&text("secret"))).map(|()| Value::Null),
+        "delete" => entry.delete_credential().map(|()| Value::Null),
+        _ => panic!("unknown op"),
+    };
+    match answer {
+        Err(keyring::Error::NoEntry) => "ok null".into(),
+        answer => parity_result(answer.map_err(|_| "failed".into())),
+    }
+}
+
 fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     let mut store = None;
@@ -83,7 +101,8 @@ fn main() {
             "json" => parity_json(&line),
             "settings" => parity_settings(&mut store, &line),
             "vault" => parity_vault(&line),
-            _ => panic!("usage: core-parity json|settings|vault"),
+            "keyring" => parity_keyring(&line),
+            _ => panic!("usage: core-parity json|settings|vault|keyring"),
         });
     }
 }

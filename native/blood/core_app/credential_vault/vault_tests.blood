@@ -68,7 +68,7 @@ test "an unavailable store saves to a file and restores it after a restart" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(locked())
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let session = sample_session("fallback-user")
@@ -89,7 +89,7 @@ test "an unavailable store saves to a file and restores it after a restart" {
 test "Steam Deck sessions live in a device file without the credential store" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let session = sample_session("deck-user")
@@ -111,7 +111,7 @@ test "Steam Deck sessions live in a device file without the credential store" {
 test "a Steam Deck restores accounts only the credential store has into device files" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -144,7 +144,7 @@ test "a Steam Deck restores accounts only the credential store has into device f
 test "Steam Deck saves replace the credential store's session without writing to it" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -172,7 +172,7 @@ test "Steam Deck saves replace the credential store's session without writing to
 test "a failed Steam Deck migration keeps the stored session and tries again" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -197,7 +197,7 @@ test "a failed Steam Deck migration keeps the stored session and tries again" {
 test "a locked store does not block a Steam Deck's saves or restores" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -234,7 +234,7 @@ test "a locked store does not block a Steam Deck's saves or restores" {
 test "signing out on a Steam Deck removes local and stored accounts for good" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -262,7 +262,7 @@ test "signing out on a Steam Deck removes local and stored accounts for good" {
 test "a Steam Deck refuses a stored session of another user and does not move it" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let prior = open_vault(dir, .Keyring)
@@ -281,7 +281,7 @@ test "a Steam Deck with a locked store moves older session files" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(locked())
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .LocalOnly)
@@ -305,7 +305,7 @@ test "a Steam Deck with a locked store moves the Electron account file" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(locked())
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .LocalOnly)
@@ -329,7 +329,7 @@ test "a Steam Deck keeps the Electron account file until its sessions are saved"
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(locked())
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .LocalOnly)
@@ -356,7 +356,7 @@ test "a Steam Deck keeps the Electron account file until its sessions are saved"
 test "a secure restore survives a failed cleanup of the older file and tries again" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -381,7 +381,7 @@ test "a secure restore survives a failed cleanup of the older file and tries aga
 test "migration keeps the chosen account and sources that conflict" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -401,7 +401,7 @@ test "migration keeps the chosen account and sources that conflict" {
 test "damaged older files do not strand accounts that can be restored" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -424,7 +424,7 @@ test "a store that fails for one account keeps the source and saves the others" 
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(core_app.keyring.Faults { fail_account: .Some(account_name("b")) })
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -444,7 +444,7 @@ test "with no place to save, Electron data stays and new sign-ins write no secre
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
     memory.fail_with(locked())
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -471,7 +471,7 @@ test "with no place to save, Electron data stays and new sign-ins write no secre
 test "a valid stored session wins, and unreadable metadata keeps the older file" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -496,7 +496,7 @@ test "a valid stored session wins, and unreadable metadata keeps the older file"
 test "a failed removal stays signed out and older grants never return" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -523,7 +523,7 @@ test "a failed removal stays signed out and older grants never return" {
 test "an older file named for another user is neither imported nor removed" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -540,7 +540,7 @@ test "an older file named for another user is neither imported nor removed" {
 test "the expired flag persists until the account signs in again" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -562,7 +562,7 @@ test "the expired flag persists until the account signs in again" {
 test "metadata saved before provider names still loads" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
@@ -579,7 +579,7 @@ test "metadata saved before provider names still loads" {
 test "a save and load use the credential store and leave no copy in a file" {
     let memory = core_app.keyring.Memory.new()
     defer memory.release()
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory.share()) } {
         let dir = scratch()?
         defer discard(dir)
         let vault = open_vault(dir, .Keyring)
