@@ -280,6 +280,9 @@ pub fn Value.index(v: Value, key: str) -> Ref from { v } { Ref { at: v.get(key) 
 /// Rust's `value[i]`: null when out of range or when this is not an array.
 pub fn Value.index_at(v: Value, i: u64) -> Ref from { v } { Ref { at: v.get_at(i) } }
 
+/// The whole value as a `Ref`, for code that reads members of any depth the same way.
+pub fn Value.root(v: Value) -> Ref from { v } { Ref { at: .Some(v) } }
+
 /// Takes the object out of `v` for editing, leaving null; `None` leaves `v` as it was.
 priv fn take_object(mut v: Value) -> Option<Object> {
     if !v.is_object() { return .None }

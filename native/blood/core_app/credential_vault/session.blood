@@ -1,0 +1,185 @@
+/// The saved form of a sign-in, byte for byte as the Rust build writes it.
+namespace core_app.credential_vault
+
+const MAXIMUM_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024
+
+/// A JSON object whose members keep the order they are added in, as Rust writes a struct.
+priv struct Members {
+    names: Vec<str>
+    values: Vec<core_app.json.Value>
+}
+
+priv fn members() -> Members { Members { names: [], values: [] } }
+
+priv fn add(mut m: Members, name: str, move value: core_app.json.Value) {
+    m.names.push(name.clone())
+    m.values.push(move value)
+}
+
+priv fn add_text(mut m: Members, name: str, value: str) { add(mut m, name, core_app.json.string(value)) }
+
+priv fn add_if_text(mut m: Members, name: str, value: Option<str>) {
+    if value is .Some(text) { add_text(mut m, name, text) }
+}
+
+priv fn add_if_number(mut m: Members, name: str, value: Option<u64>) {
+    if value is .Some(number) { add(mut m, name, core_app.json.u64(number)) }
+}
+
+priv fn compact(m: Members) -> str {
+    let parts: Vec<str> = []
+    for i in 0..m.names.len() { parts.push("\"${m.names[i]}\":${m.values[i].to_text()}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+pub fn session_text(session: core_gfn.gfn.AuthSession) -> str {
+    let provider = members()
+    add_text(mut provider, "idpId", session.provider.idp_id)
+    add_text(mut provider, "code", session.provider.code)
+    add_text(mut provider, "displayName", session.provider.display_name)
+    add_text(mut provider, "streamingServiceUrl", session.provider.streaming_service_url)
+    add(mut provider, "priority", core_app.json.i64(session.provider.priority))
+    let tokens = members()
+    add_text(mut tokens, "accessToken", session.tokens.access_token)
+    add_if_text(mut tokens, "refreshToken", session.tokens.refresh_token)
+    add_if_text(mut tokens, "idToken", session.tokens.id_token)
+    add_if_number(mut tokens, "idTokenExpiresAt", session.tokens.id_token_expires_at)
+    add(mut tokens, "expiresAt", core_app.json.u64(session.tokens.expires_at))
+    add_text(mut tokens, "authClientId", session.tokens.auth_client_id)
+    add_if_text(mut tokens, "clientToken", session.tokens.client_token)
+    add_if_number(mut tokens, "clientTokenExpiresAt", session.tokens.client_token_expires_at)
+    add_if_number(mut tokens, "clientTokenLifetimeMs", session.tokens.client_token_lifetime_ms)
+    let user = members()
+    add_text(mut user, "userId", session.user.user_id)
+    add_text(mut user, "displayName", session.user.display_name)
+    add_if_text(mut user, "email", session.user.email)
+    add_if_text(mut user, "avatarUrl", session.user.avatar_url)
+    add_text(mut user, "membershipTier", session.user.membership_tier)
+    "{\"provider\":${compact(provider)},\"tokens\":${compact(tokens)},\"user\":${compact(user)}}"
+}
+
+/// A saved document that does not have the shape it must have.
+@derive(Copy, Eq)
+priv struct Misshapen {}
+
+priv fn need_text(at: core_app.json.Ref) -> str fails { Misshapen } {
+    match at.as_str() { .Some(text) => text.clone(), .None => fail Misshapen {} }
+}
+
+priv fn text_if_any(at: core_app.json.Ref) -> Option<str> fails { Misshapen } {
+    if at.is_null() { return .None }
+    .Some(need_text(at)?)
+}
+
+priv fn need_number(at: core_app.json.Ref) -> u64 fails { Misshapen } {
+    match at.as_u64() { .Some(n) => n, .None => fail Misshapen {} }
+}
+
+priv fn number_if_any(at: core_app.json.Ref) -> Option<u64> fails { Misshapen } {
+    if at.is_null() { return .None }
+    .Some(need_number(at)?)
+}
+
+priv fn need_object(at: core_app.json.Ref) -> () fails { Misshapen } {
+    if !at.is_object() { fail Misshapen {} }
+}
+
+pub fn session_from(at: core_app.json.Ref) -> core_gfn.gfn.AuthSession fails { Misshapen } {
+    need_object(at)?
+    let provider = at.index("provider")
+    let tokens = at.index("tokens")
+    let user = at.index("user")
+    for part in [provider, tokens, user] { need_object(part)? }
+    let .Some(priority) = provider.index("priority").as_i64() else { fail Misshapen {} }
+    core_gfn.gfn.AuthSession {
+        provider: core_gfn.gfn.LoginProvider {
+            idp_id: need_text(provider.index("idpId"))?
+            code: need_text(provider.index("code"))?
+            display_name: need_text(provider.index("displayName"))?
+            streaming_service_url: need_text(provider.index("streamingServiceUrl"))?
+            priority
+        }
+        tokens: core_gfn.gfn.AuthTokens {
+            access_token: need_text(tokens.index("accessToken"))?
+            refresh_token: text_if_any(tokens.index("refreshToken"))?
+            id_token: text_if_any(tokens.index("idToken"))?
+            id_token_expires_at: number_if_any(tokens.index("idTokenExpiresAt"))?
+            expires_at: need_number(tokens.index("expiresAt"))?
+            auth_client_id: need_text(tokens.index("authClientId"))?
+            client_token: text_if_any(tokens.index("clientToken"))?
+            client_token_expires_at: number_if_any(tokens.index("clientTokenExpiresAt"))?
+            client_token_lifetime_ms: number_if_any(tokens.index("clientTokenLifetimeMs"))?
+        }
+        user: core_gfn.gfn.AuthUser {
+            user_id: need_text(user.index("userId"))?
+            display_name: need_text(user.index("displayName"))?
+            email: text_if_any(user.index("email"))?
+            avatar_url: text_if_any(user.index("avatarUrl"))?
+            membership_tier: need_text(user.index("membershipTier"))?
+        }
+    }
+}
+
+priv fn parse_session(bytes: [u8]) -> Option<core_gfn.gfn.AuthSession> {
+    match try core_app.json.parse(bytes) {
+        .Ok(value) => match try session_from(value.root()) { .Ok(session) => .Some(session.clone()), .Err(_) => .None }
+        .Err(_) => .None
+    }
+}
+
+/// Reads a saved session and checks it belongs to `user_id`.
+priv fn decode_session(encoded: str, user_id: str) -> core_gfn.gfn.AuthSession fails { core_app.Failure } {
+    if encoded.len() > MAXIMUM_DOCUMENT_BYTES || core_app.text.trim(user_id).is_empty() {
+        fail core_app.Failure.new("Saved credential exceeds size or identity limits")
+    }
+    let .Some(session) = parse_session(encoded) else { fail core_app.Failure.new("Saved session is invalid") }
+    if session.user.user_id != user_id {
+        fail core_app.Failure.new("Saved credential identity does not match account metadata")
+    }
+    session
+}
+
+/// The account file of the Electron client, `auth-state.json`.
+priv struct LegacyState {
+    sessions: Vec<core_gfn.gfn.AuthSession>
+    active_user_id: Option<str>
+}
+
+priv fn legacy_state_from(at: core_app.json.Ref) -> LegacyState fails { Misshapen } {
+    need_object(at)?
+    let sessions: Vec<core_gfn.gfn.AuthSession> = []
+    let listed = at.index("sessions")
+    if listed.get().is_some() {
+        if !listed.is_array() { fail Misshapen {} }
+        for i in 0..listed.len() { sessions.push(session_from(listed.index_at(i))?) }
+    }
+    let single = at.index("session")
+    if !single.is_null() { sessions.push(session_from(single)?) }
+    LegacyState { sessions, active_user_id: text_if_any(at.index("activeUserId"))? }
+}
+
+/// The Electron account file with one session per account, ordered by account.
+priv fn parse_legacy_state(bytes: [u8]) -> LegacyState fails { core_app.Failure } {
+    let legacy = try {
+        let value = core_app.json.parse(bytes)?
+        legacy_state_from(value.root())?
+    } catch {
+        core_app.json.Error { .. } => fail core_app.Failure.new("Legacy account state is invalid")
+        Misshapen {} => fail core_app.Failure.new("Legacy account state is invalid")
+    }
+    for session in legacy.sessions {
+        if core_app.text.trim(session.user.user_id).is_empty() { fail core_app.Failure.new("Legacy account identity is invalid") }
+    }
+    legacy.sessions.sort_by { a, b => a.user.user_id.cmp(b.user.user_id) }
+    let distinct: Vec<core_gfn.gfn.AuthSession> = []
+    for session in legacy.sessions {
+        if !distinct.is_empty() && distinct[distinct.len() - 1].user.user_id == session.user.user_id {
+            if distinct[distinct.len() - 1] != session {
+                fail core_app.Failure.new("Legacy account state contains conflicting grants; recovery is required")
+            }
+            continue
+        }
+        distinct.push(session.clone())
+    }
+    LegacyState { sessions: distinct, active_user_id: legacy.active_user_id.clone() }
+}

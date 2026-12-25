@@ -1,0 +1,621 @@
+/// The vault over a credential store in memory. Helpers are used by the other vault tests too.
+namespace core_app.credential_vault
+
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+}
+
+priv fn discard(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) { .Ok(_) | .Err(_) => () }
+}
+
+priv fn sample_session(user_id: str) -> core_gfn.gfn.AuthSession {
+    core_gfn.gfn.AuthSession {
+        provider: core_gfn.gfn.LoginProvider {
+            idp_id: "idp", code: "NVIDIA", display_name: "NVIDIA", streaming_service_url: "https://example.invalid/", priority: 0
+        }
+        tokens: core_gfn.gfn.AuthTokens {
+            access_token: "access", refresh_token: .Some("refresh"), id_token: .None, id_token_expires_at: .None
+            expires_at: 9_999_999_999_999, auth_client_id: "client", client_token: .None
+            client_token_expires_at: .None, client_token_lifetime_ms: .None
+        }
+        user: core_gfn.gfn.AuthUser {
+            user_id: user_id.clone(), display_name: "Player", email: .None, avatar_url: .None, membership_tier: "free"
+        }
+    }
+}
+
+priv fn session_with(user_id: str, access: str) -> core_gfn.gfn.AuthSession {
+    let session = sample_session(user_id)
+    session.tokens.access_token = access.clone()
+    session
+}
+
+priv fn refreshed(user_id: str, refresh: str) -> core_gfn.gfn.AuthSession {
+    let session = sample_session(user_id)
+    session.tokens.refresh_token = .Some(refresh.clone())
+    session
+}
+
+priv fn locked() -> core_app.keyring.Faults { core_app.keyring.Faults { unavailable: true } }
+
+priv fn working() -> core_app.keyring.Faults { core_app.keyring.Faults {} }
+
+/// The secret kept for a user in the credential store.
+priv fn kept(memory: core_app.keyring.Memory, user_id: str) -> Option<str> { memory.peek(SERVICE_NAME, account_name(user_id)) }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// The user a session belongs to; empty for no session.
+priv fn user_of(session: Option<core_gfn.gfn.AuthSession>) -> str {
+    match session { .Some(s) => s.user.user_id.clone(), .None => "" }
+}
+
+/// How many files the local session directory holds.
+priv fn local_files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("$dir/fallback-sessions")?.len()
+}
+
+priv fn sessions_text(sessions: Vec<core_gfn.gfn.AuthSession>) -> str {
+    let texts: Vec<str> = []
+    for session in sessions { texts.push(session_text(session)) }
+    "{\"sessions\":[${std.text.join(texts, ",")}]}"
+}
+
+test "an unavailable store saves to a file and restores it after a restart" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(locked())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let session = sample_session("fallback-user")
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(session)?
+        let restored = open_vault(dir, .Keyring)
+        defer restored.release()
+        assert user_of(restored.load_active()?) == "fallback-user"
+        assert restored.durable(session)
+        assert (try restored.remove("fallback-user")).is_err()
+        let again = open_vault(dir, .Keyring)
+        defer again.release()
+        assert again.load_active()?.is_none()
+    }
+}
+
+test "Steam Deck sessions live in a device file without the credential store" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let session = sample_session("deck-user")
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        vault.save(session)?
+        assert vault.persistence_state(session) == "device-file"
+        let restored = open_vault(dir, .LocalOnly)
+        defer restored.release()
+        assert user_of(restored.load_active()?) == "deck-user"
+        assert restored.persistence_state(session) == "device-file"
+        restored.remove("deck-user")?
+        let again = open_vault(dir, .LocalOnly)
+        defer again.release()
+        assert again.load_active()?.is_none()
+    }
+}
+
+test "a Steam Deck restores accounts only the credential store has into device files" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        let session = sample_session("deck-migrated")
+        session.user.email = .Some("player@example.invalid")
+        session.user.avatar_url = .Some("https://example.invalid/avatar")
+        prior.save(session)?
+        prior.mark_needs_sign_in("deck-migrated")?
+        let metadata = std.sys.Fs.read("$dir/accounts.json")?
+        assert prior.persistence_state(session) == "secure-store"
+        assert !std.sys.Fs.exists("$dir/fallback-sessions")?
+        assert !std.sys.Fs.exists(session_file(prior, "deck-migrated"))?
+
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        assert vault.load_active()? == .Some(session.clone())
+        assert vault.persistence_state(session) == "device-file"
+        assert std.sys.Fs.read("$dir/accounts.json")? == metadata
+        assert kept(memory, "deck-migrated").is_some()
+
+        memory.fail_with(locked())
+        let later = open_vault(dir, .LocalOnly)
+        defer later.release()
+        assert later.load_active()? == .Some(session.clone())
+        assert later.persistence_state(session) == "device-file"
+    }
+}
+
+test "Steam Deck saves replace the credential store's session without writing to it" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        let session = sample_session("deck-refreshed")
+        prior.save(session)?
+        let original = kept(memory, "deck-refreshed")
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        assert vault.load_active()?.is_some()
+        session.tokens.access_token = "refreshed-access"
+        session.tokens.refresh_token = .Some("refreshed-refresh")
+        vault.save(session)?
+        vault.save(sample_session("deck-new"))?
+        assert kept(memory, "deck-refreshed") == original
+        assert kept(memory, "deck-new").is_none()
+        vault.set_active("deck-refreshed")?
+        let later = open_vault(dir, .LocalOnly)
+        defer later.release()
+        assert later.load_active()? == .Some(session.clone())
+        assert later.persistence_state(session) == "device-file"
+    }
+}
+
+test "a failed Steam Deck migration keeps the stored session and tries again" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        let session = sample_session("deck-retry")
+        prior.save(session)?
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        let blocked = local_path(vault, "deck-retry", "tmp")
+        std.sys.Fs.make_dir_all(blocked)?
+        assert vault.load_active()? == .Some(session.clone())
+        assert vault.persistence_state(session) == "migration-pending"
+        assert !vault.warnings().is_empty()
+        assert kept(memory, "deck-retry").is_some()
+        std.sys.Fs.remove_tree(blocked)?
+        assert vault.load_active()?.is_some()
+        assert vault.persistence_state(session) == "device-file"
+        assert vault.warnings().is_empty()
+    }
+}
+
+test "a locked store does not block a Steam Deck's saves or restores" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        let session = sample_session("deck-locked")
+        prior.save(session)?
+        memory.fail_with(locked())
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        assert (try vault.load_active()).is_err()
+        assert kept(memory, "deck-locked").is_some()
+        assert !std.sys.Fs.exists("$dir/fallback-sessions")?
+
+        vault.save(session)?
+        assert vault.persistence_state(session) == "device-file"
+        let restarted = open_vault(dir, .LocalOnly)
+        defer restarted.release()
+        assert restarted.load_active()? == .Some(session.clone())
+        assert (try restarted.remove("deck-locked")).is_err()
+        assert local_files(dir)? == 0
+        assert restarted.load("deck-locked")?.is_none()
+
+        memory.fail_with(working())
+        let unlocked = open_vault(dir, .LocalOnly)
+        defer unlocked.release()
+        assert unlocked.load_active()?.is_none()
+        assert unlocked.load("deck-locked")?.is_none()
+        let _ = unlocked.migrate_legacy_electron_sessions()?
+        assert kept(memory, "deck-locked").is_none()
+        assert unlocked.warnings().is_empty()
+    }
+}
+
+test "signing out on a Steam Deck removes local and stored accounts for good" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        prior.save(sample_session("deck-first"))?
+        prior.save(sample_session("deck-second"))?
+        prior.set_active("deck-first")?
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        assert vault.load_active()?.is_some()
+        vault.remove("deck-first")?
+        assert kept(memory, "deck-first").is_none()
+        assert vault.load("deck-first")?.is_none()
+        assert kept(memory, "deck-second").is_some()
+        vault.remove_all()?
+        assert kept(memory, "deck-second").is_none()
+        assert vault.list()?.is_empty()
+        let later = open_vault(dir, .LocalOnly)
+        defer later.release()
+        assert later.load_active()?.is_none()
+        assert later.load("deck-first")?.is_none() && later.load("deck-second")?.is_none()
+    }
+}
+
+test "a Steam Deck refuses a stored session of another user and does not move it" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let prior = open_vault(dir, .Keyring)
+        defer prior.release()
+        prior.save(sample_session("deck-expected"))?
+        memory.put(SERVICE_NAME, account_name("deck-expected"), session_text(sample_session("other-user")))
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        assert (try vault.load_active()).is_err()
+        assert !std.sys.Fs.exists("$dir/fallback-sessions")?
+        assert kept(memory, "deck-expected").is_some()
+    }
+}
+
+test "a Steam Deck with a locked store moves older session files" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(locked())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        let session = sample_session("deck-legacy-file")
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        let source = session_file(vault, "deck-legacy-file")
+        write(source, session_text(session))?
+        assert vault.load("deck-legacy-file")? == .Some(session.clone())
+        assert vault.persistence_state(session) == "device-file"
+        assert vault.list()?[0].index("userId").is_str("deck-legacy-file")
+        assert !std.sys.Fs.exists(source)?
+        assert vault.warnings().is_empty()
+        let later = open_vault(dir, .LocalOnly)
+        defer later.release()
+        assert later.load_active()? == .Some(session.clone())
+    }
+}
+
+test "a Steam Deck with a locked store moves the Electron account file" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(locked())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        let session = sample_session("deck-legacy-state")
+        let source: str = "$dir/auth-state.json"
+        write(source, sessions_text([session.clone()]))?
+        let _ = vault.migrate_legacy_electron_sessions()?
+        assert vault.load_active()? == .Some(session.clone())
+        assert vault.persistence_state(session) == "device-file"
+        assert vault.list()?[0].index("userId").is_str("deck-legacy-state")
+        assert !std.sys.Fs.exists(source)?
+        assert vault.warnings().is_empty()
+        let later = open_vault(dir, .LocalOnly)
+        defer later.release()
+        assert later.load_active()? == .Some(session.clone())
+    }
+}
+
+test "a Steam Deck keeps the Electron account file until its sessions are saved" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(locked())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .LocalOnly)
+        defer vault.release()
+        let session = sample_session("deck-legacy-retry")
+        let source: str = "$dir/auth-state.json"
+        let text = sessions_text([session.clone()])
+        write(source, text)?
+        let blocked = local_path(vault, "deck-legacy-retry", "tmp")
+        std.sys.Fs.make_dir_all(blocked)?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert std.sys.Fs.read_text(source)? == text
+        assert vault.list()?.is_empty()
+        assert !vault.warnings().is_empty()
+        std.sys.Fs.remove_tree(blocked)?
+        let _ = vault.migrate_legacy_electron_sessions()?
+        assert vault.persistence_state(session) == "device-file"
+        assert vault.list()?[0].index("userId").is_str("deck-legacy-retry")
+        assert !std.sys.Fs.exists(source)?
+        assert vault.warnings().is_empty()
+    }
+}
+
+test "a secure restore survives a failed cleanup of the older file and tries again" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        let session = sample_session("selected")
+        vault.save(session)?
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        let source = session_file(vault, "selected")
+        let text = session_text(session_with("selected", "superseded-legacy-grant"))
+        write(source, text)?
+        std.sys.Fs.make_dir_all("$dir/accounts.json.tmp")?
+        assert vault.load_active()? == .Some(session.clone())
+        assert std.sys.Fs.read_text(source)? == text
+        assert !vault.warnings().is_empty()
+        std.sys.Fs.remove_tree("$dir/accounts.json.tmp")?
+        assert vault.load_active()? == .Some(session.clone())
+        assert !std.sys.Fs.exists(source)?
+        assert vault.warnings().is_empty()
+    }
+}
+
+test "migration keeps the chosen account and sources that conflict" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(sample_session("selected"))?
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        write(session_file(vault, "later"), session_text(sample_session("later")))?
+        let _ = vault.migrate_legacy_electron_sessions()?
+        assert user_of(vault.load_active()?) == "selected"
+        let text: str = "{\"sessions\":[${session_text(sample_session("selected"))}],\"session\":${session_text(session_with("selected", "other-grant"))}}"
+        write("$dir/auth-state.json", text)?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert std.sys.Fs.read_text("$dir/auth-state.json")? == text
+    }
+}
+
+test "damaged older files do not strand accounts that can be restored" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(sample_session("selected"))?
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        write(session_file(vault, "damaged"), "invalid credential")?
+        write(session_file(vault, "recoverable"), session_text(sample_session("recoverable")))?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert user_of(vault.load_active()?) == "selected"
+        assert vault.durable(sample_session("recoverable"))
+        assert std.sys.Fs.exists(session_file(vault, "damaged"))?
+        write("$dir/auth-state.json", "damaged legacy document")?
+        assert user_of(vault.load_active()?) == "selected"
+        assert has_discovery_warning(vault)
+    }
+}
+
+test "a store that fails for one account keeps the source and saves the others" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(core_app.keyring.Faults { fail_account: .Some(account_name("b")) })
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(sample_session("existing"))?
+        let blocked = local_path(vault, "b", "tmp")
+        std.sys.Fs.make_dir_all(blocked)?
+        let text = sessions_text([sample_session("a"), sample_session("b"), sample_session("c")])
+        write("$dir/auth-state.json", text)?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert vault.durable(sample_session("a")) && vault.durable(sample_session("c"))
+        assert std.sys.Fs.read_text("$dir/auth-state.json")? == text
+    }
+}
+
+test "with no place to save, Electron data stays and new sign-ins write no secrets" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    memory.fail_with(locked())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        write("$dir/fallback-sessions", "blocked")?
+        let text = sessions_text([sample_session("legacy")])
+        write("$dir/auth-state.json", text)?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert user_of(vault.load_active()?) == "legacy"
+        assert std.sys.Fs.read_text("$dir/auth-state.json")? == text
+        assert (try vault.save(sample_session("new"))).is_err()
+        assert !std.sys.Fs.exists("$dir/sessions")?
+        assert !std.sys.Fs.exists("$dir/accounts.json")?
+        std.sys.Fs.remove("$dir/fallback-sessions")?
+        memory.fail_with(working())
+        assert vault.migrate_legacy_electron_sessions()? > 0
+        assert !std.sys.Fs.exists("$dir/auth-state.json")?
+        assert vault.warnings().is_empty()
+        assert user_of(vault.load_active()?) == "legacy"
+        assert vault.migrate_legacy_electron_sessions()? == 1
+    }
+}
+
+test "a valid stored session wins, and unreadable metadata keeps the older file" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        let session = sample_session("user")
+        vault.save(session)?
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        let source = session_file(vault, "user")
+        let stale = session_text(session_with("user", "obsolete"))
+        write(source, stale)?
+        assert vault.load("user")? == .Some(session.clone())
+        assert !std.sys.Fs.exists(source)?
+        write(source, stale)?
+        write("$dir/accounts.json", "corrupt metadata")?
+        assert (try vault.save(session)).is_err()
+        assert (try vault.list()).is_err()
+        assert std.sys.Fs.exists(source)?
+        assert std.sys.Fs.read_text("$dir/accounts.json")? == "corrupt metadata"
+    }
+}
+
+test "a failed removal stays signed out and older grants never return" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        let session = sample_session("user")
+        vault.save(session)?
+        write("$dir/auth-state.json", sessions_text([session.clone()]))?
+        memory.fail_with(locked())
+        assert (try vault.remove("user")).is_err()
+        assert vault.load_active()?.is_none()
+        assert !vault.warnings().is_empty()
+        memory.fail_with(working())
+        vault.remove("user")?
+        assert vault.warnings().is_empty()
+        let restarted = open_vault(dir, .Keyring)
+        defer restarted.release()
+        assert restarted.load("user")?.is_none()
+        restarted.save(session)?
+        memory.fail_with(locked())
+        assert (try restarted.load("user")).is_err()
+    }
+}
+
+test "an older file named for another user is neither imported nor removed" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        std.sys.Fs.make_dir_all("$dir/sessions")?
+        let source = session_file(vault, "other-user")
+        write(source, session_text(sample_session("real-user")))?
+        assert (try vault.migrate_legacy_electron_sessions()).is_err()
+        assert std.sys.Fs.exists(source)?
+        assert (try vault.load("other-user")).is_err()
+    }
+}
+
+test "the expired flag persists until the account signs in again" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(sample_session("expired-user"))?
+        let saved = vault.list()?
+        assert saved[0].index("needsSignIn").as_bool() is .Some(false)
+        assert saved[0].index("providerName").is_str("NVIDIA") && saved[0].index("providerIdpId").is_str("idp")
+        vault.mark_needs_sign_in("expired-user")?
+        vault.mark_needs_sign_in("unknown-user")?
+        let reopened = open_vault(dir, .Keyring)
+        defer reopened.release()
+        assert reopened.list()?[0].index("needsSignIn").is_true()
+        vault.save(sample_session("expired-user"))?
+        assert vault.list()?[0].index("needsSignIn").as_bool() is .Some(false)
+    }
+}
+
+test "metadata saved before provider names still loads" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        assert vault.load_active()?.is_none()
+        write("$dir/accounts.json", r#"{"activeUserId":"old","accounts":[{"userId":"old","displayName":"Old","email":null,"avatarUrl":null,"membershipTier":"ULTIMATE","providerCode":"BPC"}]}"#)?
+        let accounts = vault.list()?
+        assert accounts[0].index("providerCode").is_str("BPC")
+        assert accounts[0].get("providerName").is_none()
+        assert accounts[0].index("needsSignIn").as_bool() is .Some(false)
+    }
+}
+
+test "a save and load use the credential store and leave no copy in a file" {
+    let memory = core_app.keyring.Memory.new()
+    defer memory.release()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, base.crypto.Native, core_app.keyring.Keyring.Memory(memory) } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        vault.save(sample_session("user-file"))?
+        assert user_of(vault.load_active()?) == "user-file"
+        assert vault.persistence_state(sample_session("user-file")) == "secure-store"
+        assert !std.sys.Fs.exists("$dir/sessions/user-file.json")?
+        assert !std.sys.Fs.exists("$dir/fallback-sessions")?
+        assert !std.sys.Fs.read_text("$dir/accounts.json")?.contains("accessToken")
+    }
+}
+
+test "accounts are tried in order when none is marked active" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = scratch()?
+        defer discard(dir)
+        let vault = open_vault(dir, .Keyring)
+        defer vault.release()
+        write_metadata(vault, Metadata { accounts: [identity_of(sample_session("user-a")), identity_of(sample_session("user-b"))] })?
+        let metadata = read_metadata(vault)?
+        assert metadata.active_user_id.is_none()
+        assert candidate_user_ids(metadata) == ["user-a", "user-b"]
+    }
+}
+
+test "current and older Electron account files are read" {
+    let session = sample_session("user-1")
+    let twice: str = "{\"sessions\":[${session_text(session)},${session_text(session)}],\"activeUserId\":\"user-1\"}"
+    let current = parse_legacy_state(twice)?
+    assert current.sessions.len() == 1 && current.active_user_id == .Some("user-1")
+    assert parse_legacy_state("{\"session\":${session_text(session)}}")?.sessions.len() == 1
+}
+
+test "a session is written the way the Rust build writes it" {
+    let session = sample_session("u\"1")
+    assert session_text(session) == r#"{"provider":{"idpId":"idp","code":"NVIDIA","displayName":"NVIDIA","streamingServiceUrl":"https://example.invalid/","priority":0},"tokens":{"accessToken":"access","refreshToken":"refresh","expiresAt":9999999999999,"authClientId":"client"},"user":{"userId":"u\"1","displayName":"Player","membershipTier":"free"}}"#
+    assert parse_session(session_text(session)) == .Some(session.clone())
+}

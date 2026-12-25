@@ -54,3 +54,9 @@ pub fn parent(path: str) -> Option<str> {
 
 /// `Path::join` for a relative child.
 pub fn join(dir: str, child: str) -> str { std.path.join(dir, child) }
+
+/// `fs::remove_file`. `Fs.remove` alone would also remove an empty directory.
+pub fn remove_file(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind == .Dir { fail std.sys.IoError { path: path.clone(), kind: .IsDir } }
+    std.sys.Fs.remove(path)?
+}
