@@ -1,0 +1,137 @@
+/// The session an event loop speaks for, and how it ends.
+namespace engine.session
+
+pub linear struct SessionScope {
+    pub output: engine.EventSender
+    pub lifecycle: SharedLifecycle
+    pub generation: u64
+}
+
+pub fn SessionScope.share(s: SessionScope) -> SessionScope {
+    SessionScope { output: s.output.share(), lifecycle: s.lifecycle.share(), generation: s.generation }
+}
+
+pub fn SessionScope.release(move s: SessionScope) {
+    let SessionScope { output, lifecycle, .. } = move s
+    output.release()
+    lifecycle.release()
+}
+
+fn SessionScope.is_current(s: SessionScope) -> bool { s.lifecycle.generation() == s.generation }
+
+fn SessionScope.send(s: SessionScope, kind: str, move fields: engine.json.Object) -> bool {
+    s.output.send(protocol.event(kind, fields.finish()))
+}
+
+fn SessionScope.log(s: SessionScope, level: str, message: str) {
+    let out = engine.json.Object.new()
+    out.set_str("level", level)
+    out.set_str("message", message)
+    let _ = s.send("log", move out)
+}
+
+/// Sends an event that a full queue may only delay. `true` means it is dealt with: sent, or out of
+/// date because the session it belongs to is gone.
+priv fn SessionScope.settle(s: SessionScope, kind: str, move fields: engine.json.Object) -> bool {
+    let event = protocol.event(kind, fields.finish())
+    s.lifecycle.with({ mut current => !current.holds(s.generation) || s.output.send(event.clone()) })
+}
+
+/// Ends the session once: a second cause, or one from a replaced session, changes nothing.
+fn SessionScope.terminate(s: SessionScope, code: str, message: str) needs { SessionLink, protocol.log.LogSink } {
+    let out = engine.json.Object.new()
+    out.set_str("source", "nvst-transport")
+    out.set_str("code", code)
+    out.set("resumable", .Null)
+    s.terminate_with(code, message, out.finish())
+}
+
+fn SessionScope.terminate_with(s: SessionScope, code: str, message: str, termination: std.json.Value) needs { SessionLink, protocol.log.LogSink } {
+    let ended = s.lifecycle.with({ mut current =>
+        let ours = current.holds(s.generation)
+        if ours {
+            current.context = .None
+            current.state = .Idle
+        }
+        ours
+    })
+    if !ended { return }
+    SessionLink.stop()
+    protocol.log.log_line("WARN", "transport", "$code: $message")
+    let error = engine.json.Object.new()
+    error.set_str("code", code)
+    error.set_str("message", message)
+    error.set("termination", termination.clone())
+    let _ = s.output.send_terminal(protocol.event("error", error.finish()))
+    let status = engine.json.Object.new()
+    status.set_str("status", "stopped")
+    status.set_str("message", message)
+    status.set("termination", termination.clone())
+    let _ = s.output.send_terminal(protocol.event("status", status.finish()))
+}
+
+const RECOVERY_ATTEMPT_LIMIT: u64 = 1
+
+/// Restarts reception with a fresh keyframe, once per stretch without one. `true` means the session
+/// ended instead.
+fn SessionScope.attempt_recovery(s: SessionScope, mut attempts: u64, reason: str) -> bool needs { SessionLink, protocol.log.LogSink } {
+    if attempts >= RECOVERY_ATTEMPT_LIMIT {
+        s.terminate("nvst-recovery-exhausted", "NVST recovery failed after one attempt: $reason")
+        return true
+    }
+    attempts += 1
+    SessionLink.cut_recording(.Interrupted)
+    SessionLink.request_keyframe()
+    if (try SessionLink.recover()) is .Err(refused) {
+        s.terminate("nvst-recovery-failed", "NVST recovery could not be started: ${refused.message}")
+        return true
+    }
+    s.log("warn", "Attempting bounded NVST recovery with a fresh keyframe: $reason")
+    false
+}
+
+/// Events the shell must not miss. While its queue is full only the newest of each waits.
+struct ControlOutput {
+    composited: Option<bool> = .None
+    timer: Option<transport.NvstSessionTimer> = .None
+    text_error: Option<str> = .None
+}
+
+fn ControlOutput.flush(mut c: ControlOutput, s: SessionScope, start_id: str) {
+    if c.text_error is .Some(reason) {
+        let out = engine.json.Object.new()
+        out.set_str("startId", start_id)
+        out.set_str("reason", reason)
+        if s.settle("text-input-error", move out) { c.text_error = .None }
+    }
+    if c.timer is .Some(timer) {
+        let out = engine.json.Object.new()
+        out.set_str("startId", start_id)
+        out.set_u64("timerType", timer.timer_type.to_u64())
+        out.set_u64("secondsLeft", timer.seconds_left.to_u64())
+        out.set_bool("active", timer.active)
+        if s.settle("session-timer", move out) { c.timer = .None }
+    }
+    if c.composited is .Some(composited) {
+        let out = engine.json.Object.new()
+        out.set_str("startId", start_id)
+        out.set_bool("composited", composited)
+        if s.settle("cursor-capture", move out) { c.composited = .None }
+    }
+}
+
+/// Whether the command is dealt with. A stop that a full queue refuses has to be tried again, or the
+/// controller keeps shaking.
+fn SessionScope.rumble(s: SessionScope, start_id: str, command: transport.NvstControllerRumble) -> bool {
+    let out = engine.json.Object.new()
+    out.set_str("startId", start_id)
+    out.set_u64("controllerId", command.controller_id.to_u64())
+    out.set_u64("lowFrequency", command.low_frequency.to_u64())
+    out.set_u64("highFrequency", command.high_frequency.to_u64())
+    out.set_u64("durationMs", command.duration_ms.to_u64())
+    if command.source_incarnation is .Some(incarnation) { out.set_u64("sourceIncarnation", incarnation) }
+    let event = protocol.event("controller-rumble", out.finish())
+    s.lifecycle.with({ mut current =>
+        current.generation != s.generation || current.state != .Connected || s.output.send(event.clone())
+    })
+}

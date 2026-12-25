@@ -24,6 +24,16 @@ pub fn cut(s: str, from: u64, to: u64) -> str {
     part.to_owned()
 }
 
+/// `s.chars().take(count)`.
+pub fn first_chars(s: str, count: u64) -> str {
+    let to: u64 = 0
+    for _ in 0..count {
+        if to >= s.len() { break }
+        to += std.text.decode_char(s, to).len
+    }
+    cut(s, 0, to)
+}
+
 /// `str::lines` with each line trimmed.
 pub fn trimmed_lines(s: str) -> Vec<str> {
     let out: Vec<str> = []

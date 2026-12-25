@@ -1,0 +1,240 @@
+/// What the decoder and the network report, turned into telemetry and messages for the shell.
+namespace engine.session
+
+const MAX_DECODER_ERROR_CHARS: u64 = 240
+
+/// What one loop remembers between events.
+struct FeedbackState {
+    start_id: str
+    control: ControlOutput = ControlOutput {}
+    drops: engine.QueueDropReports
+    recovery_attempts: u64 = 0
+    input_origin: std.time.Instant
+    input_available: bool
+    mouse_timings: engine.MouseInputTimings
+    window_started: std.time.Instant
+    window_frames: u64 = 0
+    window_bytes: u64 = 0
+    telemetry_started: bool = false
+    previous_socket_bytes: u64 = 0
+    peak_bitrate_mbps: f64 = 0.0
+    decode_timings: Option<platform.DecodeTimingsReport> = .None
+    decode_progress: engine.DecodeProgressWatchdog
+    decode_recovery_deadline: Option<std.time.Instant> = .None
+    transport_stalled: bool = false
+    last_decoder_error: Option<str> = .None
+}
+
+fn FeedbackState.new(start_id: str, input_available: bool, now: std.time.Instant) -> FeedbackState {
+    FeedbackState {
+        start_id: start_id.clone(), input_available, drops: engine.QueueDropReports.new(now), input_origin: now, window_started: now
+        mouse_timings: engine.MouseInputTimings.new(), decode_progress: engine.DecodeProgressWatchdog.new()
+    }
+}
+
+/// Handles one report from the media pipeline.
+fn FeedbackState.receive(mut st: FeedbackState, s: SessionScope, feedback: platform.MediaFeedback) needs { SessionLink, std.sys.Clock, protocol.log.LogSink } {
+    if feedback is .QueueDropped { media, count } {
+        st.drops.record(media, count)
+        return
+    }
+    if !s.is_current() { return }
+    match feedback {
+        .VideoFrameAccepted { frame_index, timestamp, clock_rate_hz, accepted_at, bytes, keyframe } => {
+            st.transport_stalled = false
+            if frame_index is .Some(index) {
+                SessionLink.observe_video_admission(s.generation, index, timestamp, clock_rate_hz, accepted_at)
+                SessionLink.acknowledge_video_frame(index, bytes)
+            }
+            if keyframe { st.recovery_attempts = 0 }
+            st.window_frames = st.window_frames.saturating_add(1)
+            st.window_bytes = st.window_bytes.saturating_add(bytes.to_u64())
+            st.telemetry_started = true
+            st.flush_telemetry(s)
+        }
+        .DecodeTimings(timings) => {
+            if st.decode_timings is .Some(previous) && previous.epoch != timings.epoch { SessionLink.invalidate_presentation() }
+            st.decode_timings = .Some(timings.clone())
+            st.flush_telemetry(s)
+        }
+        .PlaybackStarted { backend } => {
+            let out = engine.json.Object.new()
+            out.set_str("event", "first-frame")
+            out.set_str("backend", backend)
+            out.set_str("status", "streaming")
+            out.set_str("message", "$backend presented the first NVST video frame")
+            let _ = s.send("status", move out)
+        }
+        .BackendFallback { from, to, reason } => {
+            let out = logged("backend-fallback", "warn", "$from startup failed; using $to: $reason")
+            out.set_str("fromBackend", from)
+            out.set_str("toBackend", to)
+            out.set_str("reason", reason)
+            let _ = s.send("log", move out)
+        }
+        .ColorFormatChanged { requested, actual } => report_color(s, requested, actual)
+        .RequestKeyframe { reason, .. } => {
+            SessionLink.invalidate_presentation()
+            SessionLink.request_keyframe()
+            let out = logged("keyframe-request", "info", "Requested an NVST video keyframe: $reason")
+            out.set_str("reason", reason)
+            let _ = s.send("log", move out)
+        }
+        .DecoderError { codec, message } => {
+            if codec != "opus" { SessionLink.invalidate_presentation() }
+            let text = "$codec decoder error: $message"
+            st.last_decoder_error = .Some(engine.text.first_chars(text, MAX_DECODER_ERROR_CHARS))
+            let out = engine.json.Object.new()
+            out.set_str("event", "decoder-error")
+            out.set_str("codec", codec)
+            out.set_str("code", "media-decode-error")
+            out.set_str("message", text)
+            let _ = s.send("error", move out)
+        }
+        .AudioDecoderError { message, consecutive } => {
+            let out = logged("decoder-error", "warn", "Opus decoder error: $message")
+            out.set_str("codec", "opus")
+            out.set_u64("consecutive", consecutive.to_u64())
+            let _ = s.send("log", move out)
+        }
+        .AudioUnavailable { backend, reason, rejected } => {
+            let text = "Audio is unavailable for the rest of this session: $reason"
+            protocol.log.log_line("WARN", "media-audio", text)
+            let out = logged("audio-unavailable", "warn", text)
+            out.set_str("backend", backend)
+            out.set_u64("rejectedPackets", rejected)
+            let _ = s.send("log", move out)
+        }
+        .OutputError { message } => {
+            SessionLink.invalidate_presentation()
+            let out = engine.json.Object.new()
+            out.set_str("event", "output-error")
+            out.set_str("code", "media-output-error")
+            out.set_str("message", message)
+            let _ = s.send("error", move out)
+        }
+        .DeviceLost { subsystem, recovered, message } => {
+            SessionLink.invalidate_presentation()
+            let state = if recovered { "recovered" } else { "was lost" }
+            let out = logged("device-state", if recovered { "info" } else { "warn" }, message ?? "$subsystem device $state")
+            out.set_str("subsystem", subsystem)
+            out.set_bool("recovered", recovered)
+            let _ = s.send("log", move out)
+        }
+        .QueueDropped { .. } => {}
+    }
+}
+
+priv fn logged(event: str, level: str, message: str) -> engine.json.Object {
+    let out = engine.json.Object.new()
+    out.set_str("event", event)
+    out.set_str("level", level)
+    out.set_str("message", message)
+    out
+}
+
+priv fn report_color(s: SessionScope, requested: platform.MediaColorQuality, actual: platform.MediaColorQuality) {
+    let session = s.lifecycle.with({ mut current =>
+        let id: Option<str> = .None
+        if current.generation == s.generation && current.context is .Some(context) { id = .Some(context.session.session_id.clone()) }
+        id
+    })
+    let .Some(session_id) = session else { return }
+    let same = requested == actual
+    let out = logged(
+        "color-format-changed", if same { "info" } else { "warn" },
+        if same { "The decoded video color format matches the requested format" } else { "The decoded video color format differs from the requested format" },
+    )
+    out.set_str("requestedColorQuality", requested.protocol_name())
+    out.set_str("actualColorQuality", actual.protocol_name())
+    out.set_str("sessionId", session_id)
+    out.set_str("source", "decoder")
+    let _ = s.send("log", move out)
+}
+
+/// Sends the last window's rates once it is a second old, and starts the next.
+fn FeedbackState.flush_telemetry(mut st: FeedbackState, s: SessionScope) needs { SessionLink, std.sys.Clock, protocol.log.LogSink } {
+    let now = engine.time.now()
+    let elapsed = engine.time.since(st.window_started, now)
+    if elapsed < engine.TELEMETRY_INTERVAL { return }
+    if st.mouse_timings.take_report() is .Some(report) { protocol.log.log_async("INFO", "input-timing", std.json.encode(report)) }
+    let out = engine.media_telemetry(
+        elapsed, st.window_frames, st.window_bytes, SessionLink.socket_receive_bytes(), mut st.previous_socket_bytes, mut st.peak_bitrate_mbps,
+    )
+    let network = SessionLink.network_metrics()
+    let (jitter, loss): (Option<f64>, Option<f64>) = match network { .Some(m) => (.Some(m.jitter_ms), .Some(m.loss_percent)), .None => (.None, .None) }
+    let (call, residence): (Option<f64>, Option<f64>) = match st.decode_timings { .Some(t) => (median_ms(t.call), median_ms(t.residence)), .None => (.None, .None) }
+    out.set("pingMs", measured(SessionLink.ping_ms()))
+    out.set("jitterMs", measured(jitter))
+    out.set("packetLossPercent", measured(loss))
+    out.set("frameStageTimings", frame_stage_timings(SessionLink.frame_stage_timings()))
+    out.set("decodeTimeMs", measured(call))
+    out.set("decoderResidenceMs", measured(residence))
+    out.set("decodeTimings", match st.decode_timings { .Some(t) => decode_timings(t), .None => .Null })
+    out.set_str("decodeProgressStage", match st.decode_progress.stage() {
+        .Tracking => "tracking"
+        .KeyframePending => "keyframe-pending"
+        .RecoveryRequired => "recovery-required"
+    })
+    out.set_bool("transportFrameProgressStalled", st.transport_stalled)
+    out.set_str("startId", st.start_id)
+    let _ = s.send("telemetry", move out)
+    st.window_started = engine.time.now()
+    st.window_frames = 0
+    st.window_bytes = 0
+}
+
+/// Null when nothing measured it, which is not the same as zero.
+priv fn measured(value: Option<f64>) -> std.json.Value { match value { .Some(n) => std.json.Value.from_f64(n), .None => .Null } }
+
+priv fn median_ms(stage: Option<platform.DecodeStageTimings>) -> Option<f64> {
+    match stage { .Some(s) => .Some(s.p50_us.to_f64() / 1000.0), .None => .None }
+}
+
+priv fn spread(p50: f64, p95: f64, max: f64) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_f64("p50", p50)
+    out.set_f64("p95", p95)
+    out.set_f64("max", max)
+    out.finish()
+}
+
+fn frame_stage_timings(timings: Option<transport.FrameStageTimings>) -> std.json.Value {
+    let .Some(t) = timings else { return .Null }
+    let out = engine.json.Object.new()
+    for (key, stage) in [
+        ("deliveryToAdmissionMs", t.delivery_to_admission)
+        ("admissionToControlQueueMs", t.admission_to_control_queue)
+        ("assembledToControlQueueMs", t.assembled_to_control_queue)
+    ] { out.set(key, match stage { .Some(s) => spread(s.p50_ms, s.p95_ms, s.max_ms), .None => .Null }) }
+    out.set_u64("deliveryWindowSamples", t.delivery_window_samples)
+    out.set_u64("ackWindowSamples", t.ack_window_samples)
+    out.set_u64("assembledFramesTotal", t.assembled_frames_total)
+    out.set_u64("admittedFramesTotal", t.admitted_frames_total)
+    out.set_u64("queuedAckFramesTotal", t.queued_ack_frames_total)
+    out.set_u64("undeliveredFramesTotal", t.undelivered_frames_total)
+    out.set_u64("pendingDeliveries", t.pending_deliveries)
+    out.set_u64("unmatchedDeliveries", t.unmatched_deliveries)
+    out.set_u64("unmatchedAdmissions", t.unmatched_admissions)
+    out.finish()
+}
+
+priv fn decode_timings(t: platform.DecodeTimingsReport) -> std.json.Value {
+    let out = engine.json.Object.new()
+    for (key, stage) in [("call", t.call), ("residence", t.residence)] {
+        out.set(key, match stage {
+            .Some(s) => spread(s.p50_us.to_f64() / 1000.0, s.p95_us.to_f64() / 1000.0, s.max_us.to_f64() / 1000.0)
+            .None => .Null
+        })
+    }
+    out.set_u64("callWindowSamples", t.call_window_samples)
+    out.set_u64("residenceWindowSamples", t.residence_window_samples)
+    out.set_u64("submissionsTotal", t.submissions_total)
+    out.set_u64("outputsTotal", t.outputs_total)
+    out.set_u64("outputCallsTotal", t.output_calls_total)
+    out.set_u64("inFlight", t.in_flight)
+    out.set_u64("epoch", t.epoch)
+    out.set_u64("unmatchedOutputs", t.unmatched_outputs)
+    out.set_u64("unmatchedSubmissions", t.unmatched_submissions)
+    out.finish()
+}

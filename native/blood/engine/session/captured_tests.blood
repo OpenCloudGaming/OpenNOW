@@ -1,0 +1,171 @@
+namespace engine.session
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes { std.text.push_hex_u64(mut out, byte.to_u64(), 2) }
+    out
+}
+
+test "every captured input has the packet the server expects" {
+    let packets: Vec<str> = []
+    for input in [
+        platform.CapturedInput.Key { virtual_key: 0x57, modifiers: 1, pressed: true }
+        platform.CapturedInput.Key { virtual_key: 0x57, modifiers: 1, pressed: false }
+        platform.CapturedInput.MouseMove { delta_x: -12, delta_y: 34 }
+        platform.CapturedInput.MouseAbsolute { x: 321, y: 180, width: 1280, height: 720 }
+        platform.CapturedInput.MouseButton { button: 2, pressed: true }
+        platform.CapturedInput.MouseButton { button: 2, pressed: false }
+        platform.CapturedInput.MouseWheel { delta_x: 0, delta_y: -120 }
+        platform.CapturedInput.Gamepad {
+            controller_id: 2, bitmap: 0x0404, buttons: 0x5101, left_trigger: 17, right_trigger: 231
+            left_stick_x: -12_345, left_stick_y: 23_456, right_stick_x: -30_000, right_stick_y: 30_001
+        }
+        platform.CapturedInput.Guide
+        platform.CapturedInput.Screenshot
+        platform.CapturedInput.RecordingToggle
+    ] { packets.push(hex(captured_input_packet(input, 0x0102_0304_0506_0708, InputTuning {}))) }
+    assert packets == [
+        "030000000057000100000102030405060708"
+        "040000000057000100000102030405060708"
+        "07000000fff400220000000000000102030405060708"
+        "05000000014100b40000050002d0000000000102030405060708"
+        "080000000200000000000102030405060708"
+        "090000000200000000000102030405060708"
+        "0a0000000000ff880000000000000102030405060708"
+        "0c0000001a00020004041400015111e7c7cfa05bd08a31750000550000000807060504030201"
+        ""
+        ""
+        ""
+    ]
+    assert hex(mouse_settings_packet(platform.MouseSettings { acceleration: true, speed: 14 }, 258)) == "19000000000000010000000e0000000000000102"
+}
+
+test "mouse sensitivity and acceleration are bounded" {
+    assert tune_relative_mouse(20, -10, InputTuning { sensitivity: 0.5 }) == (10, -5)
+    assert tune_relative_mouse(100, 0, InputTuning { acceleration_percent: 150.0 }) == (160, 0)
+    assert tune_relative_mouse(32767, -32768, InputTuning { sensitivity: 3.0, acceleration_percent: 150.0 }) == (32767, -32768)
+    let env = std.sys.EnvMap.from([("OPENNOW_MOUSE_SENSITIVITY", "9"), ("OPENNOW_MOUSE_ACCELERATION", "fast")])?
+    provide { std.sys.Env.Fixed(move env) } { assert InputTuning.from_env() == InputTuning { sensitivity: 3.0, acceleration_percent: 1.0 } }
+}
+
+test "an input keeps the time the OS captured it" {
+    let b = bench(0, Seen { not_ready: 1 })?
+    let queue = platform.CapturedInputQueue.new()
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        let pump = InputPump { tuning: InputTuning {} }
+        let at = engine.time.after(st.input_origin, std.time.nanos(4_242_000))
+        queue.push_sample(platform.CapturedInputSample { input: .MouseMove { delta_x: 1, delta_y: -1 }, captured_at: at })
+        assert !pump.turn(mut st, b.scope, queue)
+        assert pump.waiting.is_some() && b.probe.with({ mut seen => seen.inputs.is_empty() })
+        assert !pump.turn(mut st, b.scope, queue)
+        assert pump.waiting.is_none()
+        assert b.probe.with({ mut seen => std.bytes.load_u64_be(seen.inputs[0], 14) }) == 4_242
+        assert b.drain().is_empty() && b.state() == .Connected
+        pump.release()
+    }
+    queue.release()
+    b.release()
+}
+
+test "a paste waits for the channel, keeps its place and goes out once" {
+    let b = bench(0, Seen { not_ready: 2 })?
+    let queue = platform.CapturedInputQueue.new()
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        let pump = InputPump { tuning: InputTuning {} }
+        queue.set_text_ready(7, true)
+        assert (try queue.submit_text(std.bytes.of_str("é世界🦫"), engine.time.now())) is .Ok(_)
+        queue.push(.Key { virtual_key: 0x41, modifiers: 0, pressed: true }, engine.time.now())
+        for _ in 0..2 {
+            assert !pump.turn(mut st, b.scope, queue)
+            assert pump.text.is_some() && b.probe.with({ mut seen => seen.inputs.is_empty() })
+        }
+        assert !pump.turn(mut st, b.scope, queue)
+        assert pump.text.is_none()
+        let sent = b.probe.with({ mut seen => seen.inputs.clone() })
+        assert sent.len() == 2
+        assert hex(sent[0]) == hex(std.bytes.of_str("é世界🦫"))
+        assert sent[1].len() == 18
+        assert (try queue.submit_text(std.bytes.of_str("again"), engine.time.now())) is .Ok(_)
+        pump.release()
+    }
+    queue.release()
+    b.release()
+}
+
+test "shell inputs stay with the shell" {
+    let b = bench(0, Seen {})?
+    let queue = platform.CapturedInputQueue.new()
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        let pump = InputPump { tuning: InputTuning {} }
+        for input in [
+            platform.CapturedInput.Guide, platform.CapturedInput.Screenshot, platform.CapturedInput.RecordingToggle
+            platform.CapturedInput.Shortcut(.ToggleStats), platform.CapturedInput.Shortcut(.ToggleFullscreen), platform.CapturedInput.Shortcut(.TogglePointerLock)
+        ] { queue.push(input, engine.time.now()) }
+        assert !pump.turn(mut st, b.scope, queue)
+        for pointer in [PointerLock.Toggled, PointerLock.Shell] {
+            b.probe.with({ mut seen => seen.pointer = pointer.clone() })
+            b.scope.shortcut(.TogglePointerLock)
+        }
+        assert b.lines() == [
+            r#"{"source":"gamepad","type":"overlay-request"}"#
+            r#"{"source":"keyboard","type":"screenshot-request"}"#
+            r#"{"source":"keyboard","type":"recording-toggle-request"}"#
+            r#"{"action":"toggle-stats","source":"keyboard","type":"shortcut-action"}"#
+            r#"{"action":"toggle-fullscreen","source":"keyboard","type":"shortcut-action"}"#
+            r#"{"level":"warn","message":"Shortcut toggle-pointer-lock failed: native media runtime is unavailable","type":"log"}"#
+            r#"{"action":"toggle-pointer-lock","source":"keyboard","type":"shortcut-action"}"#
+        ]
+        assert b.probe.with({ mut seen => seen.inputs.is_empty() })
+        pump.release()
+    }
+    queue.release()
+    b.release()
+}
+
+/// A mouse move 20 ms late and a lost input channel, and what the log then holds.
+priv fn delayed_mouse(path: str) -> str needs { std.sys.Clock, std.sys.Fs, protocol.log.LogSink } fails { std.json.Bad } {
+    let b = bench(0, Seen { not_ready: 1 })?
+    let queue = platform.CapturedInputQueue.new()
+    let log = ""
+    provide { SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        let pump = InputPump { tuning: InputTuning {} }
+        queue.push_sample(platform.CapturedInputSample { input: .MouseMove { delta_x: 123, delta_y: -456 }, captured_at: ago(20) })
+        for _ in 0..2 { let _ = pump.turn(mut st, b.scope, queue) }
+        st.window_started = ago(1000)
+        st.flush_telemetry(b.scope)
+        let _ = st.forward(b.scope, .InputUnavailable { reason: "reliable input data channel closed" })
+        for _ in 0..300 {
+            log = std.sys.Fs.read_text(path) ?? ""
+            if log.contains(" input-timing ") { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        pump.release()
+        assert st.mouse_timings.take_report().is_none()
+    }
+    queue.release()
+    b.release()
+    log
+}
+
+test "queue delay and lost input reach the native log" {
+    let log = ""
+    provide { std.sys.Host, protocol.log.LogSink } {
+        let dir = std.r#test.TempDir.with_prefix("opennow-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("streamer.log")?
+        protocol.log.set_log_file(path)?
+        log = delayed_mouse(path)?
+    }
+    assert log.contains("WARN nvst-input input-unavailable reason=reliable input data channel closed\n")
+    let .Some((_, rest)) = engine.text.split_once(log, "INFO input-timing ") else { fail NotFound {} }
+    let timing = protocol.parse_value(engine.text.before(rest, "\n"))?
+    assert shown(timing, "absolute") == "null" && shown(timing, "relative.submitted") == "1" && shown(timing, "relative.windowSamples") == "1"
+    let .Some(spread) = timing.get_view("relative") else { fail NotFound {} }
+    let .Some(delays) = spread.get_view("captureToTransportSubmitMs") else { fail NotFound {} }
+    let .Some(p50) = delays.get_view("p50") else { fail NotFound {} }
+    assert (p50.as_f64() ?? 0.0) >= 20.0
+}

@@ -1,0 +1,293 @@
+namespace engine.session
+
+bundle Quiet = { std.sys.Clock.Live, protocol.log.LogSink }
+
+priv fn gap(first: u64) -> transport.NvstReceiveEvent { .RecoveryNeeded { recovery: .PacketGap { missing: transport.PacketRange { first, last: first + 31 } } } }
+
+const TIMEOUT: transport.NvstReceiveEvent = .RecoveryNeeded { recovery: .Timeout { idle_for: 2_000_000_000 } }
+
+priv fn timer(kind: u8, seconds_left: u32, active: bool) -> transport.NvstReceiveEvent {
+    .SessionTimer { timer: transport.NvstSessionTimer { timer_type: kind, seconds_left, active } }
+}
+
+const IDLE_KICK: transport.NvstServerTermination = transport.NvstServerTermination {
+    wire_code: 0x8003_0023, shutdown_reason: .Some(0x104), reason: 0x38, session_alive: false, extended_code: 0x8003_0007
+}
+
+test "recovery is attempted once with a keyframe, then ends every leg" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        assert !st.forward(b.scope, TIMEOUT)
+        assert st.recovery_attempts == 1
+        assert b.probe.counts() == (1, 1, 0)
+        assert b.probe.with({ mut seen => seen.cuts.clone() }) == [.Interrupted]
+        assert b.state() == .Connected
+        assert b.lines() == [r#"{"level":"warn","message":"Attempting bounded NVST recovery with a fresh keyframe: Timeout { idle_for: 2s }","type":"log"}"#]
+        assert st.forward(b.scope, TIMEOUT)
+        assert b.probe.counts() == (1, 1, 1)
+        assert b.state() == .Idle
+        assert b.scope.lifecycle.with({ mut current => current.context.is_none() })
+        let why = "NVST recovery failed after one attempt: Timeout { idle_for: 2s }"
+        let termination = r#"{"code":"nvst-recovery-exhausted","resumable":null,"source":"nvst-transport"}"#
+        assert b.lines() == [
+            "{\"code\":\"nvst-recovery-exhausted\",\"message\":\"$why\",\"termination\":$termination,\"type\":\"error\"}"
+            "{\"message\":\"$why\",\"status\":\"stopped\",\"termination\":$termination,\"type\":\"status\"}"
+        ]
+    }
+    b.release()
+}
+
+test "packet gaps leave recovery to the receiver" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        for first in [100u64, 200] { assert !st.forward(b.scope, gap(first)) }
+        assert st.recovery_attempts == 0
+        assert b.probe.counts() == (0, 0, 0)
+        assert b.probe.with({ mut seen => seen.cuts.is_empty() })
+        assert b.state() == .Connected
+        assert b.lines()[0] == r#"{"level":"warn","message":"Recovering NVST packet gap: 100..=131","type":"log"}"#
+    }
+    b.release()
+}
+
+test "a full decode queue asks for a keyframe and keeps the session" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        assert !st.forward(b.scope, .Dropped { reason: .MediaConsumerBackpressured })
+        assert st.recovery_attempts == 0 && b.probe.counts() == (1, 0, 0) && b.state() == .Connected
+        for value in b.drain() { assert said(value, "type") == "log" }
+    }
+    b.release()
+}
+
+test "an unexpected receiver stop reports its cause under the stable code" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        assert st.forward(b.scope, .Lifecycle { state: .Stopped { cause: .InputDeliveryFailed } })
+        assert b.probe.counts() == (0, 0, 1)
+        let events = b.drain()
+        assert said(events[0], "code") == "nvst-transport-stopped"
+        assert shown(events[0], "termination.code") == "\"nvst-transport-stopped\""
+        assert said(events[0], "message") == "NVST receiver stopped unexpectedly (cause=input-delivery-failed)"
+    }
+    b.release()
+}
+
+test "a closed decode path names the decoder error before it" {
+    let long = "x".repeat(400)
+    let kept = "x".repeat(240 - "H264 decoder error: V4L2 dequeue failed (os error 32)".len())
+    for (failed, ending) in [(false, ""), (true, " after H264 decoder error: V4L2 dequeue failed (os error 32)$kept")] {
+        let b = bench(0, Seen {})?
+        provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+            let st = feedback(true)
+            if failed { st.receive(b.scope, .DecoderError { codec: "H264", message: "V4L2 dequeue failed (os error 32)$long" }) }
+            assert st.forward(b.scope, .Dropped { reason: .MediaConsumerClosed })
+            let closed: Vec<str> = []
+            for value in b.drain() { if said(value, "code") == "media-consumer-closed" { closed.push(said(value, "message")) } }
+            assert closed == ["NVST receiver stopped because the decoded media path closed$ending"]
+        }
+        b.release()
+    }
+}
+
+test "the server's reason for ending a session is kept, once" {
+    for (shutdown_reason, reason, alive, extended, resumable) in [
+        (Option.Some(0x104u16), 0x38u32, false, 0x8003_0007u32, false)
+        (Option.Some(0x0206u16), 0x3bu32, true, 0x8003_000eu32, false)
+        (Option<u16>.None, 0x37u32, true, 0x8004_0010u32, true)
+    ] {
+        let b = bench(0, Seen {})?
+        provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+            let termination = transport.NvstServerTermination { wire_code: 0x8003_0023, shutdown_reason, reason, session_alive: alive, extended_code: extended }
+            for _ in 0..2 {
+                let st = feedback(true)
+                assert st.forward(b.scope, .ServerTermination { termination })
+            }
+            let events = b.drain()
+            assert events.len() == 2
+            assert said(events[0], "type") == "error" && said(events[1], "status") == "stopped"
+            let known = match shutdown_reason { .Some(n) => "$n", .None => "null" }
+            let disposition = if reason == 0x38 { "idle" } else { "error" }
+            for value in events {
+                assert shown(value, "termination") == "{\"code\":\"server-terminated\",\"disposition\":\"$disposition\",\"extendedCode\":$extended,\"reason\":$reason,\"resumable\":$resumable,\"sessionAlive\":$alive,\"shutdownReason\":$known,\"source\":\"nvst-server\",\"startId\":\"\",\"wireCode\":2147680291}"
+            }
+            assert b.probe.counts() == (0, 0, 1) && b.state() == .Idle
+        }
+        b.release()
+    }
+}
+
+test "a replaced session cannot change the new one" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        b.scope.lifecycle.with({ mut current => current.generation = 8 })
+        for event in [timer(4, 60, true), transport.NvstReceiveEvent.ServerTermination { termination: IDLE_KICK }] {
+            let st = feedback(true)
+            assert st.forward(b.scope, event)
+        }
+        assert b.drain().is_empty() && b.probe.counts() == (0, 0, 0) && b.state() == .Connected
+    }
+    b.release()
+}
+
+test "the server can end a session that is still being set up" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        b.scope.lifecycle.with({ mut current => current.state = .Idle })
+        let st = feedback(true)
+        assert st.forward(b.scope, .ServerTermination { termination: IDLE_KICK })
+        assert b.probe.counts() == (0, 0, 1) && b.drain().len() == 2
+    }
+    b.release()
+}
+
+test "timers and refused text reach the shell without touching the media" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.start_id = "timer-session"
+        for event in [timer(4, 60, true), transport.NvstReceiveEvent.UserInput, timer(5, 0, false), transport.NvstReceiveEvent.TextRejected { reason: "paste-queue-full" }] {
+            assert !st.forward(b.scope, event)
+        }
+        assert b.lines() == [
+            r#"{"active":true,"secondsLeft":60,"startId":"timer-session","timerType":4,"type":"session-timer"}"#
+            r#"{"active":false,"secondsLeft":0,"startId":"timer-session","timerType":4,"type":"session-timer"}"#
+            r#"{"active":false,"secondsLeft":0,"startId":"timer-session","timerType":5,"type":"session-timer"}"#
+            r#"{"reason":"paste-queue-full","startId":"timer-session","type":"text-input-error"}"#
+        ]
+        assert b.probe.counts() == (0, 0, 0) && b.state() == .Connected
+    }
+    b.release()
+}
+
+test "a full queue delays control events and keeps the newest of each" {
+    let b = bench(1, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.start_id = "cursor-session"
+        assert b.scope.output.send(busy())
+        for event in [timer(4, 60, true), transport.NvstReceiveEvent.UserInput] { assert !st.forward(b.scope, event) }
+        assert st.control.timer == .Some(transport.NvstSessionTimer { timer_type: 4, seconds_left: 0, active: false })
+        assert b.drain().len() == 1
+        st.control.flush(b.scope, st.start_id)
+        assert st.control.timer.is_none()
+        assert !st.forward(b.scope, .TextRejected { reason: "paste-queue-full" })
+        assert st.control.text_error == .Some("paste-queue-full")
+        assert shown(b.drain()[0], "active") == "false"
+        st.control.flush(b.scope, st.start_id)
+        assert st.control.text_error.is_none()
+        for captured in [true, false] {
+            assert !st.forward(b.scope, .CursorCapture { captured })
+            assert st.control.composited == .Some(captured)
+        }
+        assert said(b.drain()[0], "type") == "text-input-error"
+        st.control.flush(b.scope, st.start_id)
+        assert b.lines() == [r#"{"composited":false,"startId":"cursor-session","type":"cursor-capture"}"#]
+        st.control.flush(b.scope, st.start_id)
+        assert b.drain().is_empty()
+        st.control.composited = .Some(true)
+        b.scope.lifecycle.with({ mut current => current.generation += 1 })
+        st.control.flush(b.scope, st.start_id)
+        assert st.control.composited.is_none() && b.drain().is_empty()
+    }
+    b.release()
+}
+
+test "the cursor state is reported during setup and not after the end" {
+    let b = bench(1, Seen {})?
+    b.scope.lifecycle.with({ mut current => current.state = .Idle })
+    let control = ControlOutput { composited: .Some(false) }
+    assert b.scope.output.send(busy())
+    control.flush(b.scope, "cursor-setup")
+    assert control.composited == .Some(false)
+    let _ = b.drain()
+    control.flush(b.scope, "cursor-setup")
+    assert control.composited.is_none() && shown(b.drain()[0], "composited") == "false"
+    control.composited = .Some(true)
+    b.scope.lifecycle.with({ mut current => current.context = .None })
+    control.flush(b.scope, "cursor-setup")
+    assert control.composited.is_none() && b.drain().is_empty()
+    b.release()
+}
+
+priv fn end_session(move work: (SessionScope, Probe)) needs { std.sys.Clock, protocol.log.LogSink } {
+    let (scope, probe) = move work
+    provide { SessionLink.Fake(move probe) } {
+        let st = feedback(true)
+        let _ = st.forward(scope, .ServerTermination { termination: transport.NvstServerTermination { reason: 0x37, session_alive: true, extended_code: 0x8004_0010, shutdown_reason: .None, wire_code: 0x8004_0010 } })
+    }
+    scope.release()
+}
+
+test "the end of a session waits for room in a full queue" {
+    let b = bench(1, Seen {})?
+    assert b.scope.output.send(busy())
+    provide { Threads } {
+        let worker = std.sys.Thread.spawn((b.scope.share(), b.probe.share()), std.sys.Thread.Options {}, { move work => end_session(move work) })
+        let texts: Vec<str> = []
+        for _ in 0..3 { if b.events.recv_timeout(2_000_000_000) is .Ok(value) { texts.push("${said(value, "type")} ${shown(value, "termination.resumable")}") } }
+        match move worker {
+            .Ok(thread) => (move thread).join()
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; end_session(move arg); assert false }
+        }
+        assert texts == ["busy missing", "error true", "status true"]
+    }
+    assert b.probe.counts() == (0, 0, 1)
+    b.release()
+}
+
+test "running, paused and ready states are reported" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        b.scope.lifecycle.with({ mut current => current.state = .Idle })
+        let st = feedback(true)
+        for event in [
+            transport.NvstReceiveEvent.TransportReady { stage: "dtls" }
+            transport.NvstReceiveEvent.Lifecycle { state: .Running }
+            transport.NvstReceiveEvent.Lifecycle { state: .Paused }
+            transport.NvstReceiveEvent.InputReady { version: 2 }
+            transport.NvstReceiveEvent.InputUnavailable { reason: "reliable input data channel closed" }
+            transport.NvstReceiveEvent.Dropped { reason: .AwaitingStartOfFrame }
+            transport.NvstReceiveEvent.Dropped { reason: .UnexpectedSsrc { expected: 1, actual: 2 } }
+            transport.NvstReceiveEvent.FrameProgressStall { idle_for: 800_000_000, last_assembled_frame_index: .None, recovery_required: false }
+        ] { assert !st.forward(b.scope, event) }
+        assert b.state() == .Connected
+        assert b.lines() == [
+            r#"{"phase":"dtls","type":"nvst-transport-ready"}"#
+            r#"{"message":"NVST SRTP video receiver is running","status":"streaming","type":"status"}"#
+            r#"{"message":"NVST SRTP video receiver is paused","status":"paused","type":"status"}"#
+            r#"{"protocolVersion":2,"type":"input-ready"}"#
+            r#"{"reason":"reliable input data channel closed","type":"input-unavailable"}"#
+            r#"{"level":"debug","message":"Dropped NVST datagram: UnexpectedSsrc { expected: 1, actual: 2 }","type":"log"}"#
+            r#"{"level":"warn","message":"Produced-frame stall for 800ms; requested a fresh keyframe","type":"log"}"#
+        ]
+    }
+    b.release()
+}
+
+test "rumble is typed, belongs to its session and never waits" {
+    let b = bench(1, Seen {})?
+    let plain = transport.NvstControllerRumble { controller_id: 3, low_frequency: 65535, high_frequency: 12345, duration_ms: 65535, source_incarnation: .None }
+    let sony = transport.NvstControllerRumble { controller_id: 1, low_frequency: 0x4000, high_frequency: 0x8000, duration_ms: 0, source_incarnation: .Some(91) }
+    assert b.scope.rumble("start-7", plain)
+    assert !b.scope.rumble("start-7", plain)
+    assert b.lines() == [r#"{"controllerId":3,"durationMs":65535,"highFrequency":12345,"lowFrequency":65535,"startId":"start-7","type":"controller-rumble"}"#]
+    assert b.scope.rumble("start-7", sony)
+    assert b.lines() == [r#"{"controllerId":1,"durationMs":0,"highFrequency":32768,"lowFrequency":16384,"sourceIncarnation":91,"startId":"start-7","type":"controller-rumble"}"#]
+    b.scope.lifecycle.with({ mut current => current.state = .Idle })
+    assert b.scope.rumble("start-7", plain)
+    b.scope.lifecycle.with({ mut current => { current.state = .Connected; current.generation = 8 } })
+    assert b.scope.rumble("old-start", plain)
+    assert b.drain().is_empty()
+    b.release()
+}
+
+test "durations read as Rust prints them" {
+    let texts: Vec<str> = []
+    for ns in [0u64, 999, 1_000, 1_500, 800_000_000, 812_345_678, 1_000_000_000, 8_000_250_000, 3_600_000_000_000] { texts.push(engine.time.debug(ns)) }
+    assert texts == ["0ns", "999ns", "1µs", "1.5µs", "800ms", "812.345678ms", "1s", "8.00025s", "3600s"]
+}

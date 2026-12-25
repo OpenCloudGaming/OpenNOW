@@ -19,5 +19,24 @@ pub fn checked_since(earlier: std.time.Instant, later: std.time.Instant) -> Opti
     if later.ns < earlier.ns { .None } else { .Some(since(earlier, later)) }
 }
 
+/// `format!("{d:?}")`: the largest unit that fits, with only the decimals it needs.
+pub fn debug(ns: u64) -> str {
+    let (unit, name): (u64, str) =
+        if ns >= 1_000_000_000 { (1_000_000_000u64, "s") } else if ns >= 1_000_000 { (1_000_000u64, "ms") } else if ns >= 1_000 { (1_000u64, "µs") } else { (1u64, "ns") }
+    let out = "${ns / unit}"
+    let rest = ns % unit
+    if rest != 0 {
+        out.push(".")
+        let digit = unit / 10
+        while rest != 0 {
+            out.push("${rest / digit}")
+            rest %= digit
+            digit /= 10
+        }
+    }
+    out.push(name)
+    out
+}
+
 /// `d.as_secs_f64()`.
 pub fn seconds_of(d: std.time.Duration) -> f64 { d.ns.to_f64() / 1000000000.0 }

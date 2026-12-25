@@ -1,0 +1,127 @@
+/// The event loop of one NVST session, on its own thread.
+namespace engine.session
+
+const INPUT_POLL_NS: u64 = 250_000
+
+pub linear struct SessionEvents {
+    pub start_id: str
+    pub nvst_events: std.sync.Channel<transport.NvstReceiveEvent>
+    pub media_feedback: Option<std.sync.Channel<platform.MediaFeedback>>
+    pub captured_input: Option<platform.CapturedInputQueue>
+    pub tuning: InputTuning
+}
+
+/// What outlives the loop. The media threads may still report drops while they stop.
+pub linear struct PendingMediaFeedback {
+    pub receiver: Option<std.sync.Channel<platform.MediaFeedback>>
+    pub reports: engine.QueueDropReports
+}
+
+/// Runs until the session ends or another replaces it.
+pub fn SessionScope.run(s: SessionScope, move events: SessionEvents) -> PendingMediaFeedback needs { SessionLink, std.sys.Clock, protocol.log.LogSink } {
+    let SessionEvents { start_id, nvst_events, media_feedback, captured_input, tuning } = move events
+    let st = FeedbackState.new(start_id, false, engine.time.now())
+    st.previous_socket_bytes = SessionLink.socket_receive_bytes() ?? 0
+    set_text_ready(captured_input, s.generation, false)
+    let rumble: [Option<transport.NvstControllerRumble>; 4] = [.None; 4]
+    let pump = InputPump { tuning }
+    loop {
+        st.control.flush(s, st.start_id)
+        if media_feedback is .Some(feedback) {
+            while feedback.try_recv() is .Ok(report) { st.receive(s, report) }
+        }
+        st.drops.flush(s.output, engine.time.now(), false)
+        if !s.is_current() { break }
+        st.forward_rumble(s, mut rumble)
+        if captured_input is .Some(queue) { if pump.turn(mut st, s, queue) { break } }
+        match nvst_events.recv_timeout(INPUT_POLL_NS) {
+            .Ok(event) => {
+                match event {
+                    .InputReady { .. } => {
+                        st.input_available = true
+                        pump.sent_settings = .None
+                        set_text_ready(captured_input, s.generation, true)
+                    }
+                    .InputUnavailable { .. } => {
+                        st.input_available = false
+                        set_text_ready(captured_input, s.generation, false)
+                    }
+                    .FrameProgressStall { .. } => st.transport_stalled = true
+                    .RecoveryNeeded { recovery } => if recovery is .FrameProgress { .. } { st.transport_stalled = true }
+                    .FrameProgressResumed => st.transport_stalled = false
+                    _ => {}
+                }
+                if st.forward(s, event) { break }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                s.terminate("nvst-event-channel-closed", "NVST receiver event channel closed unexpectedly")
+                break
+            }
+        }
+        if st.watch_decoder(s) { break }
+        let receiving = match SessionLink.socket_receive_bytes() { .Some(bytes) => bytes > st.previous_socket_bytes, .None => false }
+        if st.telemetry_started || receiving {
+            st.telemetry_started = true
+            st.flush_telemetry(s)
+        }
+    }
+    set_text_ready(captured_input, s.generation, false)
+    st.drops.flush(s.output, engine.time.now(), true)
+    pump.release()
+    match move captured_input { .Some(queue) => platform.CapturedInputQueue.release(move queue), .None => () }
+    std.sync.Channel.release(move nvst_events)
+    let FeedbackState { drops, .. } = st
+    PendingMediaFeedback { receiver: move media_feedback, reports: move drops }
+}
+
+priv fn set_text_ready(queue: Option<platform.CapturedInputQueue>, generation: u64, ready: bool) {
+    if queue is .Some(q) { q.set_text_ready(generation, ready) }
+}
+
+/// Keeps the newest command of each controller until the shell takes it.
+priv fn FeedbackState.forward_rumble(mut st: FeedbackState, s: SessionScope, mut waiting: [Option<transport.NvstControllerRumble>; 4]) needs { SessionLink } {
+    let fresh = SessionLink.take_rumble()
+    st.drops.record("controller-rumble-coalesced", fresh.coalesced)
+    for command in fresh.commands {
+        let .Some(c) = command else { continue }
+        let slot = c.controller_id.to_u64()
+        if waiting[slot].is_some() { st.drops.record("controller-rumble-coalesced", 1) }
+        waiting[slot] = .Some(c)
+    }
+    for i in 0..4u64 {
+        if waiting[i] is .Some(c) { if s.rumble(st.start_id, c) { waiting[i] = .None } }
+    }
+}
+
+/// Asks for a keyframe when the decoder stops giving frames back, then restarts reception, then ends
+/// the session. `true` means it ended.
+priv fn FeedbackState.watch_decoder(mut st: FeedbackState, s: SessionScope) -> bool needs { SessionLink, std.sys.Clock, protocol.log.LogSink } {
+    let .Some(timings) = st.decode_timings else { return false }
+    let sample = engine.DecodeProgressSample {
+        epoch: timings.epoch, epoch_started_at: timings.epoch_started_at, in_flight: timings.in_flight
+        oldest_in_flight_at: timings.oldest_in_flight_at, last_output_at: timings.last_output_at
+    }
+    let last_assembled_at: Option<std.time.Instant> = .None
+    if sample.in_flight == 0 {
+        if SessionLink.frame_stage_timings() is .Some(stage) && stage.last_assembled_at is .Some(ns) { last_assembled_at = .Some(std.time.Instant { ns }) }
+    }
+    let policy = SessionLink.decode_progress_policy()
+    match st.decode_progress.poll(sample, st.transport_stalled, last_assembled_at, engine.time.now(), policy) {
+        .Some(.KeyframeRequested { idle_for, in_flight }) => {
+            SessionLink.request_keyframe()
+            s.log("warn", "Decoder produced no frame for ${engine.time.debug(idle_for.ns.to_u64())} with $in_flight frame(s) outstanding; requested a keyframe")
+        }
+        .Some(.RecoveryNeeded { idle_for, in_flight }) => {
+            let reason = "decoder stall: no output for ${engine.time.debug(idle_for.ns.to_u64())} with $in_flight frame(s) outstanding"
+            if s.attempt_recovery(mut st.recovery_attempts, reason) { return true }
+            st.decode_recovery_deadline = .Some(engine.time.after(engine.time.now(), policy.recovery_grace))
+        }
+        .None => {}
+    }
+    if st.decode_progress.stage() != .RecoveryRequired { st.decode_recovery_deadline = .None }
+    let .Some(deadline) = st.decode_recovery_deadline else { return false }
+    if engine.time.now() < deadline { return false }
+    s.terminate("nvst-recovery-exhausted", "Decoder did not resume output after NVST recovery")
+    true
+}

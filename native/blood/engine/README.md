@@ -17,12 +17,17 @@ Port of `opennow-streamer-core`.
 | `webrtc/signaling.blood` | the connection in `webrtc/signaling.rs` |
 | `webrtc/input.blood` | `InputState` from `webrtc/input.rs` |
 | `webrtc/answer.blood`, `webrtc/progress.blood` | `webrtc/sdp.rs`, and `Progress` from `webrtc/mod.rs` |
+| `session/session.blood`, `receive.blood`, `feedback.blood`, `captured.blood`, `input_packets.blood` | the NVST event loop in `lib.rs`: transport events, decoder reports and telemetry, captured input and its packets |
+| `session/scope.blood`, `lifecycle.blood`, `link.blood` | `Lifecycle`, the terminal events and `NvstSessionResources` from `lib.rs` |
+| `session/debug.blood` | the `{:?}` text of transport values that reach a message |
 | `uri.blood` | the `http` crate's URI rules |
 | `time.blood` | `Instant` arithmetic |
 | `parity/` | runs the ported code and the Rust source on the same generated inputs: `parity/rust/run.sh` |
 
-Not ported yet: the WebRTC session worker, the microphone, and the
-engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
+Not ported yet: the WebRTC session worker, the microphone, and `Engine` itself with its commands and
+recording. These Rust tests come with them: the two in `startup.rs` that drive `Engine`,
+`queue_drop_shutdown_preserves_invalidated_and_late_producer_feedback`, and
+`active_video_telemetry_requires_a_network_ping_sample`, which needs the UDP receiver.
 
 ## Interface changes
 
@@ -42,3 +47,8 @@ engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
 - `RtspClient`, `NvstControlPing`, `PreparedNvstRtspSession` and `ActiveNvstRtspSession` are linear. Where Rust
   drops them, call `release`, or `shutdown` for the active session.
 - `Signaling.connect` takes the TLS settings, and `cancelled` as a function. Release the `Signaling` when done.
+- The event loop reaches the transport, decoder and recorder through the service `session.SessionLink`, which
+  replaces the trait `NvstSessionResources` and the loop's `MediaRuntime`. The thread that calls
+  `SessionScope.run` provides a layer of it. `SessionScope` holds the event sender, lifecycle and generation.
+- `InputTuning.from_env` reads the mouse variables before the loop starts, because a thread cannot.
+- A paste leaves the input queue once, so the loop holds it until the transport takes it.
