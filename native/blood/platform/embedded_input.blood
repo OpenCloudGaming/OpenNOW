@@ -1,0 +1,167 @@
+/// The shell's way in: what Qt and SDL capture while the stream has the input focus.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum EmbeddedLocalAction { Guide, Screenshot, RecordingToggle }
+
+/// Turning capture on and off, and what a controller sends meanwhile, happen one after the other, so a
+/// held button can never follow the event that lets go of it.
+@derive(Copy)
+priv struct CaptureState {
+    active: bool = false
+    /// The controllers that sent something, with the bitmap of connected ones they reported last.
+    gamepads: [Option<u16>; 4] = [.None; 4]
+}
+
+priv linear enum RawReader {
+    None
+    X11(LinuxXInputController)
+    Windows(WindowsRawInputController)
+}
+
+/// A handle: each thread takes its own [[EmbeddedInputCapture.share]] and releases it.
+pub linear struct EmbeddedInputCapture {
+    queue: CapturedInputQueue
+    state: Shared<std.sync.Mutex<CaptureState>>
+    raw: Shared<std.sync.Mutex<RawReader>>
+}
+
+priv fn RawReader.stop(move r: RawReader) needs { EmbeddedInputHost } {
+    match move r { .X11(controller) => controller.stop(), .Windows(controller) => controller.stop(), .None => () }
+}
+
+pub bundle EmbeddedInputHost = { XInputHost, RawInputHost }
+
+pub fn EmbeddedInputCapture.new(move queue: CapturedInputQueue) -> EmbeddedInputCapture {
+    EmbeddedInputCapture { queue: move queue, state: Shared.new_mutex(CaptureState {}), raw: Shared.new_mutex(RawReader.None) }
+}
+
+pub fn EmbeddedInputCapture.share(c: EmbeddedInputCapture) -> EmbeddedInputCapture {
+    EmbeddedInputCapture { queue: c.queue.share(), state: c.state.share(), raw: c.raw.share() }
+}
+
+/// The last release stops the raw mouse reader.
+pub fn EmbeddedInputCapture.release(move c: EmbeddedInputCapture) needs { EmbeddedInputHost } {
+    let EmbeddedInputCapture { queue, state, raw } = move c
+    Shared.release_mutex_with(move raw) { move reader => reader.stop() }
+    Shared.release_mutex(move state)
+    queue.release()
+}
+
+pub fn EmbeddedInputCapture.queue(c: EmbeddedInputCapture) -> CapturedInputQueue { c.queue.share() }
+
+/// Keeps `input` while capture is on. A controller that lets go of everything is heard afterwards too.
+pub fn EmbeddedInputCapture.submit(c: EmbeddedInputCapture, input: CapturedInput) needs { std.sys.Clock } {
+    let at = std.time.Instant { ns: std.sys.Clock.now() }
+    c.state.with_mutex { mut state =>
+        if state.admit(input) {
+            c.queue.push(input, at)
+        } else if input is .Gamepad { controller_id, bitmap, .. } {
+            if controller_id < 4 && input == CapturedInput.neutral(controller_id, bitmap) { c.queue.release_gamepad(controller_id, bitmap, at) }
+        }
+    }
+}
+
+/// Whether `input` goes to the stream now.
+priv fn CaptureState.admit(mut s: CaptureState, input: CapturedInput) -> bool {
+    if input is .Gamepad { controller_id, bitmap, .. } {
+        if controller_id >= 4 || (!s.active && input != CapturedInput.neutral(controller_id, bitmap)) { return false }
+        for at in 0..4 { if s.gamepads[at].is_some() { s.gamepads[at] = .Some(bitmap) } }
+        s.gamepads[controller_id.to_u64()] = .Some(bitmap)
+    }
+    s.active
+}
+
+pub fn EmbeddedInputCapture.submit_local_action(c: EmbeddedInputCapture, action: EmbeddedLocalAction) needs { std.sys.Clock } {
+    c.submit(match action { .Guide => .Guide, .Screenshot => .Screenshot, .RecordingToggle => .RecordingToggle })
+}
+
+pub fn EmbeddedInputCapture.submit_text(c: EmbeddedInputCapture, bytes: [u8]) needs { std.sys.Clock } fails { protocol.text_input.TextInputError } {
+    let at = std.time.Instant { ns: std.sys.Clock.now() }
+    c.state.with_mutex { state =>
+        if !state.active { fail protocol.text_input.TextInputError.Unavailable }
+        c.queue.submit_text(bytes, at)?
+    }
+}
+
+/// Turns capture on or off, and returns whether a raw reader now sends the mouse's motion. `window` is
+/// the X11 or Windows handle of the stream's window, or 0.
+pub fn EmbeddedInputCapture.set_active(c: EmbeddedInputCapture, active: bool, relative_mouse: bool, window: u64) -> bool needs { EmbeddedInputHost } {
+    let at = std.time.Instant { ns: std.sys.Clock.now() }
+    c.state.with_mutex { mut state =>
+        if !active {
+            c.queue.discard_text()
+            if state.active {
+                for id in 0..4u64 {
+                    if state.gamepads[id] is .Some(bitmap) { c.queue.release_gamepad(id.to_u8(), bitmap, at) }
+                    state.gamepads[id] = .None
+                }
+            }
+        }
+        state.active = active
+        let raw = c.set_raw_capture(active, relative_mouse, window)
+        c.queue.set_mouse_settings(if raw && std.os.target() is .Windows { local_mouse_settings() } else { UNACCELERATED_MOUSE })
+        raw
+    }
+}
+
+priv fn EmbeddedInputCapture.set_raw_capture(c: EmbeddedInputCapture, active: bool, relative_mouse: bool, window: u64) -> bool needs { EmbeddedInputHost } {
+    match std.os.target() {
+        .Linux => {
+            let enabled = x11_raw_capture_enabled(active, relative_mouse, window)
+            c.raw.with_mutex { mut reader =>
+                if enabled && reader is .None { RawReader.stop(std.mem.replace(mut reader, start_x11(c.queue.share()))) }
+                match reader {
+                    .X11(controller) => {
+                        controller.set_enabled(enabled)
+                        enabled
+                    }
+                    _ => false
+                }
+            }
+        }
+        .Windows => {
+            let enabled = raw_capture_enabled(active, relative_mouse)
+            c.raw.with_mutex { mut reader =>
+                if active && window != 0 && reader is .None { RawReader.stop(std.mem.replace(mut reader, start_windows(window, c.queue.share()))) }
+                match reader {
+                    .Windows(controller) => {
+                        if window != 0 { controller.set_foreground_owner(window) }
+                        controller.set_capture(enabled, relative_mouse)
+                        enabled
+                    }
+                    _ => false
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn start_x11(move queue: CapturedInputQueue) -> RawReader needs { EmbeddedInputHost } {
+    let started = try LinuxXInputController.start(move queue)
+    match move started {
+        .Ok(controller) => .X11(move controller)
+        .Err(e) => {
+            protocol.log.LogSink.stderr("Embedded XInput2 capture unavailable: ${e.message}")
+            .None
+        }
+    }
+}
+
+priv fn start_windows(window: u64, move queue: CapturedInputQueue) -> RawReader needs { EmbeddedInputHost } {
+    let started = try WindowsRawInputController.start(window, move queue)
+    match move started {
+        .Ok(controller) => .Windows(move controller)
+        .Err(e) => {
+            protocol.log.LogSink.stderr("Embedded Raw Input capture unavailable: ${e.message}")
+            .None
+        }
+    }
+}
+
+fn x11_raw_capture_enabled(active: bool, relative_mouse: bool, window: u64) -> bool { raw_capture_enabled(active, relative_mouse) && window != 0 }
+
+/// Qt owns the absolute position, buttons and wheel as one ordered stream. A raw reader that sent
+/// buttons then would race it, and a click could land where the pointer was before.
+fn raw_capture_enabled(active: bool, relative_mouse: bool) -> bool { active && relative_mouse }

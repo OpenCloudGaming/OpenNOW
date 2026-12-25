@@ -60,10 +60,11 @@ fn LinuxXInputController.stop(move c: LinuxXInputController) needs { XInputHost 
     let LinuxXInputController { mouse, stop_fd, worker } = move c
     let _ = mouse.set_enabled(false)
     mouse.release_buttons()
-    let _ = platform_linux.sys.C.write(stop_fd, [1u8, 0, 0, 0, 0, 0, 0, 0], 8)
+    let linux = std.os.target() is .Linux
+    if linux { let _ = platform_linux.sys.C.write(stop_fd, [1u8, 0, 0, 0, 0, 0, 0, 0], 8) }
     std.sys.Thread.join(move worker)
     mouse.release()
-    let _ = platform_linux.sys.C.close(stop_fd)
+    if linux { let _ = platform_linux.sys.C.close(stop_fd) }
 }
 
 priv fn run_xinput(move start: XInputStart) needs { XInputHost } {

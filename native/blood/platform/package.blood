@@ -8,5 +8,37 @@ Package {
         Dep { name: "platform_windows", allow_ffi: true }
         Dep { name: "protocol", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["@indirect", "GetLastError", "MoveFileExW", "eventfd", "opennow_x11_scan_raw", "renameat2", "renamex_np"] }
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "CreateWindowExW"
+            "DefWindowProcW"
+            "DestroyWindow"
+            "DispatchMessageW"
+            "GetCurrentThread"
+            "GetForegroundWindow"
+            "GetLastError"
+            "GetMessageW"
+            "GetModuleHandleW"
+            "GetRawInputData"
+            "GetWindowLongPtrW"
+            "MoveFileExW"
+            "PostMessageW"
+            "PostQuitMessage"
+            "RegisterClassW"
+            "RegisterRawInputDevices"
+            "SendInput"
+            "SetThreadPriority"
+            "SetWindowLongPtrW"
+            "SystemParametersInfoW"
+            "TranslateMessage"
+            "eventfd"
+            "memcpy"
+            "opennow_raw_input_procedure"
+            "opennow_x11_scan_raw"
+            "renameat2"
+            "renamex_np"
+        ]
+        windows: Link { libs: ["user32"] }
+    }
 }

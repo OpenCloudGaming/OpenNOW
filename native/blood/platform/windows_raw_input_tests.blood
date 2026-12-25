@@ -1,0 +1,112 @@
+namespace platform
+
+priv const OURS: u64 = 42
+
+test "buttons keep one owner while the mouse mode changes" {
+    provide { std.sys.Clock.Live } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let state = RawInputState.new(OURS, queue.share())
+        defer state.release()
+        state.handle(RawInput { button_flags: 0x01 }, OURS)
+        assert queue.take() == .None
+        let _ = state.mouse.set_enabled(true)
+        state.handle(RawInput { button_flags: 0x01 | 0x04 }, OURS)
+        state.relative.with { r => r.store(true, .Release) }
+        state.handle(RawInput { button_flags: 0x01 }, OURS)
+        state.relative.with { r => r.store(false, .Release) }
+        state.handle(RawInput { button_flags: 0x02 }, OURS)
+        assert queue.take() == .Some(.MouseButton { button: 1, pressed: true })
+        assert queue.take() == .Some(.MouseButton { button: 3, pressed: true })
+        assert queue.take() == .Some(.MouseButton { button: 1, pressed: false })
+        let _ = state.mouse.set_enabled(false)
+        state.mouse.release_buttons()
+        assert queue.take() == .Some(.MouseButton { button: 3, pressed: false })
+        assert queue.take() == .None
+    }
+}
+
+test "motion needs a relative report, relative mode and our window in front" {
+    provide { std.sys.Clock.Live } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let state = RawInputState.new(OURS, queue.share())
+        defer state.release()
+        let _ = state.mouse.set_enabled(true)
+        let moved = RawInput { x: 5, y: -7 }
+        state.handle(moved, OURS)
+        state.relative.with { r => r.store(true, .Release) }
+        state.handle(moved, OURS + 1)
+        state.handle(RawInput { flags: 1, x: 5, y: -7 }, OURS)
+        state.handle(RawInput { kind: 1, x: 5, y: -7 }, OURS)
+        assert queue.take() == .None
+        state.handle(moved, OURS)
+        assert queue.take() == .Some(.MouseMove { delta_x: 5, delta_y: -7 })
+    }
+}
+
+test "behind another window only the release of a sent button counts" {
+    provide { std.sys.Clock.Live } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let state = RawInputState.new(OURS, queue.share())
+        defer state.release()
+        let _ = state.mouse.set_enabled(true)
+        state.handle(RawInput { button_flags: 0x100 }, OURS)
+        state.handle(RawInput { button_flags: 0x01 | 0x200 | 0x400, button_data: 120 }, 0)
+        state.handle(RawInput { button_flags: 0x400, button_data: 0xff88 }, OURS)
+        state.handle(RawInput { button_flags: 0x800, button_data: 120 }, OURS)
+        assert queue.take() == .Some(.MouseButton { button: 5, pressed: true })
+        assert queue.take() == .Some(.MouseButton { button: 5, pressed: false })
+        assert queue.take() == .Some(.MouseWheel { delta_x: 0, delta_y: -120 })
+        assert queue.take() == .Some(.MouseWheel { delta_x: 120, delta_y: 0 })
+        assert queue.take() == .None
+    }
+}
+
+test "the structures have the sizes Windows expects" {
+    assert std.mem.size_of<WindowClass>() == 72
+    assert std.mem.size_of<RawInputDevice>() == 16
+    assert std.mem.size_of<RawInput>() == 48
+    assert std.mem.size_of<WindowMessage>() == 48
+}
+
+@repr(C) @derive(Copy)
+priv struct MouseInput {
+    kind: u32 = 0
+    x: i32
+    y: i32
+    data: u32 = 0
+    flags: u32
+    time: u32 = 0
+    extra: u64 = 0
+}
+
+@target(os: "windows")
+priv shareable extern service SendInputCall {
+    fn send(count: u32, input: MouseInput, bytes: i32) -> u32 = "SendInput";
+}
+
+test "Windows delivers a moved mouse to the reader, which stops when asked" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { RawInputHost, SendInputCall } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let controller = WindowsRawInputController.start(RawInputCalls.foreground_window(), queue.share())?
+        defer controller.stop()
+        let settings = local_mouse_settings()
+        assert settings.speed >= 1 && settings.speed <= 20
+        controller.set_capture(true, true)
+        std.sys.Clock.sleep(std.time.millis(100))
+        controller.set_foreground_owner(RawInputCalls.foreground_window())
+        assert std.mem.size_of<MouseInput>() == 40
+        assert SendInputCall.send(1, MouseInput { x: 9, y: 4, flags: 1 }, 40) == 1
+        let moved: Option<CapturedInput> = .None
+        for _ in 0..200 {
+            moved = queue.take()
+            if moved.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert moved == .Some(.MouseMove { delta_x: 9, delta_y: 4 })
+    } }
+}
