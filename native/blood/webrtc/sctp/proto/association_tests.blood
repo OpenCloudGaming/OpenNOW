@@ -1,0 +1,896 @@
+namespace webrtc.sctp.proto
+
+priv const T0: u64 = 1_000_000_000
+
+/// An established server whose peer sent nothing yet: the next TSN is 1 and the next reset request is 7.
+priv fn established() -> Association {
+    let a = Association.new(false, 1200, 65536, 65536, Secrets { tag: 1, initial_tsn: 1, cookie: [] }, T0)
+    a.state = .Established
+    a.reset.peer_last_rsn = 6
+    a.rwnd = 100_000
+    a.use_forward_tsn = true
+    a
+}
+
+priv fn with_stream(id: u16) -> Association {
+    let a = established()
+    let _ = a.get_or_create_stream(id)
+    a
+}
+
+/// A whole message arrives. `kind` is `whole`, `begin`, `end` or `unordered begin`.
+priv fn arrive(mut a: Association, id: u16, tsn: u32, ssn: u16, kind: str, text: str) fails { ProtoError } {
+    let raw: [u8] = text
+    handle_data(mut a, DataHeader {
+        unordered: kind.contains("unordered")
+        beginning_fragment: kind == "whole" || kind.contains("begin")
+        ending_fragment: kind == "whole" || kind == "end"
+        immediate_sack: false
+        tsn, stream_identifier: id, stream_sequence_number: ssn, payload_type: .Binary, from: 0, to: raw.len()
+    }, raw)?
+}
+
+priv fn next_text(mut a: Association, id: u16) -> str {
+    match try a.read_stream(id) {
+        .Ok(m) => match m { .Some(x) => std.bytes.to_str(x.data) ?? "?", .None => "nothing" },
+        .Err(e) => "$e",
+    }
+}
+
+/// The peer asks to reset `ids` after `last_tsn`.
+priv fn peer_resets(mut a: Association, rsn: u32, last_tsn: u32, ids: Vec<u16>) fails { ProtoError } {
+    peer_resets_and_acks(mut a, rsn, 0xFFFF_FFFF, last_tsn, ids)?
+}
+
+priv fn peer_resets_and_acks(mut a: Association, rsn: u32, acked: u32, last_tsn: u32, ids: Vec<u16>) fails { ProtoError } {
+    a.handle_reconfig_param(.OutgoingReset(OutgoingReset {
+        request_sequence_number: rsn, response_sequence_number: acked, sender_last_tsn: last_tsn, stream_identifiers: ids.clone()
+    }))?
+}
+
+priv fn peer_answers(mut a: Association, rsn: u32, result: ReconfigResult) fails { ProtoError } {
+    a.handle_reconfig_param(.ReconfigResponse(ReconfigResponse { response_sequence_number: rsn, result }))?
+}
+
+priv fn add_request(mut a: Association, rsn: u32, id: u16) {
+    a.reset.requests.push(ResetRequest { wire: OutgoingReset { request_sequence_number: rsn, stream_identifiers: [id] }, streams: [id] })
+}
+
+priv fn add_active(mut a: Association, rsn: u32, id: u16) {
+    add_request(mut a, rsn, id)
+    a.reset.active = .Some(rsn)
+}
+
+priv fn add_queued(mut a: Association, rsn: u32, id: u16) {
+    add_request(mut a, rsn, id)
+    a.control.push_back(.Reset(rsn))
+}
+
+priv fn start_reconfig_timer(mut a: Association) { a.timers.start(.Reconfig, T0, a.rto.rto()) }
+
+priv fn running(a: Association, t: Timer) -> bool { a.timers.at[index(t)].is_some() }
+
+priv fn events(mut a: Association) -> Vec<AssociationEvent> {
+    let all: Vec<AssociationEvent> = []
+    while a.poll() is .Some(e) { all.push(e) }
+    all
+}
+
+priv fn count(all: Vec<AssociationEvent>, wanted: AssociationEvent) -> u64 {
+    let n: u64 = 0
+    for e in all { if e == wanted { n += 1 } }
+    n
+}
+
+priv fn send(mut a: Association) -> u64 { match a.poll_transmit(T0) { .Some(q) => q.len(), .None => 0 } }
+
+priv fn pending(id: u16, text: str) -> DataChunk {
+    let raw: [u8] = text
+    DataChunk { stream_identifier: id, beginning_fragment: true, ending_fragment: true, user_data: raw.to_vec() }
+}
+
+priv fn inflight(mut a: Association, id: u16, ssn: u16, tsn: u32) {
+    let c = pending(id, "inflight")
+    c.tsn = tsn
+    c.stream_sequence_number = ssn
+    c.nsent = 1
+    c.marked_abandoned = true
+    c.all_inflight = true
+    a.inflight.push(move c)
+}
+
+priv fn skip(mut a: Association, tsn: u32, id: u16, ssn: u16) fails { ProtoError } {
+    let c = Chunk.ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: tsn, streams: [ForwardTsnStream { identifier: id, sequence: ssn }] })
+    handle_chunk(mut a, CommonHeader {}, c, [], T0)?
+}
+
+priv fn skip_interleaved(mut a: Association, tsn: u32, id: u16, unordered: bool, mid: u32) fails { ProtoError } {
+    let c = Chunk.IForwardTsn(IForwardTsnChunk { new_cumulative_tsn: tsn, streams: [IForwardTsnStream { identifier: id, unordered, mid }] })
+    handle_chunk(mut a, CommonHeader {}, c, [], T0)?
+}
+
+priv fn skip_unordered(mut a: Association, tsn: u32) fails { ProtoError } {
+    handle_chunk(mut a, CommonHeader {}, .ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: tsn }), [], T0)?
+}
+
+test "closing states" {
+    let a = established()
+    for s in [AssociationState.Closed, .CookieWait, .CookieEchoed, .Established] {
+        a.state = s
+        assert !a.is_closing()
+    }
+    for s in [AssociationState.ShutdownSent, .ShutdownAckSent, .ShutdownReceived] {
+        a.state = s
+        assert a.is_closing() && !a.is_closed()
+    }
+}
+
+test "an in-progress answer does not count as a failed attempt" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    start_reconfig_timer(mut a)
+    peer_answers(mut a, 7, .InProgress)?
+    a.timers.restart_if_stale(.Reconfig, T0, a.rto.rto())
+    let .Some(at) = a.timers.at[index(.Reconfig)] else { return }
+    a.handle_timeout(at)
+    assert a.reset.find_request(7).is_some()
+    assert a.will_retransmit_reconfig
+    assert a.timers.retrans[index(.Reconfig)] == 0
+}
+
+test "only a successful answer completes a reset" {
+    for result in [ReconfigResult.SuccessNop, .SuccessPerformed, .Denied, .ErrorWrongSsn, .ErrorRequestAlreadyInProgress, .ErrorBadSequenceNumber, .InProgress, .Unknown] {
+        let a = established()
+        a.reset.pending_completions.add(1)
+        add_active(mut a, 7, 1)
+        peer_answers(mut a, 7, result)?
+        assert (a.poll() == .Some(.ResetComplete(1))) == (result == .SuccessNop || result == .SuccessPerformed)
+    }
+}
+
+test "a denied reset is reported and keeps the id blocked" {
+    let a = established()
+    a.reset.pending_completions.add(1)
+    add_active(mut a, 7, 1)
+    peer_answers(mut a, 7, .Denied)?
+    assert a.poll() == .Some(.ResetFailed(1))
+    assert !a.reset.pending_completions.contains(1)
+    assert (try a.open_stream(1)).err() == .Some(.StreamResetPending)
+}
+
+test "every generation gets its own completion" {
+    let a = with_stream(1)
+    retire_stream(mut a, 1, 0)
+    let _ = a.get_or_create_stream(1)
+    retire_stream(mut a, 1, 0)
+    complete(mut a, 1)
+    complete(mut a, 1)
+    let all = events(mut a)
+    assert count(all, .Finished(1)) == 2 && count(all, .ResetComplete(1)) == 2
+}
+
+/// Two generations of stream 1 are answered with these results. Returns the completions.
+priv fn answer_two(mut a: Association, first: ReconfigResult, second: ReconfigResult) -> u64 fails { ProtoError } {
+    a.reset.pending_completions.add(1)
+    a.reset.pending_completions.add(1)
+    add_request(mut a, 7, 1)
+    add_request(mut a, 8, 1)
+    a.reset.active = .Some(7)
+    peer_answers(mut a, 7, first)?
+    a.reset.active = .Some(8)
+    peer_answers(mut a, 8, second)?
+    count(events(mut a), .ResetComplete(1))
+}
+
+test "answers to overlapping generations" {
+    let a = established()
+    assert answer_two(mut a, .SuccessPerformed, .SuccessPerformed)? == 2
+    assert (try a.open_stream(1)).is_ok()
+    let b = established()
+    assert answer_two(mut b, .SuccessPerformed, .Denied)? == 1
+    assert (try b.open_stream(1)).err() == .Some(.StreamResetPending)
+    let c = established()
+    assert answer_two(mut c, .Denied, .SuccessPerformed)? == 1
+}
+
+test "a peer's request acknowledges ours" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    start_reconfig_timer(mut a)
+    peer_resets_and_acks(mut a, 7, 7, 0, [])?
+    assert a.reset.find_request(7).is_none()
+    assert !running(a, .Reconfig)
+}
+
+test "a request that was not sent cannot be acknowledged" {
+    for unrelated in [false, true] {
+        for by_answer in [false, true] {
+            let a = with_stream(1)
+            if unrelated {
+                add_active(mut a, 99, 2)
+                start_reconfig_timer(mut a)
+            }
+            peer_resets(mut a, 7, 0, [1])?
+            let ours = a.reset.requests[a.reset.requests.len() - 1].wire.request_sequence_number
+            assert ours != 99
+            if by_answer { peer_answers(mut a, ours, .SuccessPerformed)? } else { peer_resets_and_acks(mut a, 8, ours, 0, [3])? }
+            assert a.reset.find_request(ours).is_some()
+            assert count(events(mut a), .ResetComplete(1)) == 0
+        }
+    }
+}
+
+test "a second request waits until the first is answered" {
+    let a = with_stream(1)
+    add_active(mut a, 99, 2)
+    start_reconfig_timer(mut a)
+    peer_resets(mut a, 7, 0, [1])?
+    let ours = a.reset.requests[1].wire.request_sequence_number
+    assert send(mut a) > 0
+    assert a.reset.active == .Some(99) && a.control.len() == 1
+    peer_answers(mut a, 99, .SuccessPerformed)?
+    assert send(mut a) > 0
+    assert a.reset.active == .Some(ours) && a.control.is_empty()
+}
+
+test "a stream is not writable while its reset is pending" {
+    let a = established()
+    a.reset.pending_completions.add(1)
+    add_active(mut a, 7, 1)
+    let _ = a.get_or_create_stream(1)
+    assert !a.is_writable(1)
+    let b = with_stream(1)
+    assert b.is_writable(1)
+    add_active(mut b, 7, 1)
+    assert !b.is_writable(1)
+}
+
+test "a completed reset restarts the sequence number and leaves the write half as it was" {
+    let a = with_stream(1)
+    a.streams.items[0].sequence_number = 9
+    a.streams.items[0].writable = false
+    add_active(mut a, 7, 1)
+    peer_answers(mut a, 7, .SuccessPerformed)?
+    assert a.streams.items[0].sequence_number == 0
+    assert !a.is_writable(1)
+}
+
+test "one buffered request is sent at a time" {
+    let a = established()
+    add_queued(mut a, 7, 1)
+    add_queued(mut a, 8, 2)
+    assert send(mut a) > 0
+    assert a.reset.active == .Some(7) && a.control.len() == 1 && a.reset.find_request(8).is_some()
+    peer_answers(mut a, 7, .SuccessPerformed)?
+    assert send(mut a) > 0
+    assert a.reset.active == .Some(8) && a.control.is_empty()
+}
+
+test "closing drops buffered requests" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    add_queued(mut a, 8, 2)
+    start_reconfig_timer(mut a)
+    a.close()
+    assert send(mut a) == 0
+    assert a.reset.active.is_none() && a.reset.requests.is_empty()
+}
+
+test "an in-progress answer keeps later requests buffered" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    add_queued(mut a, 8, 2)
+    start_reconfig_timer(mut a)
+    peer_answers(mut a, 7, .InProgress)?
+    assert a.reset.find_request(7).is_some()
+    let _ = send(mut a)
+    assert a.reset.active == .Some(7) && a.control.len() == 1
+}
+
+test "a local reset waits for the one in flight" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    start_reconfig_timer(mut a)
+    a.reset.queued_streams.push(2)
+    let _ = send(mut a)
+    assert a.reset.requests.len() == 1 && a.reset.queued_streams == [2]
+    peer_answers(mut a, 7, .SuccessPerformed)?
+    assert send(mut a) > 0
+    assert a.reset.active.is_some() && a.reset.active != .Some(7)
+    assert a.reset.queued_streams.is_empty()
+}
+
+test "a local reset waits for its own data but not for another stream's" {
+    let a = established()
+    a.cwnd = 0
+    a.rwnd = 0
+    inflight(mut a, 1, 0, 1)
+    a.pending.push(pending(1, "pending"))
+    a.reset.queued_streams.push(1)
+    let _ = send(mut a)
+    assert a.reset.active.is_none() && a.reset.requests.is_empty() && a.reset.queued_streams.len() == 1
+
+    let b = established()
+    b.cwnd = 0
+    b.rwnd = 0
+    b.my_next_tsn = 2
+    inflight(mut b, 2, 0, 1)
+    b.pending.push(pending(2, "flow controlled"))
+    b.reset.queued_streams.push(1)
+    let _ = send(mut b)
+    assert b.reset.active.is_some() && !b.pending.is_empty()
+}
+
+test "reset numbers wrap" {
+    let a = established()
+    a.my_next_tsn = 0
+    a.reset.next_rsn = 0xFFFF_FFFF
+    a.reset.queued_streams.push(1)
+    let _ = send(mut a)
+    assert a.reset.requests[0].wire.sender_last_tsn == 0xFFFF_FFFF
+    assert a.reset.active == .Some(0xFFFF_FFFF) && a.reset.next_rsn == 0
+}
+
+test "a local reset acknowledges the peer's latest request" {
+    let a = established()
+    a.reset.peer_last_rsn = 40
+    peer_resets(mut a, 41, 0, [])?
+    assert a.reset.completed_peer_rsn == .Some(41)
+    a.reset.queued_streams.push(1)
+    let _ = send(mut a)
+    assert a.reset.requests[0].wire.response_sequence_number == 41
+}
+
+test "our half of a reset covers data that was waiting" {
+    let a = with_stream(1)
+    a.pending.push(pending(1, "pending"))
+    peer_resets(mut a, 7, 0, [1])?
+    let _ = send(mut a)
+    assert a.inflight.find(1).is_some()
+    assert a.reset.active.is_some()
+    assert sna32gte(a.reset.requests[0].wire.sender_last_tsn, 1)
+}
+
+test "data after a reset waits for the new generation" {
+    let a = with_stream(1)
+    peer_resets(mut a, 7, 1, [1])?
+    assert a.reset.peer_request.is_some()
+    arrive(mut a, 1, 2, 0, "whole", "new")?
+    assert a.poll().is_none()
+    assert next_text(mut a, 1) == "nothing"
+    arrive(mut a, 1, 1, 0, "whole", "old")?
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "new"
+}
+
+test "the last data before a reset is readable before the end" {
+    let a = with_stream(1)
+    peer_resets(mut a, 7, 1, [1])?
+    arrive(mut a, 1, 1, 0, "whole", "last")?
+    assert a.poll() == .Some(.Readable(1))
+    assert a.poll().is_none()
+    assert next_text(mut a, 1) == "last"
+    assert count(events(mut a), .Finished(1)) == 1
+}
+
+test "successive resets keep every unread generation" {
+    let a = with_stream(1)
+    peer_resets(mut a, 7, 1, [1])?
+    arrive(mut a, 1, 1, 0, "whole", "gen-a")?
+    arrive(mut a, 1, 2, 0, "whole", "gen-b")?
+    peer_resets(mut a, 8, 2, [1])?
+    complete(mut a, 1)
+    complete(mut a, 1)
+    assert next_text(mut a, 1) == "gen-a"
+    let first = events(mut a)
+    assert count(first, .Finished(1)) == 1 && count(first, .ResetComplete(1)) == 1
+    assert first[first.len() - 1] == .Readable(1)
+    assert next_text(mut a, 1) == "gen-b"
+    assert !a.streams.contains(1)
+    let second = events(mut a)
+    assert count(second, .Finished(1)) == 1 && count(second, .ResetComplete(1)) == 1
+}
+
+/// Stream 1 was reset after TSN 1, whose message "old" is still unread.
+priv fn retiring() -> Association fails { ProtoError } {
+    let a = with_stream(1)
+    peer_resets(mut a, 7, 1, [1])?
+    arrive(mut a, 1, 1, 0, "whole", "old")?
+    a
+}
+
+/// As [[retiring]], and generation B, which ends at TSN 2, was reset too.
+priv fn retiring_twice() -> Association fails { ProtoError } {
+    let a = retiring()?
+    peer_resets(mut a, 8, 2, [1])?
+    assert a.reset.peer_request.is_some()
+    a
+}
+
+test "a skip applies to the generation after the reset" {
+    let a = retiring()?
+    skip(mut a, 2, 1, 0)?
+    let b = retiring()?
+    skip_interleaved(mut b, 2, 1, false, 0)?
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old"
+    arrive(mut a, 1, 3, 1, "whole", "new")?
+    arrive(mut b, 1, 3, 1, "whole", "new")?
+    assert next_text(mut a, 1) == "new" && next_text(mut b, 1) == "new"
+}
+
+test "a skip during an unfinished reset applies to the old generation" {
+    let a = with_stream(1)
+    peer_resets(mut a, 7, 1, [1])?
+    skip(mut a, 2, 1, 0)?
+    arrive(mut a, 1, 3, 0, "whole", "new")?
+    assert next_text(mut a, 1) == "new"
+}
+
+test "a skip stays with the generation of a queued reset" {
+    let a = retiring_twice()?
+    skip(mut a, 3, 1, 0)?
+    let b = retiring_twice()?
+    skip_interleaved(mut b, 3, 1, false, 0)?
+    let c = retiring_twice()?
+    skip(mut c, 2, 1, 0)?
+    assert c.reset.peer_request.is_none()
+    skip(mut c, 3, 1, 0)?
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old" && next_text(mut c, 1) == "old"
+    arrive(mut a, 1, 4, 0, "whole", "gen-c")?
+    arrive(mut b, 1, 4, 0, "whole", "gen-c")?
+    arrive(mut c, 1, 4, 0, "whole", "gen-c")?
+    assert next_text(mut a, 1) == "gen-c" && next_text(mut b, 1) == "gen-c" && next_text(mut c, 1) == "gen-c"
+}
+
+test "a later generation's skip can reuse a sequence number" {
+    let a = retiring_twice()?
+    let b = retiring_twice()?
+    for tsn in [2u32, 3] {
+        skip(mut a, tsn, 1, 0)?
+        skip_interleaved(mut b, tsn, 1, false, 0)?
+    }
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old"
+    arrive(mut a, 1, 4, 1, "whole", "gen-c")?
+    arrive(mut b, 1, 4, 1, "whole", "gen-c")?
+    assert next_text(mut a, 1) == "gen-c" && next_text(mut b, 1) == "gen-c"
+}
+
+test "a repeated old skip does not skip later messages" {
+    let a = retiring_twice()?
+    for tsn in [2u32, 3] { skip(mut a, tsn, 1, 1)? }
+    assert next_text(mut a, 1) == "old"
+    arrive(mut a, 1, 4, 0, "whole", "zero")?
+    assert next_text(mut a, 1) == "zero"
+    arrive(mut a, 1, 5, 1, "whole", "one")?
+    assert next_text(mut a, 1) == "one"
+}
+
+test "a repeated old skip keeps a later partial message" {
+    let a = retiring_twice()?
+    skip(mut a, 2, 1, 0)?
+    arrive(mut a, 1, 4, 0, "begin", "live-")?
+    skip(mut a, 3, 1, 0)?
+    assert next_text(mut a, 1) == "old"
+    arrive(mut a, 1, 5, 0, "end", "data")?
+    assert next_text(mut a, 1) == "live-data"
+}
+
+test "a kept skip drops a partial message that lost its start" {
+    let a = retiring()?
+    peer_resets(mut a, 8, 4, [1])?
+    arrive(mut a, 1, 3, 0, "end", "orphan")?
+    arrive(mut a, 1, 4, 1, "whole", "next")?
+    skip(mut a, 2, 1, 0)?
+    assert a.receive_window() == RECEIVE_BUFFER - 3 - 4
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "next"
+}
+
+test "a later message waits for one that may still come" {
+    for ssn in [0u16, 1] {
+        let a = retiring_twice()?
+        for tsn in [2u32, 3] { skip(mut a, tsn, 1, ssn)? }
+        arrive(mut a, 1, 5, 1, "whole", "one")?
+        assert next_text(mut a, 1) == "old"
+        assert next_text(mut a, 1) == "nothing"
+        arrive(mut a, 1, 4, 0, "whole", "zero")?
+        assert next_text(mut a, 1) == "zero"
+        assert next_text(mut a, 1) == "one"
+    }
+}
+
+test "a skip releases a whole message it covers" {
+    let a = retiring_twice()?
+    skip(mut a, 2, 1, 0)?
+    arrive(mut a, 1, 5, 1, "whole", "one")?
+    skip(mut a, 5, 1, 1)?
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "one"
+}
+
+test "a skip across generations leaves uncovered messages" {
+    let a = retiring_twice()?
+    skip(mut a, 2, 1, 1)?
+    arrive(mut a, 1, 4, 0, "whole", "zero")?
+    skip(mut a, 4, 1, 1)?
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "zero"
+    arrive(mut a, 1, 5, 1, "whole", "one")?
+    assert next_text(mut a, 1) == "one"
+}
+
+test "covered data does not wait for a lost tail" {
+    let a = retiring_twice()?
+    skip(mut a, 2, 1, 0)?
+    arrive(mut a, 1, 4, 1, "whole", "one")?
+    skip(mut a, 5, 1, 2)?
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "one"
+
+    let b = retiring_twice()?
+    skip(mut b, 2, 1, 2)?
+    skip(mut b, 3, 1, 2)?
+    arrive(mut b, 1, 4, 1, "whole", "one")?
+    assert next_text(mut b, 1) == "old"
+    assert next_text(mut b, 1) == "one"
+}
+
+test "a covered partial message after a live one is dropped" {
+    for last_ssn in [1u16, 2] {
+        let a = retiring_twice()?
+        for tsn in [2u32, 3] { skip(mut a, tsn, 1, last_ssn)? }
+        arrive(mut a, 1, 4, 1, "end", "orphan")?
+        arrive(mut a, 1, 5, 0, "whole", "zero")?
+        assert next_text(mut a, 1) == "old"
+        assert next_text(mut a, 1) == "zero"
+        assert a.receive_window() == RECEIVE_BUFFER
+    }
+}
+
+test "a finished generation drops the skips kept for it" {
+    let a = retiring()?
+    peer_resets(mut a, 8, 5, [1])?
+    arrive(mut a, 1, 4, 1, "whole", "one")?
+    skip(mut a, 5, 1, 2)?
+    assert next_text(mut a, 1) == "old"
+    assert next_text(mut a, 1) == "one"
+    if a.reset.deferred_forwards.find(1) is .Some(i) { for f in a.reset.deferred_forwards.items[i] { assert f.boundary != .Some(5) } }
+
+    let b = retiring_twice()?
+    skip(mut b, 2, 1, 0)?
+    arrive(mut b, 1, 4, 1, "whole", "one")?
+    skip(mut b, 5, 1, 2)?
+    assert next_text(mut b, 1) == "old"
+    assert next_text(mut b, 1) == "one"
+    let kept = b.reset.deferred_forwards.find(1)
+    assert kept is .Some(_)
+    if kept is .Some(i) { assert b.reset.deferred_forwards.items[i].any { f => f.boundary.is_none() } }
+    peer_resets(mut b, 9, 5, [1])?
+    assert !b.reset.deferred_forwards.contains(1)
+}
+
+test "a later reset claims a skip at the tail" {
+    let a = retiring()?
+    skip(mut a, 2, 1, 0)?
+    let b = retiring()?
+    skip_interleaved(mut b, 2, 1, false, 0)?
+    peer_resets(mut a, 8, 2, [1])?
+    peer_resets(mut b, 8, 2, [1])?
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old"
+    arrive(mut a, 1, 3, 0, "whole", "gen-c")?
+    arrive(mut b, 1, 3, 0, "whole", "gen-c")?
+    assert next_text(mut a, 1) == "gen-c" && next_text(mut b, 1) == "gen-c"
+}
+
+test "a skip keeps a whole message that waits" {
+    let a = retiring()?
+    arrive(mut a, 1, 2, 0, "whole", "received")?
+    skip(mut a, 3, 1, 1)?
+    let b = retiring()?
+    arrive(mut b, 1, 3, 0, "whole", "received")?
+    skip(mut b, 3, 1, 0)?
+    let c = retiring()?
+    arrive(mut c, 1, 2, 0, "whole", "received")?
+    skip_interleaved(mut c, 3, 1, false, 1)?
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old" && next_text(mut c, 1) == "old"
+    assert next_text(mut a, 1) == "received" && next_text(mut b, 1) == "received" && next_text(mut c, 1) == "received"
+}
+
+test "a skip frees an unordered fragment that waits, at once" {
+    let a = retiring()?
+    arrive(mut a, 1, 2, 0, "unordered begin", "orphan")?
+    skip_unordered(mut a, 3)?
+    let b = retiring()?
+    arrive(mut b, 1, 2, 0, "unordered begin", "orphan")?
+    skip_interleaved(mut b, 3, 1, true, 0)?
+    assert a.receive_window() == RECEIVE_BUFFER - 3
+    assert next_text(mut a, 1) == "old" && next_text(mut b, 1) == "old"
+    assert a.receive_window() == RECEIVE_BUFFER && b.receive_window() == RECEIVE_BUFFER
+}
+
+test "kept skips are merged" {
+    let a = retiring()?
+    let b = retiring()?
+    let c = retiring()?
+    peer_resets(mut c, 8, 10, [1])?
+    for tsn in 2u32..10 {
+        skip_unordered(mut a, tsn)?
+        skip(mut b, tsn, 1, 0)?
+        skip(mut c, tsn, 1, (tsn - 2).to_u16())?
+    }
+    let of_a = a.reset.deferred_forwards.items[0].clone()
+    assert of_a.len() == 1 && of_a[0].kind == .Unordered(9)
+    assert ordered_skips(b.reset.deferred_forwards.items[0], .None).len() == 1
+    assert ordered_skips(c.reset.deferred_forwards.items[0], .Some(10)) == [7]
+}
+
+/// The last sequence number of each ordered skip kept for `boundary`.
+priv fn ordered_skips(kept: Vec<DeferredForward>, boundary: Option<u32>) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for f in kept {
+        if f.boundary != boundary { continue }
+        if f.kind is .Ordered { last_ssn, new_cumulative_tsn: _ } { found.push(last_ssn) }
+    }
+    found
+}
+
+test "an unread ending stream does not hold up other streams" {
+    let a = retiring()?
+    let _ = a.get_or_create_stream(2)
+    assert events(mut a) == [AssociationEvent.Readable(1)]
+    arrive(mut a, 2, 2, 0, "whole", "other")?
+    assert a.poll() == .Some(.Readable(2))
+}
+
+test "closing an ending stream discards its data and lets the end through" {
+    let a = retiring()?
+    assert events(mut a) == [AssociationEvent.Readable(1)]
+    assert a.reset.requests.len() == 1 && a.reset.queued_streams.is_empty()
+    a.close_stream(1)?
+    assert a.poll() == .Some(.Finished(1))
+    assert a.reset.requests.len() == 1 && a.reset.queued_streams.is_empty()
+}
+
+test "a closed ending stream can be used again once the reset is complete" {
+    for close_first in [true, false] {
+        let a = retiring()?
+        let rsn = a.reset.requests[0].wire.request_sequence_number
+        a.reset.active = .Some(rsn)
+        if close_first { a.close_stream(1)? }
+        peer_answers(mut a, rsn, .SuccessPerformed)?
+        if !close_first { a.close_stream(1)? }
+        assert a.reset.queued_streams.is_empty() && a.reset.requests.is_empty()
+        assert !a.streams.contains(1)
+        a.open_stream(1)?
+    }
+}
+
+test "closing discards the data of the next generation too" {
+    let a = retiring()?
+    let _ = events(mut a)
+    arrive(mut a, 1, 2, 0, "whole", "successor")?
+    a.close_stream(1)?
+    assert (try a.read_stream(1)).err() == .Some(.StreamClosed)
+    assert a.receive_window() == RECEIVE_BUFFER
+    assert count(events(mut a), .Readable(1)) == 0
+}
+
+test "an id that is listed twice ends one generation" {
+    let a = with_stream(1)
+    arrive(mut a, 1, 1, 0, "whole", "old")?
+    peer_resets(mut a, 7, 1, [1, 1])?
+    assert a.reset.retiring.items[0].len() == 1
+    assert a.reset.pending_completions.counts.items == [1]
+    assert a.reset.requests[0].wire.stream_identifiers == [1]
+}
+
+test "two reset requests in one chunk are refused" {
+    let a = retiring()?
+    let c = ReconfigChunk {
+        param_a: .OutgoingReset(OutgoingReset { request_sequence_number: 8, sender_last_tsn: 1, stream_identifiers: [1] })
+        param_b: .Some(.OutgoingReset(OutgoingReset { request_sequence_number: 9, sender_last_tsn: 1, stream_identifiers: [1] }))
+    }
+    assert (try handle_chunk(mut a, CommonHeader {}, .Reconfig(move c), [], T0)).is_err()
+    assert a.reset.retiring.items[0].len() == 1 && a.reset.requests.len() == 1
+}
+
+test "closing before the reset is performed does not block the end" {
+    let a = with_stream(1)
+    let _ = a.get_or_create_stream(2)
+    arrive(mut a, 1, 2, 0, "whole", "discard")?
+    peer_resets(mut a, 7, 2, [1])?
+    a.close_stream(1)?
+    arrive(mut a, 2, 1, 0, "whole", "gap")?
+    assert !a.streams.contains(1)
+    assert count(events(mut a), .Finished(1)) == 1
+}
+
+test "an oversized message for the next generation is refused before the old one is read" {
+    let a = retiring()?
+    a.max_receive_message_size = 3
+    assert (try arrive(mut a, 1, 2, 0, "whole", "too-big")).err() == .Some(.InboundPacketTooLarge)
+    assert next_text(mut a, 1) == "old"
+}
+
+/// The result of our newest answer to a reset request.
+priv fn last_answer(a: Association) -> Option<ReconfigResult> fails { ProtoError } {
+    let result: Option<ReconfigResult> = .None
+    for i in 0..a.control.len() {
+        if a.control.get(i) is .Some(item) {
+            if item is .Ready(raw) {
+                for c in Packet.parse(raw)?.chunks { if c is .Reconfig(r) { if r.param_a is .ReconfigResponse(x) { result = .Some(x.result) } } }
+            }
+        }
+    }
+    result
+}
+
+test "a peer's request must have the next sequence number" {
+    let a = with_stream(1)
+    a.reset.peer_last_rsn = 40
+    peer_resets(mut a, 42, 0, [1])?
+    assert last_answer(a)? == .Some(.ErrorBadSequenceNumber)
+    assert a.reset.peer_last_rsn == 40 && a.reset.completed_peer_rsn.is_none() && a.streams.contains(1)
+    peer_resets(mut a, 41, 0, [1])?
+    assert last_answer(a)? == .Some(.SuccessPerformed)
+    assert !a.streams.contains(1) && a.reset.completed_peer_rsn == .Some(41)
+}
+
+test "a peer's request numbers wrap to zero" {
+    let a = with_stream(1)
+    a.reset.peer_last_rsn = 0xFFFF_FFFF
+    peer_resets(mut a, 0, 0, [1])?
+    assert last_answer(a)? == .Some(.SuccessPerformed)
+    assert a.reset.peer_last_rsn == 0 && a.reset.completed_peer_rsn == .Some(0) && !a.streams.contains(1)
+}
+
+test "an empty list resets every stream and stays short" {
+    let a = established()
+    for id in 0u32..32758 { let _ = a.get_or_create_stream(id.to_u16()) }
+    peer_resets(mut a, 7, 0, [])?
+    assert a.streams.ids.is_empty()
+    assert a.reset.requests[0].wire.stream_identifiers.is_empty()
+    assert a.reset.requests[0].streams.len() == 32758
+    assert send(mut a) > 0
+}
+
+test "a blocked request is not overtaken" {
+    let a = established()
+    a.cwnd = 0
+    a.rwnd = 0
+    a.pending.push(pending(1, "pending"))
+    inflight(mut a, 2, 0, 0)
+    add_queued(mut a, 7, 1)
+    add_queued(mut a, 8, 2)
+    let _ = send(mut a)
+    assert a.reset.active.is_none() && a.control.len() == 2
+    a.cwnd = 1400
+    a.rwnd = 1400
+    let _ = send(mut a)
+    assert a.reset.active == .Some(7) && a.control.len() == 1
+}
+
+test "a repeated request goes out alone" {
+    let a = established()
+    add_active(mut a, 7, 1)
+    add_queued(mut a, 8, 2)
+    start_reconfig_timer(mut a)
+    a.will_retransmit_reconfig = true
+    assert send(mut a) == 1
+}
+
+test "an older completion does not free a newer generation" {
+    let a = established()
+    a.reset.pending_completions.add(1)
+    a.reset.pending_completions.add(1)
+    add_active(mut a, 7, 1)
+    add_queued(mut a, 8, 1)
+    let _ = a.get_or_create_stream(1)
+    assert !a.is_writable(1)
+    peer_answers(mut a, 7, .SuccessPerformed)?
+    assert a.reset.find_request(8).is_some() && !a.is_writable(1)
+
+    let b = established()
+    b.reset.pending_completions.add(1)
+    add_active(mut b, 7, 1)
+    peer_answers(mut b, 7, .SuccessPerformed)?
+    let _ = b.get_or_create_stream(1)
+    retire_stream(mut b, 1, 0)
+    add_active(mut b, 8, 1)
+    peer_answers(mut b, 8, .Denied)?
+    assert b.poll() == .Some(.ResetComplete(1))
+    assert (try b.open_stream(1)).err() == .Some(.StreamResetPending)
+}
+
+/// The FORWARD-TSN that is due.
+priv fn forward_tsn(mut a: Association) -> Vec<Chunk> fails { ProtoError } {
+    let out: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    a.will_send_forward_tsn = true
+    write_forward_tsn(mut a, mut out)
+    match out.pop_front() { .Some(raw) => Packet.parse(raw)?.chunks, .None => [] }
+}
+
+test "forward tsn names the last sequence number of each stream" {
+    let a = established()
+    a.cumulative_tsn_ack_point = 9
+    a.advanced_peer_tsn_ack_point = 10
+    inflight(mut a, 1, 2, 10)
+    assert forward_tsn(mut a)? == [Chunk.ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: 10, streams: [ForwardTsnStream { identifier: 1, sequence: 2 }] })]
+    a.advanced_peer_tsn_ack_point = 12
+    inflight(mut a, 1, 3, 11)
+    inflight(mut a, 2, 1, 12)
+    assert forward_tsn(mut a)? == [Chunk.ForwardTsn(ForwardTsnChunk {
+        new_cumulative_tsn: 12, streams: [ForwardTsnStream { identifier: 1, sequence: 3 }, ForwardTsnStream { identifier: 2, sequence: 1 }]
+    })]
+}
+
+test "a forward tsn moves the cumulative tsn" {
+    let a = established()
+    skip(mut a, 3, 0, 0)?
+    assert a.peer_last_tsn == 3 && a.delayed_ack_triggered && !a.immediate_ack_triggered
+
+    let b = established()
+    b.received.push(2)
+    skip(mut b, 1, 0, 1)?
+    assert b.peer_last_tsn == 2 && b.delayed_ack_triggered && !b.immediate_ack_triggered
+
+    let c = established()
+    c.received.push(3)
+    skip(mut c, 1, 0, 1)?
+    assert c.peer_last_tsn == 1 && c.immediate_ack_triggered
+
+    let d = established()
+    skip(mut d, 0, 0, 1)?
+    assert d.peer_last_tsn == 0 && d.ack_state == .Immediate
+}
+
+priv fn remote_init() -> InitChunk {
+    let init = InitChunk {
+        initial_tsn: 1234, num_outbound_streams: 1001, num_inbound_streams: 1002, initiate_tag: 5678
+        advertised_receiver_window_credit: 512 * 1024
+    }
+    init.set_supported_extensions()
+    init
+}
+
+test "an init is accepted only before the association is up" {
+    let h = CommonHeader { source_port: 5001, destination_port: 5002 }
+    let a = established()
+    a.state = .Closed
+    a.use_forward_tsn = false
+    handle_init(mut a, h, remote_init())?
+    assert a.peer_last_tsn == 1233
+    assert a.max_outbound_streams == 1001 && a.max_inbound_streams == 1002
+    assert a.peer_verification_tag == 5678
+    assert a.destination_port == 5001 && a.source_port == 5002
+    assert a.use_forward_tsn
+    assert a.rwnd == 512 * 1024 && a.ssthresh == a.rwnd
+    for s in [AssociationState.Established, .ShutdownAckSent, .ShutdownReceived, .ShutdownSent] {
+        let b = established()
+        b.state = s
+        assert (try handle_init(mut b, h, remote_init())).err() == .Some(.HandleInitState)
+    }
+}
+
+test "message sizes are limited on both sides" {
+    for limits in [(65536u32, 65536u32), (30000, 1024), (1024, 30000)] {
+        let (most_sent, most_received) = limits
+        let a = Association.new(false, 1400, most_sent, most_received, Secrets { tag: 1, initial_tsn: 1, cookie: [] }, T0)
+        a.open_stream(1)?
+        let fits: Vec<u8> = Vec.filled(most_sent.to_u64(), 0)
+        assert (try a.write_stream(1, fits, .Unknown)).err() == .Some(.PayloadDataStateNotExist)
+        fits.push(0)
+        assert (try a.write_stream(1, fits, .Unknown)).err() == .Some(.OutboundPacketTooLarge)
+        let text = "x".repeat(most_received.to_u64())
+        arrive(mut a, 1, 1, 0, "whole", text)?
+        assert (try arrive(mut a, 1, 2, 1, "whole", "${text}x")).err() == .Some(.InboundPacketTooLarge)
+    }
+    let a = Association.new(false, 1400, 65536, 1024, Secrets { tag: 1, initial_tsn: 1, cookie: [] }, T0)
+    arrive(mut a, 1, 1, 0, "begin", "x".repeat(512))?
+    assert (try arrive(mut a, 1, 2, 0, "end", "x".repeat(513))).err() == .Some(.InboundPacketTooLarge)
+}
+
+test "the first congestion window with a small mtu" {
+    let a = Association.new(false, 100, 65536, 65536, Secrets { tag: 1, initial_tsn: 1, cookie: [] }, T0)
+    assert a.mtu == 128 && a.cwnd == 512
+}
