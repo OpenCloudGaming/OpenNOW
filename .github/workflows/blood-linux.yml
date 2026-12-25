@@ -1,0 +1,92 @@
+name: blood-linux
+
+on:
+  push:
+    branches: [capy/blood-backend]
+    paths:
+      - "native/blood/platform_linux/**"
+      - "native/blood/ffmpeg.sh"
+      - ".github/workflows/blood-linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_CPU: generic
+
+jobs:
+  platform:
+    name: platform_linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    concurrency:
+      group: blood-linux-${{ github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - arch: aarch64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/blood
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - uses: ./.github/actions/setup-blood
+      - uses: ./.github/actions/linux-dependencies
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install what the tests and comparisons run
+        run: |
+          sudo apt-get install -y dbus-x11 ffmpeg libopus-dev pipewire pipewire-bin wireplumber
+          blood pkg fetch
+      - name: Restore FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: native/blood/out/ffmpeg
+          key: blood-ffmpeg-${{ matrix.arch }}-${{ hashFiles('native/blood/ffmpeg.sh', 'native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs', 'native/opennow-streamer/vendor/ffmpeg-sys-next/patches/**') }}
+      - name: Build the FFmpeg libraries packages ship
+        run: |
+          ./ffmpeg.sh ../opennow-streamer/vendor/ffmpeg-sys-next out/ffmpeg
+          file -L out/ffmpeg/*.so.*
+          echo "LD_LIBRARY_PATH=$PWD/out/ffmpeg" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/rust-target" >> "$GITHUB_ENV"
+      - name: Test
+        run: |
+          blood check platform_linux
+          xvfb-run -a blood test platform_linux --show-output 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          # Only the tests the next steps run may skip themselves.
+          ! grep -a SKIPPED "$RUNNER_TEMP/tests.log" | grep -av "parity/audio/pipewire.sh\|tools/run_cuda_mock.py"
+      - name: Test with PipeWire and a mock CUDA driver
+        if: ${{ !cancelled() }}
+        run: |
+          platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "real pw-cat"
+          platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "PipeWire output is linked"
+          platform_linux/tools/run_cuda_mock.py
+      - name: Crash decoders in a C program
+        if: ${{ !cancelled() }}
+        run: platform_linux/parity/crash/run.py --rounds 100
+      - name: Compare the MediaCodec, V4L2 and H.264 code with Rust
+        if: ${{ !cancelled() }}
+        run: |
+          blood build platform_linux.parity.main -o "$RUNNER_TEMP/parity"
+          for part in decoders h264; do cargo build --release --manifest-path platform_linux/parity/$part/Cargo.toml; done
+          cargo build --release --manifest-path ../opennow-streamer/Cargo.toml -p opennow-streamer-platform-linux --example mediacodec_smoke
+          rust=$CARGO_TARGET_DIR/release
+          python3 platform_linux/parity/decoders/compare_mediacodec.py "$rust/decoders-parity" "$RUNNER_TEMP/parity"
+          python3 platform_linux/parity/decoders/compare_smoke.py "$rust/examples/mediacodec_smoke" "$RUNNER_TEMP/parity"
+          python3 platform_linux/parity/h264/compare.py "$rust/h264-parity" "$RUNNER_TEMP/parity"
+      - name: Compare the frame producer with Rust
+        if: ${{ !cancelled() }}
+        run: platform_linux/parity/frames/run.sh
+      - name: Compare whole sessions with Rust
+        if: ${{ !cancelled() }}
+        run: python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
