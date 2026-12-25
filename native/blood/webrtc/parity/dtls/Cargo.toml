@@ -1,0 +1,11 @@
+[package]
+name = "webrtc-dtls-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+dimpl = { version = "=0.7.2", default-features = false, features = ["rust-crypto", "rcgen"] }
+sha2 = "0.10"

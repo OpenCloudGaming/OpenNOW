@@ -1,6 +1,7 @@
 /// ICE, DTLS, SCTP, SRTP and SDP, replacing the parts of str0m the streamer uses.
 Package {
     name: "webrtc"
+    entry: "webrtc.parity.main"
     ffi: Ffi {
         symbols: [
             "RAND_bytes"
