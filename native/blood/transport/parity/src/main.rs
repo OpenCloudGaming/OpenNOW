@@ -1,7 +1,8 @@
 //! Runs the shipped Rust video receiver over the traces `generate` writes.
 //!
-//!     transport-parity generate DIR [SEED]   write fuzz.traces and the benchmark traces
+//!     transport-parity generate DIR [SEED]   write fuzz.traces, input.steps and the benchmark traces
 //!     transport-parity parity FILE           print every result of every trace
+//!     transport-parity input FILE            print every result of every input, audio and cursor step
 //!     transport-parity bench FILE N          time N passes over the first trace, in nanoseconds
 //!     transport-parity decrypt FILE N        time N passes of SRTP alone
 //!     transport-parity allocations FILE      heap allocations of one pass
@@ -10,6 +11,7 @@
 include!(concat!(env!("OUT_DIR"), "/transport/lib.rs"));
 
 mod generate;
+mod input;
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -89,6 +91,7 @@ fn main() {
             generate::write(directory, text(2).map_or(1, |seed| seed.parse().expect("seed")));
         }
         (Some("parity"), Some(file)) => nvst::harness::parity(&std::fs::read(file).expect("traces")),
+        (Some("input"), Some(file)) => input::run(&std::fs::read(file).expect("steps")),
         (Some("bench"), Some(file)) => {
             nvst::harness::bench(&std::fs::read(file).expect("trace"), text(2).expect("N").parse().expect("N"));
         }
@@ -96,6 +99,6 @@ fn main() {
             nvst::harness::decrypt(&std::fs::read(file).expect("trace"), text(2).expect("N").parse().expect("N"));
         }
         (Some("allocations"), Some(file)) => nvst::harness::count(&std::fs::read(file).expect("trace")),
-        _ => panic!("usage: generate DIR [SEED] | parity FILE | bench FILE N | decrypt FILE N | allocations FILE"),
+        _ => panic!("usage: generate DIR [SEED] | parity FILE | input FILE | bench FILE N | decrypt FILE N | allocations FILE"),
     }
 }

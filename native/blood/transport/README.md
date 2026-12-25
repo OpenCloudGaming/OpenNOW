@@ -31,6 +31,8 @@ BLOOD_CPU=generic blood build transport.parity.main -o /tmp/transport-parity
 transport/parity/compare.py transport/parity/target/release/transport-parity /tmp/transport-parity
 ```
 
-The Rust program is the shipped receiver, compiled from a copy that `build.rs` makes. It writes the
-traces too, so Rust seals every packet Blood decrypts. `bench.py` in the same folder times both. The
+The Rust program is the shipped crate, compiled from a copy that `build.rs` makes. It writes the traces
+too, so Rust seals every packet Blood decrypts. The comparison covers the video receiver, its feedback
+and handoff, the input encoder and delivery queue, controller and cursor messages, the audio jitter
+buffer and the microphone queue. It does not cover the data channels or the command queue. `bench.py` in the same folder times both. The
 Rust `allocations` command needs `--features count-allocations`.

@@ -1,6 +1,7 @@
 //! Writes the traces both programs run. Synthetic and deterministic: no account or capture data.
 
 use super::nvst::harness::{CONTROL, DATAGRAM, LIFECYCLE, PLAY, POLL_RECOVERY, RECEIVER_REPORT, WATCHDOG, seal};
+use crate::input;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -566,6 +567,235 @@ fn handoff_cases(rng: &mut Rng, cases: usize, out: &mut Vec<u8>) {
     }
 }
 
+fn random_bytes(rng: &mut Rng, len: u64) -> Vec<u8> {
+    (0..len).map(|_| rng.next() as u8).collect()
+}
+
+/// The shell's packets: every event type, bare or wrapped, now and then cut short or corrupted.
+fn input_packet(rng: &mut Rng) -> Vec<u8> {
+    const LENGTHS: &[(u32, u64)] = &[
+        (2, 4), (3, 18), (3, 18), (4, 18), (4, 18), (5, 26), (7, 22), (7, 22), (8, 18), (9, 18), (10, 22), (12, 38), (12, 38), (12, 38), (12, 38),
+        (13, 6), (19, 5), (23, 0), (25, 20), (99, 8),
+    ];
+    let event = |rng: &mut Rng| {
+        let &(kind, len) = rng.pick(LENGTHS);
+        let mut event = kind.to_le_bytes().to_vec();
+        if kind == 23 {
+            for _ in 0..rng.below(12) {
+                event.push(if rng.chance(30) { 0xc3 } else { *rng.pick(b"azAZ09 \t\n\r!@#$%^&*()_+{}|:\"<>?~-=[]\\;',./`") });
+            }
+            return event;
+        }
+        event.extend(random_bytes(rng, len - 4));
+        if matches!(kind, 3 | 4) {
+            event[4..6].copy_from_slice(&(0x41 + rng.below(4) as u16).to_be_bytes());
+        }
+        if matches!(kind, 8 | 9) {
+            event[4] = rng.below(3) as u8;
+        }
+        if kind == 12 {
+            let id = if rng.chance(40) { 4 } else { rng.below(4) as u16 };
+            event[6..8].copy_from_slice(&id.to_le_bytes());
+            event[8..10].copy_from_slice(&rng.pick(&[0x0101_u16, 0x0303, 0x0f0f, 0x0f0f, 0x0f0f, 0]).to_le_bytes());
+        }
+        event
+    };
+    let mut packet = match rng.below(3) {
+        0 => event(rng),
+        1 => {
+            let mut packet = vec![0x23];
+            packet.extend(random_bytes(rng, 8));
+            for _ in 0..1 + rng.below(3) {
+                let event = event(rng);
+                match rng.below(3) {
+                    0 => packet.push(0x22),
+                    1 => {
+                        packet.push(0x21);
+                        packet.extend((event.len() as u16).to_be_bytes());
+                    }
+                    _ => {
+                        packet.extend([0x26, 0, 0, 1, 0x21]);
+                        packet.extend((event.len() as u16).to_be_bytes());
+                    }
+                }
+                packet.extend(event);
+            }
+            packet
+        }
+        _ => {
+            let event = event(rng);
+            let mut packet = if event[0] == 23 { vec![0x22] } else { vec![] };
+            packet.extend(event);
+            packet
+        }
+    };
+    if rng.chance(25) {
+        packet.truncate(rng.below(packet.len() as u64 + 1) as usize);
+    }
+    if rng.chance(40) && !packet.is_empty() {
+        let at = rng.below(packet.len() as u64) as usize;
+        packet[at] = rng.next() as u8;
+    }
+    packet
+}
+
+/// What a server may put on the control channel: cursors, controller output, and noise.
+fn server_packet(rng: &mut Rng) -> Vec<u8> {
+    if rng.chance(8) {
+        let len = rng.below(16);
+        return (0..len).map(|_| rng.below(5) as u8).collect();
+    }
+    let mut bytes = Vec::new();
+    for _ in 0..1 + rng.below(4) {
+        let code = *rng.pick(&[0x010f_u16, 0x0110, 0x0206, 0x0206, 0x0206, 0x020e, 0x010b]);
+        let mut payload = if code == 0x0206 {
+            let kind = *rng.pick(&[0x11_u32, 0x11, 0x1a, 0x12]);
+            let mut payload = kind.to_le_bytes().to_vec();
+            payload.push(*rng.pick(&[5_u8, 6, 9, 10, 42, 254, 255]));
+            payload.extend([rng.below(3) as u8, rng.below(6) as u8]);
+            let rest = *rng.pick(&[0_u64, 3, 4, 6, 57, 256, 257]);
+            payload.extend(random_bytes(rng, rest));
+            if rest == 3 && rng.chance(2) {
+                payload[9] = rng.below(2) as u8;
+            }
+            payload
+        } else {
+            let len = rng.below(14);
+            random_bytes(rng, len)
+        };
+        if code == 0x010f && payload.len() > 1 && rng.chance(2) {
+            let end = payload.len().min(4);
+            payload[1..end].fill(0);
+        }
+        bytes.extend(code.to_le_bytes());
+        bytes.extend((payload.len() as u16).to_le_bytes());
+        bytes.extend(payload);
+    }
+    if rng.chance(10) {
+        bytes.truncate(rng.below(bytes.len() as u64 + 1) as usize);
+    }
+    bytes
+}
+
+struct Steps {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+impl Steps {
+    fn add(&mut self, op: u8, arg: u8, at: u64, data: &[u8]) {
+        self.bytes.extend([op, arg]);
+        self.bytes.extend(at.to_le_bytes());
+        self.bytes.extend((data.len() as u32).to_le_bytes());
+        self.bytes.extend(data);
+        self.count += 1;
+    }
+}
+
+/// Keys, pointer, controllers and pastes against a link that takes, delays or loses them.
+fn input_steps(rng: &mut Rng, steps: &mut Steps) {
+    let mut link = 0;
+    // A few long runs, to fill the queue of a link that takes nothing.
+    let limit = if rng.chance(12) { 1_500 } else { 120 };
+    for step in 0..rng.below(limit) {
+        let at = 1_000 + step * 5_000;
+        if rng.chance(limit / 10) {
+            link = *rng.pick(&[0, 0, 1, 1, 2]);
+        }
+        let pattern = if rng.chance(300) { 3 } else { link };
+        match rng.below(40) {
+            0 => {
+                let data = if rng.chance(6) { random_bytes(rng, 20) } else { rng.pick(&["é世界🦫\r\n", "a", "plain text "]).repeat(1 + rng.below(300) as usize).into_bytes() };
+                steps.add(input::PASTE, pattern, at, &data);
+            }
+            1 if rng.chance(4) => steps.add(input::PASTE, pattern, at, &vec![b'x'; 65_536 + rng.below(2) as usize]),
+            2 => steps.add(input::CANCEL, 0, at, &[]),
+            3 if rng.chance(4) => steps.add(input::NEUTRAL, 0, at, &[]),
+            4 => steps.add(input::RICH_SLOTS, rng.below(16) as u8, at, &[]),
+            5..=8 => steps.add(input::FLUSH, pattern, at, &[]),
+            _ => {
+                let packet = input_packet(rng);
+                steps.add(input::SUBMIT, pattern, at, &packet);
+            }
+        }
+    }
+}
+
+/// Audio with jitter, loss, pauses, clock drift, wraps and source changes.
+fn audio_steps(rng: &mut Rng, steps: &mut Steps) {
+    let (mut sequence, mut timestamp) = (rng.next() as u16, rng.next() as u32);
+    let (mut ssrc, mut at) = (1, 0);
+    let interval = *rng.pick(&[2_500_000, 4_950_000, 5_000_000, 5_050_000, 5_200_000_u64]);
+    for _ in 0..rng.below(400) {
+        at += interval;
+        if rng.chance(60) {
+            at += rng.below(400_000_000);
+        }
+        if rng.chance(150) {
+            timestamp = timestamp.wrapping_add(rng.below(40_000) as u32);
+        }
+        if rng.chance(300) {
+            ssrc = 1 + rng.below(3) as u8;
+        }
+        sequence = sequence.wrapping_add(1);
+        timestamp = timestamp.wrapping_add(240);
+        let behind = if rng.chance(10) { rng.below(5) as u16 } else { 0 };
+        let mut data = sequence.wrapping_sub(behind).to_le_bytes().to_vec();
+        data.extend(timestamp.wrapping_sub(u32::from(behind) * 240).to_le_bytes());
+        let len = if rng.chance(200) { *rng.pick(&[0, 11_508, 11_509]) } else { 1 + rng.below(4) };
+        data.extend(vec![0; len as usize]);
+        if !rng.chance(25) {
+            steps.add(input::AUDIO_PUSH, ssrc, at, &data);
+        }
+        for _ in 0..rng.below(3) {
+            steps.add(input::AUDIO_POP, 0, at + rng.below(interval), &[]);
+        }
+    }
+}
+
+fn state_steps(rng: &mut Rng, steps: &mut Steps) {
+    let mut at = 0;
+    for _ in 0..rng.below(60) {
+        at += rng.below(200_000_000);
+        match rng.below(4) {
+            0 => {
+                let bytes = server_packet(rng);
+                steps.add(input::SERVER_BYTES, 0, at, &bytes);
+            }
+            1 => {
+                let arg = *rng.pick(&[0, 1, 2, 3, 3, 3, 4, 4, 4, 4, 4]);
+                steps.add(input::CURSOR, arg, at, &[]);
+            }
+            2 => {
+                let len = 7 + *rng.pick(&[0, 1, 8, 64, 256, 257]);
+                let mut bytes = random_bytes(rng, len);
+                bytes[0] = *rng.pick(&[5, 6, 7, 9, 10, 42, 254, 255]);
+                steps.add(input::HID, rng.below(8) as u8, at, &bytes);
+            }
+            _ => {
+                let len = *rng.pick(&[0, 1, 1, 1, 1, 1275, 1276]);
+                let arg = if rng.chance(80) { 2 } else { *rng.pick(&[0, 1, 1, 3, 4, 4, 4, 4, 4]) };
+                steps.add(input::MICROPHONE, arg, at / 20, &vec![0; len]);
+            }
+        }
+    }
+}
+
+fn input_cases(rng: &mut Rng, cases: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for case in 0..cases {
+        let mut steps = Steps { bytes: Vec::new(), count: 0 };
+        match case % 3 {
+            0 => input_steps(rng, &mut steps),
+            1 => audio_steps(rng, &mut steps),
+            _ => state_steps(rng, &mut steps),
+        }
+        out.extend(steps.count.to_le_bytes());
+        out.extend(steps.bytes);
+    }
+    out
+}
+
 pub fn write(directory: &str, seed: u64) {
     let directory = Path::new(directory);
     std::fs::create_dir_all(directory).unwrap();
@@ -574,6 +804,7 @@ pub fn write(directory: &str, seed: u64) {
     handoff_cases(&mut Rng(seed ^ 0x5eed), 20_000, &mut fuzz);
     for (name, bytes) in [
         ("fuzz.traces", fuzz),
+        ("input.steps", input_cases(&mut Rng(seed ^ 0x1295), 3_000)),
         ("h265-clean.trace", bench_trace(1, 0)),
         ("h265-loss2.trace", bench_trace(1, 20)),
         ("av1-clean.trace", bench_trace(2, 0)),

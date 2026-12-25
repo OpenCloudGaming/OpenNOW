@@ -2,6 +2,7 @@
 /// `src/harness.rs` prints for the Rust one.
 ///
 ///     transport-parity parity FILE    print every result of every trace
+///     transport-parity input FILE     print every result of every input, audio and cursor step
 ///     transport-parity bench FILE N   time N passes over the first trace, in nanoseconds
 ///     transport-parity decrypt FILE N time N passes of SRTP alone
 ///     transport-parity allocations FILE   heap allocations of one pass
@@ -37,6 +38,10 @@ priv fn read_trace(bytes: [u8], mut at: u64) -> Trace fails { std.json.Bad } {
     let len = std.bytes.load_u32_le(bytes, at).to_u64()
     let handoff = protocol.parse_value(bytes[at + 4..at + 4 + len])?
     at += 4 + len
+    Trace { handoff, records: read_records(bytes, mut at) }
+}
+
+priv fn read_records(bytes: [u8], mut at: u64) -> Vec<Record> {
     let count = std.bytes.load_u32_le(bytes, at).to_u64()
     at += 4
     let records: Vec<Record> = Vec.with_capacity(count)
@@ -46,7 +51,7 @@ priv fn read_trace(bytes: [u8], mut at: u64) -> Trace fails { std.json.Bad } {
         records.push(Record { op: bytes[at], arg: bytes[at + 1], at: std.bytes.load_u64_le(bytes, at + 2), start, end })
         at = end
     }
-    Trace { handoff, records }
+    records
 }
 
 @overflow(wrap)
@@ -347,13 +352,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, base.crypto.Native, protocol.log.LogSink } {
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("usage: transport-parity parity FILE | bench FILE N | decrypt FILE N | allocations FILE")
+        std.sys.Stdio.eprintln("usage: transport-parity parity FILE | input FILE | bench FILE N | decrypt FILE N | allocations FILE")
         return 2
     }
     try {
         let bytes = std.sys.Fs.read(args[1])?
         if args[0] == "parity" {
             std.sys.Stdio.write_out(parity(bytes)?)?
+            return 0
+        }
+        if args[0] == "input" {
+            std.sys.Stdio.write_out(input(bytes))?
             return 0
         }
         let at: u64 = 0

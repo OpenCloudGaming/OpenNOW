@@ -1,0 +1,202 @@
+/// Input, cursor, audio order and microphone steps, printed as `src/input.rs` prints them for Rust.
+namespace transport.parity
+
+const SUBMIT: u8 = 0
+const FLUSH: u8 = 1
+const PASTE: u8 = 2
+const CANCEL: u8 = 3
+const NEUTRAL: u8 = 4
+const RICH_SLOTS: u8 = 5
+const SERVER_BYTES: u8 = 6
+const AUDIO_PUSH: u8 = 7
+const AUDIO_POP: u8 = 8
+const CURSOR: u8 = 9
+const HID: u8 = 10
+const MICROPHONE: u8 = 11
+
+priv fn route_name(route: transport.NvstInputRoute) -> str {
+    match route { .ControlReliable => "ControlReliable", .ControlPartial => "ControlPartial", .InputPartial => "InputPartial" }
+}
+
+priv fn show_message(message: transport.NvstEncodedInput, mut out: str) {
+    out.push(" ${route_name(message.route)}/${if message.meaningful { "1" } else { "0" }}/${hex(message.bytes)}")
+}
+
+/// How the transport answers the writes of one step.
+struct Link { pattern: u8, writes: u32 = 0 }
+
+priv fn Link.send(mut l: Link, message: transport.NvstEncodedInput, mut out: str) -> transport.NvstInputWrite {
+    l.writes += 1
+    let outcome: transport.NvstInputWrite = match l.pattern {
+        0 => .Sent
+        1 => .Deferred
+        2 => if l.writes % 4 == 0 { .Deferred } else { .Sent }
+        _ => .Closed
+    }
+    out.push(match outcome { .Sent => " Sent", .Deferred => " Deferred", .Closed => " Closed" })
+    show_message(message, mut out)
+    outcome
+}
+
+priv fn finish(move result: std.Result<(), transport.NvstInputDeliveryError>, d: transport.NvstInputDelivery, mut out: str) {
+    match result {
+        .Ok(_) => out.push(" ok")
+        .Err(.Encoding(error)) => out.push(" $error")
+        .Err(.Exhausted) => out.push(" exhausted")
+        .Err(.Closed) => out.push(" closed")
+    }
+    let s = d.snapshot()
+    out.push(" [${s.pending_messages} ${s.pending_bytes} ${s.pending_text_messages} ${s.pending_text_bytes} ${s.deferred_writes} ${s.dropped_motion}]")
+}
+
+priv fn server_bytes(bytes: [u8], mut out: str) {
+    out.push(" version=${opt(transport.input_protocol_version(bytes))} cursor=${transport.valid_cursor_channel_message(bytes)}")
+    for m in transport.server_cursor_messages(bytes) {
+        out.push(" c${m.command}@${m.start}:${hex(bytes[m.start..m.end])} ${opt(m.cursor_id)}")
+        if m.position is .Some(position) { out.push(" Some((${position.0}, ${position.1}))") } else { out.push(" None") }
+        out.push(" ${opt(m.visible)} ")
+        if m.normalized is .Some(update) { out.push(hex(update)) } else { out.push("-") }
+    }
+    for output in transport.sony_outputs(bytes) { out.push(" s${output.low_id}:${hex(bytes[output.start..output.end])}") }
+    for message in transport.generic_hid_messages(bytes) {
+        match message {
+            .Response { request_id, control, opaque, device_id } => out.push(" r$request_id $control $opaque $device_id")
+            .Output { device_id, interface, operation, start, end } => out.push(" o$device_id $interface $operation:${hex(bytes[start..end])}")
+        }
+    }
+}
+
+priv fn show_command(command: Option<Vec<u8>>, mut out: str) {
+    if command is .Some(bytes) { out.push(" ${hex(bytes)}") } else { out.push(" -") }
+}
+
+priv fn hid_commands(arg: u8, bytes: [u8], mut out: str) {
+    let report: [u8; 64] = [0; 64]
+    for at in 0..std.num.min(bytes.len(), 64) { report[at] = bytes[at] }
+    let outbound: hid.GenericOutbound = match arg % 4 {
+        0 => .Attach {
+            request_id: bytes[0]
+            device: hid.GenericDevice {
+                slot: 0, incarnation: 1, vendor: std.bytes.load_u16_le(bytes, 1), product: std.bytes.load_u16_le(bytes, 3)
+                revision: std.bytes.load_u16_le(bytes, 5), interfaces: []
+            }
+        }
+        1 => .Detach(bytes[0])
+        _ => .Report {
+            device_id: bytes[0], interface: bytes[1], operation: bytes[2] % 6, error: bytes[3] % 2 == 1
+            bytes: bytes[7..].to_vec(), slot: 0, incarnation: 1, release: false
+        }
+    }
+    show_command(transport.sony_device_change_command(.Attach, bytes[0]), mut out)
+    show_command(transport.sony_device_change_command(.Removal, bytes[0]), mut out)
+    show_command(transport.sony_report_command(bytes[0], report), mut out)
+    show_command(transport.generic_hid_command(outbound), mut out)
+}
+
+priv fn audio_push(mut jitter: transport.AudioJitterBuffer, record: Record, data: [u8], now: u64, mut out: str) {
+    jitter.push(transport.AudioPacket {
+        ssrc: record.arg.to_u32(), payload_type: 1, sequence_number: std.bytes.load_u16_le(data, 0), timestamp: std.bytes.load_u32_le(data, 2)
+        payload: data[6..].to_vec(), received_at_us: record.at / 1_000
+    }, now)
+    out.push(" ${jitter.target_ms()} ${jitter.len()} ${jitter.stats}")
+}
+
+priv fn cursor_step(mut cursor: transport.NvstCursorCapture, arg: u8, now: u64, mut out: str) needs { protocol.log.LogSink } {
+    match arg {
+        0 => cursor.activate(now)
+        1 => cursor.notify(now)
+        2 => cursor.reset()
+        _ => {
+            let handed_off = cursor.update(now, { command =>
+                out.push(match command { .Capture { enabled } => if enabled { " capture" } else { " release" }, .Tracking => " track" })
+                arg == 3
+            })
+            out.push(" $handed_off")
+        }
+    }
+}
+
+priv fn microphone_step(mut queue: transport.MicrophoneQueue, arg: u8, data: [u8], step: u64, now: u64, mut out: str) {
+    let result: std.Result<(), transport.NvstUdpReceiverError> = .Ok(())
+    match arg {
+        0 => { result = try queue.set_enabled(false) }
+        1 => { result = try queue.set_enabled(true) }
+        2 => queue.close()
+        3 => { while queue.pop(now) is .Some(frame) { out.push(" ${frame.timestamp}/${frame.payload.len()}") } }
+        _ => { result = try queue.push(data.to_vec(), step.to_u32(), now) }
+    }
+    match result {
+        .Ok(_) => out.push(" ok")
+        .Err(error) => out.push(" $error")
+    }
+    out.push(" ${queue.dropped()} ${queue.generation}")
+}
+
+priv fn paste_step(mut d: transport.NvstInputDelivery, slot: protocol.text_input.TextInputSlot, record: Record, data: [u8], mut out: str) {
+    match move (try slot.submit(data)) {
+        .Ok(text) => {
+            let link = Link { pattern: record.arg }
+            let result = try d.submit_text(move text, record.at, { m => link.send(m, mut out) })
+            finish(move result, d, mut out)
+        }
+        .Err(error) => out.push(match error { .Invalid => " Invalid", .TooLarge => " TooLarge", .Busy => " Busy", .Unavailable => " Unavailable" })
+    }
+}
+
+priv fn input_sequence(records: [Record], bytes: [u8], mut out: str) needs { protocol.log.LogSink } {
+    let codec = transport.NvstInputCodec {}
+    let d = transport.NvstInputDelivery.new()
+    defer d.release()
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let jitter = transport.AudioJitterBuffer.new(48_000)
+    let cursor = transport.NvstCursorCapture {}
+    let microphone = transport.MicrophoneQueue.new(true)
+    for step in 0..records.len() {
+        let record = records[step]
+        let data = bytes[record.start..record.end]
+        let now = ORIGIN + record.at
+        out.push("$step ${record.op}")
+        match record.op {
+            SUBMIT => {
+                match try transport.native_input_types(data) {
+                    .Ok(types) => { for kind in types { out.push(" ${transport.native_input_type_name(kind)}") } }
+                    .Err(error) => out.push(" $error")
+                }
+                let link = Link { pattern: record.arg }
+                let result = try d.submit(mut codec, data, record.at, { m => link.send(m, mut out) })
+                finish(move result, d, mut out)
+            }
+            FLUSH => {
+                let link = Link { pattern: record.arg }
+                let result = try d.flush({ m => link.send(m, mut out) })
+                finish(move result, d, mut out)
+            }
+            PASTE => paste_step(mut d, slot, record, data, mut out)
+            CANCEL => slot.cancel()
+            NEUTRAL => {
+                for message in d.take_neutral_input(record.at) { show_message(message, mut out) }
+                codec = transport.NvstInputCodec {}
+            }
+            RICH_SLOTS => { for message in codec.set_rich_slot_mask(record.arg.to_u16(), record.at) { show_message(message, mut out) } }
+            SERVER_BYTES => server_bytes(data, mut out)
+            AUDIO_PUSH => audio_push(mut jitter, record, data, now, mut out)
+            AUDIO_POP => {
+                while jitter.pop(now) is .Some(p) { out.push(" ${p.ssrc}/${p.sequence_number}/${p.timestamp}/${p.payload.len()}/${p.received_at_us}") }
+                out.push(" ${jitter.len()}")
+            }
+            CURSOR => cursor_step(mut cursor, record.arg, now, mut out)
+            HID => hid_commands(record.arg, data, mut out)
+            MICROPHONE => microphone_step(mut microphone, record.arg, data, step, now, mut out)
+            _ => { assert false }
+        }
+        out.push("\n")
+    }
+}
+
+fn input(bytes: [u8]) -> str needs { protocol.log.LogSink } {
+    let out: str = ""
+    let at: u64 = 0
+    while at < bytes.len() { input_sequence(read_records(bytes, mut at), bytes, mut out) }
+    out
+}
