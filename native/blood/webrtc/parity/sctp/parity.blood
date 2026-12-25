@@ -1,0 +1,102 @@
+/// The Blood side of the SCTP comparison. `check.py` builds and runs it beside the Rust side.
+namespace webrtc.parity.sctp
+
+/// `packets FILE` describes the packet on each line; without arguments this is an endpoint.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        if args.len() == 2 && args[0] == "packets" { packets(args[1])? } else { endpoint()? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("input or output failed: $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("input is not text")
+            1
+        }
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, raw: [u8]) {
+    for b in raw {
+        out.push_byte(digit(b >> 4))
+        out.push_byte(digit(b & 15))
+    }
+}
+
+priv fn digit(v: u8) -> u8 { if v < 10 { '0' + v } else { 'a' + v - 10 } }
+
+/// `-` stands for no bytes.
+priv fn unhex(text: view str) -> Vec<u8> {
+    if text == "-" { return [] }
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let high: u8 = 0
+    for i in 0..raw.len() {
+        let v = if raw[i] <= '9' { raw[i] - '0' } else { raw[i] - 'a' + 10 }
+        if i % 2 == 0 { high = v << 4 } else { out.push_byte(high | v) }
+    }
+    out
+}
+
+priv fn packets(path: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Fs.read(path)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        describe_packet(unhex(line), mut out)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn describe_packet(raw: Vec<u8>, mut out: std.bytes.Bytes) {
+    match try webrtc.sctp.proto.PartialDecode.parse(raw) {
+        .Ok(p) => {
+            let h = p.common_header
+            let tag = match p.initiate_tag { .Some(t) => "$t", .None => "-" }
+            out.push_str("${h.source_port} ${h.destination_port} ${h.verification_tag} ${p.first_chunk_type} $tag | ")
+        }
+        .Err(e) => { out.push_str("err $e | ") }
+    }
+    match try webrtc.sctp.proto.Packet.parse(raw) {
+        .Ok(p) => {
+            out.push_byte('[')
+            for i in 0..p.chunks.len() {
+                if i > 0 { out.push_byte(';') }
+                describe_chunk(p.chunks[i], mut out)
+            }
+            let check = match try webrtc.sctp.proto.check_packet(p.common_header, p.chunks) { .Ok(_) => "ok", .Err(e) => "$e" }
+            out.push_str("] $check ")
+            push_hex(mut out, p.write(raw))
+        }
+        .Err(e) => { out.push_str("err $e") }
+    }
+}
+
+priv fn describe_chunk(c: webrtc.sctp.proto.Chunk, mut out: std.bytes.Bytes) {
+    let typ: u8 = match c {
+        .Data(_) => 0,
+        .Init(i) => if i.is_ack { 2 } else { 1 },
+        .Sack(_) => 3,
+        .Heartbeat(_) => 4,
+        .HeartbeatAck(_) => 5,
+        .Abort(_) => 6,
+        .Shutdown(_) => 7,
+        .ShutdownAck => 8,
+        .Error(_) => 9,
+        .CookieEcho(_) => 10,
+        .CookieAck => 11,
+        .ShutdownComplete => 14,
+        .Reconfig(_) => 130,
+        .ForwardTsn(_) => 192,
+        .IForwardTsn(_) => 194,
+    }
+    let check = match try c.check() { .Ok(_) => "ok", .Err(e) => "$e" }
+    out.push_str("$typ:${c.value_length()}:$check")
+    if c is .Data(d) {
+        out.push_byte(':')
+        for flag in [d.unordered, d.beginning_fragment, d.ending_fragment, d.immediate_sack] { out.push_byte(if flag { '1' } else { '0' }) }
+        out.push_str(":${d.tsn}:${d.stream_identifier}:${d.stream_sequence_number}:${d.payload_type.to_wire()}:${d.to - d.from}")
+    }
+}

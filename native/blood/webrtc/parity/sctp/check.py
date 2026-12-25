@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Compares the Blood SCTP stack with the Rust one.
+
+1. `packets`: both describe and rewrite generated, mutated and truncated packets.
+2. `replay`: Rust with Rust and Blood with Blood, over the same simulated link with the same tags,
+   TSNs and cookies, must send the same packets and report the same events at the same times.
+3. `mixed`: Rust with Blood in both roles, with fixed secrets and with the published crate, must
+   deliver what each channel promises.
+"""
+import argparse
+import random
+import sys
+
+import build
+import packets
+from link import Endpoint, Link
+
+SIZES = [1, 2, 3, 4, 5, 16, 63, 500, 1099, 1111, 1112, 1113, 1200, 2224, 2225, 5000, 20_000, 65_535, 65_536]
+
+
+class Scenario:
+    """One connection's life, drawn from a seed so that any pair of endpoints can live it."""
+
+    def __init__(self, seed, wrap):
+        self.seed, self.wrap = seed, wrap
+        rng = random.Random(seed)
+        self.quiet = rng.random() < 0.15
+        lossy = 0 if self.quiet else rng.choice([0, 0.01, 0.05, 0.2, 0.4])
+        self.net = dict(
+            loss=lossy,
+            repeat=0 if self.quiet else rng.choice([0, 0, 0.05, 0.3]),
+            delay=(20, 20) if self.quiet else rng.choice([(1, 1), (20, 20), (5, 60), (1, 300)]),
+            corrupt=0 if self.quiet else rng.choice([0, 0, 0, 0.02]))
+        self.mtu = rng.choice([1200, 1200, 1200, 576, 1400])
+        self.max = rng.choice(["-", 262144, 262144, 65536, 1000])
+        self.closing = rng.random() < 0.5
+        self.shutdown = rng.random() < 0.3
+        self.steps = rng.randint(5, 60)
+
+    def play(self, sides):
+        rng = random.Random(self.seed + 1)
+        link = Link(sides, random.Random(self.seed + 2), **self.net)
+        self.written = [{}, {}]
+        for side in (0, 1):
+            tsn = (0xFFFFFFFF - rng.randrange(40)) if self.wrap else rng.randrange(1, 1 << 31)
+            cookie = "%064x" % rng.getrandbits(256)
+            link.tell(side, f"new {self.mtu} {rng.randrange(1, 1 << 32)} {tsn} {cookie}")
+        negotiated = []
+        # OpenNOW's own set: one reliable ordered channel and short-lived ones for input.
+        for ordered, kind, value in [(1, 0, 0), (0, 2, 5), (1, 2, 10)][:rng.randint(0, 3)]:
+            link.tell(0, f"open {ordered} {kind} {value} - {b'input'.hex()} {b'p'.hex() if value else '-'}")
+        for _ in range(rng.randint(0, 3)):
+            shape = f"{rng.randint(0, 1)} {rng.randint(0, 2)} {rng.choice([0, 1, 3, 50, 65535])}"
+            if rng.random() < 0.4:
+                sid = rng.choice([x for x in range(20, 40) if x not in negotiated])
+                negotiated.append(sid)
+                link.tell(0, f"open {shape} {sid} - -")
+                link.tell(1, f"open {shape} {sid} - -")
+            else:
+                link.tell(rng.randint(0, 1), f"open {shape} - {bytes(rng.randrange(97, 123) for _ in range(rng.randint(0, 30))).hex() or '-'} -")
+        for side in (1, 0):
+            link.do(side, f"init {1 - side} {link.now} {self.max}")
+        link.run(rng.choice([0, 100, 3000, 20_000]))
+        for n in range(self.steps):
+            side = rng.randint(0, 1)
+            ids = [0, 1, 2, 4, 3, *negotiated]
+            sid = rng.choice(ids[:rng.randint(1, len(ids))])
+            what = rng.random()
+            if what < 0.75:
+                for _ in range(rng.choice([1, 1, 2, 10])):
+                    size = rng.choice(SIZES) if rng.random() < 0.6 else rng.randint(1, 40)
+                    if rng.random() < 0.02:
+                        size = 0 if self.wrap else rng.choice([262_144, 262_145])
+                    if size == 0:
+                        continue
+                    binary = rng.randint(0, 1)
+                    for line in link.do(side, f"write {sid} {binary} {size} {rng.randrange(1 << 20)}"):
+                        if line.startswith("wrote"):
+                            _, length, digest = line.split(" ")
+                            self.written[side].setdefault(sid, []).append(f"{binary} {length} {digest}")
+            elif what < 0.80:
+                link.do(side, f"low {sid} {rng.choice([0, 1000, 60_000])}")
+            elif what < 0.84:
+                link.tell(side, "hold")
+            elif what < 0.92 and self.closing:
+                link.do(side, f"closestream {sid}")
+            elif what < 0.96 and self.closing:
+                shape = f"{rng.randint(0, 1)} {rng.randint(0, 2)} {rng.choice([0, 1, 50])}"
+                link.do(side, f"open {shape} - {b'again'.hex()} -")
+            link.run(rng.choice([0, 0, 1, 5, 30, 250, 2000]))
+        self.shut = self.shutdown and rng.randint(0, 1)
+        if self.shutdown:
+            link.do(self.shut, "close")
+        # After a shutdown both Rust sides repeat themselves for ever; see the fault list in README.md.
+        link.run(1_000_000 if self.shutdown else 1_000_000_000)
+        return link
+
+
+def problems(scenario, link):
+    """What a reader may never see, whoever it talks to."""
+    found = []
+    shapes = {}
+    for side in (0, 1):
+        for _, line in link.events[side]:
+            w = line.split(" ")
+            if w[0] == "open":
+                last = w[1]
+            elif w[0] == "config":
+                shapes.setdefault(int(last), set()).add((w[1] == "1", w[2] == "0"))
+    lost = any(line == "lost" for side in (0, 1) for _, line in link.events[side])
+    if lost and not scenario.shutdown:
+        found.append("the association was lost")
+    for side in (0, 1):
+        got = {}
+        for _, line in link.events[1 - side]:
+            if line.startswith("data"):
+                _, sid, rest = line.split(" ", 2)
+                got.setdefault(int(sid), []).append(rest)
+        for sid, sent in scenario.written[side].items():
+            received = got.pop(sid, [])
+            ordered = all(o for o, _ in shapes[sid])
+            reliable = all(r for _, r in shapes[sid])
+            complete = reliable and not scenario.closing and not scenario.shutdown
+            if ordered:
+                rest = iter(sent)
+                if not all(m in rest for m in received):
+                    found.append(f"stream {sid} from {side} is out of order")
+            else:
+                pool = list(sent)
+                for m in received:
+                    if m not in pool:
+                        found.append(f"stream {sid} from {side} repeats or invents a message")
+                        break
+                    pool.remove(m)
+            if complete and len(received) != len(sent):
+                found.append(f"stream {sid} from {side} delivered {len(received)} of {len(sent)}")
+        if any(got.values()):
+            found.append(f"data on {list(got)} that nobody sent")
+    return found
+
+
+def brief(line):
+    return line if len(line) < 200 else f"{line[:120]}... ({len(line)})"
+
+
+def totals(link):
+    return sum(link.sent), sum(line.startswith("data") for side in (0, 1) for _, line in link.events[side])
+
+
+def replay(rust, blood, seeds, wrap):
+    pairs = [[Endpoint(rust), Endpoint(rust)], [Endpoint(blood), Endpoint(blood)]]
+    packets_seen = messages = bad = 0
+    for seed in seeds:
+        links = []
+        for pair in pairs:
+            scenario = Scenario(seed, wrap)
+            links.append(scenario.play(pair))
+            for text in problems(scenario, links[-1]):
+                print(f"seed {seed} {'rust' if pair is pairs[0] else 'blood'}: {text}")
+                bad += 1
+        a, b = (link.log for link in links)
+        if a != b:
+            bad += 1
+            at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            print(f"seed {seed} differs at {at}:")
+            x, y = (log[at] if at < len(log) else (0, "nothing", []) for log in (a, b))
+            print(f"  side {x[0]} after {x[1]}")
+            for i in range(max(len(x[2]), len(y[2]))):
+                r, g = (z[2][i] if i < len(z[2]) else "nothing" for z in (x, y))
+                if r != g:
+                    print(f"  line {i} rust  {brief(r)}\n  line {i} blood {brief(g)}")
+        n, m = totals(links[0])
+        packets_seen, messages = packets_seen + n, messages + m
+        if bad > 5:
+            break
+    print(f"replay: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} differences")
+    return bad
+
+
+def mixed(name, client, server, seeds, wrap):
+    pair = [Endpoint(client), Endpoint(server)]
+    packets_seen = messages = bad = 0
+    for seed in seeds:
+        scenario = Scenario(seed, wrap)
+        link = scenario.play(pair)
+        for text in problems(scenario, link):
+            print(f"{name} seed {seed}: {text}")
+            bad += 1
+        n, m = totals(link)
+        packets_seen, messages = packets_seen + n, messages + m
+    print(f"{name}{' across 2^32' if wrap else ''}: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} faults")
+    return bad
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--count", type=int, default=300, help="connections for each pairing")
+    args.add_argument("--packets", type=int, default=100_000)
+    args.add_argument("--seed", type=int, default=1)
+    args.add_argument("--wrap", action="store_true", help="replay across a TSN wrap, where Rust is known to differ")
+    args.add_argument("--only", choices=["packets", "replay", "mixed"])
+    args.add_argument("--built", action="store_true", help="use what is in target/")
+    o = args.parse_args()
+    if o.built:
+        (fixed, published), blood = build.PROGRAMS, build.BLOOD_PROGRAM
+    else:
+        (fixed, published), blood = build.rust(), build.blood()
+    seeds = range(o.seed, o.seed + o.count)
+    bad = 0
+    if o.only in (None, "packets"):
+        bad += packets.compare(fixed, blood, o.packets, o.seed)
+    if o.only in (None, "replay"):
+        bad += replay(fixed, blood, seeds, o.wrap)
+    if o.only in (None, "mixed"):
+        for wrap in (False, True):
+            for name, rust in (("fixed", fixed), ("published", published)):
+                if wrap and rust is published:
+                    continue
+                bad += mixed(f"{name} Rust client, Blood server", rust, blood, seeds, wrap)
+                bad += mixed(f"Blood client, {name} Rust server", blood, rust, seeds, wrap)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()
