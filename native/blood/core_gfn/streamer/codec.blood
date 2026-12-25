@@ -10,17 +10,6 @@ priv fn lowered(value: str) -> str {
 /// How many items an array member holds; zero when it is absent or not an array.
 priv fn count(member: core_app.json.Ref) -> u64 { if member.is_array() { member.len() } else { 0 } }
 
-/// The lowercase text of a member, `auto` when it is absent or not text.
-priv fn choice(settings: core_app.json.Value, key: str) -> str {
-    lowered(settings.index(key).as_str() ?? "auto")
-}
-
-pub fn requested_embedded_backend(settings: core_app.json.Value) -> str {
-    let requested = choice(settings, "nativeVideoBackend")
-    if !requested.is_empty() && requested != "auto" { return requested }
-    if choice(settings, "decoderPreference") == "software" { "software" } else { "auto" }
-}
-
 priv fn is_software(backend: str) -> bool { backend == "software" || backend == "ffmpeg" }
 
 priv fn codec_label(codec: str) -> Option<str> {
