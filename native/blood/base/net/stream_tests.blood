@@ -130,8 +130,12 @@ priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
 
 test "a lookup that hangs ends at the deadline or when cancelled" {
     provide { std.sys.Clock.Live, std.sys.Threads.Live, Detach, SlowDns } {
+        for _ in 0..20 {
+            let start = std.sys.Clock.now()
+            assert (try resolve("slow.test", 1, Deadline.after(std.time.millis(5)), never)) is .Err(.TimedOut)
+            assert std.sys.Clock.now() - start < 290_000_000
+        }
         let start = std.sys.Clock.now()
-        for _ in 0..20 { assert (try resolve("slow.test", 1, Deadline.after(std.time.millis(5)), never)) is .Err(.TimedOut) }
         assert (try resolve("slow.test", 1, soon(), { => true })) is .Err(.Cancelled)
         assert std.sys.Clock.now() - start < 290_000_000
         assert resolve("quick.test", 1, soon(), never)?.len() == 1
