@@ -1,0 +1,220 @@
+namespace core_app.network_test
+
+const MS: u64 = 1_000_000
+
+priv bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, base.crypto.Native }
+
+priv fn vendor_reply_body(session: str, size: u32, message_type: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x08)
+    out.push_byte(message_type.to_u8())
+    out.push_byte(0x12)
+    out.push_byte(session.len().to_u8())
+    out.push_str(session)
+    out.push_byte(0x68)
+    write_varint(mut out, size.to_u64())
+    out.into_vec()
+}
+
+priv fn vendor_datagram(session: str, size: u32, message_type: u32) -> Vec<u8> {
+    let body = vendor_reply_body(session, size, message_type)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    while out.len() < size.to_u64() { out.push_byte(0x5a) }
+    out.into_vec()
+}
+
+/// Answers each probe up to `cap` bytes until 250 ms pass without one. `foreign` answers from
+/// another socket for 150 ms.
+priv fn serve(socket: std.os.Fd, cap: u32, foreign: bool, respond: fn(u32) -> Vec<Vec<u8>>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(socket), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move other)
+    let served: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    while wait_readable(mut poller, std.sys.Clock.now() + 250 * MS) {
+        buffer.clear()
+        let .Ok(from) = try std.sys.Net.recv_from(socket, mut buffer, 4096) else { continue }
+        let .Ok(request) = try NetworkTestMessage.decode(buffer) else { continue }
+        let .Some(size) = request.payload_size() else { continue }
+        if size > cap { continue }
+        let until = std.sys.Clock.now() + 150 * MS
+        for datagram in respond(size) {
+            if foreign {
+                while std.sys.Clock.now() < until {
+                    let _ = try std.sys.Net.send_to(other, from.addr, datagram)
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            } else {
+                let _ = try std.sys.Net.send_to(socket, from.addr, datagram)
+            }
+        }
+        served += 1
+    }
+    served
+}
+
+priv fn measure(cap: u32, foreign: bool, respond: fn(u32) -> Vec<Vec<u8>>) -> ProbeOutcome needs { Machine } fails { std.sys.IoError, core_gfn.gfn.ServiceError } {
+    let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move server)
+    let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+    scope {
+        let worker = fork { serve(server, cap, foreign, respond)? }
+        let outcome = try probe_mtu(client, peer, key_of(0x33), session_bytes(), PROBE_FLOOR_BYTES, 1340)
+        assert worker.join().is_ok()
+        outcome?
+    }
+}
+
+test "a path that carries the ceiling needs no adjustment" {
+    provide { Machine } {
+        let outcome = measure(std.u32.MAX, false, { size => [vendor_datagram("nt-1", size, 8)] })?
+        assert outcome == ProbeOutcome { measured_datagram_bytes: .Some(1340), probes: 1 }
+    }
+}
+
+test "a narrower path reports the largest confirmed size" {
+    provide { Machine } {
+        let outcome = measure(1280, false, { size => [vendor_datagram("nt-1", size, 8)] })?
+        let measured = outcome.measured_datagram_bytes ?? 0
+        assert measured <= 1280
+        assert measured + PROBE_STEP * 2 >= 1280
+        assert outcome.probes <= MAX_PROBES
+    }
+}
+
+test "a silent path yields no measurement" {
+    provide { Machine } {
+        assert measure(1280, false, { _ => [] })?.measured_datagram_bytes is .None
+    }
+}
+
+test "replies with a foreign type are ignored" {
+    provide { Machine } {
+        assert measure(std.u32.MAX, false, { size => [vendor_datagram("nt-1", size, 7)] })?.measured_datagram_bytes is .None
+    }
+}
+
+test "replies for another session are ignored" {
+    provide { Machine } {
+        assert measure(std.u32.MAX, false, { size => [vendor_datagram("other", size, 8)] })?.measured_datagram_bytes is .None
+    }
+}
+
+test "stale replies for another size are ignored" {
+    provide { Machine } {
+        let outcome = measure(std.u32.MAX, false, { size => [vendor_datagram("nt-1", size + 64, 8), vendor_datagram("nt-1", size, 8)] })?
+        assert outcome.measured_datagram_bytes == .Some(1340)
+    }
+}
+
+test "duplicate replies do not change the measurement" {
+    provide { Machine } {
+        let outcome = measure(std.u32.MAX, false, { size => [vendor_datagram("nt-1", size, 8), vendor_datagram("nt-1", size, 8)] })?
+        assert outcome.measured_datagram_bytes == .Some(1340)
+    }
+}
+
+test "replies from a foreign source are ignored" {
+    provide { Machine } {
+        assert measure(std.u32.MAX, true, { size => [vendor_datagram("nt-1", size, 8)] })?.measured_datagram_bytes is .None
+    }
+}
+
+priv fn malformed(size: u32) -> Vec<Vec<u8>> {
+    let overclaimed = std.bytes.Bytes.new()
+    overclaimed.push_u32_le(size + 1000)
+    overclaimed.push_byte(8)
+    overclaimed.push_byte(8)
+    while overclaimed.len() < size.to_u64() { overclaimed.push_byte(0) }
+    [overclaimed.into_vec(), Vec.filled<u8>(size.to_u64(), 0xff)]
+}
+
+test "truncated and malformed replies are ignored" {
+    provide { Machine } {
+        assert measure(std.u32.MAX, false, { size => malformed(size) })?.measured_datagram_bytes is .None
+    }
+}
+
+test "short replies are ignored" {
+    provide { Machine } {
+        assert measure(std.u32.MAX, false, { size => [vendor_datagram("nt-1", size, 8).slice(0, size.to_u64() - 16)] })?.measured_datagram_bytes is .None
+    }
+}
+
+test "a floor below usefulness yields no measurement" {
+    provide { Machine } {
+        assert measure(100, false, { size => [vendor_datagram("nt-1", size, 8)] })?.measured_datagram_bytes is .None
+    }
+}
+
+test "an empty probe range is rejected" {
+    provide { Machine } {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        assert (try probe_mtu(socket, std.sys.SocketAddr.localhost(1), key_of(0x33), session_bytes(), 1340, PROBE_FLOOR_BYTES)).is_err()
+    }
+}
+
+test "unsigned replies are accepted by the correlation rules" {
+    let datagram = vendor_datagram("nt-1", 1280, 8)
+    assert datagram.len() == 1280
+    let reply = NetworkTestMessage.decode_reply(datagram)?
+    assert reply_is_accepted(reply, session_bytes(), 1280)
+    assert !reply_is_accepted(reply, std.bytes.of_str("other"), 1280)
+    assert !reply_is_accepted(reply, session_bytes(), 1279)
+    assert reply.mac().is_empty()
+}
+
+test "bare replies below the prefix threshold are parsed" {
+    let body = vendor_reply_body("nt-1", 300, 8)
+    assert body.len() < REPLY_PREFIX_THRESHOLD
+    assert reply_is_accepted(NetworkTestMessage.decode_reply(body)?, session_bytes(), 300)
+}
+
+priv fn flood(socket: std.os.Fd, target: std.sys.SocketAddr, until: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    while std.sys.Clock.now() < until {
+        let _ = try std.sys.Net.send_to(socket, target, vendor_datagram("other", 1340, 8))
+        sent += 1
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    sent
+}
+
+test "unrelated replies renew neither one attempt nor the whole probe" {
+    provide { Machine } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(client)?)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(client), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        scope {
+            let started = std.sys.Clock.now()
+            let worker = fork { flood(server, target, started + PROBE_BUDGET_NS) }
+            let confirmed = confirm_datagram(client, mut poller, peer, key_of(0x33), session_bytes(), 1, 1340, started + PROBE_BUDGET_NS)
+            let elapsed = std.sys.Clock.now() - started
+            assert !confirmed
+            assert elapsed < PROBE_BUDGET_NS / 2
+            assert worker.join_ok() > 20
+        }
+        scope {
+            let started = std.sys.Clock.now()
+            let worker = fork { flood(server, target, started + PROBE_BUDGET_NS - 10 * MS) }
+            let outcome = try probe_mtu(client, peer, key_of(0x33), session_bytes(), PROBE_FLOOR_BYTES, 1340)
+            let elapsed = std.sys.Clock.now() - started
+            assert worker.join_ok() > 20
+            assert outcome?.measured_datagram_bytes is .None
+            assert elapsed < PROBE_BUDGET_NS + PROBE_ATTEMPT_WAIT_NS / 2
+        }
+    }
+}

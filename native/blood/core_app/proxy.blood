@@ -1,0 +1,40 @@
+/// The session proxy a person can set: its URL rules and the HTTP clients that go through it.
+namespace core_app.proxy
+
+const INVALID_PROXY: str = "Invalid session proxy URL. Use http://host:port, https://host:port, socks4://host:port, or socks5://host:port."
+
+/// A checked proxy URL. `normalized_url` may hold a password, so there is no `Show`: it must never
+/// reach a log or an error text. `cache_scope` names the endpoint without the credentials.
+@derive(Eq)
+pub struct ProxyConfig {
+    pub normalized_url: str
+    pub cache_scope: str
+    pub has_credentials: bool
+}
+
+pub fn config_from_settings(settings: core_app.json.Value) -> Option<ProxyConfig> needs { base.crypto.Native } fails { core_app.Failure } {
+    if !settings.index("sessionProxyEnabled").is_true() { return .None }
+    .Some(normalize_proxy_url(settings.index("sessionProxyUrl").str_or(""))?)
+}
+
+pub fn normalize_proxy_url(raw: str) -> ProxyConfig needs { base.crypto.Native } fails { core_app.Failure } {
+    let trimmed: view str = core_services.text.trim(raw)
+    if trimmed.is_empty() { fail invalid_proxy() }
+    let candidate = if trimmed.contains("://") { trimmed.to_owned() } else { "http://$trimmed" }
+    let url = std.url.parse(candidate) catch { std.Malformed { .. } => fail invalid_proxy() }
+    let known = url.scheme == "http" || url.scheme == "https" || url.scheme == "socks4" || url.scheme == "socks5"
+    let .Some(port) = url.port else { fail invalid_proxy() }
+    if !known || url.host.is_empty() || url.userinfo.starts_with(":") || (url.path != "" && url.path != "/")
+        || url.query.is_some() || url.fragment.is_some() {
+        fail invalid_proxy()
+    }
+    let endpoint = "${url.scheme}://${std.text.ascii_lower_str(url.host)}:$port"
+    let digest = base.crypto.sha256_hex(std.bytes.of_str(endpoint))
+    ProxyConfig {
+        normalized_url: url.text.clone()
+        cache_scope: "proxy:${digest[..16]}"
+        has_credentials: !url.username().is_empty()
+    }
+}
+
+priv fn invalid_proxy() -> core_app.Failure { core_app.Failure.new(INVALID_PROXY) }
