@@ -41,7 +41,6 @@ pub struct GfnService {
     pub catalog_mutations: Mutex<Vec<CatalogActionKey>>
     pub dlss_games: core_gfn.gfn.dlss_support.DlssCatalog
     priv cloudmatch: core_gfn.cloudmatch.CloudMatchService
-    priv connections: core_app.account_connections.AccountConnectionsService
     priv storage: core_app.persistent_storage.PersistentStorageService
     priv vpcs: core_gfn.server_vpc_cache.ServerVpcCache
     priv public_games: Mutex<PublicGames>
@@ -86,7 +85,6 @@ priv fn service_with(move client: base.http.Client, endpoints: Endpoints, data_d
             core_services.console_profiles.ConsoleProfiles.load(data_dir),
         )
         cloudmatch: core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(client.share(), std.path.join(data_dir, "pending-session-cleanup.json"))
-        connections: core_app.account_connections.AccountConnectionsService.new()
         storage: core_app.persistent_storage.PersistentStorageService.new(client)
         dlss_games: core_gfn.gfn.dlss_support.DlssCatalog.new(client.share(), endpoints.dlss_games, store_cache.share())
         client: move client
@@ -102,8 +100,7 @@ priv fn service_with(move client: base.http.Client, endpoints: Endpoints, data_d
 }
 
 pub fn GfnService.release(move s: GfnService) needs { base.net.Online } {
-    let GfnService { client, accounts, store_cache, catalog_mutations, dlss_games, requests, cloudmatch, connections, storage, vpcs, public_games, routing, .. } = move s
-    core_app.account_connections.AccountConnectionsService.release(move connections)
+    let GfnService { client, accounts, store_cache, catalog_mutations, dlss_games, requests, cloudmatch, storage, vpcs, public_games, routing, .. } = move s
     core_app.persistent_storage.PersistentStorageService.release(move storage)
     core_gfn.cloudmatch.CloudMatchService.release(move cloudmatch)
     core_gfn.server_vpc_cache.ServerVpcCache.release(move vpcs)

@@ -5,8 +5,9 @@ priv fn store_error(message: str) -> ServiceError { ServiceError.new("credential
 
 priv fn profile_error(message: str) -> ServiceError { ServiceError.new("profile_storage_error", message) }
 
-/// Abandons sign-ins and renewals in progress; with `clear_session`, forgets the current one too.
+/// Abandons sign-ins, renewals, store links and syncs in progress; with `clear_session`, forgets the current one too.
 priv fn invalidate_work(a: Accounts, clear_session: bool) {
+    a.connections.cancel_pending()
     a.state.with { s =>
         s.attempt = .None
         s.login_generation += 1

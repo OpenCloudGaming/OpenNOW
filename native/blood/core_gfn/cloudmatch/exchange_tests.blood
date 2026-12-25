@@ -167,7 +167,7 @@ test "scripted exchanges match the Rust service's" {
     provide { Machine, core_app.requests.Current.Detached } {
         let path = provide { std.sys.Host } { std.sys.Env.var("CLOUDMATCH_EXCHANGES") ?? "core_gfn/cloudmatch/testdata/exchanges.jsonl" }
         let (seen, bad) = (0u64, 0u64)
-        for line in std.sys.Fs.read_text(path)?.split("\n") {
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
             if line.is_empty() { continue }
             seen += 1
             let wrong = play(core_app.json.parse_str(line)?)?

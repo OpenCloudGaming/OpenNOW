@@ -68,9 +68,10 @@ test "current account mutations reach only the mock remote" {
     let memory = core_app.keyring.Memory.new()
     defer core_app.keyring.Memory.release(move memory)
     provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
-        for (name, count, mutation) in [("connections.unlink", 5u64, "DELETE /als/linking/STEAM "), ("connections.sync", 5, "POST /als/sync/STEAM "), ("connections.link.start", 4, "GET /als/login_url?platform=STEAM&")] {
+        for (name, count, mutation) in [("storage.reset", 1u64, "POST /reset/storage?storageRegion="), ("connections.unlink", 5, "DELETE /als/linking/STEAM "), ("connections.sync", 5, "POST /als/sync/STEAM "), ("connections.link.start", 4, "GET /als/login_url?platform=STEAM&")] {
             let rig = open_rig()?
             defer close_rig(move rig)
+            rig.s.storage.set_test_base_url(rig.server.url())
             let params = confirmed()
             let (sent, result) = changed_remotely(rig.server, count, rig.s, name, params)
             assert sent.len() == count
@@ -101,5 +102,62 @@ test "optional definition failure does not hide server disabled store actions" {
         assert result.index("accounts").index_at(0).index("capabilitySource").is_str("success")
         assert result.index("definitions").index("genres").index("status").is_str("error")
         assert result.index("subscriptions").index_at(0).index("id").is_str("GAMEPASS")
+    }
+}
+
+/// The port a store link waits on, from the request for its sign-in page.
+priv fn callback_port(request: str) -> u16 {
+    let marker = "redirect_uri=http%3A%2F%2Flocalhost%3A"
+    let .Ok(at) = try request.find(marker) else { return 0 }
+    let port: u64 = 0
+    for c in request[at + marker.len()..request.len()].chars() {
+        if c < '0' || c > '9' { break }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port.to_u16()
+}
+
+priv fn listens(port: u16) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))) {
+        .Ok(connection) => {
+            std.sys.Net.close_quiet(move connection)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn change_sign_in(s: GfnService, name: str) -> Result<core_app.json.Value, ServiceError> needs { ServiceWork } {
+    match name {
+        "sign in" => try s.accounts.complete_device_login(js(r#"{"attemptId":"next"}"#))
+        "sign out" => try s.accounts.logout()
+        "sign out everywhere" => try s.accounts.logout_all()
+        "switch" => try s.accounts.switch_account(js(r#"{"userId":"account-b"}"#))
+        "remove" => try s.accounts.remove_account(js(r#"{"userId":"account-a"}"#))
+        "revoked" => match try s.accounts.authenticated(.ServiceId, true) { .Ok(_) => Result<core_app.json.Value, ServiceError>.Ok(core_app.json.null()), .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e.clone()) }
+        _ => Result<core_app.json.Value, ServiceError>.Ok(core_app.json.null())
+    }
+}
+
+test "every account change cancels pending store links and syncs" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let revoked: (u16, str) = (400, "{\"error\":\"invalid_grant\"}")
+        for (name, replies) in [("nothing", Vec.new<(u16, str)>()), ("sign in", []), ("sign out", [(204, "")]), ("sign out everywhere", [(204, "")]), ("switch", []), ("remove", [(204, "")]), ("revoked", [revoked.clone(), revoked.clone()])] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            if name == "switch" { rig.s.accounts.vault.save(auth_fixture("account-b"))? }
+            let (_, sync) = changed_remotely(rig.server, 5, rig.s, "connections.sync", confirmed())
+            let (asked, link) = changed_remotely(rig.server, 1, rig.s, "connections.link.start", confirmed())
+            assert sync.index("phase").is_str("waiting_remote") && link.index("attemptId").is_string()
+            if name == "sign in" { put_attempt(rig.s.accounts, "next", .Some(auth_fixture("account-b"))) }
+            let (sent, results) = serve(rig.server, replies) { => [settled(change_sign_in(rig.s, name))] }
+            assert sent.len() == replies.len()
+            if name == "revoked" { assert !results[0].index("code").is_null() } else { assert results[0].index("code").is_null() }
+            let known = rig.s.accounts.connections.invalidate_sync(sync.index("operationId").str_or(""), { => Result<(), ServiceError>.Ok(()) })?
+            assert known == (name == "nothing")
+            assert listens(callback_port(asked[0])) == (name == "nothing")
+        }
     }
 }

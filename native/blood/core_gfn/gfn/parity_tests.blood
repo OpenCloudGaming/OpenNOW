@@ -9,7 +9,7 @@ test "every recorded account answer matches the Rust function's" {
         let path = std.sys.Env.var("GFN_PARITY") ?? "core_gfn/gfn/testdata/parity.jsonl"
         let bad: u64 = 0
         let seen: u64 = 0
-        for line in std.sys.Fs.read_text(path)?.split("\n") {
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
             if line.is_empty() { continue }
             let case = core_app.json.parse_str(line)?
             let got = account_answer(case.index("f").str_or(""), case.index("a").to_value())

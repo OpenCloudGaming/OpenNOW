@@ -44,7 +44,7 @@ pub fn GfnService.account_connections(s: GfnService, settings: core_app.json.Val
 }
 
 priv fn connections_of(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
-    with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.list(context) } })?
+    with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.list(context) } })?
 }
 
 /// Asks a store to sync the account's library. `account_sync_status` follows it.
@@ -54,7 +54,7 @@ pub fn GfnService.sync_account_connection(s: GfnService, params: core_app.json.V
 }
 
 priv fn sync_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
-    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.sync(params, context) } })?
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.sync(params, context) } })?
     s.accounts.check_scope(view)?
     result
 }
@@ -65,9 +65,9 @@ pub fn GfnService.account_sync_status(s: GfnService, params: core_app.json.Value
 }
 
 priv fn sync_status_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
-    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.sync_status(params, context) } })?
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.sync_status(params, context) } })?
     if result.index("phase").is_str("refreshing_library") {
-        let _ = s.connections.invalidate_sync(result.index("operationId").str_or(""), { => try s.invalidate_catalog() })?
+        let _ = s.accounts.connections.invalidate_sync(result.index("operationId").str_or(""), { => try s.invalidate_catalog() })?
         result.set("catalogRevision", core_app.json.u64(s.catalog_revision.load(.Acquire)))
     }
     result
@@ -79,7 +79,7 @@ pub fn GfnService.unlink_account_connection(s: GfnService, params: core_app.json
 }
 
 priv fn unlink_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
-    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.unlink(params, context) } })?
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.unlink(params, context) } })?
     s.accounts.check_scope(view)?
     s.invalidate_catalog()?
     result
@@ -92,7 +92,7 @@ pub fn GfnService.start_account_link(s: GfnService, params: core_app.json.Value,
 }
 
 priv fn start_link_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork, std.sys.Threads } fails { ServiceError } {
-    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.start_link(params, context) } })?
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.start_link(params, context) } })?
     s.accounts.check_scope(view)?
     result
 }
@@ -102,7 +102,7 @@ pub fn GfnService.poll_account_link(s: GfnService, params: core_app.json.Value, 
 }
 
 priv fn poll_link_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
-    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.poll_link(params, context) } })?
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.accounts.connections.poll_link(params, context) } })?
     if result.index("status").is_str("complete") { s.invalidate_catalog()? }
     result
 }

@@ -61,6 +61,8 @@ pub struct Accounts {
     priv device_identity_error: Option<str>
     priv vault: core_app.credential_vault.CredentialVault
     priv profiles: core_services.console_profiles.ConsoleProfiles
+    /// Store links and syncs belong to the signed-in account, so changing it cancels them.
+    priv connections: core_app.account_connections.AccountConnectionsService
     /// Held while the sign-in is used to renew, replace or remove itself.
     priv operation: Mutex<bool>
     priv discovery: Mutex<bool>
@@ -78,6 +80,7 @@ pub fn Accounts.new(
         device_identity_error: device_identity_error.clone()
         vault: move vault
         profiles: move profiles
+        connections: core_app.account_connections.AccountConnectionsService.new()
         operation: Mutex.new(false)
         discovery: Mutex.new(false)
         state: Mutex.new(AccountState {})
@@ -85,7 +88,8 @@ pub fn Accounts.new(
 }
 
 pub fn Accounts.release(move a: Accounts) needs { base.net.Online } {
-    let Accounts { api, vault, profiles, operation, discovery, state, .. } = move a
+    let Accounts { api, vault, profiles, connections, operation, discovery, state, .. } = move a
+    core_app.account_connections.AccountConnectionsService.release(move connections)
     AuthApi.release(move api)
     core_app.credential_vault.CredentialVault.release(move vault)
     core_services.console_profiles.ConsoleProfiles.release(move profiles)
@@ -413,6 +417,7 @@ priv fn Accounts.complete_locked(a: Accounts, params: core_app.json.Value) -> co
         if (try a.vault.remove(session.user.user_id)) is .Err(e) { std.sys.Stdio.eprintln("auth: saved sign-in could not be removed: ${e.message}") }
         "memory-only"
     }
+    a.connections.cancel_pending()
     a.state.with { s =>
         s.keeps_sign_in = keep
         s.persistence = persistence.clone()
@@ -549,6 +554,7 @@ priv fn Accounts.renew_locked(a: Accounts, current: AuthSession, purpose: TokenP
     if is_definitive_auth_revocation(error) {
         std.sys.Stdio.eprintln("auth: saved session was revoked: ${error.message}")
         if (try a.vault.remove(current.user.user_id)) is .Err(e) { std.sys.Stdio.eprintln("auth: revoked sign-in could not be removed: ${e.message}") }
+        a.connections.cancel_pending()
         a.state.with { s =>
             s.session = .None
             s.persistence = "none"

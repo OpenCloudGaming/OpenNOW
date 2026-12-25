@@ -12,7 +12,7 @@ test "every service call and its result match the recorded rust ones" {
         defer close_rig(move rig)
         let seen: u64 = 0
         let bad: u64 = 0
-        for line in std.sys.Fs.read_text(path)?.split("\n") {
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
             if line.is_empty() { continue }
             seen += 1
             let case = js(line)

@@ -1,0 +1,15 @@
+namespace core_gfn.text
+
+/// A recording made on Linux, with what Rust's `device_os`, `device_make`, `platform_name` and
+/// `bifrost_user_agent` answer on this system in place of their Linux values.
+pub fn on_this_system(recorded: str) -> str {
+    if std.os.linux() { return recorded.clone() }
+    let windows = std.os.windows()
+    let platform = if windows { "Windows" } else { "MacOSX" }
+    let text = recorded
+        .replace("GFN-PC/30.0 (Linux)", if windows { "GFN-PC/30.0 (Windows NT 10.0)" } else { "GFN-PC/30.0 (MacOSX)" })
+        .replace("LINUX", if windows { "WINDOWS" } else { "MACOS" })
+        .replace("Linux\"", "$platform\"")
+        .replace("Linux\\", "$platform\\")
+    if windows { text } else { text.replace("nv-device-make: UNKNOWN", "nv-device-make: Apple") }
+}
