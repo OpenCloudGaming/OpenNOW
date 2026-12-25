@@ -1,0 +1,482 @@
+namespace platform_macos
+
+@derive(Copy)
+@repr(C)
+priv struct MtlOrigin { x: u64 = 0, y: u64 = 0, z: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct MtlSize { width: u64, height: u64, depth: u64 = 1 }
+
+@derive(Copy)
+@repr(C)
+priv struct MtlRegion { origin: MtlOrigin, size: MtlSize }
+
+priv const R32_FLOAT: u64 = 55
+priv const RG32_FLOAT: u64 = 105
+
+priv shareable extern service Lab {
+    fn pixel_buffer(allocator: Option<Ref>, width: u64, height: u64, pixel_format: u32, attributes: Option<Ref>, mut image: Option<Ref>) -> i32 = "CVPixelBufferCreate";
+    fn set_attachment(image: Ref, key: Ref, value: Ref, mode: u32) = "CVBufferSetAttachment";
+    fn retain_count(value: Ref) -> i64 = "CFGetRetainCount";
+    @c_symbol("kCVImageBufferYCbCrMatrix_SMPTE_240M_1995") fn matrix_240m() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferTransferFunction_ITU_R_2100_HLG") fn transfer_hlg() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimaries_P3_D65") fn primaries_p3() -> std.ffi.Ptr<Ref>;
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write_f32(texture: Ref, move area: MtlRegion, level: u64, @ptr bytes: [f32], stride: u64);
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write_u16(texture: Ref, move area: MtlRegion, level: u64, @ptr bytes: [u16], stride: u64);
+    @objc("newBufferWithLength:options:") fn new_buffer(device: Ref, length: u64, options: u64) -> Option<Ref>;
+    @objc("contents") fn contents(buffer: Ref) -> u64;
+    @objc("blitCommandEncoder") fn blit_encoder(command: Ref) -> Option<Ref>;
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:")
+    fn copy_out(encoder: Ref, texture: Ref, slice: u64, level: u64, move origin: MtlOrigin, move size: MtlSize, buffer: Ref, offset: u64, row: u64, image: u64);
+    fn read_words(@ptr mut out: [u32], from: u64, bytes: u64) = "memcpy";
+}
+
+/// The three color attachments CoreVideo puts on a decoded frame.
+priv enum Tag { Matrix, Transfer, Primaries }
+
+priv fn Tag.key(t: Tag) -> Ref needs { Cf, ColorKeys } {
+    constant(match t { .Matrix => ColorKeys.matrix(), .Transfer => ColorKeys.transfer(), .Primaries => ColorKeys.primaries() })
+}
+
+priv fn Tag.sdr(t: Tag) -> Ref needs { Cf, ColorKeys } {
+    constant(match t { .Matrix => ColorKeys.matrix_709(), .Transfer => ColorKeys.transfer_709(), .Primaries => ColorKeys.primaries_709() })
+}
+
+priv fn Tag.pq(t: Tag) -> Ref needs { Cf, ColorKeys } {
+    constant(match t { .Matrix => ColorKeys.matrix_2020(), .Transfer => ColorKeys.transfer_pq(), .Primaries => ColorKeys.primaries_2020() })
+}
+
+priv fn Tag.unsupported(t: Tag) -> Ref needs { Cf, Lab } {
+    constant(match t { .Matrix => Lab.matrix_240m(), .Transfer => Lab.transfer_hlg(), .Primaries => Lab.primaries_p3() })
+}
+
+priv fn tag_at(index: u64) -> Tag { if index == 0 { .Matrix } else if index == 1 { .Transfer } else { .Primaries } }
+
+/// A 64x64 ten-bit IOSurface frame from a session that negotiated BT.2020 PQ.
+priv fn color_frame(attachments: [(Ref, Ref)]) -> DecodedFrame needs { Cf, Media, Lab } {
+    let surface = proof_dictionary([], [])
+    let attributes = proof_dictionary([constant(Media.surface_key()), constant(Media.metal_key())], [surface, constant(Cf.true_value())])
+    let image: Option<Ref> = .None
+    assert Lab.pixel_buffer(.None, 64, 64, PIXEL_FORMAT_X420, .Some(attributes), mut image) == 0
+    Cf.release(attributes)
+    Cf.release(surface)
+    let buffer = must(image)
+    for (key, value) in attachments { Lab.set_attachment(buffer, key, value, 1) }
+    DecodedFrame { image: buffer, color_space: .Bt2020, transfer: .Pq, minimum_frame_duration_seconds: 1.0 / 120.0, timestamp_100ns: 10_000_000 }
+}
+
+priv fn frame_transfer(frame: DecodedFrame) -> VideoTransfer needs { Cf, ColorKeys } fails { BackendError } {
+    validate_frame_color(frame, frame_color_space(frame)?)?
+}
+
+@target(os: "macos")
+test "an HDR session accepts frames that say they are SDR" {
+    provide { Cf, Media, ColorKeys, Lab } {
+        let frame = color_frame([(Tag.Matrix.key(), Tag.Matrix.sdr()), (Tag.Transfer.key(), Tag.Transfer.sdr()), (Tag.Primaries.key(), Tag.Primaries.sdr())])
+        assert frame_color_space(frame)? == .Bt709
+        assert frame_transfer(frame)? == .Sdr
+        assert frame.transfer == .Pq
+        DecodedFrame.release(move frame)
+    }
+}
+
+@target(os: "macos")
+test "missing color attachments use the negotiated profile" {
+    provide { Cf, Media, ColorKeys, Lab } {
+        let profiles: [(VideoColorSpace, VideoTransfer); 2] = [(.Bt2020, .Pq), (.Bt709, .Sdr)]
+        for (color_space, transfer) in profiles {
+            let frame = color_frame([])
+            frame.color_space = color_space
+            frame.transfer = transfer
+            assert frame_color_space(frame)? == color_space
+            assert frame_transfer(frame)? == transfer
+            DecodedFrame.release(move frame)
+        }
+    }
+}
+
+@target(os: "macos")
+test "an HDR session rejects partial or conflicting SDR metadata" {
+    provide { Cf, Media, ColorKeys, Lab } {
+        for odd in 0u64..3 {
+            let partial: Vec<(Ref, Ref)> = []
+            let conflicting: Vec<(Ref, Ref)> = []
+            for index in 0u64..3 {
+                let tag = tag_at(index)
+                if index != odd { partial.push((tag.key(), tag.sdr())) }
+                conflicting.push((tag.key(), if index == odd { tag.pq() } else { tag.sdr() }))
+            }
+            let first = color_frame(partial)
+            let missing: Result<VideoTransfer, BackendError> = try frame_transfer(first)
+            assert missing.is_err()
+            DecodedFrame.release(move first)
+            let second = color_frame(conflicting)
+            let mixed: Result<VideoTransfer, BackendError> = try frame_transfer(second)
+            assert mixed.is_err()
+            DecodedFrame.release(move second)
+        }
+    }
+}
+
+@target(os: "macos")
+test "unsupported color attachments are rejected" {
+    provide { Cf, Media, ColorKeys, Lab } {
+        for index in 0u64..3 {
+            let tag = tag_at(index)
+            let frame = color_frame([(tag.key(), tag.unsupported())])
+            assert ColorKeys.attachment(frame.image, tag.key(), .None).is_some()
+            let outcome: Result<VideoTransfer, BackendError> = try frame_transfer(frame)
+            assert outcome.is_err()
+            if index == 0 {
+                let matrix: Result<VideoColorSpace, BackendError> = try frame_color_space(frame)
+                assert matrix == .Err(.Metal("unsupported VideoToolbox YCbCr matrix: SMPTE_240M_1995"))
+            }
+            DecodedFrame.release(move frame)
+        }
+    }
+}
+
+@target(os: "macos")
+test "an SDR session rejects PQ frames it did not negotiate" {
+    provide { Cf, Media, ColorKeys, Lab } {
+        let frame = color_frame([(Tag.Matrix.key(), Tag.Matrix.pq()), (Tag.Transfer.key(), Tag.Transfer.pq()), (Tag.Primaries.key(), Tag.Primaries.pq())])
+        frame.color_space = .Bt709
+        frame.transfer = .Sdr
+        assert frame_color_space(frame)? == .Bt2020
+        let outcome: Result<VideoTransfer, BackendError> = try frame_transfer(frame)
+        assert outcome.is_err()
+        DecodedFrame.release(move frame)
+    }
+}
+
+test "accepts bi-planar 4:2:0 and 4:4:4 formats only" {
+    let cases: [(u32, BiPlanarFormat); 6] = [
+        (PIXEL_FORMAT_420V, .Nv12Video), (PIXEL_FORMAT_420F, .Nv12Full), (PIXEL_FORMAT_X420, .P010Video),
+        (PIXEL_FORMAT_XF20, .P010Full), (PIXEL_FORMAT_X444, .P410Video), (PIXEL_FORMAT_XF44, .P410Full),
+    ]
+    for (pixel_format, format) in cases { assert BiPlanarFormat.from_pixel_format(pixel_format) == .Some(format) }
+    assert BiPlanarFormat.from_pixel_format(0) == .None
+}
+
+test "only eight frame slots are kept" {
+    assert MAX_RETAINED_FRAME_SLOTS == 8
+    validate_frame_slot(0)?
+    validate_frame_slot(7)?
+    let refused: Result<(), BackendError> = try validate_frame_slot(8)
+    assert refused == .Err(.Metal("Metal frame slot 8 exceeds the eight-slot limit"))
+}
+
+test "each depth selects its own planes, texture and pipeline" {
+    let eight: [BiPlanarFormat; 2] = [.Nv12Video, .Nv12Full]
+    for format in eight {
+        assert format.plane_formats() == (PIXEL_R8, PIXEL_RG8)
+        assert format.output_format() == .Rgba8Unorm && format.output_format().pixel_format() == PIXEL_RGBA8
+        assert format.output_format().pipeline_index() == 0 && format.chroma_divisor() == 2
+    }
+    let ten: [(BiPlanarFormat, u64); 4] = [(.P010Video, 2), (.P010Full, 2), (.P410Video, 1), (.P410Full, 1)]
+    for (format, divisor) in ten {
+        assert format.plane_formats() == (PIXEL_R16, PIXEL_RG16)
+        assert format.output_format() == .Rgb10a2Unorm && format.output_format().pixel_format() == PIXEL_RGB10A2
+        assert format.output_format().pipeline_index() == 1 && format.chroma_divisor() == divisor
+    }
+    assert MetalFrameFormat.Rgba16Float.pixel_format() == PIXEL_RGBA16_FLOAT && MetalFrameFormat.Rgba16Float.pipeline_index() == 2
+}
+
+priv fn adopt(device: Ref, command: Ref) -> AdoptedMetalContext {
+    AdoptedMetalContext { device: device.raw, command_buffer: command.raw, upscale_width: 0, upscale_height: 0, upscale_sharpness: 10, upscale_denoise: 0 }
+}
+
+@target(os: "macos")
+test "an HDR session records SDR, PQ and SDR frames without relabeling them" {
+    provide { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        let queue = must(Metal.new_queue(device))
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let mailbox: LatestMailbox<DecodedFrame> = LatestMailbox.new()
+        defer LatestMailbox.release(move mailbox)
+        let producer = EmbeddedFrameProducer.new(mailbox.share(), telemetry.share())
+        defer EmbeddedFrameProducer.release(move producer)
+        for pq in [false, true, false] {
+            let attachments: Vec<(Ref, Ref)> = []
+            for index in 0u64..3 {
+                let tag = tag_at(index)
+                attachments.push((tag.key(), if pq { tag.pq() } else { tag.sdr() }))
+            }
+            assert mailbox.replace(move color_frame(attachments)).is_none()
+            let command = must(Metal.command_buffer(queue))
+            let .Some(frame) = producer.acquire_latest() else {
+                assert false
+                return
+            }
+            assert frame.width() == 64 && frame.height() == 64 && frame.presentation_time_ns() == 1_000_000_000
+            let outcome: Result<MetalRecordedFrame, BackendError> = try frame.record(adopt(device, command), 0)
+            MetalFrame.release(move frame)
+            let recorded = outcome?
+            assert (recorded.color_space, recorded.transfer, recorded.format) == (if pq { (.Bt2020, .Pq, .Rgba16Float) } else { (.Bt709, .Sdr, .Rgb10a2Unorm) })
+            assert recorded.texture != 0 && recorded.width == 64 && recorded.height == 64 && recorded.presentation_time_ns == 1_000_000_000
+            Metal.commit(command)
+            Metal.wait(command)
+            assert Metal.status(command) == COMMAND_COMPLETED
+        }
+        let stats = telemetry.stats()
+        assert stats.video_metal_submitted == 3 && stats.video_metal_completed == 3 && stats.video_present_errors == 0
+        assert telemetry.failures.fatal_failure().is_none()
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}
+
+/// Records one frame and lets the command buffer go, run or not. Returns the frame's retain count
+/// while the command buffer still held it.
+priv fn record_and_drop(mut state: MetalState, queue: Ref, frame: DecodedFrame, run: bool) -> i64 needs { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Stdio } {
+    objc.with_autorelease_pool() {
+        let command = must(Metal.command_buffer(queue))
+        let recorded: Result<MetalRecordedFrame, BackendError> = try state.record(frame, command, 0, adopt(state.device, command))
+        assert recorded.is_ok()
+        let held = Lab.retain_count(frame.image)
+        if run {
+            Metal.commit(command)
+            Metal.wait(command)
+        }
+        held
+    }
+}
+
+@target(os: "macos")
+test "a frame is let go when its command buffer finishes and when it is dropped unused" {
+    provide { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        let queue = must(Metal.new_queue(device))
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        for run in [true, false] {
+            let state = MetalState.new(device, telemetry)?
+            let frame = color_frame([])
+            let before = Lab.retain_count(frame.image)
+            let held = record_and_drop(mut state, queue, frame, run)
+            MetalState.release(move state)
+            let after = Lab.retain_count(frame.image)
+            std.sys.Stdio.eprintln("frame retains, run=$run: $before before, $held recorded, $after after")
+            assert held > before && after == before
+            DecodedFrame.release(move frame)
+        }
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}
+
+priv fn square(side: u64) -> MtlRegion { MtlRegion { origin: MtlOrigin {}, size: MtlSize { width: side, height: side } } }
+
+/// Draws one full-screen conversion of `luma` and `chroma` into `output`.
+priv fn encode_conversion(command: Ref, pipeline: Ref, luma: Ref, chroma: Ref, output: Ref, parameters: ConversionParameters, controls: SpatialControls) needs { Metal } fails { BackendError } {
+    let pass = must(Metal.pass_descriptor(Metal.pass_descriptor_class()))
+    let attachment = first_attachment(pass)?
+    Metal.set_texture(attachment, output)
+    Metal.set_load_action(attachment, LOAD_DONT_CARE)
+    Metal.set_store_action(attachment, STORE)
+    let encoder = must(Metal.render_encoder(command, pass))
+    Metal.set_pipeline(encoder, pipeline)
+    Metal.set_fragment_texture(encoder, luma, 0)
+    Metal.set_fragment_texture(encoder, chroma, 1)
+    Metal.set_conversion(encoder, parameters, 36, 0)
+    Metal.set_controls(encoder, controls, 8, 1)
+    Metal.draw(encoder, TRIANGLE, 0, 3)
+    Metal.end_encoding(encoder)
+}
+
+/// Commits `command` after copying `texture` out, and returns its pixels as 32-bit words.
+priv fn finish_and_read(device: Ref, command: Ref, texture: Ref, side: u64, pixel_bytes: u64) -> Vec<u32> needs { Cf, Metal, Lab } {
+    let bytes = side * side * pixel_bytes
+    let readback = must(Lab.new_buffer(device, bytes, 0))
+    let blit = must(Lab.blit_encoder(command))
+    Lab.copy_out(blit, texture, 0, 0, MtlOrigin {}, MtlSize { width: side, height: side }, readback, 0, side * pixel_bytes, bytes)
+    Metal.end_encoding(blit)
+    Metal.commit(command)
+    Metal.wait(command)
+    assert Metal.status(command) == COMMAND_COMPLETED
+    let words: Vec<u32> = Vec.filled(bytes / 4, 0)
+    Lab.read_words(mut words, Lab.contents(readback), bytes)
+    Cf.release(readback)
+    words
+}
+
+@target(os: "macos")
+test "the HDR shader keeps adjacent PQ codes apart in half floats" {
+    provide { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        let queue = must(Metal.new_queue(device))
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let state = MetalState.new(device, telemetry)?
+        let pipeline = state.pipeline(.Rgba16Float)?
+        let usage = USAGE_SHADER_READ | USAGE_RENDER_TARGET
+        let luma = must(make_texture(device, PIXEL_R16, 64, 64, usage, STORAGE_SHARED))
+        let chroma = must(make_texture(device, PIXEL_RG16, 64, 64, usage, STORAGE_SHARED))
+        let output = must(make_texture(device, PIXEL_RGBA16_FLOAT, 64, 64, usage, STORAGE_SHARED))
+        let neutral: Vec<u16> = Vec.filled(64 * 64 * 2, 512 << 6)
+        Lab.write_u16(chroma, square(64), 0, neutral, 64 * 4)
+        let previous: u32 = 0
+        for code in [509u16, 510, 723, 724, 939, 940] {
+            let samples: Vec<u16> = Vec.filled(64 * 64, code << 6)
+            Lab.write_u16(luma, square(64), 0, samples, 64 * 2)
+            let command = must(Metal.command_buffer(queue))
+            encode_conversion(command, pipeline, luma, chroma, output, ConversionParameters.new(.Ten, false, .Bt2020), SpatialControls.new(0, 0))?
+            let words = finish_and_read(device, command, output, 64, 8)
+            let at = (32 * 64 + 32) * 2
+            let halves: [u32; 4] = [words[at] & 0xffff, words[at] >> 16, words[at + 1] & 0xffff, words[at + 1] >> 16]
+            assert halves[0] > previous
+            previous = halves[0]
+            let wanted = (code - 64).to_f32() / 876.0
+            for channel in 0u64..3 {
+                let half = halves[channel]
+                let scale: f32 = 1.0
+                for _ in ((half >> 10) & 31)..15 { scale = scale / 2.0 }
+                assert std.f32.abs(scale * (1.0 + (half & 1023).to_f32() / 1024.0) - wanted) <= 0.0005
+            }
+            assert halves[3] == 0x3c00
+        }
+        for value in [luma, chroma, output] { Cf.release(value) }
+        MetalState.release(move state)
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}
+
+priv fn channels(pixel: u32, format: MetalFrameFormat) -> [u32; 3] {
+    if format == .Rgba8Unorm { [pixel & 255, (pixel >> 8) & 255, (pixel >> 16) & 255] } else { [pixel & 1023, (pixel >> 10) & 1023, (pixel >> 20) & 1023] }
+}
+
+priv fn unit(value: f32) -> f32 { std.f32.min(std.f32.max(value, 0.0), 1.0) }
+
+@target(os: "macos")
+test "sharpening and denoising match their reference values without rebuilding anything" {
+    provide { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        assert spatial_supported(device)
+        let queue = must(Metal.new_queue(device))
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let state = MetalState.new(device, telemetry)?
+        let formats: [BiPlanarFormat; 2] = [.Nv12Full, .P010Full]
+        for format in formats {
+            let output_format = format.output_format()
+            let pipeline = state.pipeline(output_format)?
+            let config = SpatialConfig.new(64, 64, 128, 128, output_format)
+            let .Some(spatial) = state.spatial_resources(0, config) else {
+                assert false
+                return
+            }
+            let parameters = format.parameters(.Bt709)
+            let luma = must(make_texture(device, R32_FLOAT, 64, 64, USAGE_SHADER_READ, STORAGE_SHARED))
+            let chroma = must(make_texture(device, RG32_FLOAT, 64, 64, USAGE_SHADER_READ, STORAGE_SHARED))
+            let luma_data: Vec<f32> = Vec.filled(64 * 64, 0.3 / parameters.sample_scale)
+            luma_data[32 * 64 + 32] = 0.4 / parameters.sample_scale
+            luma_data[32 * 64 + 48] = 1.0 / parameters.sample_scale
+            luma_data[32 * 64 + 16] = 0.0
+            let chroma_data: Vec<f32> = Vec.filled(64 * 64 * 2, parameters.chroma_offset / parameters.sample_scale)
+            Lab.write_f32(luma, square(64), 0, luma_data, 64 * 4)
+            Lab.write_f32(chroma, square(64), 0, chroma_data, 64 * 8)
+            let cases: [(u32, u32, f32); 7] = [(0, 0, 0.4), (10, 0, 0.5), (15, 0, 0.55), (0, 10, 0.335), (10, 10, 0.37), (15, 20, 0.3), (0, 0, 0.4)]
+            for (sharpness, denoise, expected) in cases {
+                let controls = SpatialControls.new(sharpness, denoise)
+                assert state.spatial_resources(0, config) == .Some(spatial)
+                assert state.pipeline(output_format)? == pipeline
+                let command = must(Metal.command_buffer(queue))
+                encode_conversion(command, pipeline, luma, chroma, spatial.input, parameters, controls)?
+                assert spatial.encode(command)
+                let words = finish_and_read(device, command, spatial.input, 64, 4)
+                let maximum: f32 = if output_format == .Rgba8Unorm { 255.0 } else { 1023.0 }
+                let bright = unit((1.0 - 0.7 * controls.denoise) * (1.0 + controls.sharpness) - 0.3 * controls.sharpness)
+                let dark = unit(0.3 * controls.denoise * (1.0 + controls.sharpness) - 0.3 * controls.sharpness)
+                let points: [(u64, u64, f32); 4] = [(32, 32, expected), (0, 0, 0.3), (48, 32, bright), (16, 32, dark)]
+                for (x, y, wanted) in points {
+                    for channel in channels(words[y * 64 + x], output_format) { assert std.f32.abs(channel.to_f32() / maximum - wanted) <= 1.5 / maximum }
+                }
+            }
+            Cf.release(luma)
+            Cf.release(chroma)
+        }
+        MetalState.release(move state)
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}
+
+@target(os: "macos")
+test "scalers are reused per slot and retired when they change or fail" {
+    provide { Cf, Media, Metal, ColorKeys, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        assert spatial_supported(device)
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let state = MetalState.new(device, telemetry)?
+        let config = SpatialConfig.new(64, 64, 128, 128, .Rgba8Unorm)
+        let .Some(first) = state.spatial_resources(0, config) else {
+            assert false
+            return
+        }
+        let _ = Cf.retain(first.output)
+        assert state.spatial_resources(0, config) == .Some(first)
+        for slot in 1u32..8 {
+            let next = state.spatial_resources(slot, config)
+            assert next.is_some() && next != .Some(first)
+        }
+        let .Some(replacement) = state.spatial_resources(0, SpatialConfig.new(64, 64, 256, 256, .Rgba8Unorm)) else {
+            assert false
+            return
+        }
+        assert replacement.output != first.output
+        let _ = Cf.retain(replacement.output)
+        assert state.spatial_resources(0, .None).is_none() && state.slots[0].scaler.is_none()
+        if config is .Some(refused) { state.slots[0].scaler = .Some(SpatialSlot { config: refused, resources: .None }) }
+        assert state.spatial_resources(0, config).is_none()
+        let _ = with_context<FrameContext, ()>(state.context) { c => c.scaling_failed.store(true, .Release) }
+        assert state.spatial_resources(1, config).is_none() && state.slots[1].scaler.is_none()
+        MetalState.release(move state)
+        assert Metal.width(first.output) == 128 && Metal.width(replacement.output) == 256
+        Cf.release(first.output)
+        Cf.release(replacement.output)
+        Cf.release(device)
+    }
+}
+
+@target(os: "macos")
+test "spatial scaling keeps a constant color and ten-bit precision" {
+    provide { Cf, Media, Metal, MetalFx, Lab, ObjcHost, std.sys.Host } {
+        let device = must(Metal.system_device())
+        assert spatial_supported(device)
+        let queue = must(Metal.new_queue(device))
+        let cases: [(MetalFrameFormat, u32, u32); 2] = [(.Rgba8Unorm, 83, 255), (.Rgb10a2Unorm, 333, 1023)]
+        for (format, code, maximum) in cases {
+            let .Some(config) = SpatialConfig.new(64, 64, 128, 128, format) else {
+                assert false
+                return
+            }
+            let .Some(resources) = SpatialResources.new(device, config) else {
+                assert false
+                return
+            }
+            for iteration in 0..3 {
+                let command = must(Metal.command_buffer(queue))
+                let pass = must(Metal.pass_descriptor(Metal.pass_descriptor_class()))
+                let attachment = first_attachment(pass)?
+                let level = code.to_f64() / maximum.to_f64()
+                Metal.set_texture(attachment, resources.input)
+                Metal.set_load_action(attachment, LOAD_CLEAR)
+                Metal.set_store_action(attachment, STORE)
+                Metal.set_clear_color(attachment, MtlClearColor { red: level, green: level, blue: level, alpha: 1.0 })
+                Metal.end_encoding(must(Metal.render_encoder(command, pass)))
+                assert resources.encode(command)
+                let _ = hold_for(command, [resources.scaler, resources.input, resources.output])?
+                let output = resources.output
+                if iteration == 2 { resources.release() }
+                let words = finish_and_read(device, command, output, 128, 4)
+                for channel in channels(words[64 * 128 + 64], format) { assert channel + 1 >= code && channel <= code + 1 }
+            }
+        }
+        Cf.release(queue)
+        Cf.release(device)
+    }
+}

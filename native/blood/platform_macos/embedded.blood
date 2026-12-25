@@ -404,7 +404,7 @@ priv fn SpatialSlot.release(s: SpatialSlot) needs { Cf } {
     if s.resources is .Some(resources) { resources.release() }
 }
 
-priv fn MetalState.record(mut s: MetalState, frame: DecodedFrame, command: Ref, frame_slot: u32, adopted: AdoptedMetalContext) -> MetalRecordedFrame needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+fn MetalState.record(mut s: MetalState, frame: DecodedFrame, command: Ref, frame_slot: u32, adopted: AdoptedMetalContext) -> MetalRecordedFrame needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
     let image = frame.image
     if Media.plane_count(image) != 2 { fail .Metal("VideoToolbox returned a non-bi-planar pixel buffer") }
     if Media.surface(image).is_none() { fail .Metal("VideoToolbox returned a pixel buffer without IOSurface backing") }
@@ -511,7 +511,7 @@ priv fn frame_finished(command: Ref, resources_in_use: Ref, context: u64, scalin
 }
 
 /// The slot's own render target, kept while its size and format still fit.
-priv fn MetalState.output_texture(mut s: MetalState, frame_slot: u32, format: MetalFrameFormat, width: u64, height: u64) -> Ref needs { Cf, Metal } fails { BackendError } {
+fn MetalState.output_texture(mut s: MetalState, frame_slot: u32, format: MetalFrameFormat, width: u64, height: u64) -> Ref needs { Cf, Metal } fails { BackendError } {
     let slot = frame_slot.to_u64()
     if s.slots[slot].output is .Some(texture) {
         if Metal.width(texture) == width && Metal.height(texture) == height && Metal.pixel_format(texture) == format.pixel_format() { return texture }
@@ -526,7 +526,7 @@ priv fn MetalState.output_texture(mut s: MetalState, frame_slot: u32, format: Me
 }
 
 /// `.None` means show this frame without scaling.
-priv fn MetalState.spatial_resources(mut s: MetalState, frame_slot: u32, wanted: Option<SpatialConfig>) -> Option<SpatialResources> needs { Cf, MetalFx, ObjcHost, std.sys.Stdio } {
+fn MetalState.spatial_resources(mut s: MetalState, frame_slot: u32, wanted: Option<SpatialConfig>) -> Option<SpatialResources> needs { Cf, MetalFx, ObjcHost, std.sys.Stdio } {
     let slot = frame_slot.to_u64()
     let failed = with_context<FrameContext, bool>(s.context) { c => c.scaling_failed.load(.Acquire) } ?? true
     let .Some(config) = wanted else {
@@ -560,14 +560,14 @@ priv fn MetalState.spatial_resources(mut s: MetalState, frame_slot: u32, wanted:
     resources
 }
 
-priv fn MetalState.drop_scaler(mut s: MetalState, slot: u64) needs { Cf } {
+fn MetalState.drop_scaler(mut s: MetalState, slot: u64) needs { Cf } {
     if s.slots[slot].scaler is .Some(held) {
         s.slots[slot].scaler = .None
         held.release()
     }
 }
 
-priv fn MetalState.pipeline(mut s: MetalState, format: MetalFrameFormat) -> Ref needs { Cf, Metal } fails { BackendError } {
+fn MetalState.pipeline(mut s: MetalState, format: MetalFrameFormat) -> Ref needs { Cf, Metal } fails { BackendError } {
     let index = format.pipeline_index()
     if s.pipelines[index] is .Some(made) { return made }
     let made = make_pipeline(s.device, s.library, "embedded_video_vertex", "embedded_video_fragment", format.pixel_format()) catch {
