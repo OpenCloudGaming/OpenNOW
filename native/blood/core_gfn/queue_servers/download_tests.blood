@@ -5,7 +5,7 @@ priv layer NoNames: std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { fail std.sys.DnsError.NotFound { host: host.clone() } }
 }
 
-priv bundle Machine = { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks }
+priv bundle Machine = { base.net.Live, std.tasks.PoolTasks }
 
 /// The bytes a recorded response stands for: `{{PAD 3}}` is three spaces, `{{OPEN 2}}` is `[[`, `{{FF}}`
 /// a byte that is not UTF-8, and `{{AGE 5}}` the time five seconds before `now`.
@@ -65,14 +65,8 @@ priv fn result_text(result: Result<core_app.json.Value, core_gfn.gfn.ServiceErro
     }
 }
 
-priv fn fetch_alone(url: str) -> core_app.json.Value needs { base.net.Online, std.sys.Env, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
-    let client = queue_client()?
-    defer base.http.Client.release(move client)
-    fetch(client, url)?
-}
-
 /// What Blood sent for a recorded case and what it made of the answers.
-priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, base.net.Error } {
+priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, base.net.Error } {
     let now = seconds_now()
     let server = base.fixture.Server.new()?
     defer base.fixture.Server.release(move server)
@@ -81,7 +75,7 @@ priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.On
         let url = "${server.url()}${case.index("path").str_or("")}"
         return scope {
             let serving = fork { serve_one(server, response, now)? }
-            let result = try fetch_alone(url)
+            let result = try fetch(url)
             ([std.tasks.Task.join(move serving)?], result_text(result, now))
         }
     }
@@ -102,7 +96,7 @@ priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.On
 /// Replays the recorded cases whose server does or does not go silent, and returns how many there were
 /// and how many differed. Each line of the recording holds a scripted answer, what the Rust code sent for
 /// it, and what it returned.
-priv fn replay_recording(stalled: bool) -> (u64, u64) needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, std.Malformed, base.net.Error, core_app.json.Error } {
+priv fn replay_recording(stalled: bool) -> (u64, u64) needs { base.net.Online, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, std.Malformed, base.net.Error, core_app.json.Error } {
     let seen: u64 = 0
     let bad: u64 = 0
     for line in std.sys.Fs.read_text("core_gfn/queue_servers/testdata/wire.jsonl")?.split("\n") {
@@ -133,13 +127,13 @@ test "a server that goes silent ends as in the recorded rust ones" {
     }
 }
 
-priv fn fetch_response(response: str) -> str needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, base.net.Error } {
+priv fn fetch_response(response: str) -> str needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { std.sys.IoError, base.net.Error } {
     let server = base.fixture.Server.new()?
     defer base.fixture.Server.release(move server)
     let url = "${server.url()}/"
     let (request, result) = scope {
         let serving = fork { serve_one(server, response, 0)? }
-        let result = try fetch_alone(url)
+        let result = try fetch(url)
         (std.text.ascii_lower_str(std.tasks.Task.join(move serving)?), result_text(result, 0))
     }
     assert !request.contains("authorization:")
@@ -169,7 +163,7 @@ test "cancelled queue request never starts fetches or probes" {
         requests.cancel("queue")
         provide { core_app.requests.Current.Of(permit.token) } {
             assert (try list()) is .Err(error) && error.code == "cancelled"
-            assert (try fetch_alone("http://127.0.0.1:1")) is .Err(error) && error.code == "cancelled"
+            assert (try fetch("http://127.0.0.1:1")) is .Err(error) && error.code == "cancelled"
             assert core_app.network.measure_queue_region("http://127.0.0.1:1").is_none()
         }
     }
@@ -216,5 +210,30 @@ test "zones are measured 32 at a time" {
         for ping in pings { assert ping.is_some() }
         assert taken >= 200_000_000
         assert taken < 2_500_000_000
+    }
+}
+
+/// Knows one name, which is this machine.
+priv layer OneName: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "queue.test" { ["127.0.0.1"] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    }
+}
+
+test "a download goes to the address its host was looked up as" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let url = "http://queue.test:${server.port}/"
+        provide { OneName } {
+            let (request, result) = scope {
+                let serving = fork { serve_one(server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}", 0)? }
+                let result = try fetch(url)
+                (std.tasks.Task.join(move serving)?, result_text(result, 0))
+            }
+            assert request.contains("\r\nhost: queue.test:0\r\n")
+            assert result == "{}"
+            assert result_text(try fetch("http://other.test/"), 0) == "queue_servers_failed: Queue endpoint could not be resolved"
+        }
     }
 }

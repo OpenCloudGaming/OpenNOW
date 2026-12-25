@@ -14,19 +14,17 @@ priv layer Child(move token: core_app.requests.Cancellation): core_app.requests.
 
 /// The answer to `queue.servers.list`: NVIDIA's zones with their queues and measured pings. Nothing is
 /// kept between calls. Without the mapping the zones go by their ids.
-pub fn list() -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+pub fn list() -> core_app.json.Value needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
     list_from(QUEUE_URL, MAPPING_URL)?
 }
 
-priv fn list_from(queue_url: str, mapping_url: str) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+priv fn list_from(queue_url: str, mapping_url: str) -> core_app.json.Value needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
     core_app.requests.check()?
-    let client = queue_client()?
-    defer base.http.Client.release(move client)
     let request = core_app.requests.current()
     defer core_app.requests.Cancellation.release(move request)
     scope {
-        let naming = fork { provide { Child(request.share()) } { try fetch(client, mapping_url) } }
-        let queue = try fetch(client, queue_url)
+        let naming = fork { provide { Child(request.share()) } { try fetch(mapping_url) } }
+        let queue = try fetch(queue_url)
         let mapping: core_app.json.Value = match std.tasks.Task.join_ok(move naming) { .Ok(found) => found, .Err(_) => .Null }
         core_app.requests.check()?
         let now = std.sys.Clock.wall().ns

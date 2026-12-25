@@ -3,19 +3,15 @@ namespace core_gfn.queue_servers
 const MAX_BODY: u64 = 256 * 1024
 const READ_SIZE: u64 = 8192
 
-/// Fails unless the host of `url` can be looked up in time. Rust hands the addresses to its client;
-/// `base.http` has no way to take them, so the client looks the host up once more.
-priv fn check_endpoint(url: str) -> () needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+/// A client for `url` that connects to the addresses its host has now, without redirects, proxies or kept
+/// connections.
+priv fn queue_client(url: str) -> base.http.Client needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
     let parsed = core_app.network.parse_url(url) catch { std.Malformed { .. } => fail queue_error("Queue endpoint is invalid") }
     if parsed.host.is_empty() { fail queue_error("Queue endpoint has no host") }
     let .Some(port) = core_app.network.port_or_known_default(parsed) else { fail queue_error("Queue endpoint has no port") }
     let addresses = core_app.network.resolve_bounded(parsed.host, port) ?? []
     if addresses.is_empty() { fail queue_error("Queue endpoint could not be resolved") }
-}
-
-/// A client without redirects, proxies or kept connections. Making one reads the environment, which a
-/// fork cannot.
-priv fn queue_client() -> base.http.Client needs { base.net.Online, std.sys.Env } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
     let options = base.http.Options {
         connect_timeout: .Some(std.time.seconds(5))
         timeout: .Some(std.time.seconds(5))
@@ -23,15 +19,19 @@ priv fn queue_client() -> base.http.Client needs { base.net.Online, std.sys.Env 
         redirects: 0
         proxy: .Direct
         headers: [base.http.Header { name: "user-agent", value: "opennow-core" }]
+        addresses: [(parsed.host.clone(), addresses)]
     }
-    base.http.Client.new(options) catch { base.http.Error { .. } => fail queue_error("Could not create the queue HTTP client") }
+    // A fork cannot read the environment, and only the proxy settings would come from it.
+    provide { std.sys.Env.Empty } {
+        base.http.Client.new(options) catch { base.http.Error { .. } => fail queue_error("Could not create the queue HTTP client") }
+    }
 }
 
 /// Downloads one JSON document of at most 256 KiB.
-priv fn fetch(client: base.http.Client, url: str) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+priv fn fetch(url: str) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
     core_app.requests.check()?
-    check_endpoint(url)?
-    core_app.requests.check()?
+    let client = queue_client(url)?
+    defer base.http.Client.release(move client)
     let request = base.http.Request.get(url)
     request.header("accept", "application/json")
     let response = match move try client.send_until(request, { => core_app.requests.Current.cancelled() }) {

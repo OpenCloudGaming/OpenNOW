@@ -10,8 +10,6 @@ measured ping for each and one recommended zone.
 
 ## Differences from Rust
 
-- Rust looks each download's host up once and gives the client the addresses. `base.http` cannot take
-  addresses, so its client looks the host up a second time.
 - A cancellation ends a download at once. Rust notices it when the server next sends something or after five
   seconds. Both answer `cancelled`.
 
