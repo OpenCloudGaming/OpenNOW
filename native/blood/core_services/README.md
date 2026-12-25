@@ -14,7 +14,7 @@ recordings, community data and console profiles. Each namespace `core_services.<
 
 | Service | Runs on its own thread | Ends when |
 |---|---|---|
-| `PushRegistry` | `run(publish)` | `shutdown()` |
+| `PushRegistry` | `run(token_for, publish)` | `shutdown()` |
 | `DiscordService` | `run()` | `shutdown()` |
 | `AnalyticsService` | `run()` | `shutdown()`, then within about a second |
 | `ArtworkCache` | `work(publish)`, on `WORKERS` threads | `close()` |
@@ -24,7 +24,7 @@ recordings, community data and console profiles. Each namespace `core_services.<
 
 | Namespace | Difference |
 |---|---|
-| `push` | `reconcile` takes the signed-in account and the device id. Call it at the start and after every method for which `is_reconciled_after` is true. `run` needs `Account`, which `Account.Of(accounts)` provides. |
+| `push` | `reconcile` takes the signed-in account and the device id. Call it at the start and after every method for which `is_reconciled_after` is true. `run` needs `Account`, which `Account.Of(accounts)` provides, and a function that gives the token of an account. |
 | `diagnostics` | `export_with_runtime(.None)` is Rust's `export()`. |
 | `analytics`, `bug_reports` | `ui_surface`, `shell_event`, `sanitize`, `rpc_incident` and `shell_incident` are free functions. `BugReporter.admit` takes the time from `std.sys.Clock.now()`. |
 | `discord` | Pipe calls on Windows return at once. Rust starts calls that it may have to cancel, and turns Discord off when that fails; this cannot happen here. |

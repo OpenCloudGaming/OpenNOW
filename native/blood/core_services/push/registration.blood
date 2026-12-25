@@ -22,7 +22,7 @@ priv struct Registration {
 
 /// The saved registration if it is still good, else a new one, which is saved.
 /// `renew` asks for a new one in any case and is cleared.
-priv fn registration_for(p: PushRegistry, j: Job, mut renew: bool) -> Registration
+priv fn registration_for(p: PushRegistry, j: Job, mut renew: bool, token_for: core_gfn.gfn.AccountIdentity -> Option<str>) -> Registration
     needs { base.net.Online, core_app.keyring.Keyring, Account } fails { Failure } {
     if is_over(p, j) { fail .ScopeChanged }
     let account = account_name(j)
@@ -30,7 +30,7 @@ priv fn registration_for(p: PushRegistry, j: Job, mut renew: bool) -> Registrati
     let wants_new = std.mem.replace(mut renew, false)
     let saved = load(account)?
     if saved is .Some(r) { if !wants_new && is_usable(r, fingerprint) { return r.clone() } }
-    let token = Account.token(j.who) ?? fail .Failed("push_token_unavailable")
+    let token = token_for(j.who) ?? fail .Failed("push_token_unavailable")
     let made = try register(p, j, saved, token)
     if made is .Err(.IdentityRejected) { let _ = try core_app.keyring.Keyring.delete(SERVICE, "registration:$account") }
     let registration = Registration { fingerprint, ..made? }

@@ -55,10 +55,11 @@ priv struct SignedIn { who: Option<core_gfn.gfn.AccountIdentity>, has_token: boo
 
 priv layer Player(signed_in: view Mutex<SignedIn>): core_services.push.Account {
     fn identity() -> Option<core_gfn.gfn.AccountIdentity> { signed_in.with { mut s => s.who.clone() } }
-    fn token(expected: core_gfn.gfn.AccountIdentity) -> Option<str> {
-        let (who, has_token) = signed_in.with { mut s => (s.who.clone(), s.has_token) }
-        if has_token && who == .Some(expected.clone()) { .Some("token-${expected.user_id}") } else { .None }
-    }
+}
+
+priv fn token_of(signed_in: Mutex<SignedIn>, expected: core_gfn.gfn.AccountIdentity) -> Option<str> {
+    let (who, has_token) = signed_in.with { mut s => (s.who.clone(), s.has_token) }
+    if has_token && who == .Some(expected.clone()) { .Some("token-${expected.user_id}") } else { .None }
 }
 
 priv fn identity_in(value: core_app.json.Ref) -> Option<core_gfn.gfn.AccountIdentity> {
@@ -94,7 +95,7 @@ priv fn live_config(input: core_app.json.Value, given: core_app.json.Ref) -> cor
 
 priv fn work(registry: core_services.push.PushRegistry, keyring: core_app.keyring.Memory, signed_in: Mutex<SignedIn>, events: Mutex<core_app.json.Value>) needs { base.net.Online } {
     provide { core_app.keyring.Keyring.Memory(keyring.share()), Player(signed_in) } {
-        registry.run { event => events.with { mut all => { let _ = all.push(event.index("payload").to_value()) } } }
+        registry.run({ expected => token_of(signed_in, expected) }) { event => events.with { mut all => { let _ = all.push(event.index("payload").to_value()) } } }
     }
 }
 

@@ -63,23 +63,22 @@ pub fn PushRegistry.want(p: PushRegistry, config: Option<Config>) {
 /// The signed-in account, as the worker sees it.
 pub service Account {
     fn identity() -> Option<core_gfn.gfn.AccountIdentity>
-    /// The service token of `expected`, or `None` once another account is signed in.
-    fn token(expected: core_gfn.gfn.AccountIdentity) -> Option<str>
 }
 
-pub layer Account.Of(accounts: view core_gfn.gfn.Accounts): Account needs { core_gfn.gfn.AccountWork } {
+pub layer Account.Of(accounts: view core_gfn.gfn.Accounts): Account {
     fn identity() -> Option<core_gfn.gfn.AccountIdentity> { accounts.identity() }
-    fn token(expected: core_gfn.gfn.AccountIdentity) -> Option<str> { accounts.token_for(expected) }
 }
 
 /// Registers and listens for whatever [[PushRegistry.reconcile]] asked for, until
-/// [[PushRegistry.shutdown]]. Run it in a `fork`. `publish` gets each event for the app.
-pub fn PushRegistry.run(p: PushRegistry, publish: core_app.json.Value -> ()) needs { base.net.Online, core_app.keyring.Keyring, Account } {
+/// [[PushRegistry.shutdown]]. Run it on a thread of its own. `token_for` answers with an account's
+/// service token, or `None` once another account is signed in; it is no op of [[Account]], because it
+/// looks up hosts on threads, which a layer with state may not do there. `publish` gets each event.
+pub fn PushRegistry.run(p: PushRegistry, token_for: core_gfn.gfn.AccountIdentity -> Option<str>, publish: core_app.json.Value -> ()) needs { base.net.Online, core_app.keyring.Keyring, Account } {
     let renew = false
     let retry_ms: Option<u64> = .None
     while !p.wake.is_closed() {
         let .Some(job) = p.next_job() else { continue }
-        match try listen(p, job, mut renew, publish) {
+        match try listen(p, job, mut renew, token_for, publish) {
             .Ok(_) => {
                 retry_ms = .None
                 p.pause(ACCOUNT_CHECK_MS)

@@ -24,9 +24,9 @@ priv struct Session {
 }
 
 /// Registers if needed and publishes what the server announces until it closes the connection.
-priv fn listen(p: PushRegistry, j: Job, mut renew: bool, publish: core_app.json.Value -> ())
+priv fn listen(p: PushRegistry, j: Job, mut renew: bool, token_for: core_gfn.gfn.AccountIdentity -> Option<str>, publish: core_app.json.Value -> ())
     needs { base.net.Online, core_app.keyring.Keyring, Account } fails { Failure } {
-    let registration = registration_for(p, j, mut renew)?
+    let registration = registration_for(p, j, mut renew, token_for)?
     let stream = connect(p, j)?
     let ended = try converse(p, j, registration, mut stream, mut renew, publish)
     // An error means that the connection is of no more use.

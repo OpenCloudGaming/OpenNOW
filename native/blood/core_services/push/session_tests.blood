@@ -17,7 +17,6 @@ priv fn who(user_id: str) -> core_gfn.gfn.AccountIdentity {
 /// An account that a test can change while the worker runs.
 priv layer Account.Changing(signed_in: view Mutex<Option<core_gfn.gfn.AccountIdentity>>): Account {
     fn identity() -> Option<core_gfn.gfn.AccountIdentity> { signed_in.with { mut current => current.clone() } }
-    fn token(expected: core_gfn.gfn.AccountIdentity) -> Option<str> { .Some("token-of-${expected.user_id}") }
 }
 
 /// Google and NVIDIA on this computer.
@@ -77,7 +76,7 @@ priv fn World.config(w: World) -> Config {
 /// Runs the worker until the test shuts it down.
 priv fn World.work(w: World) needs { base.net.Online } {
     provide { core_app.keyring.Keyring.Memory(w.keyring.share()), Account.Changing(w.signed_in) } {
-        w.registry.run { event => { let _ = w.events.try_send(event.clone()) } }
+        w.registry.run({ expected => .Some("token-of-${expected.user_id}") }) { event => { let _ = w.events.try_send(event.clone()) } }
     }
 }
 
