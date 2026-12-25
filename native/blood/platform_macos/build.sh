@@ -17,6 +17,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(pwd)
 
 export OPENNOW_CLANG=${OPENNOW_CLANG:-$(xcrun --find clang)}
+export SDKROOT=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 export OPENNOW_MACOS_TARGET=$arch-apple-macosx${MACOSX_DEPLOYMENT_TARGET:-13.0}
 export OPENNOW_LINK_FLAGS="-L$root/base/vendor/lib -L$here/opus/lib"
 if [ "$kind" = cdylib ]; then OPENNOW_LINK_FLAGS+=" -Wl,-install_name,@rpath/$(basename "$output")"; fi

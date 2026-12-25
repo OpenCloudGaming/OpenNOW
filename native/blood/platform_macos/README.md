@@ -22,6 +22,13 @@ MACOSX_DEPLOYMENT_TARGET=14.4 blood test platform_macos    # on a Mac; Linux ski
 
 ## macOS versions and Intel
 
-`ci/reach.sh` and `ci/intel_objects.sh` test what Blood 0.0.23 reaches. Its own minimum is macOS 14.4 and
-it cannot link Intel programs. `ci/probe/os_sync.c` replaces the calls that need 14.4, through private
-Apple functions. `intel_objects.sh` merges Blood's LLVM IR into one unit so clang can compile it for Intel.
+Blood 0.0.23 alone builds for macOS 14.4 and newer and cannot link Intel programs. `build.sh` builds for
+macOS 13.0 on both, from an Apple silicon Mac:
+
+```sh
+platform_macos/build.sh streamer.main exe x86_64 out/opennow-streamer    # from the workspace root
+```
+
+It runs `blood build` with `os/cc.sh` in place of clang. `os/os_sync.c` stands in for the waiting calls
+macOS 14.4 added: it uses Apple's public ones where they exist, and private ones on older systems. The
+`blood-macos-13` workflow runs the results on macOS 15 only, once with each kind of waiting call.
