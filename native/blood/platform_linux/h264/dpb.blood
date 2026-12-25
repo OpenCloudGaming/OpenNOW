@@ -1,0 +1,612 @@
+/// Pictures and the decoded picture buffer.
+namespace platform_linux.h264
+
+@derive(Copy, Eq, Show)
+pub enum Reference { None, ShortTerm, LongTerm }
+
+/// How a picture relates to the other field of its frame, named by that field's `id`.
+@derive(Copy, Eq, Show)
+pub enum FieldRank {
+    Single
+    First(u64)
+    Second(u64)
+}
+
+/// What decoding needs to remember of a picture. Order counts and picture numbers are the
+/// specification's variables of the same name.
+pub struct PictureData {
+    pub id: u64 = 0
+    pub pic_order_cnt_type: u8 = 0
+    pub top_field_order_cnt: i32 = 0
+    pub bottom_field_order_cnt: i32 = 0
+    pub pic_order_cnt: i32 = 0
+    pub pic_order_cnt_msb: i32 = 0
+    pub pic_order_cnt_lsb: i32 = 0
+    pub delta_pic_order_cnt_bottom: i32 = 0
+    pub delta_pic_order_cnt: [i32; 2] = [0; 2]
+    pub pic_num: i32 = 0
+    pub long_term_pic_num: u32 = 0
+    pub frame_num: u32 = 0
+    pub frame_num_offset: u32 = 0
+    pub frame_num_wrap: i32 = 0
+    pub long_term_frame_idx: u32 = 0
+    pub nal_ref_idc: u8 = 0
+    pub is_idr: bool = false
+    pub reference: Reference = .None
+    /// Memory management operation 5 was applied.
+    pub has_mmco_5: bool = false
+    /// Stands in for a gap in `frame_num`. Never decoded or shown.
+    pub nonexisting: bool = false
+    pub field: Field = .Frame
+    pub ref_pic_marking: RefPicMarking = RefPicMarking {}
+    pub field_rank: FieldRank = .Single
+}
+
+pub fn PictureData.is_ref(p: PictureData) -> bool { p.reference != .None }
+pub fn PictureData.is_second_field(p: PictureData) -> bool { p.field_rank is .Second(_) }
+
+/// `max_long_term_frame_idx_plus1` is zero for "no long-term frame indices".
+@overflow(wrap)
+priv fn long_term_pic_num_f(p: PictureData, max_long_term_frame_idx_plus1: u32) -> u32 {
+    if p.reference == .LongTerm { p.long_term_pic_num } else { 2 * max_long_term_frame_idx_plus1 }
+}
+
+/// `picture` numbers a decoded picture the backend holds.
+pub struct DpbEntry {
+    pub pic: PictureData
+    /// Keeps the picture from being reused while it is in the buffer.
+    pub reference: Option<u64>
+    /// Taken when the picture is output.
+    pub decoded_frame: Option<u64>
+    priv needed_for_output: bool
+}
+
+/// Indices into `Dpb.entries`, computed once for each picture.
+pub struct ReferencePicLists {
+    pub p0: Vec<u64> = []
+    pub b0: Vec<u64> = []
+    pub b1: Vec<u64> = []
+}
+
+/// A reference as an accelerator wants to hear about it. `field` is `.Frame` when both fields count.
+@derive(Copy, Eq, Show)
+pub struct RefPicture {
+    /// `.None` for a picture that does not exist.
+    pub picture: Option<u64>
+    pub frame_idx: u32
+    pub reference: Reference
+    pub field: Field
+    pub top_field_order_cnt: i32
+    pub bottom_field_order_cnt: i32
+}
+
+pub struct Dpb {
+    pub entries: Vec<DpbEntry> = []
+    /// Fields that have left `entries` while the other field of their frame may still name them.
+    priv detached: Vec<PictureData> = []
+    priv next_id: u64 = 1
+    priv max_num_pics: u64 = 0
+    priv max_num_reorder_frames: u64 = 0
+    /// Frames are stored as two fields, which makes marking references simpler.
+    pub interlaced: bool = false
+}
+
+pub fn Dpb.new_id(mut d: Dpb) -> u64 {
+    d.next_id += 1
+    d.next_id
+}
+
+pub fn Dpb.set_limits(mut d: Dpb, max_num_pics: u64, max_num_reorder_frames: u64) {
+    d.max_num_pics = max_num_pics
+    d.max_num_reorder_frames = max_num_reorder_frames
+}
+
+priv fn position(entries: Vec<DpbEntry>, id: u64) -> Option<u64> {
+    entries.find_index({ e => e.pic.id == id })
+}
+
+/// The other field of `p`'s frame, if it still exists. A first field does not keep the second alive.
+fn Dpb.other_field(d: Dpb, p: PictureData) -> Option<view PictureData> {
+    match p.field_rank {
+        .Single => .None,
+        .First(id) => match position(d.entries, id) { .Some(i) => .Some(d.entries[i].pic), .None => .None },
+        .Second(id) => {
+            if position(d.entries, id) is .Some(i) { return .Some(d.entries[i].pic) }
+            for gone in d.detached {
+                if gone.id == id { return .Some(gone) }
+            }
+            .None
+        },
+    }
+}
+
+/// Runs `change` on the field `other_field` would return.
+priv fn Dpb.change_other(mut d: Dpb, rank: FieldRank, change: |mut PictureData| -> () from { change }) {
+    let id = match rank { .Single => return, .First(id) | .Second(id) => id }
+    if position(d.entries, id) is .Some(i) {
+        change(mut d.entries[i].pic)
+        return
+    }
+    if rank is .First(_) { return }
+    for i in 0..d.detached.len() {
+        if d.detached[i].id == id { change(mut d.detached[i]) }
+    }
+}
+
+/// Marks entry `i`, and the other field of its frame when `both` is set.
+priv fn Dpb.mark(mut d: Dpb, i: u64, reference: Reference, both: bool) {
+    d.entries[i].pic.reference = reference
+    if both {
+        let rank = d.entries[i].pic.field_rank
+        d.change_other(rank, { mut o => o.reference = reference })
+    }
+}
+
+pub fn Dpb.num_ref_frames(d: Dpb) -> u64 {
+    let count: u64 = 0
+    for e in d.entries { if e.pic.is_ref() && !e.pic.is_second_field() { count += 1 } }
+    count
+}
+
+pub fn Dpb.mark_all_as_unused_for_ref(mut d: Dpb) {
+    for i in 0..d.entries.len() { d.entries[i].pic.reference = .None }
+}
+
+/// Removes the entries `gone` picks, remembering fields the other field may name.
+priv fn Dpb.remove(mut d: Dpb, gone: fn(DpbEntry) -> bool) {
+    let kept: Vec<DpbEntry> = []
+    let all = std.mem.take(mut d.entries)
+    for e in move all {
+        if !gone(e) {
+            kept.push(move e)
+        } else if d.interlaced {
+            let DpbEntry { pic, .. } = move e
+            d.detached.push(move pic)
+        }
+    }
+    d.entries = kept
+}
+
+/// Drops pictures that are neither references nor waiting for output.
+priv fn Dpb.remove_unused(mut d: Dpb) {
+    if d.entries.view_of().any({ e => !e.pic.is_ref() && !e.needed_for_output }) {
+        d.remove({ e => !e.pic.is_ref() && !e.needed_for_output })
+    }
+}
+
+pub fn Dpb.clear(mut d: Dpb) { d.remove({ _ => true }) }
+
+/// Forgets fields that nothing names any more. Call it when no picture is being decoded.
+pub fn Dpb.forget_detached(mut d: Dpb) {
+    if d.detached.is_empty() { return }
+    let named: Vec<u64> = []
+    for e in d.entries { if e.pic.field_rank is .Second(id) { named.push(id) } }
+    d.detached.retain({ p => named.view_of().any({ id => id == p.id }) })
+}
+
+pub fn Dpb.find_short_term_with_pic_num(d: Dpb, pic_num: i32) -> Option<u64> {
+    d.entries.find_index({ e => e.pic.reference == .ShortTerm && e.pic.pic_num == pic_num })
+}
+
+pub fn Dpb.find_long_term_with_long_term_pic_num(d: Dpb, long_term_pic_num: u32) -> Option<u64> {
+    d.entries.find_index({ e => e.pic.reference == .LongTerm && e.pic.long_term_pic_num == long_term_pic_num })
+}
+
+/// Stores a decoded picture. A second field becomes known to its first one, even when the buffer is
+/// full.
+pub fn Dpb.store_picture(mut d: Dpb, move pic: PictureData, handle: Option<u64>) fails { DecodeError } {
+    let id = pic.id
+    if pic.field_rank is .Second(_) {
+        d.change_other(pic.field_rank, { mut first => first.field_rank = .First(id) })
+    }
+    let most = if d.interlaced { d.max_num_pics.saturating_mul(2) } else { d.max_num_pics }
+    if d.entries.len() >= most { fail DecodeError.Decoder("DPB is full") }
+    let needed_for_output = !pic.nonexisting
+    d.entries.push(DpbEntry { pic, reference: handle, decoded_frame: handle, needed_for_output })
+}
+
+/// Stores a frame as two fields that name each other, the one shown first in front.
+pub fn Dpb.store_as_fields(mut d: Dpb, move pic: PictureData, handle: Option<u64>) fails { DecodeError } {
+    let second = PictureData {
+        id: d.new_id()
+        top_field_order_cnt: pic.top_field_order_cnt
+        bottom_field_order_cnt: pic.bottom_field_order_cnt
+        frame_num: pic.frame_num
+        reference: pic.reference
+        nonexisting: pic.nonexisting
+        field_rank: .Second(pic.id)
+    }
+    if pic.top_field_order_cnt < pic.bottom_field_order_cnt {
+        pic.field = .Top
+        pic.pic_order_cnt = pic.top_field_order_cnt
+        second.pic_order_cnt = pic.bottom_field_order_cnt
+    } else {
+        pic.field = .Bottom
+        pic.pic_order_cnt = pic.bottom_field_order_cnt
+        second.pic_order_cnt = pic.top_field_order_cnt
+    }
+    second.field = pic.field.opposite()
+    pic.field_rank = .First(second.id)
+    d.store_picture(move pic, handle)?
+    d.store_picture(move second, handle)?
+}
+
+pub fn Dpb.has_empty_frame_buffer(d: Dpb) -> bool {
+    if !d.interlaced { return d.entries.len() < d.max_num_pics }
+    let count: u64 = 0
+    for e in d.entries {
+        if e.pic.field_rank is .First(_) || (e.pic.field_rank == .Single && e.pic.field == .Frame) { count += 1 }
+    }
+    count < d.max_num_pics
+}
+
+pub fn Dpb.is_second_field_of_complementary_ref_pair(d: Dpb, p: PictureData) -> bool {
+    if !p.is_ref() || !p.is_second_field() { return false }
+    match d.other_field(p) { .Some(first) => first.is_ref(), .None => false }
+}
+
+/// Whether an entry waits for output and all fields of its frame are decoded. Only a first field
+/// stands for its frame.
+priv fn is_bumpable(e: DpbEntry) -> bool {
+    e.needed_for_output && (e.pic.field == .Frame || e.pic.field_rank is .First(_))
+}
+
+/// The entry to output next.
+priv fn Dpb.lowest_poc(d: Dpb) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..d.entries.len() {
+        if !is_bumpable(d.entries[i]) { continue }
+        let lower = match best { .Some(b) => d.entries[i].pic.pic_order_cnt < d.entries[b].pic.pic_order_cnt, .None => true }
+        if lower { best = .Some(i) }
+    }
+    best
+}
+
+/// Clauses 1, 4, 5 and 6 of the bumping process (C.4.5.3).
+priv fn Dpb.needs_bumping(d: Dpb, to_insert: PictureData) -> bool {
+    if d.has_empty_frame_buffer() { return false }
+    if to_insert.nonexisting || (to_insert.is_ref() && !to_insert.is_idr) { return true }
+    let .Some(lowest) = d.lowest_poc() else { return false }
+    !d.is_second_field_of_complementary_ref_pair(to_insert) && to_insert.pic_order_cnt > d.entries[lowest].pic.pic_order_cnt
+}
+
+/// Outputs one picture to `ready`. False when none can be output.
+priv fn Dpb.bump(mut d: Dpb, mut ready: Vec<u64>) -> bool {
+    let .Some(i) = d.lowest_poc() else { return false }
+    if d.entries[i].decoded_frame is .Some(picture) { ready.push(picture) }
+    d.entries[i].decoded_frame = .None
+    d.entries[i].needed_for_output = false
+    if d.entries[i].pic.field_rank is .First(second) {
+        if position(d.entries, second) is .Some(j) { d.entries[j].needed_for_output = false }
+    }
+    true
+}
+
+/// Outputs every picture and empties the buffer.
+pub fn Dpb.drain(mut d: Dpb) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    while d.bump(mut ready) {}
+    d.clear()
+    ready
+}
+
+/// Outputs pictures while more wait than the stream says it reorders.
+pub fn Dpb.bump_reorder_excess(mut d: Dpb) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    if d.interlaced { return ready }
+    loop {
+        let waiting: u64 = 0
+        for e in d.entries { if e.needed_for_output { waiting += 1 } }
+        if waiting <= d.max_num_reorder_frames || !d.bump(mut ready) { return ready }
+        d.remove_unused()
+    }
+}
+
+/// Outputs pictures until `current` fits.
+pub fn Dpb.bump_as_needed(mut d: Dpb, current: PictureData) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    d.remove_unused()
+    while d.needs_bumping(current) && d.entries.len() >= d.max_num_reorder_frames {
+        if !d.bump(mut ready) { return ready }
+        d.remove_unused()
+    }
+    ready
+}
+
+/// Decoding process for picture numbers (8.2.4.1).
+@overflow(wrap)
+pub fn Dpb.update_pic_nums(mut d: Dpb, frame_num: u32, max_frame_num: u32, current: Field) {
+    for i in 0..d.entries.len() {
+        if d.entries[i].pic.reference == .LongTerm {
+            let index = d.entries[i].pic.long_term_frame_idx
+            d.entries[i].pic.long_term_pic_num = if current == .Frame { index }
+                else if current == d.entries[i].pic.field { 2 * index + 1 }
+                else { 2 * index }
+        } else if d.entries[i].pic.reference == .ShortTerm {
+            let number = d.entries[i].pic.frame_num.to_i32()
+            if d.entries[i].pic.frame_num > frame_num { number -= max_frame_num.to_i32() }
+            d.entries[i].pic.frame_num_wrap = number
+            d.entries[i].pic.pic_num = if current == .Frame { number }
+                else if current == d.entries[i].pic.field { 2 * number + 1 }
+                else { 2 * number }
+        }
+    }
+}
+
+/// Sliding window marking (8.2.5.3).
+pub fn Dpb.sliding_window_marking(mut d: Dpb, mut pic: PictureData, max_num_ref_frames: u8) {
+    if pic.is_second_field() {
+        let pairs = match d.other_field(pic) { .Some(first) => first.reference == .ShortTerm, .None => false }
+        if pairs {
+            pic.reference = .ShortTerm
+            return
+        }
+    }
+    let most = std.num.max(max_num_ref_frames.to_u64(), 1)
+    let count = d.num_ref_frames()
+    if count < most { return }
+    while count >= most {
+        let oldest: Option<u64> = .None
+        for i in 0..d.entries.len() {
+            if d.entries[i].pic.reference != .ShortTerm { continue }
+            let older = match oldest {
+                .Some(o) => d.entries[i].pic.frame_num_wrap < d.entries[o].pic.frame_num_wrap,
+                .None => true,
+            }
+            if older { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { break }
+        d.mark(i, .None, true)
+        count -= 1
+    }
+    d.remove_unused()
+}
+
+const NO_SHORT_TERM_PIC: str = "could not find ShortTerm picture to mark in the DPB"
+
+@overflow(wrap)
+priv fn pic_num_x(pic: PictureData, m: RefPicMarkingInner) -> i32 {
+    pic.pic_num - (m.difference_of_pic_nums_minus1.to_i32() + 1)
+}
+
+/// Marks a short-term picture as unused.
+pub fn Dpb.mmco_op_1(mut d: Dpb, pic: PictureData, m: RefPicMarkingInner) fails { DecodeError } {
+    let .Some(i) = d.find_short_term_with_pic_num(pic_num_x(pic, m)) else { fail DecodeError.Decoder(NO_SHORT_TERM_PIC) }
+    d.mark(i, .None, pic.field == .Frame)
+}
+
+/// Marks a long-term picture as unused.
+pub fn Dpb.mmco_op_2(mut d: Dpb, pic: PictureData, m: RefPicMarkingInner) fails { DecodeError } {
+    let .Some(i) = d.find_long_term_with_long_term_pic_num(m.long_term_pic_num) else {
+        fail DecodeError.Decoder(NO_SHORT_TERM_PIC)
+    }
+    d.mark(i, .None, pic.field == .Frame)
+}
+
+/// Whether the other field of `p`'s frame is a long-term reference with the same index.
+priv fn Dpb.pairs_long_term(d: Dpb, p: PictureData, index: u32) -> bool {
+    match d.other_field(p) {
+        .Some(o) => o.reference == .LongTerm && o.long_term_frame_idx == index,
+        .None => false,
+    }
+}
+
+priv fn Dpb.find_long_term_frame_idx(d: Dpb, from: u64, index: u32) -> Option<u64> {
+    for i in from..d.entries.len() {
+        if d.entries[i].pic.reference == .LongTerm && d.entries[i].pic.long_term_frame_idx == index { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives a short-term picture a long-term index.
+pub fn Dpb.mmco_op_3(mut d: Dpb, pic: PictureData, m: RefPicMarkingInner) fails { DecodeError } {
+    let .Some(target) = d.find_short_term_with_pic_num(pic_num_x(pic, m)) else { fail DecodeError.Decoder(NO_SHORT_TERM_PIC) }
+    if d.entries[target].pic.nonexisting { fail DecodeError.Decoder("picture cannot be marked as nonexisting for MMCO=3") }
+    let index = m.long_term_frame_idx
+    let target_id = d.entries[target].pic.id
+    let target_other = match d.other_field(d.entries[target].pic) { .Some(o) => o.id, .None => 0 }
+    let from: u64 = 0
+    while d.find_long_term_frame_idx(from, index) is .Some(i) {
+        if d.entries[i].pic.field == .Frame || d.pairs_long_term(d.entries[i].pic, index) {
+            d.mark(i, .None, true)
+            break
+        }
+        // A lone field keeps the index only if it shares a frame with the picture being marked.
+        let elsewhere = match d.other_field(d.entries[i].pic) {
+            .Some(o) => o.id != target_id && target_other != d.entries[i].pic.id,
+            .None => true,
+        }
+        if elsewhere {
+            d.mark(i, .None, false)
+            break
+        }
+        from = i + 1
+    }
+    d.mark(target, .LongTerm, pic.field == .Frame)
+    d.entries[target].pic.long_term_frame_idx = index
+    let rank = d.entries[target].pic.field_rank
+    d.change_other(rank, { mut o => if o.reference == .LongTerm { o.long_term_frame_idx = index } })
+}
+
+/// Unmarks long-term pictures whose index is no longer allowed.
+pub fn Dpb.mmco_op_4(mut d: Dpb, m: RefPicMarkingInner) {
+    for i in 0..d.entries.len() {
+        if d.entries[i].pic.reference == .LongTerm && d.entries[i].pic.long_term_frame_idx >= m.max_long_term_frame_idx_plus1 {
+            d.entries[i].pic.reference = .None
+        }
+    }
+}
+
+/// Unmarks every picture and restarts the counts at `pic`.
+@overflow(wrap)
+pub fn Dpb.mmco_op_5(mut d: Dpb, mut pic: PictureData) {
+    d.mark_all_as_unused_for_ref()
+    pic.has_mmco_5 = true
+    pic.frame_num = 0
+    match pic.field {
+        .Top => {
+            pic.top_field_order_cnt = 0
+            pic.pic_order_cnt = 0
+        },
+        .Bottom => {
+            pic.bottom_field_order_cnt = 0
+            pic.pic_order_cnt = 0
+        },
+        .Frame => {
+            pic.top_field_order_cnt -= pic.pic_order_cnt
+            pic.bottom_field_order_cnt -= pic.pic_order_cnt
+            pic.pic_order_cnt = std.num.min(pic.top_field_order_cnt, pic.bottom_field_order_cnt)
+        },
+    }
+}
+
+/// Gives the current picture a long-term index.
+pub fn Dpb.mmco_op_6(mut d: Dpb, mut pic: PictureData, m: RefPicMarkingInner) {
+    let index = m.long_term_frame_idx
+    if d.find_long_term_frame_idx(0, index) is .Some(i) {
+        let both = d.entries[i].pic.field == .Frame || d.pairs_long_term(d.entries[i].pic, index)
+        d.mark(i, .None, both)
+    }
+    let first_is_long = pic.is_second_field() && (match d.other_field(pic) {
+        .Some(first) => first.reference == .LongTerm,
+        .None => false,
+    })
+    if first_is_long { d.change_other(pic.field_rank, { mut first => first.long_term_frame_idx = index }) }
+    pic.reference = .LongTerm
+    pic.long_term_frame_idx = index
+}
+
+/// Sorts entry indices by `key`, keeping equal ones in order.
+priv fn Dpb.sort(d: Dpb, mut list: Vec<u64>, key: PictureData -> i64) {
+    for i in 1..list.len() {
+        let moving = list[i]
+        let rank = key(d.entries[moving].pic)
+        let at = i
+        while at > 0 && key(d.entries[list[at - 1]].pic) > rank {
+            list[at] = list[at - 1]
+            at -= 1
+        }
+        list[at] = moving
+    }
+}
+
+priv fn Dpb.pick(d: Dpb, keep: PictureData -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.entries.len() { if keep(d.entries[i].pic) { out.push(i) } }
+    out
+}
+
+/// Swaps the start of list 1 when it would otherwise equal list 0.
+priv fn swap_b1_if_needed(b0: Vec<u64>, mut b1: Vec<u64>) {
+    if b1.len() > 1 && b0 == b1 { b1.swap(0, 1) }
+}
+
+/// Moves fields from `frames` to `list`, alternating parity from `parity` on (8.2.4.2.5).
+priv fn Dpb.take_fields(d: Dpb, parity: Field, reference: Reference, mut frames: Vec<u64>, mut list: Vec<u64>) {
+    frames.retain({ i => !d.entries[i].pic.nonexisting && d.entries[i].pic.reference == reference })
+    let wanted = parity
+    while frames.find_index({ i => d.entries[i].pic.field == wanted }) is .Some(at) {
+        list.push(frames[at])
+        let _ = try frames.remove(at)
+        wanted = wanted.opposite()
+    }
+    list.append_copy(frames)
+    frames.clear()
+}
+
+priv fn descending_poc(p: PictureData) -> i64 { -p.pic_order_cnt.to_i64() }
+priv fn ascending_poc(p: PictureData) -> i64 { p.pic_order_cnt.to_i64() }
+
+/// Short-term references for a B picture, those before `poc` nearest first, then those after it.
+/// `after_first` puts the later ones in front, and `equal_before` counts `poc` itself as before.
+priv fn Dpb.short_term_by_poc(d: Dpb, refs: Vec<u64>, poc: i32, after_first: bool, equal_before: bool) -> Vec<u64> {
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    for i in refs {
+        let order = d.entries[i].pic.pic_order_cnt
+        if order < poc || (equal_before && order == poc) { before.push(i) } else { after.push(i) }
+    }
+    d.sort(mut before, { p => descending_poc(p) })
+    d.sort(mut after, { p => ascending_poc(p) })
+    if after_first {
+        after.append_copy(before)
+        return after
+    }
+    before.append_copy(after)
+    before
+}
+
+/// Initial reference lists for `pic` (8.2.4.2).
+pub fn Dpb.build_ref_pic_lists(d: Dpb, pic: PictureData) -> ReferencePicLists {
+    if !d.entries.view_of().any({ e => e.pic.is_ref() && !e.pic.nonexisting }) { return ReferencePicLists {} }
+    // A B picture leaves out stand-ins for missing frames when order counts are coded directly.
+    let coded_order = pic.pic_order_cnt_type == 0
+    if pic.field == .Frame {
+        let p0 = d.pick({ p => p.reference == .ShortTerm && !p.is_second_field() })
+        d.sort(mut p0, { p => -p.pic_num.to_i64() })
+        let long = d.pick({ p => p.reference == .LongTerm && !p.is_second_field() })
+        d.sort(mut long, { p => p.long_term_pic_num.to_i64() })
+        p0.append_copy(long)
+        let short = d.pick({ p => p.reference == .ShortTerm && !p.is_second_field() && !(coded_order && p.nonexisting) })
+        long.retain({ i => !d.entries[i].pic.nonexisting })
+        let b0 = d.short_term_by_poc(short, pic.pic_order_cnt, false, false)
+        let b1 = d.short_term_by_poc(short, pic.pic_order_cnt, true, true)
+        b0.append_copy(long)
+        b1.append_copy(long)
+        swap_b1_if_needed(b0, mut b1)
+        return ReferencePicLists { p0, b0, b1 }
+    }
+    let lists = ReferencePicLists {}
+    let short = d.pick({ p => p.reference == .ShortTerm })
+    d.sort(mut short, { p => -p.frame_num_wrap.to_i64() })
+    let long = d.pick({ p => p.reference == .LongTerm })
+    d.sort(mut long, { p => p.long_term_pic_num.to_i64() })
+    d.take_fields(pic.field, .ShortTerm, mut short, mut lists.p0)
+    d.take_fields(pic.field, .LongTerm, mut long, mut lists.p0)
+
+    let refs = d.pick({ p => p.reference == .ShortTerm && !(coded_order && p.nonexisting) })
+    let frames0 = d.short_term_by_poc(refs, pic.pic_order_cnt, false, true)
+    let frames1 = d.short_term_by_poc(refs, pic.pic_order_cnt, true, true)
+    let long_frames = d.pick({ p => p.reference == .LongTerm && !p.nonexisting })
+    d.sort(mut long_frames, { p => p.long_term_frame_idx.to_i64() })
+    d.take_fields(pic.field, .ShortTerm, mut frames0, mut lists.b0)
+    // Filling list 0 empties `long_frames`, so list 1 gets no long-term fields. cros-codecs does this.
+    d.take_fields(pic.field, .LongTerm, mut long_frames, mut lists.b0)
+    d.take_fields(pic.field, .ShortTerm, mut frames1, mut lists.b1)
+    swap_b1_if_needed(lists.b0, mut lists.b1)
+    lists
+}
+
+/// Describes a picture to an accelerator. `merge` speaks for both fields of a split frame.
+pub fn Dpb.describe(d: Dpb, p: PictureData, picture: Option<u64>, merge: bool) -> RefPicture {
+    let out = RefPicture {
+        picture
+        frame_idx: if p.reference == .LongTerm { p.long_term_frame_idx } else { p.frame_num }
+        reference: p.reference
+        field: p.field
+        top_field_order_cnt: if p.field == .Bottom { 0 } else { p.top_field_order_cnt }
+        bottom_field_order_cnt: if p.field == .Top { 0 } else { p.bottom_field_order_cnt }
+    }
+    if merge && p.field != .Frame {
+        if d.other_field(p) is .Some(other) {
+            out.field = .Frame
+            if p.field == .Top { out.bottom_field_order_cnt = other.bottom_field_order_cnt }
+            else { out.top_field_order_cnt = other.top_field_order_cnt }
+        }
+    }
+    out
+}
+
+/// Every reference picture once, short-term ones first.
+pub fn Dpb.references(d: Dpb) -> Vec<RefPicture> {
+    let out: Vec<RefPicture> = []
+    for e in d.entries {
+        if e.pic.reference == .ShortTerm && !e.pic.nonexisting && !e.pic.is_second_field() {
+            out.push(d.describe(e.pic, e.reference, true))
+        }
+    }
+    for e in d.entries {
+        if e.pic.reference == .LongTerm && !e.pic.is_second_field() { out.push(d.describe(e.pic, e.reference, true)) }
+    }
+    out
+}

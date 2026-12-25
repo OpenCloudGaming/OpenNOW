@@ -1,0 +1,106 @@
+namespace platform_linux.h264
+
+priv fn picture(poc: i32, reference: Reference) -> PictureData {
+    PictureData {
+        id: 1000 + poc.to_u64()
+        pic_order_cnt: poc
+        top_field_order_cnt: poc
+        bottom_field_order_cnt: poc + 1
+        reference
+    }
+}
+
+priv fn buffer(pictures: u64, reorder: u64) -> Dpb {
+    let d = Dpb {}
+    d.set_limits(pictures, reorder)
+    d
+}
+
+test "zero reorder outputs reference frames without releasing them" {
+    let d = buffer(15, 0)
+    for poc in 0..15 {
+        d.store_picture(picture(poc.to_i32(), if poc % 2 == 0 { .ShortTerm } else { .LongTerm }), .Some(poc))?
+        assert d.bump_reorder_excess() == [poc]
+        assert d.num_ref_frames() == poc + 1
+        assert d.entries[poc].reference == .Some(poc)
+        assert d.entries[poc].decoded_frame == .None
+    }
+    assert d.bump_reorder_excess().is_empty()
+    assert d.drain().is_empty()
+    assert d.entries.is_empty()
+}
+
+test "reordered pictures leave in display order and only unused entries are removed" {
+    let d = buffer(15, 2)
+    let ready: Vec<Vec<u64>> = []
+    for poc in [0u64, 6, 2, 4] {
+        d.store_picture(picture(poc.to_i32(), if poc == 2 { .None } else { .ShortTerm }), .Some(poc))?
+        ready.push(d.bump_reorder_excess())
+    }
+    assert ready == [[], [], [0], [2]]
+    assert d.entries.len() == 3
+    assert d.num_ref_frames() == 3
+    assert d.drain() == [4, 6]
+    assert d.entries.is_empty()
+}
+
+test "shown references and nonexisting frames are not reorder delay" {
+    let d = buffer(15, 0)
+    let missing = picture(0, .ShortTerm)
+    missing.nonexisting = true
+    d.store_picture(move missing, .None)?
+    assert d.bump_reorder_excess().is_empty()
+    d.store_picture(picture(2, .ShortTerm), .Some(2))?
+    assert d.bump_reorder_excess() == [2]
+    d.set_limits(15, 1)
+    d.store_picture(picture(4, .None), .Some(4))?
+    assert d.bump_reorder_excess().is_empty()
+    d.store_picture(picture(6, .None), .Some(6))?
+    assert d.bump_reorder_excess() == [4]
+    assert d.num_ref_frames() == 2
+}
+
+test "an inferred reorder limit waits for a full buffer" {
+    let d = buffer(4, 4)
+    for poc in 0..4 {
+        d.store_picture(picture(poc.to_i32(), .ShortTerm), .Some(poc))?
+        assert d.bump_reorder_excess().is_empty()
+    }
+    assert d.drain() == [0, 1, 2, 3]
+}
+
+test "field pairs and lone fields keep their own bumping" {
+    let d = buffer(15, 0)
+    d.interlaced = true
+    d.store_as_fields(picture(0, .ShortTerm), .Some(0))?
+    assert d.entries.len() == 2
+    assert d.bump_reorder_excess().is_empty()
+    let lone = picture(2, .ShortTerm)
+    lone.field = .Top
+    d.store_picture(move lone, .Some(2))?
+    assert d.bump_reorder_excess().is_empty()
+    assert d.num_ref_frames() == 2
+    assert d.drain() == [0]
+}
+
+test "clearing and draining keep the stream's limits" {
+    let d = buffer(15, 2)
+    d.interlaced = true
+    d.clear()
+    assert d.max_num_pics == 15 && d.max_num_reorder_frames == 2 && d.interlaced
+    assert d.drain().is_empty()
+    assert d.max_num_reorder_frames == 2
+}
+
+test "a field that left the buffer is remembered until its pair leaves" {
+    let d = buffer(15, 0)
+    d.interlaced = true
+    d.store_as_fields(picture(0, .ShortTerm), .Some(0))?
+    d.entries[0].pic.reference = .None
+    assert d.drain() == [0]
+    assert d.detached.len() == 2
+    assert d.other_field(d.detached[1]) is .Some(_)
+    assert d.other_field(d.detached[0]) is .None
+    d.forget_detached()
+    assert d.detached.is_empty()
+}

@@ -1,0 +1,524 @@
+/// Sequence and picture parameter sets.
+namespace platform_linux.h264
+
+priv const DEFAULT_4X4_INTRA: [u8; 16] = [
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+]
+priv const DEFAULT_4X4_INTER: [u8; 16] = [
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+]
+priv const DEFAULT_8X8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]
+priv const DEFAULT_8X8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]
+
+/// The most pictures any level keeps, from A.3.1 clause h).
+priv const DPB_MAX_SIZE: u32 = 16
+
+const PROFILE_BASELINE: u8 = 66
+const PROFILE_MAIN: u8 = 77
+const PROFILE_EXTENDED: u8 = 88
+const PROFILE_HIGH: u8 = 100
+const PROFILE_HIGH_10: u8 = 110
+const PROFILE_HIGH_422: u8 = 122
+
+/// `level_idc` of level 1b and of the levels code compares with.
+const LEVEL_1B: u8 = 9
+const LEVEL_1_1: u8 = 11
+const LEVEL_3_1: u8 = 31
+
+@derive(Copy, Eq, Show)
+pub struct Resolution { pub width: u32 = 0, pub height: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub left: u32 = 0, pub top: u32 = 0, pub right: u32 = 0, pub bottom: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct HrdBuffer {
+    pub bit_rate_value_minus1: u32
+    pub cpb_size_value_minus1: u32
+    pub cbr_flag: bool
+}
+
+@derive(Eq, Show)
+pub struct HrdParams {
+    pub bit_rate_scale: u8 = 0
+    pub cpb_size_scale: u8 = 0
+    /// `cpb_cnt_minus1 + 1` entries.
+    pub buffers: Vec<HrdBuffer> = []
+    pub initial_cpb_removal_delay_length_minus1: u8 = 0
+    pub cpb_removal_delay_length_minus1: u8 = 0
+    pub dpb_output_delay_length_minus1: u8 = 0
+    pub time_offset_length: u8 = 0
+}
+
+/// Video usability information (Annex E). Every name is the specification's.
+@derive(Eq, Show)
+pub struct VuiParams {
+    pub aspect_ratio_info_present_flag: bool = false
+    pub aspect_ratio_idc: u8 = 0
+    pub sar_width: u16 = 0
+    pub sar_height: u16 = 0
+    pub overscan_info_present_flag: bool = false
+    pub overscan_appropriate_flag: bool = false
+    pub video_signal_type_present_flag: bool = false
+    pub video_format: u8 = 5
+    pub video_full_range_flag: bool = false
+    pub colour_description_present_flag: bool = false
+    pub colour_primaries: u8 = 2
+    pub transfer_characteristics: u8 = 2
+    pub matrix_coefficients: u8 = 2
+    pub chroma_loc_info_present_flag: bool = false
+    pub chroma_sample_loc_type_top_field: u8 = 0
+    pub chroma_sample_loc_type_bottom_field: u8 = 0
+    pub timing_info_present_flag: bool = false
+    pub num_units_in_tick: u32 = 0
+    pub time_scale: u32 = 0
+    pub fixed_frame_rate_flag: bool = false
+    pub nal_hrd_parameters: Option<HrdParams> = .None
+    pub vcl_hrd_parameters: Option<HrdParams> = .None
+    pub low_delay_hrd_flag: bool = false
+    pub pic_struct_present_flag: bool = false
+    pub bitstream_restriction_flag: bool = false
+    pub motion_vectors_over_pic_boundaries_flag: bool = false
+    pub max_bytes_per_pic_denom: u32 = 0
+    pub max_bits_per_mb_denom: u32 = 0
+    pub log2_max_mv_length_horizontal: u32 = 0
+    pub log2_max_mv_length_vertical: u32 = 0
+    pub max_num_reorder_frames: u32 = 0
+    pub max_dec_frame_buffering: u32 = 0
+}
+
+/// A sequence parameter set (7.3.2.1.1). Every name is the specification's.
+@derive(Eq, Show)
+pub struct Sps {
+    pub seq_parameter_set_id: u8 = 0
+    pub profile_idc: u8 = 0
+    pub constraint_set0_flag: bool = false
+    pub constraint_set1_flag: bool = false
+    pub constraint_set2_flag: bool = false
+    pub constraint_set3_flag: bool = false
+    pub constraint_set4_flag: bool = false
+    pub constraint_set5_flag: bool = false
+    pub level_idc: u8 = 10
+    pub chroma_format_idc: u8 = 0
+    pub separate_colour_plane_flag: bool = false
+    pub bit_depth_luma_minus8: u8 = 0
+    pub bit_depth_chroma_minus8: u8 = 0
+    pub qpprime_y_zero_transform_bypass_flag: bool = false
+    pub seq_scaling_matrix_present_flag: bool = false
+    pub scaling_lists_4x4: [[u8; 16]; 6] = [[0; 16]; 6]
+    pub scaling_lists_8x8: [[u8; 64]; 6] = [[0; 64]; 6]
+    pub log2_max_frame_num_minus4: u8 = 0
+    pub pic_order_cnt_type: u8 = 0
+    pub log2_max_pic_order_cnt_lsb_minus4: u8 = 0
+    pub delta_pic_order_always_zero_flag: bool = false
+    pub offset_for_non_ref_pic: i32 = 0
+    pub offset_for_top_to_bottom_field: i32 = 0
+    /// `num_ref_frames_in_pic_order_cnt_cycle` entries.
+    pub offset_for_ref_frame: Vec<i32> = []
+    /// ExpectedDeltaPerPicOrderCntCycle (7-12).
+    pub expected_delta_per_pic_order_cnt_cycle: i32 = 0
+    pub max_num_ref_frames: u8 = 0
+    pub gaps_in_frame_num_value_allowed_flag: bool = false
+    pub pic_width_in_mbs_minus1: u16 = 0
+    pub pic_height_in_map_units_minus1: u16 = 0
+    pub frame_mbs_only_flag: bool = false
+    pub mb_adaptive_frame_field_flag: bool = false
+    pub direct_8x8_inference_flag: bool = false
+    pub frame_cropping_flag: bool = false
+    pub frame_crop_left_offset: u32 = 0
+    pub frame_crop_right_offset: u32 = 0
+    pub frame_crop_top_offset: u32 = 0
+    pub frame_crop_bottom_offset: u32 = 0
+    pub vui_parameters: Option<VuiParams> = .None
+}
+
+priv fn field_factor(s: Sps) -> u32 { if s.frame_mbs_only_flag { 1 } else { 2 } }
+
+/// Coded width in pixels.
+pub fn Sps.width(s: Sps) -> u32 { (s.pic_width_in_mbs_minus1.to_u32() + 1) * 16 }
+
+/// Coded height in pixels.
+pub fn Sps.height(s: Sps) -> u32 { (s.pic_height_in_map_units_minus1.to_u32() + 1) * 16 * field_factor(s) }
+
+pub fn Sps.coded_resolution(s: Sps) -> Resolution { Resolution { width: s.width(), height: s.height() } }
+
+/// ChromaArrayType.
+pub fn Sps.chroma_array_type(s: Sps) -> u8 { if s.separate_colour_plane_flag { 0 } else { s.chroma_format_idc } }
+
+/// CropUnitX and CropUnitY (7-19 to 7-22).
+priv fn crop_unit(s: Sps) -> (u32, u32) {
+    let rows = field_factor(s)
+    match s.chroma_array_type() {
+        1 => (2, 2 * rows),
+        2 => (2, rows),
+        _ => (1, rows),
+    }
+}
+
+/// MaxFrameNum (7-10).
+pub fn Sps.max_frame_num(s: Sps) -> u32 { 1 << (s.log2_max_frame_num_minus4.to_u32() + 4) }
+
+/// The part of the coded picture to show. `Parser.parse_sps` has checked that the crop fits.
+pub fn Sps.visible_rectangle(s: Sps) -> Rect {
+    if !s.frame_cropping_flag { return Rect { right: s.width(), bottom: s.height() } }
+    let (x, y) = crop_unit(s)
+    let left = x * s.frame_crop_left_offset
+    let top = y * s.frame_crop_top_offset
+    Rect {
+        left, top
+        right: s.width() - left - x * s.frame_crop_right_offset
+        bottom: s.height() - top - y * s.frame_crop_bottom_offset
+    }
+}
+
+/// Size of the visible part. `right` and `bottom` already leave out the left and top crop, as in
+/// cros-codecs, which then subtracts them again.
+pub fn Sps.display_resolution(s: Sps) -> Resolution {
+    let visible = s.visible_rectangle()
+    Resolution { width: visible.right.wrapping_sub(visible.left), height: visible.bottom.wrapping_sub(visible.top) }
+}
+
+/// The stream's restriction on reordering, when it declares one.
+priv fn restriction(s: Sps) -> Option<view VuiParams> {
+    if s.vui_parameters is .Some(vui) {
+        if vui.bitstream_restriction_flag { return .Some(vui) }
+    }
+    .None
+}
+
+/// MaxDpbFrames (A.3.1), or what the stream declares.
+pub fn Sps.max_dpb_frames(s: Sps) -> u64 {
+    if restriction(s) is .Some(vui) { return std.num.max(vui.max_dec_frame_buffering.to_u64(), 1) }
+    let level_1b = s.level_idc == LEVEL_1_1 && s.constraint_set3_flag
+        && (s.profile_idc == PROFILE_BASELINE || s.profile_idc == PROFILE_MAIN)
+    // Table A.1.
+    let max_dpb_mbs: u64 = match if level_1b { LEVEL_1B } else { s.level_idc } {
+        9 | 10 => 396,
+        11 => 900,
+        12 | 13 | 20 => 2376,
+        21 => 4752,
+        22 | 30 => 8100,
+        31 => 18000,
+        32 => 20480,
+        40 | 41 => 32768,
+        42 => 34816,
+        50 => 110400,
+        51 | 52 => 184320,
+        _ => 696320,
+    }
+    let picture_mbs = (s.width() / 16).to_u64() * (s.height() / 16).to_u64()
+    let frames = std.num.min(max_dpb_mbs / picture_mbs, DPB_MAX_SIZE.to_u64())
+    std.num.max(frames, s.max_num_ref_frames.to_u64())
+}
+
+/// The most pictures that can come before another in decoding order and after it in output order.
+pub fn Sps.max_num_order_frames(s: Sps) -> u64 {
+    if restriction(s) is .Some(vui) { return vui.max_num_reorder_frames.to_u64() }
+    if s.constraint_set3_flag && s.profile_idc is 44 | 86 | 100 | 110 | 122 | 244 { return 0 }
+    s.max_dpb_frames()
+}
+
+/// A picture parameter set (7.3.2.2). Every name is the specification's.
+@derive(Eq, Show)
+pub struct Pps {
+    pub pic_parameter_set_id: u8 = 0
+    pub seq_parameter_set_id: u8 = 0
+    pub entropy_coding_mode_flag: bool = false
+    pub bottom_field_pic_order_in_frame_present_flag: bool = false
+    pub num_ref_idx_l0_default_active_minus1: u8 = 0
+    pub num_ref_idx_l1_default_active_minus1: u8 = 0
+    pub weighted_pred_flag: bool = false
+    pub weighted_bipred_idc: u8 = 0
+    pub pic_init_qp_minus26: i8 = 0
+    pub pic_init_qs_minus26: i8 = 0
+    pub chroma_qp_index_offset: i8 = 0
+    pub deblocking_filter_control_present_flag: bool = false
+    pub constrained_intra_pred_flag: bool = false
+    pub redundant_pic_cnt_present_flag: bool = false
+    pub transform_8x8_mode_flag: bool = false
+    pub pic_scaling_matrix_present_flag: bool = false
+    pub scaling_lists_4x4: [[u8; 16]; 6] = [[0; 16]; 6]
+    pub scaling_lists_8x8: [[u8; 64]; 6] = [[0; 64]; 6]
+    pub second_chroma_qp_index_offset: i8 = 0
+    /// The sequence parameter set this one was parsed against. A later one with the same id does not
+    /// change it.
+    pub sps: Sps
+}
+
+/// Reads a scaling list (7.3.2.1.1.1). False means the default list applies instead.
+priv fn read_scaling_list(mut r: BitReader, mut list: [u8]) -> bool fails { ParseError } {
+    let last: u32 = 8
+    let next: u32 = 8
+    for i in 0..list.len() {
+        if next != 0 {
+            next = (last + (r.read_se()?.to_u32() & 0xff)) & 0xff
+            if i == 0 && next == 0 { return false }
+        }
+        if next != 0 { last = next }
+        list[i] = last.to_u8()
+    }
+    true
+}
+
+/// Reads scaling lists, using Table 7-2 for the ones that are absent. `intra` and `inter` are
+/// fallback rule set A or B.
+priv fn read_scaling_lists_4x4(mut r: BitReader, mut lists: [[u8; 16]; 6], intra: [u8; 16], inter: [u8; 16]) fails { ParseError } {
+    for i in 0..6 {
+        if r.read_bit()? {
+            if !read_scaling_list(mut r, mut lists[i])? { lists[i] = if i < 3 { DEFAULT_4X4_INTRA } else { DEFAULT_4X4_INTER } }
+        } else {
+            lists[i] = match i { 0 => intra, 3 => inter, _ => lists[i - 1] }
+        }
+    }
+}
+
+priv fn read_scaling_lists_8x8(
+    mut r: BitReader, mut lists: [[u8; 64]; 6], count: u64, intra: [u8; 64], inter: [u8; 64]
+) fails { ParseError } {
+    for i in 0..count {
+        if r.read_bit()? {
+            if !read_scaling_list(mut r, mut lists[i])? { lists[i] = if i % 2 == 0 { DEFAULT_8X8_INTRA } else { DEFAULT_8X8_INTER } }
+        } else {
+            lists[i] = match i { 0 => intra, 1 => inter, _ => lists[i - 2] }
+        }
+    }
+}
+
+priv fn lists_8x8(s: Sps) -> u64 { if s.chroma_format_idc == 3 { 6 } else { 2 } }
+
+priv fn parse_hrd(mut r: BitReader) -> HrdParams fails { ParseError } {
+    let count = r.read_ue_max(31)? + 1
+    let hrd = HrdParams { bit_rate_scale: r.read_bits(4)?.to_u8(), cpb_size_scale: r.read_bits(4)?.to_u8() }
+    for _ in 0..count {
+        let bit_rate_value_minus1 = r.read_ue()?
+        let cpb_size_value_minus1 = r.read_ue()?
+        let cbr_flag = r.read_bit()?
+        hrd.buffers.push(HrdBuffer { bit_rate_value_minus1, cpb_size_value_minus1, cbr_flag })
+    }
+    hrd.initial_cpb_removal_delay_length_minus1 = r.read_bits(5)?.to_u8()
+    hrd.cpb_removal_delay_length_minus1 = r.read_bits(5)?.to_u8()
+    hrd.dpb_output_delay_length_minus1 = r.read_bits(5)?.to_u8()
+    hrd.time_offset_length = r.read_bits(5)?.to_u8()
+    hrd
+}
+
+priv fn read_u32(mut r: BitReader) -> u32 fails { ParseError } {
+    let high = r.read_bits(16)?
+    high << 16 | r.read_bits(16)?
+}
+
+priv fn parse_vui(mut r: BitReader) -> VuiParams fails { ParseError } {
+    let vui = VuiParams {}
+    vui.aspect_ratio_info_present_flag = r.read_bit()?
+    if vui.aspect_ratio_info_present_flag {
+        vui.aspect_ratio_idc = r.read_bits(8)?.to_u8()
+        if vui.aspect_ratio_idc == 255 {
+            vui.sar_width = r.read_bits(16)?.to_u16()
+            vui.sar_height = r.read_bits(16)?.to_u16()
+        }
+    }
+    vui.overscan_info_present_flag = r.read_bit()?
+    if vui.overscan_info_present_flag { vui.overscan_appropriate_flag = r.read_bit()? }
+    vui.video_signal_type_present_flag = r.read_bit()?
+    if vui.video_signal_type_present_flag {
+        vui.video_format = r.read_bits(3)?.to_u8()
+        vui.video_full_range_flag = r.read_bit()?
+        vui.colour_description_present_flag = r.read_bit()?
+        if vui.colour_description_present_flag {
+            vui.colour_primaries = r.read_bits(8)?.to_u8()
+            vui.transfer_characteristics = r.read_bits(8)?.to_u8()
+            vui.matrix_coefficients = r.read_bits(8)?.to_u8()
+        }
+    }
+    vui.chroma_loc_info_present_flag = r.read_bit()?
+    if vui.chroma_loc_info_present_flag {
+        vui.chroma_sample_loc_type_top_field = r.read_ue_max(5)?.to_u8()
+        vui.chroma_sample_loc_type_bottom_field = r.read_ue_max(5)?.to_u8()
+    }
+    vui.timing_info_present_flag = r.read_bit()?
+    if vui.timing_info_present_flag {
+        vui.num_units_in_tick = read_u32(mut r)?
+        if vui.num_units_in_tick == 0 { fail ParseError { message: "num_units_in_tick == 0, which is not allowed by E.2.1" } }
+        vui.time_scale = read_u32(mut r)?
+        if vui.time_scale == 0 { fail ParseError { message: "time_scale == 0, which is not allowed by E.2.1" } }
+        vui.fixed_frame_rate_flag = r.read_bit()?
+    }
+    let nal_hrd = r.read_bit()?
+    if nal_hrd { vui.nal_hrd_parameters = .Some(parse_hrd(mut r)?) }
+    let vcl_hrd = r.read_bit()?
+    if vcl_hrd { vui.vcl_hrd_parameters = .Some(parse_hrd(mut r)?) }
+    if nal_hrd || vcl_hrd { vui.low_delay_hrd_flag = r.read_bit()? }
+    vui.pic_struct_present_flag = r.read_bit()?
+    vui.bitstream_restriction_flag = r.read_bit()?
+    if vui.bitstream_restriction_flag {
+        vui.motion_vectors_over_pic_boundaries_flag = r.read_bit()?
+        vui.max_bytes_per_pic_denom = r.read_ue()?
+        vui.max_bits_per_mb_denom = r.read_ue_max(16)?
+        vui.log2_max_mv_length_horizontal = r.read_ue_max(16)?
+        vui.log2_max_mv_length_vertical = r.read_ue_max(16)?
+        vui.max_num_reorder_frames = r.read_ue()?
+        vui.max_dec_frame_buffering = r.read_ue()?
+    }
+    vui
+}
+
+priv fn check_level(level: u8) fails { ParseError } {
+    if !(level is 9 | 10 | 11 | 12 | 13 | 20 | 21 | 22 | 30 | 31 | 32 | 40 | 41 | 42 | 50 | 51 | 52 | 60 | 61 | 62) {
+        fail ParseError { message: "Invalid Level $level" }
+    }
+}
+
+/// Whether cropping `first` and `second` units leaves something of `size` or exactly nothing.
+priv fn crop_fits(first: u32, second: u32, unit: u32, size: u32) -> bool {
+    (first.to_u64() + second.to_u64()) * unit.to_u64() <= size.to_u64()
+}
+
+priv fn read_sps(mut r: BitReader) -> Sps fails { ParseError } {
+    let s = Sps { profile_idc: r.read_bits(8)?.to_u8() }
+    s.constraint_set0_flag = r.read_bit()?
+    s.constraint_set1_flag = r.read_bit()?
+    s.constraint_set2_flag = r.read_bit()?
+    s.constraint_set3_flag = r.read_bit()?
+    s.constraint_set4_flag = r.read_bit()?
+    s.constraint_set5_flag = r.read_bit()?
+    r.skip_bits(2)?
+    s.level_idc = r.read_bits(8)?.to_u8()
+    check_level(s.level_idc)?
+    s.seq_parameter_set_id = r.read_ue_max(31)?.to_u8()
+    s.chroma_format_idc = 1
+    if s.profile_idc is 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135 {
+        s.chroma_format_idc = r.read_ue_max(3)?.to_u8()
+        if s.chroma_format_idc == 3 { s.separate_colour_plane_flag = r.read_bit()? }
+        s.bit_depth_luma_minus8 = r.read_ue_max(6)?.to_u8()
+        s.bit_depth_chroma_minus8 = r.read_ue_max(6)?.to_u8()
+        s.qpprime_y_zero_transform_bypass_flag = r.read_bit()?
+        s.seq_scaling_matrix_present_flag = r.read_bit()?
+    }
+    if s.seq_scaling_matrix_present_flag {
+        let count = lists_8x8(s)
+        read_scaling_lists_4x4(mut r, mut s.scaling_lists_4x4, DEFAULT_4X4_INTRA, DEFAULT_4X4_INTER)?
+        read_scaling_lists_8x8(mut r, mut s.scaling_lists_8x8, count, DEFAULT_8X8_INTRA, DEFAULT_8X8_INTER)?
+    } else {
+        s.scaling_lists_4x4 = [[16; 16]; 6]
+        s.scaling_lists_8x8 = [[16; 64]; 6]
+    }
+    s.log2_max_frame_num_minus4 = r.read_ue_max(12)?.to_u8()
+    s.pic_order_cnt_type = r.read_ue_max(2)?.to_u8()
+    if s.pic_order_cnt_type == 0 {
+        s.log2_max_pic_order_cnt_lsb_minus4 = r.read_ue_max(12)?.to_u8()
+    } else if s.pic_order_cnt_type == 1 {
+        s.delta_pic_order_always_zero_flag = r.read_bit()?
+        s.offset_for_non_ref_pic = r.read_se()?
+        s.offset_for_top_to_bottom_field = r.read_se()?
+        for _ in 0..r.read_ue_max(254)? {
+            let offset = r.read_se()?
+            s.offset_for_ref_frame.push(offset)
+            s.expected_delta_per_pic_order_cnt_cycle = s.expected_delta_per_pic_order_cnt_cycle.wrapping_add(offset)
+        }
+    }
+    s.max_num_ref_frames = r.read_ue_max(DPB_MAX_SIZE)?.to_u8()
+    s.gaps_in_frame_num_value_allowed_flag = r.read_bit()?
+    s.pic_width_in_mbs_minus1 = r.read_ue_u16()?
+    s.pic_height_in_map_units_minus1 = r.read_ue_u16()?
+    s.frame_mbs_only_flag = r.read_bit()?
+    if !s.frame_mbs_only_flag { s.mb_adaptive_frame_field_flag = r.read_bit()? }
+    s.direct_8x8_inference_flag = r.read_bit()?
+    s.frame_cropping_flag = r.read_bit()?
+    if s.frame_cropping_flag {
+        s.frame_crop_left_offset = r.read_ue()?
+        s.frame_crop_right_offset = r.read_ue()?
+        s.frame_crop_top_offset = r.read_ue()?
+        s.frame_crop_bottom_offset = r.read_ue()?
+        let (x, y) = crop_unit(s)
+        if !crop_fits(s.frame_crop_left_offset, s.frame_crop_right_offset, x, s.width()) {
+            fail ParseError { message: "Invalid frame crop width" }
+        }
+        if !crop_fits(s.frame_crop_top_offset, s.frame_crop_bottom_offset, y, s.height()) {
+            fail ParseError { message: "invalid frame crop height" }
+        }
+    }
+    if r.read_bit()? { s.vui_parameters = .Some(parse_vui(mut r)?) }
+    s
+}
+
+/// The parameter sets received so far.
+pub struct Parser {
+    priv spses: Map<u8, Sps> = Map.new()
+    priv ppses: Map<u8, Pps> = Map.new()
+}
+
+pub fn Parser.sps(p: Parser, id: u8) -> Option<view Sps> { p.spses.get_view(id) }
+pub fn Parser.pps(p: Parser, id: u8) -> Option<view Pps> { p.ppses.get_view(id) }
+
+/// Parses a sequence parameter set, replaces the one with the same id and returns that id.
+pub fn Parser.parse_sps(mut p: Parser, n: Nalu, stream: [u8]) -> u8 fails { ParseError } {
+    if n.type_ != .Sps { fail ParseError { message: "Invalid NALU type, expected Sps, got ${n.type_}" } }
+    let r = n.payload(stream)
+    let sps = read_sps(mut r)?
+    // cros-codecs refuses the 33rd set even when it would replace one.
+    if p.spses.len() >= 32 { fail ParseError { message: "Broken data: Number of active SPSs > MAX_SPS_COUNT" } }
+    let id = sps.seq_parameter_set_id
+    let _ = p.spses.insert(id, move sps)
+    id
+}
+
+/// Parses a picture parameter set, replaces the one with the same id and returns that id.
+pub fn Parser.parse_pps(mut p: Parser, n: Nalu, stream: [u8]) -> u8 fails { ParseError } {
+    if n.type_ != .Pps { fail ParseError { message: "Invalid NALU type, expected Pps, got ${n.type_}" } }
+    let r = n.payload(stream)
+    let pic_parameter_set_id = r.read_ue_max(255)?.to_u8()
+    let seq_parameter_set_id = r.read_ue_max(31)?.to_u8()
+    let .Some(found) = p.spses.get_view(seq_parameter_set_id) else {
+        fail ParseError { message: "Could not get SPS for seq_parameter_set_id $seq_parameter_set_id" }
+    }
+    let q = Pps { pic_parameter_set_id, seq_parameter_set_id, sps: found.to_owned() }
+    q.entropy_coding_mode_flag = r.read_bit()?
+    q.bottom_field_pic_order_in_frame_present_flag = r.read_bit()?
+    if r.read_ue_max(7)? > 0 { fail ParseError { message: "Stream contain unsupported/unimplemented NALs" } }
+    q.num_ref_idx_l0_default_active_minus1 = r.read_ue_max(31)?.to_u8()
+    q.num_ref_idx_l1_default_active_minus1 = r.read_ue_max(31)?.to_u8()
+    q.weighted_pred_flag = r.read_bit()?
+    q.weighted_bipred_idc = r.read_bits(2)?.to_u8()
+    q.pic_init_qp_minus26 = r.read_se_bounded(-26 - 6 * q.sps.bit_depth_luma_minus8.to_i32(), 25)?.to_i8()
+    q.pic_init_qs_minus26 = r.read_se_bounded(-26, 25)?.to_i8()
+    q.chroma_qp_index_offset = r.read_se_bounded(-12, 12)?.to_i8()
+    q.second_chroma_qp_index_offset = q.chroma_qp_index_offset
+    q.deblocking_filter_control_present_flag = r.read_bit()?
+    q.constrained_intra_pred_flag = r.read_bit()?
+    q.redundant_pic_cnt_present_flag = r.read_bit()?
+    if r.has_more_rbsp_data() {
+        q.transform_8x8_mode_flag = r.read_bit()?
+        q.pic_scaling_matrix_present_flag = r.read_bit()?
+        if q.pic_scaling_matrix_present_flag {
+            let own = q.sps.seq_scaling_matrix_present_flag
+            let intra_4x4 = if own { q.sps.scaling_lists_4x4[0] } else { DEFAULT_4X4_INTRA }
+            let inter_4x4 = if own { q.sps.scaling_lists_4x4[3] } else { DEFAULT_4X4_INTER }
+            read_scaling_lists_4x4(mut r, mut q.scaling_lists_4x4, intra_4x4, inter_4x4)?
+            if q.transform_8x8_mode_flag {
+                let intra_8x8 = if own { q.sps.scaling_lists_8x8[0] } else { DEFAULT_8X8_INTRA }
+                let inter_8x8 = if own { q.sps.scaling_lists_8x8[1] } else { DEFAULT_8X8_INTER }
+                read_scaling_lists_8x8(mut r, mut q.scaling_lists_8x8, lists_8x8(q.sps), intra_8x8, inter_8x8)?
+            }
+        }
+        let offset = r.read_se()?
+        if offset < -128 || offset > 127 { fail ParseError { message: "Conversion error" } }
+        q.second_chroma_qp_index_offset = offset.to_i8()
+    }
+    if !q.pic_scaling_matrix_present_flag {
+        q.scaling_lists_4x4 = q.sps.scaling_lists_4x4
+        q.scaling_lists_8x8 = q.sps.scaling_lists_8x8
+    }
+    if p.ppses.len() >= 256 { fail ParseError { message: "Broken Data: number of active PPSs > MAX_PPS_COUNT" } }
+    let _ = p.ppses.insert(pic_parameter_set_id, move q)
+    pic_parameter_set_id
+}

@@ -1,0 +1,139 @@
+/// Reads and writes the bits of an H.264 NAL unit.
+namespace platform_linux.h264
+
+/// Why a bitstream could not be parsed, in the words cros-codecs uses.
+@derive(Eq)
+pub struct ParseError { pub message: str }
+
+impl std.Show for ParseError {
+    fn show(e: ParseError, mut s: str) { s.push(e.message) }
+}
+
+/// Reads bits from `data`, most significant first, and skips emulation prevention bytes.
+pub struct BitReader {
+    priv data: [u8]
+    /// The next byte to load.
+    priv next: u64 = 0
+    priv byte: u32 = 0
+    /// Unread bits in `byte`.
+    priv left: u32 = 0
+    priv previous_two: u32 = 0xffff
+    priv num_epb: u64 = 0
+    priv needs_epb: bool
+}
+
+pub fn BitReader.new(data: [u8], needs_epb: bool) -> BitReader { BitReader { data, needs_epb } }
+
+/// Emulation prevention bytes skipped so far.
+pub fn BitReader.num_epb(r: BitReader) -> u64 { r.num_epb }
+
+/// Bits left, counting emulation prevention bytes that have not been reached.
+pub fn BitReader.num_bits_left(r: BitReader) -> u64 { (r.data.len() - r.next) * 8 + r.left.to_u64() }
+
+priv fn BitReader.load(mut r: BitReader) -> bool {
+    if r.next >= r.data.len() { return false }
+    let byte = r.data[r.next].to_u32()
+    r.next += 1
+    if r.needs_epb {
+        if r.previous_two == 0 && byte == 3 {
+            r.num_epb += 1
+            if r.next >= r.data.len() { return false }
+            byte = r.data[r.next].to_u32()
+            r.next += 1
+            r.previous_two = 0xffff
+        }
+        r.previous_two = (r.previous_two << 8 | byte) & 0xffff
+    }
+    r.left = 8
+    r.byte = byte
+    true
+}
+
+/// Up to 31 bits as an unsigned number.
+pub fn BitReader.read_bits(mut r: BitReader, count: u32) -> u32 fails { ParseError } {
+    if count > 31 { fail ParseError { message: "more than 31 ($count) bits were requested" } }
+    let wanted = count
+    let out: u32 = 0
+    while r.left < wanted {
+        out |= r.byte << (wanted - r.left)
+        wanted -= r.left
+        if !r.load() { fail ParseError { message: "reader ran out of bits" } }
+    }
+    out |= r.byte >> (r.left - wanted)
+    r.left -= wanted
+    out & ((1 << count) - 1)
+}
+
+pub fn BitReader.read_bit(mut r: BitReader) -> bool fails { ParseError } { r.read_bits(1)? == 1 }
+
+/// A two's complement number of `count` bits, 1 to 31.
+pub fn BitReader.read_bits_signed(mut r: BitReader, count: u32) -> i32 fails { ParseError } {
+    let out = r.read_bits(count)?
+    let unused: u32 = 32 - count
+    (out << unused).to_i32() >> unused.to_i32()
+}
+
+pub fn BitReader.skip_bits(mut r: BitReader, count: u64) fails { ParseError } {
+    let left = count
+    while left > 0 {
+        let step = std.num.min(left, 31)
+        let _ = r.read_bits(step.to_u32())?
+        left -= step
+    }
+}
+
+/// The specification's `more_rbsp_data()`: whether anything precedes the stop bit.
+pub fn BitReader.has_more_rbsp_data(mut r: BitReader) -> bool {
+    if r.left == 0 && !r.load() { return false }
+    if r.byte & ((1 << (r.left - 1)) - 1) != 0 { return true }
+    for i in r.next..r.data.len() {
+        if r.data[i] != 0 { return true }
+    }
+    r.next = r.data.len()
+    false
+}
+
+/// An unsigned Exp-Golomb number (9.1).
+pub fn BitReader.read_ue(mut r: BitReader) -> u32 fails { ParseError } {
+    let zeros: u32 = 0
+    while !r.read_bit()? {
+        zeros += 1
+        if zeros > 31 { fail ParseError { message: "invalid stream" } }
+    }
+    // At most 2^31 - 1 twice, so the sum fits.
+    ((1 << zeros) - 1) + r.read_bits(zeros)?
+}
+
+/// `read_ue` for a field that holds a byte.
+pub fn BitReader.read_ue_u8(mut r: BitReader) -> u8 fails { ParseError } {
+    let value = r.read_ue()?
+    if value > 0xff { fail ParseError { message: "conversion error" } }
+    value.to_u8()
+}
+
+/// `read_ue` for a field that holds 16 bits.
+pub fn BitReader.read_ue_u16(mut r: BitReader) -> u16 fails { ParseError } {
+    let value = r.read_ue()?
+    if value > 0xffff { fail ParseError { message: "conversion error" } }
+    value.to_u16()
+}
+
+pub fn BitReader.read_ue_max(mut r: BitReader, max: u32) -> u32 fails { ParseError } {
+    let value = r.read_ue()?
+    if value > max { fail ParseError { message: "Value out of bounds: expected 0 - $max, got $value" } }
+    value
+}
+
+/// A signed Exp-Golomb number (9.1.1). As in cros-codecs, codes past `i32` are reinterpreted first.
+pub fn BitReader.read_se(mut r: BitReader) -> i32 fails { ParseError } {
+    let code = r.read_ue()?.to_i32()
+    if code % 2 == 0 { -(code / 2) } else { code / 2 + 1 }
+}
+
+pub fn BitReader.read_se_bounded(mut r: BitReader, min: i32, max: i32) -> i32 fails { ParseError } {
+    let value = r.read_se()?
+    if value < min || value > max {
+        fail ParseError { message: "Value out of bounds, expected between $min-$max, got $value" }
+    }
+    value
+}

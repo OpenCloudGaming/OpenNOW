@@ -1,0 +1,582 @@
+/// The H.264 decoding process around an accelerator: what to decode where, and what to show when.
+///
+/// `Decoder` does no I/O. It says what the accelerator must do as `Command`s, in order, and numbers
+/// pictures itself. The caller runs the commands of each call before it reads the call's result, so
+/// a failed call still leaves commands to run.
+namespace platform_linux.h264
+
+pub enum DecodeError {
+    /// Handle the pending events, then send the same bytes again.
+    CheckEvents
+    ParseFrame(str)
+    /// Pictures are missing. Decoding can continue at the next key frame.
+    ReferenceLost(str)
+    Decoder(str)
+}
+
+impl std.Show for DecodeError {
+    fn show(e: DecodeError, mut s: str) {
+        match e {
+            .CheckEvents => s.push("cannot accept more input until pending events are processed"),
+            .ParseFrame(reason) => s.push("error while parsing frame: $reason"),
+            .ReferenceLost(reason) | .Decoder(reason) => s.push(reason),
+        }
+    }
+}
+
+/// One operation of the accelerator.
+pub enum Command {
+    /// The stream's format is `sps` from here on.
+    NewSequence { sps: Sps }
+    NewPicture { picture: u64, timestamp: u64 }
+    /// A second field, decoded into the same memory as picture `first`.
+    NewFieldPicture { picture: u64, timestamp: u64, first: u64 }
+    StartPicture {
+        picture: u64
+        current: RefPicture
+        references: Vec<RefPicture>
+        pic_parameter_set_id: u8
+        field_pic_flag: bool
+        frame_num: u16
+        is_reference: bool
+    }
+    /// `nalu` lies in the bytes given to the call that returned this.
+    Slice { picture: u64, nalu: Nalu, header: SliceHeader, list0: Vec<RefPicture>, list1: Vec<RefPicture> }
+    Submit { picture: u64 }
+}
+
+pub enum Event {
+    /// A picture to show. It may still be in use as a reference.
+    FrameReady(u64)
+    /// The format of the last `NewSequence` applies to the pictures that follow.
+    FormatChanged
+}
+
+priv enum State {
+    AwaitingStreamInfo
+    AwaitingFormat(Sps)
+    Decoding
+    /// Waits for a key frame.
+    Reset
+    /// Waits until every picture of the old format has been taken.
+    FlushingForDrc
+}
+
+@derive(Copy, Eq)
+priv struct NegotiationInfo {
+    coded_resolution: Resolution = Resolution {}
+    profile_idc: u8 = 0
+    bit_depth_luma_minus8: u8 = 0
+    bit_depth_chroma_minus8: u8 = 0
+    chroma_format_idc: u8 = 0
+    max_dpb_frames: u64 = 0
+    interlaced: bool = false
+}
+
+priv fn negotiation_info(s: Sps) -> NegotiationInfo {
+    NegotiationInfo {
+        coded_resolution: s.coded_resolution()
+        profile_idc: s.profile_idc
+        bit_depth_luma_minus8: s.bit_depth_luma_minus8
+        bit_depth_chroma_minus8: s.bit_depth_chroma_minus8
+        chroma_format_idc: s.chroma_format_idc
+        max_dpb_frames: s.max_dpb_frames()
+        interlaced: !s.frame_mbs_only_flag
+    }
+}
+
+/// What order counts need from the previous reference picture.
+priv struct PrevReferencePicInfo {
+    frame_num: u32 = 0
+    has_mmco_5: bool = false
+    top_field_order_cnt: i32 = 0
+    pic_order_cnt_msb: i32 = 0
+    pic_order_cnt_lsb: i32 = 0
+    field: Field = .Frame
+}
+
+/// What order counts need from the previous picture.
+priv struct PrevPicInfo {
+    frame_num: u32 = 0
+    frame_num_offset: u32 = 0
+    has_mmco_5: bool = false
+}
+
+priv struct CurrentPic {
+    picture: u64
+    pic: PictureData
+    /// From the parameter sets of the latest slice.
+    max_num_ref_frames: u8
+    lists: ReferencePicLists
+}
+
+pub struct Decoder {
+    pub parser: Parser = Parser {}
+    priv state: State = .AwaitingStreamInfo
+    priv negotiated: NegotiationInfo = NegotiationInfo {}
+    priv dpb: Dpb = Dpb {}
+    priv prev_ref: PrevReferencePicInfo = PrevReferencePicInfo {}
+    priv prev: PrevPicInfo = PrevPicInfo {}
+    priv max_long_term_frame_idx_plus1: u32 = 0
+    priv current: Option<CurrentPic> = .None
+    priv ready: std.VecDeque<u64> = std.VecDeque.new()
+    priv next_picture: u64 = 0
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// Whether `picture` is still a reference, being decoded or waiting to be shown.
+pub fn Decoder.holds(d: Decoder, picture: u64) -> bool {
+    if d.current is .Some(c) { if c.picture == picture { return true } }
+    for e in d.dpb.entries {
+        if e.reference == .Some(picture) || e.decoded_frame == .Some(picture) { return true }
+    }
+    for i in 0..d.ready.len() { if d.ready.get(i) == .Some(picture) { return true } }
+    false
+}
+
+priv fn Decoder.show(mut d: Decoder, pictures: Vec<u64>) {
+    for p in pictures { d.ready.push_back(p) }
+}
+
+/// Order counts of type 0 (8.2.1.1).
+@overflow(wrap)
+priv fn Decoder.count_from_lsb(d: Decoder, mut pic: PictureData, sps: Sps) {
+    let msb: i32 = 0
+    let lsb: i32 = 0
+    if pic.is_idr {
+    } else if d.prev_ref.has_mmco_5 {
+        if d.prev_ref.field != .Bottom { lsb = d.prev_ref.top_field_order_cnt }
+    } else {
+        msb = d.prev_ref.pic_order_cnt_msb
+        lsb = d.prev_ref.pic_order_cnt_lsb
+    }
+    let max_lsb: i32 = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4.to_i32() + 4)
+    let coded = pic.pic_order_cnt_lsb
+    // cros-codecs compares with the stored value here, not with `lsb`.
+    pic.pic_order_cnt_msb = if coded < d.prev_ref.pic_order_cnt_lsb && lsb - coded >= max_lsb / 2 { msb + max_lsb }
+        else if coded > lsb && coded - lsb > max_lsb / 2 { msb - max_lsb }
+        else { msb }
+    let count = pic.pic_order_cnt_msb + coded
+    if pic.field != .Bottom { pic.top_field_order_cnt = count }
+    if pic.field == .Frame { pic.bottom_field_order_cnt = count + pic.delta_pic_order_cnt_bottom }
+    if pic.field == .Bottom { pic.bottom_field_order_cnt = count }
+}
+
+/// FrameNumOffset, for order counts of types 1 and 2.
+@overflow(wrap)
+priv fn Decoder.offset_frame_num(mut d: Decoder, mut pic: PictureData, sps: Sps) {
+    if d.prev.has_mmco_5 { d.prev.frame_num_offset = 0 }
+    pic.frame_num_offset = if pic.is_idr { 0 }
+        else if d.prev.frame_num > pic.frame_num { d.prev.frame_num_offset + sps.max_frame_num() }
+        else { d.prev.frame_num_offset }
+}
+
+/// Order counts of type 1 (8.2.1.2).
+@overflow(wrap)
+priv fn count_from_cycle(mut pic: PictureData, sps: Sps) {
+    let cycle = sps.offset_for_ref_frame.len().to_u32()
+    let abs_frame_num: u32 = if cycle != 0 { pic.frame_num_offset + pic.frame_num } else { 0 }
+    if pic.nal_ref_idc == 0 && abs_frame_num > 0 { abs_frame_num -= 1 }
+    let expected: i32 = 0
+    if abs_frame_num > 0 {
+        expected = ((abs_frame_num - 1) / cycle).to_i32() * sps.expected_delta_per_pic_order_cnt_cycle
+        // The specification stops at frame_num_in_pic_order_cnt_cycle. cros-codecs adds the whole cycle.
+        for offset in sps.offset_for_ref_frame { expected += offset }
+    }
+    if pic.nal_ref_idc == 0 { expected += sps.offset_for_non_ref_pic }
+    let count = expected + pic.delta_pic_order_cnt[0]
+    match pic.field {
+        .Frame => {
+            pic.top_field_order_cnt = count
+            pic.bottom_field_order_cnt = count + sps.offset_for_top_to_bottom_field + pic.delta_pic_order_cnt[1]
+        },
+        .Top => { pic.top_field_order_cnt = count },
+        .Bottom => { pic.bottom_field_order_cnt = count + sps.offset_for_top_to_bottom_field },
+    }
+}
+
+/// Decoding process for picture order count (8.2.1).
+@overflow(wrap)
+priv fn Decoder.compute_pic_order_count(mut d: Decoder, mut pic: PictureData, sps: Sps) {
+    match pic.pic_order_cnt_type {
+        0 => d.count_from_lsb(mut pic, sps),
+        1 => {
+            d.offset_frame_num(mut pic, sps)
+            count_from_cycle(mut pic, sps)
+        },
+        _ => {
+            d.offset_frame_num(mut pic, sps)
+            let count = 2 * (pic.frame_num_offset + pic.frame_num).to_i32()
+            if pic.is_idr { count = 0 } else if pic.nal_ref_idc == 0 { count -= 1 }
+            if pic.field != .Bottom { pic.top_field_order_cnt = count }
+            if pic.field != .Top { pic.bottom_field_order_cnt = count }
+        },
+    }
+    pic.pic_order_cnt = match pic.field {
+        .Frame => std.num.min(pic.top_field_order_cnt, pic.bottom_field_order_cnt),
+        .Top => pic.top_field_order_cnt,
+        .Bottom => pic.bottom_field_order_cnt,
+    }
+}
+
+/// The stored field that the slice's picture completes, as its id and its decoded picture.
+priv fn find_first_field(dpb: Dpb, h: SliceHeader) -> Option<(u64, u64)> fails { DecodeError } {
+    if !dpb.interlaced || dpb.entries.is_empty() { return .None }
+    let last = dpb.entries.len() - 1
+    if dpb.entries[last].pic.field == .Frame || dpb.entries[last].pic.field_rank != .Single { return .None }
+    let .Some(handle) = dpb.entries[last].reference else { return .None }
+    let complements = h.field_pic_flag && h.field() != dpb.entries[last].pic.field
+    if dpb.entries[last].pic.frame_num != h.frame_num.to_u32() || !complements {
+        fail DecodeError.Decoder("while looking for first field")
+    }
+    .Some((dpb.entries[last].pic.id, handle))
+}
+
+/// Puts entry `handle` at `at` and drops its later appearance, which `same` recognises.
+priv fn move_to_front(mut list: Vec<u64>, mut at: u64, handle: u64, active: u64, same: u64 -> bool) fails { DecodeError } {
+    if at >= list.len() { fail DecodeError.Decoder("invalid ref_idx_lx index") }
+    let _ = try list.insert(at, handle)
+    at += 1
+    let kept = at
+    for i in at..active + 1 {
+        if i == list.len() { break }
+        if !same(list[i]) {
+            list[kept] = list[i]
+            kept += 1
+        }
+    }
+    list.truncate(active)
+}
+
+/// Modification of a reference list (8.2.4.3).
+@overflow(wrap)
+priv fn Decoder.modify_ref_pic_list(
+    d: Decoder, current: PictureData, max_pic_num: i32, active: u64, modify: bool,
+    modifications: Vec<RefPicListModification>, initial: Vec<u64>
+) -> Vec<u64> fails { DecodeError } {
+    let list = initial.clone()
+    list.truncate(active)
+    if !modify { return list }
+    let predicted = current.pic_num
+    let at: u64 = 0
+    for m in modifications {
+        if m.modification_of_pic_nums_idc == 3 { break }
+        if m.modification_of_pic_nums_idc == 2 {
+            let wanted = m.long_term_pic_num
+            let .Some(found) = d.dpb.find_long_term_with_long_term_pic_num(wanted) else {
+                fail DecodeError.Decoder("No LongTerm reference found with long_term_pic_num $wanted")
+            }
+            let none = d.max_long_term_frame_idx_plus1
+            move_to_front(mut list, mut at, found, active, { i => long_term_pic_num_f(d.dpb.entries[i].pic, none) == wanted })?
+            continue
+        }
+        let difference = m.abs_diff_pic_num_minus1.to_i32() + 1
+        if m.modification_of_pic_nums_idc == 0 {
+            predicted -= difference
+            if predicted < 0 { predicted += max_pic_num }
+        } else {
+            predicted += difference
+            if predicted >= max_pic_num { predicted -= max_pic_num }
+        }
+        let wanted = if predicted > current.pic_num { predicted - max_pic_num } else { predicted }
+        let .Some(found) = d.dpb.find_short_term_with_pic_num(wanted) else {
+            fail DecodeError.Decoder("No ShortTerm reference found with pic_num $wanted")
+        }
+        move_to_front(mut list, mut at, found, active, { i =>
+            let number = if d.dpb.entries[i].pic.reference == .LongTerm { max_pic_num } else { d.dpb.entries[i].pic.pic_num }
+            number == wanted
+        })?
+    }
+    list
+}
+
+priv fn Decoder.describe_list(d: Decoder, list: Vec<u64>) -> Vec<RefPicture> {
+    [d.dpb.describe(d.dpb.entries[i].pic, d.dpb.entries[i].reference, false) for i in list]
+}
+
+/// Decoded reference picture marking (8.2.5).
+priv fn Decoder.reference_pic_marking(mut d: Decoder, mut pic: PictureData, max_num_ref_frames: u8) fails { DecodeError } {
+    let marking = std.mem.take(mut pic.ref_pic_marking)
+    if pic.is_idr {
+        d.dpb.mark_all_as_unused_for_ref()
+        pic.reference = .ShortTerm
+        d.max_long_term_frame_idx_plus1 = 0
+        if marking.long_term_reference_flag {
+            pic.reference = .LongTerm
+            pic.long_term_frame_idx = 0
+            d.max_long_term_frame_idx_plus1 = 1
+        }
+        return
+    }
+    if !marking.adaptive_ref_pic_marking_mode_flag {
+        d.dpb.sliding_window_marking(mut pic, max_num_ref_frames)
+        return
+    }
+    for m in marking.inner {
+        match m.memory_management_control_operation {
+            1 => d.dpb.mmco_op_1(pic, m)?,
+            2 => d.dpb.mmco_op_2(pic, m)?,
+            3 => d.dpb.mmco_op_3(pic, m)?,
+            4 => {
+                d.dpb.mmco_op_4(m)
+                d.max_long_term_frame_idx_plus1 = m.max_long_term_frame_idx_plus1
+            },
+            5 => {
+                d.dpb.mmco_op_5(mut pic)
+                d.max_long_term_frame_idx_plus1 = 0
+            },
+            _ => d.dpb.mmco_op_6(mut pic, m),
+        }
+    }
+}
+
+/// Submits the picture being decoded and puts it in the buffer or shows it.
+priv fn Decoder.finish_picture(mut d: Decoder, mut out: Vec<Command>) fails { DecodeError } {
+    let .Some(finished) = std.mem.take(mut d.current) else { return }
+    let CurrentPic { picture, pic, max_num_ref_frames, .. } = move finished
+    out.push(.Submit { picture })
+    if pic.is_ref() {
+        d.reference_pic_marking(mut pic, max_num_ref_frames)?
+        d.prev_ref = PrevReferencePicInfo {
+            frame_num: pic.frame_num
+            has_mmco_5: pic.has_mmco_5
+            top_field_order_cnt: pic.top_field_order_cnt
+            pic_order_cnt_msb: pic.pic_order_cnt_msb
+            pic_order_cnt_lsb: pic.pic_order_cnt_lsb
+            field: pic.field
+        }
+    }
+    d.prev = PrevPicInfo { frame_num: pic.frame_num, frame_num_offset: pic.frame_num_offset, has_mmco_5: pic.has_mmco_5 }
+    if pic.has_mmco_5 { d.show(d.dpb.drain()) }
+    d.show(d.dpb.bump_as_needed(pic))
+    if pic.is_ref() || d.dpb.has_empty_frame_buffer() {
+        if d.dpb.interlaced && pic.field == .Frame {
+            d.dpb.store_as_fields(move pic, .Some(picture))?
+        } else {
+            d.dpb.store_picture(move pic, .Some(picture))?
+        }
+    } else if pic.field == .Frame || pic.is_second_field() {
+        d.show([picture])
+    }
+    d.show(d.dpb.bump_reorder_excess())
+    d.dpb.forget_detached()
+}
+
+/// Finishes the current picture and shows everything decoded so far.
+priv fn Decoder.drain(mut d: Decoder, mut out: Vec<Command>) fails { DecodeError } {
+    d.finish_picture(mut out)?
+    d.show(d.dpb.drain())
+}
+
+priv fn Decoder.renegotiate_if_needed(mut d: Decoder, sps: Sps, mut out: Vec<Command>) fails { DecodeError } {
+    if negotiation_info(sps) == d.negotiated { return }
+    d.drain(mut out)?
+    out.push(.NewSequence { sps: sps.clone() })
+    d.state = .AwaitingFormat(sps.clone())
+}
+
+/// Stores stand-ins for the frames missing before `frame_num` (8.2.5.2).
+priv fn Decoder.handle_frame_num_gap(mut d: Decoder, sps: Sps, frame_num: u32) fails { DecodeError } {
+    if d.dpb.entries.is_empty() { return }
+    if !sps.gaps_in_frame_num_value_allowed_flag {
+        fail DecodeError.ReferenceLost("Invalid frame_num: $frame_num. Assuming unintentional loss of pictures")
+    }
+    let max_frame_num = sps.max_frame_num()
+    let missing = (d.prev_ref.frame_num + 1) % max_frame_num
+    while missing != frame_num {
+        let pic = PictureData {
+            id: d.dpb.new_id()
+            frame_num: missing
+            nonexisting: true
+            nal_ref_idc: 1
+            pic_num: missing.to_i32()
+            reference: .ShortTerm
+        }
+        d.compute_pic_order_count(mut pic, sps)
+        d.dpb.update_pic_nums(missing, max_frame_num, .Frame)
+        d.dpb.sliding_window_marking(mut pic, sps.max_num_ref_frames)
+        d.show(d.dpb.bump_as_needed(pic))
+        if d.dpb.interlaced { d.dpb.store_as_fields(move pic, .None)? } else { d.dpb.store_picture(move pic, .None)? }
+        missing = (missing + 1) % max_frame_num
+    }
+}
+
+/// `first_field` is set for the second field of a frame.
+@overflow(wrap)
+priv fn picture_from_slice(id: u64, n: Nalu, h: SliceHeader, sps: Sps, first_field: Option<u64>) -> PictureData {
+    let number = if h.field_pic_flag { 2 * h.frame_num + 1 } else { h.frame_num }
+    let pic = PictureData {
+        id
+        pic_order_cnt_type: sps.pic_order_cnt_type
+        pic_num: number.to_i32()
+        frame_num: h.frame_num.to_u32()
+        nal_ref_idc: n.ref_idc
+        is_idr: n.is_idr()
+        reference: if n.ref_idc != 0 { .ShortTerm } else { .None }
+        field: h.field()
+        ref_pic_marking: h.dec_ref_pic_marking.clone()
+    }
+    if first_field is .Some(first) { pic.field_rank = .Second(first) }
+    if sps.pic_order_cnt_type == 0 {
+        pic.pic_order_cnt_lsb = h.pic_order_cnt_lsb.to_i32()
+        pic.delta_pic_order_cnt_bottom = h.delta_pic_order_cnt_bottom
+    } else if sps.pic_order_cnt_type == 1 {
+        pic.delta_pic_order_cnt = h.delta_pic_order_cnt
+    }
+    pic
+}
+
+/// Starts the picture that `h` is the first slice of.
+priv fn Decoder.begin_picture(mut d: Decoder, timestamp: u64, n: Nalu, h: SliceHeader, mut out: Vec<Command>) fails { DecodeError } {
+    // `h` was parsed with this set, so it exists. The copy lets `d` change below.
+    let .Some(found) = d.parser.pps(h.pic_parameter_set_id) else { fail DecodeError.Decoder("Invalid PPS in handle_picture") }
+    let sps = found.sps.clone()
+    d.renegotiate_if_needed(sps, mut out)?
+    if d.state is .AwaitingFormat(_) { fail .CheckEvents }
+    let first_field = find_first_field(d.dpb, h)?
+    d.next_picture += 1
+    let picture = d.next_picture
+    match first_field {
+        .Some((_, first)) => out.push(.NewFieldPicture { picture, timestamp, first }),
+        .None => out.push(.NewPicture { picture, timestamp }),
+    }
+    if n.is_idr() { d.prev_ref.frame_num = 0 }
+    let frame_num = h.frame_num.to_u32()
+    if frame_num != d.prev_ref.frame_num && frame_num != (d.prev_ref.frame_num + 1) % sps.max_frame_num() {
+        d.handle_frame_num_gap(sps, frame_num)?
+    }
+    let first_id: Option<u64> = match first_field { .Some((id, _)) => .Some(id), .None => .None }
+    let pic = picture_from_slice(d.dpb.new_id(), n, h, sps, first_id)
+    d.compute_pic_order_count(mut pic, sps)
+    if pic.is_idr {
+        if pic.ref_pic_marking.no_output_of_prior_pics_flag { d.dpb.clear() } else { d.show(d.dpb.drain()) }
+    }
+    d.dpb.update_pic_nums(frame_num, sps.max_frame_num(), pic.field)
+    let lists = d.dpb.build_ref_pic_lists(pic)
+    out.push(.StartPicture {
+        picture
+        current: d.dpb.describe(pic, .Some(picture), false)
+        references: d.dpb.references()
+        pic_parameter_set_id: h.pic_parameter_set_id
+        field_pic_flag: h.field_pic_flag
+        frame_num: h.frame_num
+        is_reference: pic.nal_ref_idc != 0
+    })
+    d.current = .Some(CurrentPic { picture, pic, max_num_ref_frames: sps.max_num_ref_frames, lists })
+}
+
+/// Adds a slice to the current picture, which a failure drops.
+priv fn Decoder.handle_slice(mut d: Decoder, n: Nalu, move h: SliceHeader, mut out: Vec<Command>) fails { DecodeError } {
+    let .Some(current) = std.mem.take(mut d.current) else { fail DecodeError.Decoder("slice without a picture") }
+    let .Some(pps) = d.parser.pps(h.pic_parameter_set_id) else { fail DecodeError.Decoder("Invalid PPS") }
+    current.max_num_ref_frames = pps.sps.max_num_ref_frames
+    if negotiation_info(pps.sps) != d.negotiated {
+        fail DecodeError.Decoder("invalid stream: inter-frame renegotiation requested")
+    }
+    let max_pic_num = h.max_pic_num.to_i32()
+    let list0: Vec<RefPicture> = []
+    let list1: Vec<RefPicture> = []
+    if h.slice_type is .P | .Sp | .B {
+        let initial = if h.slice_type == .B { current.lists.b0 } else { current.lists.p0 }
+        let active = h.num_ref_idx_l0_active_minus1.to_u64() + 1
+        list0 = d.describe_list(d.modify_ref_pic_list(current.pic, max_pic_num, active,
+            h.ref_pic_list_modification_flag_l0, h.ref_pic_list_modification_l0, initial)?)
+    }
+    if h.slice_type == .B {
+        let active = h.num_ref_idx_l1_active_minus1.to_u64() + 1
+        list1 = d.describe_list(d.modify_ref_pic_list(current.pic, max_pic_num, active,
+            h.ref_pic_list_modification_flag_l1, h.ref_pic_list_modification_l1, current.lists.b1)?)
+    }
+    out.push(.Slice { picture: current.picture, nalu: n, header: h, list0, list1 })
+    d.current = .Some(current)
+}
+
+/// Whether `h` belongs to another picture than the current one.
+priv fn Decoder.starts_picture(d: Decoder, h: SliceHeader) -> bool {
+    let .Some(current) = d.current else { return true }
+    h.first_mb_in_slice == 0 || (d.dpb.interlaced && current.pic.field == .Frame && h.field() != .Frame)
+}
+
+priv fn parse_failure(e: ParseError) -> DecodeError { .ParseFrame(e.message.clone()) }
+
+priv fn Decoder.process_nalu(mut d: Decoder, timestamp: u64, n: Nalu, stream: [u8], mut out: Vec<Command>) fails { DecodeError } {
+    match n.type_ {
+        .Sps => { let _ = try { d.parser.parse_sps(n, stream)? } catch { e => fail parse_failure(e) } },
+        .Pps => { let _ = try { d.parser.parse_pps(n, stream)? } catch { e => fail parse_failure(e) } },
+        .Slice | .SliceDpa | .SliceDpb | .SliceDpc | .SliceIdr => {
+            let h = try { d.parser.parse_slice_header(n, stream)? } catch { e => fail parse_failure(e) }
+            if d.starts_picture(h) {
+                d.finish_picture(mut out)?
+                d.begin_picture(timestamp, n, h, mut out)?
+            }
+            d.handle_slice(n, move h, mut out)?
+        },
+        _ => {},
+    }
+}
+
+priv fn has_idr(stream: [u8]) -> bool {
+    let from: u64 = 0
+    while (try Nalu.next(stream, from)) is .Ok(n) {
+        if n.is_idr() { return true }
+        from = n.resume()
+    }
+    false
+}
+
+/// Decodes the first NAL unit in `stream` and answers how many bytes it took. As in cros-codecs,
+/// bytes before its start code are not counted.
+pub fn Decoder.decode(mut d: Decoder, timestamp: u64, stream: [u8], mut out: Vec<Command>) -> u64 fails { DecodeError } {
+    if d.state is .FlushingForDrc {
+        if !d.ready.is_empty() { fail .CheckEvents }
+        d.state = .Reset
+    }
+    let n = try { Nalu.next(stream, 0)? } catch { e => fail parse_failure(e) }
+    if n.type_ == .Sps {
+        let id = try { d.parser.parse_sps(n, stream)? } catch { e => fail parse_failure(e) }
+        let .Some(found) = d.parser.sps(id) else { fail DecodeError.Decoder("missing SPS") }
+        let sps = found.to_owned()
+        if d.state is .Decoding && negotiation_info(sps) != d.negotiated {
+            d.flush(mut out)?
+            d.state = .FlushingForDrc
+            fail .CheckEvents
+        }
+        if d.state is .AwaitingStreamInfo {
+            d.renegotiate_if_needed(sps, mut out)?
+        } else if d.state is .Reset {
+            d.state = .Decoding
+        }
+    } else if d.state is .Reset {
+        if has_idr(stream) { d.state = .Decoding }
+    }
+    if d.state is .AwaitingFormat(_) { fail .CheckEvents }
+    if d.state is .Decoding || n.type_ == .Pps { d.process_nalu(timestamp, n, stream, mut out)? }
+    n.offset + n.size
+}
+
+/// Shows everything decoded so far. Decoding resumes at the next key frame.
+pub fn Decoder.flush(mut d: Decoder, mut out: Vec<Command>) fails { DecodeError } {
+    d.drain(mut out)?
+    d.state = .Reset
+}
+
+/// The next event. Taking `FormatChanged` accepts the format.
+pub fn Decoder.next_event(mut d: Decoder) -> Option<Event> {
+    if d.ready.pop_front() is .Some(picture) { return .Some(.FrameReady(picture)) }
+    let info = NegotiationInfo {}
+    let reorder: u64 = 0
+    match d.state {
+        .AwaitingFormat(sps) => {
+            info = negotiation_info(sps)
+            reorder = sps.max_num_order_frames()
+        },
+        _ => return .None,
+    }
+    d.negotiated = info
+    // A bound beyond the buffer is invalid and must not turn into immediate output.
+    d.dpb.set_limits(info.max_dpb_frames, std.num.min(reorder, info.max_dpb_frames))
+    d.dpb.interlaced = info.interlaced
+    d.state = .Reset
+    .Some(.FormatChanged)
+}

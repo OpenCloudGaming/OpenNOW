@@ -1,0 +1,142 @@
+namespace platform_linux.h264
+
+priv const STREAMS: str = "../opennow-streamer/vendor/cros-codecs-extended/src/codec/h264/test_data/"
+
+priv fn stream(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$STREAMS$name")?
+}
+
+test "bits are read without escapes or trailing zero bytes" {
+    let r = BitReader.new([0x01, 0x23, 0x45, 0x67, 0x89, 0xa0], true)
+    for (count, value, left, more) in [(1u32, 0u32, 47u64, true), (8, 2, 39, true), (31, 0x23456789, 8, true), (1, 1, 7, true), (1, 0, 6, false)] {
+        assert r.read_bits(count)? == value
+        assert r.num_bits_left() == left
+        assert r.has_more_rbsp_data() == more
+    }
+}
+
+test "a single byte stream ends at its stop bit" {
+    let r = BitReader.new([0x18], true)
+    assert r.num_bits_left() == 8
+    assert r.has_more_rbsp_data()
+    assert r.read_bits(4)? == 1
+    assert !r.has_more_rbsp_data()
+}
+
+test "a stop bit can take a whole byte" {
+    let r = BitReader.new([0xab, 0x80], true)
+    assert r.num_bits_left() == 16
+    assert r.has_more_rbsp_data()
+    assert r.read_bits(8)? == 0xab
+    assert r.num_bits_left() == 8
+    assert !r.has_more_rbsp_data()
+}
+
+test "Exp-Golomb numbers are read up to their limit" {
+    let regular = BitReader.new([0b0001_1010], true)
+    assert regular.read_ue()? == 12
+    assert regular.num_bits_left() == 1
+    let zero = BitReader.new([0b1000_0000], true)
+    assert zero.read_ue()? == 0
+    assert zero.num_bits_left() == 7
+    let unended = BitReader.new([0], true)
+    assert (try unended.read_ue()) is .Err(_)
+    let largest = BitReader.new([0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe], true)
+    assert largest.read_ue()? == 0xffff_fffe
+    assert largest.num_bits_left() == 1
+}
+
+test "emulation prevention is skipped only when asked" {
+    let raw = BitReader.new([0, 0, 3, 1], false)
+    for value in [0u32, 0, 3, 1] { assert raw.read_bits(8)? == value }
+    let escaped = BitReader.new([0, 0, 3, 1], true)
+    for value in [0u32, 0, 1] { assert escaped.read_bits(8)? == value }
+    assert escaped.num_epb() == 1
+}
+
+test "signed bits are two's complement" {
+    let r = BitReader.new([0b1111_0111], false)
+    assert r.read_bits_signed(4)? == -1
+    assert r.read_bits_signed(4)? == 7
+}
+
+test "every NAL unit of the Chromium stream is found" {
+    provide { std.sys.Host } {
+        let data = stream("test-25fps.h264")?
+        let count: u64 = 0
+        let from: u64 = 0
+        while (try Nalu.next(data, from)) is .Ok(n) {
+            count += 1
+            from = n.resume()
+        }
+        assert count == 759
+    }
+}
+
+/// The values below were read out of GStreamer's parser with a debugger by the cros-codecs authors.
+test "the Chromium stream parses as GStreamer parses it" {
+    provide { std.sys.Host } {
+        let data = stream("test-25fps.h264")?
+        let parser = Parser {}
+        let slices: Vec<(Nalu, SliceHeader)> = []
+        let from: u64 = 0
+        while (try Nalu.next(data, from)) is .Ok(n) {
+            from = n.resume()
+            match n.type_ {
+                .Sps => { assert parser.parse_sps(n, data)? == 0 },
+                .Pps => { assert parser.parse_pps(n, data)? == 0 },
+                .Slice | .SliceIdr => slices.push((n, parser.parse_slice_header(n, data)?)),
+                _ => {},
+            }
+        }
+        let .Some(sps) = parser.sps(0) else { fail ParseError { message: "no SPS" } }
+        assert sps.to_owned() == Sps {
+            profile_idc: 77
+            constraint_set1_flag: true
+            level_idc: 13
+            chroma_format_idc: 1
+            scaling_lists_4x4: [[16; 16]; 6]
+            scaling_lists_8x8: [[16; 64]; 6]
+            log2_max_frame_num_minus4: 1
+            log2_max_pic_order_cnt_lsb_minus4: 3
+            max_num_ref_frames: 2
+            pic_width_in_mbs_minus1: 19
+            pic_height_in_map_units_minus1: 14
+            frame_mbs_only_flag: true
+            vui_parameters: sps.vui_parameters.clone()
+        }
+        assert sps.chroma_array_type() == 1 && sps.max_frame_num() == 32
+        assert sps.coded_resolution() == Resolution { width: 320, height: 240 }
+        let .Some(pps) = parser.pps(0) else { fail ParseError { message: "no PPS" } }
+        assert pps.to_owned() == Pps {
+            bottom_field_pic_order_in_frame_present_flag: true
+            pic_init_qp_minus26: 2
+            scaling_lists_4x4: [[16; 16]; 6]
+            scaling_lists_8x8: [[16; 64]; 6]
+            sps: sps.to_owned()
+        }
+        let intra = SliceHeader { slice_type: .I, slice_qp_delta: 12, max_pic_num: 32, header_bit_size: 38 }
+        let predicted = SliceHeader { frame_num: 1, pic_order_cnt_lsb: 4, max_pic_num: 32, header_bit_size: 28 }
+        let bidirectional = SliceHeader {
+            slice_type: .B
+            frame_num: 2
+            pic_order_cnt_lsb: 2
+            direct_spatial_mv_pred_flag: true
+            slice_qp_delta: 16
+            max_pic_num: 32
+            header_bit_size: 41
+        }
+        assert slices[0].1 == intra
+        assert slices[2].1 == predicted
+        assert slices[4].1 == bidirectional
+        for i in [0u64, 2, 4] { assert slices[i].0.bytes(data) == stream("test-25fps-h264-slice-data-$i.bin")?.view_of() }
+    }
+}
+
+test "a crop wider than the picture is refused" {
+    let data: Vec<u8> = [0, 0, 1, 7, 0, 0, 0x0a, 0xfb, 0xb0, 0x32, 0xc0, 0xca, 0x80]
+    let n = Nalu.next(data, 0)?
+    assert n.type_ == .Sps
+    let parser = Parser {}
+    assert (try parser.parse_sps(n, data)) is .Err(_)
+}
