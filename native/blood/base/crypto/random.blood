@@ -1,0 +1,31 @@
+namespace base.crypto
+
+/// Fills `out` from OpenSSL's generator. Traps if the system has no entropy, as Rust's `rand` does.
+pub fn random(mut out: [u8]) needs { Native } {
+    if out.len() == 0 { return }
+    let len = c_len(out.len())
+    assert Native.rand_bytes(mut out, len) == 1
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(n, 0)
+    random(mut out)
+    out
+}
+
+pub fn random_u64() -> u64 needs { Native } {
+    let b: [u8; 8] = [0u8; 8]
+    random(mut b)
+    let n: u64 = 0
+    for x in b { n = (n << 8) | x.to_u64() }
+    n
+}
+
+pub fn random_u32() -> u32 needs { Native } { (random_u64() >> 32).to_u32() }
+
+/// Compares in time that depends only on the lengths, as `subtle::ConstantTimeEq` does.
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool needs { Native } {
+    if a.len() != b.len() { return false }
+    if a.len() == 0 { return true }
+    Native.memcmp(a, b, std.ffi.CSize.from_u64(a.len())) == 0
+}

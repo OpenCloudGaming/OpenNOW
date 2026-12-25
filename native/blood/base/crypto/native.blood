@@ -1,0 +1,111 @@
+/// Cryptography from OpenSSL 3's libcrypto. Functions here need [[Native]]; a program provides it once
+/// at its root (`provide { base.crypto.Native }`), and it works from any thread.
+namespace base.crypto
+
+/// An argument this package always passes as NULL.
+@repr(transparent) @derive(Copy) pub struct Unused { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Md { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct MdCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct HmacCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CipherKind { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CipherCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Pkey { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct PkeyCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct EcGroup { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct EcPoint { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct BigNum { priv raw: u64 }
+
+const NID_P256: i32 = 415
+const PKEY_HKDF: i32 = 1036
+const PKEY_ED25519: i32 = 1087
+const CTRL_AEAD_SET_IVLEN: i32 = 0x9
+const CTRL_AEAD_GET_TAG: i32 = 0x10
+const CTRL_AEAD_SET_TAG: i32 = 0x11
+const POINT_UNCOMPRESSED: i32 = 4
+
+/// libcrypto entry points. Every one is thread-safe as long as one context stays on one thread at a
+/// time, which the owning types here guarantee.
+pub shareable extern service Native {
+    fn err_clear() = "ERR_clear_error";
+    fn rand_bytes(@ptr mut out: [u8], len: i32) -> i32 = "RAND_bytes";
+    fn memcmp(@ptr a: [u8], @ptr b: [u8], len: std.ffi.CSize) -> i32 = "CRYPTO_memcmp";
+
+    fn md5() -> Md = "EVP_md5";
+    fn sha1() -> Md = "EVP_sha1";
+    fn sha256() -> Md = "EVP_sha256";
+    fn sha384() -> Md = "EVP_sha384";
+    fn sha512() -> Md = "EVP_sha512";
+    fn md_ctx_new() -> MdCtx = "EVP_MD_CTX_new";
+    fn md_ctx_free(ctx: MdCtx) = "EVP_MD_CTX_free";
+    fn digest_init(ctx: MdCtx, md: Md, engine: Option<Unused>) -> i32 = "EVP_DigestInit_ex";
+    fn digest_update(ctx: MdCtx, data: [u8]) -> i32 = "EVP_DigestUpdate";
+    fn digest_final(ctx: MdCtx, @ptr mut out: [u8], len: Option<Unused>) -> i32 = "EVP_DigestFinal_ex";
+
+    fn hmac_new() -> HmacCtx = "HMAC_CTX_new";
+    fn hmac_free(ctx: HmacCtx) = "HMAC_CTX_free";
+    fn hmac_init(ctx: HmacCtx, @ptr key: Option<[u8]>, len: i32, md: Option<Md>, engine: Option<Unused>) -> i32 = "HMAC_Init_ex";
+    fn hmac_update(ctx: HmacCtx, data: [u8]) -> i32 = "HMAC_Update";
+    fn hmac_final(ctx: HmacCtx, @ptr mut out: [u8], mut len: u32) -> i32 = "HMAC_Final";
+
+    fn aes_128_gcm() -> CipherKind = "EVP_aes_128_gcm";
+    fn aes_256_gcm() -> CipherKind = "EVP_aes_256_gcm";
+    fn aes_128_ctr() -> CipherKind = "EVP_aes_128_ctr";
+    fn aes_256_ctr() -> CipherKind = "EVP_aes_256_ctr";
+    fn aes_128_ecb() -> CipherKind = "EVP_aes_128_ecb";
+    fn aes_256_ecb() -> CipherKind = "EVP_aes_256_ecb";
+    fn cipher_new() -> CipherCtx = "EVP_CIPHER_CTX_new";
+    fn cipher_free(ctx: CipherCtx) = "EVP_CIPHER_CTX_free";
+    fn cipher_init(ctx: CipherCtx, kind: Option<CipherKind>, engine: Option<Unused>, @ptr key: Option<[u8]>, @ptr iv: Option<[u8]>, encrypt: i32) -> i32 = "EVP_CipherInit_ex";
+    fn cipher_ctrl(ctx: CipherCtx, op: i32, arg: i32, none: Option<Unused>) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    fn cipher_ctrl_out(ctx: CipherCtx, op: i32, arg: i32, @ptr mut out: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    fn cipher_ctrl_in(ctx: CipherCtx, op: i32, arg: i32, @ptr data: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    fn cipher_padding(ctx: CipherCtx, on: i32) -> i32 = "EVP_CIPHER_CTX_set_padding";
+    fn cipher_aad(ctx: CipherCtx, out: Option<Unused>, mut out_len: i32, @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate";
+    fn cipher_update(ctx: CipherCtx, @ptr mut out: [u8], mut out_len: i32, @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate";
+    fn cipher_final(ctx: CipherCtx, @ptr mut out: [u8], mut out_len: i32) -> i32 = "EVP_CipherFinal_ex";
+
+    fn pkey_ctx_new(id: i32, engine: Option<Unused>) -> PkeyCtx = "EVP_PKEY_CTX_new_id";
+    fn pkey_ctx_free(ctx: PkeyCtx) = "EVP_PKEY_CTX_free";
+    fn derive_init(ctx: PkeyCtx) -> i32 = "EVP_PKEY_derive_init";
+    fn hkdf_md(ctx: PkeyCtx, md: Md) -> i32 = "EVP_PKEY_CTX_set_hkdf_md";
+    fn hkdf_mode(ctx: PkeyCtx, mode: i32) -> i32 = "EVP_PKEY_CTX_set_hkdf_mode";
+    fn hkdf_salt(ctx: PkeyCtx, @ptr salt: [u8], len: i32) -> i32 = "EVP_PKEY_CTX_set1_hkdf_salt";
+    fn hkdf_key(ctx: PkeyCtx, @ptr key: [u8], len: i32) -> i32 = "EVP_PKEY_CTX_set1_hkdf_key";
+    fn hkdf_info(ctx: PkeyCtx, @ptr info: [u8], len: i32) -> i32 = "EVP_PKEY_CTX_add1_hkdf_info";
+    fn derive(ctx: PkeyCtx, @ptr mut out: [u8], mut len: std.ffi.CSize) -> i32 = "EVP_PKEY_derive";
+    fn scrypt(pass: [u8], salt: [u8], n: u64, r: u64, p: u64, max_mem: u64, @ptr mut out: [u8], out_len: std.ffi.CSize) -> i32 = "EVP_PBE_scrypt";
+
+    fn raw_public(id: i32, engine: Option<Unused>, key: [u8]) -> Option<Pkey> = "EVP_PKEY_new_raw_public_key";
+    fn raw_private(id: i32, engine: Option<Unused>, key: [u8]) -> Option<Pkey> = "EVP_PKEY_new_raw_private_key";
+    fn get_raw_public(key: Pkey, @ptr mut out: [u8], mut len: std.ffi.CSize) -> i32 = "EVP_PKEY_get_raw_public_key";
+    fn pkey_free(key: Pkey) = "EVP_PKEY_free";
+    fn verify_init(ctx: MdCtx, none: Option<Unused>, md: Option<Unused>, engine: Option<Unused>, key: Pkey) -> i32 = "EVP_DigestVerifyInit";
+    fn verify(ctx: MdCtx, sig: [u8], data: [u8]) -> i32 = "EVP_DigestVerify";
+    fn sign_init(ctx: MdCtx, none: Option<Unused>, md: Option<Unused>, engine: Option<Unused>, key: Pkey) -> i32 = "EVP_DigestSignInit";
+    fn sign(ctx: MdCtx, @ptr mut sig: [u8], mut len: std.ffi.CSize, data: [u8]) -> i32 = "EVP_DigestSign";
+
+    fn group_new(nid: i32) -> EcGroup = "EC_GROUP_new_by_curve_name";
+    fn group_free(group: EcGroup) = "EC_GROUP_free";
+    fn point_new(group: EcGroup) -> EcPoint = "EC_POINT_new";
+    fn point_free(point: EcPoint) = "EC_POINT_clear_free";
+    fn point_mul(group: EcGroup, out: EcPoint, base: Option<BigNum>, q: Option<EcPoint>, m: Option<BigNum>, ctx: Option<Unused>) -> i32 = "EC_POINT_mul";
+    fn point_decode(group: EcGroup, out: EcPoint, data: [u8], ctx: Option<Unused>) -> i32 = "EC_POINT_oct2point";
+    fn point_encode(group: EcGroup, point: EcPoint, form: i32, mut out: [u8], ctx: Option<Unused>) -> std.ffi.CSize = "EC_POINT_point2oct";
+    fn point_affine(group: EcGroup, point: EcPoint, x: BigNum, y: Option<Unused>, ctx: Option<Unused>) -> i32 = "EC_POINT_get_affine_coordinates";
+    fn group_order(group: EcGroup) -> BigNum = "EC_GROUP_get0_order";
+    fn bn_new() -> BigNum = "BN_new";
+    fn bn_free(n: BigNum) = "BN_clear_free";
+    fn bn_decode(@ptr data: [u8], len: i32, out: BigNum) -> BigNum = "BN_bin2bn";
+    fn bn_encode(n: BigNum, @ptr mut out: [u8], len: i32) -> i32 = "BN_bn2binpad";
+    fn bn_constant_time(n: BigNum, flag: i32) = "BN_set_flags";
+    fn bn_is_zero(n: BigNum) -> i32 = "BN_is_zero";
+    fn bn_cmp(a: BigNum, b: BigNum) -> i32 = "BN_cmp";
+}
+
+priv fn c_len(n: u64) -> i32 {
+    assert n <= 0x7fff_ffff
+    n.to_i32()
+}
+
+/// Drops this thread's OpenSSL error queue after a failure we expected and already reported.
+priv fn clear_errors() needs { Native } { Native.err_clear() }

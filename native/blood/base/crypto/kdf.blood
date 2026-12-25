@@ -1,0 +1,45 @@
+namespace base.crypto
+
+/// RFC 5869 extract then expand, `len` bytes. Fails when `len` is over 255 digests.
+pub fn hkdf(hash: Hash, salt: [u8], key: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
+    hkdf_run(0, hash, salt, key, info, len)?
+}
+
+/// Only RFC 5869's extract: the pseudorandom key, one digest long.
+pub fn hkdf_extract(hash: Hash, salt: [u8], key: [u8]) -> Vec<u8> needs { Native } { hmac(hash, salt, key) }
+
+/// Only RFC 5869's expand, from a pseudorandom key.
+pub fn hkdf_expand(hash: Hash, prk: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
+    hkdf_run(2, hash, b"", prk, info, len)?
+}
+
+@derive(Copy, Eq, Show) pub struct InvalidLength {}
+
+priv fn hkdf_run(mode: i32, hash: Hash, salt: [u8], key: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
+    if len > 255 * hash.size() { fail InvalidLength {} }
+    if len == 0 { return [] }
+    let ctx = Native.pkey_ctx_new(PKEY_HKDF, .None)
+    defer Native.pkey_ctx_free(ctx)
+    assert Native.derive_init(ctx) == 1
+    assert Native.hkdf_mode(ctx, mode) == 1
+    assert Native.hkdf_md(ctx, md_of(hash)) == 1
+    if salt.len() > 0 { assert Native.hkdf_salt(ctx, salt, c_len(salt.len())) == 1 }
+    assert Native.hkdf_key(ctx, key, c_len(key.len())) == 1
+    if info.len() > 0 { assert Native.hkdf_info(ctx, info, c_len(info.len())) == 1 }
+    let out = Vec.filled<u8>(len, 0)
+    let out_len = std.ffi.CSize.from_u64(len)
+    assert Native.derive(ctx, mut out, mut out_len) == 1
+    out
+}
+
+/// scrypt with cost `2^log_n`, as `scrypt::Params::new(log_n, r, p, len)`.
+pub fn scrypt(password: [u8], salt: [u8], log_n: u8, r: u32, p: u32, len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
+    if log_n == 0 || log_n > 31 || r == 0 || p == 0 || len == 0 { fail InvalidLength {} }
+    let n: u64 = 1u64 << log_n.to_u64()
+    let memory: u64 = 128 * r.to_u64() * (n + p.to_u64() + 2) + 1024 * 1024
+    let out = Vec.filled<u8>(len, 0)
+    if Native.scrypt(password, salt, n, r.to_u64(), p.to_u64(), memory, mut out, std.ffi.CSize.from_u64(len)) != 1 {
+        fail InvalidLength {}
+    }
+    out
+}

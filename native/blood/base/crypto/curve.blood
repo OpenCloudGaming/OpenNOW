@@ -1,0 +1,130 @@
+namespace base.crypto
+
+/// Not a valid key, point or signature encoding.
+@derive(Copy, Eq, Show) pub struct InvalidPoint {}
+
+/// Whether `scalar` is a P-256 secret key: 32 big-endian bytes from 1 to the order minus 1.
+pub fn p256_secret_is_valid(scalar: [u8]) -> bool needs { Native } {
+    if scalar.len() != 32 { return false }
+    let group = Native.group_new(NID_P256)
+    defer Native.group_free(group)
+    let n = secret_number(scalar)
+    defer Native.bn_free(n)
+    Native.bn_is_zero(n) == 0 && Native.bn_cmp(n, Native.group_order(group)) < 0
+}
+
+pub fn p256_generate() -> [u8; 32] needs { Native } {
+    let out: [u8; 32] = [0u8; 32]
+    loop {
+        random(mut out)
+        if p256_secret_is_valid(out) { break }
+    }
+    out
+}
+
+/// The uncompressed public key (`04`, x, y) of a secret key.
+pub fn p256_public(scalar: [u8]) -> [u8; 65] needs { Native } fails { InvalidPoint } {
+    if !p256_secret_is_valid(scalar) { fail InvalidPoint {} }
+    let group = Native.group_new(NID_P256)
+    defer Native.group_free(group)
+    let n = secret_number(scalar)
+    defer Native.bn_free(n)
+    let point = Native.point_new(group)
+    defer Native.point_free(point)
+    assert Native.point_mul(group, point, .Some(n), .None, .None, .None) == 1
+    let out: [u8; 65] = [0u8; 65]
+    assert Native.point_encode(group, point, POINT_UNCOMPRESSED, mut out, .None).to_u64() == 65
+    out
+}
+
+/// The ECDH shared secret (the x coordinate) with a peer's SEC1 public key. Fails when the peer's key
+/// is not a point on the curve.
+pub fn p256_ecdh(scalar: [u8], peer: [u8]) -> [u8; 32] needs { Native } fails { InvalidPoint } {
+    if !p256_secret_is_valid(scalar) || peer.len() < 33 { fail InvalidPoint {} }
+    let group = Native.group_new(NID_P256)
+    defer Native.group_free(group)
+    let theirs = Native.point_new(group)
+    defer Native.point_free(theirs)
+    if Native.point_decode(group, theirs, peer, .None) != 1 {
+        clear_errors()
+        fail InvalidPoint {}
+    }
+    let n = secret_number(scalar)
+    defer Native.bn_free(n)
+    let shared = Native.point_new(group)
+    defer Native.point_free(shared)
+    let x = Native.bn_new()
+    defer Native.bn_free(x)
+    assert Native.point_mul(group, shared, .None, .Some(theirs), .Some(n), .None) == 1
+    assert Native.point_affine(group, shared, x, .None, .None) == 1
+    let out: [u8; 32] = [0u8; 32]
+    assert Native.bn_encode(x, mut out, 32) == 32
+    out
+}
+
+priv fn secret_number(scalar: [u8]) -> BigNum needs { Native } {
+    let n = Native.bn_new()
+    Native.bn_constant_time(n, 4)
+    let _ = Native.bn_decode(scalar, 32, n)
+    n
+}
+
+/// The public key of a 32-byte Ed25519 seed.
+pub fn ed25519_public(seed: [u8]) -> [u8; 32] needs { Native } fails { InvalidPoint } {
+    if seed.len() != 32 { fail InvalidPoint {} }
+    let .Some(key) = Native.raw_private(PKEY_ED25519, .None, seed) else { fail InvalidPoint {} }
+    defer Native.pkey_free(key)
+    let out: [u8; 32] = [0u8; 32]
+    let len = std.ffi.CSize.from_u64(32)
+    assert Native.get_raw_public(key, mut out, mut len) == 1
+    out
+}
+
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> [u8; 64] needs { Native } fails { InvalidPoint } {
+    if seed.len() != 32 { fail InvalidPoint {} }
+    let .Some(key) = Native.raw_private(PKEY_ED25519, .None, seed) else { fail InvalidPoint {} }
+    defer Native.pkey_free(key)
+    let ctx = Native.md_ctx_new()
+    defer Native.md_ctx_free(ctx)
+    let none: Option<Unused> = .None
+    assert Native.sign_init(ctx, none, none, none, key) == 1
+    let out: [u8; 64] = [0u8; 64]
+    let len = std.ffi.CSize.from_u64(64)
+    assert Native.sign(ctx, mut out, mut len, message) == 1
+    out
+}
+
+/// `ed25519_dalek::VerifyingKey::verify_strict`: also refuses a public key or signature point of small
+/// order, which would let one signature match many messages.
+pub fn ed25519_verify_strict(public: [u8], message: [u8], signature: [u8]) -> bool needs { Native } {
+    if public.len() != 32 || signature.len() != 64 { return false }
+    if is_small_order(public) || is_small_order(signature[..32]) { return false }
+    let .Some(key) = Native.raw_public(PKEY_ED25519, .None, public) else { return false }
+    defer Native.pkey_free(key)
+    let ctx = Native.md_ctx_new()
+    defer Native.md_ctx_free(ctx)
+    let none: Option<Unused> = .None
+    assert Native.verify_init(ctx, none, none, none, key) == 1
+    let ok = Native.verify(ctx, signature, message) == 1
+    if !ok { clear_errors() }
+    ok
+}
+
+/// Every encoding of an Ed25519 point whose order divides 8, sign bit ignored.
+const SMALL_ORDER: [str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+]
+
+priv fn is_small_order(point: [u8]) -> bool {
+    let masked = point.to_vec()
+    masked[31] = masked[31] & 0x7f
+    let hex = std.enc.hex_str(masked)
+    for bad in SMALL_ORDER { if hex == bad { return true } }
+    false
+}

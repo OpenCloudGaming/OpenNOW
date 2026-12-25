@@ -1,0 +1,135 @@
+namespace base.crypto
+
+pub const GCM_TAG: u64 = 16
+pub const GCM_NONCE: u64 = 12
+
+/// The key has the wrong length for the cipher.
+@derive(Copy, Eq, Show) pub struct InvalidKey {}
+
+/// The ciphertext, its tag or its associated data was changed, or the key is wrong.
+@derive(Copy, Eq, Show) pub struct Unauthentic {}
+
+/// AES-128-GCM or AES-256-GCM (chosen by the key's length) with one key, for many messages. One
+/// value both seals and opens. Nonces are 12 bytes and must never repeat for a key when sealing.
+pub linear struct AesGcm {
+    priv seal: CipherCtx
+    priv open: CipherCtx
+}
+
+pub fn AesGcm.new(key: [u8]) -> AesGcm needs { Native } fails { InvalidKey } {
+    let kind = match key.len() {
+        16 => Native.aes_128_gcm()
+        32 => Native.aes_256_gcm()
+        _ => fail InvalidKey {}
+    }
+    AesGcm { seal: gcm_ctx(kind, key, 1), open: gcm_ctx(kind, key, 0) }
+}
+
+priv fn gcm_ctx(kind: CipherKind, key: [u8], encrypt: i32) -> CipherCtx needs { Native } {
+    let ctx = Native.cipher_new()
+    assert Native.cipher_init(ctx, .Some(kind), .None, .Some(key), .None, encrypt) == 1
+    ctx
+}
+
+/// Encrypts `plain` into `out` (the same length) and writes the 16-byte tag.
+pub fn AesGcm.seal_into(mut c: AesGcm, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8], mut tag: [u8]) needs { Native } {
+    assert nonce.len() == GCM_NONCE && out.len() == plain.len() && tag.len() == GCM_TAG
+    let n: i32 = 0
+    assert Native.cipher_init(c.seal, .None, .None, .None, .Some(nonce), 1) == 1
+    if aad.len() > 0 { assert Native.cipher_aad(c.seal, .None, mut n, aad, c_len(aad.len())) == 1 }
+    if plain.len() > 0 { assert Native.cipher_update(c.seal, mut out, mut n, plain, c_len(plain.len())) == 1 }
+    let rest: [u8; 16] = [0u8; 16]
+    assert Native.cipher_final(c.seal, mut rest, mut n) == 1
+    assert Native.cipher_ctrl_out(c.seal, CTRL_AEAD_GET_TAG, 16, mut tag) == 1
+}
+
+/// Ciphertext followed by its tag, as `aes_gcm::Aead::encrypt` returns it.
+pub fn AesGcm.seal(mut c: AesGcm, nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(plain.len() + GCM_TAG, 0)
+    let tag: [u8; 16] = [0u8; 16]
+    c.seal_into(nonce, aad, plain, mut out.items.slice_mut(0, plain.len()), mut tag)
+    for i in 0..GCM_TAG { out[plain.len() + i] = tag[i] }
+    out
+}
+
+/// Decrypts `sealed` into `out` (the same length). On failure `out` is zeroed.
+pub fn AesGcm.open_into(mut c: AesGcm, nonce: [u8], aad: [u8], sealed: [u8], tag: [u8], mut out: [u8]) needs { Native } fails { Unauthentic } {
+    assert nonce.len() == GCM_NONCE && out.len() == sealed.len()
+    if tag.len() != GCM_TAG { fail Unauthentic {} }
+    let n: i32 = 0
+    assert Native.cipher_init(c.open, .None, .None, .None, .Some(nonce), 0) == 1
+    if aad.len() > 0 { assert Native.cipher_aad(c.open, .None, mut n, aad, c_len(aad.len())) == 1 }
+    if sealed.len() > 0 { assert Native.cipher_update(c.open, mut out, mut n, sealed, c_len(sealed.len())) == 1 }
+    assert Native.cipher_ctrl_in(c.open, CTRL_AEAD_SET_TAG, 16, tag) == 1
+    let rest: [u8; 16] = [0u8; 16]
+    if Native.cipher_final(c.open, mut rest, mut n) != 1 {
+        for x in mut out { x = 0 }
+        fail Unauthentic {}
+    }
+}
+
+/// Opens what [[AesGcm.seal]] returned.
+pub fn AesGcm.open(mut c: AesGcm, nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> needs { Native } fails { Unauthentic } {
+    if sealed.len() < GCM_TAG { fail Unauthentic {} }
+    let at = sealed.len() - GCM_TAG
+    let out = Vec.filled<u8>(at, 0)
+    c.open_into(nonce, aad, sealed[..at], sealed[at..], mut out)?
+    out
+}
+
+pub fn AesGcm.release(move c: AesGcm) needs { Native } {
+    let AesGcm { seal, open } = move c
+    Native.cipher_free(seal)
+    Native.cipher_free(open)
+}
+
+/// AES in counter mode with one key. Each call to [[AesCtr.apply]] starts from its own 16-byte counter
+/// block, and encrypting and decrypting are the same operation.
+pub linear struct AesCtr { priv ctx: CipherCtx }
+
+pub fn AesCtr.new(key: [u8]) -> AesCtr needs { Native } fails { InvalidKey } {
+    let kind = match key.len() {
+        16 => Native.aes_128_ctr()
+        32 => Native.aes_256_ctr()
+        _ => fail InvalidKey {}
+    }
+    AesCtr { ctx: gcm_ctx(kind, key, 1) }
+}
+
+pub fn AesCtr.apply(mut c: AesCtr, counter: [u8], data: [u8], mut out: [u8]) needs { Native } {
+    assert counter.len() == 16 && out.len() == data.len()
+    let n: i32 = 0
+    assert Native.cipher_init(c.ctx, .None, .None, .None, .Some(counter), 1) == 1
+    if data.len() > 0 { assert Native.cipher_update(c.ctx, mut out, mut n, data, c_len(data.len())) == 1 }
+}
+
+pub fn AesCtr.release(move c: AesCtr) needs { Native } {
+    let AesCtr { ctx } = move c
+    Native.cipher_free(ctx)
+}
+
+/// The raw AES block function, for key derivations that are defined on it.
+pub linear struct AesBlock { priv ctx: CipherCtx }
+
+pub fn AesBlock.new(key: [u8]) -> AesBlock needs { Native } fails { InvalidKey } {
+    let kind = match key.len() {
+        16 => Native.aes_128_ecb()
+        32 => Native.aes_256_ecb()
+        _ => fail InvalidKey {}
+    }
+    let ctx = gcm_ctx(kind, key, 1)
+    assert Native.cipher_padding(ctx, 0) == 1
+    AesBlock { ctx }
+}
+
+pub fn AesBlock.encrypt(mut c: AesBlock, block: [u8; 16]) -> [u8; 16] needs { Native } {
+    let out: [u8; 16] = [0u8; 16]
+    let n: i32 = 0
+    assert Native.cipher_update(c.ctx, mut out, mut n, block, 16) == 1 && n == 16
+    out
+}
+
+pub fn AesBlock.release(move c: AesBlock) needs { Native } {
+    let AesBlock { ctx } = move c
+    Native.cipher_free(ctx)
+}
