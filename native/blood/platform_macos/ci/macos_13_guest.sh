@@ -27,7 +27,13 @@ mkdir -p "$HOME"
     done
     ./packages/base "$url" > got/base 2>&1
     echo "base: exit $?"
-    { while read -r line; do echo "$line"; sleep 1; done < in/core; sleep 2; } | ./packages/opennow-core > got/core 2>&1
+    # The core works on requests side by side, so each one waits here for the answer to the one before.
+    number=0
+    while read -r line; do
+        echo "$line"
+        number=$((number + 1)) tries=0
+        until grep -q "\"id\":\"$number\"" got/core || [ $((tries += 1)) -gt 60 ]; do sleep 1; done
+    done < in/core | ./packages/opennow-core > got/core 2>&1
     echo "opennow-core: exit $?"
     limited in/streamer got/streamer ./packages/opennow-streamer
     limited /dev/null got/streamer-host ./packages/streamer-host run

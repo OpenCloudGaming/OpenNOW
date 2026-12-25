@@ -126,11 +126,12 @@ def drive(machine, work):
             if screen.pixels != before:
                 before = screen.pixels
                 screen.save(f"{time.time() - begin:04.0f}")
-            if screen.is_gray(32, (700, 5), (1240, 20)):  # The menu bar of recovery.
-                tell("sendkey shift-meta_l-t")
-                time.sleep(25)
+            if screen.is_gray(30, (300, 300), (500, 200), (100, 400)):  # Terminal's window.
                 tell(*(f"sendkey {KEYS.get(letter, letter if letter.islower() else f'shift-{letter.lower()}')}" for letter in "bash /Volumes/TEST/run.sh"), "sendkey ret")
                 machine.wait(120)
+            elif screen.is_gray(32, (700, 5), (1240, 20)):  # The menu bar of recovery.
+                tell("sendkey shift-meta_l-t")
+                time.sleep(20)
         except subprocess.TimeoutExpired:
             pass
         except OSError:  # The machine is gone, or not up yet.
