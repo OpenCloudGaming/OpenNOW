@@ -1,0 +1,325 @@
+/// What a player does in the streamer's own window, and who owns the mouse there. It decides, and SDL acts:
+/// the window carries out the `pointer` steps after each call.
+namespace platform
+
+priv const KEEPALIVE_NS: u64 = 100_000_000
+priv const PADS: u64 = 4
+priv const STICK_MAX: f32 = 32767.0
+priv const DEADZONE: f32 = 0.15
+priv const GUIDE_BUTTON: u8 = 5
+
+/// Which thread reports mouse buttons, the wheel and relative motion.
+@derive(Copy, Eq, Show)
+enum MouseOwner {
+    Sdl
+    /// Linux: the XInput2 thread, but only while the mouse is locked and SDL holds no press.
+    XInputWhileLocked
+    /// Windows: the raw input thread. SDL still reports where an unlocked cursor is.
+    RawInput
+}
+
+@derive(Copy, Eq, Show)
+enum PointerStep {
+    /// Keep the mouse inside, report relative motion, hide the cursor.
+    Lock
+    Unlock
+    Show
+    Hide
+}
+
+priv struct WindowPad {
+    instance: i32
+    buttons: u16 = 0
+    left_trigger: u8 = 0
+    right_trigger: u8 = 0
+    /// Left x and y, right x and y, as the controller reports them.
+    raw: [i16; 4] = [0; 4]
+}
+
+priv struct PressedKey { scancode: u32, virtual_key: u16 }
+
+struct WindowInput {
+    captured: Vec<CapturedInput> = []
+    pointer: Vec<PointerStep> = []
+    keys: Vec<PressedKey> = []
+    /// Shortcuts whose release must not reach the game either.
+    shortcut_keys: Vec<u32> = []
+    pressed_buttons: Vec<u8> = []
+    configured: bool
+    enabled: bool
+    focused: bool = false
+    relative_mouse: bool = false
+    mouse_owner: MouseOwner
+    /// Unknown until the server sends a cursor, because only that says that the game wants a locked mouse.
+    cursor: RemoteCursorState = .Unknown
+    pads: Vec<Option<WindowPad>>
+    last_keepalive: std.time.Instant
+    shortcuts: StreamShortcutBindings
+}
+
+fn WindowInput.new(enabled: bool, mouse_owner: MouseOwner, shortcuts: StreamShortcutBindings, now: std.time.Instant) -> WindowInput {
+    WindowInput { configured: enabled, enabled, mouse_owner, shortcuts, last_keepalive: now, pads: Vec.filled(PADS, Option<WindowPad>.None) }
+}
+
+/// SDL forwards the click that locks the mouse, and stays the owner until that button is up, so that each event
+/// has one owner.
+fn WindowInput.raw_thread_captures(w: WindowInput) -> bool { w.relative_mouse && w.pressed_buttons.is_empty() }
+
+fn WindowInput.buttons_are_external(w: WindowInput) -> bool {
+    match w.mouse_owner { .Sdl => false, .XInputWhileLocked => w.raw_thread_captures(), .RawInput => true }
+}
+
+fn WindowInput.motion_is_external(w: WindowInput) -> bool {
+    match w.mouse_owner { .Sdl => false, .XInputWhileLocked => w.raw_thread_captures(), .RawInput => w.relative_mouse }
+}
+
+priv fn WindowInput.slot_of(w: WindowInput, instance: i32) -> Option<u64> {
+    for slot in 0..PADS { if w.pads[slot] is .Some(pad) && pad.instance == instance { return .Some(slot) } }
+    .None
+}
+
+/// Takes a controller in. False when it is known already or all four places are taken.
+fn WindowInput.connect(mut w: WindowInput, instance: i32) -> bool {
+    if w.slot_of(instance).is_some() { return false }
+    for slot in 0..PADS {
+        if w.pads[slot].is_none() {
+            w.pads[slot] = .Some(WindowPad { instance })
+            w.push_pad(slot)
+            return true
+        }
+    }
+    false
+}
+
+fn WindowInput.disconnect(mut w: WindowInput, instance: i32) {
+    if w.slot_of(instance) is .Some(slot) {
+        w.pads[slot] = .None
+        w.push_pad(slot)
+    }
+}
+
+priv fn WindowInput.push_pad(mut w: WindowInput, slot: u64) {
+    let bitmap: u16 = 0
+    for at in 0..PADS { if w.pads[at].is_some() { bitmap |= (0x0101u32 << at.to_u32()).to_u16() } }
+    let id = slot.to_u8()
+    let .Some(pad) = w.pads[slot] else {
+        w.captured.push(CapturedInput.neutral(id, bitmap))
+        return
+    }
+    let (left_x, left_y) = radial_deadzone(pad.raw[0], pad.raw[1])
+    let (right_x, right_y) = radial_deadzone(pad.raw[2], pad.raw[3])
+    w.captured.push(.Gamepad {
+        controller_id: id, bitmap, buttons: pad.buttons, left_trigger: pad.left_trigger, right_trigger: pad.right_trigger
+        left_stick_x: left_x, left_stick_y: negated(left_y), right_stick_x: right_x, right_stick_y: negated(right_y)
+    })
+}
+
+priv fn negated(value: i16) -> i16 { if value == -32768 { 32767 } else { -value } }
+
+/// The dead zone of NVIDIA's client: round, and stretched so that a stick still reaches its end.
+fn radial_deadzone(x: i16, y: i16) -> (i16, i16) {
+    let across = x.to_f32() / STICK_MAX
+    let up = y.to_f32() / STICK_MAX
+    let magnitude = across.hypot(up)
+    if magnitude < DEADZONE { return (0, 0) }
+    let factor = std.num.clamp((magnitude - DEADZONE) / (1.0 - DEADZONE), 0.0, 1.0) / magnitude
+    (stick(across * factor), stick(up * factor))
+}
+
+priv fn stick(value: f32) -> i16 { std.num.clamp((value * STICK_MAX).round(), -32768.0, 32767.0).to_i16() }
+
+priv fn trigger(value: i16) -> u8 { (std.num.clamp(value.to_f32() / STICK_MAX, 0.0, 1.0) * 255.0).round().to_u8() }
+
+/// XInput's bit for an SDL controller button.
+priv const PAD_BUTTONS: [u16; 15] = [0x1000, 0x2000, 0x4000, 0x8000, 0x0020, 0, 0x0010, 0x0040, 0x0080, 0x0100, 0x0200, 0x0001, 0x0002, 0x0004, 0x0008]
+
+priv fn WindowInput.pad_button(mut w: WindowInput, instance: i32, button: u8, pressed: bool) {
+    let .Some(slot) = w.slot_of(instance) else { return }
+    if button == GUIDE_BUTTON {
+        if pressed { w.captured.push(.Guide) }
+        return
+    }
+    if button.to_u64() >= PAD_BUTTONS.len() { return }
+    let mask = PAD_BUTTONS[button.to_u64()]
+    let .Some(pad) = w.pads[slot].clone() else { return }
+    pad.buttons = if pressed { pad.buttons | mask } else { pad.buttons & ~mask }
+    w.pads[slot] = .Some(pad)
+    w.push_pad(slot)
+}
+
+priv fn WindowInput.pad_axis(mut w: WindowInput, instance: i32, axis: u8, value: i16) {
+    let .Some(slot) = w.slot_of(instance) else { return }
+    let .Some(pad) = w.pads[slot].clone() else { return }
+    match axis {
+        0 | 1 | 2 | 3 => { pad.raw[axis.to_u64()] = value }
+        4 => { pad.left_trigger = trigger(value) }
+        5 => { pad.right_trigger = trigger(value) }
+        _ => return
+    }
+    w.pads[slot] = .Some(pad)
+    w.push_pad(slot)
+}
+
+/// Lets go of everything, and leaves the controllers neutral so that the game holds nothing while the shell has them.
+fn WindowInput.pause(mut w: WindowInput) {
+    w.release()
+    for slot in 0..PADS {
+        if w.pads[slot] is .Some(pad) {
+            w.pads[slot] = .Some(WindowPad { instance: pad.instance })
+            w.push_pad(slot)
+        }
+    }
+    w.enabled = false
+}
+
+fn WindowInput.resume(mut w: WindowInput, now: std.time.Instant) {
+    w.enabled = w.configured
+    w.last_keepalive = now
+}
+
+fn WindowInput.handle(mut w: WindowInput, event: SdlEvent, stream: Extent, window: Extent) {
+    if !w.enabled { return }
+    match event {
+        .ControllerRemoved { instance } => w.disconnect(instance),
+        .ControllerButton { instance, button, pressed } => w.pad_button(instance, button, pressed),
+        .ControllerAxis { instance, axis, value } => w.pad_axis(instance, axis, value),
+        .KeyDown { scancode, held } => w.key_down(scancode, held),
+        .KeyUp { scancode, held } => w.key_up(scancode, held),
+        .MouseMotion { x, y, delta_x, delta_y } => {
+            if w.motion_is_external() { return }
+            if w.relative_mouse {
+                if delta_x != 0 || delta_y != 0 { w.captured.push(.MouseMove { delta_x: to_i16(delta_x), delta_y: to_i16(delta_y) }) }
+            } else if w.cursor != .Hidden { w.captured.push(absolute_mouse(x, y, stream, window)) }
+        }
+        .MouseButton { button, pressed } => w.mouse_button(button, pressed),
+        .MouseWheel { x, y, flipped } => {
+            if w.buttons_are_external() || x == 0 && y == 0 { return }
+            let step = if flipped { -120 } else { 120 }
+            w.captured.push(.MouseWheel { delta_x: to_i16(x.saturating_mul(step)), delta_y: to_i16(y.saturating_mul(step)) })
+        }
+        .FocusGained { .. } => {
+            w.focused = true
+            if w.cursor == .Hidden { w.lock() }
+        }
+        .FocusLost { .. } => {
+            w.focused = false
+            w.release()
+        }
+        .Quit | .ControllerAdded { .. } | .Other => (),
+    }
+}
+
+priv fn to_i16(value: i32) -> i16 { std.num.clamp(value, -32768, 32767).to_i16() }
+
+priv fn WindowInput.key_down(mut w: WindowInput, scancode: u32, held: u16) {
+    if is_guide_chord(scancode, held) {
+        if !w.shortcut_keys.contains(scancode) { w.shortcut_keys.push(scancode) }
+        w.captured.push(.Guide)
+        return
+    }
+    let .Some(virtual_key) = sdl_virtual_key(scancode) else { return }
+    let modifiers = sdl_modifiers(scancode, held)
+    if w.shortcuts.action(virtual_key, modifiers) is .Some(action) {
+        if !w.shortcut_keys.contains(scancode) { w.shortcut_keys.push(scancode) }
+        w.captured.push(.Shortcut(action))
+        return
+    }
+    if w.keys.any({ key => key.scancode == scancode }) { return }
+    w.keys.push(PressedKey { scancode, virtual_key })
+    w.captured.push(.Key { virtual_key, modifiers, pressed: true })
+}
+
+priv fn WindowInput.key_up(mut w: WindowInput, scancode: u32, held: u16) {
+    if w.shortcut_keys.contains(scancode) {
+        w.shortcut_keys.retain({ key => key != scancode })
+        return
+    }
+    let released: Option<u16> = .None
+    for key in w.keys { if key.scancode == scancode { released = .Some(key.virtual_key) } }
+    let .Some(virtual_key) = released else { return }
+    w.keys.retain({ key => key.scancode != scancode })
+    w.captured.push(.Key { virtual_key, modifiers: sdl_modifiers(scancode, held), pressed: false })
+}
+
+priv fn WindowInput.mouse_button(mut w: WindowInput, button: u8, pressed: bool) {
+    let known = button >= 1 && button <= 5
+    if !pressed {
+        // Whoever reported the press reports the release, even if the mouse changed hands since.
+        if w.pressed_buttons.contains(button) {
+            w.pressed_buttons.retain({ held => held != button })
+            w.captured.push(.MouseButton { button, pressed })
+        }
+        return
+    }
+    // A click proves the focus, whose own event may come later.
+    w.focused = true
+    let external = w.buttons_are_external()
+    if w.cursor == .Hidden { w.lock() }
+    if external || !known || w.pressed_buttons.contains(button) { return }
+    w.pressed_buttons.push(button)
+    w.captured.push(.MouseButton { button, pressed })
+}
+
+priv fn WindowInput.lock(mut w: WindowInput) {
+    if !w.focused || w.relative_mouse { return }
+    w.relative_mouse = true
+    w.pointer.push(.Lock)
+}
+
+priv fn WindowInput.unlock(mut w: WindowInput) {
+    if !w.relative_mouse { return }
+    w.relative_mouse = false
+    w.pointer.push(.Unlock)
+}
+
+fn WindowInput.toggle_pointer_lock(mut w: WindowInput) {
+    if !w.relative_mouse {
+        w.lock()
+        return
+    }
+    w.unlock()
+    w.pointer.push(.Show)
+}
+
+/// Takes the server's cursor. True when there is a visible cursor to draw. `overlay` is whether to draw them at all.
+fn WindowInput.apply_cursor(mut w: WindowInput, message_type: u8, cursor_id: u8, overlay: bool) -> bool {
+    w.cursor = cursor_state_for_message(message_type, cursor_id)
+    if w.cursor == .Hidden {
+        w.lock()
+        return false
+    }
+    w.unlock()
+    if !overlay { w.pointer.push(.Hide) }
+    overlay
+}
+
+/// Releases every key and button that the game holds, and gives the mouse back.
+fn WindowInput.release(mut w: WindowInput) {
+    for key in w.keys { w.captured.push(.Key { virtual_key: key.virtual_key, modifiers: 0, pressed: false }) }
+    for button in w.pressed_buttons { w.captured.push(.MouseButton { button, pressed: false }) }
+    w.keys.clear()
+    w.shortcut_keys.clear()
+    w.pressed_buttons.clear()
+    w.unlock()
+    w.pointer.push(.Show)
+}
+
+/// What to send now. Controllers repeat their state every 100 ms.
+fn WindowInput.take(mut w: WindowInput, now: std.time.Instant) -> Vec<CapturedInput> {
+    if w.enabled && now.ns.saturating_sub(w.last_keepalive.ns) >= KEEPALIVE_NS {
+        for slot in 0..PADS { if w.pads[slot].is_some() { w.push_pad(slot) } }
+        w.last_keepalive = now
+    }
+    std.mem.replace(mut w.captured, [])
+}
+
+fn WindowInput.take_pointer_steps(mut w: WindowInput) -> Vec<PointerStep> { std.mem.replace(mut w.pointer, []) }
+
+/// `OPENNOW_NATIVE_INPUT_OWNER` must name this program before its window takes input.
+fn owns_native_input(owner: Option<str>) -> bool { setting_name(owner) == "native" }
+
+/// Whether an environment value turns something on.
+fn is_switched_on(value: Option<str>) -> bool { match setting_name(value) { "1" | "true" | "yes" | "on" => true, _ => false } }
+
+/// Whether an environment value turns something off.
+fn is_switched_off(value: Option<str>) -> bool { match setting_name(value) { "0" | "false" | "no" | "off" => true, _ => false } }

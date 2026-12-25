@@ -1,0 +1,77 @@
+/// The cursors the server sends, and where the stream sits inside its window.
+namespace platform
+
+/// The size of a picture or a window.
+@derive(Copy, Eq, Show)
+struct Extent { width: u32, height: u32 }
+
+@derive(Copy, Eq, Show)
+struct Viewport { x: i32, y: i32, width: u32, height: u32 }
+
+/// The largest place for a picture that keeps its shape, centred.
+fn aspect_fit(source: Extent, target: Extent) -> Viewport {
+    let scale = std.num.min(target.width.to_f64() / source.width.to_f64(), target.height.to_f64() / source.height.to_f64())
+    let width = (source.width.to_f64() * scale).round().to_u32()
+    let height = (source.height.to_f64() * scale).round().to_u32()
+    Viewport { x: ((target.width - width) / 2).to_i32(), y: ((target.height - height) / 2).to_i32(), width, height }
+}
+
+priv fn Extent.at_least_one(e: Extent) -> Extent { Extent { width: std.num.max(e.width, 1), height: std.num.max(e.height, 1) } }
+
+fn stream_viewport(stream: Extent, window: Extent) -> Viewport { aspect_fit(stream.at_least_one(), window.at_least_one()) }
+
+priv fn within(value: i32, extent: u32) -> u16 { std.num.clamp(value, 0, std.num.min(extent - 1, 0xffff).to_i32()).to_u16() }
+
+/// A point in the window as a point in the stream's picture. The bars around it count as its edge.
+fn absolute_mouse(x: i32, y: i32, stream: Extent, window: Extent) -> CapturedInput {
+    let v = stream_viewport(stream, window)
+    let width = std.num.max(v.width, 1)
+    let height = std.num.max(v.height, 1)
+    .MouseAbsolute {
+        x: within(x.saturating_sub(v.x), width), y: within(y.saturating_sub(v.y), height)
+        width: std.num.min(width, 0xffff).to_u16(), height: std.num.min(height, 0xffff).to_u16()
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum RemoteCursorState { Unknown, Hidden, Visible }
+
+/// Only the predefined cursor 0 hides the cursor and asks for relative motion. A picture may also have number 0.
+fn cursor_state_for_message(message_type: u8, cursor_id: u8) -> RemoteCursorState { if message_type == 0 && cursor_id == 0 { .Hidden } else { .Visible } }
+
+struct CustomCursor {
+    hotspot_x: u8
+    hotspot_y: u8
+    image_base64: Vec<u8>
+    scale: f32
+}
+
+priv fn word_at(bytes: [u8], at: u64) -> Option<u16> {
+    if at + 2 > bytes.len() { return .None }
+    .Some(bytes[at].to_u16() | bytes[at + 1].to_u16() << 8)
+}
+
+fn CustomCursor.parse(bytes: [u8]) -> CustomCursor fails { MediaError } {
+    if bytes.len() < 7 || bytes[0] != 1 { fail MediaError { message: "not a complete custom cursor message" } }
+    let mime_end = 5 + bytes[4].to_u64()
+    let .Some(length) = word_at(bytes, mime_end) else { fail MediaError { message: "custom cursor is missing its image length" } }
+    let start = mime_end + 2
+    let end = start + length.to_u64()
+    if end > bytes.len() { fail MediaError { message: "custom cursor image is truncated" } }
+    // The position comes first.
+    let percent = word_at(bytes, end + 4) ?? 0
+    CustomCursor { hotspot_x: bytes[2], hotspot_y: bytes[3], image_base64: bytes[start..end].to_vec(), scale: if percent == 0 { 1.0 } else { percent.to_f32() / 100.0 } }
+}
+
+/// The cursor's place, from 0 to 65535 along each side of the stream.
+fn parse_cursor_position(bytes: [u8]) -> Option<(u16, u16)> {
+    if bytes.len() < 7 || bytes[0] > 1 { return .None }
+    let mime_end = 5 + bytes[4].to_u64()
+    let at = mime_end + 2 + word_at(bytes, mime_end)?.to_u64()
+    .Some((word_at(bytes, at)?, word_at(bytes, at + 2)?))
+}
+
+fn normalized_cursor_coordinate(value: u16, viewport_extent: u32) -> i32 {
+    let extent = std.num.max(viewport_extent, 1).to_u64()
+    std.num.min(value.to_u64() * extent / 0xffff, extent - 1).to_i32()
+}
