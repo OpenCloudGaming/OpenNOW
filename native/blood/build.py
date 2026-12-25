@@ -18,6 +18,7 @@ OPENSSL = {
     ("Darwin", "x86_64"): "darwin64-x86_64-cc", ("Darwin", "arm64"): "darwin64-arm64-cc",
     ("Windows", "x86_64"): "VC-WIN64A", ("Windows", "arm64"): "VC-WIN64-ARM",
 }
+SHARED = {"Darwin": "lib{}.dylib", "Windows": "{}.dll"}.get(platform.system(), "lib{}.so")
 KEPT = {".blood", "vendor", "out", "lib"}
 SYSTEM = platform.system()
 
@@ -81,10 +82,18 @@ def main():
     run("blood", "pkg", "fetch", cwd=work, env=env)
     if SYSTEM == "Linux" and LIBRARY in options.names:
         run(bash, HERE / "ffmpeg.sh", HERE.parent / "opennow-streamer/vendor/ffmpeg-sys-next", out, env=env)
+    if LIBRARY in options.names:
+        libraries = options.work.resolve() / "libraries"
+        settings = ["-DCMAKE_BUILD_TYPE=Release", f"-DOPENNOW_SDL2_SOURCE={os.environ.get('OPENNOW_SDL2_SOURCE', '')}"]
+        if SYSTEM == "Darwin":
+            settings += [f"-DCMAKE_OSX_ARCHITECTURES={options.arch}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
+        run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
+        run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
+        for name in "opennow-sdl2", "opennow-opus":
+            shutil.copy2(libraries / "lib" / SHARED.format(name), out)
     for name in options.names:
         if name == LIBRARY:
-            file = {"Darwin": f"lib{name}.dylib", "Windows": f"{name}.dll"}.get(SYSTEM, f"lib{name}.so")
-            entry, kind = "streamer_ffi", "cdylib"
+            file, entry, kind = SHARED.format(name), "streamer_ffi", "cdylib"
         else:
             file, entry, kind = name + (".exe" if SYSTEM == "Windows" else ""), PROGRAMS[name], "exe"
         if SYSTEM == "Darwin":

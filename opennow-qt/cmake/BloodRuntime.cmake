@@ -55,14 +55,19 @@ foreach(program opennow-core opennow-update-helper)
         "${OPENNOW_BLOOD_OUT}/${program}${OPENNOW_CORE_SUFFIX}"
         "$<TARGET_FILE_DIR:opennow-qt>/${program}${OPENNOW_CORE_SUFFIX}")
 endforeach()
+# What the streamer opens at run time, from its own folder.
+set(OPENNOW_BLOOD_RUNTIME_LIBRARIES)
+foreach(library opennow-sdl2 opennow-opus)
+    list(APPEND OPENNOW_BLOOD_RUNTIME_LIBRARIES
+        "${OPENNOW_BLOOD_OUT}/${CMAKE_SHARED_LIBRARY_PREFIX}${library}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(OPENNOW_BLOOD_FFMPEG_LIBRARIES
-        "${OPENNOW_BLOOD_OUT}/libavutil.so.61"
-        "${OPENNOW_BLOOD_OUT}/libavcodec.so.63"
-        "${OPENNOW_BLOOD_OUT}/libswscale.so.10")
-    list(APPEND OPENNOW_BLOOD_DEPLOY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        ${OPENNOW_BLOOD_FFMPEG_LIBRARIES} "$<TARGET_FILE_DIR:opennow-qt>")
+    foreach(library libavutil.so.61 libavcodec.so.63 libswscale.so.10)
+        list(APPEND OPENNOW_BLOOD_RUNTIME_LIBRARIES "${OPENNOW_BLOOD_OUT}/${library}")
+    endforeach()
 endif()
+list(APPEND OPENNOW_BLOOD_DEPLOY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} "$<TARGET_FILE_DIR:opennow-qt>")
 add_custom_target(opennow-core ALL
     ${OPENNOW_BLOOD_DEPLOY}
     COMMAND "${CARGO_EXECUTABLE}" build
