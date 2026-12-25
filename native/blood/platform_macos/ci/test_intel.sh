@@ -12,7 +12,10 @@ cd "$(dirname "$0")/../.."
 export ARCH=x86_64 MACOSX_DEPLOYMENT_TARGET=13.0
 base/openssl/build.sh darwin64-x86_64-cc >/dev/null || exit 1
 platform_macos/opus/build_opus.sh 2>/dev/null || exit 1
-export BLOOD_TEST_CC=clang
+libraries=$(mktemp -d)
+(cmake -S platform/libraries -B "$libraries" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 && cmake --build "$libraries" --parallel) >/dev/null 2>&1 \
+    || echo "SDL and Opus did not build, so the sound tests of platform skip"
+export BLOOD_TEST_CC=clang DYLD_LIBRARY_PATH=$libraries/lib SDL_AUDIODRIVER=dummy
 arch=x86_64
 . platform_macos/os/env.sh
 blood pkg fetch

@@ -50,10 +50,17 @@ jobs:
           blood check
           blood lint
           blood test --show-output
+      - name: Build the SDL and Opus libraries platform opens
+        if: ${{ !cancelled() }}
+        run: |
+          cmake -S native/blood/platform/libraries -B build-libraries -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build-libraries --config Release --parallel
       - name: Test the shared platform package
         if: ${{ !cancelled() }}
         working-directory: native/blood
         run: |
+          # macOS drops DYLD variables when it starts bash, so `env` would not reach the tests.
+          export DYLD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-libraries/lib" SDL_AUDIODRIVER=dummy
           blood pkg fetch
           blood test platform --show-output
       - name: Compare the Rust and Blood AWDL helpers as root
