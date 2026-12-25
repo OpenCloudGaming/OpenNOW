@@ -629,3 +629,21 @@ test "a long clean stream allocates no new packet buffers" {
         assert s.receiver.stats_line(1_500 * MS).starts_with("elapsed=1.5s auth=64 fec=0 fecRecovered=0 frames=64 replay=0 stale=0 nackRecovered=0 nackPending=0 nackOverflow=0 gaps=0 rfiSent=0")
     }
 }
+
+test "log text names variants the way rust does" {
+    assert "${NvstFrameType.RefPicI} ${NvstFrameType.Unknown(7)}" == "RefPicI Unknown(7)"
+    assert "${NvstDropReason.MalformedRtp { error: .TooShort }} ${NvstDropReason.Unsupported { feature: .FecRepair }}" == "MalformedRtp(TooShort) Unsupported(FecRepair)"
+    assert "${NvstDropReason.StaleRtpPacket { index: 5 }}" == "StaleRtpPacket { index: 5 }"
+}
+
+test "the assembler notes only the first payload and access unit" {
+    let a = VideoAccessUnitAssembler.new(.H264, 4096)
+    for frame in 1u32..4 {
+        let video = NvVideoPacket { stream_packet_index: frame, frame_index: frame, flags: ALL_FLAGS, fec_current_block: 0, fec_last_block: 0, is_fec: false }
+        assert a.push(video, 0, b"\x00\x00\x00\x01\x65\xaa")? is .Some(_)
+    }
+    assert a.notes == [
+        "NVST first H264 assembled payload: frame=1 bytes=6 frameHeader=0 raw=0000000165aa"
+        "NVST first H264 access unit: frame=1 bytes=6 frameType=None raw=0000000165aa"
+    ]
+}

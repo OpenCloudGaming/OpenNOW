@@ -49,7 +49,7 @@ pub fn NvstVideoCodec.label(c: NvstVideoCodec) -> str {
 }
 
 /// `GsFrameDescriptor.frameType`, carried in byte 3 of the GameStream frame header.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum NvstFrameType {
     P
     I
@@ -58,6 +58,21 @@ pub enum NvstFrameType {
     RefPicI
     NonRefP
     Unknown(u8)
+}
+
+/// The variant's bare name, as Rust's `Debug` prints it. A derived `Show` adds the type's name.
+impl Show for NvstFrameType {
+    fn show(kind: NvstFrameType, mut out: str) {
+        out.push(match kind {
+            .P => "P"
+            .I => "I"
+            .Header => "Header"
+            .IntraRefresh => "IntraRefresh"
+            .RefPicI => "RefPicI"
+            .NonRefP => "NonRefP"
+            .Unknown(code) => "Unknown($code)"
+        })
+    }
 }
 
 pub fn NvstFrameType.from_wire(value: u8) -> NvstFrameType {
@@ -94,10 +109,10 @@ pub struct EncodedVideoAccessUnit {
     pub bytes: Vec<u8>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum NvstUnsupportedFeature { FecRepair }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum RtpParseError {
     TooShort
     InvalidVersion
@@ -131,4 +146,53 @@ pub enum NvstDropReason {
     MalformedRedAudio
     MediaConsumerBackpressured
     MediaConsumerClosed
+}
+
+impl Show for NvstUnsupportedFeature {
+    fn show(_feature: NvstUnsupportedFeature, mut out: str) { out.push("FecRepair") }
+}
+
+impl Show for RtpParseError {
+    fn show(error: RtpParseError, mut out: str) {
+        out.push(match error {
+            .TooShort => "TooShort"
+            .InvalidVersion => "InvalidVersion"
+            .InvalidCsrcLength => "InvalidCsrcLength"
+            .InvalidExtensionLength => "InvalidExtensionLength"
+            .MissingAuthenticationTag => "MissingAuthenticationTag"
+            .InvalidPadding => "InvalidPadding"
+            .MissingNvVideoHeader => "MissingNvVideoHeader"
+        })
+    }
+}
+
+/// As Rust's `Debug` prints it, because log lines carry it.
+impl Show for NvstDropReason {
+    fn show(reason: NvstDropReason, mut out: str) { out.push(drop_text(reason)) }
+}
+
+priv fn drop_text(reason: NvstDropReason) -> str {
+    match reason {
+        .UnexpectedSource { expected, actual } => "UnexpectedSource { expected: $expected, actual: $actual }"
+        .Paused => "Paused"
+        .Stopped => "Stopped"
+        .RecoveryRequired => "RecoveryRequired"
+        .MalformedRtp(error) => "MalformedRtp($error)"
+        .AuthenticationFailed => "AuthenticationFailed"
+        .ReplayRejected => "ReplayRejected"
+        .UnexpectedPayloadType { expected, actual } => "UnexpectedPayloadType { expected: $expected, actual: $actual }"
+        .UnexpectedSsrc { expected, actual } => "UnexpectedSsrc { expected: $expected, actual: $actual }"
+        .StaleRtpPacket(index) => "StaleRtpPacket { index: $index }"
+        .DuplicateRtpPacket(index) => "DuplicateRtpPacket { index: $index }"
+        .Unsupported(feature) => "Unsupported($feature)"
+        .AwaitingStartOfFrame => "AwaitingStartOfFrame"
+        .FrameDiscontinuity => "FrameDiscontinuity"
+        .MalformedFrameHeader => "MalformedFrameHeader"
+        .MissingAnnexBStartCode => "MissingAnnexBStartCode"
+        .InvalidLastPacketPayloadLength { reported, frame_header_size, available } => "InvalidLastPacketPayloadLength { reported: $reported, frame_header_size: $frame_header_size, available: $available }"
+        .AccessUnitTooLarge(limit) => "AccessUnitTooLarge { limit: $limit }"
+        .MalformedRedAudio => "MalformedRedAudio"
+        .MediaConsumerBackpressured => "MediaConsumerBackpressured"
+        .MediaConsumerClosed => "MediaConsumerClosed"
+    }
 }

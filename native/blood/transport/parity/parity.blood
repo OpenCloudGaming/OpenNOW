@@ -1,0 +1,380 @@
+/// Runs the Blood video receiver over the traces `src/generate.rs` writes, and prints what
+/// `src/harness.rs` prints for the Rust one.
+///
+///     transport-parity parity FILE    print every result of every trace
+///     transport-parity bench FILE N   time N passes over the first trace, in nanoseconds
+///     transport-parity decrypt FILE N time N passes of SRTP alone
+///     transport-parity allocations FILE   heap allocations of one pass
+namespace transport.parity
+
+const DATAGRAM: u8 = 0
+const POLL_RECOVERY: u8 = 1
+const CONTROL: u8 = 2
+const WATCHDOG: u8 = 3
+const RECEIVER_REPORT: u8 = 4
+const LIFECYCLE: u8 = 5
+
+/// Where a trace's time zero lies on the receiver's clock.
+const ORIGIN: u64 = 1_000_000_000_000
+
+const POLICY: transport.NvstFrameProgressPolicy = transport.NvstFrameProgressPolicy { stall: 80_000_000, keyframe_grace: 60_000_000 }
+
+@derive(Copy)
+struct Record {
+    op: u8
+    arg: u8
+    at: u64
+    start: u64
+    end: u64
+}
+
+struct Trace {
+    handoff: std.json.Value
+    records: Vec<Record>
+}
+
+priv fn read_trace(bytes: [u8], mut at: u64) -> Trace fails { std.json.Bad } {
+    let len = std.bytes.load_u32_le(bytes, at).to_u64()
+    let handoff = protocol.parse_value(bytes[at + 4..at + 4 + len])?
+    at += 4 + len
+    let count = std.bytes.load_u32_le(bytes, at).to_u64()
+    at += 4
+    let records: Vec<Record> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let start = at + 14
+        let end = start + std.bytes.load_u32_le(bytes, at + 10).to_u64()
+        records.push(Record { op: bytes[at], arg: bytes[at + 1], at: std.bytes.load_u64_le(bytes, at + 2), start, end })
+        at = end
+    }
+    Trace { handoff, records }
+}
+
+@overflow(wrap)
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { hash = (hash ^ byte.to_u64()) * 0x0000_0100_0000_01b3 }
+    hash
+}
+
+priv fn hex(bytes: [u8]) -> str { std.text.to_hex(bytes.to_vec()) }
+
+priv fn hex_text(text: str) -> str { hex(std.bytes.of_str(text)) }
+
+priv fn opt<T: Show>(value: Option<T>) -> str {
+    match value {
+        .Some(x) => "Some($x)"
+        .None => "None"
+    }
+}
+
+priv fn opt_text(value: Option<str>) -> str {
+    match value {
+        .Some(text) => "Some(\"${hex_text(text)}\")"
+        .None => "None"
+    }
+}
+
+priv fn codec_name(codec: transport.NvstVideoCodec) -> str {
+    match codec { .H264 => "H264", .H265 => "H265", .Av1 => "Av1" }
+}
+
+priv fn profile_name(profile: transport.NvstSrtpProfile) -> str {
+    match profile {
+        .AeadAes128Gcm => "AeadAes128Gcm"
+        .AeadAes256Gcm => "AeadAes256Gcm"
+        .AeadAes128Gcm8 => "AeadAes128Gcm8"
+        .AeadAes256Gcm8 => "AeadAes256Gcm8"
+        .AesCm128HmacSha1_32 => "AesCm128HmacSha1_32"
+        .AesCm128HmacSha1_80 => "AesCm128HmacSha1_80"
+        .AesCm256HmacSha1_32 => "AesCm256HmacSha1_32"
+        .AesCm256HmacSha1_80 => "AesCm256HmacSha1_80"
+    }
+}
+
+priv fn state_name(state: transport.NvstReceiverState) -> str {
+    match state {
+        .Running => "Running"
+        .Paused => "Paused"
+        .RecoveryRequired => "RecoveryRequired"
+        .Stopped(_) => "Stopped"
+    }
+}
+
+priv fn stage_name(stage: transport.NvstFrameProgressStage) -> str {
+    match stage {
+        .Tracking => "Tracking"
+        .KeyframePending => "KeyframePending"
+        .RecoveryRequired => "RecoveryRequired"
+    }
+}
+
+priv fn describe_config(c: transport.NvstVideoConfig, mut out: std.bytes.Bytes) {
+    let r = c.recovery_policy
+    let first = c.video_peer.port()
+    out.push_str("C ${c.client_udp_port} ${c.video_peer} $first-${c.video_peer_port_end ?? first} ${c.bundle_peer()} ${profile_name(c.srtp.profile)} ")
+    out.push_str("${hex(c.srtp.master_key)} ${hex(c.srtp.master_salt)} ping=${hex(c.ping_payload)} ${opt(c.ping_version)} ")
+    out.push_str("natt=${opt_text(c.bundle_natt_remote_username)} dtls=${opt_text(c.remote_dtls_fingerprint)} ${c.rtcp_on_sctp} ${c.qos_timings_v5} ${c.frame_pacing_feedback} ")
+    out.push_str("qos=${c.max_control_report_bytes} hid=${c.hid_device_mask} ${opt(c.mjolnir_udp_port)} ${c.unified_socket} ${codec_name(c.codec)} mic=${c.microphone_available} ")
+    out.push_str("${opt(c.expected_payload_type)} ${opt(c.expected_ssrc)} ${c.reorder_window_packets} ${c.max_access_unit_bytes} ${duration(c.timeout_ns)} ${duration(c.startup_timeout_ns)} ${c.video_packet_size}")
+    if c.stun_credentials is .Some(s) {
+        out.push_str(" stun=${hex_text(s.local_username_fragment)}:${hex_text(s.local_password)}:${hex_text(s.remote_username_fragment)}:${hex_text(s.remote_password)}")
+    }
+    if c.audio_track is .Some(t) {
+        out.push_str(" audio=${t.payload_type} ${t.clock_rate_hz} ${t.channels} ${hex_text(t.mid)} ${opt(t.ssrc)}")
+    }
+    out.push_str(" policy=${opt(r.ref_pic_invalidation)} ${opt(r.stream_recovery_type)} ${opt(r.frames_with_invalid_ref_threshold)} ${opt(r.enable_recovery_mode)} ")
+    out.push_str("${opt(r.recovery_mode_trigger_threshold_ms)} ${opt(r.enable_intra_refresh_in_recovery_mode)} ${opt(r.encoder_ltr_feature_setting)}")
+    if c.presentation_estimator is .Some(e) {
+        out.push_str(" estimator=${e.jitter_mode} ${e.jitter_n} ${e.jitter_stddevs_x1000} ${e.jitter_outlier_us} ${e.jitter_min_advance_us} ${e.jitter_max_advance_us} ")
+        out.push_str("${e.render_mode} ${e.render_n} ${e.render_stddevs_x1000} ${e.render_min_time_us} ${e.render_max_time_us}")
+    }
+    out.push_byte('\n')
+}
+
+priv fn duration(ns: u64) -> str { "$ns" }
+
+priv fn describe(event: transport.NvstReceiveEvent, mut out: std.bytes.Bytes) {
+    match event {
+        .Frame(unit) => {
+            let capture: Option<u32> = if unit.sender_timing is .Some(t) { .Some(t.capture_time_us) } else { .None }
+            let paced: Option<u8> = if unit.sender_timing is .Some(t) { t.sender_paced } else { .None }
+            let presentation: Option<u64> = if unit.sender_timing is .Some(t) { t.presentation_time_us } else { .None }
+            out.push_str("F ${codec_name(unit.codec)} ${unit.timestamp} ${unit.frame_index} ${unit.first_stream_packet_index} ${opt(unit.frame_type)} ")
+            out.push_str("${opt(capture)} ${opt(paced)} ${opt(presentation)} ${unit.keyframe} ${unit.contiguous} ${unit.bytes.len()} ")
+            out.push_hex(fnv1a(unit.bytes), 16, .Lower)
+            out.push_byte('\n')
+        }
+        .Dropped(reason) => out.push_str("D $reason\n")
+        .RecoveryNeeded(recovery) => match recovery {
+            .PacketGap(missing) => out.push_str("G ${missing.first} ${missing.last}\n")
+            .Timeout(idle_for) => out.push_str("T $idle_for\n")
+            .FrameProgress { .. } => out.push_str("? frame progress\n")
+        }
+        .FrameProgressResumed => out.push_str("R\n")
+        .Lifecycle(state) => out.push_str("L ${state_name(state)}\n")
+        _ => out.push_str("? not a receiver event\n")
+    }
+}
+
+priv fn metrics(name: str, value: Option<transport.NetworkMetrics>, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    let .Some(m) = value else {
+        out.push_str(" none\n")
+        return
+    }
+    out.push_byte(' ')
+    out.push_hex(std.f64.to_bits(m.jitter_ms), 16, .Lower)
+    out.push_byte(' ')
+    out.push_hex(std.f64.to_bits(m.loss_percent), 16, .Lower)
+    out.push_byte('\n')
+}
+
+priv fn control(mut f: transport.NvstFeedbackState, arg: u8, at: u64, mut last_qos: transport.QosReport, mut out: std.bytes.Bytes) {
+    let now = ORIGIN + at
+    let send_fails = arg & 1 != 0
+    let rtt: Option<u64> = match (arg >> 1) & 3 {
+        0 => .None
+        1 => .Some(0)
+        2 => .Some(9_000_000)
+        _ => .Some(40_000_000)
+    }
+    loop {
+        let .Some(range) = f.take_nack(now, rtt) else { break }
+        out.push_str("N ${range.first} ${range.last}\n")
+        if send_fails {
+            f.mark_nack_send_failed(range)
+            break
+        }
+    }
+    if f.frame_invalidation.take() is .Some(range) {
+        out.push_str("I ${range.first} ${range.last}\n")
+        if send_fails { f.frame_invalidation.restore(range) } else { f.frame_invalidation.record_sent(now) }
+    }
+    loop {
+        let .Some(ack) = f.take_completed_frame() else { break }
+        out.push_str("A ${hex(ack.command(ORIGIN).encoded)}\n")
+    }
+    let report = f.qos_report_at(last_qos, at, now)
+    out.push_str("Q ${hex(report.command().encoded)}\n")
+    if !send_fails { last_qos = report }
+    metrics("M", f.network_metrics(), mut out)
+    metrics("m", f.recent_network_metrics(now), mut out)
+    let routes = f.keyframe_request_routes(now, ORIGIN + at.saturating_sub(150_000_000), true, true)
+    out.push_str("K ${f.keyframe_request_pending()} ${routes.rtcp} ${routes.control}\n")
+}
+
+priv fn push_event(event: Option<transport.NvstReceiveEvent>, mut events: Vec<transport.NvstReceiveEvent>) {
+    if event is .Some(e) { events.push(e.clone()) }
+}
+
+priv fn step(mut r: transport.NvstVideoReceiver, record: Record, peer: std.sys.SocketAddr, bytes: [u8], mut last_qos: transport.QosReport, mut events: Vec<transport.NvstReceiveEvent>, mut out: std.bytes.Bytes) needs { base.crypto.Native, protocol.log.LogSink } {
+    let now = ORIGIN + record.at
+    match record.op {
+        DATAGRAM => r.process_datagram(peer.with_port(peer.port().wrapping_add(record.arg.to_u16())), bytes[record.start..record.end], now, mut events)
+        POLL_RECOVERY => r.poll_recovery(now, mut events)
+        CONTROL => r.feedback.with({ mut f => control(mut f, record.arg, record.at, mut last_qos, mut out) })
+        WATCHDOG => {
+            push_event(r.poll_timeout(now), mut events)
+            match r.poll_frame_progress(now, POLICY) {
+                .Some(.KeyframeRequested { idle_for, last_assembled_frame_index }) => out.push_str("W keyframe $idle_for ${opt(last_assembled_frame_index)}\n")
+                .Some(.RecoveryNeeded { idle_for, last_assembled_frame_index }) => out.push_str("W recovery $idle_for ${opt(last_assembled_frame_index)}\n")
+                .None => {}
+            }
+            let p = r.frame_progress()
+            out.push_str("P ${state_name(r.state())} ${p.authenticated_packets} ${p.assembled_frames_total} ${opt(p.last_assembled_frame_index)} ${stage_name(p.stage)}\n")
+        }
+        RECEIVER_REPORT => {
+            if r.poll_receiver_report(now) is .Some(packet) { out.push_str("S ${hex(packet)}\n") }
+        }
+        LIFECYCLE => {
+            let event = match record.arg {
+                0 => r.pause(now)
+                1 => r.resume(now)
+                2 => r.recover(now)
+                _ => r.stop(.Requested, now)
+            }
+            push_event(event, mut events)
+        }
+        _ => r.feedback.with({ mut f => if record.arg == 0 { f.wait_for_play() } else { f.complete_play(now) } })
+    }
+    for event in events {
+        describe(event, mut out)
+        if event is .Frame(unit) {
+            r.feedback.with({ mut f =>
+                f.publish_assembled_frame(unit.frame_index, now)
+                if unit.frame_index % 5 == 4 { f.retire_undelivered_frame(unit.frame_index) }
+                else { f.publish_accepted_frame(unit.frame_index, unit.bytes.len().to_u32(), now) }
+            })
+        }
+    }
+    events.clear()
+}
+
+priv fn receiver(move config: transport.NvstVideoConfig) -> transport.NvstVideoReceiver needs { base.crypto.Native, protocol.log.LogSink } {
+    let feedback = config.new_feedback(transport.PresentationTimingState.new())
+    transport.NvstVideoReceiver.new(move config, move feedback, ORIGIN)
+}
+
+priv fn parity(bytes: [u8]) -> std.bytes.Bytes needs { base.crypto.Native, protocol.log.LogSink } fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let case: u64 = 0
+    let events: Vec<transport.NvstReceiveEvent> = []
+    while at < bytes.len() {
+        let trace = read_trace(bytes, mut at)?
+        out.push_str("= $case\n")
+        case += 1
+        match move (try transport.NvstVideoConfig.from_legacy_handoff(trace.handoff, .None)) {
+            .Ok(config) => {
+                describe_config(config, mut out)
+                let peer = config.video_peer
+                let r = receiver(move config)
+                let last_qos = transport.QosReport {}
+                let ended: u64 = 0
+                for record in trace.records {
+                    step(mut r, record, peer, bytes, mut last_qos, mut events, mut out)
+                    ended = record.at
+                }
+                out.push_str("E ${r.stats_line(ended)}\n")
+                (move r).release()
+            }
+            .Err(error) => out.push_str("C refused ${error.text()}\n")
+        }
+    }
+    out
+}
+
+/// One pass of the video thread's work: datagrams in, frames out, frames acknowledged.
+priv fn pass(trace: Trace, bytes: [u8], count_allocations: bool) -> str needs { base.crypto.Native, protocol.log.LogSink } fails { transport.NvstConfigError } {
+    let config = transport.NvstVideoConfig.from_legacy_handoff(trace.handoff, .None)?
+    let peer = config.video_peer
+    let r = receiver(move config)
+    let events: Vec<transport.NvstReceiveEvent> = []
+    let frames: u64 = 0
+    let media: u64 = 0
+    let mix: u64 = 0
+    let allocs = std.perf.heap_allocs()
+    let allocated = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    for record in trace.records {
+        let now = ORIGIN + record.at
+        r.process_datagram(peer, bytes[record.start..record.end], now, mut events)
+        for event in events {
+            if event is .Frame(unit) {
+                let len = unit.bytes.len().black_box()
+                frames += 1
+                media += len
+                mix = mix ^ (unit.bytes[len / 2].to_u64() << (frames % 56))
+                r.feedback.with({ mut f =>
+                    f.publish_assembled_frame(unit.frame_index, now)
+                    f.publish_accepted_frame(unit.frame_index, len.to_u32(), now)
+                    let _ = f.take_completed_frame()
+                })
+            }
+        }
+        events.clear()
+    }
+    let elapsed = std.perf.now_ns() - start
+    let counted = "${std.perf.heap_allocs() - allocs} ${std.perf.heap_bytes() - allocated} ${trace.records.len()} $frames\n"
+    let line = if count_allocations { counted } else { "$elapsed $frames $media ${r.media.fec_repaired_packets} $mix\n" }
+    (move r).release()
+    line
+}
+
+/// Times SRTP alone, to tell the crypto library's share from the port's.
+priv fn decrypt(trace: Trace, bytes: [u8]) -> str needs { base.crypto.Native } fails { transport.NvstConfigError } {
+    let config = transport.NvstVideoConfig.from_legacy_handoff(trace.handoff, .None)?
+    let srtp = transport.SrtpReceiver.new(config.srtp)
+    let opened: u64 = 0
+    let start = std.perf.now_ns()
+    for record in trace.records {
+        match move (try srtp.unprotect(bytes[record.start..record.end])) {
+            .Ok(packet) => {
+                opened += packet.plaintext.len().black_box()
+                srtp.recycle(move packet.plaintext)
+            }
+            .Err(_) => {}
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    (move srtp).release()
+    "$elapsed $opened\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { base.crypto.Native, protocol.log.LogSink } { run(std.os.args()) }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, base.crypto.Native, protocol.log.LogSink } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: transport-parity parity FILE | bench FILE N | decrypt FILE N | allocations FILE")
+        return 2
+    }
+    try {
+        let bytes = std.sys.Fs.read(args[1])?
+        if args[0] == "parity" {
+            std.sys.Stdio.write_out(parity(bytes)?)?
+            return 0
+        }
+        let at: u64 = 0
+        let trace = read_trace(bytes, mut at)?
+        if args[0] == "allocations" {
+            std.sys.Stdio.write_out(pass(trace, bytes, true)?)?
+            return 0
+        }
+        let alone = args[0] == "decrypt"
+        for _ in 0..std.num.parse_u64(args[2])? {
+            std.sys.Stdio.write_out(if alone { decrypt(trace, bytes)? } else { pass(trace, bytes, false)? })?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 3
+        std.json.Bad { .. } => 4
+        std.Malformed { .. } => 5
+        std.Overflow { .. } => 5
+        error => {
+            std.sys.Stdio.eprintln("$error")
+            6
+        }
+    }
+}

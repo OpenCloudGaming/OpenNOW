@@ -250,6 +250,8 @@ pub struct FecReorderBuffer {
     pub blocks: Vec<FecBlock>
     completed_through: Option<u64>
     pub shard_len: u64
+    /// Lines for stderr that the caller has not taken yet.
+    pub notes: Vec<str> = []
 }
 
 pub fn FecReorderBuffer.new(video_packet_size: u64) -> FecReorderBuffer {
@@ -334,15 +336,22 @@ pub fn FecReorderBuffer.poll_deadline(mut b: FecReorderBuffer, now: u64) -> Reor
             // Only reconstruction can fail, so only a damaged block needs a backup.
             let repair_backup: Option<FecBlock> = if missing_data_range(completed) is .Some(_) { .Some(completed.clone()) } else { .None }
             let repaired = try FecBlock.finish(move completed, b.shard_len, mut result.ready)
-            if repaired is .Ok(count) {
-                result.fec_repaired += count
-                b.completed_through = .Some(completed_through)
-                continue
+            let reason = match repaired {
+                .Ok(count) => {
+                    result.fec_repaired += count
+                    b.completed_through = .Some(completed_through)
+                    continue
+                }
+                .Err(e) => e
             }
             let .Some(pending) = repair_backup else { break }
             pending.repair_failed = true
             pending.stalled_since = .Some(now)
             result.nack = first_missing_data_run(pending)
+            if result.nack is .Some(missing) {
+                let l = pending.layout
+                b.notes.push("NVST FEC reconstruction deferred to NACK: frame=${l.frame_index} block=${l.block_index}/${l.last_block_index} data=${l.data_shards} parity=${l.parity_shards} missing=${missing.first}..=${missing.last} reason=$reason")
+            }
             b.insert_block(0, move pending)
             break
         }

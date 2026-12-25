@@ -400,11 +400,19 @@ priv fn VideoMedia.consume_fec_result(mut r: VideoMedia, feedback: SharedNvstFee
     }
 }
 
+/// Writes the lines a queue left behind.
+priv fn write_notes(mut notes: Vec<str>) needs { protocol.log.LogSink } {
+    if notes.is_empty() { return }
+    for note in notes { protocol.log.LogSink.stderr(note) }
+    notes.clear()
+}
+
 /// Whether the queue moved on, so that it may have more to give.
 priv fn VideoMedia.consume_reorder_result(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, move result: ReorderResult, now: u64, mut events: Vec<NvstReceiveEvent>) -> bool needs { protocol.log.LogSink } {
     let ReorderResult { ready, nack, later_nacks, recovery, dropped, fec_repaired } = move result
     let progressed = recovery is .Some(_) || !ready.is_empty()
     r.fec_repaired_packets += fec_repaired
+    write_notes(mut r.fec_reorder.notes)
     if !progressed && nack is .None && later_nacks.is_empty() && dropped is .None { return false }
     feedback.with({ mut f =>
         if nack is .Some(range) { f.request_nack(range.first, range.last, now) }
@@ -459,7 +467,9 @@ priv fn VideoMedia.consume_ready_packet(mut r: VideoMedia, packet: RtpPacket, no
         }
     }
     r.last_stream_packet_index = .Some(video.stream_packet_index)
-    match move (try r.assembler.push(video, packet.header.timestamp, media)) {
+    let assembled = try r.assembler.push(video, packet.header.timestamp, media)
+    write_notes(mut r.assembler.notes)
+    match move assembled {
         .Ok(unit) => {
             let .Some(frame) = move unit else { return }
             r.consume_frame(move frame, now, mut f, mut events)

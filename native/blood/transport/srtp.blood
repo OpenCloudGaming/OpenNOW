@@ -220,7 +220,14 @@ pub fn ReplayWindow.commit(mut w: ReplayWindow, index: u64) {
     } else if advance > 0 {
         let words = advance / 64
         let bits = advance % 64
-        let at = REPLAY_WINDOW_WORDS
+        if words == 0 {
+            for i in 1..REPLAY_WINDOW_WORDS {
+                let to = REPLAY_WINDOW_WORDS - i
+                w.seen[to] = (w.seen[to] << bits) | (w.seen[to - 1] >> (64 - bits))
+            }
+            w.seen[0] = w.seen[0] << bits
+        }
+        let at = if words == 0 { 0 } else { REPLAY_WINDOW_WORDS }
         while at > 0 {
             at -= 1
             let shifted: u64 = 0

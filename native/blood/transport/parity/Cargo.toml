@@ -1,0 +1,39 @@
+[package]
+name = "transport-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+# Counts heap allocations in `allocations`; off for timing.
+count-allocations = []
+
+# Same as native/opennow-streamer/crates/opennow-streamer-transport.
+[dependencies]
+aes = "0.8"
+crc32fast = "1"
+ctr = "0.9"
+getrandom = "0.3"
+ghash = "0.5"
+hmac = "0.12"
+mtu = "0.3"
+opennow-streamer-hid = { path = "../../../opennow-streamer/crates/opennow-streamer-hid" }
+opennow-streamer-protocol = { path = "../../../opennow-streamer/crates/opennow-streamer-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+str0m = { version = "0.23", default-features = false, features = ["rust-crypto"] }
+subtle = "2"
+thiserror = "2"
+
+# Same as native/opennow-streamer.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+str0m = { path = "../../../opennow-streamer/vendor/str0m" }

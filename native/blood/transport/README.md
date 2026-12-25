@@ -1,0 +1,33 @@
+# transport
+
+The NVST session transport: a port of `opennow-streamer-transport`. Video receive, loss feedback and
+control messages are ported. Input, cursor, audio, microphone and the socket loops are not yet.
+
+Everything that decrypts `needs { base.crypto.Native }`; everything that logs
+`needs { protocol.log.LogSink }`. Provide both once at the root.
+
+## How it differs from the Rust interface
+
+| Rust | Blood | Why |
+|---|---|---|
+| `Instant`, `Duration` | `u64` nanoseconds; instants are `std.perf.now_ns()` | Blood has no such types |
+| `NvstVideoReceiver::new(config)` | `NvstVideoReceiver.new(config, feedback, now)`; get `feedback` from `config.new_feedback(presentation)` | the shared state is a handle the compiler makes you release |
+| `Arc<NvstFeedbackState>`, a lock or atomic per field | `SharedNvstFeedback.with(body)`, one lock | decryption and FEC repair stay outside it |
+| `process_datagram(..) -> Vec<Event>` | appends to an `events` list you pass in | no list per packet |
+| `pause()`, `resume()`, `recover()`, `stop(cause)` | also take `now` | no hidden clock |
+| `eprintln!` in the assembler and FEC queue | collected in `notes`, written by the receiver | those types stay free of services |
+
+A derived `Show` prints `NvstFrameType.I`, not `I`. Enums that reach a log line or an error message
+have their own `Show`.
+
+## Compare with Rust
+
+```sh
+cd transport/parity && cargo build --release && cd ../..
+BLOOD_CPU=generic blood build transport.parity.main -o /tmp/transport-parity
+transport/parity/compare.py transport/parity/target/release/transport-parity /tmp/transport-parity
+```
+
+The Rust program is the shipped receiver, compiled from a copy that `build.rs` makes. It writes the
+traces too, so Rust seals every packet Blood decrypts. `bench.py` in the same folder times both. The
+Rust `allocations` command needs `--features count-allocations`.

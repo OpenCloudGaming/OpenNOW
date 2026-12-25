@@ -172,6 +172,20 @@ pub struct VideoAccessUnitAssembler {
     first_stream_packet_index: Option<u32>
     bytes: Vec<u8>
     max_access_unit_bytes: u64
+    /// Length of the previous frame, to size the next one's buffer once instead of growing it.
+    last_frame_len: u64 = 0
+    /// Lines for stderr that the caller has not taken yet. Each kind is written once per stream.
+    pub notes: Vec<str> = []
+    payload_noted: bool = false
+    access_unit_noted: bool = false
+    invalid_length_noted: bool = false
+}
+
+/// The first bytes of a payload for a diagnostic line.
+priv fn diagnostic_hex(bytes: [u8]) -> str {
+    let limit: u64 = 64
+    if bytes.len() <= limit { return std.text.to_hex(bytes.to_vec()) }
+    "${std.text.to_hex(bytes[..limit].to_vec())}..."
 }
 
 pub fn VideoAccessUnitAssembler.new(codec: NvstVideoCodec, max_access_unit_bytes: u64) -> VideoAccessUnitAssembler {
@@ -205,10 +219,12 @@ pub fn VideoAccessUnitAssembler.push(mut a: VideoAccessUnitAssembler, header: Nv
         fail .AccessUnitTooLarge { limit: a.max_access_unit_bytes }
     }
     let final_packet_start = a.bytes.len()
+    if final_packet_start == 0 { a.bytes.reserve(a.last_frame_len + a.last_frame_len / 4) }
     a.bytes.push_bytes(payload)
     if !end_of_frame { return .None }
 
     let bytes = std.mem.take(mut a.bytes)
+    a.last_frame_len = bytes.len()
     let parsed = try { assembled_video_payload(a.codec, bytes)? } catch {
         reason => {
             a.reset()
@@ -216,12 +232,19 @@ pub fn VideoAccessUnitAssembler.push(mut a: VideoAccessUnitAssembler, header: Nv
         }
     }
     let frame_header_size = parsed.offset
+    if !a.payload_noted {
+        a.payload_noted = true
+        a.notes.push("NVST first ${a.codec.label()} assembled payload: frame=${header.frame_index} bytes=${bytes.len()} frameHeader=$frame_header_size raw=${diagnostic_hex(bytes)}")
+    }
     let legacy_av1 = a.codec is .Av1 && parsed.sender_timing is .None && bytes.len() > 1 && bytes[1] == 0
     if legacy_av1 && bytes[0] == 0x01 {
         let reported = std.bytes.load_u16_le(bytes, 4).to_u64()
         let final_header_size = if frame_header_size > final_packet_start { frame_header_size - final_packet_start } else { 0 }
         if reported > final_header_size && reported <= payload.len() {
             bytes.truncate(final_packet_start + reported)
+        } else if !a.invalid_length_noted {
+            a.invalid_length_noted = true
+            a.notes.push("NVST AV1 final-packet length hint ignored: reported=$reported frameHeader=$final_header_size available=${payload.len().saturating_sub(final_header_size)}")
         }
     }
     let expected: Option<u64> = if legacy_av1 && bytes[0] == 0x81 {
@@ -249,6 +272,11 @@ pub fn VideoAccessUnitAssembler.push(mut a: VideoAccessUnitAssembler, header: Nv
         fail .AccessUnitTooLarge { limit: a.max_access_unit_bytes }
     }
     strip_trailing_access_unit_delimiter(a.codec, mut bytes)
+    if !a.access_unit_noted {
+        a.access_unit_noted = true
+        let frame_type = if parsed.frame_type is .Some(kind) { "Some($kind)" } else { "None" }
+        a.notes.push("NVST first ${a.codec.label()} access unit: frame=${header.frame_index} bytes=${bytes.len()} frameType=$frame_type raw=${diagnostic_hex(bytes)}")
+    }
     a.current_frame = .None
     let first_stream_packet_index = a.first_stream_packet_index ?? 0
     a.first_stream_packet_index = .None
