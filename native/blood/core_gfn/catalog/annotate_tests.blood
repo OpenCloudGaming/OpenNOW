@@ -1,0 +1,20 @@
+namespace core_gfn.gfn
+
+/// Rust has no test of the method itself, only of the list and of the matching.
+test "a response is annotated from the list the service downloads" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let (requests, results) = serve(rig.server, [(200, r#"{"data":[{"type":"Game","name":"Doom","dlss super resolution":"Yes"}]}"#)]) { =>
+            let response = js(r#"{"games":[{"title":"Doom","variants":[],"launchAppId":null},{"title":"Other","variants":[],"launchAppId":null}]}"#)
+            rig.s.annotate_dlss(mut response, js("{}"))
+            [response.clone()]
+        }
+        assert requests.len() == 1
+        assert requests[0].starts_with("GET /dlss ")
+        assert results[0].index("games").index_at(0).index("dlss").is_object()
+        assert results[0].index("games").index_at(1).to_value().to_text().contains("\"dlss\":null")
+    }
+}
