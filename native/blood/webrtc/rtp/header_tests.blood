@@ -1,0 +1,142 @@
+namespace webrtc.rtp
+
+priv const HB1: [u8; 48] = [
+    176, 111, 183, 152, 0, 0, 39, 16, 46, 87, 21, 249, 0xBE, 0xDE, 0, 4, 16, 170, 34, 254,
+    32, 106, 49, 0, 0, 66, 120, 89, 106, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+priv const HB2: [u8; 48] = [
+    176, 111, 183, 153, 0, 0, 46, 224, 46, 87, 21, 249, 0xBE, 0xDE, 0, 4, 16, 171, 34, 254,
+    134, 208, 49, 0, 2, 66, 120, 89, 106, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+priv const HB3: [u8; 48] = [
+    176, 111, 183, 154, 0, 0, 54, 176, 46, 87, 21, 249, 0xBE, 0xDE, 0, 4, 16, 172, 34, 254,
+    32, 106, 49, 0, 1, 66, 120, 89, 106, 0, 0, 0, 9, 10, 11, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+priv const TWO1: [u8; 52] = [
+    176, 111, 183, 152, 0, 0, 39, 16, 46, 87, 21, 249, 0x10, 0x01, 0, 5, 1, 1, 170, 2, 3,
+    254, 32, 106, 3, 2, 0, 0, 4, 3, 120, 89, 106, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+priv const TWO2: [u8; 52] = [
+    176, 111, 183, 153, 0, 0, 46, 224, 46, 87, 21, 249, 0x10, 0x02, 0, 5, 1, 1, 171, 2, 3,
+    254, 134, 208, 3, 2, 0, 2, 4, 3, 120, 89, 106, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+priv const TWO3: [u8; 52] = [
+    176, 111, 183, 154, 0, 0, 54, 176, 46, 87, 21, 249, 0x10, 0x03, 0, 5, 1, 1, 172, 2, 3,
+    254, 32, 106, 3, 2, 0, 1, 4, 3, 120, 89, 106, 0, 0, 0, 9, 10, 11, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+]
+
+priv fn chrome_header(seq: u16, timestamp: u32, send_us: u64, level: i8, cc: u16, header_len: u64) -> RtpHeader {
+    RtpHeader {
+        has_padding: true, payload_type: webrtc.media.Pt.new(111), sequence_number: seq, timestamp, ssrc: Ssrc.new(777459193), header_len
+        ext_vals: ExtensionValues {
+            mid: .Some(webrtc.media.Mid.from_str("xYj")), abs_send_time: .Some(send_us * 1000), voice_activity: .Some(true)
+            audio_level: .Some(level), transport_cc: .Some(cc)
+        }
+    }
+}
+
+test "parse rtp headers" {
+    let exts = ExtensionMap.standard()
+    assert RtpHeader.parse(HB1, exts) == .Some(chrome_header(47000, 10000, 63531654, -42, 0, 32))
+    assert RtpHeader.parse(HB2, exts) == .Some(chrome_header(47001, 12000, 63631652, -43, 2, 32))
+    assert RtpHeader.parse(HB3, exts) == .Some(chrome_header(47002, 14000, 63531654, -44, 1, 32))
+}
+
+test "parse rtp headers two byte form" {
+    let exts = ExtensionMap.standard()
+    assert RtpHeader.parse(TWO1, exts) == .Some(chrome_header(47000, 10000, 63531654, -42, 0, 36))
+    assert RtpHeader.parse(TWO2, exts) == .Some(chrome_header(47001, 12000, 63631652, -43, 2, 36))
+    assert RtpHeader.parse(TWO3, exts) == .Some(chrome_header(47002, 14000, 63531654, -44, 1, 36))
+}
+
+test "a cut off header is refused" {
+    let exts = ExtensionMap.standard()
+    for n in 0..32u64 { assert RtpHeader.parse(HB1[..n], exts).is_none() }
+}
+
+priv fn written(h: RtpHeader, exts: ExtensionMap) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(2000, 0)
+    let n = h.write_to(mut buf, exts)
+    buf.truncate(n)
+    buf
+}
+
+priv fn level_header(seq: u16, timestamp: u32, level: i8, marker: bool) -> RtpHeader {
+    RtpHeader {
+        payload_type: webrtc.media.Pt.new(33), sequence_number: seq, timestamp, ssrc: Ssrc.new(44), marker
+        ext_vals: ExtensionValues { audio_level: .Some(level), voice_activity: .Some(false) }
+    }
+}
+
+test "write rtp headers" {
+    let exts = ExtensionMap.empty()
+    exts.set(3, .AudioLevel)
+    assert written(level_header(47_000, 10_000, -42, false), exts) == [144, 33, 183, 152, 0, 0, 39, 16, 0, 0, 0, 44, 0xBE, 0xDE, 0, 1, 48, 170, 0, 0]
+    assert written(level_header(47_001, 12_000, -43, true), exts) == [144, 161, 183, 153, 0, 0, 46, 224, 0, 0, 0, 44, 0xBE, 0xDE, 0, 1, 48, 171, 0, 0]
+    assert written(level_header(47_002, 14_000, -44, false), exts) == [144, 33, 183, 154, 0, 0, 54, 176, 0, 0, 0, 44, 0xBE, 0xDE, 0, 1, 48, 172, 0, 0]
+}
+
+test "write rtp headers two byte form" {
+    let exts = ExtensionMap.empty()
+    exts.set(15, .AudioLevel)
+    assert written(level_header(47_000, 10_000, -42, false), exts) == [144, 33, 183, 152, 0, 0, 39, 16, 0, 0, 0, 44, 0x10, 0x00, 0, 1, 15, 1, 170, 0]
+    assert written(level_header(47_001, 12_000, -43, true), exts) == [144, 161, 183, 153, 0, 0, 46, 224, 0, 0, 0, 44, 0x10, 0x00, 0, 1, 15, 1, 171, 0]
+    assert written(level_header(47_002, 14_000, -44, false), exts) == [144, 33, 183, 154, 0, 0, 54, 176, 0, 0, 0, 44, 0x10, 0x00, 0, 1, 15, 1, 172, 0]
+}
+
+priv fn csrc_header(csrc_count: u64, csrc: [u32; 15], header_len: u64) -> RtpHeader {
+    RtpHeader {
+        csrc_count, csrc, payload_type: webrtc.media.Pt.new(33), sequence_number: 47_000, timestamp: 10_000, ssrc: Ssrc.new(44), header_len
+        ext_vals: ExtensionValues { audio_level: .Some(-42), voice_activity: .Some(true) }
+    }
+}
+
+test "rtp headers with csrc" {
+    let exts = ExtensionMap.empty()
+    exts.set(3, .AudioLevel)
+    let three = csrc_header(3, [100, 0x12_34_56_78, 0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 32)
+    let wire = written(three, exts)
+    assert wire == [
+        147, 33, 183, 152, 0, 0, 39, 16, 0, 0, 0, 44, 0, 0, 0, 100, 0x12, 0x34, 0x56, 0x78,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xBE, 0xDE, 0, 1, 48, 170, 0, 0,
+    ]
+    assert RtpHeader.parse(wire, exts) == .Some(three)
+
+    let full = csrc_header(15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 80)
+    let wire2 = written(full, exts)
+    assert wire2 == [
+        159, 33, 183, 152, 0, 0, 39, 16, 0, 0, 0, 44,
+        0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4,
+        0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8,
+        0, 0, 0, 9, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, 12,
+        0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 0, 15,
+        0xBE, 0xDE, 0, 1, 48, 170, 0, 0,
+    ]
+    assert RtpHeader.parse(wire2, exts) == .Some(full)
+}
+
+test "generate one length padding packet" {
+    let buf: Vec<u8> = Vec.filled(255, 6)
+    assert RtpHeader.create_padding_packet(mut buf, 10, 1, 16) == 16
+    assert buf[10..26] == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16][..]
+    assert RtpHeader.create_padding_packet(mut buf, 10, 255, 16) == 240
+    assert RtpHeader.create_padding_packet(mut buf, 10, 0, 16) == 0
+}
+
+priv fn unpadded(b: [u8]) -> Option<Vec<u8>> {
+    if RtpHeader.unpad_payload(b) is .Some(d) { .Some(d.to_vec()) } else { .None }
+}
+
+test "truncate off srtp padding" {
+    assert unpadded([1, 2, 3, 4, 0]) == .Some([1, 2, 3, 4, 0])
+    assert unpadded([1, 2, 3, 4, 1]) == .Some([1, 2, 3, 4])
+    assert unpadded([1, 2, 3, 4, 2]) == .Some([1, 2, 3])
+    assert unpadded([1, 2, 3, 4, 3]) == .Some([1, 2])
+    assert unpadded([1, 2, 3, 4, 4]) == .Some([1])
+    assert unpadded([1, 2, 3, 4, 5]) == .Some([])
+    assert unpadded([1, 2, 3, 4, 6]).is_none()
+    assert unpadded([1, 2, 3, 4, 255]).is_none()
+    assert unpadded([0]) == .Some([0])
+    assert unpadded([1]) == .Some([])
+    assert unpadded([]) == .Some([])
+}

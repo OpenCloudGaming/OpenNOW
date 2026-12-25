@@ -6,6 +6,13 @@ pub struct Ssrc { pub value: u32 }
 
 pub fn Ssrc.new(value: u32) -> Ssrc { Ssrc { value } }
 
+/// A random SSRC, never the probe's 0.
+pub fn Ssrc.random(mut rng: webrtc.Rng) -> Ssrc {
+    let value = rng.next_u32()
+    while value == 0 { value = rng.next_u32() }
+    Ssrc { value }
+}
+
 /// SSRC 0 is what a bandwidth probe uses before a stream exists.
 pub fn Ssrc.is_probe(s: Ssrc) -> bool { s.value == 0 }
 
@@ -31,6 +38,8 @@ pub fn SeqNo.inc(mut s: SeqNo) -> SeqNo {
     s.value += 1
     n
 }
+
+pub fn SeqNo.is_max(s: SeqNo) -> bool { s == SeqNo.MAX }
 
 pub fn SeqNo.as_u16(s: SeqNo) -> u16 { s.value.to_u16() }
 
@@ -64,6 +73,8 @@ pub struct ExtensionValues {
     pub video_orientation: Option<VideoOrientation> = .None
     pub video_content_type: Option<u8> = .None
     pub tx_time_offs: Option<u32> = .None
+    /// Unix nanoseconds. After parsing it is only the time within a 64-second span, until
+    /// [[ExtensionValues.update_absolute_send_time]].
     pub abs_send_time: Option<u64> = .None
     pub abs_capture_time: Option<AbsCaptureTime> = .None
     pub transport_cc: Option<u16> = .None

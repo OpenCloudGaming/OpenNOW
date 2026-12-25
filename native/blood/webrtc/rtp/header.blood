@@ -1,0 +1,97 @@
+/// The RTP header (RFC 3550, section 5.1), its padding and the RTX sequence number.
+namespace webrtc.rtp
+
+/// The largest padding packet, a multiple of the AES block as libwebrtc has it.
+pub const MAX_BLANK_PADDING_PAYLOAD_SIZE: u64 = 240
+
+/// Reads the header at the front of a packet. `.None` when it is cut short or not RTP.
+pub fn RtpHeader.parse(buf: [u8], exts: ExtensionMap) -> Option<RtpHeader> {
+    let len = buf.len()
+    if len < 12 || buf[0] >> 6 != 2 { return .None }
+    let csrc_count = (buf[0] & 15).to_u64()
+    let at = 12 + 4 * csrc_count
+    if len < at { return .None }
+    let csrc: [u32; 15] = [0; 15]
+    for i in 0..csrc_count { csrc[i] = get_u32(buf, 12 + 4 * i) }
+    let h = RtpHeader {
+        has_padding: buf[0] & 32 != 0
+        has_extension: buf[0] & 16 != 0
+        csrc_count
+        marker: buf[1] & 128 != 0
+        payload_type: webrtc.media.Pt { value: buf[1] & 127 }
+        sequence_number: get_u16(buf, 2)
+        timestamp: get_u32(buf, 4)
+        ssrc: get_ssrc(buf, 8)
+        csrc
+        header_len: at
+    }
+    if h.has_extension {
+        if len < at + 4 { return .None }
+        let profile = get_u16(buf, at)
+        let two_byte = profile & 0xFFF0 == TWO_BYTE_FORM
+        if !two_byte && profile != ONE_BYTE_FORM { return .None }
+        let end = at + 4 + get_u16(buf, at + 2).to_u64() * 4
+        if len < end { return .None }
+        parse_extensions(exts, buf[at + 4..end], two_byte, mut h.ext_vals)
+        h.header_len = end
+    }
+    .Some(h)
+}
+
+/// Writes the header with the extensions `exts` maps, and returns its length, a multiple of 4.
+pub fn RtpHeader.write_to(h: RtpHeader, mut buf: [u8], exts: ExtensionMap) -> u64 {
+    assert h.csrc_count <= 15
+    assert h.payload_type.value <= 127
+    buf[0] = 128 | (if h.has_padding { 32 } else { 0 }) | (if h.has_extension { 16 } else { 0 }) | h.csrc_count.to_u8()
+    buf[1] = h.payload_type.value | (if h.marker { 128 } else { 0 })
+    put_u16(mut buf, 2, h.sequence_number)
+    put_u32(mut buf, 4, h.timestamp)
+    put_u32(mut buf, 8, h.ssrc.value)
+    for i in 0..h.csrc_count { put_u32(mut buf, 12 + 4 * i, h.csrc[i]) }
+    let start = 12 + 4 * h.csrc_count
+    let two_byte = exts.needs_two_byte_form()
+    put_u16(mut buf, start, if two_byte { TWO_BYTE_FORM } else { ONE_BYTE_FORM })
+    let end = write_extensions(exts, mut buf, start + 4, h.ext_vals, two_byte)
+    while end % 4 != 0 {
+        buf[end] = 0
+        end += 1
+    }
+    put_u16(mut buf, start + 2, ((end - start - 4) / 4).to_u16())
+    end
+}
+
+/// Turns the packet behind a written header into pure padding, `pad_len` rounded up to
+/// `block_size` and capped, and returns the padding length. Zero stays zero.
+pub fn RtpHeader.create_padding_packet(mut buf: [u8], header_len: u64, pad_len: u8, block_size: u64) -> u64 {
+    if pad_len == 0 { return 0 }
+    let pad = std.num.min((pad_len.to_u64() + block_size - 1) / block_size * block_size, MAX_BLANK_PADDING_PAYLOAD_SIZE)
+    buf[0] |= 32
+    for i in 0..pad - 1 { buf[header_len + i] = 0 }
+    buf[header_len + pad - 1] = pad.to_u8()
+    pad
+}
+
+/// The payload without its padding, or `.None` when the padding claims more than there is.
+pub fn RtpHeader.unpad_payload(buf: [u8]) -> Option<[u8]> {
+    if buf.is_empty() { return .Some(buf) }
+    let pad = buf[buf.len() - 1].to_u64()
+    if pad > buf.len() { return .None }
+    .Some(buf[..buf.len() - pad])
+}
+
+/// The sequence number an RTX payload starts with. `.None` for a padding packet without one.
+pub fn RtpHeader.read_original_sequence_number(buf: [u8]) -> Option<u16> {
+    if buf.len() < 2 { .None } else { .Some(get_u16(buf, 0)) }
+}
+
+/// Puts the sequence number of the resent packet at `at`, before its payload, and returns its size.
+pub fn RtpHeader.write_original_sequence_number(mut buf: [u8], at: u64, seq_no: SeqNo) -> u64 {
+    put_u16(mut buf, at, seq_no.as_u16())
+    2
+}
+
+/// The full sequence number of this packet, given the last one of its stream.
+pub fn RtpHeader.extend_sequence_number(h: RtpHeader, previous: Option<SeqNo>) -> SeqNo {
+    let last: Option<u64> = if previous is .Some(p) { .Some(p.value) } else { .None }
+    SeqNo { value: extend_u16(last, h.sequence_number) }
+}
