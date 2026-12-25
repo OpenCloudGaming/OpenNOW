@@ -21,6 +21,8 @@ keeps its Rust name, arguments and error cases.
 | `av/` | FFmpeg bindings. `generated.blood` comes from `tools/avgen.py`, the fixtures from `tools/fixturegen.py`; `state.c` holds the state Blood has no place for |
 | `ffmpeg_decoder`, `vaapi_probe`, `cuda_probe` | Decoding through libavcodec, which render node suits it, and what NVIDIA's driver decodes |
 | `vulkan_device`, `vulkan_select`, `vulkan_copy` | The device shared with Qt, how it is chosen, and the copies the presenter keeps |
+| `v4l2/` | The stateful H.264 decoder of boards such as the Raspberry Pi, and the probe for request API decoders. `device` is every system call it makes, `queue` the mapped buffers, `format` what the driver negotiated |
+| `mediacodec/` | The client of the Android bridge that decodes in MediaCodec. `wire` is its socket protocol |
 | `h264/` | The H.264 parser, picture buffer and decoding process of cros-codecs. It does no I/O: it returns the commands a backend runs |
 | `vaapi/`, `vaapi_decoder` | libva bindings, the backend that runs those commands, and H.264 decoding on it |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
@@ -142,6 +144,30 @@ Both need `ffmpeg` with libx264, and the second `cc` and `libva-dev`. From `nati
 BLOOD_CPU=generic blood build platform_linux.parity.main -o /tmp/linux-parity
 python3 platform_linux/parity/h264/compare.py platform_linux/parity/h264/target/release/h264-parity /tmp/linux-parity
 python3 platform_linux/parity/vaapi/compare.py platform_linux/parity/vaapi/target/release/vaapi-parity /tmp/linux-parity
+```
+
+## V4L2 and MediaCodec
+
+`v4l2/uapi.blood` holds the kernel's structs and `ioctl` numbers. After changing it, run
+`tools/v4l2_layout.py cc aarch64-linux-gnu-gcc`, which has both compilers check every size and offset
+against the kernel headers. Tests put a scripted device in place of `v4l2.Device`, and a socket server in
+place of the bridge.
+
+`V4l2RequestDevice` and `ProbeError` carry what Rust returned as tuples and strings. The decoders do not
+implement what Rust's trait only defaulted: `V4l2Decoder` has no `close`, and neither has `reset_in_place`.
+
+`parity/decoders/` runs both decoders and the probes from the same commands as the Rust crate.
+`compare_mediacodec.py` answers both from a scripted bridge, damaged replies included, and compares what they
+print and send. `compare_v4l2.sh` boots a virtual machine with the kernel's `vicodec` and `visl` test drivers
+and compares every frame and error; its header says what it needs. It takes about ten minutes without KVM. No test driver decodes H.264, so that
+and a real bridge need a device. The program also runs there, for example
+`echo devices | /tmp/linux-parity decoders`.
+
+```sh
+(cd platform_linux/parity/decoders && cargo build --release)
+BLOOD_CPU=generic blood build platform_linux.parity.main -o /tmp/linux-parity
+python3 platform_linux/parity/decoders/compare_mediacodec.py platform_linux/parity/decoders/target/release/decoders-parity /tmp/linux-parity
+platform_linux/parity/decoders/compare_v4l2.sh KERNEL platform_linux/parity/decoders/target/release/decoders-parity /tmp/linux-parity
 ```
 
 ## Audio comparisons
