@@ -1,2 +1,0 @@
-/// Port of opennow-streamer-ffi: the C ABI Qt links.
-namespace streamer_ffi

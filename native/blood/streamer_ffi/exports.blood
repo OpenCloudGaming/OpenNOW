@@ -1,0 +1,124 @@
+/// The functions of `opennow_streamer_ffi.h`. Each asks the guard to run its call, so that a trap comes back as
+/// `OPENNOW_STREAMER_PANIC`.
+namespace streamer_ffi
+
+/// The functions that can be called, and the engine's thread.
+@repr(u32) @derive(Copy, Eq, Show)
+enum Call {
+    Worker, SetLogFile, VulkanCreate, VulkanInfo, VulkanDestroy, Create, Destroy, Send, Key, Text, MouseRelative, MouseAbsolute, MouseButton, MouseWheel
+    Gamepad, LocalAction, CaptureActive, SdlClaims, SonySnapshot, HidInventory, HidReport, HidOutput, HidAdmissions, GraphicsContext, AcquireFrame
+    RecordFrame, ReleaseFrame, SceneShutdown, PresentationConfig, PresentationSample
+}
+
+shareable extern service Guard {
+    fn run(call: Call, a: u64, b: u64, c: u64, d: u64, e: u64, mut message: [u8], mut used: u64) -> i32 = "opennow_ffi_guard";
+}
+
+/// The status of a call, after a trap is in the log.
+fn guarded(call: Call, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32 needs { Guard, protocol.log.LogSink } {
+    let message: [u8; 512] = [0; 512]
+    let used = 0u64
+    let status = Guard.run(call, a, b, c, d, e, mut message, mut used)
+    if used > 0 { protocol.log.log_line("ERROR", "engine", "internal panic in $call: ${plain_text(std.text.from_utf8_lossy(message[..used]), 512)}") }
+    status
+}
+
+/// The guard's way back in.
+@export("opennow_ffi_run")
+pub fn run_call(call: Call, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } { run(call, a, b, c, d, e).code() } }
+}
+
+priv fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+@export("opennow_streamer_set_log_file")
+pub fn c_set_log_file(path: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.SetLogFile, path, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_vulkan_device_create")
+pub fn c_vulkan_device_create(output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.VulkanCreate, output, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_vulkan_device_info")
+pub fn c_vulkan_device_info(handle: u64, output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.VulkanInfo, handle, output, 0, 0, 0) } }
+
+@export("opennow_streamer_vulkan_device_destroy")
+pub fn c_vulkan_device_destroy(handle: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.VulkanDestroy, handle, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_create")
+pub fn c_create(config: u64, output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.Create, config, output, 0, 0, 0) } }
+
+@export("opennow_streamer_destroy")
+pub fn c_destroy(handle: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.Destroy, handle, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_send")
+pub fn c_send(handle: u64, bytes: u64, length: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.Send, handle, bytes, length, 0, 0) } }
+
+@export("opennow_streamer_submit_key")
+pub fn c_submit_key(handle: u64, virtual_key: u16, modifiers: u16, pressed: bool) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.Key, handle, virtual_key.to_u64(), modifiers.to_u64(), flag(pressed), 0) } }
+
+@export("opennow_streamer_submit_text")
+pub fn c_submit_text(handle: u64, text: u64, length: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.Text, handle, text, length, 0, 0) } }
+
+@export("opennow_streamer_submit_mouse_relative")
+pub fn c_submit_mouse_relative(handle: u64, delta_x: i16, delta_y: i16) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.MouseRelative, handle, delta_x.to_u64(), delta_y.to_u64(), 0, 0) } }
+
+@export("opennow_streamer_submit_mouse_absolute")
+pub fn c_submit_mouse_absolute(handle: u64, x: u16, y: u16, width: u16, height: u16) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.MouseAbsolute, handle, x.to_u64(), y.to_u64(), width.to_u64(), height.to_u64()) } }
+
+@export("opennow_streamer_submit_mouse_button")
+pub fn c_submit_mouse_button(handle: u64, button: u8, pressed: bool) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.MouseButton, handle, button.to_u64(), flag(pressed), 0, 0) } }
+
+@export("opennow_streamer_submit_mouse_wheel")
+pub fn c_submit_mouse_wheel(handle: u64, delta_x: i16, delta_y: i16) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.MouseWheel, handle, delta_x.to_u64(), delta_y.to_u64(), 0, 0) } }
+
+@export("opennow_streamer_submit_local_action")
+pub fn c_submit_local_action(handle: u64, action: u32) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.LocalAction, handle, action.to_u64(), 0, 0, 0) } }
+
+@export("opennow_streamer_set_capture_active")
+pub fn c_set_capture_active(handle: u64, active: bool, relative_mouse: bool, window: u64, raw_input_active: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.CaptureActive, handle, flag(active), flag(relative_mouse), window, raw_input_active) } }
+
+@export("opennow_streamer_replace_sdl_device_claims")
+pub fn c_replace_sdl_device_claims(handle: u64, claims: u64, count: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.SdlClaims, handle, claims, count, 0, 0) } }
+
+@export("opennow_streamer_submit_sony_snapshot")
+pub fn c_submit_sony_snapshot(handle: u64, snapshot: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.SonySnapshot, handle, snapshot, 0, 0, 0) } }
+
+@export("opennow_streamer_replace_generic_hid_inventory")
+pub fn c_replace_generic_hid_inventory(handle: u64, interfaces: u64, count: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.HidInventory, handle, interfaces, count, 0, 0) } }
+
+@export("opennow_streamer_submit_generic_hid_report")
+pub fn c_submit_generic_hid_report(handle: u64, report: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.HidReport, handle, report, 0, 0, 0) } }
+
+@export("opennow_streamer_take_generic_hid_output")
+pub fn c_take_generic_hid_output(handle: u64, output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.HidOutput, handle, output, 0, 0, 0) } }
+
+@export("opennow_streamer_get_generic_hid_admissions")
+pub fn c_get_generic_hid_admissions(handle: u64, admissions: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.HidAdmissions, handle, admissions, 0, 0, 0) } }
+
+@export("opennow_streamer_set_graphics_context")
+pub fn c_set_graphics_context(handle: u64, context: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.GraphicsContext, handle, context, 0, 0, 0) } }
+
+@export("opennow_streamer_acquire_latest_frame")
+pub fn c_acquire_latest_frame(handle: u64, output: u64, info: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.AcquireFrame, handle, output, info, 0, 0) } }
+
+@export("opennow_streamer_record_frame")
+pub fn c_record_frame(handle: u64, frame: u64, command: u64, output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.RecordFrame, handle, frame, command, output, 0) } }
+
+@export("opennow_streamer_release_frame")
+pub fn c_release_frame(frame: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.ReleaseFrame, frame, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_scene_graph_shutdown")
+pub fn c_scene_graph_shutdown(handle: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.SceneShutdown, handle, 0, 0, 0, 0) } }
+
+@export("opennow_streamer_get_presentation_config")
+pub fn c_get_presentation_config(handle: u64, output: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.PresentationConfig, handle, output, 0, 0, 0) } }
+
+@export("opennow_streamer_submit_presentation_sample")
+pub fn c_submit_presentation_sample(handle: u64, sample: u64) -> i32 { provide { Guard, protocol.log.LogSink } { guarded(.PresentationSample, handle, sample, 0, 0, 0) } }
+
+@export("opennow_streamer_submit_gamepad")
+pub fn c_submit_gamepad(
+    handle: u64, controller: u8, bitmap: u16, buttons: u16, left_trigger: u8, right_trigger: u8, left_x: i16, left_y: i16, right_x: i16, right_y: i16,
+) -> i32 {
+    let (pressed, leaned) = pack_gamepad(bitmap, buttons, left_trigger, right_trigger, [left_x, left_y, right_x, right_y])
+    provide { Guard, protocol.log.LogSink } { guarded(.Gamepad, handle, controller.to_u64(), pressed, leaned, 0) }
+}

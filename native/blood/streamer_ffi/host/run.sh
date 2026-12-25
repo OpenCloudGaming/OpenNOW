@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Runs host.c against the Blood library, then against one with deliberate faults. With the path of a Rust library
+# as second argument, also checks that both print the same. Usage: run.sh WORK [RUST_LIBRARY]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+blood_root=$(cd "$here/../.." && pwd)
+header=$(cd "$blood_root/../opennow-streamer/crates/opennow-streamer-ffi/include" && pwd)
+work=$1
+rust=${2:-}
+mkdir -p "$work"/{good,faulty,rust}
+export BLOOD_CPU=${BLOOD_CPU:-generic}
+
+build() { (cd "$1" && blood build streamer_ffi --release --emit cdylib -o "$2/libopennow_streamer_ffi.so"); }
+link() { cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$here/host.c" -L"$1" -lopennow_streamer_ffi -Wl,-rpath,"$1" -pthread -o "$1/host"; }
+
+build "$blood_root" "$work/good"
+link "$work/good"
+"$work/good/host" run >"$work/good/output"
+cat "$work/good/output"
+
+if [[ -n $rust ]]; then
+    cp "$rust" "$work/rust/libopennow_streamer_ffi.so"
+    link "$work/rust"
+    echo "--- Rust"
+    LD_LIBRARY_PATH=$(dirname "$rust") "$work/rust/host" run >"$work/rust/output"
+    diff "$work/rust/output" "$work/good/output" && echo "the Rust and Blood libraries print the same"
+fi
+
+rm -rf "$work/source"
+cp -r "$blood_root" "$work/source"
+python3 "$here/add_faults.py" "$work/source/streamer_ffi/streamer.blood"
+build "$work/source" "$work/faulty"
+link "$work/faulty"
+echo "--- faults"
+rm -f "$work/faulty/log"
+"$work/faulty/host" trap "$work/faulty/log"
+grep "internal panic" "$work/faulty/log"

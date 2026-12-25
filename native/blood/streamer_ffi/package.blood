@@ -5,6 +5,13 @@ Package {
         Dep { name: "engine", allow_ffi: true }
         Dep { name: "hid", allow_ffi: true }
         Dep { name: "platform", allow_ffi: true }
+        Dep { name: "platform_linux", allow_ffi: true }
+        Dep { name: "platform_windows", allow_ffi: true }
         Dep { name: "protocol", allow_ffi: true }
+        Dep { name: "transport", allow_ffi: true }
     ]
+    ffi: Ffi {
+        symbols: ["@indirect", "opennow_*"]
+        common: Link { c_sources: ["guard.c"] }
+    }
 }

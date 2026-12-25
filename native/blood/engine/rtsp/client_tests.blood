@@ -132,3 +132,22 @@ test "HTTP refusals say what failed without quoting the answer" {
         assert code == (if status == 401 || status == 403 { "nvst-signaling-forbidden" } else { "nvst-signaling-rejected" })
     }
 }
+
+test "a request to a seat that is gone fails, and does not end the program" {
+    if std.os.target() is .Windows { return }
+    provide { std.Unsafe } { provide { Bench, std.sys.ProcSys } {
+        // As in Qt's process, where nothing ignores SIGPIPE.
+        let before = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+        defer { let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, before) }
+        let link = linked(1)?
+        let Link { client, far } = move link
+        defer client.release()
+        base.net.Stream.close(move far)
+        let refused = false
+        for _ in 0..200 {
+            if (try client.send_all(.Text("OPTIONS"))) is .Err(_) { refused = true }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert refused
+    } }
+}

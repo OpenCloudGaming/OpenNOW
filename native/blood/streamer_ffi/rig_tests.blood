@@ -1,0 +1,160 @@
+/// A streamer without a decoder, and a shell that keeps what it hears.
+namespace streamer_ffi
+
+bundle Bench = { Host, platform_linux.sys.C, Ears }
+
+priv linear struct Ear { messages: std.sync.Sink<std.json.Value>, cursors: std.sync.Sink<platform.CursorUpdate>, frames: Shared<std.sync.Atomic<u64>> }
+
+priv const EAR: std.hot.BoxKey<Ear> = std.hot.box_key<Ear>()
+
+extern service Ears {
+    @c_symbol("opennow_ffi_test_message")
+    fn hear_message() -> std.ffi.CFn<fn([u8], u64)>;
+    @c_symbol("opennow_ffi_test_cursor")
+    fn hear_cursor() -> std.ffi.CFn<fn([u8], [u8], u64)>;
+    @c_symbol("opennow_ffi_test_frame")
+    fn hear_frame() -> std.ffi.CFn<fn(u64)>;
+}
+
+priv fn listen(raw: u64) -> Ear {
+    loop {
+        match move std.hot.try_box_lease(raw, EAR) {
+            .Claimed(claimed) => {
+                let (lease, ear) = move claimed
+                let held = Ear { messages: ear.messages.share(), cursors: ear.cursors.share(), frames: ear.frames.share() }
+                std.hot.box_restore(move lease, move ear)
+                return held
+            }
+            .Invalid => assert false
+            .Busy => {}
+        }
+    }
+}
+
+priv fn Ear.release(move e: Ear) {
+    let Ear { messages, cursors, frames } = move e
+    std.sync.Sink.release(move messages)
+    std.sync.Sink.release(move cursors)
+    Shared.release_atomic(move frames)
+}
+
+@c_fn("opennow_ffi_test_message")
+priv fn on_message(bytes: [u8], ear: u64) {
+    let held = listen(ear)
+    let value = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? std.json.Value.Null
+    let _ = held.messages.send(value).is_ok()
+    held.release()
+}
+
+@c_fn("opennow_ffi_test_cursor")
+priv fn on_cursor(start_id: [u8], bytes: [u8], ear: u64) {
+    let held = listen(ear)
+    let _ = held.cursors.send(platform.CursorUpdate { start_id: std.text.from_utf8_lossy(start_id), bytes: bytes.to_vec() }).is_ok()
+    held.release()
+}
+
+@c_fn("opennow_ffi_test_frame")
+priv fn on_frame(ear: u64) {
+    let held = listen(ear)
+    held.frames.with { count => count.fetch_add(1, .Relaxed) }
+    held.release()
+}
+
+/// The shell's side: its callbacks take a message only once there is room for it.
+linear struct Listener { heard: std.sync.Channel<std.json.Value>, pointed: std.sync.Channel<platform.CursorUpdate>, frames: Shared<std.sync.Atomic<u64>>, ear: u64 }
+
+fn Listener.new(room: u64) -> Listener {
+    let heard = std.sync.Channel.new<std.json.Value>(room)
+    let pointed = std.sync.Channel.new<platform.CursorUpdate>(room)
+    let frames = Shared.new_atomic<u64>(0)
+    let ear: u64 = match move std.hot.try_box_new_shared_with_key(Ear { messages: heard.sink(), cursors: pointed.sink(), frames: frames.share() }, EAR) {
+        .Ok(raw) => raw
+        .Err(refused) => {
+            refused.release()
+            0
+        }
+    }
+    assert ear != 0
+    Listener { heard: move heard, pointed: move pointed, frames: move frames, ear }
+}
+
+fn Listener.release(move l: Listener) {
+    let Listener { heard, pointed, frames, ear } = move l
+    std.hot.box_into_inner<Ear>(ear).release()
+    heard.release()
+    pointed.release()
+    Shared.release_atomic(move frames)
+}
+
+fn Listener.frames(l: Listener) -> u64 { l.frames.with { count => count.load(.Relaxed) } }
+
+fn Listener.next(l: Listener) -> std.json.Value { match l.heard.recv_timeout(5_000_000_000) { .Ok(value) => value, .Err(_) => .Null } }
+
+/// The answer to `id`, past any other message.
+fn Listener.answer(l: Listener, id: str) -> std.json.Value {
+    loop {
+        let value = l.next()
+        if value == .Null || said(value, "id") == id { return value }
+    }
+}
+
+fn said(value: std.json.Value, key: str) -> str { engine.json.str_at(value, key) ?? "" }
+
+fn Listener.config(l: Listener) -> Config needs { Ears } {
+    Config {
+        abi_version: ABI_VERSION, struct_size: std.mem.size_of<Config>(), command_queue_capacity: 4, response_queue_capacity: 4, event_queue_capacity: 4
+        max_command_bytes: 4096, response_callback: Ears.hear_message().raw(), event_callback: 0, frame_available_callback: Ears.hear_frame().raw()
+        cursor_callback: 0, user_data: l.ear, vulkan_device: 0, windows_adapter_luid: 0
+    }
+}
+
+fn without_decoder() -> EngineParts { EngineParts { without_decoder: true, input: platform.CapturedInputQueue.new(), vulkan: .None, adapter: .None } }
+
+linear struct Rig { listener: Listener, handle: u64, streamer: Streamer, memory: platform_linux.sys.Scratch }
+
+fn Rig.new(room: u64 = 32) -> Rig needs { Bench } {
+    let listener = Listener.new(room)
+    let handle = open(listener.config(), without_decoder()).ok() ?? 0
+    match move hold(handle) {
+        .Some(streamer) => Rig { listener: move listener, handle, streamer: move streamer, memory: platform_linux.sys.Scratch.new() }
+        .None => {
+            listener.release()
+            assert false
+        }
+    }
+}
+
+/// Destroys the streamer, unless the test has.
+fn Rig.release(move r: Rig) needs { Bench } {
+    let Rig { listener, handle, streamer, memory } = move r
+    streamer.release()
+    let _ = destroy(handle)
+    listener.release()
+    memory.release()
+}
+
+/// An address in C memory that holds `value`.
+fn Rig.put<T: std.Copy>(mut r: Rig, move value: T) -> u64 needs { platform_linux.sys.C, std.Unsafe } {
+    let at = r.memory.reserve(std.mem.size_of<T>())
+    std.ffi.MutPtr.from_raw<T>(at).write(move value)
+    at
+}
+
+fn Rig.put_all<T: std.Copy>(mut r: Rig, values: [T]) -> u64 needs { platform_linux.sys.C, std.Unsafe } {
+    let at = r.memory.reserve(std.mem.size_of<T>() * values.len())
+    for i in 0..values.len() { std.ffi.MutPtr.from_raw<T>(at).write_at(i, values[i].clone()) }
+    at
+}
+
+fn at<T: std.Copy>(address: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(address).read() }
+
+fn Rig.send(mut r: Rig, text: str) -> Status needs { Bench, std.sys.Env, std.Unsafe } {
+    let bytes = r.put_all(std.bytes.of_str(text))
+    run(.Send, r.handle, bytes, text.len(), 0, 0)
+}
+
+/// Sends `text` and gives the answer to `id`.
+fn Rig.ask(mut r: Rig, id: str, text: str) -> std.json.Value needs { Bench, std.sys.Env, std.Unsafe } {
+    assert r.send(text) == .Ok
+    r.listener.answer(id)
+}

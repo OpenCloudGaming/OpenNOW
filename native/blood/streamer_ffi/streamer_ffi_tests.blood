@@ -1,0 +1,194 @@
+namespace streamer_ffi
+
+test "a command crosses to the engine and its answer comes back through the callback" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let ready = r.ask("hello-1", r#"{"id":"hello-1","type":"hello","protocolVersion":8}"#)
+        assert said(ready, "type") == "ready"
+        let abilities = ready.get("capabilities") ?? .Null
+        assert abilities.get_view("supportsOfferAnswer").is_none() && abilities.get_view("microphoneDevices").is_none()
+        assert said(r.ask("mute", r#"{"id":"mute","type":"setAudioMuted","muted":true}"#), "type") == "ok"
+        assert said(r.ask("stop", r#"{"id":"stop","type":"stop"}"#), "type") == "ok"
+        assert said(r.ask("unmute", r#"{"id":"unmute","type":"setAudioMuted","muted":false}"#), "type") == "ok"
+        assert said(r.ask("bare", r#"{"id":"bare","type":"setAudioMuted"}"#), "code") == "missing-muted"
+        let devices = r.ask("audio", r#"{"id":"audio","type":"audioDevices"}"#)
+        assert said(devices, "type") == "audioDevices" && std.json.encode(devices.get("devices") ?? .Null) == "[]"
+        assert said(r.ask("clip", r#"{"id":"clip","type":"clip-save","outputPath":"/tmp/opennow-ffi-clip.mkv"}"#), "code") == "replay-not-enabled"
+        assert said(r.ask("replay", r#"{"id":"replay","type":"replay-stop"}"#), "type") == "replay-stopped"
+        assert said(r.ask("", "not json"), "code") == "invalid-command"
+    } }
+}
+
+test "send refuses what is too large, null or for a streamer that is gone" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        assert run(.Send, 0, 0, 0, 0, 0) == .NullPointer
+        assert run(.Send, r.handle, 0, 1, 0, 0) == .NullPointer
+        let large = r.memory.reserve(4097)
+        assert run(.Send, r.handle, large, 4097, 0, 0) == .MessageTooLarge
+        assert run(.Send, r.handle, large, std.u64.MAX, 0, 0) == .MessageTooLarge
+        assert run(.Destroy, r.handle, 0, 0, 0, 0) == .Ok
+        assert run(.Destroy, r.handle, 0, 0, 0, 0) == .Closed
+        assert run(.Destroy, 0, 0, 0, 0, 0) == .NullPointer
+        assert r.send(r#"{"id":"late","type":"hello"}"#) == .Closed
+        assert run(.Key, r.handle, 0x57, 0, 1, 0) == .Closed
+    } }
+}
+
+test "shutdown answers and then closes the command queue" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        assert said(r.ask("end", r#"{"id":"end","type":"shutdown","reason":"ffi test"}"#), "type") == "ok"
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while r.send(r#"{"id":"late","type":"hello"}"#) != .Closed { assert std.sys.Clock.now() < deadline }
+    } }
+}
+
+priv linear struct Ending { handle: u64, done: std.sync.Sink<Status> }
+
+test "destroy waits for a callback that is still running" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        // The shell has room for one message, so the second callback cannot return before the test reads.
+        let r = Rig.new(1)
+        defer r.release()
+        assert r.send(r#"{"id":"first","type":"stop"}"#) == .Ok
+        assert r.send(r#"{"id":"held","type":"stop"}"#) == .Ok
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while r.listener.heard.len() == 0 && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+        let done = std.sync.Channel.new<Status>(1)
+        defer done.release()
+        let ending = match move std.sys.Thread.spawn(Ending { handle: r.handle, done: done.sink() }, { move e =>
+            let Ending { handle, done: finished } = move e
+            let _ = finished.send(destroy(handle)).is_ok()
+            std.sync.Sink.release(move finished)
+        }) {
+            .Ok(thread) => move thread
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let Ending { done: unused, .. } = move arg
+                std.sync.Sink.release(move unused)
+                assert false
+            }
+        }
+        assert done.recv_timeout(100_000_000).is_err()
+        assert said(r.listener.next(), "id") == "first"
+        assert said(r.listener.next(), "id") == "held"
+        assert done.recv_timeout(5_000_000_000).ok() == .Some(.Ok)
+        std.sys.Thread.join(move ending)
+    } }
+}
+
+test "the public constructor makes an engine with the real media runtime" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let listener = Listener.new(32)
+        defer listener.release()
+        let memory = platform_linux.sys.Scratch.new()
+        defer memory.release()
+        let config = memory.reserve(std.mem.size_of<Config>())
+        std.ffi.MutPtr.from_raw<Config>(config).write(listener.config())
+        let output = memory.put_u64s([7])
+        assert run(.Create, 0, output, 0, 0, 0) == .NullPointer && run(.Create, config, 0, 0, 0, 0) == .NullPointer
+        assert at<u64>(output) == 7
+        std.ffi.MutPtr.from_raw<Config>(config).write(Config { abi_version: 17, ..listener.config() })
+        assert run(.Create, config, output, 0, 0, 0) == .InvalidConfig && at<u64>(output) == 0
+        std.ffi.MutPtr.from_raw<Config>(config).write(listener.config())
+        assert run(.Create, config, output, 0, 0, 0) == .Ok
+        let handle = at<u64>(output)
+        let hello = r#"{"id":"hello-production","type":"hello","protocolVersion":8}"#
+        assert run(.Send, handle, memory.put_str(hello), hello.len(), 0, 0) == .Ok
+        let abilities = listener.answer("hello-production").get("capabilities") ?? .Null
+        assert abilities.get_view("supportsOfferAnswer").is_none()
+        assert (abilities.get("supportsAudioDecode") ?? .Null) == .Bool(true) && (abilities.get("supportsAudioOutput") ?? .Null) == .Bool(true)
+        assert run(.Destroy, handle, 0, 0, 0, 0) == .Ok
+    } }
+}
+
+test "cursors keep the session they came from" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let listener = Listener.new(4)
+        defer listener.release()
+        let cursors = std.sync.Channel.new<platform.CursorUpdate>(2)
+        for (start_id, bytes) in [("old", [0u8, 0u8]), ("replacement", [1u8, 12u8])] {
+            assert cursors.send(platform.CursorUpdate { start_id: start_id.clone(), bytes: bytes.to_vec() }).is_ok()
+        }
+        cursors.close()
+        let thread = spawn_cursor_dispatcher(Dispatch<platform.CursorUpdate> { queue: move cursors, function: Ears.hear_cursor().raw(), user_data: listener.ear })
+        assert keep_and_join(move thread)
+        for (start_id, bytes) in [("old", [0u8, 0u8]), ("replacement", [1u8, 12u8])] {
+            let heard = listener.pointed.recv()?
+            assert heard.start_id == start_id && heard.bytes == bytes.to_vec()
+        }
+    } }
+}
+
+priv fn keep_and_join(move thread: Option<std.sys.Thread<()>>) -> bool {
+    match move thread {
+        .Some(t) => {
+            std.sys.Thread.join(move t)
+            true
+        }
+        .None => false
+    }
+}
+
+test "every event crosses unchanged, in order" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let listener = Listener.new(16)
+        defer listener.release()
+        let events = [
+            r#"{"type":"controller-rumble","startId":"start-7","controllerId":3,"lowFrequency":65535,"highFrequency":12345,"durationMs":65535}"#
+            r#"{"type":"session-timer","startId":"start-7","timerType":4,"secondsLeft":60,"active":true}"#
+            r#"{"type":"session-timer","startId":"start-7","timerType":4,"secondsLeft":0,"active":false}"#
+            r#"{"type":"status","status":"stopped","termination":{"source":"nvst-server","wireCode":2147680291,"reason":56,"extendedCode":2147680263,"resumable":false}}"#
+            r#"{"type":"text-input-error","startId":"paste-session","reason":"paste-queue-full"}"#
+            r#"{"type":"recording-state","state":"saved","requestId":"recording-start-9","path":"fixture.mkv","videoPackets":3,"completion":{"kind":"complete"}}"#
+            r#"{"type":"recording-state","state":"failed","requestId":"recording-start-10","message":"café","completion":{"kind":"cut","reason":"interrupted"}}"#
+        ]
+        let values: Vec<std.json.Value> = []
+        for event in events { values.push(std.json.Value.parse(event)?) }
+        let queue = std.sync.Channel.new<std.json.Value>(values.len())
+        for value in values { assert queue.send(value.clone()).is_ok() }
+        queue.close()
+        let thread = spawn_dispatcher("test-events", Dispatch<std.json.Value> { queue: move queue, function: Ears.hear_message().raw(), user_data: listener.ear })
+        assert keep_and_join(move thread)
+        for value in values { assert listener.next() == value }
+    } }
+}
+
+test "the log takes telemetry every ten seconds, and never rumble" {
+    let last = 0u64
+    for second in 0..10u64 {
+        for kind in ["telemetry", "stats", "controller-rumble"] { assert !should_log_event(kind, mut last, second * 1_000_000_000) }
+        for kind in ["log", "error", "status"] { assert should_log_event(kind, mut last, second * 1_000_000_000) }
+        assert last == 0
+    }
+    assert should_log_event("telemetry", mut last, 10_000_000_000) && last == 10_000_000_000
+}
+
+test "a configuration of another version, size or queue length is refused" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let listener = Listener.new(1)
+        defer listener.release()
+        let good = listener.config()
+        assert validate_config(good)
+        for version in [4u32, 5, 6, 7, 15, 16, 17, 19] { assert !validate_config(Config { abi_version: version, ..good }) }
+        assert !validate_config(Config { struct_size: 96, ..good })
+        for capacity in [0u64, 4097] {
+            assert !validate_config(Config { command_queue_capacity: capacity, ..good })
+            assert !validate_config(Config { response_queue_capacity: capacity, ..good })
+            assert !validate_config(Config { event_queue_capacity: capacity, ..good })
+        }
+        assert !validate_config(Config { max_command_bytes: MAX_COMMAND_BYTES + 1, ..good }) && !validate_config(Config { response_callback: 0, ..good })
+        assert open(Config { abi_version: 17, ..good }, without_decoder()) == .Err(.InvalidConfig)
+    } }
+}
+
+test "Qt's Windows adapter must be the one the streamer was made for" {
+    assert adapter_mismatch(0x1_1122_3344, 0x1_1122_3344).is_none()
+    assert adapter_mismatch(0x1_1122_3344, 0x2_5566_7788)
+        == .Some("configured Windows adapter LUID 0x0000000111223344 does not match Qt D3D11 device LUID 0x0000000255667788")
+    assert platform_windows.WindowsAdapterLuid.new(0).is_none()
+}

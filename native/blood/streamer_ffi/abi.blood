@@ -1,0 +1,262 @@
+/// The values and layouts of `opennow_streamer_ffi.h`.
+namespace streamer_ffi
+
+pub const ABI_VERSION: u32 = 18
+const FRAME_TIMING_CAPTURE: u32 = 1
+const FRAME_TIMING_PACED: u32 = 2
+const FRAME_TIMING_PRESENTATION: u32 = 4
+const PRESENTATION_VERSION: u32 = 1
+const VULKAN_DEVICE_INFO_VERSION: u32 = 1
+const SONY_SNAPSHOT_VERSION: u32 = 1
+const GENERIC_HID_VERSION: u32 = 1
+const GRAPHICS_CONTEXT_VERSION: u32 = 3
+const RENDER_COMMAND_VERSION: u32 = 3
+const CAP_VULKAN_DMABUF_IMPORT: u32 = 1
+const CAP_VULKAN_DMABUF_BUFFER_IMPORT: u32 = 2
+
+@derive(Copy, Eq)
+enum Status {
+    Ok
+    NullPointer
+    InvalidConfig
+    MessageTooLarge
+    QueueFull
+    Closed
+    NoFrame
+    GraphicsUnavailable
+    WrongThread
+    StaleFrame
+    RenderFailed
+    SceneGraphActive
+    FrameAlreadyRecorded
+    SonyInactive
+    SdlClaimRejected
+    GraphicsUnsupported
+    Panic
+}
+
+fn Status.code(s: Status) -> i32 {
+    match s {
+        .Ok => 0, .NullPointer => 1, .InvalidConfig => 2, .MessageTooLarge => 3, .QueueFull => 4, .Closed => 5, .NoFrame => 6, .GraphicsUnavailable => 7
+        .WrongThread => 8, .StaleFrame => 9, .RenderFailed => 10, .SceneGraphActive => 11, .FrameAlreadyRecorded => 12, .SonyInactive => 13
+        .SdlClaimRejected => 14, .GraphicsUnsupported => 15, .Panic => 255
+    }
+}
+
+/// The name the log gives a status.
+impl Show for Status {
+    fn show(s: Status, mut out: str) {
+        out.push(match s {
+            .Ok => "Ok", .NullPointer => "NullPointer", .InvalidConfig => "InvalidConfig", .MessageTooLarge => "MessageTooLarge", .QueueFull => "QueueFull"
+            .Closed => "Closed", .NoFrame => "NoFrame", .GraphicsUnavailable => "GraphicsUnavailable", .WrongThread => "WrongThread", .StaleFrame => "StaleFrame"
+            .RenderFailed => "RenderFailed", .SceneGraphActive => "SceneGraphActive", .FrameAlreadyRecorded => "FrameAlreadyRecorded", .SonyInactive => "SonyInactive"
+            .SdlClaimRejected => "SdlClaimRejected", .GraphicsUnsupported => "GraphicsUnsupported", .Panic => "Panic"
+        })
+    }
+}
+
+/// What every versioned struct starts with.
+@repr(C) @derive(Copy)
+struct Prefix { version: u32, struct_size: u64 }
+
+@repr(C) @derive(Copy)
+struct Config {
+    abi_version: u32
+    struct_size: u64
+    command_queue_capacity: u64
+    response_queue_capacity: u64
+    event_queue_capacity: u64
+    max_command_bytes: u64
+    response_callback: u64
+    event_callback: u64
+    frame_available_callback: u64
+    cursor_callback: u64
+    user_data: u64
+    vulkan_device: u64
+    windows_adapter_luid: u64
+}
+
+@repr(C) @derive(Copy)
+struct VulkanDeviceInfo {
+    version: u32
+    struct_size: u64
+    instance: u64
+    physical_device: u64
+    device: u64
+    graphics_queue: u64
+    graphics_queue_family_index: u32
+    graphics_queue_index: u32
+    api_version: u32
+}
+
+@repr(C) @derive(Copy)
+struct GraphicsContext {
+    version: u32
+    struct_size: u64
+    graphics_api: u32
+    instance: u64
+    physical_device: u64
+    device: u64
+    queue: u64
+    queue_family_index: u32
+    enabled_capabilities: u32
+}
+
+@repr(C) @derive(Copy)
+struct RecordCommand {
+    version: u32
+    struct_size: u64
+    command_buffer: u64
+    frame_slot: u32
+    upscale_width: u32
+    upscale_height: u32
+    upscale_sharpness: u32
+    upscale_denoise: u32
+}
+
+@repr(C) @derive(Copy)
+struct FrameInfo {
+    width: u32 = 0
+    height: u32 = 0
+    sequence: u64 = 0
+    presentation_time_ns: u64 = 0
+    sender_generation: u64 = 0
+    sender_scene_epoch: u64 = 0
+    sender_frame_index: u32 = 0
+    sender_timing_flags: u32 = 0
+    sender_capture_time_us: u32 = 0
+    sender_paced: u32 = 0
+    sender_presentation_time_us: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+struct RecordedFrame {
+    resource: u64 = 0
+    resource_view: u64 = 0
+    graphics_api: u32 = 0
+    texture_format: u32 = 0
+    color_space: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    frame_slot: u32 = 0
+    generation: u64 = 0
+    presentation_time_ns: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct PresentationConfig {
+    version: u32
+    struct_size: u64
+    generation: u64
+    scene_epoch: u64
+    active: u32
+    fps: u32
+    cloud_gsync: u32
+    feedback_mode: u32
+    sender_pacing: u32
+}
+
+@repr(C) @derive(Copy)
+struct PresentationSample {
+    version: u32
+    struct_size: u64
+    generation: u64
+    scene_epoch: u64
+    presentation_time_ns: u64
+    render_duration_ns: u64
+    render_present_to_complete_ns: u64
+    completion_age_ns: u64
+    vsync_interval_ns: u64
+    completion_kind: u32
+    valid_fields: u32
+}
+
+@repr(C) @derive(Copy)
+struct SdlDeviceClaim {
+    slot: u8
+    reserved: [u8; 7]
+    incarnation: u64
+    vendor: u16
+    product: u16
+}
+
+@repr(C) @derive(Copy)
+struct SonySnapshot {
+    version: u32
+    struct_size: u64
+    slot: u8
+    touchpad_click: u8
+    reserved: [u8; 2]
+    incarnation: u64
+    buttons: u16
+    left_trigger: u8
+    right_trigger: u8
+    left_stick_x: i16
+    left_stick_y: i16
+    right_stick_x: i16
+    right_stick_y: i16
+    contact_active: [u8; 2]
+    reserved2: [u8; 2]
+    contact_x: [f32; 2]
+    contact_y: [f32; 2]
+    reserved3: u32
+    observed_at_us: u64
+}
+
+@repr(C) @derive(Copy)
+struct GenericHidInterface {
+    version: u32
+    struct_size: u64
+    slot: u8
+    interface_number: u8
+    reserved: u16
+    incarnation: u64
+    vendor: u16
+    product: u16
+    revision: u16
+    reserved2: u16
+    descriptor: u64
+    descriptor_len: u64
+}
+
+@repr(C) @derive(Copy)
+struct GenericHidReport {
+    version: u32
+    struct_size: u64
+    slot: u8
+    interface_number: u8
+    operation: u8
+    error: u8
+    incarnation: u64
+    bytes: u64
+    byte_count: u64
+}
+
+@repr(C) @derive(Copy)
+struct GenericHidOutput {
+    version: u32
+    struct_size: u64
+    slot: u8
+    interface_number: u8
+    operation: u8
+    reserved: u8
+    incarnation: u64
+    byte_count: u64
+    bytes: [u8; 256]
+}
+
+@repr(C) @derive(Copy)
+struct GenericHidAdmission {
+    slot: u8 = 0
+    admission: u8 = 0
+    reserved: [u8; 6] = [0; 6]
+    incarnation: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct GenericHidAdmissions {
+    version: u32
+    struct_size: u64
+    count: u64
+    devices: [GenericHidAdmission; 8]
+}

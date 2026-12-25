@@ -11,6 +11,8 @@ pub linear struct Engine {
     priv runtime: Option<platform.MediaRuntime>
     priv media: Option<platform.MediaSession>
     priv recorder: Recorder
+    priv presentation: transport.PresentationTimingState
+    priv hid: hid.HidRuntime
 }
 
 /// The replies to one command. The engine takes no more once `running` is false.
@@ -28,15 +30,26 @@ priv fn with_runtime(move events: EventSender, move runtime: Option<platform.Med
     Engine {
         cancellation: EngineCancellation.new(), lifecycle: engine.session.SharedLifecycle.new(engine.session.Lifecycle {}), events: move events
         runtime: move runtime, media: .None, recorder: Recorder.new()
+        presentation: transport.PresentationTimingState.new(), hid: hid.HidRuntime.new()
     }
 }
 
 /// Uses `cancellation` from here on, so that another thread can stop a start.
 pub fn Engine.set_cancellation(mut e: Engine, move cancellation: EngineCancellation) { std.mem.replace(mut e.cancellation, move cancellation).release() }
 
+/// Uses the presentation timing the shell reads and reports to.
+pub fn Engine.set_presentation_timing(mut e: Engine, move presentation: transport.PresentationTimingState) {
+    std.mem.replace(mut e.presentation, move presentation).release()
+}
+
+/// Uses the controllers the shell reports to.
+pub fn Engine.set_hid_runtime(mut e: Engine, move runtime: hid.HidRuntime) { std.mem.replace(mut e.hid, move runtime).release() }
+
 pub fn Engine.release(move e: Engine) needs { Host } {
     let _ = e.stop("process closed")
-    let Engine { cancellation, lifecycle, events, runtime, media, recorder } = move e
+    let Engine { cancellation, lifecycle, events, runtime, media, recorder, presentation, hid: controllers } = move e
+    presentation.release()
+    controllers.release()
     recorder.release()
     match move media { .Some(session) => session.stop(), .None => () }
     match move runtime { .Some(r) => r.release(), .None => () }
@@ -265,10 +278,12 @@ priv fn Engine.stop_replay(e: Engine) needs { Host } {
 
 /// Ends the session, if there is one, and says how the last recording ended.
 fn Engine.stop(mut e: Engine, reason: str) -> std.json.Value needs { Host } {
+    e.presentation.deactivate()
     e.recorder.cancel_clip()
     let media = e.control()
     if media is .Some(control) { control.unsubscribe_recording() }
     release_control(move media)
+    if e.hid.session_generation() is .Some(generation) { e.hid.unbind_session(generation) }
     let was_active = e.lifecycle.with({ mut current =>
         let active = current.state != .Idle
         current.generation = current.generation.wrapping_add(1)

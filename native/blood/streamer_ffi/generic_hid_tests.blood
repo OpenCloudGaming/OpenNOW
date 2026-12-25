@@ -1,0 +1,133 @@
+namespace streamer_ffi
+
+priv fn interface(slot: u8, number: u8) -> GenericHidInterface {
+    GenericHidInterface {
+        version: 1, struct_size: std.mem.size_of<GenericHidInterface>(), slot, interface_number: number, reserved: 0, incarnation: slot.to_u64() + 41
+        vendor: 0x044f, product: 0x0402, revision: 1, reserved2: 0, descriptor: 0, descriptor_len: 0
+    }
+}
+
+test "a generic inventory is checked whole before it replaces the last one" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let good = GenericHidInterface { descriptor: r.put_all([5u8, 1, 9, 5]), descriptor_len: 4, ..interface(0, 3) }
+        assert c_replace_generic_hid_inventory(h, r.put_all([good, GenericHidInterface { interface_number: 4, ..good }]), 2) == 0
+        let kept = r.streamer.hid.generic.inventory_snapshot().0
+        assert kept.len() == 1 && kept[0].interfaces.len() == 2 && kept[0].interfaces[0].descriptor == [5, 1, 9, 5]
+        assert c_replace_generic_hid_inventory(0, r.put(good), 1) == 1 && c_replace_generic_hid_inventory(h, 0, 1) == 1
+        assert c_replace_generic_hid_inventory(h, r.put(good), 129) == 2
+        for bad in [
+            GenericHidInterface { version: 2, ..good }, GenericHidInterface { struct_size: 55, ..good }, GenericHidInterface { slot: 8, ..good }
+            GenericHidInterface { incarnation: 0, ..good }, GenericHidInterface { reserved: 1, ..good }, GenericHidInterface { reserved2: 1, ..good }
+            GenericHidInterface { product: 0xffff, ..good }
+        ] { assert c_replace_generic_hid_inventory(h, r.put(bad), 1) == 2 }
+        for second in [
+            GenericHidInterface { incarnation: 99, ..good }, GenericHidInterface { vendor: 0x046d, ..good }, GenericHidInterface { product: 0xb67c, ..good }
+            GenericHidInterface { revision: 2, ..good }, good
+        ] { assert c_replace_generic_hid_inventory(h, r.put_all([good, second]), 2) == 2 }
+        assert c_replace_generic_hid_inventory(h, r.put(GenericHidInterface { descriptor: 0, ..good }), 1) == 1
+        assert c_replace_generic_hid_inventory(h, r.put(GenericHidInterface { descriptor_len: 4097, ..good }), 1) == 3
+        let many: Vec<GenericHidInterface> = []
+        for number in 0..17u8 { many.push(interface(0, number)) }
+        assert c_replace_generic_hid_inventory(h, r.put_all(many), 17) == 2
+        assert r.streamer.hid.generic.inventory_snapshot().0 == kept
+        many.clear()
+        for slot in 0..8u8 { for number in 0..16u8 { many.push(interface(slot, number)) } }
+        assert c_replace_generic_hid_inventory(h, r.put_all(many), 128) == 0 && r.streamer.hid.generic.inventory_snapshot().0.len() == 8
+        assert c_replace_generic_hid_inventory(h, 0, 0) == 0 && r.streamer.hid.generic.inventory_snapshot().0.is_empty()
+    } }
+}
+
+test "generic reports are checked and copied" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        assert c_replace_generic_hid_inventory(h, r.put(interface(0, 3)), 1) == 0
+        let generic = r.streamer.hid.generic.share()
+        defer generic.release()
+        generic.bind_session(1)
+        generic.set_capture(true)
+        let bytes = r.put_all(Vec<u8>.filled(256, 7))
+        let good = GenericHidReport {
+            version: 1, struct_size: std.mem.size_of<GenericHidReport>(), slot: 0, interface_number: 3, operation: 0, error: 0, incarnation: 41, bytes, byte_count: 256
+        }
+        assert c_submit_generic_hid_report(h, 0) == 1 && c_submit_generic_hid_report(0, r.put(good)) == 1
+        for bad in [
+            GenericHidReport { version: 2, ..good }, GenericHidReport { struct_size: 47, ..good }, GenericHidReport { slot: 8, ..good }
+            GenericHidReport { incarnation: 0, ..good }, GenericHidReport { operation: 5, ..good }, GenericHidReport { error: 2, ..good }
+            GenericHidReport { interface_number: 4, ..good }
+        ] { assert c_submit_generic_hid_report(h, r.put(bad)) == 2 }
+        assert c_submit_generic_hid_report(h, r.put(GenericHidReport { incarnation: 40, ..good })) == 5
+        assert c_submit_generic_hid_report(h, r.put(GenericHidReport { byte_count: 257, ..good })) == 3
+        assert c_submit_generic_hid_report(h, r.put(GenericHidReport { bytes: 0, ..good })) == 1
+        assert c_submit_generic_hid_report(h, r.put(good)) == 0
+        for i in 0..256u64 { std.ffi.MutPtr.from_raw<u8>(bytes).write_at(i, 9) }
+        let queued = generic.drain(1)
+        assert queued.len() == 1 && (match queued[0] { .Report(report) => report.bytes == Vec<u8>.filled(256, 7), _ => false })
+        for operation in 0..5u8 { assert c_submit_generic_hid_report(h, r.put(GenericHidReport { operation, error: 1, ..good })) == 0 }
+    } }
+}
+
+test "generic output is handed over once" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let empty = GenericHidOutput {
+            version: 1, struct_size: std.mem.size_of<GenericHidOutput>(), slot: 0, interface_number: 0, operation: 0, reserved: 0, incarnation: 0, byte_count: 0, bytes: [0; 256]
+        }
+        assert c_take_generic_hid_output(h, 0) == 1 && c_take_generic_hid_output(0, r.put(empty)) == 1
+        assert c_replace_generic_hid_inventory(h, r.put(interface(0, 3)), 1) == 0
+        let generic = r.streamer.hid.generic.share()
+        defer generic.release()
+        generic.bind_session(1)
+        generic.set_capture(true)
+        generic.push_output(hid.GenericOutput { slot: 0, incarnation: 41, interface: 3, operation: 4, bytes: Vec.filled(256, 8) })?
+        assert c_take_generic_hid_output(h, r.put(GenericHidOutput { version: 2, ..empty })) == 2
+        assert c_take_generic_hid_output(h, r.put(GenericHidOutput { struct_size: 295, ..empty })) == 2
+        let output = r.put(empty)
+        assert c_take_generic_hid_output(h, output) == 0
+        let taken = at<GenericHidOutput>(output)
+        assert taken.slot == 0 && taken.interface_number == 3 && taken.operation == 4 && taken.incarnation == 41 && taken.reserved == 0 && taken.byte_count == 256
+        assert taken.bytes == [8; 256]
+        assert c_take_generic_hid_output(h, output) == 5
+    } }
+}
+
+test "generic admissions name every device" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let empty = GenericHidAdmissions { version: 1, struct_size: std.mem.size_of<GenericHidAdmissions>(), count: 0, devices: [GenericHidAdmission {}; 8] }
+        assert c_get_generic_hid_admissions(0, r.put(empty)) == 1 && c_get_generic_hid_admissions(h, 0) == 1
+        assert c_get_generic_hid_admissions(h, r.put(GenericHidAdmissions { version: 2, ..empty })) == 2
+        assert c_get_generic_hid_admissions(h, r.put(GenericHidAdmissions { struct_size: 151, ..empty })) == 2
+        let entries: Vec<GenericHidInterface> = []
+        for slot in 0..8u8 { entries.push(interface(slot, 3)) }
+        assert c_replace_generic_hid_inventory(h, r.put_all(entries), 8) == 0
+        let output = r.put(empty)
+        assert c_get_generic_hid_admissions(h, output) == 0
+        let first = at<GenericHidAdmissions>(output)
+        assert first.count == 8
+        for i in 0..8u64 { assert first.devices[i].slot.to_u64() == i && first.devices[i].incarnation == i + 41 && first.devices[i].admission == 0 }
+        let generic = r.streamer.hid.generic.share()
+        defer generic.release()
+        generic.bind_session(1)
+        let session = hid.GenericSession.new(1)
+        for action in session.reconcile(generic.inventory_snapshot().0, true) { session.sent(action) }
+        session.handle_response(10, 1, 0, 22)
+        session.handle_response(11, 0, 0, 23)
+        generic.publish_admissions(session)
+        assert c_get_generic_hid_admissions(h, output) == 0
+        let answered = at<GenericHidAdmissions>(output)
+        assert answered.devices[0].admission == 1 && answered.devices[1].admission == 2 && answered.devices[2].admission == 0
+        generic.unbind_session(1)
+        assert c_get_generic_hid_admissions(h, output) == 0
+        let ended = at<GenericHidAdmissions>(output)
+        for i in 0..8u64 { assert ended.devices[i].admission == 0 }
+    } }
+}

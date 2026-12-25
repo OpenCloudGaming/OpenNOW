@@ -1,0 +1,381 @@
+/// One streamer: the engine on its own thread, and the threads that carry its answers to the shell.
+namespace streamer_ffi
+
+const DEFAULT_MAX_COMMAND_BYTES: u64 = 1024 * 1024
+const MAX_QUEUE_CAPACITY: u64 = 4096
+const MAX_COMMAND_BYTES: u64 = 16 * 1024 * 1024
+priv const TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000
+
+/// The shell's own functions, by address.
+shareable extern service Shell {
+    @indirect fn message(function: u64, bytes: [u8], user_data: u64);
+    @indirect fn cursor(function: u64, start_id: [u8], bytes: [u8], user_data: u64);
+}
+
+pub bundle Host = { engine.Host, platform.EmbeddedInputHost, Shell, Guard }
+
+linear enum WorkerCommand {
+    Send { bytes: Vec<u8>, token: engine.StartupToken }
+    Destroy
+}
+
+fn WorkerCommand.release(move c: WorkerCommand) { match move c { .Send { token, .. } => token.release(), .Destroy => () } }
+
+/// What a handle points at. Each call takes its own [[Streamer.share]], so the shell may call from any thread.
+linear struct Streamer {
+    presentation: transport.PresentationTimingState
+    /// The lock also keeps a stop command and the cancellation it causes together.
+    commands: Shared<std.sync.Mutex<Option<std.sync.Sink<WorkerCommand>>>>
+    cancellation: engine.EngineCancellation
+    threads: Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>
+    max_command_bytes: u64
+    graphics: platform.RenderThreadGraphics
+    publisher: platform.GraphicsFramePublisher
+    input: platform.EmbeddedInputCapture
+    hid: hid.HidRuntime
+    adapter: Option<platform_windows.WindowsAdapterLuid>
+    failed: Shared<std.sync.Atomic<bool>>
+    first_frame_logged: Shared<std.sync.Atomic<bool>>
+}
+
+fn Streamer.share(s: Streamer) -> Streamer {
+    Streamer {
+        presentation: s.presentation.share(), commands: s.commands.share(), cancellation: s.cancellation.share(), threads: s.threads.share()
+        max_command_bytes: s.max_command_bytes, graphics: s.graphics.share(), publisher: s.publisher.share(), input: s.input.share(), hid: s.hid.share()
+        adapter: s.adapter, failed: s.failed.share(), first_frame_logged: s.first_frame_logged.share()
+    }
+}
+
+priv fn fits(capacity: u64) -> bool { capacity >= 1 && capacity <= MAX_QUEUE_CAPACITY }
+
+fn validate_config(c: Config) -> bool {
+    c.abi_version == ABI_VERSION && c.struct_size >= std.mem.size_of<Config>() && fits(c.command_queue_capacity) && fits(c.response_queue_capacity)
+        && fits(c.event_queue_capacity) && c.max_command_bytes <= MAX_COMMAND_BYTES && c.response_callback != 0
+}
+
+/// How the worker makes its engine.
+linear struct EngineParts {
+    /// A media runtime without a decoder, for tests.
+    without_decoder: bool
+    input: platform.CapturedInputQueue
+    vulkan: Option<platform_linux.SharedVulkanDevice>
+    adapter: Option<platform_windows.WindowsAdapterLuid>
+}
+
+/// Everything the engine's thread takes over.
+linear struct WorkerJob {
+    commands: std.sync.Channel<WorkerCommand>
+    responses: std.sync.Sink<std.json.Value>
+    events: std.sync.Sink<std.json.Value>
+    cursors: std.sync.Sink<platform.CursorUpdate>
+    publisher: platform.GraphicsFramePublisher
+    cancellation: engine.EngineCancellation
+    presentation: transport.PresentationTimingState
+    hid: hid.HidRuntime
+    parts: EngineParts
+}
+
+fn WorkerJob.release(move j: WorkerJob) needs { Host } {
+    let WorkerJob { commands, responses, events, cursors, publisher, cancellation, presentation, hid: controllers, parts } = move j
+    let EngineParts { input, vulkan, .. } = move parts
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+    std.sync.Sink.release(move responses)
+    std.sync.Sink.release(move events)
+    std.sync.Sink.release(move cursors)
+    publisher.release()
+    cancellation.release()
+    presentation.release()
+    controllers.release()
+    input.release()
+    release_device(move vulkan)
+}
+
+fn release_device(move device: Option<platform_linux.SharedVulkanDevice>) needs { Host } {
+    match move device { .Some(d) => if std.os.target() is .Linux { d.release() } else { foreign(move d) }, .None => () }
+}
+
+/// Takes a value whose system this build is not for, so it cannot exist. Its own release would link that
+/// system's libraries.
+fn foreign<T: std.Storable + ?Discard>(move value: T) {
+    match move std.hot.try_box_new(move value) { .Ok(_) => (), .Err(refused) => foreign(move refused) }
+}
+
+/// The engine's thread outside the guard. A trap abandons what the engine held, so this keeps a second hold
+/// on the queues and closes them, or the other threads would wait forever.
+linear struct Worker {
+    job: u64
+    commands: std.sync.Sink<WorkerCommand>
+    responses: std.sync.Sink<std.json.Value>
+    events: std.sync.Sink<std.json.Value>
+    cursors: std.sync.Sink<platform.CursorUpdate>
+    failed: Shared<std.sync.Atomic<bool>>
+}
+
+priv fn Worker.release(move w: Worker) {
+    let Worker { commands, responses, events, cursors, failed, .. } = move w
+    std.sync.Sink.release(move commands)
+    std.sync.Sink.release(move responses)
+    std.sync.Sink.release(move events)
+    std.sync.Sink.release(move cursors)
+    Shared.release_atomic(move failed)
+}
+
+priv fn Worker.run(w: Worker) needs { Guard, protocol.log.LogSink } {
+    if guarded(.Worker, w.job, 0, 0, 0, 0) == Status.Panic.code() {
+        w.failed.with { flag => flag.store(true, .Release) }
+        w.commands.close()
+        w.responses.close()
+        w.events.close()
+        w.cursors.close()
+    }
+}
+
+/// The body of the engine's thread.
+fn WorkerJob.run(move j: WorkerJob) needs { Host, std.sys.Env } {
+    let WorkerJob { commands, responses, events, cursors, publisher, cancellation, presentation, hid: controllers, parts } = move j
+    let EngineParts { without_decoder, input, vulkan, adapter } = move parts
+    let (host, runtime) = if without_decoder {
+        publisher.release()
+        input.release()
+        release_device(move vulkan)
+        std.sync.Sink.release(move cursors)
+        platform.create_test_runtime()
+    } else { platform.create_embedded_runtime(move publisher, move input, .Some(move cursors), move vulkan, adapter) }
+    let e = engine.Engine.with_media_runtime(engine.EventSender.new(move events), runtime.share())
+    e.set_presentation_timing(move presentation)
+    e.set_hid_runtime(move controllers)
+    e.set_cancellation(move cancellation)
+    run_engine(commands, responses, mut e)
+    // From here on a command answers that the engine is closed.
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+    e.release()
+    runtime.shutdown()
+    host.join()
+    runtime.release()
+    std.sync.Sink.release(move responses)
+}
+
+priv fn run_engine(commands: std.sync.Channel<WorkerCommand>, responses: std.sync.Sink<std.json.Value>, mut e: engine.Engine) needs { Host } {
+    loop {
+        let (bytes, token) = match move (try commands.recv()) {
+            .Err(_) => return,
+            .Ok(command) => match move command { .Destroy => return, .Send { bytes, token } => (move bytes, move token) },
+        }
+        match try protocol.Command.parse(bytes) {
+            .Err(bad) => {
+                token.release()
+                if !responses.send(protocol.error(.None, "invalid-command", "$bad")).is_ok() { return }
+            }
+            .Ok(command) => {
+                let handled = e.handle_with_startup_token(command, move token)
+                for reply in handled.replies { if !responses.send(reply.clone()).is_ok() { return } }
+                if !handled.running { return }
+            }
+        }
+    }
+}
+
+linear struct Dispatch<T> { queue: std.sync.Channel<T>, function: u64, user_data: u64 }
+
+priv fn Dispatch.release<T: std.Portable>(move d: Dispatch<T>) {
+    let Dispatch { queue, .. } = move d
+    std.sync.Channel.release(move queue)
+}
+
+/// Whether the log takes a message. Rumble never, telemetry every ten seconds.
+fn should_log_event(kind: str, mut last_telemetry: u64, now: u64) -> bool {
+    if kind == "controller-rumble" { return false }
+    if kind != "telemetry" && kind != "stats" { return true }
+    if now.saturating_sub(last_telemetry) < TELEMETRY_LOG_INTERVAL_NS { return false }
+    last_telemetry = now
+    true
+}
+
+fn Dispatch.messages(d: Dispatch<std.json.Value>) needs { Shell, std.sys.Clock, protocol.log.LogSink } {
+    let last_telemetry = std.sys.Clock.now()
+    loop {
+        let .Ok(value) = (try d.queue.recv()) else { return }
+        let kind = engine.json.str_at(value, "type") ?? ""
+        if should_log_event(kind, mut last_telemetry, std.sys.Clock.now()) {
+            let level = engine.json.str_at(value, "level") ?? ""
+            let shown = if kind == "error" || level == "error" { "ERROR" } else if level == "warn" { "WARN" } else if level == "debug" { "DEBUG" } else { "INFO" }
+            protocol.log.log_line(shown, "native-to-qt", protocol.log.message_summary(value))
+        }
+        if d.function != 0 { Shell.message(d.function, std.bytes.of_str(std.json.encode(value)), d.user_data) }
+    }
+}
+
+fn Dispatch.cursors(d: Dispatch<platform.CursorUpdate>) needs { Shell } {
+    loop {
+        let .Ok(update) = (try d.queue.recv()) else { return }
+        if d.function != 0 { Shell.cursor(d.function, std.bytes.of_str(update.start_id), update.bytes, d.user_data) }
+    }
+}
+
+fn spawn_dispatcher(name: str, move d: Dispatch<std.json.Value>) -> Option<std.sys.Thread<()>> needs { Host } {
+    let spawned = std.sys.Thread.spawn<Dispatch<std.json.Value>, ()>(move d, std.sys.Thread.Options { name: .Some(name.clone()) }) { move d =>
+        d.messages()
+        d.release()
+    }
+    match move spawned {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            .None
+        }
+    }
+}
+
+fn spawn_cursor_dispatcher(move d: Dispatch<platform.CursorUpdate>) -> Option<std.sys.Thread<()>> needs { Host } {
+    let spawned = std.sys.Thread.spawn<Dispatch<platform.CursorUpdate>, ()>(move d, std.sys.Thread.Options { name: .Some("opennow-ffi-cursor") }) { move d =>
+        d.cursors()
+        d.release()
+    }
+    match move spawned {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            .None
+        }
+    }
+}
+
+priv fn keep(mut threads: Vec<std.sys.Thread<()>>, move thread: Option<std.sys.Thread<()>>) -> bool {
+    match move thread {
+        .Some(t) => {
+            threads.push_linear(move t)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn spawn_worker(move job: WorkerJob, commands: std.sync.Sink<WorkerCommand>, failed: Shared<std.sync.Atomic<bool>>) -> Option<std.sys.Thread<()>> needs { Host } {
+    let (responses, events, cursors) = (job.responses.share(), job.events.share(), job.cursors.share())
+    let raw: u64 = match move std.hot.try_box_new_shared<WorkerJob>(move job) {
+        .Ok(raw) => raw
+        .Err(refused) => {
+            refused.release()
+            0
+        }
+    }
+    let worker = Worker { job: raw, commands: commands.share(), responses: move responses, events: move events, cursors: move cursors, failed: failed.share() }
+    if raw == 0 {
+        worker.release()
+        return .None
+    }
+    let spawned = std.sys.Thread.spawn<Worker, ()>(move worker, std.sys.Thread.Options { name: .Some("opennow-ffi-engine") }) { move w =>
+        w.run()
+        w.release()
+    }
+    match move spawned {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            std.hot.box_into_inner<WorkerJob>(raw).release()
+            .None
+        }
+    }
+}
+
+/// Starts the threads. `parts.input` is shared with the capture.
+fn Streamer.create(c: Config, move parts: EngineParts) -> Result<Streamer, Status> needs { Host } {
+    if !validate_config(c) {
+        let EngineParts { input, vulkan, .. } = move parts
+        input.release()
+        release_device(move vulkan)
+        return .Err(.InvalidConfig)
+    }
+    let (graphics, publisher) = platform.RenderThreadGraphics.new(platform.FrameSignal { function: c.frame_available_callback, context: c.user_data })
+    let commands = std.sync.Channel.new<WorkerCommand>(c.command_queue_capacity)
+    let responses = std.sync.Channel.new<std.json.Value>(c.response_queue_capacity)
+    let events = std.sync.Channel.new<std.json.Value>(c.event_queue_capacity)
+    let cursors = std.sync.Channel.new<platform.CursorUpdate>(c.event_queue_capacity)
+    let to_commands = commands.sink()
+    let adapter = parts.adapter
+    let input = platform.EmbeddedInputCapture.new(parts.input.share())
+    let (presentation, cancellation, controllers) = (transport.PresentationTimingState.new(), engine.EngineCancellation.new(), hid.HidRuntime.new())
+    let failed = Shared.new_atomic<bool>(false)
+    let job = WorkerJob {
+        commands: move commands, responses: responses.sink(), events: events.sink(), cursors: cursors.sink(), publisher: publisher.share()
+        cancellation: cancellation.share(), presentation: presentation.share(), hid: controllers.share(), parts: move parts
+    }
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    // The engine starts last, and ends the others by letting go of their queues.
+    let answering = keep(mut threads, spawn_dispatcher("opennow-ffi-responses", Dispatch<std.json.Value> { queue: move responses, function: c.response_callback, user_data: c.user_data }))
+    let telling = keep(mut threads, spawn_dispatcher("opennow-ffi-events", Dispatch<std.json.Value> { queue: move events, function: c.event_callback, user_data: c.user_data }))
+    let pointing = keep(mut threads, spawn_cursor_dispatcher(Dispatch<platform.CursorUpdate> { queue: move cursors, function: c.cursor_callback, user_data: c.user_data }))
+    let working = if answering && telling && pointing { keep(mut threads, spawn_worker(move job, to_commands, failed)) } else {
+        job.release()
+        false
+    }
+    let made = Streamer {
+        presentation: move presentation, commands: Shared.new_mutex(Option<std.sync.Sink<WorkerCommand>>.Some(move to_commands)), cancellation: move cancellation
+        threads: Shared.new_mutex(move threads), max_command_bytes: if c.max_command_bytes == 0 { DEFAULT_MAX_COMMAND_BYTES } else { c.max_command_bytes }
+        graphics: move graphics, publisher: move publisher, input: move input, hid: move controllers, adapter, failed: move failed
+        first_frame_logged: Shared.new_atomic<bool>(false)
+    }
+    if !working {
+        made.shutdown()
+        made.release()
+        return .Err(.Closed)
+    }
+    .Ok(move made)
+}
+
+fn Streamer.has_failed(s: Streamer) -> bool { s.failed.with { flag => flag.load(.Acquire) } }
+
+fn Streamer.send(s: Streamer, bytes: [u8]) -> Status {
+    if bytes.len() > s.max_command_bytes { return .MessageTooLarge }
+    if s.has_failed() { return .Panic }
+    let cancels_startup = match try protocol.Command.parse(bytes) { .Ok(command) => command.kind == "stop" || command.kind == "shutdown", .Err(_) => false }
+    s.commands.with_mutex { mut held =>
+        let .Some(commands) = held else { return .Closed }
+        if cancels_startup { s.cancellation.cancel() }
+        match move commands.try_send(.Send { bytes: bytes.to_vec(), token: s.cancellation.token() }) {
+            .Ok(_) => .Ok
+            .Err(refused) => match move refused {
+                .Full { item } => {
+                    item.release()
+                    .QueueFull
+                }
+                .Closed { item } => {
+                    item.release()
+                    .Closed
+                }
+            }
+        }
+    }
+}
+
+/// Ends the engine and waits until the shell has had every answer. A second call does nothing.
+fn Streamer.shutdown(s: Streamer) needs { Host } {
+    s.cancellation.cancel()
+    match move s.commands.with_mutex({ mut held => held.take() }) {
+        .Some(commands) => {
+            match move commands.send(.Destroy) { .Ok(_) => (), .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() } }
+            std.sync.Sink.release(move commands)
+        }
+        .None => ()
+    }
+    let threads = s.threads.with_mutex { mut held => std.mem.replace(mut held, Vec.new_linear<std.sys.Thread<()>>()) }
+    threads.drain_with { move thread => std.sys.Thread.join(move thread) }
+}
+
+/// Call [[Streamer.shutdown]] before the last one.
+fn Streamer.release(move s: Streamer) needs { Host } {
+    let Streamer { presentation, commands, cancellation, threads, graphics, publisher, input, hid: controllers, failed, first_frame_logged, .. } = move s
+    Shared.release_mutex_with(move commands) { move held => match move held { .Some(sink) => std.sync.Sink.release(move sink), .None => () } }
+    Shared.release_mutex_with(move threads) { move held => held.drain_with { move thread => std.sys.Thread.join(move thread) } }
+    presentation.release()
+    cancellation.release()
+    graphics.release()
+    publisher.release()
+    input.release()
+    controllers.release()
+    Shared.release_atomic(move failed)
+    Shared.release_atomic(move first_frame_logged)
+}
