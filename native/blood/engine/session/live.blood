@@ -8,8 +8,7 @@ pub linear struct LiveSession {
     pub mjolnir: Option<transport.NvstUdpReceiverControl>
     pub feedback: transport.SharedNvstFeedback
     pub media: Option<platform.MediaControl>
-    /// Whether video plays inside the shell, which then owns the pointer.
-    pub embedded: bool
+    pub runtime: Option<platform.MediaRuntime>
     /// Set by the loop when it ends the session itself. The decoder is stopped right after the loop: Blood lets
     /// only a program's root provide a service that uses the decoder.
     ended: Shared<std.sync.Atomic<bool>>
@@ -17,18 +16,26 @@ pub linear struct LiveSession {
 
 pub fn LiveSession.new(
     move bundle: transport.NvstUdpReceiverControl, move mjolnir: Option<transport.NvstUdpReceiverControl>, move feedback: transport.SharedNvstFeedback,
-    move media: Option<platform.MediaControl>, embedded: bool,
+    move media: Option<platform.MediaControl>, move runtime: Option<platform.MediaRuntime>,
 ) -> LiveSession {
-    LiveSession { bundle: move bundle, mjolnir: move mjolnir, feedback: move feedback, media: move media, embedded, ended: Shared.new_atomic<bool>(false) }
+    LiveSession { bundle: move bundle, mjolnir: move mjolnir, feedback: move feedback, media: move media, runtime: move runtime, ended: Shared.new_atomic<bool>(false) }
 }
 
 pub fn LiveSession.release(move l: LiveSession) needs { platform.MediaHost } {
-    let LiveSession { bundle, mjolnir, feedback, media, ended, .. } = move l
+    let LiveSession { bundle, mjolnir, feedback, media, runtime, ended } = move l
     Shared.release_atomic(move ended)
     bundle.release()
     match move mjolnir { .Some(control) => control.release(), .None => () }
     feedback.release()
     match move media { .Some(control) => control.release(), .None => () }
+    match move runtime { .Some(r) => r.release(), .None => () }
+}
+
+/// Only a window of our own locks the pointer itself.
+fn toggle_pointer_lock(runtime: Option<platform.MediaRuntime>) -> PointerLock {
+    let .Some(playing) = runtime else { return .Failed { message: "native media runtime is unavailable" } }
+    if playing.is_embedded() { return .Shell }
+    if (try playing.toggle_pointer_lock()) is .Err(why) { .Failed { message: why.message.clone() } } else { .Toggled }
 }
 
 priv fn refusal(e: transport.TransportError) -> InputRefused { if e == .InputNotReady { .NotReady } else { .Failed { message: "$e" } } }
@@ -60,7 +67,7 @@ layer SessionLink.Live(live: LiveSession): SessionLink needs { protocol.log.LogS
         if (try live.bundle.queue_text(text.share(), timestamp_us)) is .Err(e) { fail refusal(e) }
     }
     fn apply_cursor(start_id: str, message: [u8]) { if live.media is .Some(media) { media.update_cursor(start_id.clone(), message.to_vec()) } }
-    fn toggle_pointer_lock() -> PointerLock { if live.embedded { .Shell } else { .Toggled } }
+    fn toggle_pointer_lock() -> PointerLock { engine.session.toggle_pointer_lock(live.runtime) }
     fn recover() fails { RecoveryRefused } {
         live.feedback.presentation.invalidate_scene()
         if (try live.bundle.recover()) is .Err(e) { fail RecoveryRefused { message: "bundle recovery failed: $e" } }

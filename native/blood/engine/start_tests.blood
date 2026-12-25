@@ -260,7 +260,7 @@ test "telemetry leaves the ping empty until one is measured" {
                 fail e
             }
         }
-        let live = engine.session.LiveSession.new(session.control(), .None, move feedback, .None, true)
+        let live = engine.session.LiveSession.new(session.control(), .None, move feedback, .None, .None)
         let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, generation: 7 })
         let scope = engine.session.SessionScope.new(b.engine.events.share(), move lifecycle, 7)
         let now = engine.time.now()

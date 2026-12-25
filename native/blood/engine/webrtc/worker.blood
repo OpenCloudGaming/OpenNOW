@@ -488,15 +488,15 @@ priv fn Worker.request(w: Worker, kind: str, source: str) {
     w.emit(kind, move out)
 }
 
-/// Only a window of our own locks the pointer itself.
 priv fn Worker.shortcut(w: Worker, action: platform.StreamShortcutAction) {
     if action == .TogglePointerLock {
-        match w.runtime {
-            .Some(runtime) => if !runtime.is_embedded() { return }
-            .None => {
+        match engine.session.toggle_pointer_lock(w.runtime) {
+            .Shell => {}
+            .Toggled => return
+            .Failed { message } => {
                 let out = engine.json.Object.new()
                 out.set_str("level", "warn")
-                out.set_str("message", "Shortcut ${action.protocol_name()} failed: native media runtime is unavailable")
+                out.set_str("message", "Shortcut ${action.protocol_name()} failed: $message")
                 let _ = w.scope.output.send(protocol.event("log", out.finish()))
                 return
             }

@@ -389,8 +389,8 @@ priv fn Engine.spawn_loop(mut e: Engine, id: str, generation: u64, feedback: tra
         return false
     }
     let mjolnir: Option<transport.NvstUdpReceiverControl> = match e.transports.mjolnir { .Some(session) => .Some(session.control()), .None => .None }
-    let embedded = match e.runtime { .Some(runtime) => runtime.is_embedded(), .None => false }
-    let live = engine.session.LiveSession.new(bundle.control(), move mjolnir, feedback.share(), e.control(), embedded)
+    let runtime: Option<platform.MediaRuntime> = match e.runtime { .Some(found) => .Some(found.share()), .None => .None }
+    let live = engine.session.LiveSession.new(bundle.control(), move mjolnir, feedback.share(), e.control(), move runtime)
     let captured: Option<platform.CapturedInputQueue> = match e.media { .Some(session) => .Some(session.captured_input()), .None => .None }
     let feedback_channel = std.mem.replace(mut e.media_feedback, .None)
     let inputs = engine.session.SessionEvents.new(id, move events, move feedback_channel, move captured, engine.session.InputTuning.from_env())

@@ -122,9 +122,9 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
         "start" => [e.start(command, token)?]
         "input-paused" => [e.set_paused(command)?]
         "surface" => {
-            if e.runtime.is_none() { fail refused(id, "unsupported-command", "Native streamer has no media runtime for surface") }
-            // Qt places the picture itself, so there is nothing to move.
-            if command.surface.is_none() { fail refused(id, "missing-surface", "Surface command does not include a render surface") }
+            let .Some(runtime) = e.runtime else { fail refused(id, "unsupported-command", "Native streamer has no media runtime for surface") }
+            let surface = command.surface.clone() ?? fail refused(id, "missing-surface", "Surface command does not include a render surface")
+            if (try runtime.update_surface(surface)) is .Err(why) { fail refused(id, "media-host-unavailable", why.message) }
             [protocol.response(id, "ok")]
         }
         "stats-toggle" => shell_action(id, "toggle-stats")

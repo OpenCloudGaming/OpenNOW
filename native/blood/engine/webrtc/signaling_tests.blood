@@ -146,9 +146,14 @@ test "a server that stops reading is given up on after a quarter second" {
         let payload = engine.json.text(std.text.repeat("a", 400000))
         let sends: u64 = 0
         let error: Option<Failure> = .None
+        // macOS makes its buffers larger while data waits, so a write only counts as stuck when it still is a little later.
         while client.write_pending_since.is_none() && error.is_none() && sends < 200 {
             sends += 1
             error = (try client.send(payload)).err()
+            if client.write_pending_since.is_some() {
+                std.sys.Clock.sleep(std.time.millis(20))
+                if error.is_none() { error = (try client.flush()).err() }
+            }
         }
         let pending = client.write_pending_since
         let quiet = try client.poll()

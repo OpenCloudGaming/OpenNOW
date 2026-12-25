@@ -44,12 +44,14 @@ A trap in a thread the engine started is raised again when the engine joins that
   Build the library with `build.py` for it, because it needs FFmpeg.
 - `host/run.sh WORK [RUST_LIBRARY]` builds the library and runs a C program against it. With a Rust library, both must
   print the same. It then builds a copy with faults added, and checks what a shell sees.
-
 - `host/seat.sh WORK RUST_LIBRARY BLOOD_LIBRARY PEER` starts whole sessions on both libraries and compares what the seat,
   its media peer and the shell saw. `PEER` is `nvst-peer-probe` from Qt's build. The seat is `host/seat.py`: RTSP over
   WebSocket over TLS, with refusals, cut connections and seats of other kinds. `host/video.py` sends it H.264 in sealed
   packets, with loss, shuffled packets and a gap. The recording must show the pictures that were sent. Needs FFmpeg's
   programs and Python's `cryptography`. Give names of scenarios after `PEER` to run only those.
+  The `webrtc` scenarios use `host/webrtc_seat.py` in its place: signaling over WebSocket, and `host/webrtc_peer`, a
+  program on Rust's str0m that `seat.sh` builds with cargo. No scenario loses WebRTC packets: with 1 to 4% lost, both
+  libraries now and then miss a repair, at random, so two runs never compare.
 
 Linux frames stand in for Rust's fake frames, and frames that are not ready or not supported are tested by status only.
 

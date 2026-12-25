@@ -56,6 +56,8 @@ class Shell:
         self.lib.opennow_streamer_submit_key.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_bool]
         self.lib.opennow_streamer_set_capture_active.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_bool)]
         self.lib.opennow_streamer_destroy.argtypes = [ctypes.c_void_p]
+        if "SEAT_LOG" in os.environ:
+            self.lib.opennow_streamer_set_log_file(os.environ["SEAT_LOG"].encode())
         self.changed = threading.Condition()
         self.answers, self.events = [], []
         self.keep = [self.Message(self.hear(self.answers)), self.Message(self.hear(self.events))]
@@ -154,21 +156,8 @@ class Seat:
                 self.requests.append("connection ended: " + type(error).__name__)
 
     def attend(self, stream):
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = stream.recv(4096)
-            if not chunk:
-                raise EOFError
-            head += chunk
-        lines = head.decode().split("\r\n")
-        headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line)}
-        self.requests.append(lines[0] + " " + json.dumps({k: v for k, v in sorted(headers.items()) if k.startswith(("x-nv", "content", "sec-websocket-version"))}))
-        for name, status in (("http-503", "503 Service Unavailable"), ("http-403", "403 Forbidden"), ("http-404", "404 Not Found")):
-            if SCENARIO == name:
-                stream.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
-                return
-        accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        stream.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+        if not self.upgrade(stream):
+            return
         while True:
             opcode, payload = self.frame(stream)
             if opcode == 8:
@@ -184,6 +173,26 @@ class Seat:
                 if answer is None:
                     return
                 self.reply(stream, 1, answer.encode())
+
+    def upgrade(self, stream):
+        """Whether the connection now speaks WebSocket."""
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = stream.recv(4096)
+            if not chunk:
+                raise EOFError
+            head += chunk
+        lines = head.decode().split("\r\n")
+        headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line)}
+        self.requests.append(lines[0] + " " + json.dumps({k: v for k, v in sorted(headers.items()) if k.startswith(("x-nv", "content", "sec-websocket-version"))}))
+        for name, status in (("http-503", "503 Service Unavailable"), ("http-403", "403 Forbidden"), ("http-404", "404 Not Found")):
+            if SCENARIO.removeprefix("webrtc-") == name:
+                stream.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+                return False
+        accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        protocol = f"Sec-WebSocket-Protocol: {headers['sec-websocket-protocol']}\r\n" if "sec-websocket-protocol" in headers else ""
+        stream.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}\r\n".encode())
+        return True
 
     def frame(self, stream):
         def exactly(count):
@@ -386,4 +395,5 @@ def mask(text, bound, seat):
     return re.sub(r"idle_for: (\d+)\.\d+s", r"idle_for: \1.TIMEs", text)
 
 
-main()
+if __name__ == "__main__":
+    main()
