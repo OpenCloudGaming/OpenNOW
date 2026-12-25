@@ -18,6 +18,8 @@ STRINGS = ["", "a", "start", "stop", "log", "telemetry", "error", "keyframe-requ
            "embedded Linux decoder queue overflow", "Linux decoder device was lost", "https://private.example",
            "a b-c_d.e", "x" * 64, "x" * 65, "é", "\U0001f9ab", "a\nb", "a\u0000b", "\u001f", "\"\\/", "é" * 513,
            "USB Speakers — 音声"]
+ESCAPED = [r'"\ud800"', r'"\uDFFF"', r'"\ud83e\uDDAB"', r'"a\ud83ex"', r'"\ud83e\n"', r'"\ud83e\u0041"', r'"\ud800\ud83e\uddab"', r'"\\ud800"',
+           r'"\ud7ff\ue000"']
 COMMAND = ["id", "type", "protocolVersion", "context", "paused", "muted", "enabled", "microphoneEnabled", "surface",
            "maxBitrateKbps", "reason", "recovery", "shortcuts", "host", "port", "payloadBase64", "outputPath", "future",
            "protocol_version"]
@@ -43,6 +45,8 @@ class Gen:
                            lambda: rng.choice(["true", "false", "null"])])()
 
     def string(self):
+        if self.rng.random() < 0.02:
+            return self.rng.choice(ESCAPED)
         return json.dumps(self.rng.choice(STRINGS), ensure_ascii=self.rng.random() < 0.5)
 
     def any(self, depth=0):
@@ -132,13 +136,26 @@ class Gen:
         return bytes(data)
 
 
-def differs_by_design(body):
-    """The README's list: broken UTF-8 in a skipped member, half a surrogate pair, 20-digit rounding."""
+NEGATIVE_ZERO = re.compile(r'"(?:x|y|width|height|protocolVersion|maxBitrateKbps|port)":-0(?![.\deE])')
+
+
+def lone_surrogate(text):
+    """Whether half a surrogate pair is written as an escape."""
+    paired = re.sub(r"\\\\", "", text)
+    paired = re.sub(r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}", "", paired)
+    return re.search(r"\\u[dD][89a-fA-F]", paired) is not None
+
+
+def differs_by_design(operation, body):
+    """The README's list: what Rust skips in a command's unknown members, `-0` in its integer ones, and
+    20-digit rounding."""
     try:
         text = body.decode()
     except UnicodeDecodeError:
         return True
-    return bool(re.search(r"\\u[dD][89a-fA-F]", text) and "\\ud83e\\uddab" not in text) or bool(re.search(r"\d{20}", text))
+    if operation == "command" and (lone_surrogate(text) or NEGATIVE_ZERO.search(text)):
+        return True
+    return re.search(r"\d{20}", text) is not None
 
 
 def cases(rng, count):
@@ -148,7 +165,7 @@ def cases(rng, count):
     for _ in range(count):
         for operation, make in makers.items():
             body = gen.damaged(make())
-            if not differs_by_design(body):
+            if not differs_by_design(operation, body):
                 yield operation, body
         yield "text", bytes(rng.choice((rng.randrange(128), rng.randrange(256))) for _ in range(rng.randint(0, 6)))
         yield "text", "".join(rng.choice(STRINGS) for _ in range(2)).encode()

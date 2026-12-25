@@ -103,6 +103,7 @@ pub struct Command {
 /// Reads one command. The free-form members come back in the form [[parse_value]] gives.
 pub fn Command.parse(bytes: [u8]) -> Command fails { std.json.Bad } {
     let command = std.json.decode_bytes<Command>(bytes)?
+    refuse_lone_surrogates(bytes)?
     command.context = canonical_option(std.mem.replace(mut command.context, .None))?
     command.shortcuts = canonical_option(std.mem.replace(mut command.shortcuts, .None))?
     command

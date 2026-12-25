@@ -149,6 +149,15 @@ test "values read as serde_json reads them" {
     assert (try parse_value("[1] x")).is_err()
 }
 
+test "half a surrogate pair is refused as serde_json refuses it" {
+    for text in [r#"["\ud800"]"#, r#"["\uDFFF"]"#, r#"["\ud800x"]"#, r#"["\ud800\n"]"#, r#"["\ud800\u0041"]"#, r#"["\ud800\ud800\udc00"]"#, r#"["\udc00\ud800"]"#, r#"{"\ud800":1}"#, r#"{"a":"\ud800","a":1}"#] {
+        assert (try parse_value(text)).is_err()
+        assert (try Command.parse(std.bytes.of_str("{\"id\":\"1\",\"type\":\"start\",\"context\":$text}"))).is_err()
+    }
+    assert (try Command.parse(r#"{"id":"\ud800","type":"start"}"#)).is_err()
+    assert parse_value(r#"["\ud83e\uddab\uD83E\uDDAB","\\ud800","\ud7ff\ue000"]"#)?.encode() == "[\"🦫🦫\",\"\\\\ud800\",\"\u{d7ff}\u{e000}\"]"
+}
+
 test "session context round-trips required and forward-compatible fields" {
     let fixture = json(r#"{"session":{"sessionId":"synthetic-session","subSessionId":"synthetic-subsession","serverIp":"127-0-0-1.synthetic.invalid","iceServers":[],"mediaConnectionInfo":{"ip":"198.51.100.20","port":18784,"usage":17,"futureEndpointField":true},"connectionInfo":[{"ip":"198.51.100.10","port":443,"usage":14,"protocol":1,"resourcePath":"/nvst/"},{"ip":"198.51.100.20","port":48322,"usage":16,"protocol":1,"appLevelProtocol":6,"resourcePath":"rtsps://198.51.100.20:48322/session","futureConnectionField":true}],"futureSessionField":"preserved"},"settings":{"codec":"H264","fps":60},"shortcuts":{"stopStream":"Ctrl+Shift+Q"},"futureContextField":42}"#)
     let context = SessionContext.from_value(fixture.clone())?

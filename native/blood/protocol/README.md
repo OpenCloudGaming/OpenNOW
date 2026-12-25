@@ -17,10 +17,10 @@ slot and the streamer's file log. Names match the Rust crate. What differs:
   between asks for it with `needs`. Its state is in `c/log_sink.c` because Blood has no process
   globals and does not let a package keep a shared handle in C.
 
-Inputs the two read differently, none of which the Qt shell sends: broken UTF-8 inside a member the
-streamer skips (Rust accepts the command), `deviceScaleFactor` past `f32` (Rust reads infinity), half
-a surrogate pair written as an escape (Blood reads U+FFFD, Rust refuses), and integers past `u64`
-(the last digit can differ).
+Inputs the two read differently, none of which the Qt shell sends: broken UTF-8, or half a surrogate
+pair written as an escape, inside a command member the streamer skips (Rust accepts the command),
+`-0` in an integer member of a command (Blood reads 0, Rust refuses the command), `deviceScaleFactor`
+past `f32` (Rust reads infinity), and integers past `u64` (the last digit can differ).
 
 ## Parity
 
