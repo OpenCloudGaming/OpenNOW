@@ -1,0 +1,38 @@
+namespace platform
+
+priv fn payloads(data: [u8]) -> Vec<Vec<u8>> { nal_units(data).map({ n => data[n.from..n.to].to_vec() }) }
+
+test "NAL units end before their padding and before the next start code" {
+    assert payloads([9u8, 0, 0, 1, 0x67, 1, 0, 0, 0, 0, 1, 0x68, 0, 0, 1, 0, 0, 1, 0x65, 0]) == [[0x67u8, 1], [0x68u8], Vec.new<u8>(), [0x65u8]]
+    assert nal_units([0u8, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68])[0] == Nal { start: 1, from: 4, to: 6, next: 7 }
+    assert nal_units([0u8, 0]).is_empty()
+    assert nal_units([0u8, 0, 1]) == [Nal { start: 0, from: 3, to: 3, next: 3 }]
+}
+
+test "emulation prevention bytes go only after two zeroes" {
+    assert without_emulation_prevention([0u8, 0, 3, 0, 0, 3, 3, 0, 3]) == [0u8, 0, 0, 0, 3, 0, 3]
+}
+
+test "a bit skip is bounded and does not consume a truncated field" {
+    let reader = BitReader { bytes: Vec.filled(16, 0xaau8) }
+    assert reader.read(3).is_some()
+    assert reader.skip(88)
+    assert reader.bit == 91
+    assert reader.read(5) == .Some(10)
+    assert !reader.skip(33)
+    assert reader.bit == 96
+    assert !reader.skip(std.u64.MAX)
+    assert reader.bit == 96
+    assert reader.skip(32)
+    assert !reader.skip(1)
+    assert reader.read(1) == .None
+}
+
+test "Exp-Golomb values read back" {
+    let reader = BitReader { bytes: [0b1010_0011u8, 0b0000_0000] }
+    assert reader.golomb() == .Some(0)
+    assert reader.golomb() == .Some(1)
+    assert reader.golomb() == .Some(5)
+    let oversized = BitReader { bytes: [0u8, 0, 0, 0, 1, 0, 0, 0, 0] }
+    assert oversized.golomb() == .None
+}

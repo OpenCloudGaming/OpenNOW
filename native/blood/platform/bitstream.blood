@@ -1,0 +1,98 @@
+/// Reading H.264, H.265 and AV1 streams just far enough to describe them to a decoder or a file.
+namespace platform
+
+/// One NAL unit of an Annex B stream, as offsets into it.
+@derive(Copy, Eq, Show)
+struct Nal {
+    /// Where its `00 00 01` starts.
+    start: u64
+    /// Its header byte.
+    from: u64
+    /// Its end without the zero bytes that pad it.
+    to: u64
+    /// Where the next `00 00 01` starts.
+    next: u64
+}
+
+fn nal_units(data: [u8]) -> Vec<Nal> {
+    let units: Vec<Nal> = []
+    let start = next_start_code(data, 0)
+    while start < data.len {
+        let from = start + 3
+        let next = next_start_code(data, from)
+        let to = next
+        while to > from && data[to - 1] == 0 { to -= 1 }
+        units.push(Nal { start, from, to, next })
+        start = next
+    }
+    units
+}
+
+/// The next `00 00 01` at or after `at`, or the end of `data`.
+priv fn next_start_code(data: [u8], at: u64) -> u64 {
+    let index = at
+    while index + 2 < data.len {
+        let third = data[index + 2]
+        if third > 1 {
+            index += 3
+        } else if third == 1 && data[index] == 0 && data[index + 1] == 0 {
+            return index
+        } else {
+            index += 1
+        }
+    }
+    data.len
+}
+
+/// A payload without the `03` bytes that keep it free of start codes.
+fn without_emulation_prevention(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    let zeroes: u64 = 0
+    for byte in bytes {
+        if zeroes >= 2 && byte == 3 {
+            zeroes = 0
+            continue
+        }
+        out.push(byte)
+        zeroes = if byte == 0 { zeroes + 1 } else { 0 }
+    }
+    out
+}
+
+struct BitReader {
+    bytes: Vec<u8>
+    bit: u64 = 0
+}
+
+fn BitReader.skip(mut r: BitReader, count: u64) -> bool {
+    if count > r.bytes.len() * 8 - r.bit { return false }
+    r.bit += count
+    true
+}
+
+/// The next `count` bits, at most 64. A read past the end returns `None` and consumes nothing.
+fn BitReader.read(mut r: BitReader, count: u64) -> Option<u64> {
+    let first = r.bit
+    if count > 64 || !r.skip(count) { return .None }
+    let value: u64 = 0
+    for bit in first..first + count { value = (value << 1) | (r.bytes[bit / 8].to_u64() >> (7 - bit % 8)) & 1 }
+    .Some(value)
+}
+
+fn BitReader.flag(mut r: BitReader) -> Option<bool> { .Some(r.read(1)? == 1) }
+
+/// How many zero bits come before the next one bit, which is consumed too.
+fn BitReader.leading_zeroes(mut r: BitReader, most: u64) -> Option<u64> {
+    let zeroes: u64 = 0
+    while !r.flag()? {
+        zeroes += 1
+        if zeroes > most { return .None }
+    }
+    .Some(zeroes)
+}
+
+/// An unsigned Exp-Golomb value of at most 31 leading zeroes.
+fn BitReader.golomb(mut r: BitReader) -> Option<u64> {
+    let zeroes = r.leading_zeroes(31)?
+    .Some((1u64 << zeroes) - 1 + r.read(zeroes)?)
+}
