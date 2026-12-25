@@ -1,4 +1,4 @@
-/// Checks RTSPS endpoints with the rules of the `http` crate's URI parser, which the Rust client used.
+/// Checks and rewrites the RTSPS endpoint a session names.
 namespace engine.rtsp
 
 /// Where to connect: the WebSocket URL, and the target RTSP requests name.
@@ -8,78 +8,15 @@ pub struct EndpointUrls {
     pub target: str
 }
 
-priv const MAX_URI_BYTES: u64 = 65_534
-priv const MAX_AUTHORITY_COLONS: u64 = 8
-
-priv fn is_uri_char(c: u8) -> bool {
-    if std.text.is_ascii_alnum(c) { return true }
-    std.text.contains("!#$&'()*+,-./:;=?@[]_~", std.text.from_scalar(c.to_u32()))
-}
-
-/// The length of the authority at the front of `s`, or nothing when it is not one.
-priv fn authority_len(s: str) -> Option<u64> {
-    if s.len() == 0 { return .None }
-    let colons: u64 = 0
-    let opened = false
-    let closed = false
-    let percent = false
-    let end: u64 = s.len()
-    let at_sign: Option<u64> = .None
-    for i in 0..s.len() {
-        let c = std.text.byte(s, i)
-        if c == '/' || c == '?' || c == '#' { end = i; break }
-        if c == '%' { percent = true; continue }
-        if c >= 128 || !is_uri_char(c) { return .None }
-        if c == ':' {
-            if colons >= MAX_AUTHORITY_COLONS { return .None }
-            colons += 1
-        } else if c == '[' {
-            if percent || opened { return .None }
-            opened = true
-        } else if c == ']' {
-            if !opened || closed { return .None }
-            closed = true
-            colons = 0
-            percent = false
-        } else if c == '@' {
-            at_sign = .Some(i)
-            colons = 0
-            percent = false
-        }
-    }
-    if opened != closed || colons > 1 || percent { return .None }
-    if end > 0 && at_sign == Option<u64>.Some(end - 1) { return .None }
-    .Some(end)
-}
-
-/// Whether the text after the authority is a path, query and fragment the parser accepts.
-priv fn valid_path(s: str) -> bool {
-    let query = false
-    for i in 0..s.len() {
-        let c = std.text.byte(s, i)
-        if c == '#' { return true }
-        if c == '?' { query = true; continue }
-        if c >= 128 { continue }
-        if c <= ' ' || c == 127 || c == '<' || c == '>' { return false }
-        if query && c == '"' { return false }
-        if !query && (c == '`') { return false }
-    }
-    true
-}
-
 priv fn invalid_endpoint(message: str) -> NvstRtspError { NvstRtspError.new("invalid-rtsps-endpoint", message) }
 
 pub fn rtsp_endpoint_urls(endpoint: str) -> EndpointUrls fails { NvstRtspError } {
     if endpoint.starts_with("rtsp://") {
         fail NvstRtspError.new("nvst-raw-rtsp-unsupported", "Raw RTSP signaling is not supported by the NVST WebSocket client")
     }
-    let .Some(rest) = engine.text.strip_prefix(endpoint, "rtsps://") else {
-        fail invalid_endpoint("Unsupported RTSPS endpoint scheme")
-    }
-    let length = if rest.len() + 8 > MAX_URI_BYTES { Option<u64>.None } else { authority_len(rest) }
-    let .Some(end) = length else { fail invalid_endpoint("Invalid RTSPS endpoint") }
-    if end == 0 || !valid_path(engine.text.cut(rest, end, rest.len())) { fail invalid_endpoint("Invalid RTSPS endpoint") }
-    let authority = engine.text.cut(rest, 0, end)
+    if !endpoint.starts_with("rtsps://") { fail invalid_endpoint("Unsupported RTSPS endpoint scheme") }
+    let .Some(uri) = engine.uri.parse(endpoint) else { fail invalid_endpoint("Invalid RTSPS endpoint") }
+    let .Some(authority) = uri.authority else { fail invalid_endpoint("Invalid RTSPS endpoint") }
     if authority.contains("@") || endpoint.contains("#") || has_control(endpoint) {
         fail invalid_endpoint("RTSPS endpoint contains invalid authority or characters")
     }

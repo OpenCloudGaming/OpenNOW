@@ -9,11 +9,16 @@ Port of `opennow-streamer-core`.
 | `rtsp/negotiation.blood` | `nvst_rtsp_negotiation.rs`, except `recovery_policy` |
 | `events.blood` | `EventSender` from `lib.rs` |
 | `telemetry.blood`, `queue_drops.blood`, `decode_progress.blood`, `startup.blood` | the Rust files of the same names |
+| `rtsp/diagnostics.blood` | `nvst_rtsp_transport_diagnostics.rs` |
+| `webrtc/protocol.blood` | the messages and sign-in URL in `webrtc/signaling.rs` |
+| `webrtc/answer.blood`, `webrtc/progress.blood` | `webrtc/sdp.rs`, and `Progress` from `webrtc/mod.rs` |
+| `uri.blood` | the `http` crate's URI rules |
 | `time.blood` | `Instant` arithmetic |
-| `parity/` | compares the RTSP code with the Rust client: `parity/rust_rtsp/run.sh` |
+| `parity/` | runs the ported code and the Rust source on the same generated inputs: `parity/rust/run.sh` |
 
-Not ported yet: the RTSPS client and session, signaling and the engine itself. The two tests in
-`startup.rs` that drive `Engine` come with it.
+Not ported yet: the RTSPS client and session, `recovery_policy`, the signaling connection, WebRTC input
+and the session worker, the microphone, and the engine itself. The two tests in `startup.rs` that drive
+`Engine` come with it.
 
 ## Interface changes
 
@@ -25,3 +30,6 @@ Not ported yet: the RTSPS client and session, signaling and the engine itself. T
 - `DecodeProgressWatchdog.poll` takes a `DecodeProgressSample`, the five fields it reads from
   `DecodeTimingsReport`. `MouseInputTimings.record` takes the mode and the capture time, not the sample.
 - `QueueDropReports.new` takes the time, and `media_telemetry` returns an `Object` the caller adds to.
+- `nvst_answer` takes an `AnswerStream` with the five values it reads from `MediaStreamConfig`.
+- `Progress.observe_timings` and `presented` replace `observe_feedback`.
+- `RemoteCandidate` stands in for the transport crate's `IceCandidate`.

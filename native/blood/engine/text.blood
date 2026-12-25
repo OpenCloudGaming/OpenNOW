@@ -116,3 +116,17 @@ pub fn parse_u64(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
 
 /// `s.parse::<i64>().ok()`.
 pub fn parse_i64(s: str) -> Option<i64> { (try std.num.parse_i64(s)).ok() }
+
+/// `u32::from_str_radix(s, 16).ok()`.
+pub fn parse_hex_u32(s: str) -> Option<u32> {
+    let digits = strip_prefix(s, "+") ?? s
+    if digits.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let c = std.text.byte(digits, i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        value = value * 16 + digit.to_u64()
+        if value > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(value.to_u32())
+}

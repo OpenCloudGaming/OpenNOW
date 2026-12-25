@@ -141,7 +141,7 @@ priv fn answer(c: Case, mut notes: engine.rtsp.Notes) -> std.json.Value {
         }
     }
     if op == "announce" { return engine.json.text(announce(c)) }
-    engine.json.text("unknown")
+    engine.parity.session.answer(c.items)
 }
 
 priv fn answer_line(line: str) -> str fails { std.json.Bad } {

@@ -1,0 +1,197 @@
+/// The signaling messages of `webrtc/signaling.rs`, without the socket that carries them.
+namespace engine.webrtc
+
+pub const MAX_SDP_BYTES: u64 = 256 * 1024
+pub const MAX_SIGNALING_BYTES: u64 = 512 * 1024
+const MAX_CANDIDATE_BYTES: u64 = 4096
+const SIGNALING_VERSION: str = "3.0"
+
+/// A remote ICE candidate as the peer spelled it.
+@derive(Eq, Show)
+pub struct RemoteCandidate {
+    pub candidate: str
+    pub sdp_mid: Option<str>
+    pub sdp_m_line_index: Option<u16>
+    pub username_fragment: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum Incoming {
+    Offer { sdp: str }
+    Candidate { candidate: RemoteCandidate }
+    Closed { detail: str }
+}
+
+/// What one message asks for: replies to send back in order, and what the session must act on.
+pub struct Received {
+    pub replies: Vec<std.json.Value>
+    pub incoming: Option<Incoming>
+}
+
+pub struct Protocol {
+    priv peer_name: str
+    priv peer_id: u64
+    priv remote_id: u64
+    priv ack: u64
+}
+
+pub fn Protocol.new(peer_name: str) -> Protocol {
+    Protocol { peer_name: peer_name.clone(), peer_id: 0, remote_id: 1, ack: 0 }
+}
+
+pub fn Protocol.peer_info(mut p: Protocol, width: u32, height: u32) -> std.json.Value {
+    p.ack += 1
+    let info = engine.json.Object.new()
+    info.set_str("browser", "Chrome")
+    info.set_str("browserVersion", "131.0.0.0")
+    info.set_bool("connected", true)
+    info.set_u64("id", p.peer_id)
+    info.set_str("name", p.peer_name)
+    info.set_u64("peer_role", 1)
+    info.set_str("resolution", "${width}x$height")
+    info.set_u64("version", 3)
+    info.set_str("signalingVersion", SIGNALING_VERSION)
+    acknowledged(p.ack, "peer_info", info.finish())
+}
+
+pub fn Protocol.peer_message(mut p: Protocol, payload: std.json.Value) -> std.json.Value {
+    p.ack += 1
+    let message = engine.json.Object.new()
+    message.set_u64("from", p.peer_id)
+    message.set_u64("to", p.remote_id)
+    message.set_str("msg", std.json.encode(payload))
+    acknowledged(p.ack, "peer_msg", message.finish())
+}
+
+priv fn acknowledged(ack: u64, name: str, move body: std.json.Value) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_u64("ackid", ack)
+    out.set(name, move body)
+    out.finish()
+}
+
+pub fn heartbeat() -> std.json.Value { counter("hb", 1) }
+
+priv fn counter(name: str, n: u64) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_u64(name, n)
+    out.finish()
+}
+
+pub fn Protocol.receive(mut p: Protocol, text: str) -> Received fails { Failure } {
+    if text.len() > MAX_SIGNALING_BYTES { fail Failure.signaling("Signaling message exceeds size limit") }
+    let .Some(packet) = (try protocol.parse_value(text)).ok() else { fail Failure.signaling("Invalid signaling JSON") }
+    let info = member(packet, "peer_info")
+    let named = engine.json.u64_at(info, "id")
+    if engine.json.str_at(info, "name") is .Some(name) {
+        if name == p.peer_name { p.peer_id = named ?? p.peer_id }
+    }
+    let replies: Vec<std.json.Value> = []
+    if engine.json.u64_at(packet, "ackid") is .Some(ack) {
+        if named != .Some(p.peer_id) { replies.push(counter("ack", ack)) }
+    }
+    if (engine.json.u64_at(packet, "hb") ?? 0) != 0 {
+        replies.push(heartbeat())
+        return Received { replies: move replies, incoming: .None }
+    }
+    if engine.json.str_at(packet, "error") == .Some("peerRemoved") {
+        return Received { replies: move replies, incoming: .Some(.Closed { detail: "peer-removed" }) }
+    }
+    if member(packet, "error") != .Null { fail Failure.signaling("Server rejected signaling request") }
+    let peer = member(packet, "peer_msg")
+    let .Some(message) = engine.json.str_at(peer, "msg") else {
+        return Received { replies: move replies, incoming: .None }
+    }
+    p.remote_id = engine.json.u64_at(peer, "from") ?? p.remote_id
+    if engine.text.trim(message) == "BYE" {
+        return Received { replies: move replies, incoming: .Some(.Closed { detail: "bye" }) }
+    }
+    let .Some(payload) = (try protocol.parse_value(message)).ok() else {
+        fail Failure.signaling("Invalid nested peer message")
+    }
+    Received { replies: move replies, incoming: peer_payload(payload)? }
+}
+
+priv fn peer_payload(payload: std.json.Value) -> Option<Incoming> fails { Failure } {
+    if engine.json.str_at(payload, "type") == .Some("offer") {
+        let sdp = engine.json.str_at(payload, "sdp") ?? ""
+        if sdp.is_empty() || sdp.len() > MAX_SDP_BYTES {
+            fail Failure.signaling("Offer SDP is missing or exceeds size limit")
+        }
+        return .Some(.Offer { sdp })
+    }
+    if engine.json.str_at(payload, "candidate").is_none() { return .None }
+    let .Some(candidate) = remote_candidate(payload) else { fail Failure.signaling("Invalid remote ICE candidate") }
+    if candidate.candidate.len() > MAX_CANDIDATE_BYTES { fail Failure.signaling("Remote ICE candidate exceeds size limit") }
+    .Some(.Candidate { candidate })
+}
+
+/// A candidate that names neither its media id nor its line belongs to the first line.
+priv fn remote_candidate(payload: std.json.Value) -> Option<RemoteCandidate> {
+    let mid = member(payload, "sdpMid")
+    let line = member(payload, "sdpMLineIndex")
+    let fragment = member(payload, "usernameFragment")
+    if mid != .Null && mid.as_str().is_none() { return .None }
+    if fragment != .Null && fragment.as_str().is_none() { return .None }
+    let index: Option<u16> = if line == .Null {
+        if mid == .Null { .Some(0) } else { .None }
+    } else {
+        let n = line.as_u64() ?? std.u64.MAX
+        if n > 65535 { return .None }
+        .Some(n.to_u16())
+    }
+    .Some(RemoteCandidate {
+        candidate: engine.json.str_at(payload, "candidate") ?? "", sdp_mid: mid.as_str(), sdp_m_line_index: index
+        username_fragment: fragment.as_str()
+    })
+}
+
+/// `value[key]`, which reads as null when it is not there.
+priv fn member(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+}
+
+/// Percent-encodes everything but the unreserved characters.
+priv fn query_component(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let c = std.text.byte(value, i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push(engine.text.cut(value, i, i + 1))
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), 2)
+        }
+    }
+    out
+}
+
+/// The WebSocket URL that signs `peer` in to the session's signaling server.
+pub fn sign_in_url(session: protocol.Session, peer: str) -> str fails { Failure } {
+    signed_in_url(session, peer, false)?
+}
+
+/// Only a test passes `loopback`, to reach a plaintext server on this machine.
+priv fn signed_in_url(session: protocol.Session, peer: str, loopback: bool) -> str fails { Failure } {
+    let base = match session.extra.get("signalingUrl") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if engine.text.trim(base).is_empty() { fail Failure.signaling("WebRTC requires an explicit signalingUrl") }
+    let .Some(uri) = engine.uri.parse(base) else { fail Failure.signaling("Invalid signalingUrl") }
+    let .Some(authority) = uri.authority else { fail Failure.signaling("Signaling URL has no host") }
+    let scheme = uri.scheme ?? ""
+    let plaintext = loopback && scheme == "ws" && engine.text.before(authority, ":") == "127.0.0.1"
+    if (scheme != "wss" && !plaintext) || authority.contains("@") || base.contains("#") {
+        fail Failure.signaling("Signaling requires a credential-free WSS endpoint")
+    }
+    let end = uri.path.len()
+    while end > 0 && std.text.byte(uri.path, end - 1) == '/' { end -= 1 }
+    let path = engine.text.cut(uri.path, 0, end)
+    if !path.ends_with("/sign_in") { path.push("/sign_in") }
+    let reconnect = match session.extra.get("signalingReconnect") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let id = query_component(peer)
+    let pairing = query_component(session.session_id)
+    let suffix = if reconnect { "&reconnect=1" } else { "" }
+    "$scheme://$authority$path?peer_id=$id&version=$SIGNALING_VERSION&peer_role=1&pairing_id=$pairing$suffix"
+}

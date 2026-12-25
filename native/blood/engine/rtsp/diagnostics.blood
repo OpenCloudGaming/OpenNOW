@@ -1,0 +1,96 @@
+/// Port of `nvst_rtsp_transport_diagnostics.rs`: the shape of a `Transport` header, without its values.
+namespace engine.rtsp
+
+const SUMMARY_BYTES: u64 = 2048
+const SUMMARY_FIELDS: u64 = 16
+
+pub fn summarize_transport(transport: str) -> str {
+    let shown = std.num.min<u64>(transport.len(), SUMMARY_BYTES)
+    let truncated = transport.len() > SUMMARY_BYTES
+    let prefix = std.text.from_utf8_lossy(std.bytes.of_str(transport).view_of()[..shown])
+    let lower = std.text.ascii_lower_str(prefix)
+    let out = "bytes=${transport.len()} input_truncated=$truncated source_marker=${lower.contains("source=")} xgs_port_marker=${lower.contains("x-gs-serverport=")} standard_port_marker=${lower.contains("server_port=")}"
+    let fields: u64 = 0
+    let from: u64 = 0
+    for i in 0..prefix.len() + 1 {
+        if i < prefix.len() && std.text.byte(prefix, i) != ';' && std.text.byte(prefix, i) != ',' { continue }
+        if fields < SUMMARY_FIELDS {
+            let shape = field_shape(engine.text.trim(engine.text.cut(prefix, from, i)))
+            out.push(" field$fields=$shape")
+        }
+        fields += 1
+        from = i + 1
+    }
+    out.push(" fields_truncated=${fields > SUMMARY_FIELDS}")
+    out
+}
+
+priv fn field_shape(field: str) -> str {
+    let .Some((name, value)) = engine.text.split_once(field, "=") else {
+        return match std.text.ascii_lower_str(field) {
+            "unicast" => "unicast"
+            "multicast" => "multicast"
+            "rtp/avp" | "rtp/avp/udp" => "rtp-avp"
+            "rtp/savp" | "rtp/savp/udp" => "rtp-savp"
+            "" => "empty"
+            _ => "other-redacted"
+        }
+    }
+    let bare = engine.text.trim(name)
+    let trimmed = engine.text.trim(value)
+    let kind = match std.text.ascii_lower_str(bare) {
+        "source" => "source:${source_kind(trimmed)}"
+        "x-gs-serverport" => "xgs-port:${port_kind(trimmed)}"
+        "server_port" => "standard-port:${port_kind(trimmed)}"
+        _ => "other:redacted"
+    }
+    "$kind:key-spacing-${name != bare}"
+}
+
+priv fn is_ip(s: str) -> bool {
+    (try std.sys.Ipv4Addr.parse(s)).is_ok() || (try std.sys.Ipv6Addr.parse(s)).is_ok()
+}
+
+/// `s.parse::<SocketAddr>().is_ok()`.
+priv fn is_socket_addr(s: str) -> bool {
+    let .Some(at) = (try std.text.rfind(s, ":")).ok() else { return false }
+    let port = engine.text.cut(s, at + 1, s.len())
+    if !engine.text.all_digits(port) || engine.text.parse_u16(port).is_none() { return false }
+    let host = engine.text.cut(s, 0, at)
+    if !host.starts_with("[") { return (try std.sys.Ipv4Addr.parse(host)).is_ok() }
+    if !host.ends_with("]") { return false }
+    let inner = engine.text.cut(host, 1, host.len() - 1)
+    let .Some((address, scope)) = engine.text.split_once(inner, "%") else {
+        return (try std.sys.Ipv6Addr.parse(inner)).is_ok()
+    }
+    engine.text.all_digits(scope) && engine.text.parse_u32(scope).is_some() && (try std.sys.Ipv6Addr.parse(address)).is_ok()
+}
+
+priv fn is_quoted(s: str) -> bool { s.starts_with("\"") && s.ends_with("\"") }
+
+priv fn source_kind(value: str) -> str {
+    if value.is_empty() { return "empty" }
+    if (try std.sys.Ipv4Addr.parse(value)).is_ok() { return "ipv4" }
+    if is_ip(value) { return "ipv6" }
+    if is_quoted(value) { return "quoted" }
+    if value.len() > 1 && value.starts_with("[") && value.ends_with("]") && is_ip(engine.text.cut(value, 1, value.len() - 1)) {
+        return "bracketed-ip"
+    }
+    if is_socket_addr(value) { return "ip-with-port" }
+    let words = engine.text.words(value)
+    if words.len() > 0 && is_ip(words[0]) { return "ip-with-trailing-data" }
+    "non-ip"
+}
+
+priv fn port_kind(value: str) -> str {
+    if value.is_empty() { return "empty" }
+    if is_quoted(value) { return "quoted" }
+    if engine.text.words(value).len() != 1 { return "internal-whitespace" }
+    let range = engine.text.split_once(value, "-")
+    let .Some(first) = engine.text.parse_u64(engine.text.before(value, "-")) else { return "invalid-start" }
+    if first == 0 || first > 65535 { return "start-out-of-range" }
+    let .Some((_, end)) = range else { return "single-port" }
+    let last = engine.text.parse_u64(end) ?? 0
+    if last <= 65535 && last >= first && last - first < MAX_NVST_VIDEO_PEER_PORTS.to_u64() { return "valid-range" }
+    "range-falls-back-to-start"
+}

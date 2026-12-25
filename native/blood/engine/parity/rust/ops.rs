@@ -16,6 +16,6 @@ pub fn run(c:&Value)->Value{
  "response"=>{let mut b=s(1).to_owned();let x=take_rtsp_response(&mut b,c[2].as_u64().unwrap());let x=x.map(|p|p.map(|p|{let ok=ensure_rtsp_ok("STEP",&p);json!([p.status,p.status_text,p.body,header_value(&p,"Session"),r(ok)])}));json!([r(x),b])}
  "url"=>r(rtsp_endpoint_urls(s(1))),
  "announce"=>{let p:Value=serde_json::from_str(s(1)).unwrap();let st:Value=serde_json::from_str(s(2)).unwrap();let mut x=serde_json::Map::new();if !p.is_null(){x.insert("negotiatedStreamProfile".into(),p);}
-   let ctx=SessionContext{session:crate::Session{extra:x},settings:st};let f=c[3].as_u64().unwrap();let b=|n:u32|f>>n&1==1;
-   json!(build_announce(&ctx,AnnounceParams{stream:MediaStreamConfig{color_quality:crate::Q(b(0),b(1)),hdr:b(2)},key:"KEY",key_id:4294967295,port:49006,address:"192.0.2.10",ufrag:"uf",password:"pw",fingerprint:"AA:BB",video_port:5004,video_packet_size:1216,rtcp_on_sctp:b(3),microphone_available:b(4),qos_timings_v5:b(5),unified_socket:b(6)}))}
- _=>json!("unknown")}}
+   let ctx=SessionContext{session:crate::Session{session_id:String::new(),extra:x},settings:st};let f=c[3].as_u64().unwrap();let b=|n:u32|f>>n&1==1;
+   json!(build_announce(&ctx,AnnounceParams{stream:MediaStreamConfig{color_quality:crate::Q(b(0),b(1)),hdr:b(2),..Default::default()},key:"KEY",key_id:4294967295,port:49006,address:"192.0.2.10",ufrag:"uf",password:"pw",fingerprint:"AA:BB",video_port:5004,video_packet_size:1216,rtcp_on_sctp:b(3),microphone_available:b(4),qos_timings_v5:b(5),unified_socket:b(6)}))}
+ _=>crate::session::run(c)}}
