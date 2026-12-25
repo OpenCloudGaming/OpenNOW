@@ -314,11 +314,11 @@ priv fn start_video(config: SessionConfig, move vulkan_device: Option<SharedVulk
             fail spawn_error(error)
         },
     }
-    if await_worker(move started, .WorkerPanic { worker: "video startup" },
-        Error.backend(.Session, "video worker startup timed out and was cancelled")) is .Some(e) {
+    let silent = Error.backend(.Session, "video worker startup timed out and was cancelled")
+    if await_worker(move started, .WorkerPanic { worker: "video startup" }, silent.clone()) is .Some(e) {
         link.commands.close() { move _ => () }
         // One that said nothing has had its time.
-        let _ = end_video_worker(move worker, 0)
+        let _ = end_video_worker(move worker, if e == silent { 0 } else { WORKER_STOP_NS })
         fail e
     }
     worker
