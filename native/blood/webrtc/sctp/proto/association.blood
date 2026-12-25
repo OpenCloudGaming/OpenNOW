@@ -463,7 +463,8 @@ pub fn Association.deliver(mut a: Association, move c: DataChunk) fails { ProtoE
 /// Checks a FORWARD-TSN and moves the cumulative TSN. Returns whether there is more to do.
 priv fn begin_forward_tsn(mut a: Association, new_cumulative_tsn: u32) -> bool {
     if !a.use_forward_tsn {
-        a.send_control(.Error([ErrorCause { code: CAUSE_UNRECOGNIZED_CHUNK_TYPE }]))
+        // Rust means "unrecognized chunk type", which is 6, but sends 0.
+        a.send_control(.Error([ErrorCause { code: 0 }]))
         return false
     }
     if sna32lte(new_cumulative_tsn, a.peer_last_tsn) {

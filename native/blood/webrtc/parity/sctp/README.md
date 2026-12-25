@@ -30,6 +30,7 @@ Changing these would change what goes over the wire.
 - `empty`: an empty message on an ordered channel takes a sequence number but is not sent, so nothing after it is delivered. RFC 8831 asks for one zero byte.
 - `closed`: `shutdown` does not wait for data that is not sent or not acknowledged.
 - `restarted`: an INIT that reaches an established association closes it. A copy of the peer's own INIT that the network delays or repeats is enough; `mixed` counts those connections apart. The first INIT of a peer that restarted is ignored, and its repetition closes the association.
+- A FORWARD-TSN that was not negotiated is answered with an error whose cause is 0 where 6 is meant.
 - After a shutdown both sides repeat themselves for ever.
 
 ## Left out
