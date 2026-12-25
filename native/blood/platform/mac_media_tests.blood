@@ -214,3 +214,60 @@ test "pausing and stopping a macOS session reach the thread that owns its decode
         }
     } }
 }
+
+@target(os: "macos")
+test "a macOS session decodes a stream and hands its pictures to Qt" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
+        if !platform_macos.probe_h264_hardware() {
+            std.sys.Stdio.eprintln("SKIPPED the macOS session test: no H.264 decoder")
+            return
+        }
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let commands = std.sync.Channel.unbounded<HostCommand>()
+        defer std.sync.Channel.close_drain(move commands) { move command => command.release() }
+        let output = OutputBuffers.new(CapturedInputQueue.new())
+        defer output.release()
+        let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer graphics.release()
+        defer frames.release()
+        // Nothing here records, so the device is never called.
+        graphics.initialize(GraphicsContext {
+            api: .Metal, instance: 0, physical_device: 0, device: 3, queue: 4, queue_family_index: 0
+            vulkan_dmabuf_import_enabled: false, vulkan_dmabuf_buffer_import_enabled: false
+        })?
+        let to_feedback = feedback.sink()
+        defer std.sync.Sink.release(move to_feedback)
+        let to_commands = commands.sink()
+        defer std.sync.Sink.release(move to_commands)
+        let replay_bytes = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move replay_bytes)
+        let stream = MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() }
+        let units: Vec<Vec<u8>> = []
+        for text in CLIP {
+            let unit: Vec<u8> = []
+            unit.push_hex_decoded(text)?
+            units.push(unit)
+        }
+        let session = MediaSession.start_embedded_macos(output, to_feedback, to_commands, replay_bytes, stream, "", frames)?
+        let sink = session.sink()
+        for index in 0..3u64 { let _ = sink.push(frame_of(.H264, index.to_u32() + 1, units[index], true)) }
+        let answered = next_of(feedback, { f => f is .VideoFrameAccepted { .. } | .DecoderError { .. } })
+        let picture: Option<GraphicsFrameInfo> = .None
+        for _ in 0..200 {
+            if picture.is_some() || answered is .Some(.DecoderError { .. }) { break }
+            match try graphics.acquire_latest() {
+                .Ok(token) => {
+                    picture = .Some(token.info())
+                    token.release()
+                }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(10)),
+            }
+        }
+        sink.release()
+        session.stop()
+        graphics.shutdown()?
+        assert answered is .Some(.VideoFrameAccepted { keyframe: true, .. })
+        assert picture is .Some(info) && info.width == 64 && info.height == 64
+    } }
+}

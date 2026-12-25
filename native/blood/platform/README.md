@@ -43,7 +43,7 @@ sound device. Its two threads empty the queues, as in Rust.
 Some tests need more than the package, and say `SKIPPED` without it:
 
 - The live Linux sessions need FFmpeg 9 and a sound output. See `platform_linux/README.md`.
-- The macOS session's decisions are tested on every system, but no test starts VideoToolbox through it.
+- The live macOS session needs a Mac with a hardware H.264 decoder. Its decisions are tested on every system.
 - The X11 mouse test needs an X server, for example through `xvfb-run`.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust
