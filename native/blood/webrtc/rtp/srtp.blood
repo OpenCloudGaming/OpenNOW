@@ -32,15 +32,15 @@ priv const SRTCP_INDEX_LEN: u64 = 4
 priv const HMAC_TAG_LEN: u64 = 10
 /// The RTCP header and SSRC, which are never encrypted.
 priv const SRTCP_CLEAR_LEN: u64 = 8
-/// Room for the largest datagram plus the rollover count that its HMAC also covers.
-priv const SCRATCH_CAPACITY: u64 = 2000 + 16
+/// The largest datagram.
+priv const SCRATCH_CAPACITY: u64 = 2000
 
 /// The session keys for RTP or for RTCP.
 pub linear struct SrtpKeys {
     /// Only the first 12 bytes count with GCM.
     salt: [u8; 14]
-    /// HMAC key. GCM has none.
-    auth: [u8; 20]
+    /// Unused with GCM.
+    auth: webrtc.HmacSha1
     enc: webrtc.Cipher
     dec: webrtc.Cipher
 }
@@ -63,11 +63,13 @@ pub fn SrtpKeys.from_session(profile: SrtpProfile, key: [u8], salt: [u8; 14], au
     let enc = webrtc.Cipher.new(kind.clone(), key, true)?
     errdefer enc.free()
     let dec = webrtc.Cipher.new(kind, key, false)?
-    SrtpKeys { salt, auth, enc, dec }
+    errdefer dec.free()
+    SrtpKeys { salt, auth: webrtc.HmacSha1.new(auth)?, enc, dec }
 }
 
 pub fn SrtpKeys.free(move k: SrtpKeys) needs { webrtc.Native } {
-    let SrtpKeys { salt: _, auth: _, enc, dec } = move k
+    let SrtpKeys { salt: _, auth, enc, dec } = move k
+    auth.free()
     enc.free()
     dec.free()
 }
@@ -118,6 +120,12 @@ pub fn SrtpContext.free(move c: SrtpContext) needs { webrtc.Native } {
     rtcp.free()
 }
 
+priv fn roc_bytes(roc: u32) -> [u8; 4] {
+    let b: [u8; 4] = [0; 4]
+    put_u32(mut b, 0, roc)
+    b
+}
+
 /// The AES-CM counter block for `ssrc` and a packet index.
 priv fn cm_iv(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
     let iv: [u8; 16] = [0; 16]
@@ -152,8 +160,7 @@ pub fn SrtpContext.protect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeader,
         out.push_bytes(buf[..hlen])
         out.resize_u8(n + HMAC_TAG_LEN, 0)
         c.rtp.enc.ctr(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..], mut out[hlen..])?
-        put_u32(mut out, n, roc)
-        let tag = webrtc.hmac_sha1(c.rtp.auth, out[..n + 4])?
+        let tag = c.rtp.auth.tag(out[..n], roc_bytes(roc))?
         for i in 0..HMAC_TAG_LEN { out[n + i] = tag[i] }
         return out
     }
@@ -175,12 +182,9 @@ pub fn SrtpContext.unprotect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeade
     let end = buf.len() - tag_len
     let roc = (index >> 16).to_u32()
     if c.profile is .Aes128CmSha1_80 {
-        c.scratch.clear()
-        c.scratch.push_bytes(buf[..end])
-        c.scratch.resize_u8(end + 4, 0)
-        put_u32(mut c.scratch, end, roc)
-        let .Some(tag) = (try webrtc.hmac_sha1(c.rtp.auth, c.scratch)).ok() else { return false }
+        let .Some(tag) = (try c.rtp.auth.tag(buf[..end], roc_bytes(roc))).ok() else { return false }
         if !webrtc.secure_eq(tag[..HMAC_TAG_LEN], buf[end..]) { return false }
+        c.scratch.resize_u8(end - hlen, 0)
         if (try c.rtp.dec.ctr(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..end], mut c.scratch)).is_err() { return false }
     } else {
         c.scratch.resize_u8(end - hlen, 0)
@@ -208,7 +212,7 @@ pub fn SrtpContext.protect_rtcp(mut c: SrtpContext, buf: [u8]) -> Vec<u8> needs 
         out.resize_u8(n + SRTCP_INDEX_LEN + HMAC_TAG_LEN, 0)
         c.rtcp.enc.ctr(cm_iv(c.rtcp.salt, ssrc, index.to_u64()), buf[SRTCP_CLEAR_LEN..], mut out[SRTCP_CLEAR_LEN..])?
         put_u32(mut out, n, flagged)
-        let tag = webrtc.hmac_sha1(c.rtcp.auth, out[..n + SRTCP_INDEX_LEN])?
+        let tag = c.rtcp.auth.tag(out[..n + SRTCP_INDEX_LEN], b"")?
         for i in 0..HMAC_TAG_LEN { out[n + SRTCP_INDEX_LEN + i] = tag[i] }
         return out
     }
@@ -238,7 +242,7 @@ pub fn SrtpContext.unprotect_rtcp(mut c: SrtpContext, buf: [u8]) -> Option<Vec<u
     let ssrc = get_u32(buf, 4)
     if cm {
         let flagged = get_u32(buf, n)
-        let .Some(tag) = (try webrtc.hmac_sha1(c.rtcp.auth, buf[..n + SRTCP_INDEX_LEN])).ok() else { return .None }
+        let .Some(tag) = (try c.rtcp.auth.tag(buf[..n + SRTCP_INDEX_LEN], b"")).ok() else { return .None }
         if !webrtc.secure_eq(tag[..HMAC_TAG_LEN], buf[n + SRTCP_INDEX_LEN..]) { return .None }
         let out: Vec<u8> = Vec.with_capacity(n)
         if flagged >> 31 == 0 {

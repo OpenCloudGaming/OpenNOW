@@ -8,6 +8,7 @@ Package {
             "SHA1"
             "SHA256"
             "HMAC"
+            "HMAC_*"
             "EVP_*"
             "opennow_dtls_*"
         ]

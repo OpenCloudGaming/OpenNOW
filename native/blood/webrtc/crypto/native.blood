@@ -10,6 +10,12 @@ pub shareable extern service Native {
     priv fn evp_sha1() -> std.ffi.MutPtr<u8> = "EVP_sha1"
     priv fn hmac(md: std.ffi.MutPtr<u8>, @ptr key: [u8], key_len: i32, @ptr data: [u8], len: std.ffi.CSize, @ptr mut out: [u8], mut out_len: u32) -> Option<std.ffi.MutPtr<u8>> = "HMAC"
 
+    priv fn hmac_ctx_new() -> Option<std.ffi.MutPtr<u8>> = "HMAC_CTX_new"
+    priv fn hmac_ctx_free(ctx: std.ffi.MutPtr<u8>) = "HMAC_CTX_free"
+    priv fn hmac_init(ctx: std.ffi.MutPtr<u8>, @ptr key: Option<[u8]>, len: i32, md: Option<std.ffi.MutPtr<u8>>, engine: Option<std.ffi.MutPtr<u8>>) -> i32 = "HMAC_Init_ex"
+    priv fn hmac_update(ctx: std.ffi.MutPtr<u8>, @ptr data: [u8], len: std.ffi.CSize) -> i32 = "HMAC_Update"
+    priv fn hmac_final(ctx: std.ffi.MutPtr<u8>, @ptr mut out: [u8], mut len: u32) -> i32 = "HMAC_Final"
+
     priv fn aes_128_ctr() -> std.ffi.MutPtr<u8> = "EVP_aes_128_ctr"
     priv fn aes_128_ecb() -> std.ffi.MutPtr<u8> = "EVP_aes_128_ecb"
     priv fn aes_256_ecb() -> std.ffi.MutPtr<u8> = "EVP_aes_256_ecb"
@@ -149,6 +155,34 @@ pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] needs { Native } fails { web
     if Native.hmac(Native.evp_sha1(), key, key.len().to_i32(), data, std.ffi.CSize.from_u64(data.len()), mut out, mut n).is_none() || n != 20 {
         fail .Crypto("HMAC failed")
     }
+    out
+}
+
+/// HMAC-SHA1 under one key, set up once: OpenSSL's one-shot call looks the algorithm up every time.
+pub linear struct HmacSha1 { priv ctx: std.ffi.MutPtr<u8> }
+
+pub fn HmacSha1.new(key: [u8]) -> HmacSha1 needs { Native } fails { webrtc.crypto.DtlsError } {
+    let .Some(ctx) = Native.hmac_ctx_new() else { fail .Crypto("HMAC_CTX_new failed") }
+    if Native.hmac_init(ctx, .Some(key), key.len().to_i32(), .Some(Native.evp_sha1()), .None) != 1 {
+        Native.hmac_ctx_free(ctx)
+        fail .Crypto("HMAC_Init_ex failed")
+    }
+    HmacSha1 { ctx }
+}
+
+pub fn HmacSha1.free(move h: HmacSha1) needs { Native } {
+    let HmacSha1 { ctx } = move h
+    Native.hmac_ctx_free(ctx)
+}
+
+/// The tag of `a` followed by `b`.
+pub fn HmacSha1.tag(mut h: HmacSha1, a: [u8], b: [u8]) -> [u8; 20] needs { Native } fails { webrtc.crypto.DtlsError } {
+    let out: [u8; 20] = [0; 20]
+    let n: u32 = 0
+    if Native.hmac_init(h.ctx, .None, 0, .None, .None) != 1 { fail .Crypto("HMAC failed") }
+    if Native.hmac_update(h.ctx, a, std.ffi.CSize.from_u64(a.len())) != 1 { fail .Crypto("HMAC failed") }
+    if !b.is_empty() && Native.hmac_update(h.ctx, b, std.ffi.CSize.from_u64(b.len())) != 1 { fail .Crypto("HMAC failed") }
+    if Native.hmac_final(h.ctx, mut out, mut n) != 1 || n != 20 { fail .Crypto("HMAC failed") }
     out
 }
 
