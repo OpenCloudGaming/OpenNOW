@@ -27,7 +27,7 @@ pub const SeqNo.MAX: SeqNo = SeqNo { value: 0xFFFF_FFFF_FFFF_FFFF }
 pub fn SeqNo.new(value: u64) -> SeqNo { SeqNo { value } }
 
 /// A start value in `1..=32767`, so the first packets cannot roll over.
-pub fn SeqNo.random(mut rng: webrtc.Rng) -> SeqNo { SeqNo { value: (rng.next_u16() % 32767 + 1).to_u64() } }
+pub fn SeqNo.random(mut rng: webrtc.Rng) -> SeqNo { SeqNo { value: (rng.next_u64() >> 48) % 32767 + 1 } }
 
 /// Whether `other` directly follows `s`.
 pub fn SeqNo.is_next(s: SeqNo, other: SeqNo) -> bool { s.value < other.value && other.value - s.value == 1 }
@@ -38,8 +38,6 @@ pub fn SeqNo.inc(mut s: SeqNo) -> SeqNo {
     s.value += 1
     n
 }
-
-pub fn SeqNo.is_max(s: SeqNo) -> bool { s == SeqNo.MAX }
 
 pub fn SeqNo.as_u16(s: SeqNo) -> u16 { s.value.to_u16() }
 

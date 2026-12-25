@@ -40,11 +40,12 @@ pub struct StreamTx {
 
 struct TxMedia { is_audio: bool, cname: str }
 
-/// `cache_packets` is how many sent packets are kept for retransmission.
-pub fn StreamTx.new(ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64, enable_stats: bool) -> StreamTx {
-    let zero = webrtc.rtp.SeqNo.new(0)
+/// Sequence numbers start at random, as RFC 3550 asks. `cache_packets` is how many sent packets are kept for retransmission.
+pub fn StreamTx.new(ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64, enable_stats: bool, mut rng: webrtc.Rng) -> StreamTx {
+    let seq_no = webrtc.rtp.SeqNo.random(mut rng)
+    let seq_no_rtx = webrtc.rtp.SeqNo.random(mut rng)
     StreamTx {
-        ssrc, rtx, midrid, seq_no: zero, media: .None, clock_rate: .None, seq_no_rtx: zero, last_sent_seq_no: zero
+        ssrc, rtx, midrid, seq_no, media: .None, clock_rate: .None, seq_no_rtx, last_sent_seq_no: seq_no
         last_sent: webrtc.ALREADY_HAPPENED, rtp_and_wallclock: .None, queue: std.VecDeque.new(), released: 0, resends: std.VecDeque.new()
         rtx_cache: RtxCache.new(cache_packets, RTX_CACHE_AGE), rtx_ratio: 0.0, rtx_ratio_at: webrtc.ALREADY_HAPPENED
         last_sender_report: webrtc.ALREADY_HAPPENED, pending_request_keyframe: .None, remote_acked_ssrc: false, remote_acked_rtx_ssrc: false

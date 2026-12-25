@@ -92,7 +92,7 @@ test "reports use the interval of the stream's kind" {
     assert rx.receiver_report_at(INTERVALS) == NOW + 750 * MS
     rx.set_rtx(ssrc(8))
     assert rx.receiver_report_at(INTERVALS) == NOW + 500 * MS
-    let tx = StreamTx.new(ssrc(42), .None, midrid(), 50, false)
+    let tx = StreamTx.new(ssrc(42), .None, midrid(), 50, false, mut webrtc.Rng.new(1))
     assert tx.sender_report_at(INTERVALS) == webrtc.NOT_HAPPENING
     tx.media = .Some(TxMedia { is_audio: true, cname: "c" })
     tx.last_sender_report = NOW
@@ -101,7 +101,8 @@ test "reports use the interval of the stream's kind" {
 
 test "a sent packet is repeated on request, up to the retransmission share" {
     let all = Streams.new(true)
-    let at = all.declare_tx(ssrc(1), .Some(ssrc(2)), midrid(), 1000)
+    let at = all.declare_tx(ssrc(1), .Some(ssrc(2)), midrid(), 1000, mut webrtc.Rng.new(1))
+    let resent = all.tx[at].seq_no_rtx
     all.set_tx_media(midrid().mid, false, "cname")
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
@@ -121,10 +122,10 @@ test "a sent packet is repeated on request, up to the retransmission share" {
 
     all.tx[at].handle_rtcp(UNIX, .Nack { ssrc: ssrc(1), reports: [webrtc.rtp.NackEntry { pid: 3, blp: 3 }] })
     let .Some(r) = all.tx[at].poll_packet(NOW + 100 * MS, UNIX, exts, .None, [video()], mut buf) else { assert false }
-    assert r.header.ssrc == ssrc(2) && r.header.payload_type == webrtc.media.Pt.new(97) && r.header.sequence_number == 0 && r.payload_size == 1002
+    assert r.header.ssrc == ssrc(2) && r.header.payload_type == webrtc.media.Pt.new(97) && r.header.sequence_number == resent.as_u16() && r.payload_size == 1002
     assert buf[r.header.header_len] == 0 && buf[r.header.header_len + 1] == 3
     let .Some(second) = all.tx[at].poll_packet(NOW + 160 * MS, UNIX, exts, .None, [video()], mut buf) else { assert false }
-    assert second.seq_no.value == 1 && buf[second.header.header_len + 1] == 4
+    assert second.seq_no.value == resent.value + 1 && buf[second.header.header_len + 1] == 4
     assert all.tx[at].poll_packet(NOW + 220 * MS, UNIX, exts, .None, [video()], mut buf).is_none()
     assert all.next_to_send().is_none()
 
@@ -134,8 +135,8 @@ test "a sent packet is repeated on request, up to the retransmission share" {
 
 test "streams with packets take turns" {
     let all = Streams.new(false)
-    let a = all.declare_tx(ssrc(1), .None, midrid(), 50)
-    let b = all.declare_tx(ssrc(3), .None, webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("1") }, 50)
+    let a = all.declare_tx(ssrc(1), .None, midrid(), 50, mut webrtc.Rng.new(1))
+    let b = all.declare_tx(ssrc(3), .None, webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("1") }, 50, mut webrtc.Rng.new(2))
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
     let feedback: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
@@ -154,7 +155,7 @@ test "streams with packets take turns" {
 }
 
 test "an unknown payload type drops the packet instead of blocking the queue" {
-    let s = StreamTx.new(ssrc(1), .None, midrid(), 50, false)
+    let s = StreamTx.new(ssrc(1), .None, midrid(), 50, false, mut webrtc.Rng.new(1))
     let exts = webrtc.rtp.ExtensionMap.empty()
     let buf: Vec<u8> = []
     write(mut s, 0, [1])
@@ -179,4 +180,18 @@ test "a new SSRC takes over the stream its rid or mid names" {
     assert s.rx.len() == 1 && s.rx[0].ssrc == ssrc(20) && s.rx[0].rtx == .Some(ssrc(11))
     assert s.lookup_rx(NOW, ssrc(11)) == .Some((midrid().mid, ssrc(20))) && s.lookup_rx(NOW, ssrc(10)).is_none()
     assert s.remove_rx(ssrc(20)) && s.lookup_rx(NOW, ssrc(11)).is_none()
+}
+
+test "sequence numbers start at random below the first rollover" {
+    let rng = webrtc.Rng.new(9)
+    let seen: Vec<u64> = []
+    for n in 0..50u32 {
+        let tx = StreamTx.new(ssrc(n), .Some(ssrc(n + 100)), midrid(), 50, false, mut rng)
+        seen.push(tx.seq_no.value)
+        seen.push(tx.seq_no_rtx.value)
+    }
+    for v in seen { assert v >= 1 && v <= 32767 }
+    seen.sort()
+    seen.dedup()
+    assert seen.len() > 90
 }

@@ -17,8 +17,6 @@ pub fn Rng.next_u64(mut rng: Rng) -> u64 {
 
 pub fn Rng.next_u32(mut rng: Rng) -> u32 { (rng.next_u64() >> 32).to_u32() }
 
-pub fn Rng.next_u16(mut rng: Rng) -> u16 { (rng.next_u64() >> 48).to_u16() }
-
 /// A value in `0..n`; `n` must not be zero.
 pub fn Rng.below(mut rng: Rng, n: u64) -> u64 { rng.next_u64() % n }
 

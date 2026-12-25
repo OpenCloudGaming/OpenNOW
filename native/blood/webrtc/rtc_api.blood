@@ -425,7 +425,7 @@ pub fn Rtc.declare_stream_tx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc, rtx: Option<webr
     assert found.is_some()
     let .Some(i) = found else { return }
     if rid is .Some(x) { r.session.medias[i].rids_tx.add(x) }
-    let _ = r.session.streams.declare_tx(ssrc, rtx, webrtc.media.MidRid { mid, rid }, r.session.send_buffer(r.session.medias[i].kind))
+    let _ = r.session.streams.declare_tx(ssrc, rtx, webrtc.media.MidRid { mid, rid }, r.session.send_buffer(r.session.medias[i].kind), mut r.session.rng)
 }
 
 pub fn Rtc.remove_stream_tx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc) -> bool { r.session.streams.remove_tx(ssrc) }

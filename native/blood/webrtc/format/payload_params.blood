@@ -3,11 +3,6 @@ namespace webrtc.format
 priv const EXACT_MATCH_SCORE: u64 = 100
 priv const PROFILE_ONLY_MATCH_SCORE: u64 = 90
 
-/// The parameters of a bandwidth probe, which has no codec.
-pub fn PayloadParams.new_probe(pt: webrtc.media.Pt) -> PayloadParams {
-    PayloadParams { pt, resend: .None, spec: CodecSpec { codec: .Null, clock_rate: webrtc.media.Frequency.NINETY_KHZ } }
-}
-
 /// How well two descriptions fit, up to 100. `.None` when they are not the same format.
 pub fn PayloadParams.match_score(a: PayloadParams, b: PayloadParams) -> Option<u64> {
     let c0 = a.spec

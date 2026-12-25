@@ -8,7 +8,6 @@ pub struct IceCreds { pub ufrag: str, pub pass: str }
 pub enum IceConnectionState { New, Checking, Connected, Completed, Disconnected }
 
 pub fn IceConnectionState.is_connected(s: IceConnectionState) -> bool { s is .Connected | .Completed }
-pub fn IceConnectionState.is_disconnected(s: IceConnectionState) -> bool { s is .Disconnected }
 
 @derive(Copy, Eq, Hash)
 pub enum CandidateKind { Host, PeerReflexive, ServerReflexive, Relayed }

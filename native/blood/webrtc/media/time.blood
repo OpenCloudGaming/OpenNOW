@@ -41,7 +41,6 @@ pub fn MediaTime.from_ns(ns: u64) -> MediaTime { MediaTime.from_micros(ns / webr
 pub fn MediaTime.numer(t: MediaTime) -> u64 { t.ticks }
 pub fn MediaTime.denom(t: MediaTime) -> u32 { t.rate.hz }
 pub fn MediaTime.frequency(t: MediaTime) -> Frequency { t.rate }
-pub fn MediaTime.is_zero(t: MediaTime) -> bool { t.ticks == 0 }
 pub fn MediaTime.as_seconds(t: MediaTime) -> f64 { t.ticks.to_f64() / t.rate.hz.to_f64() }
 pub fn MediaTime.as_micros(t: MediaTime) -> u64 { t.rebase(Frequency.MICROS).ticks }
 
@@ -66,13 +65,6 @@ pub fn MediaTime.add(a: MediaTime, b: MediaTime) -> MediaTime {
     let (x, y) = same_base(a, b)
     MediaTime { ticks: x.ticks + y.ticks, rate: x.rate }
 }
-
-fn MediaTime.checked_sub(a: MediaTime, b: MediaTime) -> Option<MediaTime> {
-    let (x, y) = same_base(a, b)
-    if x.ticks < y.ticks { .None } else { .Some(MediaTime { ticks: x.ticks - y.ticks, rate: x.rate }) }
-}
-
-pub fn MediaTime.saturating_sub(a: MediaTime, b: MediaTime) -> MediaTime { a.checked_sub(b) ?? MediaTime.ZERO }
 
 impl std.Eq for MediaTime {
     fn eq(a: MediaTime, b: MediaTime) -> bool {

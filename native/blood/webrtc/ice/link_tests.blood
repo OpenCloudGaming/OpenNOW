@@ -12,7 +12,7 @@ priv struct Nat {
 
 priv fn Nat.outside_port(mut n: Nat, inside: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> u16 {
     for m in n.mappings { if m.inside == inside && m.remote == remote { return m.port } }
-    let port = if n.symmetric { n.rng.next_u16() } else { inside.port() }
+    let port = if n.symmetric { (n.rng.next_u64() >> 48).to_u16() } else { inside.port() }
     n.mappings.push(Mapping { inside, remote, port })
     port
 }
@@ -78,7 +78,7 @@ priv fn Peer.server_reflexive(mut p: Peer, server: str, base: str) -> webrtc.Can
 }
 
 priv fn Peer.connected(p: Peer) -> bool { p.agent.state().is_connected() }
-priv fn Peer.disconnected(p: Peer) -> bool { p.agent.state().is_disconnected() }
+priv fn Peer.disconnected(p: Peer) -> bool { p.agent.state() is .Disconnected }
 
 priv fn Peer.saw_state(p: Peer, s: webrtc.IceConnectionState) -> bool {
     for (_, e) in p.events { if e == .IceConnectionStateChange(s) { return true } }

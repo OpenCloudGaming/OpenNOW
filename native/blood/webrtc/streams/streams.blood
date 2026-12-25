@@ -40,9 +40,9 @@ pub fn Streams.expect_rx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webr
     at
 }
 
-pub fn Streams.declare_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64) -> u64 {
+pub fn Streams.declare_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64, mut rng: webrtc.Rng) -> u64 {
     if s.find_tx(ssrc) is .Some(i) { return i }
-    s.tx.push(StreamTx.new(ssrc, rtx, midrid, cache_packets, s.enable_stats))
+    s.tx.push(StreamTx.new(ssrc, rtx, midrid, cache_packets, s.enable_stats, mut rng))
     s.tx.len() - 1
 }
 

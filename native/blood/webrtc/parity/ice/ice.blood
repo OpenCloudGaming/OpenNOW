@@ -237,7 +237,7 @@ priv fn agent(mut a: webrtc.ice.IceAgent, w: Vec<str>) -> str needs { webrtc.Nat
         "timeout" => { a.handle_timeout(num(w[2])?) }
         "packet" => {
             let data = unhex(w[6])
-            let message = webrtc.ice.StunMessage.parse(data) catch { _ => return "unreadable" }
+            let .Ok(message) = try webrtc.ice.StunMessage.parse(data) else { return "unreadable" }
             let accepted = a.accepts_message(message)
             let packet = webrtc.ice.StunPacket { proto: proto(w[3])?, source: addr(w[4])?, destination: addr(w[5])?, message: move message }
             return "${bit(accepted)}${bit(a.handle_packet(num(w[2])?, packet))}"

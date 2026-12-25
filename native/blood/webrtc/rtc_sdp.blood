@@ -380,7 +380,7 @@ priv fn Session.add_pending_media(mut s: Session, changes: [webrtc.change.Pendin
             let .Some(i) = s.media_index(a.mid) else { continue }
             s.medias[i].cname = a.cname.clone()
             s.medias[i].msid = webrtc.sdp.Msid { stream_id: a.stream_id.clone(), track_id: a.cname.clone() }
-            let _ = s.streams.declare_tx(a.ssrc, a.rtx, webrtc.media.MidRid { mid: a.mid }, s.send_buffer(s.medias[i].kind))
+            let _ = s.streams.declare_tx(a.ssrc, a.rtx, webrtc.media.MidRid { mid: a.mid }, s.send_buffer(s.medias[i].kind), mut s.rng)
         }
     }
 }
@@ -400,7 +400,7 @@ priv fn Session.ensure_stream_tx(mut s: Session) {
             let ssrc = s.streams.new_ssrc(mut s.rng)
             let rtx: Option<webrtc.rtp.Ssrc> = .None
             while has_rtx && (rtx.is_none() || rtx == .Some(ssrc)) { rtx = .Some(s.streams.new_ssrc(mut s.rng)) }
-            let _ = s.streams.declare_tx(ssrc, rtx, midrid, s.send_buffer(s.medias[i].kind))
+            let _ = s.streams.declare_tx(ssrc, rtx, midrid, s.send_buffer(s.medias[i].kind), mut s.rng)
         }
     }
 }

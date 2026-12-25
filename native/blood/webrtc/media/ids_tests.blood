@@ -11,12 +11,10 @@ test "ids keep ASCII letters and digits and pad with nothing visible" {
     assert m != Mid.new(mut rng)
 }
 
-test "media time rebases, compares and subtracts across clock rates" {
+test "media time rebases and compares across clock rates" {
     let a = MediaTime.from_90khz(90_000)
     assert a == MediaTime.from_secs(1)
     assert a.rebase(Frequency.FORTY_EIGHT_KHZ).numer() == 48_000
     assert MediaTime.from_90khz(18446744073709551615).rebase(Frequency.MILLIS).numer() == 204963823041217240
     assert MediaTime.new(1500, Frequency.MILLIS) > a
-    assert MediaTime.new(1500, Frequency.MILLIS).checked_sub(a) == .Some(MediaTime.new(500, Frequency.MILLIS))
-    assert a.checked_sub(MediaTime.new(1500, Frequency.MILLIS)).is_none()
 }

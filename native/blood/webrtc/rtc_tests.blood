@@ -42,12 +42,12 @@ priv struct TestLink { now: u64 = T0, lose: u64 = 0, large: u64 = 0, noise: Opti
 /// one with a known mid moves the stream before the packet is authenticated.
 priv fn damaged(contents: [u8], mut rng: Rng) -> Vec<u8> {
     let bad = contents.to_vec()
-    if rng.next_u16() % 2 == 0 { bad.truncate(rng.next_u16().to_u64() % (bad.len() + 1)) }
+    if (rng.next_u64() >> 48).to_u16() % 2 == 0 { bad.truncate((rng.next_u64() >> 48).to_u16().to_u64() % (bad.len() + 1)) }
     if bad.is_empty() { return bad }
-    for _i in 0..rng.next_u16() % 4 + 1 {
-        let at = rng.next_u16().to_u64() % bad.len()
+    for _i in 0..(rng.next_u64() >> 48).to_u16() % 4 + 1 {
+        let at = (rng.next_u64() >> 48).to_u16().to_u64() % bad.len()
         if bad[0] >> 6 == 2 && at >= 8 && at < 12 { at = 1 }
-        bad[at] ^= (rng.next_u16() % 255 + 1).to_u8()
+        bad[at] ^= ((rng.next_u64() >> 48).to_u16() % 255 + 1).to_u8()
     }
     bad
 }
