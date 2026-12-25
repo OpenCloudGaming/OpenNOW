@@ -149,7 +149,7 @@ pub fn Dpb.num_ref_frames(d: Dpb) -> u64 {
 }
 
 pub fn Dpb.mark_all_as_unused_for_ref(mut d: Dpb) {
-    for i in 0..d.entries.len() { d.entries[i].pic.reference = .None }
+    for e in mut d.entries { e.pic.reference = .None }
 }
 
 /// Removes the entries `gone` picks, remembering fields the other field may name.

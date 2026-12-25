@@ -1,0 +1,276 @@
+/// Runs the H.264 decoding process on a libva driver.
+namespace platform_linux.vaapi
+
+/// Edge length of the context made before the first parameter set. Mesa radeonsi refuses H.264
+/// contexts below 64x64 and V4L2-backed drivers such as Qualcomm iris below 96x96.
+pub const INITIAL_CONTEXT_SIZE: u32 = 128
+
+/// A surface's DMA-BUFs. The display stays open as long as they do.
+pub linear struct Export {
+    priv objects: Vec<PrimeObject>
+    priv layers: Vec<PrimeLayer>
+    priv display: Shared<Mutex<Display>>
+}
+
+priv fn release_display(move display: Shared<Mutex<Display>>) needs { Raw, platform_linux.sys.C } {
+    Shared.release_mutex_with(move display) { move last => last.release() }
+}
+
+pub fn release_export(move export: Shared<Mutex<Export>>) needs { Raw, platform_linux.sys.C } {
+    Shared.release_mutex_with(move export) { move last =>
+        let Export { objects, display, .. } = move last
+        for object in objects { let _ = platform_linux.sys.C.close(object.fd) }
+        release_display(move display)
+    }
+}
+
+/// The number is what `h264.Decoder` calls the picture.
+priv struct Picture {
+    number: u64
+    timestamp: u64
+    context: u32
+    surface: u32
+    buffers: Vec<u32>
+    shown_size: platform_linux.h264.Resolution
+    synced: bool
+}
+
+/// Both fields of a frame share one.
+priv linear struct Surface { id: u32, export: Option<Shared<Mutex<Export>>> }
+
+pub linear struct Backend {
+    priv display: Shared<Mutex<Display>>
+    priv va: Va
+    priv context: u32
+    /// Contexts of earlier sequences that pictures still use.
+    priv old_contexts: Vec<u32>
+    priv pictures: Vec<Picture>
+    priv surfaces: Vec<Surface>
+    pub coded_size: platform_linux.h264.Resolution
+    pub shown_size: platform_linux.h264.Resolution
+}
+
+/// Whether `v` offers H.264 Main decoding.
+priv fn validate_h264(v: Va) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    if !v.profiles()?.contains(PROFILE_H264_MAIN) { fail VaError { message: "VA-API device exposes no H.264 Main profile" } }
+    if !v.entrypoints(PROFILE_H264_MAIN)?.contains(ENTRYPOINT_VLD) {
+        fail VaError { message: "VA-API device exposes no H.264 VLD entrypoint" }
+    }
+}
+
+/// A context for `profile`. Its config is only needed to make it.
+priv fn new_context(v: Va, profile: i32, size: platform_linux.h264.Resolution) -> u32 needs { Raw, platform_linux.sys.C } fails { ContextError } {
+    let config = try { v.create_config(profile)? } catch { e => fail .Config(e.message.clone()) }
+    let made = try v.create_context(config, size.width, size.height)
+    v.destroy_config(config)
+    match made { .Ok(id) => id, .Err(e) => fail .Context(e.message.clone()) }
+}
+
+priv enum ContextError { Config(str), Context(str) }
+
+/// Takes `display` over.
+pub fn Backend.new(move display: Display) -> Backend needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let va = display.va
+    let size = platform_linux.h264.Resolution { width: INITIAL_CONTEXT_SIZE, height: INITIAL_CONTEXT_SIZE }
+    match try start(va, size) {
+        .Ok(context) => Backend {
+            display: Shared.new_mutex(move display), va, context, old_contexts: [], pictures: []
+            surfaces: Vec.new_linear<Surface>(), coded_size: size, shown_size: size
+        },
+        .Err(e) => {
+            display.release()
+            fail e
+        },
+    }
+}
+
+/// Some drivers advertise H.264 and allocate surfaces but refuse a context without render targets,
+/// notably nvidia-vaapi-driver.
+priv fn start(va: Va, size: platform_linux.h264.Resolution) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    validate_h264(va)?
+    try { new_context(va, PROFILE_H264_MAIN, size)? } catch {
+        ContextError.Config(e) => fail VaError { message: "VA-API cannot create the H.264 decoder config: $e" },
+        ContextError.Context(e) => fail VaError { message: "VA-API cannot create the initial H.264 decoder context: $e" },
+    }
+}
+
+pub fn Backend.vendor(b: Backend) -> Option<str> needs { Raw, platform_linux.sys.C } { b.va.vendor() }
+
+/// Checks that the driver allocates surfaces.
+pub fn Backend.try_surface(b: Backend, size: platform_linux.h264.Resolution) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    b.va.destroy_surface(b.va.create_surface(size.width, size.height)?)
+}
+
+priv fn Backend.position(b: Backend, number: u64) -> Option<u64> { b.pictures.find_index({ p => p.number == number }) }
+
+priv fn Backend.surface_of(b: Backend, picture: Option<u64>) -> u32 {
+    let .Some(number) = picture else { return INVALID_ID }
+    match b.position(number) { .Some(i) => b.pictures[i].surface, .None => INVALID_ID }
+}
+
+/// The picture a command names. Commands come in order, so it exists.
+priv fn Backend.index(b: Backend, number: u64) -> u64 fails { VaError } {
+    let .Some(i) = b.position(number) else { fail VaError { message: "H.264 picture $number has no surface" } }
+    i
+}
+
+priv fn missing_parameters() -> VaError { VaError { message: "H.264 picture parameter set is missing" } }
+
+/// `called` says which call failed, as cros-codecs does instead of the driver's own words.
+priv fn during(result: Result<u32, VaError>, called: str) -> u32 fails { VaError } {
+    match result { .Ok(id) => id, .Err(_) => fail VaError { message: called.clone() } }
+}
+
+/// Runs one command. `stream` is what the decoder was given, and new surfaces are `allocation` large.
+pub fn Backend.run(mut b: Backend, parser: platform_linux.h264.Parser, command: platform_linux.h264.Command, stream: [u8], allocation: platform_linux.h264.Resolution) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    match command {
+        .NewSequence { sps } => b.new_sequence(sps)?,
+        .NewPicture { picture, timestamp } => {
+            let made = try b.va.create_surface(allocation.width, allocation.height)
+            let id = match made {
+                .Ok(id) => id,
+                .Err(e) => fail VaError { message: "Failed to export video frame to vaapi picture!: $e" },
+            }
+            b.surfaces.push_linear(Surface { id, export: .None })
+            b.add_picture(picture, timestamp, b.context, id)
+        },
+        .NewFieldPicture { picture, timestamp, first } => {
+            let i = b.index(first)?
+            b.add_picture(picture, timestamp, b.pictures[i].context, b.pictures[i].surface)
+        },
+        .StartPicture { picture, current, references, pic_parameter_set_id, field_pic_flag, frame_num, is_reference } => {
+            let i = b.index(picture)?
+            let .Some(pps) = parser.pps(pic_parameter_set_id) else { fail missing_parameters() }
+            let start = PictureStart { current, references: references.clone(), field_pic_flag, frame_num, is_reference }
+            let parameters = picture_parameters(start, pps, { p => b.surface_of(p) })
+            let made = during(try b.va.picture_buffer(b.context, parameters), "while creating picture parameter buffer")?
+            b.pictures[i].buffers.push(made)
+            made = during(try b.va.matrix_buffer(b.context, iq_matrix(pps)), "while creating IQ matrix buffer")?
+            b.pictures[i].buffers.push(made)
+        },
+        .Slice { picture, nalu, header, list0, list1 } => {
+            let i = b.index(picture)?
+            let .Some(pps) = parser.pps(header.pic_parameter_set_id) else { fail missing_parameters() }
+            let parameters = slice_parameters(header, nalu.size, pps, list0, list1, { p => b.surface_of(p) })
+            let made = during(try b.va.slice_buffer(b.context, parameters), "while creating slice params buffer")?
+            b.pictures[i].buffers.push(made)
+            made = during(try b.va.data_buffer(b.context, nalu.bytes(stream)), "while creating slice data buffer")?
+            b.pictures[i].buffers.push(made)
+        },
+        .Submit { picture } => {
+            let i = b.index(picture)?
+            b.pictures[i].shown_size = b.shown_size
+            b.va.submit(b.pictures[i].context, b.pictures[i].surface, b.pictures[i].buffers)?
+        },
+    }
+}
+
+priv fn Backend.new_sequence(mut b: Backend, sps: platform_linux.h264.Sps) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    b.shown_size = sps.display_resolution()
+    b.coded_size = sps.coded_resolution()
+    let .Some(profile) = va_profile(sps) else { fail VaError { message: "Could not get VAProfile!" } }
+    let context = try { new_context(b.va, profile, b.coded_size)? } catch {
+        ContextError.Config(_) => fail VaError { message: "Could not create VAConfig!" },
+        ContextError.Context(_) => fail VaError { message: "Could not create VAContext!" },
+    }
+    b.old_contexts.push(b.context)
+    b.context = context
+}
+
+priv fn Backend.add_picture(mut b: Backend, number: u64, timestamp: u64, context: u32, surface: u32) {
+    b.pictures.push(Picture { number, timestamp, context, surface, buffers: [], shown_size: b.shown_size, synced: false })
+}
+
+/// A finished picture for the presenter.
+pub struct Shown {
+    pub timestamp: u64
+    pub size: platform_linux.h264.Resolution
+    pub objects: Vec<platform_linux.DmaBufObject>
+    pub layers: Vec<platform_linux.DmaBufLayer>
+}
+
+/// Waits for a picture and exports its surface. The descriptors stay open until the export is released.
+///
+/// The export has to wait for the decode: a driver may back a surface it has not decoded into with
+/// memory it drops when the surface meets a context, or settle the format on the first frame.
+pub fn Backend.show(mut b: Backend, number: u64) -> (Shown, Shared<Mutex<Export>>) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let i = b.index(number)?
+    let surface = b.pictures[i].surface
+    if !b.pictures[i].synced {
+        if (try b.va.sync(surface)) is .Err(_) { fail VaError { message: "while syncing picture" } }
+        b.pictures[i].synced = true
+    }
+    let .Some(at) = b.surfaces.find_index({ s => s.id == surface }) else {
+        fail VaError { message: "VA-API frame has no decode surface to export" }
+    }
+    if b.surfaces[at].export is .None {
+        let out = match b.va.export(surface) {
+            .Ok(out) => out,
+            .Err(status) => fail VaError { message: "VA-API could not export the decoded surface as DRM PRIME (status $status)" },
+        }
+        let made = Shared.new_mutex(Export {
+            objects: out.objects[..std.num.min(out.num_objects.to_u64(), 4)].to_vec()
+            layers: out.layers[..std.num.min(out.num_layers.to_u64(), 4)].to_vec()
+            display: b.display.share()
+        })
+        let previous = std.mem.replace(mut b.surfaces[at].export, .Some(move made))
+        if move previous is .Some(e) { release_export(move e) }
+    }
+    let .Some(kept) = b.surfaces[at].export else { fail VaError { message: "VA-API frame has no decode surface to export" } }
+    let (objects, layers) = kept.with_mutex { e => (dma_buf_objects(e.objects), dma_buf_layers(e.layers)) }
+    (Shown { timestamp: b.pictures[i].timestamp, size: b.pictures[i].shown_size, objects, layers }, kept.share())
+}
+
+priv fn dma_buf_objects(objects: Vec<PrimeObject>) -> Vec<platform_linux.DmaBufObject> {
+    [platform_linux.DmaBufObject { fd: o.fd, size: o.size.to_u64(), format_modifier: o.drm_format_modifier } for o in objects]
+}
+
+priv fn dma_buf_layers(layers: Vec<PrimeLayer>) -> Vec<platform_linux.DmaBufLayer> {
+    let out: Vec<platform_linux.DmaBufLayer> = []
+    for layer in layers {
+        let planes: Vec<platform_linux.DmaBufPlane> = []
+        for i in 0..std.num.min(layer.num_planes.to_u64(), 4) {
+            // The Rust crate keeps only the low byte of the index.
+            planes.push(platform_linux.DmaBufPlane { object_index: layer.object_index[i].to_u8().to_u64(), offset: layer.offset[i].to_u64(), pitch: layer.pitch[i].to_u64() })
+        }
+        out.push(platform_linux.DmaBufLayer { format: layer.drm_format, planes })
+    }
+    out
+}
+
+/// Frees what belongs only to pictures `decoder` no longer holds.
+pub fn Backend.sweep(mut b: Backend, decoder: platform_linux.h264.Decoder) needs { Raw, platform_linux.sys.C } {
+    let kept: Vec<Picture> = []
+    let all = std.mem.take(mut b.pictures)
+    for p in move all {
+        if decoder.holds(p.number) {
+            kept.push(move p)
+        } else {
+            for id in p.buffers { b.va.destroy_buffer(id) }
+        }
+    }
+    b.pictures = kept
+    let surfaces = std.mem.replace(mut b.surfaces, Vec.new_linear<Surface>())
+    surfaces.drain_with { move s =>
+        if b.pictures.view_of().any({ p => p.surface == s.id }) { b.surfaces.push_linear(move s) } else { release_surface(b.va, move s) }
+    }
+    let contexts = std.mem.take(mut b.old_contexts)
+    for id in contexts {
+        if b.pictures.view_of().any({ p => p.context == id }) { b.old_contexts.push(id) } else { b.va.destroy_context(id) }
+    }
+}
+
+priv fn release_surface(va: Va, move s: Surface) needs { Raw, platform_linux.sys.C } {
+    let Surface { id, export } = move s
+    va.destroy_surface(id)
+    if move export is .Some(e) { release_export(move e) }
+}
+
+/// Shown pictures stay valid.
+pub fn Backend.release(move b: Backend) needs { Raw, platform_linux.sys.C } {
+    b.sweep(platform_linux.h264.Decoder.new())
+    let Backend { display, va, context, surfaces, .. } = move b
+    surfaces.drain_with { move s => release_surface(va, move s) }
+    va.destroy_context(context)
+    release_display(move display)
+}

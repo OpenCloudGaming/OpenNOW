@@ -108,8 +108,8 @@ class Synthetic:
     def sps(self):
         rng, b = self.rng, Bits()
         high = self.chance(0.5)
-        b.u(8, rng.choice([100, 110, 122, 244]) if high else rng.choice([66, 77, 88]))
-        b.u(8, rng.choice([0, 0, 0x40, 0x10]))
+        b.u(8, rng.choice([100, 100, 110, 122, 244]) if high else rng.choice([66, 77, 88]))
+        b.u(8, rng.choice([0xC0, 0xC0, 0xC0, 0x40, 0xD0, 0]))
         b.u(8, rng.choice([9, 10, 11, 13, 21, 30, 31, 40, 41, 51, 52]))
         b.ue(0)
         self.chroma, self.planes = 1, 0
@@ -286,9 +286,9 @@ def damage(rng, stream):
 
 
 def run(program, data):
-    done = subprocess.run([program], input=data, capture_output=True)
+    done = subprocess.run(program, input=data, capture_output=True)
     if done.returncode != 0:
-        sys.exit(f"{program} exited {done.returncode}: {done.stderr.decode()[-2000:]}")
+        sys.exit(f"{program[0]} exited {done.returncode}: {done.stderr.decode()[-2000:]}")
     return [[part.split("\n")[:-1] for part in re.split(r"^(?:parse|decode)\n", stream, flags=re.M)[1:]]
             for stream in re.split(r"^stream \d+\n", done.stdout.decode(), flags=re.M)[1:]]
 
@@ -314,7 +314,7 @@ def main():
     for first in range(0, len(streams), 200):
         batch = streams[first:first + 200]
         data = b"".join(struct.pack("<I", len(stream)) + stream for _, stream in batch)
-        rust, blood = run(options.rust, data), run(options.blood, data)
+        rust, blood = run([options.rust], data), run([options.blood, "h264"], data)
         if not len(rust) == len(blood) == len(batch):
             sys.exit(f"{len(batch)} streams, {len(rust)} Rust answers, {len(blood)} Blood answers")
         for (name, stream), expected, actual in zip(batch, rust, blood):
@@ -353,4 +353,5 @@ def main():
     print("no difference")
 
 
-main()
+if __name__ == "__main__":
+    main()

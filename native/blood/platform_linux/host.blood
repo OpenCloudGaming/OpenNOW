@@ -23,6 +23,7 @@ pub bundle Host = {
     platform_linux.v4l2.Device.Live,
     platform_linux.v4l2.Files,
     platform_linux.v4l2.Memory,
+    platform_linux.vaapi.Raw,
     platform_linux.vk.Lookup,
     platform_linux.vk.Memory,
     platform_linux.vk.Raw,

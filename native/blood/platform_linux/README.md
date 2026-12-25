@@ -22,6 +22,7 @@ keeps its Rust name, arguments and error cases.
 | `ffmpeg_decoder`, `vaapi_probe`, `cuda_probe` | Decoding through libavcodec, which render node suits it, and what NVIDIA's driver decodes |
 | `vulkan_device`, `vulkan_select`, `vulkan_copy` | The device shared with Qt, how it is chosen, and the copies the presenter keeps |
 | `h264/` | The H.264 parser, picture buffer and decoding process of cros-codecs. It does no I/O: it returns the commands a backend runs |
+| `vaapi/`, `vaapi_decoder` | libva bindings, the backend that runs those commands, and H.264 decoding on it |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
 | `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
 
@@ -69,6 +70,11 @@ keeps its Rust name, arguments and error cases.
 - An `AVFrame` is held by `FrameOwner.Native`, whose release function frees it. `VulkanCopyPool.copy` is called
   `snapshot`, because Blood reserves `copy`.
 - The software decoder's thread count follows CPU affinity and cgroup v2 quotas. Rust also read cgroup v1.
+- `probe_vaapi` is Rust's `VaApiDecoder::probe`. libva is opened when it is needed, so a machine without it reports
+  VA-API as unavailable, where the Rust program did not start.
+- When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
+  reported that. The first context is also made once instead of twice.
+- `h264` turns input that made cros-codecs panic into decode errors.
 - The unused `exportable_vulkan_frames` branch of FFmpeg's `get_format` is gone; Rust never turned it on.
 - `AudioConfig` has no `muted` flag. The functions that open or write an output take it as an argument.
 - `PlayoutClock` is left out. Only FreeBSD used it; Linux asks the pipe how much it holds.
@@ -118,16 +124,24 @@ Tests that need FFmpeg, a Vulkan device or the CUDA mock log `SKIPPED` and pass 
 `LD_LIBRARY_PATH` at them. Adding `--enable-libdav1d` to that build also tests software AV1, which the shipped
 build does not have. `tools/run_cuda_mock.py` runs the CUDA test against a mock driver.
 
-## H.264 comparison
+## H.264 and VA-API comparisons
 
-`h264/parity/` runs cros-codecs and `h264` on the same streams and compares every parsed header, picture
+`parity/h264/` runs cros-codecs and `h264` on the same streams and compares every parsed header, picture
 order count, reference list and output decision. The streams are the cros-codecs test streams, ones encoded
-with x264, damaged copies and synthetic slice headers. It needs `ffmpeg` with libx264. From `native/blood`:
+with x264, damaged copies and synthetic slice headers.
+
+`parity/vaapi/` runs the Rust `vaapi.rs` and `VaApiDecoder` on a mock libva and compares every driver call,
+buffer and shown picture, with drivers that refuse things and calls that fail. Nothing is decoded, so pixels
+need a real GPU.
+
+Both need `ffmpeg` with libx264, and the second `cc` and `libva-dev`. From `native/blood`:
 
 ```sh
-(cd platform_linux/h264/parity && cargo build --release)
-BLOOD_CPU=generic blood build platform_linux.h264.parity.main -o /tmp/h264-blood
-python3 platform_linux/h264/parity/compare.py platform_linux/h264/parity/target/release/h264-parity /tmp/h264-blood
+(cd platform_linux/parity/h264 && cargo build --release)
+(cd platform_linux/parity/vaapi && cargo build --release)
+BLOOD_CPU=generic blood build platform_linux.parity.main -o /tmp/linux-parity
+python3 platform_linux/parity/h264/compare.py platform_linux/parity/h264/target/release/h264-parity /tmp/linux-parity
+python3 platform_linux/parity/vaapi/compare.py platform_linux/parity/vaapi/target/release/vaapi-parity /tmp/linux-parity
 ```
 
 ## Audio comparisons

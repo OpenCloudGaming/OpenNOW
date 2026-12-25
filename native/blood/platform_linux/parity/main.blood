@@ -10,8 +10,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         match part {
             "audio" => platform_linux.parity.audio.run(),
             "frames" => platform_linux.parity.frames.run(),
+            "h264" => platform_linux.parity.h264.run(),
+            "vaapi" => platform_linux.vaapi_parity(),
             _ => {
-                std.sys.Stdio.eprintln("usage: parity audio|frames")
+                std.sys.Stdio.eprintln("usage: parity audio|frames|h264|vaapi")
                 2
             },
         }

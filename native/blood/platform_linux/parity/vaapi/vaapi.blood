@@ -1,0 +1,77 @@
+/// Decodes the access units on standard input with `VaApiDecoder` and prints the pictures, as
+/// `src/main.rs` does with the Rust one.
+namespace platform_linux
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn describe_frame(frame: DecodedVideoFrame) -> str {
+    let objects: Vec<str> = []
+    let layers: Vec<str> = []
+    if frame.dmabuf is .Some(dmabuf) {
+        for o in dmabuf.objects { objects.push("${o.size}:${o.format_modifier}") }
+        for layer in dmabuf.layers {
+            let planes = ["${p.object_index}:${p.offset}:${p.pitch}" for p in layer.planes]
+            layers.push("${layer.format}/${std.text.join(planes, "/")}")
+        }
+    }
+    let f = frame.format
+    "frame ${frame.timestamp_us} ${f.width}x${f.height} ${f.pixel_format} ${f.chroma_location} objects ${std.text.join(objects, ",")} layers ${std.text.join(layers, ",")}"
+}
+
+/// Keeps the last three pictures, as a presenter does.
+priv fn keep(move result: Result<Vec<DecodedVideoFrame>, Error>, mut held: Vec<DecodedVideoFrame>, mut d: VaApiDecoder) -> bool needs { Host, std.sys.Stdio } {
+    let ok = match move result {
+        .Ok(frames) => {
+            frames.drain_with { move frame =>
+                say(describe_frame(frame))
+                held.push_linear(move frame)
+            }
+            let surplus = if held.len() > 3 { held.len() - 3 } else { 0 }
+            let all = std.mem.replace(mut held, Vec.new_linear<DecodedVideoFrame>())
+            all.drain_with { move frame =>
+                if surplus > 0 {
+                    surplus -= 1
+                    frame.release()
+                } else { held.push_linear(move frame) }
+            }
+            true
+        },
+        .Err(e) => {
+            say("failed $e")
+            false
+        },
+    }
+    if d.take_format_change() is .Some(format) { say("format ${format.width}x${format.height}") }
+    ok
+}
+
+pub fn vaapi_parity() -> u8 needs { Host, std.sys.Stdio } {
+    let input = (std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()).into_vec()
+    match try probe_vaapi() { .Ok(vendor) => say("probe $vendor"), .Err(e) => say("probe failed $e") }
+    let opened = try { VaApiDecoder.open(StreamFormat.video_default(1280, 722)?)? }
+    let decoder = match move opened {
+        .Ok(d) => d,
+        .Err(e) => {
+            say("open failed $e")
+            return 0
+        },
+    }
+    let held = Vec.new_linear<DecodedVideoFrame>()
+    let at: u64 = 0
+    let time: u64 = 0
+    let ok = true
+    while ok && at + 4 <= input.len() {
+        let length: u64 = 0
+        for i in 0..4 { length = length << 8 | input[at + 3 - i].to_u64() }
+        time += 1000
+        let unit = EncodedVideoFrame { data: input[at + 4..at + 4 + length].to_vec(), timestamp_us: time, keyframe: false }
+        at += 4 + length
+        ok = keep(try decoder.decode(unit), mut held, mut decoder)
+    }
+    if ok { let _ = keep(try decoder.flush(), mut held, mut decoder) }
+    say("close")
+    decoder.release()
+    say("release")
+    release_frames(move held)
+    0
+}

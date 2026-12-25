@@ -1,6 +1,6 @@
 /// Parses and decodes every stream on standard input and prints what it did, as `src/main.rs` does
 /// with cros-codecs. `compare.py` holds the two against each other.
-namespace platform_linux.h264.parity
+namespace platform_linux.parity.h264
 
 priv struct Out { text: std.bytes.Bytes = std.bytes.Bytes.new() }
 
@@ -31,7 +31,7 @@ priv fn describe(p: platform_linux.h264.RefPicture) -> str {
 
 priv fn describe_all(list: Vec<platform_linux.h264.RefPicture>) -> str { numbers([describe(p) for p in list]) }
 
-priv fn run(mut o: Out, commands: Vec<platform_linux.h264.Command>) {
+priv fn say_commands(mut o: Out, commands: Vec<platform_linux.h264.Command>) {
     for command in commands {
         match command {
             .NewSequence { sps } => o.say("sequence ${sps.profile_idc} ${sps.width()}x${sps.height()}"),
@@ -194,7 +194,7 @@ priv fn decode(mut o: Out, stream: [u8]) {
     while at < stream.len() {
         let commands: Vec<platform_linux.h264.Command> = []
         let result = try d.decode(at, stream[at..], mut commands)
-        run(mut o, commands)
+        say_commands(mut o, commands)
         match result {
             .Ok(taken) => {
                 at += taken
@@ -216,11 +216,11 @@ priv fn decode(mut o: Out, stream: [u8]) {
     }
     let commands: Vec<platform_linux.h264.Command> = []
     let result = try d.flush(mut commands)
-    run(mut o, commands)
+    say_commands(mut o, commands)
     match result { .Ok(_) => events(mut o, mut d), .Err(e) => o.say("failed $e") }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn run() -> u8 needs { std.sys.Stdio } {
     let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
     let input = all.into_vec()
     let at: u64 = 0

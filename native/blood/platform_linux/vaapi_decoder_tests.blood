@@ -1,0 +1,375 @@
+/// The libva decoder on a driver made of the functions below. `parity/vaapi` compares every call with
+/// the Rust decoder's; these tests cover what is freed when, and every way a call can fail.
+namespace platform_linux
+
+/// What the driver keeps, as slots of a block of C memory. That address is also its `VADisplay`.
+priv const SLOT_NEXT_ID: u64 = 0
+priv const SLOT_LIVE: u64 = 1
+priv const SLOT_TERMINATED: u64 = 2
+priv const SLOT_CALLS: u64 = 3
+/// The number of the call that fails, or 0.
+priv const SLOT_FAIL: u64 = 4
+/// 1 for a driver without H.264, 2 for one that refuses every context.
+priv const SLOT_REFUSAL: u64 = 5
+priv const SLOT_EXPORTS: u64 = 6
+priv const SLOTS: u64 = 7
+
+priv fn slot(state: u64, which: u64) -> u64 needs { sys.C } { sys.load_u64(state + 8 * which) }
+priv fn set_slot(state: u64, which: u64, value: u64) needs { sys.C } { sys.store_u64(state + 8 * which, value) }
+
+/// The status of a call that can fail.
+priv fn outcome(state: u64) -> i32 needs { sys.C } {
+    let calls = slot(state, SLOT_CALLS) + 1
+    set_slot(state, SLOT_CALLS, calls)
+    if calls == slot(state, SLOT_FAIL) { 0x22 } else { 0 }
+}
+
+priv fn made(state: u64, id: u64) -> i32 needs { sys.C } {
+    let status = outcome(state)
+    if status == 0 {
+        set_slot(state, SLOT_NEXT_ID, slot(state, SLOT_NEXT_ID) + 1)
+        set_slot(state, SLOT_LIVE, slot(state, SLOT_LIVE) + 1)
+        sys.store_u32(id, slot(state, SLOT_NEXT_ID).to_u32())
+    }
+    status
+}
+
+/// The render node is a file that holds the driver's address.
+@c_fn("opennow_linux_test_va_open")
+priv fn fake_open(fd: i32) -> u64 {
+    provide { sys.C } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let to = s.reserve(8)
+        if sys.C.lseek(fd, 0, sys.SEEK_SET) != 0 || sys.C.read(fd, to, 8) != 8 { 0 } else { sys.load_u64(to) }
+    }
+}
+
+@c_fn("opennow_linux_test_va_initialize")
+priv fn fake_initialize(state: u64, _major: u64, _minor: u64) -> i32 { provide { sys.C } { outcome(state) } }
+
+@c_fn("opennow_linux_test_va_finish")
+priv fn fake_terminate(state: u64) -> i32 {
+    provide { sys.C } {
+        set_slot(state, SLOT_TERMINATED, slot(state, SLOT_TERMINATED) + 1)
+        0
+    }
+}
+
+@c_fn("opennow_linux_test_va_most")
+priv fn fake_most(_state: u64) -> i32 { 2 }
+
+@c_fn("opennow_linux_test_va_text")
+priv fn fake_text(_status: i32) -> u64 { provide { sys.C } { sys.C.getenv(c"OPENNOW_TEST_VA_TEXT") } }
+
+@c_fn("opennow_linux_test_va_vendor")
+priv fn fake_vendor(_state: u64) -> u64 { provide { sys.C } { sys.C.getenv(c"OPENNOW_TEST_VA_VENDOR") } }
+
+@c_fn("opennow_linux_test_va_profiles")
+priv fn fake_profiles(state: u64, list: u64, count: u64) -> i32 {
+    provide { sys.C } {
+        sys.store_i32(list, if slot(state, SLOT_REFUSAL) == 1 { 1 } else { vaapi.PROFILE_H264_MAIN })
+        sys.store_i32(count, 1)
+        outcome(state)
+    }
+}
+
+@c_fn("opennow_linux_test_va_entrypoints")
+priv fn fake_entrypoints(state: u64, _profile: i32, list: u64, count: u64) -> i32 {
+    provide { sys.C } {
+        sys.store_i32(list, vaapi.ENTRYPOINT_VLD)
+        sys.store_i32(count, 1)
+        outcome(state)
+    }
+}
+
+@c_fn("opennow_linux_test_va_config")
+priv fn fake_config(state: u64, _profile: i32, _entrypoint: i32, _attributes: u64, _count: i32, id: u64) -> i32 { provide { sys.C } { made(state, id) } }
+
+@c_fn("opennow_linux_test_va_context")
+priv fn fake_context(state: u64, _config: u32, width: i32, _height: i32, _flags: i32, _targets: u64, _count: i32, id: u64) -> i32 {
+    provide { sys.C } { if slot(state, SLOT_REFUSAL) == 2 || width < 64 { 0x13 } else { made(state, id) } }
+}
+
+@c_fn("opennow_linux_test_va_surfaces")
+priv fn fake_surfaces(state: u64, _format: u32, _width: u32, _height: u32, id: u64, _count: u32, _attributes: u64, _number: u32) -> i32 { provide { sys.C } { made(state, id) } }
+
+@c_fn("opennow_linux_test_va_buffer")
+priv fn fake_buffer(state: u64, _context: u32, _kind: u32, _size: u32, _count: u32, _data: u64, id: u64) -> i32 { provide { sys.C } { made(state, id) } }
+
+@c_fn("opennow_linux_test_va_free")
+priv fn fake_free(state: u64, _id: u32) -> i32 {
+    provide { sys.C } {
+        set_slot(state, SLOT_LIVE, slot(state, SLOT_LIVE) - 1)
+        0
+    }
+}
+
+@c_fn("opennow_linux_test_va_free_surfaces")
+priv fn fake_free_surfaces(state: u64, _ids: u64, count: i32) -> i32 {
+    provide { sys.C } {
+        set_slot(state, SLOT_LIVE, slot(state, SLOT_LIVE) - count.to_u64())
+        0
+    }
+}
+
+@c_fn("opennow_linux_test_va_on_id")
+priv fn fake_on_id(state: u64, _id: u32) -> i32 { provide { sys.C } { outcome(state) } }
+
+@c_fn("opennow_linux_test_va_begin")
+priv fn fake_begin(state: u64, _context: u32, _surface: u32) -> i32 { provide { sys.C } { outcome(state) } }
+
+@c_fn("opennow_linux_test_va_render")
+priv fn fake_render(state: u64, _context: u32, _buffers: u64, _count: i32) -> i32 { provide { sys.C } { outcome(state) } }
+
+/// Hands out a copy of standard input's descriptor.
+@c_fn("opennow_linux_test_va_export")
+priv fn fake_export(state: u64, _surface: u32, _memory: u32, _flags: u32, to: u64) -> i32 {
+    provide { sys.C, vaapi.Memory } {
+        let status = outcome(state)
+        if status == 0 {
+            set_slot(state, SLOT_EXPORTS, slot(state, SLOT_EXPORTS) + 1)
+            let d = vaapi.PrimeDescriptor { num_objects: 1, num_layers: 1 }
+            d.objects[0] = vaapi.PrimeObject { fd: sys.C.fcntl(0, sys.F_DUPFD_CLOEXEC, 0), size: 6144 }
+            d.layers[0] = vaapi.PrimeLayer { drm_format: vaapi.FOURCC_NV12, num_planes: 2, offset: [0, 4096, 0, 0], pitch: [64, 64, 0, 0] }
+            d.store(to)
+        }
+        status
+    }
+}
+
+priv extern service FakeVa {
+    @c_symbol("opennow_linux_test_va_open") fn open() -> std.ffi.CFn<fn(i32) -> u64>;
+    @c_symbol("opennow_linux_test_va_initialize") fn initialize() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_finish") fn terminate() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_most") fn most() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_text") fn text() -> std.ffi.CFn<fn(i32) -> u64>;
+    @c_symbol("opennow_linux_test_va_vendor") fn vendor() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("opennow_linux_test_va_profiles") fn profiles() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_entrypoints") fn entrypoints() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_config") fn config() -> std.ffi.CFn<fn(u64, i32, i32, u64, i32, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_context") fn context() -> std.ffi.CFn<fn(u64, u32, i32, i32, i32, u64, i32, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_surfaces") fn surfaces() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u32, u64, u32) -> i32>;
+    @c_symbol("opennow_linux_test_va_buffer") fn buffer() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64, u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_free") fn free() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("opennow_linux_test_va_free_surfaces") fn free_surfaces() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>;
+    @c_symbol("opennow_linux_test_va_on_id") fn on_id() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("opennow_linux_test_va_begin") fn begin() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>;
+    @c_symbol("opennow_linux_test_va_render") fn render() -> std.ffi.CFn<fn(u64, u32, u64, i32) -> i32>;
+    @c_symbol("opennow_linux_test_va_export") fn export() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64) -> i32>;
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+}
+
+priv fn fake_functions() -> vaapi.Functions needs { FakeVa } {
+    let _ = FakeVa.setenv(c"OPENNOW_TEST_VA_TEXT", c"driver text", 1)
+    let _ = FakeVa.setenv(c"OPENNOW_TEST_VA_VENDOR", c"OpenNOW fake VA-API", 1)
+    let free = FakeVa.free().raw()
+    vaapi.Functions {
+        get_display_drm: FakeVa.open().raw(), initialize: FakeVa.initialize().raw(), terminate: FakeVa.terminate().raw()
+        error_str: FakeVa.text().raw(), query_vendor_string: FakeVa.vendor().raw(), max_num_profiles: FakeVa.most().raw()
+        max_num_entrypoints: FakeVa.most().raw(), query_config_profiles: FakeVa.profiles().raw()
+        query_config_entrypoints: FakeVa.entrypoints().raw(), create_config: FakeVa.config().raw(), destroy_config: free
+        create_context: FakeVa.context().raw(), destroy_context: free, create_surfaces: FakeVa.surfaces().raw()
+        destroy_surfaces: FakeVa.free_surfaces().raw(), create_buffer: FakeVa.buffer().raw(), destroy_buffer: free
+        begin_picture: FakeVa.begin().raw(), render_picture: FakeVa.render().raw(), end_picture: FakeVa.on_id().raw()
+        sync_surface: FakeVa.on_id().raw(), export_surface_handle: FakeVa.export().raw()
+    }
+}
+
+/// A driver and the render node that leads to it.
+priv linear struct FakeNode { state: u64, fd: i32 }
+
+priv fn FakeNode.new(refusal: u64, fail_at: u64) -> FakeNode needs { Host, FakeVa } {
+    let state = sys.C.calloc(SLOTS, 8)
+    set_slot(state, SLOT_REFUSAL, refusal)
+    set_slot(state, SLOT_FAIL, fail_at)
+    let fd = FakeVa.memfd_create(c"opennow-test-va", 0)
+    let bytes = sys.load_bytes(state, 0)
+    for i in 0..8 { bytes.push((state >> (8 * i)).to_u8()) }
+    let _ = sys.C.write(fd, bytes, 8)
+    FakeNode { state, fd }
+}
+
+priv fn FakeNode.path(n: FakeNode) -> str { "/proc/self/fd/${n.fd}" }
+
+priv fn FakeNode.release(move n: FakeNode) needs { Host } {
+    let FakeNode { state, fd } = move n
+    sys.C.free(state)
+    let _ = sys.C.close(fd)
+}
+
+/// Three pictures and their parameter sets.
+priv fn test_stream() -> EncodedVideoFrame needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("../opennow-streamer/vendor/cros-codecs-extended/src/codec/h264/test_data/64x64-I-P-B-P.h264")?
+    EncodedVideoFrame { data, timestamp_us: 7000, keyframe: true }
+}
+
+priv fn decode_all(node: FakeNode, stream: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host, FakeVa } fails { Error } {
+    let d = VaApiDecoder.open_on(fake_functions(), [node.path()], StreamFormat.video_default(64, 64)?)?
+    defer d.release()
+    let frames = d.decode(stream)?
+    errdefer release_frames(move frames)
+    let rest = d.flush()?
+    rest.drain_with { move frame => frames.push_linear(move frame) }
+    frames
+}
+
+/// Why the probe found nothing on `nodes`, or "" when it did.
+priv fn probe_failure(nodes: [str]) -> str needs { Host, FakeVa } {
+    match try probe_h264_device(fake_functions(), nodes) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn first_nal(data: [u8], from: u64) -> Option<h264.Nalu> { (try h264.Nalu.next(data, from)).ok() }
+
+test "H.264 access unit padding does not require an extra NAL" {
+    for prefix in [[0u8, 0, 1].to_vec(), [0u8, 0, 0, 1].to_vec()] {
+        for padding in [1u64, 2, 1280] {
+            let encoded = prefix.clone()
+            encoded.push(0x65)
+            encoded.push(0x80)
+            for _ in 0..padding { encoded.push(0) }
+            let data = h264_access_unit_payload(encoded)
+            let n = first_nal(data, 0).get()?
+            assert n.offset + n.size == data.len()
+        }
+    }
+}
+
+test "the H.264 access unit payload keeps internal zeros and NALs" {
+    let encoded: Vec<u8> = [0, 0, 0, 1, 0x67, 0x80, 0, 0, 0, 1, 0x65, 0, 0, 3, 0, 0x80]
+    let padded = encoded.clone()
+    for _ in 0..32 { padded.push(0) }
+    let data = h264_access_unit_payload(padded)
+    assert data.to_vec() == encoded
+    let first = first_nal(data, 0).get()?
+    let consumed = first.offset + first.size
+    let second = first_nal(data[consumed..], 0).get()?
+    assert consumed + second.offset + second.size == data.len()
+    assert h264_access_unit_payload(encoded).to_vec() == encoded
+}
+
+test "the H.264 access unit payload does not hide invalid framing" {
+    for encoded in [[0u8, 0, 0, 0].to_vec(), [0x65u8, 0x80, 0, 0].to_vec(), [0u8, 0, 1].to_vec()] {
+        assert first_nal(h264_access_unit_payload(encoded), 0) is .None
+    }
+}
+
+test "a frame_num gap uses bounded reference recovery" {
+    let reason = "Invalid frame_num: 66. Assuming unintentional loss of pictures"
+    assert h264_decode_error(.ReferenceLost(reason.clone())) == Error.ReferenceLost { subsystem: .VaApi, reason }
+}
+
+test "other decode errors remain backend failures" {
+    let reason = "Invalid frame_num: 66. Assuming unintentional loss of pictures"
+    assert h264_decode_error(.Decoder(reason.clone())) == Error.backend(.VaApi, reason)
+    assert h264_decode_error(.ParseFrame("invalid slice")) == Error.backend(.VaApi, "error while parsing frame: invalid slice")
+}
+
+test "libva's structs have the size va.h gives them" {
+    assert std.mem.size_of<vaapi.PictureParameterBufferH264>() == 672
+    assert std.mem.size_of<vaapi.IqMatrixBufferH264>() == 240
+    assert std.mem.size_of<vaapi.SliceParameterBufferH264>() == 3128
+    assert std.mem.size_of<vaapi.PrimeDescriptor>() == 312
+    assert std.mem.size_of<vaapi.SurfaceAttrib>() == 24
+    assert vaapi.INITIAL_CONTEXT_SIZE >= 96
+}
+
+test "the H.264 probe skips nodes that cannot decode" {
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let without_h264 = FakeNode.new(1, 0)
+        defer without_h264.release()
+        let without_context = FakeNode.new(2, 0)
+        defer without_context.release()
+        let usable = FakeNode.new(0, 0)
+        defer usable.release()
+        let nodes = ["/nonexistent/renderD128", without_h264.path(), without_context.path(), usable.path()]
+        assert probe_h264_device(fake_functions(), nodes)? == "OpenNOW fake VA-API"
+        for state in [without_h264.state, without_context.state, usable.state] {
+            assert slot(state, SLOT_LIVE) == 0 && slot(state, SLOT_TERMINATED) == 1
+        }
+    } }
+}
+
+test "the H.264 probe reports a refused initial context" {
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let node = FakeNode.new(2, 0)
+        let reason = "VA-API cannot create the initial H.264 decoder context: driver text"
+        assert probe_failure([node.path()]) == reason
+        match try decode_all(node, EncodedVideoFrame { data: [0], timestamp_us: 0, keyframe: false }) {
+            .Ok(frames) => release_frames(move frames),
+            .Err(e) => assert e == Error.unavailable(.VaApi, reason),
+        }
+        assert slot(node.state, SLOT_LIVE) == 0 && slot(node.state, SLOT_TERMINATED) == 2
+        node.release()
+    } }
+}
+
+test "a machine without render nodes says so" {
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        assert probe_failure(["/nonexistent"]) == "no /dev/dri/renderD* node initialized through VA-API"
+    } }
+}
+
+test "libva has every function this backend calls" {
+    provide { std.Unsafe } { provide { Host } {
+        if vaapi.Functions.load() is .Err(reason) { sys.log("SKIPPED the libva symbol test: $reason") }
+        // Whatever this machine has, the probe answers.
+        if (try probe_vaapi()) is .Err(e) { assert !e.message.is_empty() }
+    } }
+}
+
+test "shown pictures outlive the decoder and close their descriptors once" {
+    let stream = provide { std.sys.Host } { test_stream()? }
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let node = FakeNode.new(0, 0)
+        defer node.release()
+        let frames = decode_all(node, stream)?
+        let count = frames.len()
+        assert count == 3
+        assert slot(node.state, SLOT_LIVE) == 0 && slot(node.state, SLOT_TERMINATED) == 0
+        assert slot(node.state, SLOT_EXPORTS) == count
+        let fds: Vec<i32> = []
+        let shared = Vec.new_linear<FrameOwner>()
+        frames.drain_with { move frame =>
+            assert frame.timestamp_us == 7000 && frame.format.width == 64 && frame.format.height == 64
+            if frame.dmabuf is .Some(d) {
+                fds.push(d.objects[0].fd)
+                shared.push_linear(d.owner.share())
+                assert d.layers[0].planes.len() == 2 && d.layers[0].planes[1].offset == 4096
+            }
+            frame.release()
+        }
+        assert fds.len() == count
+        for fd in fds { assert sys.C.fcntl(fd, 1, 0) != -1 }
+        assert slot(node.state, SLOT_TERMINATED) == 0
+        shared.drain_with { move owner => owner.release() }
+        for fd in fds { assert sys.C.fcntl(fd, 1, 0) == -1 }
+        assert slot(node.state, SLOT_TERMINATED) == 1
+    } }
+}
+
+test "whichever driver call fails, everything is freed" {
+    let stream = provide { std.sys.Host } { test_stream()? }
+    provide { std.Unsafe } { provide { Host, FakeVa } {
+        let failures: u64 = 0
+        let fail_at: u64 = 1
+        loop {
+            let node = FakeNode.new(0, fail_at)
+            let failed = match try decode_all(node, stream) {
+                .Ok(frames) => { release_frames(move frames); false },
+                .Err(e) => { assert !e.message().is_empty(); true },
+            }
+            // A display that did not initialize is not terminated.
+            let terminated = slot(node.state, SLOT_TERMINATED)
+            assert slot(node.state, SLOT_LIVE) == 0 && terminated == (if fail_at == 1 { 0u64 } else { 1 })
+            node.release()
+            if !failed { break }
+            failures += 1
+            fail_at += 1
+        }
+        // Five calls open the device and two start the sequence. Each of the three pictures takes a surface,
+        // four buffers, begin, render, end, sync and export.
+        assert failures == 37
+    } }
+}

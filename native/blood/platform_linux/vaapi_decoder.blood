@@ -1,0 +1,185 @@
+/// H.264 through libva, shown as DMA-BUFs.
+namespace platform_linux
+
+priv const MAX_DECODE_RETRIES: u64 = 16
+
+pub linear struct VaApiDecoder {
+    priv h264: h264.Decoder
+    priv backend: vaapi.Backend
+    priv format: StreamFormat
+    priv allocation: h264.Resolution
+    priv pending_format_change: Option<StreamFormat>
+}
+
+/// The access unit without the zeros that pad it.
+fn h264_access_unit_payload(data: [u8]) -> [u8] {
+    let end = data.len()
+    while end > 0 && data[end - 1] == 0 { end -= 1 }
+    if end == 0 { data } else { data[..end] }
+}
+
+@overflow(wrap)
+priv fn align(value: u32, alignment: u32) -> u32 {
+    let units = value / alignment + (if value % alignment == 0 { 0 } else { 1 })
+    units * alignment
+}
+
+/// The size of the surfaces for a stream.
+fn vaapi_allocation(visible: h264.Resolution, coded: h264.Resolution) -> h264.Resolution {
+    h264.Resolution {
+        width: align(std.num.max(coded.width, visible.width), 16)
+        height: align(std.num.max(coded.height, visible.height), 16)
+    }
+}
+
+/// The first render node that decodes H.264, or why the last one tried does not.
+fn open_h264_device(functions: vaapi.Functions, nodes: [str]) -> vaapi.Backend needs { Host } fails { ProbeError } {
+    let reason = "no /dev/dri/renderD* node initialized through VA-API"
+    for path in nodes {
+        let opened = vaapi.Display.open(functions, path)
+        if move opened is .Some(display) {
+            match try vaapi.Backend.new(move display) {
+                .Ok(backend) => return backend,
+                .Err(e) => { reason = e.message.clone() },
+            }
+        }
+    }
+    fail ProbeError { message: reason }
+}
+
+priv fn load_libva() -> vaapi.Functions needs { Host } fails { ProbeError } {
+    match vaapi.Functions.load() {
+        .Ok(functions) => functions,
+        .Err(reason) => fail ProbeError { message: "libva could not be loaded: $reason" },
+    }
+}
+
+/// The driver's name when some render node decodes H.264.
+pub fn probe_vaapi() -> str needs { Host } fails { ProbeError } {
+    probe_h264_device(load_libva()?, render_nodes())?
+}
+
+fn probe_h264_device(functions: vaapi.Functions, nodes: [str]) -> str needs { Host } fails { ProbeError } {
+    let backend = open_h264_device(functions, nodes)?
+    defer backend.release()
+    let size = h264.Resolution { width: vaapi.INITIAL_CONTEXT_SIZE, height: vaapi.INITIAL_CONTEXT_SIZE }
+    try { backend.try_surface(size)? } catch {
+        e => fail ProbeError { message: "VA-API cannot allocate an NV12 user surface: $e" },
+    }
+    backend.vendor() ?? "VA-API H.264 device"
+}
+
+pub fn VaApiDecoder.open(format: StreamFormat) -> VaApiDecoder needs { Host } fails { Error } {
+    format.validate()?
+    if format.pixel_format != .Nv12 || format.color_transfer != .Sdr {
+        fail Error.unavailable(.VaApi, "native H.264 VAAPI decoder only supports SDR NV12; HDR requires FFmpeg VAAPI")
+    }
+    let functions = try { load_libva()? } catch { e => fail Error.unavailable(.VaApi, e.message.clone()) }
+    VaApiDecoder.open_on(functions, render_nodes(), format)?
+}
+
+fn VaApiDecoder.open_on(functions: vaapi.Functions, nodes: [str], format: StreamFormat) -> VaApiDecoder needs { Host } fails { Error } {
+    let backend = try { open_h264_device(functions, nodes)? } catch { e => fail Error.unavailable(.VaApi, e.message.clone()) }
+    let size = h264.Resolution { width: format.width, height: format.height }
+    VaApiDecoder { h264: h264.Decoder.new(), backend, format, allocation: vaapi_allocation(size, size), pending_format_change: .None }
+}
+
+priv fn failed(e: vaapi.VaError) -> Error { Error.backend(.VaApi, e.message.clone()) }
+
+fn h264_decode_error(e: h264.DecodeError) -> Error {
+    match e {
+        .ReferenceLost(reason) => .ReferenceLost { subsystem: .VaApi, reason: reason.clone() },
+        _ => Error.backend(.VaApi, "$e"),
+    }
+}
+
+/// A failed command comes first, as it did in cros-codecs, which ran each one on the spot.
+priv fn VaApiDecoder.run(mut d: VaApiDecoder, commands: Vec<h264.Command>, stream: [u8]) needs { Host } fails { Error } {
+    for command in commands {
+        try { d.backend.run(d.h264.parser, command, stream, d.allocation)? } catch { e => fail failed(e) }
+    }
+}
+
+priv fn VaApiDecoder.drain_events(mut d: VaApiDecoder, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    while d.h264.next_event() is .Some(event) {
+        match event {
+            .FormatChanged => {
+                let shown = d.backend.shown_size
+                d.allocation = vaapi_allocation(shown, d.backend.coded_size)
+                d.format.width = shown.width
+                d.format.height = shown.height
+                d.format.pixel_format = .Nv12
+                d.pending_format_change = .Some(d.format)
+            },
+            .FrameReady(picture) => frames.push_linear(d.show(picture)?),
+        }
+    }
+    d.backend.sweep(d.h264)
+}
+
+priv fn VaApiDecoder.show(mut d: VaApiDecoder, picture: u64) -> DecodedVideoFrame needs { Host } fails { Error } {
+    let (shown, export) = try { d.backend.show(picture)? } catch { e => fail failed(e) }
+    let format = d.format
+    format.width = shown.size.width
+    format.height = shown.size.height
+    format.pixel_format = .Nv12
+    format.chroma_location = .Left
+    let frame = DecodedVideoFrame {
+        format, planes: []
+        dmabuf: .Some(DmaBufFrame { objects: shown.objects, layers: shown.layers, owner: .DmaBuf { export } })
+        vulkan: .None
+        timestamp_us: shown.timestamp
+    }
+    errdefer frame.release()
+    frame.validate()?
+    frame
+}
+
+pub fn VaApiDecoder.decode(mut d: VaApiDecoder, frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    let data = h264_access_unit_payload(frame.data)
+    let offset: u64 = 0
+    let retries: u64 = 0
+    while offset < data.len() {
+        let commands: Vec<h264.Command> = []
+        let result = try d.h264.decode(frame.timestamp_us, data[offset..], mut commands)
+        d.run(commands, data[offset..])?
+        match result {
+            .Ok(taken) => {
+                if taken == 0 { fail Error.backend(.VaApi, "decoder accepted zero bytes") }
+                offset += taken
+                retries = 0
+                d.drain_events(mut frames)?
+            },
+            .Err(.CheckEvents) => {
+                d.drain_events(mut frames)?
+                retries += 1
+                if retries > MAX_DECODE_RETRIES {
+                    fail Error.backend(.VaApi, "decoder made no progress after handling pending events")
+                }
+            },
+            .Err(e) => fail h264_decode_error(e),
+        }
+    }
+    d.drain_events(mut frames)?
+    frames
+}
+
+pub fn VaApiDecoder.flush(mut d: VaApiDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    let commands: Vec<h264.Command> = []
+    let result = try d.h264.flush(mut commands)
+    d.run(commands, [])?
+    if result is .Err(e) { fail Error.backend(.VaApi, "$e") }
+    d.drain_events(mut frames)?
+    frames
+}
+
+pub fn VaApiDecoder.take_format_change(mut d: VaApiDecoder) -> Option<StreamFormat> { std.mem.take(mut d.pending_format_change) }
+
+pub fn VaApiDecoder.release(move d: VaApiDecoder) needs { Host } {
+    let VaApiDecoder { backend, .. } = move d
+    backend.release()
+}
