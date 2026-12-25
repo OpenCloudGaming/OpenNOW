@@ -1,0 +1,88 @@
+name: Blood transport
+
+on:
+  push:
+    branches: [capy/blood-backend]
+    paths:
+      - "native/blood/protocol/**"
+      - "native/blood/transport/**"
+      - ".github/workflows/blood-transport.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: blood-transport-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_CPU: generic
+  PYTHONUTF8: "1"
+
+jobs:
+  transport:
+    name: transport (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/blood
+    steps:
+      - name: Keep LF line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+
+      # Git Bash puts its own `link` before Microsoft's linker.
+      - name: Name the linker for Rust
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV"
+
+      - name: Test protocol
+        run: |
+          blood pkg fetch
+          blood check protocol
+          blood test protocol --show-output
+
+      - name: Test transport
+        if: ${{ !cancelled() }}
+        run: |
+          blood check transport
+          blood test transport --show-output
+
+      - name: Build the comparison programs
+        id: programs
+        if: ${{ !cancelled() }}
+        run: |
+          blood build transport.parity.main -o "$RUNNER_TEMP/transport-parity"
+          cargo build --release --manifest-path transport/parity/Cargo.toml
+          ls "$RUNNER_TEMP" transport/parity/target/release
+
+      - name: Compare packets, input and offers with Rust
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" transport/parity/compare.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
+          "$python" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1 --scenarios
+
+      - name: Compare whole sessions with Rust
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" transport/parity/live.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
+          "$python" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
