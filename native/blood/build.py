@@ -64,6 +64,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     mirror(HERE, work)
+    # An OpenSSL built in the checkout saves building it again. build.sh checks that it is the right one.
+    if (HERE / "base/vendor/openssl.stamp").exists() and not (work / "base/vendor").exists():
+        shutil.copytree(HERE / "base/vendor", work / "base/vendor")
     run(sys.executable, work / "core_app/tools/stamp.py", work, "--version", options.version, "--public-key", options.public_key)
     if options.hardware_only:
         switch = work / "platform_linux/build_options.blood"

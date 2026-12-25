@@ -1,0 +1,172 @@
+name: Blood application
+
+# Builds the application with -DOPENNOW_BLOOD_BACKEND=ON, tests it, and packages it. Nothing here is released.
+on:
+  push:
+    branches: [capy/blood-backend]
+    paths:
+      - ".github/workflows/blood-app.yml"
+      - "native/blood/build.py"
+      - "native/blood/ffmpeg.sh"
+      - "native/blood/platform/libraries/**"
+      - "native/blood/streamer/**"
+      - "opennow-qt/cmake/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SDL_VERSION: release-3.2.30
+
+jobs:
+  application:
+    name: Application (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    concurrency:
+      group: blood-app-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            tests: ""
+          - label: linux-x64-hardware-only
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            options: -DNO_SOFT_RENDERING=ON
+            tests: ""
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+            target-arch: x64
+            parallel: 8
+            generator: ZIP
+            tests: -L ci-unit
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: arm64
+            parallel: 3
+            generator: ZIP
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+          - label: macos-x64
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: x86_64
+            parallel: 3
+            generator: ZIP
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '13.0' || '' }}
+      OPENNOW_MACOS_ARCH: ${{ startsWith(matrix.label, 'macos-') && matrix.target-arch || '' }}
+      OPENNOW_MACOS_HOST_ARCH: ${{ startsWith(matrix.label, 'macos-') && 'arm64' || '' }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Ubuntu HTTPS mirrors
+        if: runner.os == 'Linux'
+        run: sudo python3 .github/scripts/prepare-ubuntu-apt-https.py
+      - name: Install Linux media dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-dependencies
+        with:
+          arch: x86_64
+      - name: Install Windows Media Foundation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Start
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+      # Cargo still builds the license report and the test peer.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare macOS build target
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          bash .github/scripts/prepare-macos-target.sh
+      - uses: ./.github/actions/setup-blood
+      - name: Find the MSVC linker for Cargo
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: ${{ matrix.qt-host }}
+          target: desktop
+          arch: ${{ matrix.qt-arch }}
+          modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
+          cache: true
+          cache-key-prefix: qt-blood-${{ matrix.qt-host }}
+      - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        with:
+          key: blood-app-${{ matrix.label }}
+          restore-keys: blood-app-${{ matrix.label }}
+          max-size: 1G
+          evict-old-files: job
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: ${{ matrix.target-arch }}
+          parallel: ${{ matrix.parallel }}
+      - name: Configure
+        shell: bash
+        run: |
+          args=(${{ matrix.options }})
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            args+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            args+=(-DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DOPENNOW_MACOS_ADHOC_SIGN=ON)
+          else
+            args+=(-DCMAKE_INSTALL_LIBDIR=lib)
+          fi
+          cmake -S opennow-qt -B build/app -DOPENNOW_BLOOD_BACKEND=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" "${args[@]}"
+      - name: Build
+        shell: bash
+        run: cmake --build build/app --config Release --parallel ${{ matrix.parallel }}
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build/app -C Release --output-on-failure --parallel ${{ matrix.parallel }} --no-tests=error -LE interactive-desktop $TESTS
+        env:
+          TESTS: ${{ matrix.tests }}
+      - name: Package
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cpack --config build/app/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B build/packages
+          ls -l build/packages
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: blood-app-${{ matrix.label }}
+          path: |
+            build/packages/*.deb
+            build/packages/*.zip
+          retention-days: 7
+          compression-level: 0
