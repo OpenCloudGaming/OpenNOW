@@ -155,8 +155,22 @@ jobs:
           path: ${{ runner.temp }}/pc-check/opennow-windows-check.exe
           if-no-files-found: error
 
+      - name: Build SDL2 and Opus for the platform package
+        if: ${{ !cancelled() }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          cmake -S native/blood/platform/libraries -B build-libraries -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-libraries --config Release --parallel
+          # Blood looks beside the program and in System32, and the test program's folder changes.
+          Copy-Item build-libraries/lib/*.dll "$env:SystemRoot\System32"
+          Get-ChildItem build-libraries/lib/*.dll | Select-Object Name, Length
+
       - name: Check and test the platform package
         if: ${{ !cancelled() }}
+        env:
+          # Plays and records without a sound device, which the runners do not have.
+          SDL_AUDIODRIVER: dummy
         working-directory: native/blood
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
