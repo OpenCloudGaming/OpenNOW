@@ -1,0 +1,368 @@
+/// The `opennow-streamer` program's own window, through SDL2. Only that program's main thread uses it.
+namespace platform
+
+@repr(C) @derive(Copy, Eq, Show)
+struct SdlRect { x: i32, y: i32, width: i32, height: i32 }
+
+@repr(C) @derive(Copy)
+struct SdlDisplayMode { format: u32 = 0, width: i32 = 0, height: i32 = 0, refresh_rate: i32 = 0, driver: u64 = 0 }
+
+/// C functions of one shape share a method. `void` ones answer junk.
+shareable extern service SdlWindowCalls {
+    @indirect fn hint(fp: u64, name: std.ffi.CStr, value: std.ffi.CStr) -> i32;
+    @indirect fn create_window(fp: u64, title: std.ffi.CStr, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u64;
+    @indirect fn on(fp: u64, object: u64) -> i32;
+    @indirect fn of(fp: u64, object: u64) -> u64;
+    @indirect fn set(fp: u64, value: i32) -> i32;
+    @indirect fn make(fp: u64, value: i32) -> u64;
+    @indirect fn set_on(fp: u64, object: u64, value: i32) -> i32;
+    @indirect fn place(fp: u64, window: u64, x: i32, y: i32) -> i32;
+    @indirect fn extent(fp: u64, object: u64, mut width: i32, mut height: i32) -> i32;
+    @indirect fn poll(fp: u64, @ptr mut event: [u32]) -> i32;
+    @indirect fn native(fp: u64, window: u64, @ptr mut info: [u64]) -> i32;
+    @indirect fn display_mode(fp: u64, display: i32, mut mode: SdlDisplayMode) -> i32;
+    @indirect fn create_renderer(fp: u64, window: u64, driver: i32, flags: u32) -> u64;
+    @indirect fn create_texture(fp: u64, renderer: u64, format: u32, access: i32, width: i32, height: i32) -> u64;
+    @indirect fn color(fp: u64, renderer: u64, red: u8, green: u8, blue: u8, alpha: u8) -> i32;
+    @indirect fn upload_i420(
+        fp: u64, texture: u64, area: u64, @ptr y: [u8], y_pitch: i32, @ptr u: [u8], u_pitch: i32, @ptr v: [u8], v_pitch: i32,
+    ) -> i32;
+    @indirect fn upload_nv12(fp: u64, texture: u64, area: u64, @ptr y: [u8], y_pitch: i32, @ptr uv: [u8], uv_pitch: i32) -> i32;
+    @indirect fn copy(fp: u64, renderer: u64, texture: u64, from: u64, to: SdlRect) -> i32;
+    @indirect fn surface(fp: u64, @ptr pixels: [u8], width: i32, height: i32, depth: i32, pitch: i32, format: u32) -> u64;
+    @indirect fn color_cursor(fp: u64, surface: u64, x: i32, y: i32) -> u64;
+}
+
+@derive(Copy)
+struct SdlVideo {
+    init: u64, quit: u64, error: u64, driver: u64, hint: u64
+    create_window: u64, destroy_window: u64, metal_view: u64, destroy_metal_view: u64
+    set_position: u64, set_size: u64, size: u64, drawable_size: u64, show: u64, hide: u64, raise: u64, window_id: u64, grab: u64, native: u64
+    display_of: u64, display_mode: u64, poll: u64, relative_mouse: u64, show_cursor: u64, warp: u64
+    surface: u64, free_surface: u64, color_cursor: u64, system_cursor: u64, set_cursor: u64, free_cursor: u64
+    pad_count: u64, is_pad: u64, open_pad: u64, close_pad: u64, pad_attached: u64, pad_joystick: u64, joystick_id: u64
+    create_renderer: u64, destroy_renderer: u64, color: u64, clear: u64, create_texture: u64, destroy_texture: u64
+    upload_i420: u64, upload_nv12: u64, copy: u64, present: u64, output_size: u64
+}
+
+fn SdlVideo.open() -> SdlVideo needs { NativeLoader } fails { MediaError } {
+    let system: Vec<str> = if std.os.target() is .Linux { ["libSDL2-2.0.so.0"] } else { [] }
+    let l = open_native("opennow-sdl2", system)?
+    SdlVideo {
+        init: native_symbol(l, c"SDL_InitSubSystem")?, quit: native_symbol(l, c"SDL_QuitSubSystem")?, error: native_symbol(l, c"SDL_GetError")?
+        driver: native_symbol(l, c"SDL_GetCurrentVideoDriver")?, hint: native_symbol(l, c"SDL_SetHint")?
+        create_window: native_symbol(l, c"SDL_CreateWindow")?, destroy_window: native_symbol(l, c"SDL_DestroyWindow")?
+        metal_view: native_symbol(l, c"SDL_Metal_CreateView")?, destroy_metal_view: native_symbol(l, c"SDL_Metal_DestroyView")?
+        set_position: native_symbol(l, c"SDL_SetWindowPosition")?, set_size: native_symbol(l, c"SDL_SetWindowSize")?
+        size: native_symbol(l, c"SDL_GetWindowSize")?, drawable_size: native_symbol(l, c"SDL_Vulkan_GetDrawableSize")?
+        show: native_symbol(l, c"SDL_ShowWindow")?, hide: native_symbol(l, c"SDL_HideWindow")?, raise: native_symbol(l, c"SDL_RaiseWindow")?
+        window_id: native_symbol(l, c"SDL_GetWindowID")?, grab: native_symbol(l, c"SDL_SetWindowMouseGrab")?, native: native_symbol(l, c"SDL_GetWindowWMInfo")?
+        display_of: native_symbol(l, c"SDL_GetWindowDisplayIndex")?, display_mode: native_symbol(l, c"SDL_GetCurrentDisplayMode")?
+        poll: native_symbol(l, c"SDL_PollEvent")?, relative_mouse: native_symbol(l, c"SDL_SetRelativeMouseMode")?
+        show_cursor: native_symbol(l, c"SDL_ShowCursor")?, warp: native_symbol(l, c"SDL_WarpMouseInWindow")?
+        surface: native_symbol(l, c"SDL_CreateRGBSurfaceWithFormatFrom")?, free_surface: native_symbol(l, c"SDL_FreeSurface")?
+        color_cursor: native_symbol(l, c"SDL_CreateColorCursor")?, system_cursor: native_symbol(l, c"SDL_CreateSystemCursor")?
+        set_cursor: native_symbol(l, c"SDL_SetCursor")?, free_cursor: native_symbol(l, c"SDL_FreeCursor")?
+        pad_count: native_symbol(l, c"SDL_NumJoysticks")?, is_pad: native_symbol(l, c"SDL_IsGameController")?
+        open_pad: native_symbol(l, c"SDL_GameControllerOpen")?, close_pad: native_symbol(l, c"SDL_GameControllerClose")?
+        pad_attached: native_symbol(l, c"SDL_GameControllerGetAttached")?, pad_joystick: native_symbol(l, c"SDL_GameControllerGetJoystick")?
+        joystick_id: native_symbol(l, c"SDL_JoystickInstanceID")?
+        create_renderer: native_symbol(l, c"SDL_CreateRenderer")?, destroy_renderer: native_symbol(l, c"SDL_DestroyRenderer")?
+        color: native_symbol(l, c"SDL_SetRenderDrawColor")?, clear: native_symbol(l, c"SDL_RenderClear")?
+        create_texture: native_symbol(l, c"SDL_CreateTexture")?, destroy_texture: native_symbol(l, c"SDL_DestroyTexture")?
+        upload_i420: native_symbol(l, c"SDL_UpdateYUVTexture")?, upload_nv12: native_symbol(l, c"SDL_UpdateNVTexture")?
+        copy: native_symbol(l, c"SDL_RenderCopy")?, present: native_symbol(l, c"SDL_RenderPresent")?
+        output_size: native_symbol(l, c"SDL_GetRendererOutputSize")?,
+    }
+}
+
+/// What the environment asks of the window. The main thread reads it once.
+@derive(Copy, Eq, Show)
+struct WindowSettings {
+    /// A window of its own beside the shell, instead of a picture inside the shell's window.
+    external: bool = false
+    draws_cursor: bool = true
+    takes_input: bool = false
+    /// X11 through XWayland, as NVIDIA's own Linux client does.
+    prefers_x11: bool = false
+}
+
+fn WindowSettings.read() -> WindowSettings needs { std.sys.Env } {
+    WindowSettings {
+        external: is_switched_on(std.sys.Env.var("OPENNOW_NATIVE_EXTERNAL_RENDERER"))
+        draws_cursor: !is_switched_off(std.sys.Env.var("OPENNOW_NATIVE_CURSOR_OVERLAY"))
+        takes_input: owns_native_input(std.sys.Env.var("OPENNOW_NATIVE_INPUT_OWNER"))
+        prefers_x11: std.os.target() is .Linux && !is_switched_on(std.sys.Env.var("OPENNOW_LINUX_NATIVE_WAYLAND"))
+            && !is_filled(std.sys.Env.var("SDL_VIDEODRIVER")) && is_filled(std.sys.Env.var("DISPLAY"))
+    }
+}
+
+priv fn is_filled(value: Option<str>) -> bool { (value.clone() ?? "").trim() != "" }
+
+priv const SDL_VIDEO: u32 = 0x20
+priv const SDL_CONTROLLERS: u32 = 0x2000
+const WINDOW_HIDDEN: u32 = 0x08
+const WINDOW_BORDERLESS: u32 = 0x10
+const WINDOW_RESIZABLE: u32 = 0x20
+const WINDOW_HIGH_DPI: u32 = 0x2000
+const WINDOW_VULKAN: u32 = 0x1000_0000
+priv const CENTERED: i32 = 0x2fff_0000
+
+priv struct DrawnCursor { message_type: u8, cursor_id: u8, cursor: u64 }
+
+/// SDL's window with everything a player does in it.
+linear struct StreamWindow {
+    sdl: SdlVideo
+    window: u64
+    /// Only on macOS.
+    metal_view: u64
+    settings: WindowSettings
+    input: WindowInput
+    cursors: Vec<DrawnCursor>
+    has_pads: bool
+    /// Controllers by SDL's instance number.
+    pads: Vec<(i32, u64)>
+}
+
+bundle WindowHost = { MediaHost, SdlWindowCalls }
+
+/// Starts SDL's video before there is a window, because the kind of window depends on the video driver.
+fn SdlVideo.start(settings: WindowSettings) -> SdlVideo needs { WindowHost } fails { MediaError } {
+    let sdl = SdlVideo.open() catch { e => fail MediaError { message: "SDL initialization failed: ${e.message}" } }
+    if settings.prefers_x11 { let _ = SdlWindowCalls.hint(sdl.hint, c"SDL_VIDEODRIVER", c"x11") }
+    if SdlCalls.init(sdl.init, SDL_VIDEO) != 0 { fail MediaError { message: "SDL video initialization failed: ${sdl.last_error()}" } }
+    sdl
+}
+
+fn SdlVideo.stop(sdl: SdlVideo) needs { SdlCalls } { SdlCalls.quit(sdl.quit, SDL_VIDEO) }
+
+fn SdlVideo.last_error(sdl: SdlVideo) -> str needs { NativeLoader, SdlCalls } { c_text(SdlCalls.text(sdl.error)) }
+
+fn SdlVideo.driver_name(sdl: SdlVideo) -> str needs { NativeLoader, SdlCalls } { c_text(SdlCalls.text(sdl.driver)) }
+
+/// Makes a hidden window. It takes `sdl` over, and stops it when that fails.
+fn StreamWindow.open(sdl: SdlVideo, settings: WindowSettings, flags: u32, move input: WindowInput) -> StreamWindow needs { WindowHost } fails { MediaError } {
+    let window = SdlWindowCalls.create_window(sdl.create_window, c"OpenNOW Stream", CENTERED, CENTERED, 1280, 720, flags | WINDOW_HIDDEN | WINDOW_RESIZABLE)
+    if window == 0 {
+        let reason = sdl.last_error()
+        sdl.stop()
+        fail MediaError { message: reason }
+    }
+    let has_pads = SdlCalls.init(sdl.init, SDL_CONTROLLERS) == 0
+    let metal_view = if std.os.target() is .MacOs { SdlWindowCalls.of(sdl.metal_view, window) } else { 0 }
+    let w = StreamWindow { sdl, window, metal_view, settings, input: move input, cursors: [], has_pads, pads: [] }
+    w.open_pads()
+    w
+}
+
+fn StreamWindow.release(move w: StreamWindow) needs { WindowHost } {
+    let StreamWindow { sdl, window, metal_view, cursors, has_pads, pads, .. } = move w
+    for (_, pad) in pads { let _ = SdlWindowCalls.on(sdl.close_pad, pad) }
+    if has_pads { SdlCalls.quit(sdl.quit, SDL_CONTROLLERS) }
+    for drawn in cursors { let _ = SdlWindowCalls.on(sdl.free_cursor, drawn.cursor) }
+    if metal_view != 0 { let _ = SdlWindowCalls.on(sdl.destroy_metal_view, metal_view) }
+    let _ = SdlWindowCalls.on(sdl.destroy_window, window)
+    sdl.stop()
+}
+
+fn StreamWindow.size(w: StreamWindow) -> Extent needs { SdlWindowCalls } { w.extent(w.sdl.size) }
+
+/// In pixels, which on some displays are smaller than the units of `size`.
+fn StreamWindow.drawable_size(w: StreamWindow) -> Extent needs { SdlWindowCalls } { w.extent(w.sdl.drawable_size) }
+
+priv fn StreamWindow.extent(w: StreamWindow, measure: u64) -> Extent needs { SdlWindowCalls } {
+    let (width, height) = (0i32, 0i32)
+    let _ = SdlWindowCalls.extent(measure, w.window, mut width, mut height)
+    Extent { width: std.num.max(width, 0).to_u32(), height: std.num.max(height, 0).to_u32() }
+}
+
+fn StreamWindow.show(w: StreamWindow) needs { SdlWindowCalls } { let _ = SdlWindowCalls.on(w.sdl.show, w.window) }
+fn StreamWindow.hide(w: StreamWindow) needs { SdlWindowCalls } { let _ = SdlWindowCalls.on(w.sdl.hide, w.window) }
+fn StreamWindow.raise(w: StreamWindow) needs { SdlWindowCalls } { let _ = SdlWindowCalls.on(w.sdl.raise, w.window) }
+
+fn StreamWindow.move_to(w: StreamWindow, bounds: protocol.RenderSurfaceRect) needs { SdlWindowCalls } {
+    let _ = SdlWindowCalls.place(w.sdl.set_position, w.window, bounds.x, bounds.y)
+    let _ = SdlWindowCalls.place(w.sdl.set_size, w.window, window_side(bounds.width), window_side(bounds.height))
+}
+
+fn window_side(extent: u32) -> i32 { std.num.clamp(extent, 2, 0x7fff_ffff).to_i32() }
+
+/// The refresh rate of the display the window is on.
+fn StreamWindow.refresh_rate(w: StreamWindow) -> Option<u32> needs { SdlWindowCalls } {
+    let display = SdlWindowCalls.on(w.sdl.display_of, w.window)
+    let mode = SdlDisplayMode {}
+    if display < 0 || SdlWindowCalls.display_mode(w.sdl.display_mode, display, mut mode) != 0 || mode.refresh_rate <= 0 { return .None }
+    .Some(mode.refresh_rate.to_u32())
+}
+
+/// The window system's own names for the window.
+@derive(Copy, Eq, Show)
+enum NativeWindow {
+    Windows { window: u64 }
+    X11 { display: u64, window: u64 }
+    Wayland { display: u64, surface: u64 }
+    Cocoa { window: u64 }
+    Unknown
+}
+
+fn StreamWindow.native(w: StreamWindow) -> NativeWindow needs { SdlWindowCalls } {
+    // Version 2.32.10, then the window system, then what belongs to it.
+    let info = [0u64; 9]
+    info[0] = 0x0a2002
+    if SdlWindowCalls.native(w.sdl.native, w.window, mut info) == 0 { return .Unknown }
+    match info[0] >> 32 {
+        1 => .Windows { window: info[1] }
+        2 => .X11 { display: info[1], window: info[2] & 0xffff_ffff }
+        4 => .Cocoa { window: info[1] }
+        6 => .Wayland { display: info[1], surface: info[2] }
+        _ => .Unknown
+    }
+}
+
+fn StreamWindow.poll(w: StreamWindow) -> Option<SdlEvent> needs { SdlWindowCalls } {
+    let event = [0u32; 14]
+    if SdlWindowCalls.poll(w.sdl.poll, mut event) == 0 { return .None }
+    .Some(SdlEvent.read(event))
+}
+
+fn StreamWindow.handle(mut w: StreamWindow, event: SdlEvent, stream: Extent) needs { WindowHost } {
+    if event is .ControllerAdded { index } && w.input.enabled { w.open_pad(index) }
+    let gone: Option<i32> = if event is .ControllerRemoved { instance } { .Some(instance) } else { .None }
+    w.input.handle(event, stream, w.size())
+    if gone is .Some(instance) && w.input.enabled { w.close_pad(instance) }
+    w.carry_out()
+}
+
+/// Does to the mouse what the input rules asked for.
+priv fn StreamWindow.carry_out(mut w: StreamWindow) needs { SdlWindowCalls } {
+    for step in w.input.take_pointer_steps() {
+        match step {
+            .Lock => {
+                let _ = SdlWindowCalls.set_on(w.sdl.grab, w.window, 1)
+                let _ = SdlWindowCalls.set(w.sdl.relative_mouse, 1)
+                let _ = SdlWindowCalls.set(w.sdl.show_cursor, 0)
+            }
+            .Unlock => {
+                let _ = SdlWindowCalls.set(w.sdl.relative_mouse, 0)
+                let _ = SdlWindowCalls.set_on(w.sdl.grab, w.window, 0)
+            }
+            .Show => { let _ = SdlWindowCalls.set(w.sdl.show_cursor, 1) }
+            .Hide => { let _ = SdlWindowCalls.set(w.sdl.show_cursor, 0) }
+        }
+    }
+}
+
+priv fn StreamWindow.open_pads(mut w: StreamWindow) needs { SdlWindowCalls } {
+    if !w.has_pads { return }
+    for index in 0..std.num.max(SdlWindowCalls.set(w.sdl.pad_count, 0), 0) { w.open_pad(index) }
+}
+
+priv fn StreamWindow.open_pad(mut w: StreamWindow, index: i32) needs { SdlWindowCalls } {
+    if !w.has_pads || SdlWindowCalls.set(w.sdl.is_pad, index) == 0 { return }
+    let pad = SdlWindowCalls.make(w.sdl.open_pad, index)
+    if pad == 0 { return }
+    let instance = SdlWindowCalls.on(w.sdl.joystick_id, SdlWindowCalls.of(w.sdl.pad_joystick, pad))
+    if w.input.connect(instance) { w.pads.push((instance, pad)) } else { let _ = SdlWindowCalls.on(w.sdl.close_pad, pad) }
+}
+
+priv fn StreamWindow.close_pad(mut w: StreamWindow, instance: i32) needs { SdlWindowCalls } {
+    let left: Vec<(i32, u64)> = []
+    for (known, pad) in w.pads { if known == instance { let _ = SdlWindowCalls.on(w.sdl.close_pad, pad) } else { left.push((known, pad)) } }
+    w.pads = left
+}
+
+fn StreamWindow.pause_input(mut w: StreamWindow) needs { SdlWindowCalls } {
+    w.input.pause()
+    w.carry_out()
+}
+
+/// Controllers may have come and gone while the shell had them.
+fn StreamWindow.resume_input(mut w: StreamWindow) needs { WindowHost } {
+    w.input.resume(std.time.Instant { ns: std.sys.Clock.now() })
+    if !w.input.enabled { return }
+    for (instance, pad) in w.pads.clone() {
+        if SdlWindowCalls.on(w.sdl.pad_attached, pad) == 0 {
+            w.input.disconnect(instance)
+            w.close_pad(instance)
+        }
+    }
+    w.open_pads()
+}
+
+fn StreamWindow.release_input(mut w: StreamWindow) needs { SdlWindowCalls } {
+    w.input.release()
+    w.carry_out()
+}
+
+fn StreamWindow.toggle_pointer_lock(mut w: StreamWindow) needs { SdlWindowCalls } {
+    w.input.toggle_pointer_lock()
+    w.carry_out()
+}
+
+/// Passes on what the player did.
+fn StreamWindow.forward_input(mut w: StreamWindow, output: OutputBuffers) needs { WindowHost } {
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    for input in w.input.take(now) { output.captured_input.push(input, now) }
+}
+
+/// SDL's cursors for the server's predefined ones. An unknown one is the arrow.
+fn system_cursor_for(cursor_id: u8) -> i32 {
+    match cursor_id { 2 => 1, 3 => 2, 4 => 3, 5 => 4, 6 => 5, 7 => 6, 8 => 7, 9 => 8, 10 => 9, 12 => 11, _ => 0 }
+}
+
+/// Shows the cursor in the server's message and, when there was none before, puts it where the server has it.
+fn StreamWindow.apply_cursor(mut w: StreamWindow, message: [u8], stream: Extent) needs { WindowHost } {
+    if message.len() < 2 || message[0] > 1 { return }
+    let (message_type, cursor_id) = (message[0], message[1])
+    let was_visible = w.input.cursor == .Visible
+    let drawn = w.input.apply_cursor(message_type, cursor_id, w.settings.draws_cursor)
+    w.carry_out()
+    if !drawn { return }
+    let cursor = w.cursor_for(message_type, cursor_id, message)
+    if cursor != 0 { let _ = SdlWindowCalls.on(w.sdl.set_cursor, cursor) }
+    let _ = SdlWindowCalls.set(w.sdl.show_cursor, 1)
+    if was_visible { return }
+    if parse_cursor_position(message) is .Some((x, y)) {
+        let v = stream_viewport(stream, w.size())
+        let _ = SdlWindowCalls.place(w.sdl.warp, w.window, v.x + normalized_cursor_coordinate(x, v.width), v.y + normalized_cursor_coordinate(y, v.height))
+    }
+}
+
+/// The cursor drawn before under the same number stays when a new picture cannot be read.
+priv fn StreamWindow.cursor_for(mut w: StreamWindow, message_type: u8, cursor_id: u8, message: [u8]) -> u64 needs { WindowHost } {
+    let known: Option<u64> = .None
+    for at in 0..w.cursors.len() { if w.cursors[at].message_type == message_type && w.cursors[at].cursor_id == cursor_id { known = .Some(at) } }
+    let made: u64 = 0
+    if message_type == 1 {
+        match try w.sdl.custom_cursor(message) {
+            .Ok(cursor) => { made = cursor }
+            .Err(e) => protocol.log.log_async("WARN", "cursor", "custom cursor $cursor_id could not be decoded: ${e.message}")
+        }
+    } else if known.is_none() { made = SdlWindowCalls.make(w.sdl.system_cursor, system_cursor_for(cursor_id)) }
+    if known is .Some(at) {
+        if made == 0 { return w.cursors[at].cursor }
+        let old = w.cursors[at].cursor
+        w.cursors[at].cursor = made
+        // SDL shows the default cursor when the one in use goes away.
+        let _ = SdlWindowCalls.on(w.sdl.set_cursor, made)
+        let _ = SdlWindowCalls.on(w.sdl.free_cursor, old)
+        return made
+    }
+    if made == 0 { made = SdlWindowCalls.make(w.sdl.system_cursor, 0) }
+    if made != 0 { w.cursors.push(DrawnCursor { message_type, cursor_id, cursor: made }) }
+    made
+}
+
+const PIXEL_RGBA32: u32 = 0x1676_2004
+
+priv fn SdlVideo.custom_cursor(sdl: SdlVideo, message: [u8]) -> u64 needs { NativeLoader, SdlCalls, SdlWindowCalls } fails { MediaError } {
+    let picture = CustomCursor.parse(message)?.picture()?
+    let (width, height) = (picture.width.to_i32(), picture.height.to_i32())
+    let surface = SdlWindowCalls.surface(sdl.surface, picture.pixels, width, height, 32, width * 4, PIXEL_RGBA32)
+    if surface == 0 { fail MediaError { message: sdl.last_error() } }
+    // SDL copies the pixels into the cursor.
+    let cursor = SdlWindowCalls.color_cursor(sdl.color_cursor, surface, picture.hotspot_x, picture.hotspot_y)
+    let _ = SdlWindowCalls.on(sdl.free_surface, surface)
+    if cursor == 0 || picture.pixels.is_empty() { fail MediaError { message: sdl.last_error() } }
+    cursor
+}

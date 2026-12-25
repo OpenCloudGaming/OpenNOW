@@ -64,10 +64,12 @@ priv fn open_named(name: str) -> u64 needs { NativeLoader } fails { MediaError }
 /// The addresses of `names`, all or none.
 fn native_symbols(library: u64, names: [std.ffi.CStr]) -> Vec<u64> needs { NativeLoader } fails { MediaError } {
     let found: Vec<u64> = []
-    for name in names {
-        let address = if std.os.target() is .Windows { NativeLoader.proc_address(library, name) } else { NativeLoader.dlsym(library, name) }
-        if address == 0 { fail MediaError { message: "${name.to_str() ?? "a function"} is missing from the library" } }
-        found.push(address)
-    }
+    for name in names { found.push(native_symbol(library, name)?) }
     found
+}
+
+fn native_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { NativeLoader } fails { MediaError } {
+    let address = if std.os.target() is .Windows { NativeLoader.proc_address(library, name) } else { NativeLoader.dlsym(library, name) }
+    if address == 0 { fail MediaError { message: "${name.to_str() ?? "a function"} is missing from the library" } }
+    address
 }

@@ -3,6 +3,7 @@ Package {
     name: "platform"
     entry: "platform.parity.main"
     deps: [
+        Dep { name: "image", source: .Blood }
         Dep { name: "platform_linux", allow_ffi: true }
         Dep { name: "platform_macos", allow_ffi: true }
         Dep { name: "platform_windows", allow_ffi: true }
