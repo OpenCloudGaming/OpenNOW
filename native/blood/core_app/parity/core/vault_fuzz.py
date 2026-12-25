@@ -156,8 +156,32 @@ def comparable(step, answer, created):
     # With two damaged files, the message names whichever the file system lists first; Blood sorts them.
     if step["op"] == "remove_all" and answer.startswith("err ") and "; " not in answer.replace("recovered; secure", ""):
         return "err " + answer[answer.rindex(" [") :]
-    # Rust adds which byte is wrong.
+    return without_byte(answer)
+
+
+def without_byte(answer):
+    """Rust adds which byte is wrong."""
     return re.sub(r"(in)?(valid|complete) utf-8 (byte )?sequence (of \d bytes )?from index \d+", "the file is not UTF-8", answer)
+
+
+def unordered(files):
+    """Removing every account lists them in the order the file system gives, which Blood sorts."""
+    try:
+        found = json.loads(files["accounts.json"][1])
+        for name in ("suppressed", "legacyDiscarded"):
+            if name in found:
+                found[name] = sorted(found[name])
+    except (KeyError, TypeError, ValueError):
+        return files
+    return dict(files, **{"accounts.json": (files["accounts.json"][0], found)})
+
+
+def keyring_owner():
+    """The connection that serves the keyring, which changes when its daemon stops."""
+    if sys.platform != "linux":
+        return None
+    ask = ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/", "org.freedesktop.DBus.GetNameOwner", "string:org.freedesktop.secrets"]
+    return subprocess.run(ask, capture_output=True, text=True).stdout.split('"')[1:2]
 
 
 def stored(items, answers):
@@ -173,6 +197,7 @@ def item(op, service, user, **more):
 
 different = 0
 seen = {}
+owner = keyring_owner()
 for case in range(CASES):
     files, items = starting_files(), starting_items()
     store = rng.choice(["keyring", "encrypted", "local"])
@@ -200,7 +225,11 @@ for case in range(CASES):
         answers = [comparable(step, answer, created) for step, answer in zip(steps, answers)]
         kept = run(RUST, [item("get", SESSIONS, user) for user in USERS] + [item("get", KEYS, user) for user in USERS], environment)
         kept = kept[: len(USERS)] + [k if (KEYS, u) in items else str(len(k)) for k, u in zip(kept[len(USERS):], USERS)]
-        results.append((answers, after, kept, run(reader, reads, environment)))
+        if any(step["op"] == "remove_all" for step in steps):
+            after = unordered(after)
+        results.append((answers, after, kept, [without_byte(answer) for answer in run(reader, reads, environment)]))
+        if keyring_owner() != owner:
+            raise SystemExit(f"the keyring daemon stopped in case {case} while {os.path.basename(writer)} and then {os.path.basename(reader)} used it")
     for answer in results[0][0]:
         word = " ".join(answer.split()[:4]) if answer.startswith("err") else "ok"
         seen[word] = seen.get(word, 0) + 1
@@ -211,7 +240,11 @@ for case in range(CASES):
                 print(f"case {case} ({store}{', no store' if unavailable else ''}): {which} differs; steps {[(s['op'], s['user']) for s in steps]}")
                 for part, mine, theirs in zip(("answers", "files", "secrets", "read back"), result, results[0]):
                     if mine != theirs:
-                        print(f"  {part}:\n    {str(mine)[:1500]}\n    {str(theirs)[:1500]}")
+                        print(f"  {part}:")
+                        pairs = [(k, mine.get(k), theirs.get(k)) for k in sorted({*mine, *theirs})] if part == "files" else zip(range(len(theirs)), mine, theirs)
+                        for where, a, b in pairs:
+                            if a != b:
+                                print(f"    {where}:\n      {str(a)[:1500]}\n      {str(b)[:1500]}")
             break
 print(f"{CASES} cases, {different} different; Rust answers: {json.dumps(seen, ensure_ascii=False)}")
 sys.exit(different != 0)

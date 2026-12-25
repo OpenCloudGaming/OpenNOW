@@ -119,6 +119,7 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
     c.observe_reporting(request, result)
     let Request { core, id, method, output, .. } = move request
     defer Shared.release_with(move core) { move last => last.release() }
+    let cancelled = token.cancelled()
     let published = is_settings_method(method) && result.is_ok()
     if method == "session.create" {
         complete_session_create(id, token, move result, output, { session_id, accepted =>
@@ -127,8 +128,9 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
             c.diagnostics.record("session", "allocation-handoff", "accepted=$accepted cleanup=$code")
             cleanup
         })
-    } else if !token.cancelled() && !published {
-        output.publish(id, move result)
+    } else {
+        c.publish_update_state(method, result, output)
+        if !cancelled && !published { output.publish(id, move result) }
     }
     output.release()
 }

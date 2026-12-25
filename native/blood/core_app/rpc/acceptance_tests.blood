@@ -42,3 +42,14 @@ test "the acceptance platform rejects headless runs and accepts only the native 
     let expected = if std.os.windows() { "windows" } else if std.os.macos() { "cocoa" } else { "wayland" }
     assert acceptance_window_system(core_app.json.Object.new().with("windowSystem", core_app.json.string(" ${std.text.ascii_upper_str(expected)} ")).into_value())? == expected
 }
+
+test "release notes are announced only for an update on offer that was not seen" {
+    let notes = core_app.json.literal(r#"{"version":"1.2.0"}"#)
+    let offered = core_app.json.literal(r#"{"availableVersion":"1.2.0"}"#)
+    assert announces_release(notes, offered, "")
+    assert announces_release(notes, offered, "1.1.0")
+    assert !announces_release(notes, offered, "1.2.0")
+    assert !announces_release(notes, core_app.json.literal(r#"{"availableVersion":"1.3.0"}"#), "")
+    assert !announces_release(notes, core_app.json.literal(r#"{"availableVersion":null}"#), "")
+    assert !announces_release(core_app.json.literal(r#"{"version":null}"#), offered, "")
+}

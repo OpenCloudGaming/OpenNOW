@@ -63,10 +63,17 @@ priv fn is_session_transition(method: str) -> bool {
 
 pub fn Core.dispatch(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
     if !is_session_transition(request.method) && request.method != "updater.install" { return c.answer(request)? }
-    match move c.session_update_gate.try_with({ mut _held => try c.answer(request) }) {
+    match move c.session_update_gate.try_with({ mut _held => try c.answer_transition(request) }) {
         .Some(result) => match move result { .Ok(answer) => answer, .Err(e) => fail e }
         .None => fail refusal("session_update_busy", "A session transition or update preparation is in progress")
     }
+}
+
+priv fn Core.answer_transition(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    if is_session_transition(request.method) && c.updater.installation_pending() {
+        fail refusal("update_pending", "An update is waiting for OpenNOW to exit")
+    }
+    c.answer(request)?
 }
 
 priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
@@ -91,6 +98,7 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
     if method.starts_with("account.connections.") { return Answer.of(c.answer_connections(method, params)?) }
     if method.starts_with("catalog.") { return Answer.of(c.answer_catalog(method, params)?) }
     if method.starts_with("diagnostics.") { return c.answer_diagnostics(method, params)? }
+    if method.starts_with("updater.") { return c.answer_updater(request)? }
     match method {
         "network.regions.list" => Answer.of(c.gfn.regions(c.settings_now())?)
         "network.regions.ping" => Answer.of(core_app.network.ping_regions(params, c.settings_now()) catch {
@@ -105,12 +113,6 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
         "feedback.submit" => Answer.of(c.submit_feedback(params)?)
         "bug_report.submit" => Answer.of(c.submit_bug_report(params)?)
         "bug_report.incident" => Answer.of(c.report_shell_incident(request)?)
-        "updater.startup.ack" => {
-            let acknowledged = core_app.update_apply.acknowledge_startup_from_env(core_app.version.APPLICATION_VERSION) catch {
-                core_app.Failure { message } => fail refusal("update_startup_ack_failed", message)
-            }
-            Answer.of(core_app.json.Object.new().with("acknowledged", core_app.json.bool(acknowledged)).into_value())
-        }
         _ => fail unknown(method)
     }
 }
