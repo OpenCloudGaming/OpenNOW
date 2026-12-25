@@ -1,0 +1,110 @@
+namespace platform
+
+priv const NOW: std.time.Instant = std.time.Instant { ns: 5 }
+
+priv fn key(virtual_key: u16) -> CapturedInput { .Key { virtual_key, modifiers: 0, pressed: true } }
+
+priv fn t_at(x: u16) -> CapturedInput { .MouseAbsolute { x, y: 0, width: 10, height: 10 } }
+
+test "raw motion is kept and controls that do not fit are reported" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    for _ in 0..3 { queue.push(.MouseMove { delta_x: 1, delta_y: -1 }, NOW) }
+    for _ in 0..3 { assert queue.take() == .Some(.MouseMove { delta_x: 1, delta_y: -1 }) }
+    for virtual_key in 0..=CAPTURED_INPUT_CAPACITY { queue.push(key(virtual_key.to_u16()), NOW) }
+    assert queue.take_overflowed()
+    assert !queue.take_overflowed()
+    assert queue.take() == .Some(key(0))
+}
+
+test "a full queue gives up its oldest mouse move and keeps the order" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    queue.push(key(1), NOW)
+    queue.push(.MouseMove { delta_x: 1, delta_y: 0 }, NOW)
+    queue.push(.MouseMove { delta_x: 2, delta_y: 0 }, NOW)
+    for virtual_key in 3..CAPTURED_INPUT_CAPACITY { queue.push(key(virtual_key.to_u16()), NOW) }
+    queue.push(key(999), NOW)
+    assert !queue.take_overflowed()
+    assert queue.take() == .Some(key(1))
+    assert queue.take() == .Some(.MouseMove { delta_x: 2, delta_y: 0 })
+    for virtual_key in 3..CAPTURED_INPUT_CAPACITY { assert queue.take() == .Some(key(virtual_key.to_u16())) }
+    assert queue.take() == .Some(key(999))
+    assert queue.take() == .None
+}
+
+test "only the newest of two absolute positions in a row is sent" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    for x in [1u16, 2, 3] { queue.push(t_at(x), NOW) }
+    queue.push(key(7), NOW)
+    queue.push(t_at(4), NOW)
+    assert queue.take_sample() == .Some(CapturedInputSample { input: t_at(3), captured_at: NOW })
+    assert queue.take() == .Some(key(7))
+    assert queue.take() == .Some(t_at(4))
+}
+
+test "an old session cannot cancel or allow the new session's paste" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    assert (try queue.submit_text("early", NOW)) == .Err(.Unavailable)
+    queue.set_text_ready(1, true)
+    assert (try queue.submit_text("old", NOW)).is_ok()
+    let old = queue.take_text(t_paste(queue)) ?? return
+    queue.set_text_ready(2, false)
+    assert old.is_cancelled()
+    old.release()
+    queue.set_text_ready(1, true)
+    assert (try queue.submit_text("new", NOW)) == .Err(.Unavailable)
+    queue.set_text_ready(2, true)
+    assert (try queue.submit_text("new", NOW)).is_ok()
+    assert (try queue.submit_text("again", NOW)) == .Err(.Busy)
+    queue.set_text_ready(1, false)
+    let new = queue.take_text(t_paste(queue)) ?? return
+    assert !new.is_cancelled()
+    assert new.with_text { text => text == "new" }
+    new.release()
+}
+
+test "a paste cancelled after its event was taken gives no text" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    queue.set_text_ready(1, true)
+    assert (try queue.submit_text("first", NOW)).is_ok()
+    let paste = t_paste(queue)
+    queue.discard_text()
+    assert (try queue.submit_text("second", NOW)).is_ok()
+    match move queue.take_text(paste) {
+        .Some(text) => {
+            text.release()
+            assert false
+        }
+        .None => ()
+    }
+    queue.discard_text()
+    assert queue.take() == .None
+}
+
+fn t_paste(queue: CapturedInputQueue) -> u64 {
+    let input = queue.take()
+    assert input is .Some(.Text { .. })
+    if input is .Some(taken) { if taken is .Text { paste } { return paste } }
+    0
+}
+
+test "releasing a controller replaces what it had queued, even in a full queue" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    let held: CapturedInput = .Gamepad {
+        controller_id: 1, bitmap: 3, buttons: 9, left_trigger: 1, right_trigger: 0, left_stick_x: 5, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0
+    }
+    queue.push(held, NOW)
+    for virtual_key in 1..CAPTURED_INPUT_CAPACITY { queue.push(key(virtual_key.to_u16()), NOW) }
+    queue.release_gamepad(0, 3, NOW)
+    queue.release_gamepad(1, 3, NOW)
+    assert !queue.take_overflowed()
+    for virtual_key in 1..CAPTURED_INPUT_CAPACITY { assert queue.take() == .Some(key(virtual_key.to_u16())) }
+    assert queue.take() == .Some(CapturedInput.neutral(0, 3))
+    assert queue.take() == .Some(CapturedInput.neutral(1, 3))
+    assert queue.take() == .None
+}
