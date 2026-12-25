@@ -37,13 +37,15 @@ Startup also defaults `QT_DISABLE_AUDIO_PREPARE` to `1`, preserving explicit ove
 first `SoundEffect` otherwise makes Qt keep a silent stream open at the smallest audio period
 the device offers, and Windows holds the processor at boost speed until the application exits.
 
-During a stream, fixed-refresh presentation requests a maximum queue latency of one
-through the Qt swapchain's waitable interface. Cloud G-Sync can select tearing-enabled,
-arrival-driven presentation only when the core-resolved feature is enabled, the window
-is active, exposed and fullscreen, and the matching NVIDIA output reports VRR capability
-and a driver request or enabled state. The nonwaitable path limits the DXGI device queue
-to one. Focus loss, windowed mode and unsupported output retain VSync; stream stop restores
-the original swap flags and latency settings. Eligibility is not proof of VRR scanout.
+During a stream, an active, exposed, fullscreen window on an adapter that supports tearing
+shows each frame when it arrives, without VSync, as the official Windows app does. Waiting for
+the refresh held every frame back by up to one refresh. This can show a tear line. Windowed mode,
+focus loss and unsupported output retain VSync and request a maximum queue latency of one
+through the Qt swapchain's waitable interface. The nonwaitable path limits the DXGI device
+queue to one. Stream stop restores the original swap flags and latency settings. Cloud G-Sync
+selects the same arrival-driven presentation; its eligibility additionally requires the
+core-resolved feature and a matching NVIDIA output that reports VRR capability and a driver
+request or enabled state. Eligibility is not proof of VRR scanout.
 This does not implement NVIDIA's separate hardware-timed composition presenter or a
 local Reflex Sleep/marker loop. Other platforms retain their existing presentation policy.
 

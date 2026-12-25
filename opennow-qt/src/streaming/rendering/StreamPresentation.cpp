@@ -49,6 +49,7 @@ struct StreamPresentation::State
     bool deviceLimitOwned = false;
     UINT previousDeviceLimit = 0;
     bool tearingSupported = false;
+    bool nvidiaAdapter = false;
     bool vrrPossible = false;
     bool vrrRequested = false;
     std::optional<unsigned> reportedEligibility;
@@ -155,6 +156,7 @@ struct StreamPresentation::State
         device = std::move(next);
         latencyFailureReported = false;
         tearingSupported = false;
+        nvidiaAdapter = false;
         vrrPossible = false;
         vrrRequested = false;
         if (device) {
@@ -162,8 +164,9 @@ struct StreamPresentation::State
             ComPtr<IDXGIFactory5> factory;
             DXGI_ADAPTER_DESC desc{};
             BOOL tearing = FALSE;
-            if (SUCCEEDED(device->GetAdapter(&adapter))
-                    && SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10de
+            if (SUCCEEDED(device->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)))
+                nvidiaAdapter = desc.VendorId == 0x10de;
+            if (adapter
                     && SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))
                     && SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
                         &tearing, sizeof(tearing))))
@@ -176,7 +179,7 @@ struct StreamPresentation::State
     {
         vrrPossible = false;
         vrrRequested = false;
-        if (!tearingSupported || !native->swapChain || !loadNvapi()) return;
+        if (!nvidiaAdapter || !tearingSupported || !native->swapChain || !loadNvapi()) return;
         ComPtr<IDXGIOutput> output;
         DXGI_OUTPUT_DESC desc{};
         if (FAILED(native->swapChain->GetContainingOutput(&output))
@@ -347,10 +350,10 @@ void StreamPresentation::updateOutput()
         d->reportedEligibility.reset();
     }
     bool noVsync = streamPresentationNoVsync(mode, d->baselineNoVsync);
-    if (mode == StreamPresentationMode::Vrr && !d->limitDevice()) {
+    if (noVsync && streaming && !d->limitDevice()) {
         d->vrrFailed = true;
         noVsync = false;
-        qWarning("Cloud G-Sync requires a bounded DXGI device queue; retaining VSync.");
+        qWarning("Tearing presentation requires a bounded DXGI device queue; retaining VSync.");
     }
     if (!d->recreationFailed && sc->flags().testFlag(QRhiSwapChain::NoVSync) != noVsync) {
         d->restoreSwapChainLimit(native);
@@ -371,7 +374,9 @@ void StreamPresentation::updateOutput()
         } else {
             d->flagsOwned = mode != StreamPresentationMode::Baseline;
             qInfo("Stream presentation: %s, hardware timed pacing=unavailable.",
-                noVsync ? "VSync off with tearing; VRR scanout unverified" : "VSync on");
+                !noVsync ? "VSync on"
+                    : mode == StreamPresentationMode::Vrr ? "VSync off with tearing; VRR scanout unverified"
+                    : "VSync off with tearing");
         }
         if (!result.created) {
             QMetaObject::invokeMethod(d->window, &QQuickWindow::update, Qt::QueuedConnection);

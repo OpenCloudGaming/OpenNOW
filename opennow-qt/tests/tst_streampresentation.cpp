@@ -12,16 +12,17 @@ private slots:
     {
         const StreamPresentationInputs ready{true, true, true, true, true, true, true, true};
         QCOMPARE(streamPresentationMode(ready), StreamPresentationMode::Vrr);
-        bool StreamPresentationInputs::*conditions[] = {
-            &StreamPresentationInputs::cloudGsync, &StreamPresentationInputs::active,
-            &StreamPresentationInputs::exposed, &StreamPresentationInputs::fullscreen,
-            &StreamPresentationInputs::tearingSupported, &StreamPresentationInputs::vrrPossible,
-            &StreamPresentationInputs::vrrRequested};
-        for (auto condition : conditions) {
+        const auto modeWithout = [&](bool StreamPresentationInputs::*condition) {
             auto input = ready;
             input.*condition = false;
-            QCOMPARE(streamPresentationMode(input), StreamPresentationMode::FixedRefresh);
-        }
+            return streamPresentationMode(input);
+        };
+        for (auto condition : {&StreamPresentationInputs::active, &StreamPresentationInputs::exposed,
+                 &StreamPresentationInputs::fullscreen, &StreamPresentationInputs::tearingSupported})
+            QCOMPARE(modeWithout(condition), StreamPresentationMode::FixedRefresh);
+        for (auto condition : {&StreamPresentationInputs::cloudGsync,
+                 &StreamPresentationInputs::vrrPossible, &StreamPresentationInputs::vrrRequested})
+            QCOMPARE(modeWithout(condition), StreamPresentationMode::Immediate);
         auto stopped = ready;
         stopped.streaming = false;
         QCOMPARE(streamPresentationMode(stopped), StreamPresentationMode::Baseline);
@@ -39,7 +40,7 @@ private slots:
         QCOMPARE(streamPresentationMode(input), StreamPresentationMode::Baseline);
         input.streaming = true;
         input.cloudGsync = false;
-        QCOMPARE(streamPresentationMode(input), StreamPresentationMode::FixedRefresh);
+        QCOMPARE(streamPresentationMode(input), StreamPresentationMode::Immediate);
     }
 
     void restoresOriginalNoVsyncPreference()
@@ -47,6 +48,7 @@ private slots:
         for (bool original : {false, true}) {
             QCOMPARE(streamPresentationNoVsync(StreamPresentationMode::Baseline, original), original);
             QVERIFY(!streamPresentationNoVsync(StreamPresentationMode::FixedRefresh, original));
+            QVERIFY(streamPresentationNoVsync(StreamPresentationMode::Immediate, original));
             QVERIFY(streamPresentationNoVsync(StreamPresentationMode::Vrr, original));
             QCOMPARE(streamPresentationNoVsync(StreamPresentationMode::Baseline, original), original);
         }
