@@ -1,0 +1,167 @@
+namespace platform_linux
+
+/// A capture format as the driver would write it, read back.
+priv fn negotiated(multiplanar: bool, size: (u32, u32), colorspace: u32, encoding: u32, quantization: u32) -> V4l2Format needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = s.reserve(v4l2.FORMAT_BYTES)
+    sys.store_u32(address, v4l2.Queues.new(multiplanar).capture)
+    let pixel = address + v4l2.FORMAT_PIXEL
+    if multiplanar {
+        v4l2.PixFormatMplane {
+            width: size.0, height: size.1, pixelformat: V4L2_NV12M, num_planes: 2, colorspace
+            ycbcr_enc: encoding.to_u8(), quantization: quantization.to_u8()
+        }.store(pixel)
+    } else {
+        v4l2.PixFormat { width: size.0, height: size.1, pixelformat: V4L2_NV12, colorspace, ycbcr_enc: encoding, quantization }.store(pixel)
+    }
+    V4l2Format.read(address)?
+}
+
+test "v4l2 capture colorimetry honors explicit encoding and kernel defaults" {
+    provide { std.Unsafe } { provide { Host } {
+        let explicit: Vec<(u32, u32, u32, ColorMatrix, ColorRange)> = [
+            (3, 1, 0, .Bt601, .Limited), (1, 2, 0, .Bt709, .Limited), (3, 6, 1, .Bt2020, .Full), (7, 0, 0, .Bt601, .Full),
+            (7, 0, 2, .Bt601, .Limited), (7, 2, 1, .Bt709, .Full), (3, 5, 0, .Bt601, .Limited),
+        ]
+        for multiplanar in [false, true] {
+            for case in explicit {
+                let found = negotiated(multiplanar, (1920, 1080), case.0, case.1, case.2)?
+                assert found.color_matrix == .Some(case.3) && found.color_range == .Some(case.4)
+            }
+            for colorspace in 0u32..=12 {
+                let outcome = try negotiated(multiplanar, (1920, 1080), colorspace, 0, 0)
+                if colorspace == 2 {
+                    assert outcome is .Err(_)
+                    continue
+                }
+                let matrix: Option<ColorMatrix> = match colorspace { 0 => .None, 3 | 12 => .Some(.Bt709), 10 => .Some(.Bt2020), _ => .Some(.Bt601) }
+                let range: Option<ColorRange> = match colorspace { 0 => .None, 7 => .Some(.Full), _ => .Some(.Limited) }
+                let found = outcome?
+                assert found.color_matrix == matrix && found.color_range == range
+            }
+        }
+    } }
+}
+
+test "v4l2 capture colorimetry rejects unrepresentable explicit values" {
+    provide { std.Unsafe } { provide { Host } {
+        for multiplanar in [false, true] {
+            for colorspace in [0u32, 3, 7] {
+                for encoding in [3u32, 4, 7, 8, 255] {
+                    let outcome = try negotiated(multiplanar, (1920, 1080), colorspace, encoding, 0)
+                    assert outcome is .Err(e) && e.message() == "invalid media format: unsupported V4L2 YCbCr encoding $encoding"
+                }
+                let outcome = try negotiated(multiplanar, (1920, 1080), colorspace, 0, 255)
+                assert outcome is .Err(e) && e.message() == "invalid media format: unsupported V4L2 quantization 255"
+            }
+        }
+    } }
+}
+
+/// Negotiates colors on a decoder of `stream` and returns its format and the change it announces.
+priv fn renegotiate(mut decoder: V4l2Decoder, multiplanar: bool, size: (u32, u32), color: (u32, u32, u32)) -> Option<StreamFormat> needs { Host } fails { Error } {
+    decoder.apply_negotiated_format(negotiated(multiplanar, size, color.0, color.1, color.2)?)?
+    decoder.take_format_change()
+}
+
+priv fn changed(from: StreamFormat, to: StreamFormat) -> Option<StreamFormat> { if from == to { .None } else { .Some(to) } }
+
+test "v4l2 an unspecified capture colorspace uses the stream default at every resolution" {
+    provide { std.Unsafe } { provide { Host } {
+        for multiplanar in [false, true] {
+            for size in [(1920u32, 1080u32), (960, 540), (640, 480), (3840, 2160)] {
+                for color_matrix in [ColorMatrix.Bt709, ColorMatrix.Bt601, ColorMatrix.Bt2020] {
+                    for color_range in [ColorRange.Limited, ColorRange.Full] {
+                        let stream = StreamFormat { color_matrix, color_range, ..v4l2_stream(size.0, size.1)? }
+                        let decoder = idle_decoder("/dev/null", stream)
+                        defer decoder.release()
+                        assert renegotiate(mut decoder, multiplanar, size, (v4l2.V4L2_COLORSPACE_DEFAULT, 0, 0))? is .None
+                        assert decoder.format == stream
+                        let expected = StreamFormat { color_matrix: .Bt601, color_range: .Limited, ..stream }
+                        let found = renegotiate(mut decoder, multiplanar, size, (v4l2.V4L2_COLORSPACE_SMPTE170M, 0, 0))?
+                        assert found == changed(stream, expected)
+                        assert decoder.format == expected
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "v4l2 capture color overrides restore stream defaults on reconfigure" {
+    provide { std.Unsafe } { provide { Host } {
+        for multiplanar in [false, true] {
+            for size in [(640u32, 480u32), (1920, 1080), (3840, 2160)] {
+                for matrix in [ColorMatrix.Bt601, ColorMatrix.Bt709, ColorMatrix.Bt2020] {
+                    for range in [ColorRange.Full, ColorRange.Limited] {
+                        let stream = StreamFormat { color_matrix: matrix, color_range: range, ..v4l2_stream(1280, 720)? }
+                        let overrides: Vec<((u32, u32, u32), ColorMatrix, ColorRange)> = [
+                            ((0, 1, 1), .Bt601, .Full), ((0, 2, 2), .Bt709, .Limited), ((0, 6, 0), .Bt2020, range),
+                            ((0, 5, 0), .Bt601, range), ((0, 0, 1), matrix, .Full), ((0, 0, 2), matrix, .Limited),
+                            ((1, 0, 0), .Bt601, .Limited), ((3, 0, 0), .Bt709, .Limited), ((12, 0, 0), .Bt709, .Limited),
+                            ((10, 0, 0), .Bt2020, .Limited), ((7, 0, 0), .Bt601, .Full), ((7, 2, 2), .Bt709, .Limited),
+                        ]
+                        for case in overrides {
+                            let decoder = idle_decoder("/dev/null", stream)
+                            defer decoder.release()
+                            let restored = StreamFormat { width: size.0, height: size.1, ..stream }
+                            let expected = StreamFormat { color_matrix: case.1, color_range: case.2, ..restored }
+                            assert renegotiate(mut decoder, multiplanar, size, case.0)? == .Some(expected)
+                            assert renegotiate(mut decoder, multiplanar, size, (0, 0, 0))? == changed(expected, restored)
+                            assert decoder.format == restored
+                            assert renegotiate(mut decoder, multiplanar, size, (0, 0, 0))? is .None
+                            assert decoder.format == restored
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "v4l2 refuses sizes and formats it cannot show" {
+    provide { std.Unsafe } { provide { Host } {
+        let decoder = idle_decoder("/dev/null", v4l2_stream(1920, 1080)?)
+        defer decoder.release()
+        let size = "invalid media format: V4L2 returned invalid coded or visible dimensions"
+        for wrong in [(0u32, 1080u32), (1920, 0), (16_386, 1080), (1920, 16_386)] {
+            assert (try renegotiate(mut decoder, false, wrong, (0, 0, 0))) is .Err(e) && e.message() == size
+        }
+        let good = negotiated(false, (1920, 1080), 0, 0, 0)?
+        let shifted = V4l2Format { visible_left: 2, ..good.clone() }
+        assert (try decoder.apply_negotiated_format(shifted)) is .Err(e) && e.message() == size
+        let other = V4l2Format { fourcc: v4l2.fourcc(b"P010"), ..good }
+        assert (try decoder.apply_negotiated_format(other)) is .Err(e) && e.message() == "invalid media format: V4L2 selected unsupported capture format P010"
+    } }
+}
+
+/// `copy_rows` over `source`.
+priv fn copied(source: Vec<u8>, offset: u64, stride: u64, row_bytes: u64, rows: u64) -> Vec<u8> needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = s.reserve(source.len())
+    let _ = sys.C.copy_in(address, source, source.len())
+    let FramePlane { data, .. } = V4l2Region { address, length: source.len() }.copy_rows(offset, stride, row_bytes, rows)?
+    data
+}
+
+test "v4l2 copies visible rows without coded padding and never past the payload" {
+    provide { std.Unsafe } { provide { Host } {
+        assert copied([1, 2, 3, 4, 90, 90, 5, 6, 7, 8, 90, 90], 0, 6, 4, 2)? == [1u8, 2, 3, 4, 5, 6, 7, 8]
+        assert copied([90, 1, 2, 90, 90, 3, 4, 90], 1, 4, 2, 2)? == [1u8, 2, 3, 4]
+        assert copied([1, 2, 3, 4], 0, 2, 2, 2)? == [1u8, 2, 3, 4]
+        let short = try copied(Vec.filled<u8>(7, 0), 0, 4, 4, 2)
+        assert short is .Err(e) && e.message() == "invalid media format: capture plane has 7 bytes but geometry requires 8"
+        let narrow = try copied(Vec.filled<u8>(8, 0), 0, 3, 4, 2)
+        assert narrow is .Err(e) && e.message() == "invalid media format: capture plane stride is smaller than the visible row"
+        let huge = try copied(Vec.filled<u8>(8, 0), 0, std.u64.MAX, 4, 3)
+        assert huge is .Err(e) && e.message() == "invalid media format: capture plane size overflow"
+    } }
+}
+
+test "v4l2 four character codes have the kernel's values" {
+    assert V4L2_H264 == v4l2.fourcc(b"H264") && V4L2_NV12 == v4l2.fourcc(b"NV12") && V4L2_NV12M == v4l2.fourcc(b"NM12")
+    assert V4L2_YUV420 == v4l2.fourcc(b"YU12") && V4L2_YUV420M == v4l2.fourcc(b"YM12")
+    assert v4l2.fourcc_name(V4L2_H264) == "H264"
+}

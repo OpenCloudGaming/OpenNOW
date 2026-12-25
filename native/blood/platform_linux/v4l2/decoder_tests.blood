@@ -1,0 +1,426 @@
+namespace platform_linux
+
+priv fn v4l2_stream(width: u32, height: u32) -> StreamFormat fails { Error } { StreamFormat.h264_default(width, height)? }
+
+/// Checks that the decoders a fake served left nothing behind.
+priv fn retire_fake(move state: Shared<Mutex<FakeV4l2State>>) needs { Host, std.r#test.Asserts } {
+    assert fake_is_clean(state)
+    state.release_mutex()
+}
+
+/// Whether every row of `plane` is `expected`, with no padding between them.
+priv fn shade_rows(plane: FramePlane, expected: Vec<u8>) -> bool {
+    if plane.stride != expected.len() || plane.data.len() != plane.stride * plane.rows { return false }
+    for y in 0..plane.rows {
+        if !plane.data.view_of()[y * plane.stride..(y + 1) * plane.stride].eq(expected) { return false }
+    }
+    true
+}
+
+/// Whether the picture shows `shade` everywhere the fake painted it, and nothing of the padding.
+priv fn shows(frame: DecodedVideoFrame, shade: u8) -> bool {
+    let width = frame.format.width.to_u64()
+    if !shade_rows(frame.planes[0], Vec.filled<u8>(width, shade)) { return false }
+    if frame.format.pixel_format == .Nv12 {
+        let pair: Vec<u8> = []
+        for _ in 0..width / 2 { pair.push_bytes([shade + 1, shade + 2]) }
+        return frame.planes.len() == 2 && shade_rows(frame.planes[1], pair)
+    }
+    frame.planes.len() == 3 && shade_rows(frame.planes[1], Vec.filled<u8>(width / 2, shade + 1))
+        && shade_rows(frame.planes[2], Vec.filled<u8>(width / 2, shade + 2))
+}
+
+/// Decodes `units` in order, drains, and returns each picture's timestamp and size as text.
+priv fn play(mut decoder: V4l2Decoder, units: Vec<FakeUnit>, shades: Vec<u8>) -> Vec<str> needs { Host, std.r#test.Asserts } fails { Error } {
+    let pictures = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move pictures)
+    for i in 0..units.len() {
+        let frames = decoder.decode(units[i].encode(i * 1_500_000 + 1)?)?
+        frames.drain_with { move frame => pictures.push_linear(move frame) }
+    }
+    let rest = decoder.flush()?
+    rest.drain_with { move frame => pictures.push_linear(move frame) }
+    let found: Vec<str> = []
+    for i in 0..pictures.len_linear() {
+        let frame = pictures.view_linear()[i]
+        if i < shades.len() { assert shows(frame, shades[i]) }
+        found.push("${frame.timestamp_us} ${frame.format.width}x${frame.format.height}")
+    }
+    release_frames(move pictures)
+    found
+}
+
+test "v4l2 decodes every buffer layout and crops the padding" {
+    provide { std.Unsafe } { provide { Host } {
+        let layouts = [(true, V4L2_NV12), (true, V4L2_NV12M), (true, V4L2_YUV420), (true, V4L2_YUV420M), (false, V4L2_NV12), (false, V4L2_YUV420)]
+        for layout in layouts {
+            for crop in [0u32, 8] {
+                let state = Shared.new_mutex(FakeV4l2State { multiplanar: layout.0, capture_fourcc: layout.1, crop })
+                defer retire_fake(move state)
+                provide { FakeV4l2(state) } {
+                    let decoder = V4l2Decoder.open(v4l2_stream(320, 180)?, .None)?
+                    defer decoder.release()
+                    let units: Vec<FakeUnit> = [.Key { width: 64, height: 48, shade: 10 }, .Picture { shade: 20 }, .Picture { shade: 30 }]
+                    assert play(mut decoder, units, [10, 20, 30])? == ["1 64x48", "1500001 64x48", "3000001 64x48"]
+                    let changed = decoder.take_format_change()
+                    let expected = if layout.1 is V4L2_NV12 | V4L2_NV12M { PixelFormat.Nv12 } else { PixelFormat.I420 }
+                    assert changed is .Some(format) && format.width == 64 && format.pixel_format == expected
+                    assert decoder.take_format_change() is .None
+                    assert frame_timestamps(decoder.poll()?) == []
+                }
+            }
+        }
+    } }
+}
+
+test "v4l2 stops both queues and frees their buffers before it closes the node" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State {})
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+            let shown = play_failure(mut decoder, [.Key { width: 64, height: 48, shade: 1 }])
+            decoder.release()
+            assert shown == "played 1"
+        }
+        assert state.with_mutex { mut s => s.stops == 2 && !s.closed_with_buffers }
+    } }
+}
+
+test "v4l2 follows a resolution change with and without a last buffer" {
+    provide { std.Unsafe } { provide { Host } {
+        for without_last_buffer in [false, true] {
+            let state = Shared.new_mutex(FakeV4l2State { without_last_buffer })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .Some("/dev/video7"))?
+                defer decoder.release()
+                let units: Vec<FakeUnit> = [
+                    .Key { width: 64, height: 48, shade: 1 }, .Picture { shade: 2 },
+                    .Key { width: 128, height: 96, shade: 3 }, .Picture { shade: 4 },
+                    .Key { width: 32, height: 16, shade: 5 },
+                ]
+                let expected = ["1 64x48", "1500001 64x48", "3000001 128x96", "4500001 128x96", "6000001 32x16"]
+                assert play(mut decoder, units, [1, 2, 3, 4, 5])? == expected
+                assert decoder.format.width == 32 && decoder.format.height == 16
+            }
+        }
+    } }
+}
+
+test "v4l2 decodes more units than there are buffers" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State {})
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+            defer decoder.release()
+            let units: Vec<FakeUnit> = [.Key { width: 64, height: 48, shade: 0 }]
+            let shades: Vec<u8> = [0]
+            for i in 1u64..40 {
+                units.push(.Picture { shade: i.to_u8() })
+                shades.push(i.to_u8())
+            }
+            let shown = play(mut decoder, units, shades)?
+            assert shown.len() == 40 && shown[39] == "58500001 64x48"
+        }
+    } }
+}
+
+/// What decoding `units` says, in the words of its failure.
+priv fn play_failure(mut decoder: V4l2Decoder, units: Vec<FakeUnit>) -> str needs { Host, std.r#test.Asserts } {
+    match try play(mut decoder, units, []) { .Ok(shown) => "played ${shown.len()}", .Err(e) => e.message() }
+}
+
+test "v4l2 corrupt buffers ask for a new reference and leave the decoder usable" {
+    provide { std.Unsafe } { provide { Host } {
+        for case in [(FakeUnit.CorruptPicture, "capture"), (FakeUnit.CorruptInput, "output")] {
+            let state = Shared.new_mutex(FakeV4l2State {})
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+                defer decoder.release()
+                let failure = play_failure(mut decoder, [.Key { width: 64, height: 48, shade: 1 }, case.0])
+                assert failure.starts_with("V4l2 decoder reference was lost: driver reported corrupt ${case.1} buffer ")
+                assert failure.ends_with(" at timestamp 1500001us; decoder reference recovery is required")
+                assert play(mut decoder, [.Key { width: 64, height: 48, shade: 7 }], [7])? == ["1 64x48"]
+            }
+        }
+    } }
+}
+
+test "v4l2 gives up on a stalled driver in time" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State { stalled: true })
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+            defer decoder.release()
+            let key: FakeUnit = .Key { width: 64, height: 48, shade: 1 }
+            for i in 0u64..6 { release_frames(decoder.decode(key.encode(i)?)?) }
+            let start = std.sys.Clock.now()
+            assert play_failure(mut decoder, [key]) == "V4l2 operation failed: decoder did not return an output buffer within 100ms"
+            assert std.sys.Clock.now() - start < 200_000_000
+            let again = std.sys.Clock.now()
+            assert play_failure(mut decoder, []) == "V4l2 operation failed: decoder drain did not complete within 250ms"
+            assert std.sys.Clock.now() - again < 400_000_000
+        }
+    } }
+}
+
+/// The failure to open a decoder, as text.
+priv fn v4l2_open_failure(format: StreamFormat, move path: Option<str>) -> str needs { Host } {
+    match move try V4l2Decoder.open(format, path) {
+        .Ok(decoder) => { decoder.release(); "opened" },
+        .Err(e) => e.message(),
+    }
+}
+
+test "v4l2 releases everything when any call fails while it opens" {
+    provide { std.Unsafe } { provide { Host } {
+        let cases: Vec<(u64, u64, i32, str)> = [
+            (v4l2.VIDIOC_SUBSCRIBE_EVENT, 0, 25, "V4l2 I/O failed: Inappropriate ioctl for device (os error 25)"),
+            (v4l2.VIDIOC_S_FMT, 1, 16, "V4l2 I/O failed: Device or resource busy (os error 16)"),
+            (v4l2.VIDIOC_REQBUFS, 0, 12, "V4l2 I/O failed: Cannot allocate memory (os error 12)"),
+            (v4l2.VIDIOC_QUERYBUF, 3, 5, "V4l2 device was lost: Input/output error (os error 5)"),
+            (v4l2.VIDIOC_STREAMON, 0, 19, "V4l2 device was lost: No such device (os error 19)"),
+        ]
+        for case in cases {
+            let state = Shared.new_mutex(FakeV4l2State { fail_request: case.0, fail_after: case.1, fail_code: case.2 })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                assert v4l2_open_failure(v4l2_stream(64, 48)?, .None) == case.3
+            }
+        }
+        for limit in 0u64..6 {
+            let state = Shared.new_mutex(FakeV4l2State { map_limit: limit })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                assert v4l2_open_failure(v4l2_stream(64, 48)?, .None) == "V4l2 I/O failed: Cannot allocate memory (os error 12)"
+            }
+        }
+        let state = Shared.new_mutex(FakeV4l2State { granted: 1 })
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            assert v4l2_open_failure(v4l2_stream(64, 48)?, .None) == "V4l2 operation failed: driver allocated only 1 MMAP buffers"
+        }
+    } }
+}
+
+test "v4l2 releases everything when any call fails while it decodes" {
+    provide { std.Unsafe } { provide { Host } {
+        let requests = [
+            v4l2.VIDIOC_S_FMT, v4l2.VIDIOC_G_FMT, v4l2.VIDIOC_REQBUFS, v4l2.VIDIOC_QUERYBUF, v4l2.VIDIOC_QBUF,
+            v4l2.VIDIOC_DQBUF, v4l2.VIDIOC_STREAMON, v4l2.VIDIOC_STREAMOFF, v4l2.VIDIOC_DQEVENT, v4l2.VIDIOC_DECODER_CMD,
+        ]
+        for request in requests {
+            let reached: u64 = 0
+            for fail_after in 0u64..24 {
+                let state = Shared.new_mutex(FakeV4l2State { fail_request: request, fail_code: 5, fail_after, capture_fourcc: V4L2_NV12M })
+                defer retire_fake(move state)
+                provide { FakeV4l2(state) } {
+                    let opened = try V4l2Decoder.open(v4l2_stream(64, 48)?, .None)
+                    if move opened is .Ok(decoder) {
+                        let units: Vec<FakeUnit> = [.Key { width: 64, height: 48, shade: 1 }, .Key { width: 32, height: 16, shade: 2 }]
+                        let outcome = play_failure(mut decoder, units)
+                        assert outcome == "played 2" || outcome == "V4l2 device was lost: Input/output error (os error 5)"
+                        decoder.release()
+                    }
+                }
+                reached += 1
+            }
+            assert reached == 24
+        }
+        for limit in 6u64..30 {
+            let state = Shared.new_mutex(FakeV4l2State { map_limit: limit, capture_fourcc: V4L2_NV12M })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+                defer decoder.release()
+                let outcome = play_failure(mut decoder, [.Key { width: 64, height: 48, shade: 1 }])
+                assert outcome == if limit < 22 { "V4l2 I/O failed: Cannot allocate memory (os error 12)" } else { "played 1" }
+            }
+        }
+    } }
+}
+
+test "v4l2 finds only streaming memory to memory h264 decoders" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State {})
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let devices = probe_v4l2_devices()
+            assert devices.len() == 1
+            assert devices[0].description() == "/dev/video7 (fake, Fake H264, NV12)"
+            assert v4l2_open_failure(v4l2_stream(64, 48)?, .Some("/dev/video6")) == "V4l2 is unavailable: /dev/video6 is not a usable stateful H.264 decoder"
+            let high = StreamFormat { pixel_format: .P010, ..v4l2_stream(64, 48)? }
+            assert v4l2_open_failure(high, .None) == "V4l2 is unavailable: V4L2 decoder supports only SDR NV12"
+        }
+        let unusable = [
+            FakeV4l2State { capabilities: .Some(v4l2.V4L2_CAP_VIDEO_M2M_MPLANE) },
+            FakeV4l2State { capabilities: .Some(v4l2.V4L2_CAP_STREAMING) },
+            FakeV4l2State { capture_fourcc: v4l2.fourcc(b"P010") },
+            FakeV4l2State { fail_request: v4l2.VIDIOC_QUERYCAP, fail_code: 25 },
+            FakeV4l2State { fail_request: v4l2.VIDIOC_ENUM_FMT, fail_code: 25 },
+            FakeV4l2State { fail_request: v4l2.VIDIOC_S_FMT, fail_code: 16 },
+            FakeV4l2State { path: "/dev/video64" },
+        ]
+        for script in move unusable {
+            let state = Shared.new_mutex(move script)
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                assert v4l2_open_failure(v4l2_stream(64, 48)?, .None) == "V4l2 is unavailable: no /dev/video* node advertises stateful H.264 M2M decode with NV12/I420 output"
+            }
+        }
+    } }
+}
+
+test "v4l2 refuses an access unit larger than its buffer" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State {})
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = V4l2Decoder.open(v4l2_stream(64, 48)?, .None)?
+            defer decoder.release()
+            let unit = EncodedVideoFrame.new(Vec.filled<u8>(1024 * 1024 + 1, 0), 0, true)?
+            let refused = match move try decoder.decode(unit) {
+                .Ok(frames) => { release_frames(move frames); "taken" },
+                .Err(e) => e.message(),
+            }
+            assert refused == "invalid media format: H.264 access unit is 1048577 bytes but the V4L2 buffer is 1048576 bytes"
+        }
+    } }
+}
+
+/// A decoder on `path` that has asked nothing of it.
+priv fn idle_decoder(path: str, format: StreamFormat) -> V4l2Decoder needs { Host, std.r#test.Asserts } {
+    let fd = v4l2.Device.open(path).unwrap_or(-1)
+    assert fd >= 0
+    V4l2Decoder.on_device(fd, V4l2DeviceInfo { path: path.clone(), driver: "", card: "", multiplanar: true, capture_fourcc: V4L2_NV12 }, format)
+}
+
+test "v4l2 polling a drained decoder returns without accessing the device" {
+    provide { std.Unsafe } { provide { Host } {
+        let decoder = idle_decoder("/dev/null", v4l2_stream(1920, 1080)?)
+        defer decoder.release()
+        decoder.drained = true
+        assert frame_timestamps(decoder.poll()?) == []
+        assert frame_timestamps(decoder.flush()?) == []
+        assert play_failure(mut decoder, [.CorruptInput]) == "V4l2 operation failed: decoder has already been drained"
+    } }
+}
+
+test "v4l2 polling propagates dequeue errors" {
+    provide { std.Unsafe } { provide { Host } {
+        let decoder = idle_decoder("/dev/null", v4l2_stream(1920, 1080)?)
+        defer decoder.release()
+        assert decode_failure(try decoder.poll()) == "V4l2 I/O failed: Inappropriate ioctl for device (os error 25)"
+    } }
+}
+
+test "v4l2 an empty event queue is not a decoder failure" {
+    provide { std.Unsafe } { provide { Host } {
+        for code in [v4l2.ENOENT, v4l2.EAGAIN] {
+            let state = Shared.new_mutex(FakeV4l2State { fail_request: v4l2.VIDIOC_DQEVENT, fail_code: code })
+            defer retire_fake(move state)
+            provide { FakeV4l2(state) } {
+                let decoder = idle_decoder("/dev/video7", v4l2_stream(64, 48)?)
+                defer decoder.release()
+                decoder.handle_events()?
+                assert !decoder.progress.source_change_pending && !decoder.progress.last_seen
+            }
+        }
+    } }
+}
+
+test "v4l2 a source change is kept when the event queue becomes empty" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeV4l2State { events: 1 })
+        defer retire_fake(move state)
+        provide { FakeV4l2(state) } {
+            let decoder = idle_decoder("/dev/video7", v4l2_stream(64, 48)?)
+            defer decoder.release()
+            decoder.capture.streaming = true
+            decoder.handle_events()?
+            assert state.with_mutex({ mut s => s.events }) == 0
+            assert decoder.progress.source_change_pending && !decoder.progress.last_seen
+            assert !decoder.progress.needs_reconfigure(true)
+        }
+    } }
+}
+
+test "v4l2 startup waits for source metadata without dequeuing capture" {
+    let progress = CaptureProgress {}
+    assert !progress.can_dequeue(false) && !progress.needs_reconfigure(false)
+    progress.source_change_pending = true
+    assert progress.needs_reconfigure(false) && !progress.last_seen
+}
+
+test "v4l2 a streaming source change waits for last even before the first frame" {
+    let progress = CaptureProgress { source_change_pending: true }
+    assert !progress.needs_reconfigure(true) && progress.can_dequeue(true)
+    progress.last_seen = true
+    assert !progress.can_dequeue(true) && progress.needs_reconfigure(true)
+}
+
+test "v4l2 last before the source event is kept until reconfiguration" {
+    let progress = CaptureProgress { last_seen: true }
+    assert !progress.can_dequeue(true) && !progress.needs_reconfigure(true)
+    progress.source_change_pending = true
+    assert progress.needs_reconfigure(true)
+    progress = CaptureProgress {}
+    assert progress.can_dequeue(true) && !progress.needs_reconfigure(true)
+}
+
+test "v4l2 a drain requires last and all output buffers without a pending source change" {
+    let progress = CaptureProgress {}
+    assert !progress.drain_complete(true)
+    progress.last_seen = true
+    assert !progress.drain_complete(false) && progress.drain_complete(true)
+    progress.source_change_pending = true
+    assert !progress.drain_complete(true)
+}
+
+test "v4l2 source change eof accepts the Pi driver's end without a last buffer" {
+    let progress = CaptureProgress {}
+    assert !progress.source_change_eof() && !progress.last_seen
+    progress.source_change_pending = true
+    assert progress.source_change_eof()
+    assert !progress.can_dequeue(true) && progress.needs_reconfigure(true) && !progress.drain_complete(true)
+}
+
+priv fn capture_buffer(flags: u32, used: u64, offset: u64) -> V4l2Dequeued {
+    V4l2Dequeued { index: 2, flags, timestamp_us: 123_456, payloads: [V4l2Payload { used, offset }] }
+}
+
+test "v4l2 a capture error is reported even on an empty last buffer" {
+    for used in [0u64, 64] {
+        for flags in [v4l2.V4L2_BUF_FLAG_ERROR, v4l2.V4L2_BUF_FLAG_ERROR | v4l2.V4L2_BUF_FLAG_LAST] {
+            let outcome = try capture_buffer(flags, used, 0).has_frame()
+            assert outcome is .Err(e) && e is .ReferenceLost { subsystem, reason } && subsystem == .V4l2 && reason.contains("123456us")
+        }
+    }
+    assert (try capture_buffer(v4l2.V4L2_BUF_FLAG_ERROR, 64, 0).check_error("output")) is .Err(_)
+}
+
+test "v4l2 an empty last is not a frame but its payload is kept" {
+    let last = v4l2.V4L2_BUF_FLAG_LAST
+    assert !capture_buffer(last, 0, 0).has_frame()?
+    assert !capture_buffer(last, 32, 32).has_frame()?
+    assert capture_buffer(last, 64, 32).has_frame()?
+    assert (try capture_buffer(0, 32, 64).has_frame()) is .Err(_)
+}
+
+test "v4l2 buffer plane counts are bounded before array access" {
+    for count in [0u64, 9, std.u64.MAX] { assert (try validate_plane_count(count)) is .Err(_) }
+    for count in 1u64..=8 { assert (try validate_plane_count(count)) is .Ok(_) }
+}
+
+test "v4l2 timestamps survive the kernel's seconds and microseconds" {
+    for timestamp in [0u64, 999_999, 1_000_000, 987_654_321_123_456] {
+        let b = v4l2.Buffer { seconds: (timestamp / 1_000_000).to_i64(), microseconds: (timestamp % 1_000_000).to_i64() }
+        assert buffer_timestamp_us(b) == timestamp
+    }
+    assert buffer_timestamp_us(v4l2.Buffer { seconds: -1 }) == std.u64.MAX
+    assert buffer_timestamp_us(v4l2.Buffer { seconds: 2, microseconds: -5 }) == 2_000_000
+}
