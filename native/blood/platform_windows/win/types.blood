@@ -1,0 +1,182 @@
+/// Windows structs, laid out as the SDK declares them. A union keeps only the 2D-texture variant and
+/// pads to the union's size. `win_tests.blood` checks the sizes.
+namespace platform_windows.win
+
+@derive(Copy, Eq, Show) @repr(C)
+pub struct Rect { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+
+@derive(Copy, Eq, Show) @repr(C)
+pub struct Box3 { pub left: u32 = 0, pub top: u32 = 0, pub front: u32 = 0, pub right: u32 = 0, pub bottom: u32 = 0, pub back: u32 = 0 }
+
+@derive(Copy, Eq, Show) @repr(C)
+pub struct Texture2dDesc {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mip_levels: u32 = 1
+    pub array_size: u32 = 1
+    pub format: u32 = 0
+    pub sample_count: u32 = 1
+    pub sample_quality: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access: u32 = 0
+    pub misc: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct SubresourceData { pub memory: u64 = 0, pub row_pitch: u32 = 0, pub depth_pitch: u32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct MappedSubresource { pub data: u64 = 0, pub row_pitch: u32 = 0, pub depth_pitch: u32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct BufferDesc {
+    pub bytes: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access: u32 = 0
+    pub misc: u32 = 0
+    pub stride: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct ShaderResourceViewDesc {
+    pub format: u32 = 0
+    pub dimension: u32 = 0
+    pub most_detailed_mip: u32 = 0
+    pub mip_levels: u32 = 0
+    priv unused: [u32; 2] = [0, 0]
+}
+
+@derive(Copy) @repr(C)
+pub struct RasterizerDesc {
+    pub fill: u32 = 0
+    pub cull: u32 = 0
+    pub front_counter_clockwise: i32 = 0
+    pub depth_bias: i32 = 0
+    pub depth_bias_clamp: f32 = 0.0
+    pub slope_scaled_depth_bias: f32 = 0.0
+    pub depth_clip: i32 = 0
+    pub scissor: i32 = 0
+    pub multisample: i32 = 0
+    pub antialiased_line: i32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct Viewport {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub min_depth: f32 = 0.0
+    pub max_depth: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct InputViewDesc { pub four_cc: u32 = 0, pub dimension: u32 = 0, pub mip_slice: u32 = 0, pub array_slice: u32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct OutputViewDesc { pub dimension: u32 = 0, pub mip_slice: u32 = 0, priv unused: [u32; 2] = [0, 0] }
+
+@derive(Copy) @repr(C)
+pub struct VideoContentDesc {
+    pub frame_format: u32 = 0
+    pub input_rate_numerator: u32 = 0
+    pub input_rate_denominator: u32 = 0
+    pub input_width: u32 = 0
+    pub input_height: u32 = 0
+    pub output_rate_numerator: u32 = 0
+    pub output_rate_denominator: u32 = 0
+    pub output_width: u32 = 0
+    pub output_height: u32 = 0
+    pub usage: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct VideoDecoderDesc { pub profile: Guid = Guid {}, pub width: u32 = 0, pub height: u32 = 0, pub format: u32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct VideoProcessorStream {
+    pub enable: i32 = 0
+    pub output_index: u32 = 0
+    pub input_frame: u32 = 0
+    pub past_frames: u32 = 0
+    pub future_frames: u32 = 0
+    pub past_surfaces: u64 = 0
+    pub input_surface: u64 = 0
+    pub future_surfaces: u64 = 0
+    pub past_surfaces_right: u64 = 0
+    pub input_surface_right: u64 = 0
+    pub future_surfaces_right: u64 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct CommandQueueDesc { pub kind: u32 = 0, pub priority: i32 = 0, pub flags: u32 = 0, pub node_mask: u32 = 0 }
+
+@repr(C)
+pub struct AdapterDesc {
+    pub description: [u16; 128] = [0; 128]
+    pub vendor: u32 = 0
+    pub device: u32 = 0
+    pub subsystem: u32 = 0
+    pub revision: u32 = 0
+    pub dedicated_video_memory: u64 = 0
+    pub dedicated_system_memory: u64 = 0
+    pub shared_system_memory: u64 = 0
+    pub luid_low: u32 = 0
+    pub luid_high: i32 = 0
+}
+
+@repr(C)
+pub struct AdapterDesc1 {
+    pub description: [u16; 128] = [0; 128]
+    pub vendor: u32 = 0
+    pub device: u32 = 0
+    pub subsystem: u32 = 0
+    pub revision: u32 = 0
+    pub dedicated_video_memory: u64 = 0
+    pub dedicated_system_memory: u64 = 0
+    pub shared_system_memory: u64 = 0
+    pub luid_low: u32 = 0
+    pub luid_high: i32 = 0
+    pub flags: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct SwapChainDesc1 {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: u32 = 0
+    pub stereo: i32 = 0
+    pub sample_count: u32 = 1
+    pub sample_quality: u32 = 0
+    pub buffer_usage: u32 = 0
+    pub buffer_count: u32 = 0
+    pub scaling: u32 = 0
+    pub swap_effect: u32 = 0
+    pub alpha_mode: u32 = 0
+    pub flags: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct RegisterTypeInfo { pub major: Guid = Guid {}, pub subtype: Guid = Guid {} }
+
+@derive(Copy) @repr(C)
+pub struct OutputStreamInfo { pub flags: u32 = 0, pub bytes: u32 = 0, pub alignment: u32 = 0 }
+
+/// `sample` and `events` are references the caller owns after the call.
+@derive(Copy) @repr(C)
+pub struct OutputDataBuffer { pub stream: u32 = 0, pub sample: u64 = 0, pub status: u32 = 0, pub events: u64 = 0 }
+
+/// `WAVEFORMATEX` is 18 bytes and byte-packed. Its fields sit at the same offsets here, and the two
+/// bytes of padding at the end are never read.
+@derive(Copy) @repr(C)
+pub struct WaveFormat {
+    pub tag: u16 = 0
+    pub channels: u16 = 0
+    pub samples_per_second: u32 = 0
+    pub bytes_per_second: u32 = 0
+    pub block_align: u16 = 0
+    pub bits_per_sample: u16 = 0
+    pub extra: u16 = 0
+}

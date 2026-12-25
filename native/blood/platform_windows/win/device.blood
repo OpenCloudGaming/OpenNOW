@@ -1,0 +1,39 @@
+namespace platform_windows.win
+
+/// The identity Windows gives an adapter, as one number.
+pub fn luid_value(low: u32, high: i32) -> u64 { low.to_u64() | (high.to_u32().to_u64() << 32) }
+
+/// The text of a fixed-size UTF-16 field, up to its first zero.
+pub fn text_of(units: [u16]) -> str {
+    let end: u64 = 0
+    for unit in units {
+        if unit == 0 { break }
+        end += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(units[..end])
+}
+
+pub fn dxgi_factory() -> Com<IDXGIFactory1> needs { Graphics } fails { ComError } {
+    let out: u64 = 0
+    check(Graphics.create_dxgi_factory(IID_IDXGIFACTORY1, mut out))?
+    Com.adopt<IDXGIFactory1>(out)?
+}
+
+/// A D3D11 device that can decode video, on the adapter at address `adapter` or on the default one
+/// when it is 0.
+pub fn create_video_device(adapter: u64) -> (Com<ID3D11Device>, Com<ID3D11DeviceContext>)
+    needs { Calls, Graphics } fails { ComError } {
+    let driver = if adapter == 0 { D3D_DRIVER_TYPE_HARDWARE } else { D3D_DRIVER_TYPE_UNKNOWN }
+    create_device(adapter, driver, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?
+}
+
+pub fn create_device(adapter: u64, driver: u32, flags: u32) -> (Com<ID3D11Device>, Com<ID3D11DeviceContext>)
+    needs { Calls, Graphics } fails { ComError } {
+    let levels: [u32; 4] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]
+    let device: u64 = 0
+    let context: u64 = 0
+    check(Graphics.d3d11_create_device(adapter, driver, 0, flags, levels, 4, D3D11_SDK_VERSION, mut device, 0, mut context))?
+    let owned = Com.adopt<ID3D11Device>(device)?
+    errdefer Com.release(move owned)
+    (owned, Com.adopt<ID3D11DeviceContext>(context)?)
+}

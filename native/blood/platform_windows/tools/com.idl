@@ -1,0 +1,126 @@
+# interface  blood_name  Method(args) -> result
+# u32, u64, i64: passed as is. bool: BOOL. guid: const GUID*. raw: any pointer-sized value.
+# @I: a COM reference. Name: const struct*. Name?: the same, or null. iid: the result's interface id.
+# "-> @I", "-> u32", "-> Name" are out parameters and imply an HRESULT.
+# "-> i32", "-> hresult" has no out parameter. "=> x" returns x directly. No arrow returns nothing.
+# "<I>" before the name: also accepted by every interface that extends this one.
+ID3D11Device create_buffer CreateBuffer(desc: BufferDesc, data: SubresourceData) -> @ID3D11Buffer
+ID3D11Device create_texture_2d CreateTexture2D(desc: Texture2dDesc, data: raw) -> @ID3D11Texture2D
+ID3D11Device create_shader_resource_view CreateShaderResourceView(texture: @ID3D11Texture2D, desc: ShaderResourceViewDesc) -> @ID3D11ShaderResourceView
+ID3D11Device create_render_target_view CreateRenderTargetView(texture: @ID3D11Texture2D, desc: raw) -> @ID3D11RenderTargetView
+ID3D11Device create_vertex_shader CreateVertexShader(code: raw, bytes: raw, linkage: raw) -> @ID3D11VertexShader
+ID3D11Device create_pixel_shader CreatePixelShader(code: raw, bytes: raw, linkage: raw) -> @ID3D11PixelShader
+ID3D11Device create_rasterizer_state CreateRasterizerState(desc: RasterizerDesc) -> @ID3D11RasterizerState
+ID3D11Device create_deferred_context CreateDeferredContext(flags: u32) -> @ID3D11DeviceContext
+ID3D11Device device_removed_reason GetDeviceRemovedReason() -> hresult
+ID3D11DeviceContext context_device GetDevice() -out-> @ID3D11Device
+ID3D11DeviceContext ps_set_shader_resource PSSetShaderResources(slot: u32, count: u32, view: &@ID3D11ShaderResourceView)
+ID3D11DeviceContext ps_set_shader PSSetShader(shader: @ID3D11PixelShader, instances: raw, count: u32)
+ID3D11DeviceContext vs_set_shader VSSetShader(shader: @ID3D11VertexShader, instances: raw, count: u32)
+ID3D11DeviceContext draw Draw(count: u32, start: u32)
+ID3D11DeviceContext map_resource Map(texture: @ID3D11Texture2D, subresource: u32, kind: u32, flags: u32) -> MappedSubresource
+ID3D11DeviceContext unmap_resource Unmap(texture: @ID3D11Texture2D, subresource: u32)
+ID3D11DeviceContext ps_set_constant_buffer PSSetConstantBuffers(slot: u32, count: u32, buffer: &@ID3D11Buffer)
+ID3D11DeviceContext ia_set_topology IASetPrimitiveTopology(topology: u32)
+ID3D11DeviceContext om_set_render_target OMSetRenderTargets(count: u32, view: &@ID3D11RenderTargetView, depth: raw)
+ID3D11DeviceContext rs_set_state RSSetState(state: @ID3D11RasterizerState)
+ID3D11DeviceContext rs_set_viewport RSSetViewports(count: u32, viewport: Viewport)
+ID3D11DeviceContext copy_subresource_region CopySubresourceRegion(target: @ID3D11Texture2D, target_sub: u32, x: u32, y: u32, z: u32, source: @ID3D11Texture2D, source_sub: u32, bounds: Box3)
+ID3D11DeviceContext copy_resource CopyResource(target: @ID3D11Texture2D, source: @ID3D11Texture2D)
+ID3D11DeviceContext execute_command_list ExecuteCommandList(list: @ID3D11CommandList, restore: bool)
+ID3D11DeviceContext flush Flush()
+ID3D11DeviceContext finish_command_list FinishCommandList(restore: bool) -> @ID3D11CommandList
+ID3D10Multithread set_multithread_protected SetMultithreadProtected(on: bool) => bool
+ID3D10Multithread multithread_protected GetMultithreadProtected() => bool
+ID3D11Texture2D texture_desc GetDesc() -out-> Texture2dDesc
+ID3D11VideoContext set_output_target_rect VideoProcessorSetOutputTargetRect(processor: @ID3D11VideoProcessor, on: bool, rect: Rect)
+ID3D11VideoContext set_stream_frame_format VideoProcessorSetStreamFrameFormat(processor: @ID3D11VideoProcessor, stream: u32, format: u32)
+ID3D11VideoContext set_stream_source_rect VideoProcessorSetStreamSourceRect(processor: @ID3D11VideoProcessor, stream: u32, on: bool, rect: Rect)
+ID3D11VideoContext set_stream_dest_rect VideoProcessorSetStreamDestRect(processor: @ID3D11VideoProcessor, stream: u32, on: bool, rect: Rect)
+ID3D11VideoContext set_stream_auto_processing VideoProcessorSetStreamAutoProcessingMode(processor: @ID3D11VideoProcessor, stream: u32, on: bool)
+ID3D11VideoContext video_processor_blt VideoProcessorBlt(processor: @ID3D11VideoProcessor, view: @ID3D11VideoProcessorOutputView, frame: u32, count: u32, stream: VideoProcessorStream) -> hresult
+ID3D11VideoContext1 set_output_color_space VideoProcessorSetOutputColorSpace1(processor: @ID3D11VideoProcessor, space: u32)
+ID3D11VideoContext1 set_stream_color_space VideoProcessorSetStreamColorSpace1(processor: @ID3D11VideoProcessor, stream: u32, space: u32)
+ID3D11VideoDevice create_video_processor CreateVideoProcessor(enumerator: @ID3D11VideoProcessorEnumerator, rate: u32) -> @ID3D11VideoProcessor
+ID3D11VideoDevice create_input_view CreateVideoProcessorInputView(texture: @ID3D11Texture2D, enumerator: @ID3D11VideoProcessorEnumerator, desc: InputViewDesc) -> @ID3D11VideoProcessorInputView
+ID3D11VideoDevice create_output_view CreateVideoProcessorOutputView(texture: @ID3D11Texture2D, enumerator: @ID3D11VideoProcessorEnumerator, desc: OutputViewDesc) -> @ID3D11VideoProcessorOutputView
+ID3D11VideoDevice create_processor_enumerator CreateVideoProcessorEnumerator(desc: VideoContentDesc) -> @ID3D11VideoProcessorEnumerator
+ID3D11VideoDevice decoder_profile_count GetVideoDecoderProfileCount() => u32
+ID3D11VideoDevice decoder_profile GetVideoDecoderProfile(index: u32) -> Guid
+ID3D11VideoDevice check_decoder_format CheckVideoDecoderFormat(profile: guid, format: u32) -> bool
+ID3D11VideoDevice decoder_config_count GetVideoDecoderConfigCount(desc: VideoDecoderDesc) -> u32
+ID3D11VideoProcessorEnumerator check_processor_format CheckVideoProcessorFormat(format: u32) -> u32
+ID3D11VideoProcessorEnumerator1 check_format_conversion CheckVideoProcessorFormatConversion(input: u32, input_space: u32, output: u32, output_space: u32) -> bool
+ID3D12Device create_command_queue CreateCommandQueue(desc: CommandQueueDesc, iid) -> @ID3D12CommandQueue
+ID3DBlob blob_pointer GetBufferPointer() => raw
+ID3DBlob blob_size GetBufferSize() => raw
+IDXGIAdapter adapter_desc GetDesc() -> AdapterDesc
+IDXGIAdapter adapter_parent GetParent(iid) -> @IDXGIFactory2
+IDXGIAdapter1 adapter_desc1 GetDesc1() -> AdapterDesc1
+IDXGIDevice device_adapter GetAdapter() -> @IDXGIAdapter
+IDXGIFactory1 enum_adapters1 EnumAdapters1(index: u32) -> @IDXGIAdapter1
+IDXGIFactory2 create_swap_chain_for_hwnd CreateSwapChainForHwnd(device: @ID3D11Device, window: raw, desc: SwapChainDesc1, fullscreen: raw, output: raw) -> @IDXGISwapChain1
+IDXGIFactory2 make_window_association MakeWindowAssociation(window: raw, flags: u32) -> hresult
+IDXGIFactory4 enum_adapter_by_luid EnumAdapterByLuid(luid: raw, iid) -> @IDXGIAdapter
+IDXGIFactory5 factory_feature_support CheckFeatureSupport(feature: u32, mut supported: u32, bytes: u32) -> hresult
+IDXGIFactory6 enum_adapter_by_preference EnumAdapterByGpuPreference(index: u32, preference: u32, iid) -> @IDXGIAdapter1
+IDXGISwapChain1 swap_chain_present Present(interval: u32, flags: u32) -> hresult
+IDXGISwapChain1 swap_chain_buffer GetBuffer(index: u32, iid) -> @ID3D11Texture2D
+IDXGISwapChain1 resize_buffers ResizeBuffers(count: u32, width: u32, height: u32, format: u32, flags: u32) -> hresult
+IDXGISwapChain2 set_maximum_frame_latency SetMaximumFrameLatency(frames: u32) -> hresult
+IDXGISwapChain2 frame_latency_waitable GetFrameLatencyWaitableObject() => raw
+IDXGISwapChain3 set_color_space SetColorSpace1(space: u32) -> hresult
+IMFActivate activate_transform ActivateObject(iid) -> @IMFTransform
+IMFActivate shutdown_object ShutdownObject() -> hresult
+<I>IMFAttributes get_uint32 GetUINT32(key: guid) -> u32
+<I>IMFAttributes get_uint64 GetUINT64(key: guid) -> u64
+<I>IMFAttributes get_guid GetGUID(key: guid) -> Guid
+<I>IMFAttributes get_string_length GetStringLength(key: guid) -> u32
+<I>IMFAttributes get_string GetString(key: guid, mut text: [u16], capacity: u32, length: raw) -> hresult
+<I>IMFAttributes get_blob_size GetBlobSize(key: guid) -> u32
+<I>IMFAttributes get_blob GetBlob(key: guid, mut bytes: [u8], capacity: u32, length: raw) -> hresult
+<I>IMFAttributes set_uint32 SetUINT32(key: guid, value: u32) -> hresult
+<I>IMFAttributes set_uint64 SetUINT64(key: guid, value: u64) -> hresult
+<I>IMFAttributes set_guid SetGUID(key: guid, value: guid) -> hresult
+<I>IMFAttributes set_blob SetBlob(key: guid, bytes: [u8], count: u32) -> hresult
+IMFDXGIBuffer buffer_texture GetResource(iid) -> @ID3D11Texture2D
+IMFDXGIBuffer subresource_index GetSubresourceIndex() -> u32
+IMFDXGIDeviceManager close_device_handle CloseDeviceHandle(handle: raw) -> hresult
+IMFDXGIDeviceManager video_service GetVideoService(handle: raw, iid) -> @ID3D11VideoDevice
+IMFDXGIDeviceManager open_device_handle OpenDeviceHandle() -> u64
+IMFDXGIDeviceManager reset_device ResetDevice(device: @ID3D11Device, token: u32) -> hresult
+IMFMediaEventGenerator get_event GetEvent(flags: u32) -> @IMFMediaEvent
+IMFMediaEvent event_type GetType() -> u32
+IMFMediaEvent event_status GetStatus() -> i32
+IMFMediaBuffer lock_buffer Lock(mut data: u64, maximum: raw, current: raw) -> hresult
+IMFMediaBuffer unlock_buffer Unlock() -> hresult
+IMFMediaBuffer set_current_length SetCurrentLength(bytes: u32) -> hresult
+IMFSample sample_time GetSampleTime() -> i64
+IMFSample set_sample_time SetSampleTime(time: i64) -> hresult
+IMFSample sample_duration GetSampleDuration() -> i64
+IMFSample set_sample_duration SetSampleDuration(duration: i64) -> hresult
+IMFSample sample_buffer GetBufferByIndex(index: u32) -> @IMFMediaBuffer
+IMFSample add_buffer AddBuffer(buffer: @IMFMediaBuffer) -> hresult
+IMFTransform stream_count GetStreamCount(mut inputs: u32, mut outputs: u32) -> hresult
+IMFTransform stream_ids GetStreamIDs(input_count: u32, mut input: u32, output_count: u32, mut output: u32) -> hresult
+IMFTransform output_stream_info GetOutputStreamInfo(stream: u32) -> OutputStreamInfo
+IMFTransform transform_attributes GetAttributes() -> @IMFAttributes
+IMFTransform output_available_type GetOutputAvailableType(stream: u32, index: u32) -> @IMFMediaType
+IMFTransform set_input_type SetInputType(stream: u32, media_type: @IMFMediaType, flags: u32) -> hresult
+IMFTransform set_output_type SetOutputType(stream: u32, media_type: @IMFMediaType, flags: u32) -> hresult
+IMFTransform output_current_type GetOutputCurrentType(stream: u32) -> @IMFMediaType
+IMFTransform process_message ProcessMessage(message: u32, value: raw) -> hresult
+IMFTransform process_input ProcessInput(stream: u32, sample: @IMFSample, flags: u32) -> hresult
+IMFTransform process_output ProcessOutput(flags: u32, count: u32, mut output: OutputDataBuffer, mut status: u32) -> hresult
+IMMDeviceEnumerator default_audio_endpoint GetDefaultAudioEndpoint(flow: u32, role: u32) -> @IMMDevice
+IMMDevice activate_audio_client Activate(iid, context: u32, params: raw) -> @IAudioClient
+IMMDevice audio_device_id GetId() -> u64
+IAudioClient initialize_audio Initialize(mode: u32, flags: u32, duration: i64, period: i64, format: WaveFormat, session: raw) -> hresult
+IAudioClient audio_buffer_size GetBufferSize() -> u32
+IAudioClient audio_padding GetCurrentPadding() -> u32
+IAudioClient start_audio Start() -> hresult
+IAudioClient stop_audio Stop() -> hresult
+IAudioClient reset_audio Reset() -> hresult
+IAudioClient audio_render_service GetService(iid) -> @IAudioRenderClient
+IAudioRenderClient render_buffer GetBuffer(frames: u32) -> u64
+IAudioRenderClient release_render_buffer ReleaseBuffer(frames: u32, flags: u32) -> hresult

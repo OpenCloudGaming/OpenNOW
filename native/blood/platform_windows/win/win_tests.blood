@@ -1,0 +1,38 @@
+namespace platform_windows.win
+
+test "structs have the sizes the Windows SDK gives them" {
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<Rect>() == 16
+    assert std.mem.size_of<Box3>() == 24
+    assert std.mem.size_of<Texture2dDesc>() == 44
+    assert std.mem.size_of<SubresourceData>() == 16
+    assert std.mem.size_of<MappedSubresource>() == 16
+    assert std.mem.size_of<BufferDesc>() == 24
+    assert std.mem.size_of<ShaderResourceViewDesc>() == 24
+    assert std.mem.size_of<RasterizerDesc>() == 40
+    assert std.mem.size_of<Viewport>() == 24
+    assert std.mem.size_of<InputViewDesc>() == 16
+    assert std.mem.size_of<OutputViewDesc>() == 16
+    assert std.mem.size_of<VideoContentDesc>() == 40
+    assert std.mem.size_of<VideoDecoderDesc>() == 28
+    assert std.mem.size_of<VideoProcessorStream>() == 72
+    assert std.mem.size_of<CommandQueueDesc>() == 16
+    assert std.mem.size_of<AdapterDesc>() == 304
+    assert std.mem.size_of<AdapterDesc1>() == 312
+    assert std.mem.size_of<SwapChainDesc1>() == 48
+    assert std.mem.size_of<RegisterTypeInfo>() == 32
+    assert std.mem.size_of<OutputStreamInfo>() == 12
+    assert std.mem.size_of<OutputDataBuffer>() == 32
+    assert std.mem.size_of<WaveFormat>() == 20
+}
+
+test "an identifier splits into the halves ARM64 passes" {
+    let (low, high) = Guid { data1: 0x04030201, data2: 0x0605, data3: 0x0807, data4: [9, 10, 11, 12, 13, 14, 15, 16] }.halves()
+    assert low == 0x0807_0605_0403_0201
+    assert high == 0x100F_0E0D_0C0B_0A09
+}
+
+test "error codes print as eight hexadecimal digits" {
+    assert hex(0x8007_0057) == "0x80070057"
+    assert hex(5) == "0x00000005"
+}

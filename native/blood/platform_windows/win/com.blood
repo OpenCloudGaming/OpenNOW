@@ -1,0 +1,93 @@
+/// The Windows layer: COM references, memory helpers and system calls.
+namespace platform_windows.win
+
+/// An interface or attribute identifier in the layout Windows expects.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Guid { pub data1: u32 = 0, pub data2: u16 = 0, pub data3: u16 = 0, pub data4: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0] }
+
+/// A one-element array of interface pointers, which some methods take.
+@derive(Copy)
+@repr(C)
+pub struct Pointer { pub address: u64 = 0 }
+
+/// The code a Windows call failed with.
+@derive(Copy, Eq, Show)
+pub struct ComError { pub code: i32 }
+
+/// A failure in words, for logs and for the messages `platform` passes on.
+@derive(Eq, Show)
+pub struct WinError { pub message: str }
+
+pub const E_POINTER: i32 = -2147467261
+
+/// One owned reference to a COM object of interface `I`. It is linear, so every path releases it.
+@repr(transparent)
+pub linear struct Com<I> { priv raw: u64 }
+
+pub shareable extern service Memory {
+    fn load_u64(mut to: u64, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_out_u16(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+    fn copy_in_f32(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+}
+
+/// The calls every COM reference needs.
+pub bundle Calls = { Memory, Methods, Unknown }
+
+pub shareable extern service Unknown {
+    @indirect fn query_interface(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32;
+    @indirect fn count(fp: u64, this: u64) -> u32;
+}
+
+pub fn load_u64(address: u64) -> u64 needs { Memory } {
+    let out: u64 = 0
+    let _ = Memory.load_u64(mut out, address, 8)
+    out
+}
+
+/// The address of entry `slot` in the object's method table.
+fn method(this: u64, slot: u64) -> u64 needs { Memory } { load_u64(load_u64(this) + slot * 8) }
+
+pub fn check(code: i32) -> () fails { ComError } { if code < 0 { fail ComError { code } } }
+
+/// Takes over a reference Windows returned. A null one is a failure.
+pub fn Com.adopt<I>(raw: u64) -> Com<I> fails { ComError } {
+    if raw == 0 { fail ComError { code: E_POINTER } }
+    Com<I> { raw }
+}
+
+/// Adds a reference to an object somebody else owns.
+pub fn Com.borrow_from<I>(raw: u64) -> Com<I> needs { Calls } fails { ComError } {
+    if raw == 0 { fail ComError { code: E_POINTER } }
+    let _ = Unknown.count(method(raw, 1), raw)
+    Com<I> { raw }
+}
+
+pub fn Com.raw<I>(c: Com<I>) -> u64 { c.raw }
+
+pub fn Com.share<I>(c: Com<I>) -> Com<I> needs { Calls } {
+    let _ = Unknown.count(method(c.raw, 1), c.raw)
+    Com<I> { raw: c.raw }
+}
+
+pub fn Com.release<I>(move c: Com<I>) needs { Calls } {
+    let Com { raw } = move c
+    let _ = Unknown.count(method(raw, 2), raw)
+}
+
+/// Asks the object for another interface. The `as_*` functions pass the matching identifier.
+pub fn Com.query<I, J>(c: Com<I>, iid: Guid) -> Com<J> needs { Calls } fails { ComError } {
+    let out: u64 = 0
+    check(Unknown.query_interface(method(c.raw, 0), c.raw, iid, mut out))?
+    Com.adopt<J>(out)?
+}
+
+/// The address that identifies the object, whichever interface `c` is.
+pub fn Com.identity<I>(c: Com<I>) -> u64 needs { Calls } fails { ComError } {
+    let unknown = Com.query<I, IUnknown>(c, IID_IUNKNOWN)?
+    let address = unknown.raw
+    Com.release(move unknown)
+    address
+}

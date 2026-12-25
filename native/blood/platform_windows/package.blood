@@ -4,4 +4,37 @@ Package {
     deps: [
         Dep { name: "protocol", allow_ffi: true }
     ]
+    test_caps: [.Scheduler, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "memcpy"
+            "on_windows_*"
+            "LoadLibraryExW"
+            "GetProcAddress"
+            "GetModuleHandleW"
+            "GetLastError"
+            "FormatMessageW"
+            "WaitForSingleObject"
+            "GetCurrentThread"
+            "SetThreadPriority"
+            "timeBeginPeriod"
+            "timeEndPeriod"
+            "CoInitializeEx"
+            "CoUninitialize"
+            "CoIncrementMTAUsage"
+            "CoDecrementMTAUsage"
+            "CoCreateInstance"
+            "CoTaskMemFree"
+            "D3D11CreateDevice"
+            "D3D12CreateDevice"
+            "D3D11On12CreateDevice"
+            "CreateDXGIFactory1"
+            "D3DCompile"
+        ]
+        windows: Link {
+            c_sources: ["c/state.c"]
+            libs: ["d3d11", "d3d12", "dxgi", "d3dcompiler", "ole32", "user32", "winmm"]
+        }
+    }
 }
