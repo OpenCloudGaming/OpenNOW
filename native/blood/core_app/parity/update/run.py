@@ -24,12 +24,6 @@ def build_blood():
     subprocess.run(["blood", "build", "core_app.update_parity.main", "-o", BLOOD], cwd=copy, check=True)
 
 
-def same_but_column(a, b):
-    """serde_json points at the bad byte of a string, `core_app.json` at the closing quote."""
-    text = "invalid unicode code point at line "
-    return text in a and a.rsplit(" column ", 1)[0] == b.rsplit(" column ", 1)[0]
-
-
 def compare(mode, cases):
     lines = []
     for program in (RUST, BLOOD):
@@ -41,13 +35,11 @@ def compare(mode, cases):
     if len(rust) != len(blood) or not rust:
         sys.exit(f"{mode}: Rust gave {len(rust)} results, Blood {len(blood)}")
     different = [(a, b) for a, b in zip(rust, blood) if a != b]
-    columns = sum(same_but_column(a, b) for a, b in different)
-    different = [(a, b) for a, b in different if not same_but_column(a, b)]
     verdicts = [(a, b) for a, b in different if (" ok" in a[:10]) != (" ok" in b[:10])]
     accepted = sum(" ok" in line[:10] for line in rust)
     kinds = collections.Counter(line.split(" ", 1)[1].split(" at line")[0][:44] for line in rust)
     print(f"{mode}: {len(rust)} cases, {accepted} accepted by Rust, {len(verdicts)} accepted by only one side, "
-          f"{len(different)} different lines, {columns} with only the UTF-8 error column different, {len(kinds)} kinds of result")
+          f"{len(different)} different lines, {len(kinds)} kinds of result")
     for a, b in (verdicts + different)[:12]:
         print(f"  rust:  {a}\n  blood: {b}")
     if "-v" in sys.argv:
