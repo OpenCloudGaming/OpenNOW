@@ -124,7 +124,7 @@ pub fn StoreCache.invalidate_key(cache: StoreCache, scope_value: core_app.json.V
     let path = response_path(cache, digest(scope_value), key)
     cache.epoch.with { mut epoch =>
         epoch = epoch.wrapping_add(1)
-        let _ = try std.sys.Fs.remove(path)
+        let _ = try core_app.files.remove_file(path)
         cache.index.with { mut index => index = .None }
     }
 }
@@ -195,7 +195,7 @@ priv fn StoreCache.remove_scope(cache: StoreCache, scope_key: str) needs { std.s
     match try std.sys.Fs.list_lossless(cache.root) {
         .Ok(listing) => for entry in listing.entries {
             if entry.name.starts_with(prefix) && entry.name.ends_with(".json") {
-                let _ = try std.sys.Fs.remove(std.path.join(cache.root, entry.name))
+                let _ = try core_app.files.remove_file(std.path.join(cache.root, entry.name))
             }
         }
         .Err(_) => ()
@@ -376,7 +376,7 @@ priv fn save(cache: StoreCache, path: str, value: core_app.json.Value) -> () nee
     match try replace(temp, path, value.to_vec()) {
         .Ok(_) => prune(cache)
         .Err(error) => {
-            let _ = try std.sys.Fs.remove(temp)
+            let _ = try core_app.files.remove_file(temp)
             fail error
         }
     }
@@ -423,7 +423,7 @@ priv fn prune(cache: StoreCache) needs { std.sys.Fs } {
     let count = files.len()
     for file in files {
         if count <= MAX_ENTRIES && bytes <= MAX_BYTES { break }
-        if (try std.sys.Fs.remove(file.path)).is_ok() {
+        if (try core_app.files.remove_file(file.path)).is_ok() {
             count -= 1
             bytes = bytes.saturating_sub(file.len)
         }

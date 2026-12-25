@@ -47,7 +47,7 @@ pub fn GfnService.vpc_id(s: GfnService, client: base.http.Client, view: AccountV
     let request = base.http.Request.get(url)
     for (name, value) in lcars_headers(token, "NATIVE", "NVIDIA-CLASSIC", false)? { request.header(name, value) }
     let proxy: Option<str> = match proxy_config(settings)? { .Some(config) => .Some(config.cache_scope.clone()), .None => .None }
-    let scope = core_app.json.array([core_app.json.string(base_url.text.clone()), core_app.json.u64(view.generation), core_app.json.opt_string(proxy)]).to_text()
+    let scope = core_app.json.array([core_app.json.string(base_url.text), core_app.json.u64(view.generation), core_app.json.opt_string(proxy)]).to_text()
     s.vpcs.resolve(scope, view.session.user.user_id, token, { => try fetch_vpc(s, client, view, request, paced) })?
 }
 
