@@ -1,0 +1,49 @@
+namespace webrtc.packet
+
+priv fn sample(data: Vec<u8>, talk_spurt: bool) -> ToPayload {
+    ToPayload {
+        pt: webrtc.media.Pt { value: 96 }
+        rid: .None
+        wallclock: 7
+        rtp_time: webrtc.media.MediaTime.from_millis(1_000)
+        start_of_talk_spurt: talk_spurt
+        data: data.clone()
+        ext_vals: webrtc.rtp.ExtensionValues {
+            abs_capture_time: .Some(webrtc.rtp.AbsCaptureTime { capture_time: 1 })
+            video_orientation: .Some(.Deg90)
+            video_content_type: .Some(1)
+            audio_level: .Some(-3)
+        }
+    }
+}
+
+test "a video frame becomes numbered packets" {
+    let p = Payloader.new(webrtc.format.CodecSpec { codec: .H264, clock_rate: webrtc.media.Frequency.NINETY_KHZ })?
+    let nalu: Vec<u8> = Vec.filled<u8>(250, 0x65)
+    let seq = webrtc.rtp.SeqNo.new(41)
+    let packets = p.push_sample(sample(nalu, false), 100, false, mut seq)
+    assert packets.len() == 3
+    assert seq.value == 44
+    for i in 0..packets.len() {
+        assert packets[i].seq_no.value == 41 + i
+        assert packets[i].time == 90_000
+        assert packets[i].wallclock == 7
+        assert packets[i].nackable
+        assert packets[i].marker == (i == 2)
+        assert packets[i].ext_vals.abs_capture_time.is_some() == (i == 0)
+        assert packets[i].ext_vals.video_orientation.is_some() == (i == 2)
+        assert packets[i].ext_vals.video_content_type.is_some() == (i == 2)
+        assert packets[i].ext_vals.audio_level == .Some(-3)
+    }
+}
+
+test "only a talk spurt marks audio" {
+    let p = Payloader.new(webrtc.format.CodecSpec { codec: .Opus, clock_rate: webrtc.media.Frequency.FORTY_EIGHT_KHZ })?
+    let seq = webrtc.rtp.SeqNo.new(1)
+    let quiet = p.push_sample(sample([1, 2, 3], false), 1200, true, mut seq)
+    let spurt = p.push_sample(sample([1, 2, 3], true), 1200, true, mut seq)
+    assert !quiet[0].marker
+    assert spurt[0].marker
+    assert !spurt[0].nackable
+    assert spurt[0].time == 48_000
+}

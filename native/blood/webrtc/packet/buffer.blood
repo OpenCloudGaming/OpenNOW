@@ -1,0 +1,287 @@
+/// Puts packets back in order and joins them into frames, mirroring
+/// `str0m::packet::DepacketizingBuffer` with our repaired-frame patch.
+namespace webrtc.packet
+
+/// Everything about an incoming packet but its payload. `received` is its arrival time.
+@derive(Copy, Eq)
+pub struct RtpMeta {
+    pub received: u64
+    /// Media time translated from the header's timestamp.
+    pub time: webrtc.media.MediaTime
+    /// The header's sequence number, extended.
+    pub seq_no: webrtc.rtp.SeqNo
+    pub header: webrtc.rtp.RtpHeader
+    pub last_sender_info: Option<webrtc.rtp.SenderInfo> = .None
+}
+
+/// One frame. `meta` holds its packets in order and is never empty.
+pub struct Depacketized {
+    pub time: webrtc.media.MediaTime
+    /// False when packets before this frame are missing.
+    pub contiguous: bool
+    pub meta: Vec<RtpMeta>
+    pub data: Vec<u8>
+    pub codec_extra: webrtc.format.CodecExtra
+}
+
+priv fn earliest_packet(d: Depacketized) -> u64 {
+    let best: u64 = 0
+    for i in 1..d.meta.len() {
+        if d.meta[i].received < d.meta[best].received { best = i }
+    }
+    best
+}
+
+/// When the first of its packets arrived.
+pub fn Depacketized.first_network_time(d: Depacketized) -> u64 { d.meta[earliest_packet(d)].received }
+
+/// The sender report known when the first of its packets arrived.
+pub fn Depacketized.first_sender_info(d: Depacketized) -> Option<webrtc.rtp.SenderInfo> { d.meta[earliest_packet(d)].last_sender_info }
+
+pub fn Depacketized.seq_start(d: Depacketized) -> webrtc.rtp.SeqNo { d.meta[0].seq_no }
+
+pub fn Depacketized.seq_end(d: Depacketized) -> webrtc.rtp.SeqNo { d.meta[d.meta.len() - 1].seq_no }
+
+pub fn Depacketized.start_of_talkspurt(d: Depacketized) -> bool { d.meta[0].header.marker }
+
+/// The last packet's extensions, where senders put the orientation, with the capture time of the
+/// first, where str0m puts that.
+pub fn Depacketized.ext_vals(d: Depacketized) -> webrtc.rtp.ExtensionValues {
+    let merged = d.meta[d.meta.len() - 1].header.ext_vals
+    let first = d.meta[0].header.ext_vals.abs_capture_time
+    if first.is_some() { merged.abs_capture_time = first }
+    merged
+}
+
+/// A queued packet by sequence number. The rest of it waits in `slots[slot]`.
+@derive(Copy)
+priv struct Entry {
+    seq_no: webrtc.rtp.SeqNo
+    time: webrtc.media.MediaTime
+    slot: u32
+    head: bool
+    tail: bool
+    padding: bool
+}
+
+priv struct Slot { meta: RtpMeta, data: Vec<u8> }
+
+@derive(Copy)
+priv struct Segment { start: u64, stop: u64 }
+
+@derive(Copy)
+priv struct SegmentStart { index: u64, time: webrtc.media.MediaTime, offset: i64 }
+
+/// The search for whole frames in the queue, kept between calls: only entries from `next` on are new.
+@derive(Copy)
+priv struct Scan {
+    next: u64 = 0
+    open: Option<SegmentStart> = .None
+    first: Option<Segment> = .None
+    count: u64 = 0
+}
+
+priv fn Scan.found(mut s: Scan, start: u64, stop: u64) {
+    if s.first.is_none() { s.first = .Some(Segment { start, stop }) }
+    s.count += 1
+    s.open = .None
+}
+
+/// A segment starts at the first entry that can be a head and runs over following sequence numbers
+/// with one timestamp, to a tail or to the first entry with another timestamp.
+priv fn Scan.step(mut s: Scan, entry: Entry) {
+    let index = s.next
+    s.next += 1
+    let seq = entry.seq_no.value.to_i64()
+    if s.open is .Some(open) {
+        let follows = open.offset.saturating_add(index.to_i64()) == seq
+        if !follows {
+            s.open = .None
+        } else if open.time != entry.time {
+            s.found(open.index, index - 1)
+        }
+    }
+    if s.open.is_none() && entry.head {
+        s.open = .Some(SegmentStart { index, time: entry.time, offset: seq.saturating_sub(index.to_i64()) })
+    }
+    if entry.tail {
+        if s.open is .Some(open) { s.found(open.index, index) }
+    }
+}
+
+priv struct Cached { segment: Segment, frame: Depacketized }
+
+/// Collects the packets of one payload type and gives out whole frames in order. A frame behind a gap
+/// waits until `hold_back` frames are queued. With `hold_back` 0 nothing waits and late packets still count.
+pub struct DepacketizingBuffer {
+    priv hold_back: u64
+    priv depack: CodecDepacketizer
+    priv queue: Vec<Entry> = []
+    priv slots: Vec<Slot> = []
+    priv free: Vec<u32> = []
+    priv paddings: u64 = 0
+    priv scan: Scan = Scan {}
+    priv last_emitted: Option<webrtc.rtp.SeqNo> = .None
+    priv cache: Option<Cached> = .None
+}
+
+pub fn DepacketizingBuffer.new(move depack: CodecDepacketizer, hold_back: u64) -> DepacketizingBuffer {
+    DepacketizingBuffer { hold_back, depack }
+}
+
+/// Queues a packet of this payload type.
+pub fn DepacketizingBuffer.push(mut b: DepacketizingBuffer, meta: RtpMeta, move data: Vec<u8>) {
+    let head = b.depack.is_partition_head(data)
+    let tail = b.depack.is_partition_tail(meta.header.marker, data)
+    b.push_entry(meta, move data, head, tail)
+}
+
+/// Queues a packet of another payload type, which fills its place in the sequence.
+pub fn DepacketizingBuffer.push_padding(mut b: DepacketizingBuffer, meta: RtpMeta) { b.push_entry(meta, [], false, false) }
+
+priv fn DepacketizingBuffer.push_entry(mut b: DepacketizingBuffer, meta: RtpMeta, move data: Vec<u8>, head: bool, tail: bool) {
+    if b.hold_back > 0 {
+        if b.last_emitted is .Some(last) {
+            if meta.seq_no <= last { return }
+        }
+    }
+    let at = b.insertion_point(meta.seq_no)
+    if at < b.queue.len() && b.queue[at].seq_no == meta.seq_no { return }
+    let padding = data.is_empty() && !head && !tail
+    if padding { b.paddings += 1 }
+    let slot = b.fill_slot(meta, move data)
+    let entry = Entry { seq_no: meta.seq_no, time: meta.time, slot, head, tail, padding }
+    if at == b.queue.len() {
+        b.queue.push(entry)
+    } else {
+        b.queue.insert_copy(at, entry) ?? ()
+    }
+    if at < b.scan.next { b.scan = Scan {} }
+    let stale = if b.cache is .Some(c) { at <= c.segment.stop } else { false }
+    if stale { b.cache = .None }
+}
+
+/// The first entry not below `seq_no`; most packets arrive in order and go to the end.
+priv fn DepacketizingBuffer.insertion_point(b: DepacketizingBuffer, seq_no: webrtc.rtp.SeqNo) -> u64 {
+    let low: u64 = 0
+    let high = b.queue.len()
+    if high == 0 || b.queue[high - 1].seq_no < seq_no { return high }
+    while low < high {
+        let middle = low + (high - low) / 2
+        if b.queue[middle].seq_no < seq_no { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn DepacketizingBuffer.fill_slot(mut b: DepacketizingBuffer, meta: RtpMeta, move data: Vec<u8>) -> u32 {
+    if b.free.try_pop() is .Some(slot) {
+        b.slots[slot].meta = meta
+        b.slots[slot].data = move data
+        return slot
+    }
+    b.slots.push(Slot { meta, data })
+    (b.slots.len() - 1).to_u32()
+}
+
+priv fn DepacketizingBuffer.release(mut b: DepacketizingBuffer, entry: Entry) {
+    b.slots[entry.slot].data = []
+    b.free.push(entry.slot)
+    if entry.padding { b.paddings -= 1 }
+}
+
+/// Drops the first `n` entries.
+priv fn DepacketizingBuffer.drop_front(mut b: DepacketizingBuffer, n: u64) {
+    for i in 0..n { b.release(b.queue[i]) }
+    let rest = b.queue.len() - n
+    b.queue.copy_within(0, n, rest)
+    b.queue.truncate(rest)
+    b.scan = Scan {}
+}
+
+/// The next frame, if one is ready. A frame that cannot be joined is dropped and fails.
+pub fn DepacketizingBuffer.pop(mut b: DepacketizingBuffer) -> Option<Depacketized> fails { PacketError } {
+    while b.scan.next < b.queue.len() { b.scan.step(b.queue[b.scan.next]) }
+    let .Some(segment) = b.scan.first else {
+        b.discard_old_padding()
+        return .None
+    }
+    let last = b.queue[segment.stop].seq_no
+    let result = try b.join(segment)
+    if result is .Err(_) {
+        b.last_emitted = .Some(last)
+        b.drop_front(segment.stop + 1)
+    }
+    let frame = result?
+    let contiguous = b.is_following_last(segment.start)
+    if !contiguous && b.scan.count < b.hold_back {
+        b.cache = .Some(Cached { segment, frame })
+        b.discard_old_padding()
+        return .None
+    }
+    frame.contiguous = contiguous
+    b.drop_front(segment.stop + 1)
+    b.last_emitted = .Some(last)
+    .Some(frame)
+}
+
+/// Keeps a run of padding from filling the queue while no frame can come out.
+priv fn DepacketizingBuffer.discard_old_padding(mut b: DepacketizingBuffer) {
+    let before = b.queue.len()
+    if b.last_emitted is .Some(emitted) {
+        let last = emitted
+        let n: u64 = 0
+        while before - n > b.hold_back && b.queue[n].padding {
+            if last.is_next(b.queue[n].seq_no) { last = b.queue[n].seq_no }
+            n += 1
+        }
+        if n > 0 {
+            b.drop_front(n)
+            b.last_emitted = .Some(last)
+        }
+    }
+    if b.paddings > b.hold_back {
+        let excess = b.paddings - b.hold_back
+        let kept: u64 = 0
+        for i in 0..b.queue.len() {
+            let entry = b.queue[i]
+            if excess > 0 && entry.padding {
+                excess -= 1
+                b.release(entry)
+            } else {
+                b.queue[kept] = entry
+                kept += 1
+            }
+        }
+        b.queue.truncate(kept)
+        b.scan = Scan {}
+    }
+    if b.queue.len() != before { b.cache = .None }
+}
+
+priv fn DepacketizingBuffer.join(mut b: DepacketizingBuffer, segment: Segment) -> Depacketized fails { PacketError } {
+    if std.mem.take(mut b.cache) is .Some(cached) {
+        if cached.segment.start == segment.start && cached.segment.stop == segment.stop { return cached.frame }
+    }
+    let size: u64 = 0
+    for i in segment.start..=segment.stop { size += b.slots[b.queue[i].slot].data.len() }
+    let data = Vec.with_capacity<u8>(b.depack.out_size_hint(size))
+    let meta = Vec.with_capacity<RtpMeta>(segment.stop - segment.start + 1)
+    let codec_extra: webrtc.format.CodecExtra = .None
+    for i in segment.start..=segment.stop {
+        let slot = b.queue[i].slot
+        b.depack.depacketize(b.slots[slot].data, mut data, mut codec_extra)?
+        meta.push(b.slots[slot].meta)
+    }
+    Depacketized { time: b.queue[segment.start].time, contiguous: true, meta, data, codec_extra }
+}
+
+/// Whether nothing but padding, with no gap, lies between the last frame and entry `start`.
+priv fn DepacketizingBuffer.is_following_last(b: DepacketizingBuffer, start: u64) -> bool {
+    let .Some(seq) = b.last_emitted else { return true }
+    for i in 0..start {
+        let entry = b.queue[i]
+        if !seq.is_next(entry.seq_no) || !entry.padding { return false }
+        seq = entry.seq_no
+    }
+    seq.is_next(b.queue[start].seq_no)
+}

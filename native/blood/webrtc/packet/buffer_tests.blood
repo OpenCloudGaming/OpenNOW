@@ -1,0 +1,279 @@
+namespace webrtc.packet
+
+priv fn join_as_is(packet: [u8], mut out: Vec<u8>, mut _extra: webrtc.format.CodecExtra) -> Result<(), PacketError> {
+    out.push_bytes(packet)
+    .Ok(())
+}
+
+priv fn starts_with_one(packet: [u8]) -> bool { !packet.is_empty() && packet[0] == 1 }
+priv fn holds_nine(_marker: bool, packet: [u8]) -> bool {
+    for byte in packet {
+        if byte == 9 { return true }
+    }
+    false
+}
+priv fn has_vp8_start(packet: [u8]) -> bool { !packet.is_empty() && packet[0] & 0x10 != 0 }
+priv fn has_vp9_start(packet: [u8]) -> bool { !packet.is_empty() && packet[0] & 0x08 != 0 }
+priv fn has_marker(marker: bool, _packet: [u8]) -> bool { marker }
+
+/// Frames that start with 1 and end with a packet holding 9.
+priv fn test_buffer(hold_back: u64) -> DepacketizingBuffer {
+    let depack = CustomDepacketizer {
+        depacketize: join_as_is
+        is_partition_head: starts_with_one
+        is_partition_tail: holds_nine
+    }
+    DepacketizingBuffer.new(.Custom(depack), hold_back)
+}
+
+/// Frames whose first packet has the start bit of VP8 or VP9 and whose last has the marker.
+priv fn marked_buffer(vp9: bool, hold_back: u64) -> DepacketizingBuffer {
+    let depack = CustomDepacketizer {
+        depacketize: join_as_is
+        is_partition_head: if vp9 { has_vp9_start } else { has_vp8_start }
+        is_partition_tail: has_marker
+    }
+    DepacketizingBuffer.new(.Custom(depack), hold_back)
+}
+
+priv fn meta_at(seq: u64, time: u64, marker: bool) -> RtpMeta {
+    RtpMeta {
+        received: 0
+        time: webrtc.media.MediaTime.from_90khz(time)
+        seq_no: webrtc.rtp.SeqNo.new(seq)
+        header: webrtc.rtp.RtpHeader { sequence_number: seq.to_u16(), timestamp: time.to_u32(), marker }
+    }
+}
+
+/// The frame that must be ready.
+priv fn next_frame(mut buf: DepacketizingBuffer) -> Depacketized fails { PacketError } {
+    let .Some(frame) = buf.pop()? else { fail .ErrShortPacket }
+    frame
+}
+
+priv struct Step { seq: u64, time: u64, data: Vec<u8>, frames: Vec<(u64, Vec<u8>)> = [] }
+
+priv fn run_steps(hold_back: u64, steps: Vec<Step>) fails { PacketError } {
+    let buf = test_buffer(hold_back)
+    for step in steps {
+        buf.push(meta_at(step.seq, step.time, false), step.data.clone())
+        let frames: Vec<(u64, Vec<u8>)> = []
+        while buf.pop()? is .Some(frame) { frames.push((frame.time.numer(), frame.data.clone())) }
+        assert frames == step.frames
+    }
+}
+
+test "end on marker" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [9], frames: [(1, [1, 9])] }
+    ])?
+}
+
+test "late packet in front of a waiting frame" {
+    run_steps(15, [
+        Step { seq: 1, time: 1, data: [1, 1, 9], frames: [(1, [1, 1, 9])] }
+        Step { seq: 2, time: 2, data: [1, 2, 9], frames: [(2, [1, 2, 9])] }
+        Step { seq: 4, time: 4, data: [1, 4, 9] }
+        Step { seq: 3, time: 3, data: [1, 3, 9], frames: [(3, [1, 3, 9]), (4, [1, 4, 9])] }
+    ])?
+}
+
+test "end on defacto" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [2] }
+        Step { seq: 3, time: 2, data: [3], frames: [(1, [1, 2])] }
+    ])?
+}
+
+test "skip padding" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [9], frames: [(1, [1, 9])] }
+        Step { seq: 3, time: 1, data: [] }
+        Step { seq: 4, time: 2, data: [1] }
+        Step { seq: 5, time: 2, data: [9], frames: [(2, [1, 9])] }
+    ])?
+}
+
+test "gap after emit" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [9], frames: [(1, [1, 9])] }
+        Step { seq: 4, time: 2, data: [1] }
+        Step { seq: 5, time: 2, data: [9] }
+    ])?
+}
+
+test "gap after padding" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [9], frames: [(1, [1, 9])] }
+        Step { seq: 3, time: 1, data: [] }
+        Step { seq: 5, time: 2, data: [1] }
+        Step { seq: 6, time: 2, data: [9] }
+    ])?
+}
+
+test "single packets" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1, 9], frames: [(1, [1, 9])] }
+        Step { seq: 2, time: 2, data: [1, 9], frames: [(2, [1, 9])] }
+        Step { seq: 3, time: 3, data: [1, 9], frames: [(3, [1, 9])] }
+        Step { seq: 4, time: 4, data: [1, 9], frames: [(4, [1, 9])] }
+    ])?
+}
+
+test "packets out of order" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1] }
+        Step { seq: 2, time: 1, data: [9], frames: [(1, [1, 9])] }
+        Step { seq: 4, time: 2, data: [9] }
+        Step { seq: 3, time: 2, data: [1], frames: [(2, [1, 9])] }
+    ])?
+}
+
+test "packets after hold out" {
+    run_steps(3, [
+        Step { seq: 1, time: 1, data: [1, 9], frames: [(1, [1, 9])] }
+        Step { seq: 3, time: 3, data: [1, 9] }
+        Step { seq: 4, time: 4, data: [1, 9] }
+        Step { seq: 5, time: 5, data: [1, 9], frames: [(3, [1, 9]), (4, [1, 9]), (5, [1, 9])] }
+    ])?
+}
+
+test "packets with hold 0" {
+    run_steps(0, [
+        Step { seq: 1, time: 1, data: [1, 9], frames: [(1, [1, 9])] }
+        Step { seq: 3, time: 3, data: [1, 9], frames: [(3, [1, 9])] }
+        Step { seq: 4, time: 4, data: [1, 9], frames: [(4, [1, 9])] }
+        Step { seq: 5, time: 5, data: [1, 9], frames: [(5, [1, 9])] }
+    ])?
+}
+
+test "out of order packets with hold 0" {
+    run_steps(0, [
+        Step { seq: 3, time: 1, data: [1, 9], frames: [(1, [1, 9])] }
+        Step { seq: 1, time: 3, data: [1, 9], frames: [(3, [1, 9])] }
+        Step { seq: 5, time: 4, data: [1, 9], frames: [(4, [1, 9])] }
+        Step { seq: 2, time: 5, data: [1, 9], frames: [(5, [1, 9])] }
+    ])?
+}
+
+test "extensions come from the first and last packet" {
+    let capture = webrtc.rtp.AbsCaptureTime { capture_time: 1_000_000_000 }
+    let first = meta_at(1, 100, false)
+    first.received = 5
+    first.header.ext_vals.abs_capture_time = .Some(capture)
+    let last = meta_at(2, 100, false)
+    last.received = 6
+    last.header.ext_vals.video_orientation = .Some(.Deg90)
+    let dep = Depacketized { time: first.time, contiguous: true, meta: [first, last], data: [], codec_extra: .None }
+    let merged = dep.ext_vals()
+    assert merged.abs_capture_time == .Some(capture)
+    assert merged.video_orientation == .Some(.Deg90)
+    assert dep.first_network_time() == 5
+    assert dep.seq_start().value == 1
+    assert dep.seq_end().value == 2
+}
+
+/// Pushes padding from `from` to `to` and checks that nothing comes out.
+priv fn pad(mut buf: DepacketizingBuffer, from: u64, to: u64) fails { PacketError } {
+    for seq in from..=to {
+        buf.push_padding(meta_at(seq, seq, false))
+        assert buf.pop()?.is_none()
+    }
+}
+
+test "a run of padding stays bounded" {
+    let buf = test_buffer(3)
+    buf.push(meta_at(1, 1, false), [1, 9])
+    assert buf.pop()?.is_some()
+    pad(mut buf, 2, 1_001)?
+    assert buf.queue.len() <= buf.hold_back
+    buf.push(meta_at(1_002, 1_002, false), [1, 9])
+    let dep = next_frame(mut buf)?
+    assert dep.contiguous
+}
+
+test "a run of padding after loss stays bounded and reports the gap" {
+    let buf = test_buffer(3)
+    buf.push(meta_at(1, 1, false), [1, 9])
+    assert buf.pop()?.is_some()
+    pad(mut buf, 3, 1_002)?
+    assert buf.queue.len() <= buf.hold_back
+    buf.push(meta_at(1_003, 1_003, false), [1, 9])
+    assert buf.pop()?.is_none()
+    buf.push(meta_at(1_004, 1_004, false), [1, 9])
+    assert buf.pop()?.is_none()
+    buf.push(meta_at(1_005, 1_005, false), [1, 9])
+    let dep = next_frame(mut buf)?
+    assert !dep.contiguous
+}
+
+test "padding after an incomplete frame stays bounded" {
+    let buf = marked_buffer(false, 3)
+    buf.push(meta_at(1, 1, true), [0x10, 0])
+    assert buf.pop()?.is_some()
+    buf.push(meta_at(2, 2, false), [0])
+    assert buf.pop()?.is_none()
+    pad(mut buf, 3, 1_002)?
+    assert buf.queue.len() <= buf.hold_back + 1
+}
+
+test "padding after a waiting frame stays bounded" {
+    let buf = marked_buffer(false, 3)
+    buf.push(meta_at(1, 1, true), [0x10, 0])
+    assert buf.pop()?.is_some()
+    buf.push(meta_at(2, 2, false), [0])
+    assert buf.pop()?.is_none()
+    pad(mut buf, 3, 1_002)?
+    buf.push(meta_at(1_003, 1_003, true), [0x10, 0])
+    assert buf.pop()?.is_none()
+    pad(mut buf, 1_004, 2_003)?
+    assert buf.queue.len() <= buf.hold_back + 2
+    assert buf.slots.len() <= buf.hold_back + 3
+}
+
+test "padding after a first incomplete frame stays bounded" {
+    let buf = marked_buffer(false, 3)
+    buf.push(meta_at(1, 1, false), [0])
+    assert buf.pop()?.is_none()
+    pad(mut buf, 2, 1_001)?
+    assert buf.queue.len() <= buf.hold_back + 1
+}
+
+test "a lost packet that arrives late completes its frame" {
+    let first: Vec<Vec<u8>> = [b"\xec\xdd\x34\x50\x1a\x0a\x01\x01\x01\x01\x01\x01\x01\x01", b"\xed\xdd\x34\x53\x1a\x0a\x02\x02\x02\x02\x02\x02\x02\x02"]
+    let second: Vec<Vec<u8>> = [
+        b"\xaa\xdd\x35\x10\x1b\x38\x14\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\xa0\xdd\x35\x10\x1b\x14\x01\x01\x01\x01\x01\x01\x01\x01"
+        b"\xa4\xdd\x35\x10\x1b\x14\x02\x02\x02\x02\x02\x02\x02\x02"
+        b"\xa9\xdd\x35\x13\x1b\x14\x03\x03\x03\x03\x03\x03\x03\x03"
+        b"\xa1\xdd\x35\x13\x1b\x14\x04\x04\x04\x04\x04\x04\x04\x04"
+        b"\xa1\xdd\x35\x13\x1b\x14\x05\x05\x05\x05\x05\x05\x05\x05"
+        b"\xa1\xdd\x35\x13\x1b\x14\x06\x06\x06\x06\x06\x06\x06\x06"
+        b"\xa5\xdd\x35\x13\x1b\x14\x07\x07\x07\x07\x07\x07\x07\x07"
+    ]
+    let packets: Vec<(RtpMeta, Vec<u8>)> = []
+    for i in 0..first.len() { packets.push((meta_at(8685 + i, 821395241, i == 1), first[i].clone())) }
+    for i in 0..second.len() { packets.push((meta_at(8687 + i, 821398481, i == 7), second[i].clone())) }
+
+    let whole = marked_buffer(true, 30)
+    for (meta, data) in packets { whole.push(meta, data.clone()) }
+    let first_before = next_frame(mut whole)?
+    let second_before = next_frame(mut whole)?
+
+    let late = marked_buffer(true, 30)
+    for (meta, data) in packets {
+        if meta.seq_no.value != 8689 { late.push(meta, data.clone()) }
+    }
+    let first_after = next_frame(mut late)?
+    assert late.pop()?.is_none()
+    assert late.pop()?.is_none()
+    late.push(packets[4].0, packets[4].1.clone())
+    let second_after = next_frame(mut late)?
+    assert first_before.data == first_after.data
+    assert second_before.data == second_after.data
+}

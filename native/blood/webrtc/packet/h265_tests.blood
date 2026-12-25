@@ -1,0 +1,665 @@
+namespace webrtc.packet
+
+priv const REAL_PACKETS: str = "40010c01ffff016000000300b0000003000003007bac09\n420101016000000300b0000003000003007ba003c08010e58dae4932f4dc04040402\n4401c0f2f03c90\n4e01e504610c000080\n620193af0d5afe677729c074f3574c1694aa7c2a645fe9a5b72aa3959d94a7b4d3c44ab1b769cabe75c564a8974b8abf7ef00fc3226067abae96d699ca7a8d35931a6760e7be7e13953ce011c1c1a748eff77bb0eb3549814e4e54f7316a38a1a70cd6be3b25ba08190b49fd90bb737a458cb9734304c55fda0fd5704c11ee72b86ab4956264b623147edb0ea50f8631e4d1645643f6b7e71b934aebd0a6e31fceda156705b677368b275bc6f295b82bcc9b0a0305bec3d385f569b6191f632d8b659ec39dd244b37c863beaa85d02e54003207648fff62b0d18d64d49701a5eb289caec7141794e94170c575155146140464b3e17b2c8bd1c06139172f8c8fc6fb0309aec3ba6c9330ba5e5f4657a298b76628112af204cd921239eebc90e5b29357f41cdcea1c4be0130b911c3b1e4ce45d25cb31e6978bab172e48854d85dd0a83a74ade5c7c1597c781526373d50aeb3a45b6c7d6566854d169a6774ad55323a84850b6aeb2497b4204dca41617ad17b60db7fd56122cfd17e4cf385fd1363e49dedac130aa092b734de650fd90f9bace247e85cb3118ec60819d0b08552c85c1b080acec96ba7ef952fd0b863e54cd4ed6e87e9d40ae6114463009418e928bacf92430659dd374fd3ef9d315e9b48f91f3e7b953abd1f71550c06f986f83d391650b32111196f70a948e8bb0a1123f8abfe44e0bbe864fa85e402558841c6307f10ad75024befe10b063c104983f9d13e3e67864cf89dde5ac4c8cfb6f4b0d33458d47b4dd33763b2488a7e2000deb4428fdae9439e0c16ce79ac2c70c1890536626ed9bcfb63c679893c90892bd18ce0c254c7d6b4e89e96556e7bd57facd4a71ca0df0130adc09f690610437ff45d62a3ea73f214791913ea591479a8e7cece442513411857ddcee4becc2080297173a77c863976f4a71c632421931eb59a5c8a9eda8b9d8897fc987d2674041fa8104f45cd46e828e48e5967634acf1eedddbb792f8d94abfcdbc5791a4dcd5341dfd17a8f463e1f7988e3ee9fc4c1e62e894d28c9ca28c20ac5c7f122cdb336fae37ea6cd95555e0e1a757f6527d3374f23c5ab49684e02b5bfd795c07867bc1ae9ae6f44588ac2ce42984e77c72aa0a77de43bd120821ad3e2c7765d0646b524d7fb57632b195148656dfbe098d1140e176429346f6e669e8dc9894969ee74f335e68b6756957f1be9ed8c0fe21959bf0335553c04bc4052901008ada765e031cbcf3dd46268010dedf528642daa7c99158d703253b89d0a3cbf910204d0ee87ce04cc3ea820fd97dfbf4abcfcc97c7721cc236f5938d8d9a00eb1234e043f149ecc0554ab2069eda4d51db41b52ed6aeaeb7fd1bcfd7520a01c598c5aa12a706411b17bc1248028514c94a1956472e8906738742bab38461271ce199898f789d4fe2f2ac56120d0a41a513c82c818317a10e81cc6955aa08288ce8f4b47857e899595521eacce45576138972b62a5146fc3aa6c3583c9a31e3089f4b1ea4f39dedec7465c0e8541ec6aa4cbee709c57d9f4a1c39c2a0af05d58b0aed4dcc56aa834fa23efef0839c33dea116e6ae01ed052a8c36ec91cfcd00c4cea0d82cbdd291ac44f6ea34dcb7a3877e5156eadfa9d2f02b639843a608f719f92e5244fbd1849d5efbf70fbd14c2efc2f36f300312e9018ccf471b9e4f9becb5efff3e7f8ca036066b3c95af974090257b69094fc4135dc353f327aa6a5cd8a8fc83dc881c3ec37748661410dc5e2c80c842b3b7158de1be320652e76f498d8aa78e6ebb8850da0d0f5576401585582d50f2d9c3e2aa07eaf42f337d1b3afda5ba9dae3895df1caa5123de79195532172ca7ff6795921cf3018fb78554059c3f9f1dd58445e83115c2d1d91f6013d3fd43381666c407a9d701058e653ad8511993e4bbc31c6789d79c5de9f2e43fa76842ffd2875124825fd158c296a91a463c0a28c413cf1b0f8df66ebbd1488a981a735c441406c103f09bdb5d37aee4bd586ff36036b78de\n6201538ae925e106098eba127487099a95e486622b4bf9a62e7b3543f739990f3b6ffd1a6e235470b51d101c6340969941b6960b7098ec17b0aadc4aabe83bb76b001c5bc3e0a28b7c17c892c9b092b670849530\n4e01e50435ac000080\n620141b0755c2746ef8ae71d5038b21333e079351bc2b57973e7c26fb91a8c210ea954176c41abc81657ec5eeb893ba9908cff4d468bf0d9c0d051cf8b88f15f1e9ec1b91fe30645358a47e89af24f194cf8ce681b63341175eae5b10f38cc05098b3e2b88849dc503c3c09032e24569b1e5f7686b1690a040e61874d868f3343899f26cb71a3521ca52564c7fb2a3d5b84050483edcdf0bf5545a151ae2c3b494da3fb534a2cabc2fe0a4e569f4bf624d15211b11fc39aa86749663fd075326f63472eb1437980df468912c6b46838882048b9fb83273758bf9ac7142d12db42828f578e032f3e1fc436bf992f748fe7fc017bdfdba2f586fee840318ceb09d8deb22f1fcb1cfff2fb29f6ce5b469dcdd20930030ad5604667ea33c184b436600271e1c0911d8f48a9ec56a94e5ae0b8abe84dae5447f381ce7bb031966e15d1dc1bd3dc6b7e3ff7f8eff1ef69e6f58277465ef025da4de277f51e34b9e3f7983bd1b8f0d77fbbcc59f15a74e058a249766b27cf6e18454db395ef61b8f05731db68ed7099ac59280"
+
+/// A unit of two header bytes and `n` bytes of `fill`.
+priv fn filled_nalu(header: [u8; 2], fill: u8, n: u64) -> Vec<u8> {
+    let nalu: Vec<u8> = header[..].to_vec()
+    nalu.push_bytes(Vec.filled<u8>(n, fill))
+    nalu
+}
+
+/// A unit of two header bytes and `n` counting bytes.
+priv fn counting_nalu(header: [u8; 2], n: u64) -> Vec<u8> {
+    let nalu: Vec<u8> = header[..].to_vec()
+    for i in 0..n { nalu.push(i.to_u8()) }
+    nalu
+}
+
+priv fn annexb(units: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in units {
+        out.push_bytes(ANNEXB_START_CODE)
+        out.push_bytes(unit)
+    }
+    out
+}
+
+priv fn unpack_h265(mut d: H265Depacketizer, packet: [u8]) -> Vec<u8> fails { PacketError } {
+    let extra: webrtc.format.CodecExtra = .None
+    let out: Vec<u8> = []
+    d.depacketize(packet, mut out, mut extra)?
+    out
+}
+
+/// Feeds the pieces of one unit and checks that only the last one gives output.
+priv fn unpack_fragments(mut d: H265Depacketizer, packets: Vec<Vec<u8>>) -> Vec<u8> fails { PacketError } {
+    for i in 0..packets.len() - 1 { assert unpack_h265(mut d, packets[i])?.is_empty() }
+    unpack_h265(mut d, packets[packets.len() - 1])?
+}
+
+priv fn with_donl() -> (H265Packetizer, H265Depacketizer) {
+    let p = H265Packetizer {}
+    p.with_donl(true)
+    let d = H265Depacketizer {}
+    d.with_donl(true)
+    (move p, move d)
+}
+
+priv fn unit_type(packet: [u8]) -> u8 { H265NALUHeader.read(packet).nalu_type() }
+priv fn fragment_header(packet: [u8]) -> H265FragmentationUnitHeader { H265FragmentationUnitHeader { raw: packet[2] } }
+
+priv struct HeaderCase { raw: [u8; 2], f: bool = false, kind: u8, tid: u8 = 1 }
+
+test "h265 nalu header" {
+    let cases: Vec<HeaderCase> = [
+        HeaderCase { raw: b"\x80\x00", f: true, kind: 0, tid: 0 }
+        HeaderCase { raw: b"\x40\x01", kind: 32 }
+        HeaderCase { raw: b"\x42\x01", kind: 33 }
+        HeaderCase { raw: b"\x44\x01", kind: 34 }
+        HeaderCase { raw: b"\x4e\x01", kind: 39 }
+        HeaderCase { raw: b"\x62\x01", kind: H265_FRAGMENTATION }
+        HeaderCase { raw: b"\x60\x01", kind: H265_AGGREGATION }
+        HeaderCase { raw: b"\x64\x01", kind: H265_PACI }
+    ]
+    for c in cases {
+        let header = H265NALUHeader.read(c.raw)
+        assert header.f() == c.f
+        assert header.nalu_type() == c.kind
+        assert header.is_type_vcl_unit() == (c.kind < 32)
+        assert header.layer_id() == 0
+        assert header.tid() == c.tid
+    }
+}
+
+test "h265 irap detection" {
+    for byte in [0x20u8, 0x22, 0x24, 0x26, 0x28, 0x2a] { assert (H265NALUHeader { raw: (byte.to_u16() << 8) | 1 }).is_irap() }
+    for byte in [0x26u8, 0x28] { assert (H265NALUHeader { raw: (byte.to_u16() << 8) | 1 }).is_idr_picture() }
+    for byte in [0x20u8, 0x22, 0x24, 0x2a, 0x02, 0x40] { assert !(H265NALUHeader { raw: (byte.to_u16() << 8) | 1 }).is_idr_picture() }
+    for byte in [0x02u8, 0x40, 0x0c, 0x12, 0x4e] { assert !(H265NALUHeader { raw: (byte.to_u16() << 8) | 1 }).is_irap() }
+}
+
+priv struct FuCase { raw: u8, s: bool, e: bool, kind: u8 }
+
+test "h265 fu header" {
+    let cases: Vec<FuCase> = [
+        FuCase { raw: 0x93, s: true, e: false, kind: 19 }
+        FuCase { raw: 0x13, s: false, e: false, kind: 19 }
+        FuCase { raw: 0x53, s: false, e: true, kind: 19 }
+        FuCase { raw: 0x81, s: true, e: false, kind: 1 }
+        FuCase { raw: 0x01, s: false, e: false, kind: 1 }
+        FuCase { raw: 0x41, s: false, e: true, kind: 1 }
+        FuCase { raw: 0xD3, s: true, e: true, kind: 19 }
+        FuCase { raw: 0xA0, s: true, e: false, kind: 32 }
+    ]
+    for c in cases {
+        let header = H265FragmentationUnitHeader { raw: c.raw }
+        assert header.s() == c.s
+        assert header.e() == c.e
+        assert header.fu_type() == c.kind
+    }
+}
+
+priv struct Refused { raw: Vec<u8>, donl: bool = false, error: PacketError }
+
+test "h265 single nal unit packet refuses" {
+    let cases: Vec<Refused> = [
+        Refused { raw: [], error: .ErrShortPacket }
+        Refused { raw: b"\x62", error: .ErrShortPacket }
+        Refused { raw: b"\x80\x01\x93\xaf\xaf\xaf\xaf", error: .ErrH265CorruptedPacket }
+        Refused { raw: b"\x62\x01\x93\xaf\xaf\xaf\xaf", error: .ErrInvalidH265PacketType }
+        Refused { raw: b"\x64\x01\x93\xaf\xaf\xaf\xaf", error: .ErrInvalidH265PacketType }
+        Refused { raw: b"\x01\x01\x93\xaf", donl: true, error: .ErrShortPacket }
+    ]
+    for c in cases { assert (try H265SingleNALUnitPacket.parse(c.raw, c.donl)).err() == .Some(c.error) }
+    assert (try H265SingleNALUnitPacket.parse(b"\x62\x01\x93", false)).is_err()
+}
+
+priv struct SingleCase { raw: Vec<u8>, with_donl: bool = false, donl: Option<u16> = .None, payload: Vec<u8> }
+
+test "h265 single nal unit packet" {
+    let cases: Vec<SingleCase> = [
+        SingleCase { raw: b"\x01\x01\xab\xcd\xef", payload: b"\xab\xcd\xef" }
+        SingleCase { raw: b"\x01\x01\xaa\xbb\xcc", with_donl: true, donl: .Some(0xaabb), payload: b"\xcc" }
+        SingleCase { raw: b"\x26\x01\xde\xad\xbe\xef", payload: b"\xde\xad\xbe\xef" }
+        SingleCase { raw: b"\x2a\x01\xaa\xbb", payload: b"\xaa\xbb" }
+        SingleCase { raw: b"\x01\x32\x99\x88", payload: b"\x99\x88" }
+        SingleCase { raw: b"\x26\x01\x12\x34\xaa\xbb", with_donl: true, donl: .Some(0x1234), payload: b"\xaa\xbb" }
+    ]
+    for c in cases {
+        let parsed = H265SingleNALUnitPacket.parse(c.raw, c.with_donl)?
+        assert parsed.payload_header == H265NALUHeader.read(c.raw)
+        assert parsed.donl == c.donl
+        assert c.raw[parsed.payload_at..].to_vec() == c.payload
+    }
+}
+
+priv struct ParsedUnit { don: Option<u16>, unit: Vec<u8> }
+
+priv fn parse_aggregation(raw: [u8], with_donl: bool) -> Vec<ParsedUnit> fails { PacketError } {
+    if checked_header(raw, NALU_HEADER)?.nalu_type() != H265_AGGREGATION { fail .ErrInvalidH265PacketType }
+    let units: Vec<ParsedUnit> = []
+    let at = NALU_HEADER
+    while H265AggregationUnit.next(raw, at, units.is_empty(), with_donl) is .Some(u) {
+        at = u.at + u.size
+        units.push(ParsedUnit { don: u.don, unit: raw[u.at..at].to_vec() })
+    }
+    if units.len() < 2 { fail .ErrShortPacket }
+    units
+}
+
+test "h265 aggregation packet refuses" {
+    let cases: Vec<Refused> = [
+        Refused { raw: [], error: .ErrShortPacket }
+        Refused { raw: b"\x62", error: .ErrShortPacket }
+        Refused { raw: b"\x80\x01\x93\xaf\xaf\xaf\xaf", error: .ErrH265CorruptedPacket }
+        Refused { raw: b"\x60\x01\x00\x01", error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01\x02", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01\x00\x02\x00\x00", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01\x00\x02\x00\x00\x00", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01\x00\x02\x00\x00\x00\x55\x55", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x62\x01\x00\x01\xaa", error: .ErrInvalidH265PacketType }
+        Refused { raw: b"\x64\x01\x00\x01\xaa", error: .ErrInvalidH265PacketType }
+    ]
+    for c in cases { assert (try parse_aggregation(c.raw, c.donl)).err() == .Some(c.error) }
+    assert (try parse_aggregation(b"\x62\x01\x93", false)).is_err()
+    assert (try parse_aggregation(b"\xE0\x01\x93\xaf\xaf\xaf\xaf", false)).is_err()
+}
+
+priv struct AggregationCase { raw: Vec<u8>, donl: bool, dons: Vec<Option<u16>>, units: Vec<Vec<u8>> }
+
+test "h265 aggregation packet" {
+    let cases: Vec<AggregationCase> = [
+        AggregationCase {
+            raw: b"\x60\x01\xcc\xdd\x00\x02\xff\xee\x77\x00\x01\xaa"
+            donl: true
+            dons: [.Some(0xccdd), .Some(0x77)]
+            units: [b"\xff\xee", b"\xaa"]
+        }
+        AggregationCase {
+            raw: b"\x60\x01\x00\x02\x11\x22\x00\x01\x33"
+            donl: false
+            dons: [.None, .None]
+            units: [b"\x11\x22", b"\x33"]
+        }
+        AggregationCase {
+            raw: b"\x60\x01\x00\x10\x00\x01\xaa\x00\x00\x01\xbb\x05\x00\x02\xcc\xdd"
+            donl: true
+            dons: [.Some(0x10), .Some(0), .Some(5)]
+            units: [b"\xaa", b"\xbb", b"\xcc\xdd"]
+        }
+        AggregationCase {
+            raw: b"\x60\x01\x00\x01\x11\x00\x01\x22\x99"
+            donl: false
+            dons: [.None, .None]
+            units: [b"\x11", b"\x22"]
+        }
+        AggregationCase {
+            raw: b"\x60\x01\x12\x34\x00\x01\xaa\x01\x00\x01\xbb\x55"
+            donl: true
+            dons: [.Some(0x1234), .Some(1)]
+            units: [b"\xaa", b"\xbb"]
+        }
+        AggregationCase {
+            raw: b"\x60\x01\x12\x34\x00\x01\xaa\x05\x00\x01\xbb\xFE\x00\x01\xcc"
+            donl: true
+            dons: [.Some(0x1234), .Some(5), .Some(0xFE)]
+            units: [b"\xaa", b"\xbb", b"\xcc"]
+        }
+    ]
+    for c in cases {
+        let parsed = parse_aggregation(c.raw, c.donl)?
+        assert parsed.len() == c.units.len()
+        for i in 0..parsed.len() {
+            assert parsed[i].don == c.dons[i]
+            assert parsed[i].unit == c.units[i]
+        }
+    }
+}
+
+test "h265 fragmentation unit packet refuses" {
+    let cases: Vec<Refused> = [
+        Refused { raw: [], error: .ErrShortPacket }
+        Refused { raw: b"\x62", error: .ErrShortPacket }
+        Refused { raw: b"\x62\x01", error: .ErrShortPacket }
+        Refused { raw: b"\x62\x01\x93", error: .ErrShortPacket }
+        Refused { raw: b"\x80\x01\x93\xaf", error: .ErrH265CorruptedPacket }
+        Refused { raw: b"\x40\x01\x93\xaf", error: .ErrInvalidH265PacketType }
+        Refused { raw: b"\x62\x01\x93\xcc", donl: true, error: .ErrShortPacket }
+    ]
+    for c in cases { assert (try H265FragmentationUnitPacket.parse(c.raw, c.donl)).err() == .Some(c.error) }
+}
+
+test "h265 fragmentation unit packet" {
+    let raw: Vec<u8> = b"\x62\x01\x93\xaf"
+    let plain = H265FragmentationUnitPacket.parse(raw, false)?
+    assert plain.payload_header == H265NALUHeader { raw: 0x6201 }
+    assert plain.fu_header == H265FragmentationUnitHeader { raw: 0x93 }
+    assert plain.donl.is_none()
+    assert raw[plain.payload_at..].to_vec() == b"\xaf"
+    let numbered: Vec<u8> = b"\x62\x01\x93\xcc\xdd\xaf\x0d\x5a"
+    let parsed = H265FragmentationUnitPacket.parse(numbered, true)?
+    assert parsed.payload_header == H265NALUHeader { raw: 0x6201 }
+    assert parsed.fu_header == H265FragmentationUnitHeader { raw: 0x93 }
+    assert parsed.donl == .Some(0xccdd)
+    assert numbered[parsed.payload_at..].to_vec() == b"\xaf\x0d\x5a"
+}
+
+test "h265 paci packet refuses" {
+    let cases: Vec<Refused> = [
+        Refused { raw: [], error: .ErrShortPacket }
+        Refused { raw: b"\x62\x01\x93", error: .ErrShortPacket }
+        Refused { raw: b"\x80\x01\x93\xaf\xaf\xaf\xaf", error: .ErrH265CorruptedPacket }
+        Refused { raw: b"\x40\x01\x93\xaf\xaf\xaf\xaf", error: .ErrInvalidH265PacketType }
+    ]
+    for c in cases { assert (try H265PACIPacket.parse(c.raw)).err() == .Some(c.error) }
+    assert (try H265PACIPacket.parse(b"\x64\x01\x93\xaf\xaf\xaf\xaf")).is_err()
+}
+
+priv struct PaciCase { raw: Vec<u8>, a: bool = false, ctype: u8, f0: bool = false, phes: Vec<u8>, payload: Vec<u8> }
+
+test "h265 paci packet" {
+    let cases: Vec<PaciCase> = [
+        PaciCase { raw: b"\x64\x01\x64\x00\xab\xcd\xef", ctype: 50, phes: [], payload: b"\xab\xcd\xef" }
+        PaciCase { raw: b"\x64\x01\x64\x10\xff\xab\xcd\xef", ctype: 50, phes: b"\xff", payload: b"\xab\xcd\xef" }
+        PaciCase { raw: b"\x64\x01\x64\x38\xaa\xbb\x80\xab\xcd\xef", ctype: 50, f0: true, phes: b"\xaa\xbb\x80", payload: b"\xab\xcd\xef" }
+    ]
+    for c in cases {
+        let parsed = H265PACIPacket.parse(c.raw)?
+        assert parsed.payload_header == H265NALUHeader { raw: 0x6401 }
+        assert parsed.fields == be16(c.raw, 2)
+        assert parsed.a() == c.a
+        assert parsed.ctype() == c.ctype
+        assert parsed.phs_size().to_u64() == c.phes.len()
+        assert parsed.f0() == c.f0
+        assert c.raw[4..parsed.payload_at].to_vec() == c.phes
+        assert c.raw[parsed.payload_at..].to_vec() == c.payload
+    }
+}
+
+test "h265 paci packetizer" {
+    let cases: Vec<PaciCase> = [
+        PaciCase { raw: b"\x26\x01\xab\xcd\xef", ctype: 19, phes: [], payload: b"\xab\xcd\xef" }
+        PaciCase { raw: b"\x02\x01\xff\xee\xdd", ctype: 1, phes: b"\xaa", payload: b"\xff\xee\xdd" }
+        PaciCase { raw: b"\x04\x01\x11\x22\x33", ctype: 2, f0: true, phes: b"\xca\xfe\x80", payload: b"\x11\x22\x33" }
+        PaciCase { raw: b"\x80\x01\xaa", a: true, ctype: 0, phes: [], payload: b"\xaa" }
+        PaciCase { raw: b"\x12\xff\x12\x34", ctype: 9, phes: b"\x11\x22", payload: b"\x12\x34" }
+        PaciCase { raw: b"\x02\x01\xaa", ctype: 1, phes: [], payload: b"\xaa" }
+        PaciCase { raw: b"\x26\x01\xde\xad\xbe\xef", ctype: 19, f0: true, phes: b"\xAB\xCD\x85", payload: b"\xde\xad\xbe\xef" }
+    ]
+    for c in cases {
+        let packet = packetize_paci(c.raw, c.phes)?
+        assert unit_type(packet) == H265_PACI
+        let decoded = H265PACIPacket.parse(packet)?
+        assert decoded.payload_header.layer_id() == H265NALUHeader.read(c.raw).layer_id()
+        assert decoded.payload_header.tid() == H265NALUHeader.read(c.raw).tid()
+        assert decoded.a() == c.a
+        assert decoded.ctype() == c.ctype
+        assert decoded.phs_size().to_u64() == c.phes.len()
+        assert decoded.f0() == c.f0
+        assert packet[4..decoded.payload_at].to_vec() == c.phes
+        assert packet[decoded.payload_at..].to_vec() == c.payload
+    }
+    assert (try packetize_paci(b"\x02\x01\xaa", Vec.filled<u8>(32, 0))).err() == .Some(.ErrH265PACIPHESTooLong)
+}
+
+priv struct RoutedCase { raw: Vec<u8>, donl: bool = false, kind: u8 }
+
+test "h265 depacketizer routes every packet type" {
+    let refused: Vec<Refused> = [
+        Refused { raw: [], error: .ErrShortPacket }
+        Refused { raw: b"\x62\x01\x93", error: .ErrShortPacket }
+        Refused { raw: b"\x64\x01\x93\xaf", error: .ErrShortPacket }
+        Refused { raw: b"\x01\x01", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x80\x01\x93\xaf\xaf\xaf\xaf", error: .ErrH265CorruptedPacket }
+        Refused { raw: b"\x01\x01\x93\xaf", donl: true, error: .ErrShortPacket }
+        Refused { raw: b"\x60\x01\x00\x01\x00\x02\x00\x00", donl: true, error: .ErrShortPacket }
+    ]
+    for c in refused {
+        let d = H265Depacketizer {}
+        d.with_donl(c.donl)
+        assert (try unpack_h265(mut d, c.raw)).err() == .Some(c.error)
+    }
+    let accepted: Vec<RoutedCase> = [
+        RoutedCase { raw: b"\x01\x01\xab\xcd\xef", kind: 0 }
+        RoutedCase { raw: b"\x64\x01\x64\x38\xaa\xbb\x80\xab\xcd\xef", kind: H265_PACI }
+        RoutedCase { raw: b"\x62\x01\x93\xcc\xdd\xaf\x0d\x5a", donl: true, kind: H265_FRAGMENTATION }
+        RoutedCase { raw: b"\x60\x01\xcc\xdd\x00\x02\xff\xee\x77\x00\x01\xaa", donl: true, kind: H265_AGGREGATION }
+        RoutedCase { raw: b"\x26\x01\xde\xad", kind: 19 }
+        RoutedCase { raw: b"\x62\x01\x93\xaa\xbb", kind: H265_FRAGMENTATION }
+        RoutedCase { raw: b"\x60\x01\x00\x10\x00\x01\x26\x00\x00\x01\x01", donl: true, kind: H265_AGGREGATION }
+        RoutedCase { raw: b"\x62\x01\xD3\xaa\xbb", kind: H265_FRAGMENTATION }
+        RoutedCase { raw: b"\x64\x01\x64\x38\x62\x01\x93\xaa\xbb", kind: H265_PACI }
+    ]
+    for c in accepted {
+        let d = H265Depacketizer {}
+        d.with_donl(c.donl)
+        assert unit_type(c.raw) == c.kind
+        assert (try unpack_h265(mut d, c.raw)).is_ok()
+    }
+}
+
+test "h265 packetizer passes a small unit through" {
+    let units: Vec<Vec<u8>> = [b"\x02\x01\xaa\xbb\xcc", b"\x02\x01\xaa\xbb\xcc\xdd", b"\x02\x01\xaa\xbb\xcc\xdd\xee\xff"]
+    for nalu in units {
+        let p = H265Packetizer {}
+        let out = p.packetize(1200, nalu)
+        assert out == [nalu.clone()]
+        assert unpack_h265(mut H265Depacketizer {}, out[0])? == annexb([nalu.clone()])
+    }
+}
+
+test "h265 packetizer splits annex b" {
+    let p = H265Packetizer {}
+    let out = p.packetize(1200, b"\x00\x00\x00\x01\x02\x01\x11\x22\x33\x00\x00\x01\x26\x01\xaa\xbb\xcc\xdd")
+    let expected: Vec<Vec<u8>> = [b"\x02\x01\x11\x22\x33", b"\x26\x01\xaa\xbb\xcc\xdd"]
+    assert out == expected
+    let swapped = p.packetize(1200, b"\x00\x00\x01\x02\x01\x11\x22\x33\x00\x00\x00\x01\x26\x01\x44\x55")
+    let expected2: Vec<Vec<u8>> = [b"\x02\x01\x11\x22\x33", b"\x26\x01\x44\x55"]
+    assert swapped == expected2
+}
+
+/// Checks the headers of a fragmented unit's packets and that their data joins to the unit's.
+priv fn assert_fragments(packets: Vec<Vec<u8>>, nalu: Vec<u8>, mtu: u64) {
+    assert packets.len() > 1
+    let joined: Vec<u8> = nalu[..2].to_vec()
+    for i in 0..packets.len() {
+        let p: [u8] = packets[i]
+        assert p.len() <= mtu
+        assert p.len() > 3
+        assert H265NALUHeader.read(p) == H265NALUHeader.read(nalu).with_type(H265_FRAGMENTATION)
+        assert fragment_header(p).fu_type() == unit_type(nalu)
+        assert fragment_header(p).s() == (i == 0)
+        assert fragment_header(p).e() == (i == packets.len() - 1)
+        joined.push_bytes(p[3..])
+    }
+    assert joined == nalu
+}
+
+test "h265 fragments join to the original" {
+    let nalu = counting_nalu(b"\x02\x01", 60)
+    assert_fragments(H265Packetizer.packetize(mut H265Packetizer {}, 20, nalu), nalu, 20)
+    let idr = filled_nalu(b"\x26\x01", 0xff, 200)
+    assert_fragments(H265Packetizer.packetize(mut H265Packetizer {}, 100, idr), idr, 100)
+}
+
+test "h265 exact fragment boundary" {
+    let nalu = filled_nalu(b"\x26\x01", 0xaa, 1400)
+    let packets = H265Packetizer.packetize(mut H265Packetizer {}, 703, nalu)
+    assert packets.len() == 2
+    assert_fragments(packets, nalu, 703)
+}
+
+test "h265 mtu variation" {
+    let p = H265Packetizer {}
+    let nalu = counting_nalu(b"\x26\x01", 1998)
+    for mtu in [100u64, 200, 500, 1000, H265_MAX_PACKET_SIZE] { assert_fragments(p.packetize(mtu, nalu), nalu, mtu) }
+}
+
+test "h265 parameter sets share a packet" {
+    let p = H265Packetizer {}
+    assert p.packetize(1200, b"\x40\x01\x01\x02").is_empty()
+    assert p.packetize(1200, b"\x42\x01\x03\x04\x05").is_empty()
+    assert p.packetize(1200, b"\x44\x01\x06").is_empty()
+    let expected: Vec<Vec<u8>> = [
+        b"\x60\x01\x00\x04\x40\x01\x01\x02\x00\x05\x42\x01\x03\x04\x05\x00\x03\x44\x01\x06"
+        b"\x02\x01\xaa\xbb\xcc\xdd"
+    ]
+    assert p.packetize(1200, b"\x02\x01\xaa\xbb\xcc\xdd") == expected
+}
+
+test "h265 parameter sets go alone when they pass the mtu together" {
+    let p = H265Packetizer {}
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\x01\x02", b"\x42\x01\x03\x04\x05", b"\x44\x01\x06"]
+    for set in sets { assert p.packetize(1200, set).is_empty() }
+    sets.push(b"\x02\x01\xaa\xbb")
+    assert p.packetize(15, sets[3]) == sets
+    let large = [filled_nalu(b"\x40\x01", 0xAA, 100), filled_nalu(b"\x42\x01", 0xBB, 100), filled_nalu(b"\x44\x01", 0xCC, 100)]
+    for set in large { assert p.packetize(1200, set).is_empty() }
+    let packets = p.packetize(200, b"\x02\x01\xDD")
+    assert packets.len() == 4
+    for packet in packets { assert packet.len() <= 200 }
+}
+
+test "h265 fragments through the depacketizer" {
+    let nalu = counting_nalu(b"\x02\x01", 200)
+    let packets = H265Packetizer.packetize(mut H265Packetizer {}, 50, nalu)
+    assert_fragments(packets, nalu, 50)
+    assert unpack_fragments(mut H265Depacketizer {}, packets)? == annexb([nalu.clone()])
+}
+
+test "h265 mixed packets through the depacketizer" {
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\xaa\xbb\xcc", b"\x42\x01\xdd\xee\xff\x11\x22", b"\x44\x01\x33\x44"]
+    let more: Vec<Vec<u8>> = [b"\x40\x01\x01\x02\x03", b"\x42\x01\x04\x05\x06\x07", b"\x44\x01\x08\x09"]
+    let pictures: Vec<Vec<u8>> = [b"\x26\x01\x55\x66\x77\x88", b"\x02\x01\x0a\x0b\x0c"]
+    let p = H265Packetizer {}
+    let d = H265Depacketizer {}
+    let round: u64 = 0
+    for units in [move sets, move more] {
+        for set in units { assert p.packetize(1200, set).is_empty() }
+        let packets = p.packetize(1200, pictures[round])
+        assert packets.len() == 2
+        assert unpack_h265(mut d, packets[0])? == annexb(units)
+        assert unpack_h265(mut d, packets[1])? == annexb([pictures[round].clone()])
+        round += 1
+    }
+    let large = counting_nalu(b"\x26\x01", 150)
+    let packets = p.packetize(60, large)
+    assert packets.len() > 1
+    assert unpack_fragments(mut d, packets)? == annexb([large.clone()])
+}
+
+test "h265 annex b through the depacketizer" {
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\xaa\xbb", b"\x42\x01\xcc\xdd\xee", b"\x44\x01\xff"]
+    let stream = annexb(sets)
+    let p = H265Packetizer {}
+    assert p.packetize(H265_MAX_PACKET_SIZE, stream).is_empty()
+    let packets = p.packetize(H265_MAX_PACKET_SIZE, annexb([b"\x02\x01\x11\x22"]))
+    assert packets.len() == 2
+    assert unit_type(packets[0]) == H265_AGGREGATION
+    assert unit_type(packets[1]) == 1
+    stream.push_bytes(annexb([b"\x02\x01\x11\x22\x33"]))
+    let whole = p.packetize(1200, stream)
+    assert whole.len() == 2
+    let d = H265Depacketizer {}
+    assert unpack_h265(mut d, whole[0])? == annexb(sets)
+    assert unpack_h265(mut d, whole[1])? == annexb([b"\x02\x01\x11\x22\x33"])
+}
+
+test "h265 partition head and tail" {
+    let d = H265Depacketizer {}
+    let single: Vec<u8> = b"\x02\x01\xab\xcd\xef"
+    let aggregation: Vec<u8> = b"\x60\x01\x00\x04\x40\x01\xaa\xbb"
+    assert !d.is_partition_head([])
+    assert d.is_partition_head(single)
+    assert d.is_partition_head(b"\x80\x00\x00")
+    assert d.is_partition_head(b"\x62\x01\x93")
+    assert !d.is_partition_head(b"\x62\x01\x13")
+    assert !d.is_partition_head(b"\x62\x01\x53")
+    assert d.is_partition_head(aggregation)
+    assert !d.is_partition_tail(false, [])
+    assert !d.is_partition_tail(false, single)
+    assert d.is_partition_tail(true, single)
+    assert !d.is_partition_tail(false, b"\x80\x00\x00")
+    assert !d.is_partition_tail(false, b"\x62\x01\x93")
+    assert !d.is_partition_tail(false, b"\x62\x01\x13")
+    assert d.is_partition_tail(false, b"\x62\x01\x53")
+    assert d.is_partition_tail(true, aggregation)
+}
+
+test "h265 aggregation of pictures" {
+    let units: Vec<Vec<u8>> = [b"\x02\x01\xff\xff\xff", b"\x04\x01\xaa\xbb\xcc"]
+    let packet: Vec<u8> = b"\x60\x01\x00\x05\x02\x01\xff\xff\xff\x00\x05\x04\x01\xaa\xbb\xcc"
+    assert unpack_h265(mut H265Depacketizer {}, packet)? == annexb(units)
+}
+
+test "h265 donl single nal round trip" {
+    let (p, d) = with_donl()
+    let nalu: Vec<u8> = b"\x02\x01\xDE\xAD\xBE\xEF"
+    let packets = p.packetize(H265_MAX_PACKET_SIZE, nalu)
+    assert packets == [b"\x02\x01\x00\x00\xDE\xAD\xBE\xEF"]
+    assert unpack_h265(mut d, packets[0])? == annexb([nalu.clone()])
+    assert H265SingleNALUnitPacket.parse(packets[0], true)?.donl == .Some(0)
+}
+
+test "h265 donl fragmentation round trip" {
+    let (p, d) = with_donl()
+    let nalu = filled_nalu(b"\x02\x01", 0xAA, 3000)
+    let packets = p.packetize(1200, nalu)
+    assert packets.len() >= 3
+    assert unit_type(packets[0]) == H265_FRAGMENTATION
+    assert fragment_header(packets[0]) == H265FragmentationUnitHeader { raw: 0x81 }
+    assert be16(packets[0], 3) == 0
+    assert fragment_header(packets[1]) == H265FragmentationUnitHeader { raw: 0x01 }
+    assert fragment_header(packets[packets.len() - 1]) == H265FragmentationUnitHeader { raw: 0x41 }
+    assert unpack_fragments(mut d, packets)? == annexb([nalu.clone()])
+}
+
+test "h265 donl aggregation round trip" {
+    let (p, d) = with_donl()
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\x0C\x01\xFF\xFF", b"\x42\x01\x01\x50\x00\x00", b"\x44\x01\xC0\xF3\xC0\x02"]
+    assert p.packetize(H265_MAX_PACKET_SIZE, annexb(sets)).is_empty()
+    let packets = p.packetize(H265_MAX_PACKET_SIZE, annexb([b"\x02\x01\x11\x22\x33"]))
+    assert packets.len() == 2
+    let packet: [u8] = packets[0]
+    assert unit_type(packet) == H265_AGGREGATION
+    assert be16(packet, 2) == 0
+    assert be16(packet, 4) == 6
+    assert packet[12] == 0
+    let out = unpack_h265(mut d, packet)?
+    assert out.len() >= 18
+    assert out[..6].to_vec() == b"\x00\x00\x00\x01\x40\x01"
+}
+
+test "h265 donl counts units" {
+    let (p, _d) = with_donl()
+    for i in 0..3 {
+        let packets = p.packetize(H265_MAX_PACKET_SIZE, b"\x02\x01\xAA")
+        assert be16(packets[0], 2).to_u64() == i
+    }
+    let plain = H265Packetizer {}
+    assert plain.packetize(H265_MAX_PACKET_SIZE, b"\x02\x01\xDE\xAD\xBE\xEF") == [b"\x02\x01\xDE\xAD\xBE\xEF"]
+}
+
+test "h265 donl over every packet type" {
+    let format = webrtc.format.FormatParams { sprop_max_don_diff: .Some(32) }
+    let (p, d) = with_donl()
+    assert (format.sprop_max_don_diff ?? 0) > 0
+    let single: Vec<u8> = b"\x02\x01\xDE\xAD\xBE\xEF"
+    let first = p.packetize(H265_MAX_PACKET_SIZE, single)
+    assert first.len() == 1
+    assert first[0].len() == single.len() + 2
+    assert be16(first[0], 2) == 0
+    assert unpack_h265(mut d, first[0])? == annexb([single.clone()])
+
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\xAA\xBB\xCC", b"\x42\x01\xDD\xEE\xFF\x11", b"\x44\x01\x22\x33"]
+    for set in sets { assert p.packetize(H265_MAX_PACKET_SIZE, set).is_empty() }
+    let picture: Vec<u8> = b"\x26\x01\x44\x55\x66"
+    let second = p.packetize(H265_MAX_PACKET_SIZE, picture)
+    assert second.len() == 2
+    assert unit_type(second[0]) == H265_AGGREGATION
+    assert be16(second[0], 2) == 1
+    assert second[0][11] == 0
+    assert unpack_h265(mut d, second[0])? == annexb(sets)
+    assert be16(second[1], 2) == 4
+    assert unpack_h265(mut d, second[1])? == annexb([picture.clone()])
+
+    let large = filled_nalu(b"\x02\x01", 0xAA, 200)
+    let third = p.packetize(100, large)
+    assert third.len() > 1
+    assert fragment_header(third[0]).s()
+    assert be16(third[0], 3) == 5
+    let end = fragment_header(third[third.len() - 1])
+    assert end.e()
+    assert !end.s()
+    assert unpack_fragments(mut d, third)? == annexb([large.clone()])
+    assert be16(p.packetize(H265_MAX_PACKET_SIZE, b"\x02\x01\x77")[0], 2) == 6
+}
+
+test "h265 donl counting unit round trip" {
+    let (p, d) = with_donl()
+    let packets = p.packetize(H265_MAX_PACKET_SIZE, b"\x02\x01\xff\xff\xff")
+    assert packets.len() == 1
+    assert be16(packets[0], 2) == 0
+    assert !unpack_h265(mut d, packets[0])?.is_empty()
+    let large = counting_nalu(b"\x02\x01", 512)
+    let fragments = p.packetize(100, large)
+    assert be16(fragments[0], 3) == 1
+    assert unpack_fragments(mut d, fragments)? == annexb([large.clone()])
+}
+
+test "h265 donl aggregation with zero runs" {
+    let (p, _d) = with_donl()
+    let sets: Vec<Vec<u8>> = [b"\x40\x01\x00\x01\x02\x03", b"\x42\x01\x00\x01\x02\x03", b"\x44\x01\x00\x01\x02\x03"]
+    for set in sets { assert p.packetize(H265_MAX_PACKET_SIZE, set).is_empty() }
+    let packets = p.packetize(H265_MAX_PACKET_SIZE, b"\x02\x01\xAA\xBB")
+    assert packets.len() == 2
+    for packet in packets { assert packet.len() >= 2 }
+}
+
+test "h265 packetizer on odd sizes" {
+    let p = H265Packetizer {}
+    assert p.packetize(0, b"\x02\x01\xAA\xBB\xCC").is_empty()
+    assert p.packetize(H265_MAX_PACKET_SIZE, []).is_empty()
+    assert p.packetize(H265_MAX_PACKET_SIZE, b"\x02").is_empty()
+    assert p.packetize(2, filled_nalu(b"\x02\x01", 0xAA, 200)).is_empty()
+    assert p.packetize(3, filled_nalu(b"\x02\x01", 0xBB, 200)).is_empty()
+    let small = p.packetize(4, b"\x02\x01\xAA\xBB\xCC\xDD")
+    assert small.len() >= 4
+    for packet in small { assert packet.len() <= 4 }
+    let large = p.packetize(2000, filled_nalu(b"\x02\x01", 0xDD, 3000))
+    assert !large.is_empty()
+    for packet in large { assert packet.len() <= 1200 }
+    let (numbered, _d) = with_donl()
+    assert numbered.packetize(5, filled_nalu(b"\x02\x01", 0xCC, 200)).is_empty()
+    let whole = numbered.packetize(H265_MAX_PACKET_SIZE, filled_nalu(b"\x02\x01", 0xEE, 1197))
+    assert whole.len() == 1
+    assert whole[0].len() == 1201
+}
+
+test "h265 real packets" {
+    for line in REAL_PACKETS.lines() {
+        let raw = std.bytes.Bytes.new()
+        let _ = raw.push_hex_decoded(line)?
+        let _ = unpack_h265(mut H265Depacketizer {}, raw)?
+    }
+}
+
+test "h265 two parameter sets wait for the third" {
+    let p = H265Packetizer {}
+    assert p.packetize(100, b"\x40\x01\xAA").is_empty()
+    assert p.packetize(100, b"\x42\x01\xBB").is_empty()
+    let packets = p.packetize(100, b"\x01\x02\xff\xff\xff\xff\xff\xff\xff\xff")
+    assert packets == [b"\x01\x02\xff\xff\xff\xff\xff\xff\xff\xff"]
+}
+
+test "h265 paci with a one byte payload" {
+    assert unpack_h265(mut H265Depacketizer {}, b"\x64\x01\x00\x00\xAB")? == b"\x00\x00\x00\x01\xAB"
+}
+
+test "detect h265 keyframe" {
+    assert !detect_h265_keyframe([])
+    assert !detect_h265_keyframe(b"\x00")
+    for kind in [19u8, 20, 21, 16] {
+        let packet: Vec<u8> = []
+        push_be16(mut packet, H265NALUHeader.new_with_type(kind, 0, 1).raw)
+        assert detect_h265_keyframe(packet)
+    }
+    assert !detect_h265_keyframe(b"\x02\x01")
+    assert detect_h265_keyframe(b"\x60\x01\x00\x03\x26\x01\x00")
+    assert !detect_h265_keyframe(b"\x60\x01\x00\x03\x02\x01\x00")
+    assert detect_h265_keyframe(b"\x62\x01\x93\x00\x00")
+    assert !detect_h265_keyframe(b"\x62\x01\x13\x00\x00")
+    assert !detect_h265_keyframe(b"\x62\x01")
+}
+
+test "h265 packetize respects mtu" {
+    let nalu = filled_nalu(b"\x02\x01", 0xAB, 2000)
+    for mtu in [100u64, 300, 600, 1200] {
+        let pkts = H265Packetizer.packetize(mut H265Packetizer {}, mtu, nalu)
+        assert !pkts.is_empty()
+        for p in pkts { assert p.len() <= mtu }
+    }
+}

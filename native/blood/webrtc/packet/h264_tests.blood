@@ -1,0 +1,143 @@
+namespace webrtc.packet
+
+priv const LARGE_NALU: [u8; 16] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x10\x11\x12\x13\x14\x15"
+priv const MULTI_NALU: [u8; 26] = b"\x78\x00\x0f\x67\x42\xc0\x1f\x1a\x32\x35\x01\x40\x7a\x40\x3c\x22\x11\xa8\x00\x05\x68\x1a\x34\xe3\xc8\x00"
+
+priv const FIRST_PACKET: [u8; 230] = b"\x78\x00\x0f\x67\x42\xc0\x15\x8c\x8d\x40\xa0\xcb\xcf\x00\xf0\x88\x46\xa0\x00\x04\x68\xce\x3c\x80\x00\xcc\x65\xb8\x00\x04\x00\x00\x05\x39\x31\x40\x00\x40\xde\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\x4e\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xad\xdf\x27\x7d\xf7\xdf\x7d\xf5\xd7\x5d\x75\xd7\x5d\x75\xd6\xef\xae\xbb\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xb7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5c\xbd\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd6\xef\xbe\xfb\xef\xbe\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xae\xba\xeb\xaf\xe3\xff\xf0\xf7\x15\xdf\x7d\xf7\xdf\x7d\xf7\xdf\x7d\xf7\xdf\x7d\xf7\xdf\x7d\xf8"
+
+priv fn large_packets() -> Vec<Vec<u8>> {
+    [
+        b"\x1c\x80\x01\x02\x03"
+        b"\x1c\x00\x04\x05\x06"
+        b"\x1c\x00\x07\x08\x09"
+        b"\x1c\x00\x10\x11\x12"
+        b"\x1c\x40\x13\x14\x15"
+    ]
+}
+
+priv fn unpack_h264(mut d: H264Depacketizer, packets: Vec<Vec<u8>>) -> Vec<u8> fails { PacketError } {
+    let extra: webrtc.format.CodecExtra = .None
+    let out: Vec<u8> = []
+    for p in packets { d.depacketize(p, mut out, mut extra)? }
+    out
+}
+
+test "h264 payload" {
+    let small: Vec<u8> = b"\x90\x90\x90"
+    let pck = H264Packetizer {}
+    assert pck.packetize(1, []).is_empty()
+    assert pck.packetize(0, small).is_empty()
+    assert pck.packetize(1, small).is_empty()
+    let one = pck.packetize(5, small)
+    assert one.len() == 1
+    assert one[0].len() == small.len()
+    let two = pck.packetize(5, b"\x00\x00\x01\x90\x00\x00\x01\x90")
+    assert two.len() == 2
+    assert two[0].len() == 1
+    assert two[1].len() == 1
+    let large: Vec<u8> = b"\x00\x00\x01"
+    large.push_bytes(LARGE_NALU)
+    assert pck.packetize(5, large) == large_packets()
+    assert pck.packetize(5, b"\x09\x00\x00").is_empty()
+}
+
+test "h264 depacketize accepts and refuses" {
+    let refused: Vec<Vec<u8>> = [
+        []
+        b"\xFF\x00\x00"
+        b"\x78\x00\x0f\x67\x42\xc0\x1f\x1a\x32\x35\x01\x40\x7a\x40\x3c\x22\x11"
+    ]
+    for raw in refused { assert (try unpack_h264(mut H264Depacketizer {}, [raw.clone()])).is_err() }
+    let accepted: Vec<Vec<u8>> = [b"\x09\x30", b"\x0A"]
+    for raw in accepted { assert (try unpack_h264(mut H264Depacketizer {}, [raw.clone()])).is_ok() }
+}
+
+test "h264 single payload" {
+    assert unpack_h264(mut H264Depacketizer {}, [b"\x90\x90\x90"])? == b"\x00\x00\x00\x01\x90\x90\x90"
+    assert unpack_h264(mut H264Depacketizer { is_avc: true }, [b"\x90\x90\x90"])? == b"\x00\x00\x00\x03\x90\x90\x90"
+}
+
+test "h264 large out" {
+    let annexb: Vec<u8> = b"\x00\x00\x00\x01"
+    annexb.push_bytes(LARGE_NALU)
+    assert unpack_h264(mut H264Depacketizer {}, large_packets())? == annexb
+    let avc: Vec<u8> = b"\x00\x00\x00\x10"
+    avc.push_bytes(LARGE_NALU)
+    assert unpack_h264(mut H264Depacketizer { is_avc: true }, large_packets())? == avc
+}
+
+test "h264 single payload multi nalu" {
+    let packet: Vec<u8> = MULTI_NALU[..].to_vec()
+    let annexb: Vec<u8> = b"\x00\x00\x00\x01\x67\x42\xc0\x1f\x1a\x32\x35\x01\x40\x7a\x40\x3c\x22\x11\xa8\x00\x00\x00\x01\x68\x1a\x34\xe3\xc8"
+    assert unpack_h264(mut H264Depacketizer {}, [packet.clone()])? == annexb
+    let avc: Vec<u8> = b"\x00\x00\x00\x0f\x67\x42\xc0\x1f\x1a\x32\x35\x01\x40\x7a\x40\x3c\x22\x11\xa8\x00\x00\x00\x05\x68\x1a\x34\xe3\xc8"
+    assert unpack_h264(mut H264Depacketizer { is_avc: true }, [move packet])? == avc
+}
+
+test "h264 partition head" {
+    let h264 = H264Depacketizer {}
+    assert !h264.is_partition_head([])
+    assert h264.is_partition_head(b"\x01\x00")
+    assert h264.is_partition_head([H264_STAP_A, 0])
+    assert h264.is_partition_head([H264_FU_A, FU_START])
+    assert !h264.is_partition_head([H264_FU_A, FU_END])
+    assert h264.is_partition_head([H264_FU_B, FU_START])
+    assert !h264.is_partition_head([H264_FU_B, FU_END])
+}
+
+test "h264 sends SPS and PPS with the next unit" {
+    let pck = H264Packetizer {}
+    assert pck.packetize(1500, b"\x07\x00\x01").is_empty()
+    assert pck.packetize(1500, b"\x08\x02\x03").is_empty()
+    let expected: Vec<Vec<u8>> = [b"\x78\x00\x03\x07\x00\x01\x00\x03\x08\x02\x03", b"\x05\x04\x05"]
+    assert pck.packetize(1500, b"\x05\x04\x05") == expected
+}
+
+test "h264 depacketizer marks IDR" {
+    let stap: Vec<u8> = b"\x78\x00\x0f\x67\x42\xc0\x15\x8c\x8d\x40\xa0\xcb\xcf\x00\xf0\x88\x46\xa0\x00\x04\x68\xce\x3c\x80\x01\x14\x65"
+    stap.push_bytes(Vec.filled<u8>(276, 0))
+    let packets: Vec<Vec<u8>> = [b"\x85", move stap, b"\x7c\x45"]
+    let pck = H264Depacketizer {}
+    for p in packets {
+        let extra: webrtc.format.CodecExtra = .None
+        let out: Vec<u8> = []
+        pck.depacketize(p, mut out, mut extra)?
+        assert extra is .H264(true)
+    }
+}
+
+test "h264 first packet of a real stream" {
+    let pck = H264Depacketizer {}
+    let extra: webrtc.format.CodecExtra = .None
+    let out: Vec<u8> = []
+    pck.depacketize(FIRST_PACKET, mut out, mut extra)?
+    assert extra is .H264(true)
+}
+
+test "h264 aggregation of one empty unit" {
+    assert unpack_h264(mut H264Depacketizer {}, [b"\x18\x00\x00"])?.is_empty()
+}
+
+test "detect h264 keyframe" {
+    assert !detect_h264_keyframe([])
+    assert detect_h264_keyframe(b"\x65\x00\x00")
+    assert !detect_h264_keyframe(b"\x41\x00\x00")
+    assert !detect_h264_keyframe(b"\x67\x00\x00")
+    assert !detect_h264_keyframe(b"\x68\x00\x00")
+    assert detect_h264_keyframe(b"\x18\x00\x02\x67\xAA\x00\x02\x65\xBB")
+    assert !detect_h264_keyframe(b"\x18\x00\x02\x67\xAA\x00\x02\x68\xBB")
+    assert detect_h264_keyframe(b"\x7C\x85\x00\x00")
+    assert !detect_h264_keyframe(b"\x7C\x81\x00\x00")
+    assert !detect_h264_keyframe(b"\x7C\x05\x00\x00")
+    assert !detect_h264_keyframe(b"\x7C")
+}
+
+test "h264 packetize respects mtu" {
+    let payload = Vec.filled<u8>(2001, 0xAB)
+    payload[0] = 5
+    for mtu in [100u64, 300, 600, 1200] {
+        let pkts = H264Packetizer.packetize(mut H264Packetizer {}, mtu, payload)
+        assert !pkts.is_empty()
+        for p in pkts { assert p.len() <= mtu }
+    }
+}

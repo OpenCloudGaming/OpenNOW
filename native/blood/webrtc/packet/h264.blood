@@ -1,0 +1,167 @@
+/// H.264 over RTP (RFC 6184).
+namespace webrtc.packet
+
+pub const H264_IDR: u8 = 5
+pub const H264_SPS: u8 = 7
+pub const H264_PPS: u8 = 8
+pub const H264_AUD: u8 = 9
+pub const H264_FILLER: u8 = 12
+pub const H264_STAP_A: u8 = 24
+pub const H264_FU_A: u8 = 28
+pub const H264_FU_B: u8 = 29
+
+pub const FU_START: u8 = 0x80
+pub const FU_END: u8 = 0x40
+
+priv const NALU_TYPE: u8 = 0x1F
+priv const NALU_REF_IDC: u8 = 0x60
+priv const STAP_A_HEADER: u8 = 0x78
+priv const FU_A_HEADER_SIZE: u64 = 2
+
+/// Whether an RTP payload holds an IDR unit or the start of one.
+pub fn detect_h264_keyframe(payload: [u8]) -> bool {
+    if payload.is_empty() { return false }
+    let kind = payload[0] & NALU_TYPE
+    if kind == H264_FU_A {
+        return payload.len() >= FU_A_HEADER_SIZE && payload[1] & FU_START != 0 && payload[1] & NALU_TYPE == H264_IDR
+    }
+    if kind != H264_STAP_A { return kind == H264_IDR }
+    let at: u64 = 1
+    while at + 2 <= payload.len() {
+        let size = be16(payload, at).to_u64()
+        at += 2
+        if at + size > payload.len() { break }
+        if at < payload.len() && payload[at] & NALU_TYPE == H264_IDR { return true }
+        at += size
+    }
+    false
+}
+
+/// Holds SPS and PPS back until the next picture, then sends the pair in one packet before it.
+pub struct H264Packetizer {
+    priv sps: Option<Vec<u8>> = .None
+    priv pps: Option<Vec<u8>> = .None
+}
+
+pub fn H264Packetizer.packetize(mut p: H264Packetizer, mtu: u64, payload: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if payload.is_empty() || mtu == 0 { return out }
+    let unit = first_nal_unit(payload)
+    p.emit(payload[unit.from..unit.to], mtu, mut out)
+    while unit.next is .Some(from) {
+        unit = nal_unit_from(payload, from)
+        p.emit(payload[unit.from..unit.to], mtu, mut out)
+    }
+    out
+}
+
+priv fn H264Packetizer.emit(mut p: H264Packetizer, nalu: [u8], mtu: u64, mut out: Vec<Vec<u8>>) {
+    if nalu.is_empty() { return }
+    let kind = nalu[0] & NALU_TYPE
+    if kind == H264_AUD || kind == H264_FILLER { return }
+    if kind == H264_SPS {
+        p.sps = .Some(nalu.to_vec())
+        return
+    }
+    if kind == H264_PPS {
+        p.pps = .Some(nalu.to_vec())
+        return
+    }
+    if p.sps.is_some() && p.pps.is_some() {
+        if p.sps is .Some(sps) {
+            if p.pps is .Some(pps) {
+                let size = 5 + sps.len() + pps.len()
+                if size <= mtu {
+                    let stap = Vec.with_capacity<u8>(size)
+                    stap.push(STAP_A_HEADER)
+                    push_be16(mut stap, sps.len().to_u16())
+                    stap.push_bytes(sps)
+                    push_be16(mut stap, pps.len().to_u16())
+                    stap.push_bytes(pps)
+                    out.push(move stap)
+                }
+            }
+        }
+        p.sps = .None
+        p.pps = .None
+    }
+    if nalu.len() <= mtu {
+        out.push(nalu.to_vec())
+        return
+    }
+    if mtu <= FU_A_HEADER_SIZE { return }
+    let room = mtu - FU_A_HEADER_SIZE
+    out.reserve((nalu.len() - 2) / room + 1)
+    let indicator = H264_FU_A | (nalu[0] & NALU_REF_IDC)
+    let at: u64 = 1
+    while at < nalu.len() {
+        let end = at + std.num.min(room, nalu.len() - at)
+        let fu = Vec.with_capacity<u8>(FU_A_HEADER_SIZE + end - at)
+        fu.push(indicator)
+        fu.push(if at == 1 { kind | FU_START } else if end == nalu.len() { kind | FU_END } else { kind })
+        fu.push_bytes(nalu[at..end])
+        out.push(move fu)
+        at = end
+    }
+}
+
+pub struct H264Depacketizer {
+    /// Writes a four-byte length before each unit instead of a start code.
+    pub is_avc: bool = false
+    priv fu: Vec<u8> = []
+}
+
+priv fn H264Depacketizer.push_prefix(d: H264Depacketizer, len: u64, mut out: Vec<u8>) {
+    if d.is_avc {
+        push_be16(mut out, (len >> 16).to_u16())
+        push_be16(mut out, len.to_u16())
+    } else {
+        out.push_bytes(ANNEXB_START_CODE)
+    }
+}
+
+priv fn mark_h264(mut extra: webrtc.format.CodecExtra, kind: u8) {
+    extra = .H264(kind == H264_IDR || extra is .H264(true))
+}
+
+/// Appends the units in `packet` to `out`. A fragmented unit is written when its last piece arrives.
+pub fn H264Depacketizer.depacketize(mut d: H264Depacketizer, packet: [u8], mut out: Vec<u8>, mut extra: webrtc.format.CodecExtra) fails { PacketError } {
+    if packet.is_empty() { fail .ErrShortPacket }
+    let kind = packet[0] & NALU_TYPE
+    if kind == H264_FU_A {
+        if packet.len() < FU_A_HEADER_SIZE { fail .ErrShortPacket }
+        d.fu.push_bytes(packet[FU_A_HEADER_SIZE..])
+        if packet[1] & FU_END == 0 { return }
+        let unit_kind = packet[1] & NALU_TYPE
+        mark_h264(mut extra, unit_kind)
+        d.push_prefix(d.fu.len() + 1, mut out)
+        out.push((packet[0] & NALU_REF_IDC) | unit_kind)
+        out.push_bytes(d.fu)
+        d.fu.clear()
+    } else if kind == H264_STAP_A {
+        let at: u64 = 1
+        while at + 1 < packet.len() {
+            let size = be16(packet, at).to_u64()
+            at += 2
+            if size > packet.len() - at { fail .StapASizeLargerThanBuffer { size, buffer: packet.len() - at } }
+            if at < packet.len() {
+                mark_h264(mut extra, packet[at] & NALU_TYPE)
+                d.push_prefix(size, mut out)
+                out.push_bytes(packet[at..at + size])
+                at += size
+            }
+        }
+    } else if kind >= 1 && kind <= 23 {
+        mark_h264(mut extra, kind)
+        d.push_prefix(packet.len(), mut out)
+        out.push_bytes(packet)
+    } else {
+        fail .NaluTypeIsNotHandled(kind)
+    }
+}
+
+pub fn H264Depacketizer.is_partition_head(_d: H264Depacketizer, packet: [u8]) -> bool {
+    if packet.len() < 2 { return false }
+    let kind = packet[0] & NALU_TYPE
+    if kind == H264_FU_A || kind == H264_FU_B { packet[1] & FU_START != 0 } else { true }
+}
