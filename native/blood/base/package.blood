@@ -23,6 +23,7 @@ Package {
             "RegGetValueW"
             "SCDynamicStoreCopyProxies"
             "CF*"
+            "tzset"
             "pthread_self"
             "pthread_detach"
         ]

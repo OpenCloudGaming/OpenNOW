@@ -8,6 +8,7 @@ pub struct ProxySettings { pub http: str = "", pub https: str = "", pub bypass: 
 @derive(Copy) @repr(transparent) pub struct CfRef { priv raw: u64 }
 
 pub shareable extern service SystemSettings {
+    @target(os = "linux", os = "macos") fn reread_zone() = "tzset";
     @target(os = "windows") fn read_registry(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: Option<std.ffi.Ptr<u32>>, @ptr mut data: [u8], mut size: u32) -> i32 = "RegGetValueW";
     @target(os = "macos") fn copy_proxies(store: Option<CfRef>) -> Option<CfRef> = "SCDynamicStoreCopyProxies";
     @target(os = "macos") fn value_of(dictionary: CfRef, key: CfRef) -> Option<CfRef> = "CFDictionaryGetValue";
