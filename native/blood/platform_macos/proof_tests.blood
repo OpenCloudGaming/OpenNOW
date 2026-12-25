@@ -44,20 +44,6 @@ pub fn proof_output(refcon: Option<std.ffi.Ptr<u8>>, _source: Option<std.ffi.Ptr
     }
 }
 
-@target(os: "macos")
-priv extern service Metal {
-    fn system_device() -> Option<Ref> = "MTLCreateSystemDefaultDevice";
-    @objc("newCommandQueue") fn new_queue(device: Ref) -> Option<Ref>;
-    @objc("commandBuffer") fn command_buffer(queue: Ref) -> Option<Ref>;
-    @objc("addCompletedHandler:") fn on_completed(command: Ref, block: objc.ObjcBlock<fn(Ref) -> ()>);
-    @objc("commit") fn commit(command: Ref);
-    @objc("waitUntilCompleted") fn wait(command: Ref);
-    @objc("status") fn status(command: Ref) -> u64;
-    @objc("name") fn name(device: Ref) -> Option<Ref>;
-    @objc("UTF8String") fn text(value: Ref) -> Option<str>;
-    @objc_block("repeatable") fn block(f: Ref -> ()) -> objc.ObjcBlock<fn(Ref) -> ()>;
-}
-
 priv fn publish_frames(move frames: Shared<Mutex<ProofFrames>>) -> u64 {
     match move std.hot.try_box_new_shared<Shared<Mutex<ProofFrames>>>(move frames) {
         .Ok(handle) => handle
