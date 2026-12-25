@@ -19,6 +19,6 @@ echo 'fn main() { opennow_streamer_platform_linux::frame_producer_parity(); }' >
 echo 'pub fn frame_producer_parity() { frame_producer::parity(); }' >> "$crate/src/lib.rs"
 echo 'pub(crate) fn parity() { sand::parity::run(); }' >> "$crate/src/frame_producer.rs"
 printf '#[path = "parity.rs"]\npub(super) mod parity;\n' >> "$crate/src/frame_producer/sand.rs"
-(cd "$work" && cargo build --release --quiet --bin parity)
+(cd "$work" && CARGO_TARGET_DIR="$work/target" cargo build --release --quiet --bin parity)
 (cd "$blood_root" && BLOOD_CPU=generic blood build platform_linux.parity.main -o "$work/blood-parity")
 python3 "$here/cases.py" "$work/target/release/parity" "$work/blood-parity"

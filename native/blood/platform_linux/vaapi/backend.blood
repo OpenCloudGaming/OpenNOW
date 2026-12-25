@@ -160,7 +160,11 @@ pub fn Backend.run(mut b: Backend, parser: platform_linux.h264.Parser, command: 
         .Submit { picture } => {
             let i = b.index(picture)?
             b.pictures[i].shown_size = b.shown_size
-            b.va.submit(b.pictures[i].context, b.pictures[i].surface, b.pictures[i].buffers)?
+            let submitted = try b.va.submit(b.pictures[i].context, b.pictures[i].surface, b.pictures[i].buffers)
+            // Intel's driver fails a picture of several slices when these still exist while the next picture's
+            // are made. Rust freed them a little later and failed at the second key frame.
+            for id in std.mem.take(mut b.pictures[i].buffers) { b.va.destroy_buffer(id) }
+            submitted?
         },
     }
 }

@@ -87,7 +87,13 @@ def whole(streams):
         yield f"{name} reconfigured to another size", first + b"".join(play[:12]) + reconfigure(640, 360) + b"".join(frame(codec, 12 + i, unit) for i, unit in enumerate(larger))
         yield f"{name} colours", start(codec, 176, 144) + b"".join(frame(codec, i, unit) for i, unit in enumerate(colours))
         yield f"{name} ten bits", start(codec, 160, 120) + b"".join(frame(codec, i, unit) for i, unit in enumerate(deep))
+        for size in "176x144", "322x182":
+            # swscale converts these, with other code on each processor.
+            wide = encode(codec, size, "-pix_fmt", "yuv422p", frames=8)
+            yield f"{name} 4:2:2 {size}", start(codec, *map(int, size.split("x"))) + b"".join(frame(codec, i, unit) for i, unit in enumerate(wide))
         yield f"{name} as the other codec", start(HEVC - codec, 320, 180) + b"".join(play[:10])
+    slices = encode(H264, "320x180", "-x264-params", "sliced-threads=0:slices=3")
+    yield "h264 three slices", start(H264, 320, 180) + b"".join(frame(H264, i, unit) for i, unit in enumerate(slices))
     yield "no size", start(H264, 0, 180)
     yield "odd size", start(H264, 321, 181) + frame(H264, 0, streams[H264][0])
     yield "av1 junk", start(AV1, 320, 180) + frame(AV1, 0, b"\x12\0\x0a\x01\0", 1)
