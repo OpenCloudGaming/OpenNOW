@@ -1,0 +1,43 @@
+/// Runs one ported function over the lines of standard input and prints one result per line, so
+/// its output can be compared with the Rust function's on the same input.
+namespace core_gfn.parity
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("input or output failed: $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("input is not UTF-8")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let name: str = if args.is_empty() { "" } else { args[0].clone() }
+    let input = std.sys.Stdio.read_all_bytes(1024 * 1024 * 1024)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if name == "qr" { qr(line, mut out) } else {
+            std.sys.Stdio.eprintln("unknown function: $name")
+            return 2
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+/// Hex bytes in, rows joined with `/` out, `ERR` when they do not fit.
+priv fn qr(line: str, mut out: std.bytes.Bytes) {
+    let data = std.enc.hex_decode_vec(line) ?? []
+    try {
+        let rows = core_gfn.qr.rows(data)?
+        out.push_str(std.text.join(rows, "/"))
+    } catch { core_gfn.qr.TooLong { .. } => out.push_str("ERR") }
+}
