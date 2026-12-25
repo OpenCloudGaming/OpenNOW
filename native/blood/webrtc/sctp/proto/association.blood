@@ -471,8 +471,11 @@ priv fn begin_forward_tsn(mut a: Association, new_cumulative_tsn: u32) -> bool {
         a.timers.stop(.Ack)
         return false
     }
-    a.received.forget_through(new_cumulative_tsn)
-    a.peer_last_tsn = new_cumulative_tsn
+    // A TSN exactly half the number space away is neither before nor after.
+    if sna32lt(a.peer_last_tsn, new_cumulative_tsn) {
+        a.received.forget_through(new_cumulative_tsn)
+        a.peer_last_tsn = new_cumulative_tsn
+    }
     true
 }
 

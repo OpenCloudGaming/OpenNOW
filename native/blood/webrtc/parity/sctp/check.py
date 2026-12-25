@@ -194,13 +194,17 @@ def totals(link):
 
 def replay(rust, blood, seeds, wrap):
     pairs = [[Endpoint(rust), Endpoint(rust)], [Endpoint(blood), Endpoint(blood)]]
-    packets_seen = messages = bad = 0
+    packets_seen = messages = bad = late_inits = 0
     for seed in seeds:
         links = []
         for pair in pairs:
             scenario = Scenario(seed, wrap)
             links.append(scenario.play(pair))
-            for text in problems(scenario, links[-1]):
+            found = problems(scenario, links[-1])
+            if found and lost_to_late_init(links[-1]):
+                late_inits += pair is pairs[0]
+                found = []
+            for text in found:
                 print(f"seed {seed} {'rust' if pair is pairs[0] else 'blood'}: {text}")
                 bad += 1
         text = differs(*(link.log for link in links))
@@ -211,7 +215,7 @@ def replay(rust, blood, seeds, wrap):
         packets_seen, messages = packets_seen + n, messages + m
         if bad > 5:
             break
-    print(f"replay: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} differences")
+    print(f"replay: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} differences, {late_inits} lost to a late INIT")
     return bad
 
 

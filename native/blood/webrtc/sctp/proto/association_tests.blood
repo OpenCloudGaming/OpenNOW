@@ -839,6 +839,10 @@ test "a forward tsn moves the cumulative tsn" {
     skip(mut c, 1, 0, 1)?
     assert c.peer_last_tsn == 1 && c.immediate_ack_triggered
 
+    let half = established()
+    skip(mut half, 0x8000_0000, 0, 1)?
+    assert half.peer_last_tsn == 0
+
     let d = established()
     skip(mut d, 0, 0, 1)?
     assert d.peer_last_tsn == 0 && d.ack_state == .Immediate
