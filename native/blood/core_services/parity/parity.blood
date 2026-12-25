@@ -2,9 +2,9 @@
 /// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
 namespace core_services.parity
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.os.Libc, core_services.media.Sys } { run() } }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } { run() } }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } {
     try {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let redactor = core_services.diagnostics.Redactor.new()
@@ -31,7 +31,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Onl
 }
 
 priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure, core_app.json.Error } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure, core_app.json.Error } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -50,12 +50,38 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "drop-evidence" { return .Some(core_services.diagnostics.embedded_drop_evidence(value).to_text()) }
     if operation == "log-files" { return .Some(log_files(value)?) }
     if operation == "analytics" { return .Some(analytics(value)?) }
+    if operation == "discord" { return .Some(match try core_services.discord.activity_payload(value) { .Ok(activity) => activity.to_text(), .Err(e) => e.message.clone() }) }
+    if operation == "discord-live" { return .Some(discord_live(value)?) }
     if operation == "thanks" { return .Some(thanks(value)) }
     if operation == "artwork" { return .Some(artwork(value)?) }
     if operation == "media" { return .Some(media(value)?) }
     if operation == "reports" { return .Some(reports(value)?) }
     if operation == "profiles" { return .Some(profiles(value)?) }
     .None
+}
+
+/// Runs the steps against whatever answers in the given directory, or on the pipe on Windows.
+priv fn discord_live(input: core_app.json.Value) -> str needs { base.net.Online, std.os.Libc, core_services.discord.Sys } fails { std.Malformed } {
+    let environment = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", input.index("directory").str_or(""))])?
+    let service = provide { std.sys.Env.Fixed(move environment) } { core_services.discord.DiscordService.new() }
+    defer core_services.discord.DiscordService.release(move service)
+    provide { std.tasks.PoolTasks } { scope {
+        let worker = fork { service.run() }
+        let out = ""
+        let steps = input.index("steps")
+        for i in 0..steps.len() {
+            let step = steps.index_at(i)
+            if step.index("pause").as_u64() is .Some(pause) {
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+                continue
+            }
+            match try service.sync(step.to_value()) { .Ok(status) => out.push(status.to_text()), .Err(e) => out.push(e.message) }
+            out.push("\n")
+        }
+        service.shutdown()
+        std.tasks.Task.join_ok(move worker)
+        out
+    } }
 }
 
 /// Runs the steps against a service in the working directory and describes what each left behind.
@@ -194,7 +220,7 @@ priv fn analytics(input: core_app.json.Value) -> str
 }
 
 priv fn reports(input: core_app.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, core_app.Failure } {
+    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, core_app.Failure } {
     let reporter = core_services.bug_reports.BugReporter.new()
     defer core_services.bug_reports.BugReporter.release(move reporter)
     let out = "${core_services.bug_reports.enabled(input.index("settings").to_value())}"

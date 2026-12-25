@@ -1,0 +1,295 @@
+/// Shows the game being played in Discord, over the local connection the Discord app offers.
+///
+/// Callers say what should be shown. A worker keeps one connection open for as long as there is something
+/// to show, because Discord drops the activity when the connection ends, and restores it when Discord
+/// restarts.
+namespace core_services.discord
+
+const MAX_WAITERS: u64 = 8
+const SERVICE_FRAME_BUDGET: u64 = 32
+const SERVICE_TICK: std.time.Duration = std.time.millis(500)
+const READ_SLICE: std.time.Duration = std.time.millis(100)
+const ACKNOWLEDGE_NS: u64 = 1_000_000_000
+/// The wait before each new attempt. The last one repeats.
+const RETRY_MS: [i64; 7] = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000]
+
+const UNAVAILABLE: str = "Discord presence worker is unavailable"
+const WORKER_STOPPED: str = "Discord presence worker stopped"
+
+priv struct Desired {
+    activity: core_app.json.Value
+    signature: str
+}
+
+priv linear struct Mail {
+    desired: Option<Desired>
+    /// Who waits for the next outcome.
+    waiters: Vec<std.sync.Sink<core_app.json.Value>>
+}
+
+pub struct DiscordService {
+    priv directories: Vec<str>
+    priv mail: Mutex<Mail>
+    /// Holds one message while there is new mail, and is closed to stop the worker.
+    priv wake: std.sync.Channel<()>
+}
+
+pub fn DiscordService.new() -> DiscordService needs { std.sys.Env } { with_directories(candidate_directories()) }
+
+priv fn with_directories(directories: Vec<str>) -> DiscordService {
+    DiscordService {
+        directories: directories.clone()
+        mail: Mutex.new(Mail { desired: .None, waiters: Vec.new_linear() })
+        wake: std.sync.Channel.new(1)
+    }
+}
+
+/// Only once [[DiscordService.run]] has returned.
+pub fn DiscordService.release(move d: DiscordService) {
+    let DiscordService { directories: _, mail, wake } = move d
+    let Mail { desired: _, waiters } = Mutex.into_inner(move mail)
+    dismiss(move waiters)
+    std.sync.Channel.release(move wake)
+}
+
+/// Ends the worker, which closes the connection and so removes the activity.
+pub fn DiscordService.shutdown(d: DiscordService) { d.wake.close() }
+
+/// Shows the activity in `params`, or removes it when they are not `enabled`. Waits at most a second.
+pub fn DiscordService.sync(d: DiscordService, params: core_app.json.Value) -> core_app.json.Value fails { core_app.Failure } {
+    if !params.index("enabled").is_true() { return d.clear()? }
+    let activity = activity_payload(params)?
+    let signature = activity.to_text()
+    request(d, .Some(Desired { activity, signature }))?
+}
+
+pub fn DiscordService.clear(d: DiscordService) -> core_app.json.Value fails { core_app.Failure } { request(d, .None)? }
+
+priv fn request(d: DiscordService, move desired: Option<Desired>) -> core_app.json.Value fails { core_app.Failure } {
+    if d.wake.is_closed() { fail core_app.Failure.new(UNAVAILABLE) }
+    let answer = std.sync.Channel.new<core_app.json.Value>(1)
+    defer std.sync.Channel.release(move answer)
+    d.mail.with { mut mail => post(mut mail, move desired, answer.sink()) }
+    let _ = d.wake.try_send(())
+    match move answer.recv_timeout(ACKNOWLEDGE_NS) { .Ok(status) => status, .Err(_) => pending_status() }
+}
+
+/// Replaces what should be shown. Beyond the limit the oldest waiter is let go.
+priv fn post(mut mail: Mail, move desired: Option<Desired>, move waiter: std.sync.Sink<core_app.json.Value>) {
+    mail.desired = move desired
+    let over: u64 = if mail.waiters.len_linear() < MAX_WAITERS { 0 } else { mail.waiters.len_linear() + 1 - MAX_WAITERS }
+    let kept = Vec.new_linear<std.sync.Sink<core_app.json.Value>>()
+    std.mem.replace(mut mail.waiters, Vec.new_linear()).drain_with { move w =>
+        if over > 0 {
+            over -= 1
+            let_go(move w)
+        } else {
+            kept.push_linear(move w)
+        }
+    }
+    dismiss(std.mem.replace(mut mail.waiters, move kept))
+    mail.waiters.push_linear(move waiter)
+}
+
+/// Lets waiters go without an answer.
+priv fn dismiss(move waiters: Vec<std.sync.Sink<core_app.json.Value>>) { waiters.drain_with { move w => let_go(move w) } }
+
+priv fn let_go(move waiter: std.sync.Sink<core_app.json.Value>) {
+    waiter.close()
+    std.sync.Sink.release(move waiter)
+}
+
+priv fn reply(move waiters: Vec<std.sync.Sink<core_app.json.Value>>, status: core_app.json.Value) {
+    waiters.drain_with { move w =>
+        let _ = w.try_send(status.clone())
+        let_go(move w)
+    }
+}
+
+priv fn pending_status() -> core_app.json.Value {
+    core_app.json.literal("{\"connected\":false,\"timedOut\":true,\"pending\":true}")
+}
+
+priv linear struct Worker {
+    connection: Option<Connection>
+    /// The signature of the activity Discord shows.
+    applied: Option<str>
+    /// The monotonic time of the next attempt to connect.
+    retry_at: Option<u64>
+    retries: u64
+}
+
+/// Keeps Discord showing what was asked for, until [[DiscordService.shutdown]]. Run it in a `fork`.
+pub fn DiscordService.run(d: DiscordService) needs { base.net.Online, std.os.Libc, Sys } {
+    let w = Worker { connection: .None, applied: .None, retry_at: .None, retries: 0 }
+    while !d.wake.is_closed() {
+        let tick = std.sys.Clock.now() + SERVICE_TICK.ns.to_u64()
+        let (desired, waiters) = d.mail.with { mut mail =>
+            (copy_of(mail.desired), std.mem.replace(mut mail.waiters, Vec.new_linear()))
+        }
+        if waiters.is_empty_linear() && !retry_due(w, desired) {
+            dismiss(move waiters)
+        } else {
+            reply(move waiters, converge(d, mut w, desired))
+        }
+        if !serve_connection(d, mut w, tick) { wait_for_mail(d, w, tick) }
+    }
+    disconnect(mut w)
+    let Worker { connection, .. } = move w
+    if move connection is .Some(c) { close_connection(move c) }
+    let waiters = d.mail.with { mut mail => std.mem.replace(mut mail.waiters, Vec.new_linear()) }
+    reply(move waiters, disconnected(WORKER_STOPPED))
+}
+
+priv fn copy_of(desired: Option<Desired>) -> Option<Desired> {
+    match desired { .Some(x) => .Some(Desired { activity: x.activity.clone(), signature: x.signature.clone() }), .None => .None }
+}
+
+priv fn disconnect(mut w: Worker) needs { base.net.Online, Sys } {
+    w.applied = .None
+    match move w.connection.take() { .Some(c) => close_connection(move c), .None => {} }
+}
+
+/// Puts the connection back after a call.
+priv fn keep_connection(mut w: Worker, move c: Connection) needs { base.net.Online, Sys } {
+    match move std.mem.replace(mut w.connection, .Some(move c)) { .Some(old) => close_connection(move old), .None => {} }
+}
+
+priv fn retry_due(w: Worker, desired: Option<Desired>) -> bool needs { std.sys.Clock } {
+    if w.connection.is_some() || desired.is_none() { return false }
+    match w.retry_at { .Some(at) => std.sys.Clock.now() >= at, .None => true }
+}
+
+priv fn schedule_retry(mut w: Worker) needs { std.sys.Clock } {
+    let delay = RETRY_MS[std.num.min(w.retries, RETRY_MS.len() - 1)]
+    w.retries += 1
+    w.retry_at = .Some(std.sys.Clock.now() + delay.to_u64() * 1_000_000)
+}
+
+priv fn forget_retries(mut w: Worker) {
+    w.retry_at = .None
+    w.retries = 0
+}
+
+/// Makes Discord show `desired` and answers what came of it.
+priv fn converge(d: DiscordService, mut w: Worker, desired: Option<Desired>) -> core_app.json.Value
+    needs { base.net.Online, std.os.Libc, Sys } {
+    let .Some(wanted) = desired else { return withdraw(d, mut w) }
+    if w.applied is .Some(shown) {
+        if shown == wanted.signature { return core_app.json.literal("{\"connected\":true,\"unchanged\":true}") }
+    }
+    match try show(d, mut w, wanted) {
+        .Ok(_) => core_app.json.literal("{\"connected\":true,\"unchanged\":false}")
+        .Err(failure) => {
+            disconnect(mut w)
+            schedule_retry(mut w)
+            status_of(failure)
+        }
+    }
+}
+
+priv fn show(d: DiscordService, mut w: Worker, wanted: Desired) needs { base.net.Online, std.os.Libc, Sys } fails { Failure } {
+    let c = match move w.connection.take() {
+        .Some(c) => move c
+        .None => connect(d.directories) { d.wake.is_closed() }?
+    }
+    let shown = try set_activity(mut c, wanted.activity) { d.wake.is_closed() }
+    keep_connection(mut w, move c)
+    shown?
+    w.applied = .Some(wanted.signature.clone())
+    forget_retries(mut w)
+}
+
+/// Removes the activity and closes the connection.
+priv fn withdraw(d: DiscordService, mut w: Worker) -> core_app.json.Value needs { base.net.Online, Sys } {
+    let connected = w.connection.is_some()
+    if move w.connection.take() is .Some(c) {
+        if w.applied.is_some() { let _ = try set_activity(mut c, .Null) { d.wake.is_closed() } }
+        close_connection(move c)
+        w.applied = .None
+        forget_retries(mut w)
+    }
+    core_app.json.Object.new().with("connected", .Bool(connected)).with("cleared", .Bool(true)).into_value()
+}
+
+priv fn is_wanted(d: DiscordService) -> bool { d.mail.with { mut mail => mail.desired.is_some() } }
+
+/// Answers Discord's own messages for a moment. True when new mail came in.
+priv fn serve_connection(d: DiscordService, mut w: Worker, tick: u64) -> bool needs { base.net.Online, Sys } {
+    let .Some(c) = move w.connection.take() else { return false }
+    let failed = false
+    let mail = false
+    for _ in 0..SERVICE_FRAME_BUDGET {
+        let now = std.sys.Clock.now()
+        if now >= tick { break }
+        if d.wake.try_recv().is_ok() { mail = true; break }
+        let left = std.time.Duration { ns: std.num.min(READ_SLICE.ns, (tick - now).to_i64()) }
+        match try poll(mut c, base.net.Deadline.after(left), { => d.wake.is_closed() }) {
+            .Ok(.Some(frame)) => if (try react(mut c, frame, { => d.wake.is_closed() })).is_err() { failed = true; break }
+            .Ok(.None) => break
+            .Err(_) => { failed = true; break }
+        }
+    }
+    keep_connection(mut w, move c)
+    if failed {
+        disconnect(mut w)
+        if is_wanted(d) { schedule_retry(mut w) }
+    }
+    mail
+}
+
+/// Waits for new mail, or until the connection or the next attempt needs attention.
+priv fn wait_for_mail(d: DiscordService, w: Worker, tick: u64) needs { std.sys.Clock } {
+    let until = if w.connection.is_some() { tick } else if is_wanted(d) { w.retry_at ?? 0 } else {
+        let _ = try d.wake.recv()
+        return
+    }
+    let now = std.sys.Clock.now()
+    if until > now { let _ = d.wake.recv_timeout(until - now) }
+}
+
+/// The activity as Discord takes it, holding nothing but the game and how the session stands.
+pub fn activity_payload(params: core_app.json.Value) -> core_app.json.Value fails { core_app.Failure } {
+    let name = core_services.text.trim(params.index("gameName").str_or(""))
+    if name.is_empty() { fail core_app.Failure.new("Discord activity requires a game name") }
+    let title = core_services.text.take_chars(name, 128)
+    let kind = params.index("kind").str_or("streaming")
+    let state = match kind {
+        "queued" => match params.index("queuePosition").as_u64() {
+            .Some(position) => if position > 0 { "In queue (#$position)" } else { "In queue" }
+            .None => "In queue"
+        }
+        "starting" => "Starting stream"
+        "streaming" => "Streaming via OpenNOW"
+        _ => fail core_app.Failure.new("Unsupported Discord activity kind")
+    }
+    let activity = core_app.json.Object.new()
+        .with("details", core_app.json.string(title))
+        .with("state", core_app.json.string(state))
+        .with("instance", .Bool(false))
+    if kind == "streaming" {
+        let started = params.index("startTimestampMs").as_u64() ?? 0
+        if started > 0 {
+            activity.put("timestamps", core_app.json.Object.new().with("start", core_app.json.u64(started / 1000)).into_value())
+        }
+    }
+    let image = params.index("gameImageUrl").str_or("")
+    if image.starts_with("https://") && image.len() <= 2_048 && !image.contains("\r") && !image.contains("\n") {
+        let assets = core_app.json.Object.new().with("large_image", core_app.json.string(image)).with("large_text", core_app.json.string(title))
+        activity.put("assets", assets.into_value())
+    }
+    activity.into_value()
+}
+
+/// Where the Discord app may have put its socket. Windows has a fixed place instead.
+priv fn candidate_directories() -> Vec<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return [] }
+    let directories: Vec<str> = []
+    for name in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if std.sys.Env.var(name) is .Some(path) {
+            if !path.is_empty() && !directories.contains(path) { directories.push(path.clone()) }
+        }
+    }
+    if !directories.contains("/tmp") { directories.push("/tmp") }
+    directories
+}

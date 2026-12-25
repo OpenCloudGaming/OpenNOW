@@ -1,0 +1,103 @@
+namespace core_services.discord
+
+/// The named pipe calls `std` does not offer.
+@target(os = "windows")
+pub shareable extern service Sys {
+    fn last_error() -> u32 = "GetLastError";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn open(@ptr path: [u16], access: u32, share: u32, security: Option<Address>, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn set_mode(handle: u64, mut mode: u32, collect: Option<Address>, timeout: Option<Address>) -> i32 = "SetNamedPipeHandleState";
+    fn peek(handle: u64, buffer: Option<Address>, size: u32, read: Option<Address>, mut available: u32, left: Option<Address>) -> i32 = "PeekNamedPipe";
+    fn read(handle: Option<Address>, @ptr mut buffer: [u8], size: u32, mut count: Option<Count>, overlapped: Option<Address>) -> i32 = "ReadFile";
+    fn write(handle: Option<Address>, @ptr buffer: [u8], size: u32, mut count: Option<Count>, overlapped: Option<Address>) -> i32 = "WriteFile";
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct Address { at: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Count { value: u32 }
+
+const READ_AND_WRITE: u32 = 0xC000_0000
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// `PIPE_NOWAIT`: a write takes what fits and returns at once.
+const NO_WAIT: u32 = 1
+const BROKEN_PIPE: u32 = 109
+const NO_DATA: u32 = 232
+/// How often a pipe that is not ready is looked at again.
+const PAUSE: std.time.Duration = std.time.millis(10)
+
+/// A named pipe on which no call ever waits, so nothing is left to cancel when a deadline passes.
+@derive(Copy)
+priv struct Pipe { handle: u64 }
+
+priv fn open_pipe(path: str) -> Option<Pipe> needs { Sys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    let handle = Sys.open(wide, READ_AND_WRITE, SHARE_ALL, .None, OPEN_EXISTING, 0, 0)
+    if handle == INVALID_HANDLE || handle == 0 { return .None }
+    let mode = NO_WAIT
+    if Sys.set_mode(handle, mut mode, .None, .None) == 0 {
+        let _ = Sys.close_handle(handle)
+        return .None
+    }
+    .Some(Pipe { handle })
+}
+
+priv fn close_pipe(p: Pipe) needs { Sys } {
+    if std.os.target() is .Windows { let _ = Sys.close_handle(p.handle) }
+}
+
+priv fn read_pipe(p: Pipe, mut input: std.bytes.Bytes, deadline: base.net.Deadline, stopping: () -> bool) -> bool
+    needs { std.sys.Clock, Sys } fails { Failure } {
+    if !(std.os.target() is .Windows) { return false }
+    loop {
+        let available: u32 = 0
+        if Sys.peek(p.handle, .None, 0, .None, mut available, .None) == 0 { fail pipe_error() }
+        if available > 0 {
+            let room = std.num.min(available.to_u64(), MAX_READ)
+            let start = input.len()
+            input.resize(start + room, 0)
+            let count: Option<Count> = .Some(Count { value: 0 })
+            let done = Sys.read(.Some(Address { at: p.handle }), mut input.slice_mut(start, start + room), room.to_u32(), mut count, .None)
+            input.truncate(start + if done == 0 { 0 } else { counted(count) })
+            if done == 0 { fail pipe_error() }
+            return true
+        }
+        if stopping() || !pause(deadline) { return false }
+    }
+}
+
+priv fn write_pipe(p: Pipe, bytes: std.bytes.Bytes, deadline: base.net.Deadline, stopping: () -> bool)
+    needs { std.sys.Clock, Sys } fails { Failure } {
+    if !(std.os.target() is .Windows) { return }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let count: Option<Count> = .Some(Count { value: 0 })
+        let rest = bytes.view_range(at, bytes.len())
+        if Sys.write(.Some(Address { at: p.handle }), rest, rest.len().to_u32(), mut count, .None) == 0 { fail pipe_error() }
+        at += counted(count)
+        if counted(count) == 0 && (stopping() || !pause(deadline)) { fail .Lost("Discord IPC write timed out") }
+    }
+}
+
+priv fn counted(count: Option<Count>) -> u64 { match count { .Some(c) => c.value.to_u64(), .None => 0 } }
+
+/// Sleeps for a moment. False once `deadline` has passed.
+priv fn pause(deadline: base.net.Deadline) -> bool needs { std.sys.Clock } {
+    let left = deadline.left() ?? PAUSE.ns.to_u64()
+    if left == 0 { return false }
+    std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left.to_i64(), PAUSE.ns) })
+    true
+}
+
+priv fn pipe_error() -> Failure needs { Sys } {
+    let code: u32 = if std.os.target() is .Windows { Sys.last_error() } else { 0 }
+    if code == BROKEN_PIPE || code == NO_DATA { return .Lost(CLOSED_BY_DISCORD) }
+    .Lost(core_app.io_text(std.sys.win_error_to_io(code, "")))
+}

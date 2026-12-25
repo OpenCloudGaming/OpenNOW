@@ -12,6 +12,11 @@ import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).parent))
+import fake_discord
 
 WORDS = ["token", "Token", "TOKEN", "to\u212aen", "pa\u017f\u017fword", "password", "secret", "Authorization",
          "authorization", "Bearer", "bearer", "GFNJWT", "gfnjwt", "basic", "http://", "https://", "HTTPS://x.y/z",
@@ -366,10 +371,22 @@ def cross_checks(rust, blood):
     print("new PINs: each program reads the other's file")
 
 
+def discord(rng):
+    """Parameters of an activity."""
+    kinds = ["queued", "starting", "streaming", "streaming", "Streaming", "", 1, None]
+    fields = {"gameName": ["Example Game", " \u00a0Caf\u00e9\u3000", "", "  ", "\U0001f3ae" * 130, "x" * 127 + " \u2026y", 5, None],
+              "kind": kinds, "queuePosition": [0, 1, 14, 2**63, -1, 1.0, "3", None],
+              "startTimestampMs": [0, 999, 1528245984000, 2**64 - 1, -5, 1.5, "1", None],
+              "gameImageUrl": ["https://img.example/a", "http://img.example/a", "https://", "https://a\nb", "https://a\rb",
+                               "https://" + "a" * 2040, "https://" + "a" * 2041, "https://" + "\u00e9" * 1021, 4, None]}
+    return {name: rng.choice(values) for name, values in fields.items() if rng.random() < 0.85}
+
+
 def cases(rng, count):
     for number in range(count // 4):
         yield "profiles", json.dumps(profiles(rng, number))
     for number in range(count // 4):
+        yield "discord", json.dumps(discord(rng))
         yield "analytics", json.dumps(analytics(rng))
         yield "reports", json.dumps(reports(rng, number))
         yield "thanks", json.dumps(thanks(rng))
@@ -419,6 +436,8 @@ def main():
             show = slice(max(at - 80, 0), at + 200)
             print(f"{operation} {text[:1500]!r}\n  differs at {at}\n  rust  {expected[show]!r}\n  blood {actual[show]!r}")
     cross_checks(options.rust, options.blood)
+    if options.only in (None, "discord"):
+        fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
     sys.exit(1 if failures else 0)
 
 

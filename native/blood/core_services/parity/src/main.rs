@@ -321,6 +321,35 @@ mod artwork_cache {
     }
 }
 
+mod discord {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/discord.rs"));
+
+    pub fn parity(input: &str) -> String {
+        match activity_payload(&serde_json::from_str(input).unwrap()) {
+            Ok(activity) => activity.to_string(),
+            Err(message) => message,
+        }
+    }
+
+    /// Runs the steps against whatever answers in the given directory, or on the pipe on Windows.
+    pub fn live(input: &str) -> String {
+        let input: Value = serde_json::from_str(input).unwrap();
+        let service = DiscordService::with_directories(vec![PathBuf::from(input["directory"].as_str().unwrap())]);
+        let mut output = String::new();
+        for step in input["steps"].as_array().unwrap() {
+            if let Some(pause) = step["pause"].as_u64() {
+                thread::sleep(Duration::from_millis(pause));
+                continue;
+            }
+            match service.sync(step) {
+                Ok(status) => output.push_str(&format!("{status}\n")),
+                Err(message) => output.push_str(&format!("{message}\n")),
+            }
+        }
+        output
+    }
+}
+
 mod console_profiles {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/console_profiles.rs"));
 
@@ -376,6 +405,8 @@ fn main() {
         let text = String::from_utf8(unhex(hex)).unwrap();
         let answer = match operation {
             "analytics" => analytics::parity(&text),
+            "discord" => discord::parity(&text),
+            "discord-live" => discord::live(&text),
             "thanks" => thanks::parity(&text),
             "artwork" => artwork_cache::parity(&text),
             "media" => media::parity(&text),
