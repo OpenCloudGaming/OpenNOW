@@ -49,9 +49,3 @@ declare it.
 - **Exit texts** do not say `(core dumped)`: `std.sys.Exit` does not report it.
 - **A `videoBackends` entry that is not an object** counts as an unavailable backend. Rust panics on
   it when the settings name a backend or ask for software decoding.
-
-## Not finished
-
-`probe_failure` in `probe.blood` needs `core_services.diagnostics.native_runtime_evidence`. Until it
-exists, the message for an unavailable backend says its reason is not ported yet, and one test is
-skipped.

@@ -1,8 +1,16 @@
 /// Why a backend the person picked cannot be used.
 namespace core_gfn.streamer
 
-/// Says so in the message until `core_services.diagnostics.native_runtime_evidence` exists to
-/// redact the reason the backend gave.
-priv fn probe_failure(_capabilities: core_app.json.Value, _requested: str) -> Option<str> {
-    .Some("The reason it gave is not ported to Blood yet.")
+/// The redacted reason the requested backend gave, if it gave one.
+priv fn probe_failure(capabilities: core_app.json.Value, requested: str) -> Option<str> {
+    let evidence = core_services.diagnostics.native_runtime_evidence(capabilities)
+    let backends = evidence.index("videoBackends")
+    for i in 0..count(backends) {
+        let backend = backends.index_at(i)
+        let name = backend.index("backend")
+        if !name.is_str(requested) && !(requested == "nvdec" && name.is_str("cuda")) { continue }
+        let reason = backend.index("reason").str_or("")
+        return if reason.is_empty() { .None } else { .Some(reason) }
+    }
+    .None
 }

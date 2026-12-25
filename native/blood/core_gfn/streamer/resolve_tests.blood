@@ -548,7 +548,6 @@ test "codec_capabilities_require_an_available_backend_and_codec" {
     assert (try ensure_codec_available(caps, "av1")) is .Err(_)
 }
 
-@skip("needs core_services.diagnostics.native_runtime_evidence")
 test "unavailable_embedded_backends_distinguish_auto_from_explicit_selection" {
     let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"v4l2","available":false,"reason":"@reason"},{"backend":"cuda","available":false,"reason":"CUDA unavailable"},{"backend":"software","available":true,"reason":"unused software reason"}]}"#
     let caps = filled(template, [("@reason", "HEVC topology probe failed: errno 13 (Permission denied) token=private-value")])
