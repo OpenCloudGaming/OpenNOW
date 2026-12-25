@@ -1,0 +1,316 @@
+/// Starts, steers and stops the NVST receive threads.
+namespace transport
+
+const UDP_RECEIVE_POLL_INTERVAL_NS: u64 = 10 * NS_PER_MS
+priv const INPUT_REPLY_TIMEOUT_NS: u64 = 500 * NS_PER_MS
+
+/// What a receive thread uses. Provide `Native`, `webrtc.Native` and the log once at the root.
+pub bundle Receiving = { webrtc.Native, Native, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Stdio, protocol.log.LogSink }
+
+/// Steers one receive thread from any other. Every handle needs a `release`.
+pub linear struct NvstUdpReceiverControl {
+    commands: CommandSender
+    input_ready: Shared<std.sync.Atomic<bool>>
+    microphone: Shared<std.sync.Mutex<MicrophoneQueue>>
+}
+
+pub fn NvstUdpReceiverControl.share(c: NvstUdpReceiverControl) -> NvstUdpReceiverControl {
+    NvstUdpReceiverControl { commands: c.commands.share(), input_ready: c.input_ready.share(), microphone: c.microphone.share() }
+}
+
+pub fn NvstUdpReceiverControl.release(move c: NvstUdpReceiverControl) {
+    let NvstUdpReceiverControl { commands, input_ready, microphone } = move c
+    commands.release()
+    Shared.release_atomic(move input_ready)
+    Shared.release_mutex(move microphone)
+}
+
+fn NvstUdpReceiverControl.accepts_input(c: NvstUdpReceiverControl) -> bool { c.input_ready.with({ ready => ready.load(.Acquire) }) }
+
+pub fn NvstUdpReceiverControl.queue_text(c: NvstUdpReceiverControl, move text: protocol.text_input.UnicodeText, timestamp_us: u64) needs { protocol.log.LogSink } fails { TransportError } {
+    if !c.accepts_input() {
+        text.release()
+        fail .InputNotReady
+    }
+    c.commands.send(.SendText { text: move text, timestamp_us })?
+}
+
+pub fn NvstUdpReceiverControl.set_microphone_enabled(c: NvstUdpReceiverControl, enabled: bool) fails { NvstUdpReceiverError } {
+    let changed: Result<(), NvstUdpReceiverError> = Shared.with_mutex(c.microphone, { mut q => try q.set_enabled(enabled) })
+    changed?
+}
+
+pub fn NvstUdpReceiverControl.send_microphone_opus(c: NvstUdpReceiverControl, move payload: Vec<u8>, rtp_timestamp: u32) fails { NvstUdpReceiverError } {
+    let now = std.perf.now_ns()
+    let queued: Result<(), NvstUdpReceiverError> = Shared.with_mutex(c.microphone, { mut q => try q.push(move payload, rtp_timestamp, now) })
+    queued?
+}
+
+pub fn NvstUdpReceiverControl.microphone_dropped_frames(c: NvstUdpReceiverControl) -> u64 {
+    Shared.with_mutex(c.microphone, { mut q => q.dropped() })
+}
+
+pub fn NvstUdpReceiverControl.pause(c: NvstUdpReceiverControl) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { c.send(.Pause)? }
+pub fn NvstUdpReceiverControl.resume(c: NvstUdpReceiverControl) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { c.send(.Resume)? }
+pub fn NvstUdpReceiverControl.recover(c: NvstUdpReceiverControl) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { c.send(.Recover)? }
+
+/// Sends input and waits until the receive thread has taken care of it.
+pub fn NvstUdpReceiverControl.send_input(c: NvstUdpReceiverControl, move bytes: Vec<u8>) needs { protocol.log.LogSink } fails { TransportError } {
+    if !c.accepts_input() { fail .InputNotReady }
+    let answers = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move answers)
+    c.commands.send(.SendInput { bytes: move bytes, reply: .Some(InputReply { sink: answers.sink() }) })?
+    if answers.recv_timeout(INPUT_REPLY_TIMEOUT_NS) != .Ok(true) { fail .Closed }
+}
+
+/// Queues captured input without waiting for the receive thread. Movement may be dropped when the
+/// queue is full; keys and buttons keep their order, or end the session.
+pub fn NvstUdpReceiverControl.queue_input(c: NvstUdpReceiverControl, move bytes: Vec<u8>) needs { protocol.log.LogSink } fails { TransportError } {
+    if !c.accepts_input() { fail .InputNotReady }
+    c.commands.send(.SendInput { bytes: move bytes, reply: .None })?
+}
+
+pub fn NvstUdpReceiverControl.stop(c: NvstUdpReceiverControl) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } {
+    Shared.with_mutex(c.microphone, { mut q => q.close() })
+    c.send(.Stop { cause: .Requested })?
+}
+
+priv fn NvstUdpReceiverControl.send(c: NvstUdpReceiverControl, move command: UdpReceiverCommand) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } {
+    if (try c.commands.send(move command)) is .Err(_) { fail .Closed }
+}
+
+/// One running receive thread. It delivers frames through a bounded queue, so a slow decoder cannot
+/// make it hold more and more.
+pub linear struct NvstUdpReceiverSession { control: NvstUdpReceiverControl, worker: std.sys.Thread<()> }
+
+pub fn NvstUdpReceiverSession.control(s: NvstUdpReceiverSession) -> NvstUdpReceiverControl { s.control.share() }
+pub fn NvstUdpReceiverSession.pause(s: NvstUdpReceiverSession) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { s.control.pause()? }
+pub fn NvstUdpReceiverSession.resume(s: NvstUdpReceiverSession) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { s.control.resume()? }
+pub fn NvstUdpReceiverSession.recover(s: NvstUdpReceiverSession) needs { protocol.log.LogSink } fails { NvstUdpReceiverError } { s.control.recover()? }
+pub fn NvstUdpReceiverSession.send_input(s: NvstUdpReceiverSession, move bytes: Vec<u8>) needs { protocol.log.LogSink } fails { TransportError } { s.control.send_input(move bytes)? }
+
+/// Stops the thread and waits for it to end.
+pub fn NvstUdpReceiverSession.stop(move s: NvstUdpReceiverSession) needs { protocol.log.LogSink } {
+    let NvstUdpReceiverSession { control, worker } = move s
+    let _ = try control.stop()
+    worker.join()
+    control.release()
+}
+
+/// The controllers a bundle thread passes on. Opening the endpoint tells the shell that someone takes
+/// their reports.
+linear struct HidEndpoint { runtime: hid.HidRuntime, token: hid.EndpointToken }
+
+fn HidEndpoint.open(move runtime: hid.HidRuntime) -> HidEndpoint {
+    let token = runtime.open_endpoint()
+    HidEndpoint { runtime: move runtime, token }
+}
+
+fn HidEndpoint.close(move e: HidEndpoint) {
+    let HidEndpoint { runtime, token } = move e
+    runtime.close_endpoint(token)
+    runtime.release()
+}
+
+/// Everything one receive thread owns.
+linear struct ReceiverWorker {
+    reader: UdpReader
+    config: NvstVideoConfig
+    feedback: SharedNvstFeedback
+    commands: CommandReceiver
+    media: std.sync.Sink<EncodedMediaFrame>
+    events: std.sync.Sink<NvstReceiveEvent>
+    input_ready: Shared<std.sync.Atomic<bool>>
+    microphone: Shared<std.sync.Mutex<MicrophoneQueue>>
+    /// When the thread's session began, for the times it reports.
+    origin: u64
+    /// Log every packet and message, for `OPENNOW_NVST_TRACE`.
+    trace: bool
+    /// The control and audio connection. Without one the socket carries video alone.
+    rtc: Option<webrtc.Rtc>
+    hid: Option<HidEndpoint>
+    /// Closed or answered by the engine once the server has been told to play.
+    upstream_ready: Option<std.sync.Channel<()>>
+}
+
+fn ReceiverWorker.emit(w: ReceiverWorker, move event: NvstReceiveEvent) { let _ = w.events.try_send(move event) }
+fn ReceiverWorker.emit_optional(w: ReceiverWorker, move event: Option<NvstReceiveEvent>) { if move event is .Some(e) { w.emit(move e) } }
+fn ReceiverWorker.set_input_ready(w: ReceiverWorker, ready: bool) { w.input_ready.with({ flag => flag.store(ready, .Release) }) }
+fn ReceiverWorker.elapsed_us(w: ReceiverWorker) -> u64 { webrtc.since(std.perf.now_ns(), w.origin) / webrtc.NS_PER_US }
+
+/// Refuses input from here on and gives everything back.
+fn ReceiverWorker.finish(move w: ReceiverWorker) needs { Receiving } {
+    w.set_input_ready(false)
+    Shared.with_mutex(w.microphone, { mut q => q.close() })
+    let ReceiverWorker { reader, feedback, commands, media, events, input_ready, microphone, rtc, hid, upstream_ready, .. } = move w
+    reader.release()
+    (move feedback).release()
+    commands.release()
+    std.sync.Sink.release(move media)
+    std.sync.Sink.release(move events)
+    Shared.release_atomic(move input_ready)
+    Shared.release_mutex(move microphone)
+    if move rtc is .Some(connection) { connection.free() }
+    if move upstream_ready is .Some(gate) { std.sync.Channel.release(move gate) }
+    if move hid is .Some(endpoint) { endpoint.close() }
+}
+
+/// What a caller hands over to start a receive thread. Starting takes it all, also when it fails.
+pub linear struct NvstReceiverSetup {
+    pub config: NvstVideoConfig
+    pub feedback: SharedNvstFeedback
+    pub media: std.sync.Sink<EncodedMediaFrame>
+    pub events: std.sync.Sink<NvstReceiveEvent>
+}
+
+pub fn NvstReceiverSetup.release(move s: NvstReceiverSetup) {
+    let NvstReceiverSetup { feedback, media, events, .. } = move s
+    (move feedback).release()
+    std.sync.Sink.release(move media)
+    std.sync.Sink.release(move events)
+}
+
+priv linear struct Connection { rtc: Option<webrtc.Rtc>, hid: Option<HidEndpoint>, upstream_ready: Option<std.sync.Channel<()>> }
+
+priv fn Connection.release(move c: Connection) needs { webrtc.Native } {
+    let Connection { rtc, hid, upstream_ready } = move c
+    if move rtc is .Some(connection) { connection.free() }
+    if move upstream_ready is .Some(gate) { std.sync.Channel.release(move gate) }
+    if move hid is .Some(endpoint) { endpoint.close() }
+}
+
+/// Starts the control and audio thread, or a plain video thread when `config` has no DTLS fingerprint.
+/// With `upstream_ready` nothing goes to the server until the channel has an item; if it closes without
+/// one the session stops.
+pub fn spawn_nvst_udp_receiver_with_socket(
+    move setup: NvstReceiverSetup,
+    move reserved_socket: Option<UdpSocket>,
+    move reserved_rtc: Option<webrtc.Rtc>,
+    move hid_runtime: hid.HidRuntime,
+    move upstream_ready: Option<std.sync.Channel<()>>,
+) -> NvstUdpReceiverSession needs { Receiving, std.sys.Threads, std.sys.Env } fails { NvstUdpReceiverError } {
+    let hid = HidEndpoint.open(move hid_runtime)
+    let bound: Result<UdpSocket, UdpError> = match move reserved_socket {
+        .Some(socket) => {
+            protocol.log.LogSink.stderr("NVST using UDP socket reserved before ANNOUNCE (port ${socket.port_or_zero()})")
+            .Ok(move socket)
+        }
+        .None => {
+            let port = setup.config.client_udp_port
+            try bind_nvst_udp_socket(if setup.config.video_peer.is_v4() { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.unspecified_v6(port) })
+        }
+    }
+    let socket = match move bound {
+        .Ok(socket) => move socket
+        .Err(error) => {
+            Connection { rtc: move reserved_rtc, hid: .Some(move hid), upstream_ready: move upstream_ready }.release()
+            setup.release()
+            fail .Bind("$error")
+        }
+    }
+    let prepared = try prepared_rtc(socket.port_or_zero(), setup.config, move reserved_rtc)
+    match move prepared {
+        .Ok(rtc) => spawn_receiver_thread("opennow-nvst-video", move socket, move setup, Connection { rtc: move rtc, hid: .Some(move hid), upstream_ready: move upstream_ready })?
+        .Err(error) => {
+            socket.release()
+            Connection { rtc: .None, hid: .Some(move hid), upstream_ready: move upstream_ready }.release()
+            setup.release()
+            fail error
+        }
+    }
+}
+
+/// The connection to run, or `None` when the server negotiated none.
+priv fn prepared_rtc(local_port: u16, config: NvstVideoConfig, move reserved: Option<webrtc.Rtc>) -> Option<webrtc.Rtc> needs { Receiving } fails { NvstUdpReceiverError } {
+    if config.remote_dtls_fingerprint is .None {
+        if move reserved is .Some(unused) { unused.free() }
+        return .None
+    }
+    let rtc = match move reserved {
+        .Some(rtc) => move rtc
+        .None => create_nvst_bundle_rtc()?
+    }
+    match try prepare_nvst_webrtc_bundle(mut rtc, local_port, config) {
+        .Ok(_) => .Some(move rtc)
+        .Err(error) => {
+            rtc.free()
+            fail error
+        }
+    }
+}
+
+/// Starts the video thread on the separate video socket. Servers that split the session send the video
+/// there, to wherever this thread's pings come from.
+pub fn spawn_nvst_mjolnir_receiver(move setup: NvstReceiverSetup, move socket: UdpSocket) -> NvstUdpReceiverSession needs { Receiving, std.sys.Threads, std.sys.Env } fails { NvstUdpReceiverError } {
+    protocol.log.diagnostic("INFO", "transport", "NVST Mjolnir raw-SRTP video receiver arming on 0.0.0.0:${socket.port_or_zero()} peer=${setup.config.video_peer}")
+    spawn_receiver_thread("opennow-nvst-mjolnir", move socket, move setup, Connection { rtc: .None, hid: .None, upstream_ready: .None })?
+}
+
+priv fn spawn_receiver_thread(name: str, move socket: UdpSocket, move setup: NvstReceiverSetup, move connection: Connection) -> NvstUdpReceiverSession needs { Receiving, std.sys.Threads, std.sys.Env } fails { NvstUdpReceiverError } {
+    let opened = try UdpReader.new(move socket)
+    let reader = match move opened {
+        .Ok(reader) => move reader
+        .Err(error) => {
+            connection.release()
+            setup.release()
+            fail .Configure("$error")
+        }
+    }
+    let (control, worker) = receiver_worker(move reader, move setup, move connection)
+    start_worker(name, move control, move worker, { move w =>
+        w.run()
+        w.finish()
+    })?
+}
+
+/// Pairs a worker with the handle that steers it.
+fn receiver_worker(move reader: UdpReader, move setup: NvstReceiverSetup, move connection: Connection) -> (NvstUdpReceiverControl, ReceiverWorker) needs { std.sys.Env } {
+    let NvstReceiverSetup { config, feedback, media, events } = move setup
+    let Connection { rtc, hid, upstream_ready } = move connection
+    let bundled = rtc.is_some()
+    if bundled && upstream_ready.is_some() { feedback.with({ mut f => f.wait_for_play() }) }
+    let (commands, receiver) = command_queue()
+    let input_ready = Shared.new_atomic(false)
+    let microphone = Shared.new_mutex(MicrophoneQueue.new(config.microphone_available && bundled))
+    let worker = ReceiverWorker {
+        reader: move reader
+        config: move config
+        feedback: move feedback
+        commands: move receiver
+        media: move media
+        events: move events
+        input_ready: input_ready.share()
+        microphone: microphone.share()
+        origin: std.perf.now_ns()
+        trace: trace_enabled()
+        rtc: move rtc
+        hid: move hid
+        upstream_ready: move upstream_ready
+    }
+    (NvstUdpReceiverControl { commands: move commands, input_ready: move input_ready, microphone: move microphone }, move worker)
+}
+
+priv fn trace_enabled() -> bool needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var("OPENNOW_NVST_TRACE") else { return false }
+    match std.text.trim_view(value) { "1" | "true" | "TRUE" | "yes" | "on" => true, _ => false }
+}
+
+fn start_worker(name: str, move control: NvstUdpReceiverControl, move worker: ReceiverWorker, entry: (move ReceiverWorker) -> ()) -> NvstUdpReceiverSession needs { Receiving, std.sys.Threads } fails { NvstUdpReceiverError } {
+    match move std.sys.Thread.spawn(move worker, std.sys.Thread.Options { name: .Some(name.clone()) }, entry) {
+        .Ok(thread) => NvstUdpReceiverSession { control: move control, worker: move thread }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.finish()
+            control.release()
+            fail .Spawn("$error")
+        }
+    }
+}
+
+fn ReceiverWorker.run(mut w: ReceiverWorker) needs { Receiving } {
+    if w.rtc.is_some() {
+        w.emit(.Lifecycle { state: .Stopped { cause: .WebRtc { operation: "start", error: "not-ported" } } })
+        return
+    }
+    run_nvst_video_receiver(mut w, { socket, packet, peer => try socket.send_to(packet, peer) })
+}

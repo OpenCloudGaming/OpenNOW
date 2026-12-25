@@ -1,0 +1,63 @@
+/// The pings that keep the server's route to our sockets open, and what a failed one means.
+namespace transport
+
+const PING_INTERVAL_BEFORE_CONNECTION_NS: u64 = 20 * NS_PER_MS
+const PING_INTERVAL_AFTER_CONNECTION_NS: u64 = 100 * NS_PER_MS
+
+/// Winsock's "no buffer space", which passes. Blood gives Windows codes their POSIX number.
+priv const NO_BUFFERS: i32 = if std.os.target() is .Windows { std.os.ENOBUFS } else { 10_055 }
+
+struct UdpKeepaliveState {
+    pings_sent: u64 = 0
+    ping_tracker: StreamPingTracker = StreamPingTracker {}
+    first_failure: Option<u64> = .None
+    failed_attempts: u64 = 0
+    deferred_total: u64 = 0
+}
+
+/// Takes in how one ping went. A passing shortage is let through until it has lasted `budget`
+/// nanoseconds; any other failure is handed back at once.
+fn UdpKeepaliveState.record_send(mut k: UdpKeepaliveState, move result: Result<(), UdpError>, transaction: Option<[u8; 12]>, now: u64, budget: u64, operation: str, local_port: u16) needs { protocol.log.LogSink } fails { UdpError } {
+    let error = match move result {
+        .Ok(_) => {
+            if k.first_failure is .Some(since) {
+                protocol.log.log_async("INFO", "nvst-udp", "operation=$operation local_port=$local_port keepalive_send=recovered failed_attempts=${k.failed_attempts} failure_ms=${webrtc.since(now, since) / NS_PER_MS}")
+            }
+            k.first_failure = .None
+            k.failed_attempts = 0
+            k.pings_sent += 1
+            if transaction is .Some(id) { k.ping_tracker.sent(id, now) }
+            return
+        }
+        .Err(error) => error
+    }
+    if k.first_failure is .Some(since) && webrtc.since(now, since) >= budget {
+        protocol.log.log_async("WARN", "nvst-udp", "operation=$operation local_port=$local_port keepalive_send=exhausted failed_attempts=${k.failed_attempts.saturating_add(1)} failure_ms=${webrtc.since(now, since) / NS_PER_MS} budget_ms=${budget / NS_PER_MS}")
+        fail error
+    }
+    if error.is_port_unreachable() {
+        if k.first_failure is .Some(_) { k.failed_attempts = k.failed_attempts.saturating_add(1) }
+        return
+    }
+    if error.os_code != .Some(NO_BUFFERS) && error.kind != "Interrupted" && error.kind != "WouldBlock" { fail error }
+    k.failed_attempts = k.failed_attempts.saturating_add(1)
+    k.first_failure = .Some(k.first_failure ?? now)
+    k.deferred_total = k.deferred_total.saturating_add(1)
+    if k.failed_attempts == 1 {
+        log_udp_error(operation, local_port, error)
+        protocol.log.log_async("WARN", "nvst-udp", "operation=$operation local_port=$local_port keepalive_send=deferred budget_ms=${budget / NS_PER_MS} retry=next-scheduled-keepalive")
+    }
+}
+
+fn idle_ms(last: Option<u64>, now: u64) -> str {
+    if last is .Some(at) { "${webrtc.since(now, at) / NS_PER_MS}" } else { "none" }
+}
+
+fn log_udp_receiver_start(role: str, local_port: u16, peer: std.sys.SocketAddr, config: NvstVideoConfig, ping_bytes: u64) needs { protocol.log.LogSink } {
+    let version = if config.ping_version is .Some(n) { "Some($n)" } else { "None" }
+    protocol.log.log_async("INFO", "nvst-udp", "receiver-start role=$role local_port=$local_port peer_port=${peer.port()} ipv4=${peer.is_v4()} ping_version=$version ping_bytes=$ping_bytes authenticated_natt=${config.stun_credentials is .Some(_)} same_video_bundle_host=${config.video_peer.ip() == config.bundle_peer().ip()} reachability=awaiting-inbound")
+}
+
+fn log_udp_first_inbound(role: str, local_port: u16, expected_peer: bool, source: std.sys.SocketAddr, bytes: u64, elapsed: u64) needs { protocol.log.LogSink } {
+    protocol.log.log_async("INFO", "nvst-udp", "first-inbound role=$role local_port=$local_port source_port=${source.port()} expected_peer=$expected_peer bytes=$bytes elapsed_ms=${elapsed / NS_PER_MS} authentication=not-yet-checked")
+}

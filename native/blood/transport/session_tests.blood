@@ -1,0 +1,454 @@
+/// Tests of the live threads over real sockets, from `nvst.rs` and `nvst_ping_tests.rs`.
+namespace transport
+
+/// Everything the receive threads need, for a test.
+bundle Live = { Receiving, std.sys.Threads, std.sys.Env }
+
+/// A receive thread with the server's end of its socket and the queues it fills.
+linear struct LiveSession {
+    session: NvstUdpReceiverSession
+    server: UdpReader
+    client: std.sys.SocketAddr
+    feedback: SharedNvstFeedback
+    frames: std.sync.Channel<EncodedMediaFrame>
+    events: std.sync.Channel<NvstReceiveEvent>
+    /// When each ping went out, for a session whose pings fail.
+    attempts: std.sync.Channel<u64>
+    key: NvstSrtpMaterial
+}
+
+/// What outlives the thread, so that a test can look at it afterwards.
+linear struct Ended {
+    feedback: SharedNvstFeedback
+    frames: std.sync.Channel<EncodedMediaFrame>
+    events: std.sync.Channel<NvstReceiveEvent>
+    attempts: std.sync.Channel<u64>
+}
+
+fn Ended.release(move e: Ended) {
+    let Ended { feedback, frames, events, attempts } = move e
+    (move feedback).release()
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move attempts)
+}
+
+fn LiveSession.end(move v: LiveSession) -> Ended needs { Live } {
+    let LiveSession { session, server, feedback, frames, events, attempts, .. } = move v
+    session.stop()
+    server.release()
+    Ended { feedback: move feedback, frames: move frames, events: move events, attempts: move attempts }
+}
+
+fn LiveSession.stop(move v: LiveSession) needs { Live } { v.end().release() }
+
+/// The number of the next frame within two seconds.
+fn LiveSession.next_frame(v: LiveSession) -> Option<u32> {
+    let .Ok(frame) = v.frames.recv_timeout(2 * webrtc.NS_PER_SEC) else { return .None }
+    frame.frame_index
+}
+
+fn local_reader() -> UdpReader needs { std.os.Libc, std.sys.Poll, protocol.log.LogSink } fails { UdpError } {
+    UdpReader.new(bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0))?)?
+}
+
+fn UdpReader.address(r: UdpReader) -> std.sys.SocketAddr needs { std.os.Libc } { std.sys.SocketAddr.localhost(r.socket.port_or_zero()) }
+
+/// Waits for a datagram and answers its sender; an error counts as none.
+fn UdpReader.next(mut r: UdpReader, timeout: u64) -> Option<std.sys.SocketAddr> needs { std.os.Libc, std.sys.Poll } {
+    let got: Option<Option<std.sys.SocketAddr>> = try r.receive(timeout)
+    got ?? .None
+}
+
+/// The usual settings, with `server` as the peer.
+fn live_config(server: std.sys.SocketAddr, authenticated: bool) -> NvstVideoConfig fails { std.json.Bad, NvstConfigError } {
+    let settings = config("")?
+    settings.video_peer = server
+    settings.ping_payload = b"setup-ping".to_vec()
+    settings.stun_credentials = if authenticated { .Some(stun_credentials()) } else { .None }
+    settings
+}
+
+/// How the pings of a session fail, and what the server sends each time one is due.
+linear struct Fault {
+    error: UdpError
+    /// Every ping fails, not only the first.
+    always: bool
+    failed: bool = false
+    attempts: std.sync.Sink<u64>
+    server: UdpSocket
+    client: std.sys.SocketAddr
+    key: NvstSrtpMaterial
+    sequence: u16 = 0
+}
+
+fn Fault.release(move f: Fault) needs { std.os.Libc } {
+    let Fault { attempts, server, .. } = move f
+    std.sync.Sink.release(move attempts)
+    server.release()
+}
+
+fn Fault.send(mut f: Fault, socket: UdpSocket, packet: [u8], peer: std.sys.SocketAddr) -> Result<(), UdpError> needs { base.crypto.Native, std.os.Libc } {
+    let _ = f.attempts.try_send(std.perf.now_ns())
+    if f.failed && !f.always { return try socket.send_to(packet, peer) }
+    f.failed = true
+    if f.always {
+        f.sequence += 1
+        let _ = try f.server.send_to(sealed_frame(f.key, f.sequence, f.sequence.to_u32()), f.client)
+    }
+    .Err(f.error.clone())
+}
+
+priv linear struct FaultyWorker { worker: ReceiverWorker, fault: Fault }
+
+priv fn FaultyWorker.run(move j: FaultyWorker) needs { Receiving } {
+    let FaultyWorker { worker, fault } = move j
+    run_nvst_video_receiver(mut worker, { socket, packet, peer => fault.send(socket, packet, peer) })
+    worker.finish()
+    fault.release()
+}
+
+/// Starts the video thread on `socket`; with `error`, its first ping fails with that, or all of them do.
+fn start_live(move server: UdpReader, move socket: UdpSocket, settings: NvstVideoConfig, room: u64, error: Option<UdpError>, always: bool) -> LiveSession needs { Live } fails { NvstUdpReceiverError } {
+    let client = std.sys.SocketAddr.localhost(socket.port_or_zero())
+    let feedback = settings.new_feedback(PresentationTimingState.new())
+    let frames = std.sync.Channel.new<EncodedMediaFrame>(room)
+    let events = std.sync.Channel.unbounded<NvstReceiveEvent>()
+    let attempts = std.sync.Channel.unbounded<u64>()
+    let setup = NvstReceiverSetup { config: settings.clone(), feedback: feedback.share(), media: frames.sink(), events: events.sink() }
+    let key = settings.srtp.clone()
+    let started: Result<NvstUdpReceiverSession, NvstUdpReceiverError> = if error is .Some(failure) {
+        let fault = Fault { error: failure.clone(), always, attempts: attempts.sink(), server: server.socket.share(), client, key: key.clone() }
+        try start_faulty(move setup, move socket, move fault)
+    } else {
+        try spawn_nvst_mjolnir_receiver(move setup, move socket)
+    }
+    match move started {
+        .Ok(session) => LiveSession { session: move session, server: move server, client, feedback: move feedback, frames: move frames, events: move events, attempts: move attempts, key }
+        .Err(refused) => {
+            server.release()
+            Ended { feedback: move feedback, frames: move frames, events: move events, attempts: move attempts }.release()
+            fail refused
+        }
+    }
+}
+
+priv fn start_faulty(move setup: NvstReceiverSetup, move socket: UdpSocket, move fault: Fault) -> NvstUdpReceiverSession needs { Live } fails { NvstUdpReceiverError } {
+    let opened = try UdpReader.new(move socket)
+    let reader = match move opened {
+        .Ok(reader) => move reader
+        .Err(e) => { setup.release(); fault.release(); fail .Configure("$e") }
+    }
+    let (control, worker) = receiver_worker(move reader, move setup, Connection { rtc: .None, hid: .None, upstream_ready: .None })
+    match move std.sys.Thread.spawn(FaultyWorker { worker: move worker, fault: move fault }, std.sys.Thread.Options {}, { move j => j.run() }) {
+        .Ok(thread) => NvstUdpReceiverSession { control: move control, worker: move thread }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let FaultyWorker { worker, fault } = move arg
+            worker.finish()
+            fault.release()
+            control.release()
+            fail .Spawn("$error")
+        }
+    }
+}
+
+fn start_video(move server: UdpReader, settings: NvstVideoConfig, room: u64) -> LiveSession needs { Live } fails { UdpError, NvstUdpReceiverError } {
+    let socket = bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0)) catch { e => { server.release(); fail e } }
+    start_live(move server, move socket, settings, room, .None, false)?
+}
+
+/// A sealed packet that is a whole keyframe.
+fn sealed_frame(key: NvstSrtpMaterial, sequence: u16, frame: u32) -> Vec<u8> needs { base.crypto.Native } {
+    let sealed: Option<Vec<u8>> = try protect_for_test(key, build_plaintext_rtp(sequence, ALL_FLAGS, frame, [0, 0, 1, 0x65]), 0)
+    sealed ?? []
+}
+
+fn binding_request() -> Vec<u8> needs { base.crypto.Native } {
+    build_authenticated_stun_packet(STUN_BINDING_REQUEST, repeated(0x11), stun_credentials().local_password, .Some((STUN_ATTR_USERNAME, b"loc1:remote01".to_vec())))
+}
+
+priv fn failure(kind: str, os_code: Option<i32>) -> UdpError { UdpError { kind: kind.clone(), os_code, message: "injected" } }
+
+/// Failures that pass by themselves.
+fn passing_failures() -> Vec<UdpError> { [failure("Uncategorized", .Some(NO_BUFFERS)), failure("Interrupted", .None), failure("WouldBlock", .None)] }
+
+/// Failures that end the session at once.
+fn lasting_failures() -> Vec<UdpError> {
+    [
+        failure("NetworkUnreachable", .Some(10_051)), failure("HostUnreachable", .Some(10_065)), failure("InvalidInput", .Some(10_022)), failure("Uncategorized", .Some(10_038))
+        failure("PermissionDenied", .Some(1)), failure("PermissionDenied", .None), failure("ConnectionAborted", .None), failure("TimedOut", .None)
+    ]
+}
+
+/// Whether the pings were at least `interval` nanoseconds apart.
+fn well_spaced(times: [u64], interval: u64) -> bool {
+    for i in 1..times.len() { if times[i] - times[i - 1] < interval { return false } }
+    times.len() > 1
+}
+
+fn all_of(channel: std.sync.Channel<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let _ = channel.drain(mut out)
+    out
+}
+
+/// Whether a ping reaches the server within two seconds, among the receiver reports.
+fn LiveSession.pinged(mut v: LiveSession, authenticated: bool) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let deadline = std.perf.now_ns() + 2 * webrtc.NS_PER_SEC
+    while std.perf.now_ns() < deadline {
+        if v.server.next(100 * NS_PER_MS) != .Some(v.client) { continue }
+        let datagram = v.server.datagram.view_of()
+        if authenticated && looks_like_stun(datagram) { return valid_stun_fingerprint(datagram) }
+        if !authenticated && datagram.eq(b"setup-ping") { return true }
+    }
+    false
+}
+
+test "udp receiver repeats the negotiated ping before media arrives" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let server = local_reader()?
+        defer server.release()
+        let settings = live_config(server.address(), false)?
+        let feedback = settings.new_feedback(PresentationTimingState.new())
+        defer SharedNvstFeedback.release(move feedback)
+        let frames = std.sync.Channel.new<EncodedMediaFrame>(1)
+        defer std.sync.Channel.release(move frames)
+        let events = std.sync.Channel.unbounded<NvstReceiveEvent>()
+        defer std.sync.Channel.release(move events)
+        let runtime = hid.HidRuntime.new()
+        defer runtime.release()
+        let socket = bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0))?
+        let setup = NvstReceiverSetup { config: settings.clone(), feedback: feedback.share(), media: frames.sink(), events: events.sink() }
+        let session = spawn_nvst_udp_receiver_with_socket(move setup, .Some(move socket), .None, runtime.share(), .None)?
+        for _ in 0..2 {
+            assert server.next(webrtc.NS_PER_SEC) is .Some(_)
+            assert server.datagram.view_of().eq(b"setup-ping")
+        }
+        session.stop()
+        assert events.try_recv() == .Ok(.Lifecycle { state: .Stopped { cause: .Requested } })
+    }
+}
+
+test "the video thread pings only with the identity from setup" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let server = local_reader()?
+        let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+        let live = start_video(move server, settings, 1)?
+        defer live.stop()
+        for _ in 0..2 {
+            assert live.server.next(webrtc.NS_PER_SEC) == .Some(live.client)
+            assert username_of(live.server.datagram) == .Some("setup-ping:loc1")
+        }
+    }
+}
+
+test "the video thread punches the first port and takes video from the whole range" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for (packet_size, use_second) in [(1280u64, false), (1280, true), (1232, false), (1232, true)] {
+            let pair = reserve_nvst_socket_pair()?
+            let NvstSocketPair { bundle, video } = move pair
+            let first = UdpReader.new(move video) catch { e => { bundle.release(); fail e } }
+            let second = UdpReader.new(move bundle) catch { e => { first.release(); fail e } }
+            defer second.release()
+            let settings = live_config(first.address(), true) catch { _ => { first.release(); assert false; return } }
+            settings.video_packet_size = packet_size
+            if use_second { settings.video_peer_port_end = .Some(second.socket.port_or_zero()) }
+            let live = start_video(move first, settings, 1)?
+            assert live.server.next(2 * webrtc.NS_PER_SEC) == .Some(live.client)
+            assert username_of(live.server.datagram) == .Some("setup-ping:loc1")
+            assert valid_stun_fingerprint(live.server.datagram)
+            assert valid_stun_message_integrity(live.server.datagram, stun_credentials().remote_password)
+            assert second.next(0) == .None
+            let packet = sealed_frame(live.key, 1, 42)
+            let answered = if use_second { punched(mut second, live.client) } else { punched(mut live.server, live.client) }
+            assert answered
+            let sent = if use_second { try second.socket.send_to(packet, live.client) } else { try live.server.socket.send_to(packet, live.client) }
+            assert sent.is_ok()
+            let frame = live.frames.recv_timeout(2 * webrtc.NS_PER_SEC)
+            assert frame is .Ok(got) && got.frame_index == .Some(42) && got.keyframe && got.contiguous && got.codec == "H264" && got.mid == "nvst-video-0"
+            let ended = live.end()
+            assert ended.feedback.with({ mut f => f.socket_receive_bytes() }) == packet.len()
+            ended.release()
+        }
+    }
+}
+
+/// Sends a binding request from `server` and waits for its authentic answer.
+priv fn punched(mut server: UdpReader, client: std.sys.SocketAddr) -> bool needs { base.crypto.Native, std.os.Libc, std.sys.Poll } {
+    if (try server.socket.send_to(binding_request(), client)).is_err() { return false }
+    let deadline = std.perf.now_ns() + 2 * webrtc.NS_PER_SEC
+    while std.perf.now_ns() < deadline {
+        if server.next(100 * NS_PER_MS) != .Some(client) { continue }
+        let answer = server.datagram.view_of()
+        if std.bytes.load_u16_be(answer, 0) != STUN_BINDING_SUCCESS_RESPONSE { continue }
+        return transaction_of(answer) == repeated(0x11) && valid_stun_fingerprint(answer) && valid_stun_message_integrity(answer, stun_credentials().local_password)
+    }
+    false
+}
+
+test "stun alone does not hold off the media timeout" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for (valid, first_frame) in [(true, false), (false, false), (true, true), (false, true)] {
+            let server = local_reader()?
+            let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+            settings.timeout_ns = 100 * NS_PER_MS
+            settings.startup_timeout_ns = 100 * NS_PER_MS
+            let live = start_video(move server, settings, 8)?
+            defer live.stop()
+            if first_frame {
+                assert (try live.server.socket.send_to(sealed_frame(live.key, 1, 42), live.client)).is_ok()
+                assert live.next_frame() == .Some(42)
+            }
+            let request = binding_request()
+            if !valid {
+                flip_last(mut request)
+                assert handle_stun_datagram(request, live.server.address(), stun_credentials()) is .Invalid
+            }
+            let deadline = std.perf.now_ns() + 450 * NS_PER_MS
+            while std.perf.now_ns() < deadline {
+                assert (try live.server.socket.send_to(request, live.client)).is_ok()
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert live.events.try_recv() is .Ok(.RecoveryNeeded { recovery: .Timeout { .. } })
+            assert live.events.try_recv().is_err() && live.frames.try_recv().is_err()
+        }
+    }
+}
+
+test "the video thread measures the round trip of its own pings" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let server = local_reader()?
+        let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+        let live = start_video(move server, settings, 1)?
+        defer live.stop()
+        assert live.server.next(webrtc.NS_PER_SEC) == .Some(live.client)
+        assert live.feedback.with({ mut f => f.ping(std.perf.now_ns()) }) == .None
+        let answer = stun_success_to(transaction_of(live.server.datagram))
+        assert (try live.server.socket.send_to(answer, live.client)).is_ok()
+        let deadline = std.perf.now_ns() + webrtc.NS_PER_SEC
+        let ping: Option<u64> = .None
+        while ping is .None && std.perf.now_ns() < deadline {
+            std.sys.Clock.sleep(std.time.millis(1))
+            ping = live.feedback.with({ mut f => f.ping(std.perf.now_ns()) })
+        }
+        assert ping is .Some(elapsed) && elapsed < webrtc.NS_PER_SEC
+    }
+}
+
+test "one failed video ping keeps queued video and the ping schedule" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for authenticated in [true, false] {
+            for error in passing_failures() {
+                let server = local_reader()?
+                let settings = live_config(server.address(), authenticated) catch { _ => { server.release(); assert false; return } }
+                let socket = bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0)) catch { e => { server.release(); fail e } }
+                assert (try server.socket.send_to(sealed_frame(settings.srtp, 1, 42), std.sys.SocketAddr.localhost(socket.port_or_zero()))).is_ok()
+                let live = start_live(move server, move socket, settings, 1, .Some(error.clone()), false)?
+                assert live.next_frame() == .Some(42)
+                assert live.pinged(authenticated)
+                let ended = live.end()
+                assert well_spaced(all_of(ended.attempts), PING_INTERVAL_BEFORE_CONNECTION_NS - UDP_RECEIVE_POLL_INTERVAL_NS)
+                ended.release()
+            }
+        }
+    }
+}
+
+test "video pings that keep failing end the session while video still comes in" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let server = local_reader()?
+        let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+        settings.timeout_ns = 250 * NS_PER_MS
+        let socket = bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0)) catch { e => { server.release(); fail e } }
+        assert (try server.socket.send_to(binding_request(), std.sys.SocketAddr.localhost(socket.port_or_zero()))).is_ok()
+        let live = start_live(move server, move socket, settings, 64, .Some(failure("Uncategorized", .Some(NO_BUFFERS))), true)?
+        let event = live.events.recv_timeout(2 * webrtc.NS_PER_SEC)
+        assert event == .Ok(.Lifecycle { state: .Stopped { cause: .Socket { operation: "video-natt-send", kind: "Uncategorized", os_code: .Some(NO_BUFFERS) } } })
+        let ended = live.end()
+        let expected: u32 = 0
+        while ended.frames.try_recv() is .Ok(frame) {
+            expected += 1
+            assert frame.frame_index == .Some(expected)
+        }
+        assert expected > 0
+        let attempts = all_of(ended.attempts)
+        assert well_spaced(attempts, PING_INTERVAL_AFTER_CONNECTION_NS - UDP_RECEIVE_POLL_INTERVAL_NS)
+        assert attempts[attempts.len() - 1] - attempts[0] >= 250 * NS_PER_MS
+        ended.release()
+    }
+}
+
+test "a video ping that cannot be sent ends the session at once" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for error in lasting_failures() {
+            let server = local_reader()?
+            let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+            let socket = bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0)) catch { e => { server.release(); fail e } }
+            let live = start_live(move server, move socket, settings, 1, .Some(error.clone()), false)?
+            let event = live.events.recv_timeout(2 * webrtc.NS_PER_SEC)
+            assert event == .Ok(.Lifecycle { state: .Stopped { cause: .Socket { operation: "video-natt-send", kind: error.kind.clone(), os_code: error.os_code } } })
+            let ended = live.end()
+            assert all_of(ended.attempts).len() == 1
+            ended.release()
+        }
+    }
+}
+
+priv linear struct Producer { control: NvstUdpReceiverControl, done: std.sync.Sink<bool> }
+
+/// Moves the mouse until the thread takes no more.
+priv fn Producer.run(move p: Producer) needs { protocol.log.LogSink } {
+    let Producer { control, done } = move p
+    while (try control.queue_input(input_event(7, 22))).is_ok() {}
+    let _ = done.try_send(true)
+    std.sync.Sink.release(move done)
+    control.release()
+}
+
+test "endless mouse movement holds up neither pings nor stopping" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let server = local_reader()?
+        let settings = live_config(server.address(), true) catch { _ => { server.release(); assert false; return } }
+        let live = start_video(move server, settings, 1)?
+        defer live.stop()
+        let idle = live.session.control()
+        defer idle.release()
+        assert (try idle.queue_input(input_event(7, 22))) == .Err(.InputNotReady)
+        live.session.control.input_ready.with({ flag => flag.store(true, .Release) })
+        let done = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move done)
+        match move std.sys.Thread.spawn(Producer { control: idle.share(), done: done.sink() }, std.sys.Thread.Options {}, { move p => p.run() }) {
+            .Ok(producer) => {
+                assert live.server.next(2 * webrtc.NS_PER_SEC) is .Some(_)
+                assert live.server.next(2 * webrtc.NS_PER_SEC) is .Some(_)
+                let stopped_at = std.perf.now_ns()
+                assert (try idle.stop()).is_ok()
+                assert done.recv_timeout(webrtc.NS_PER_SEC) == .Ok(true)
+                producer.join()
+                assert std.perf.now_ns() - stopped_at < webrtc.NS_PER_SEC
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.run()
+                assert false
+            }
+        }
+    }
+}
+
+test "input is refused once the queue of a stuck thread is full" {
+    provide { protocol.log.LogSink } {
+        let (commands, receiver) = command_queue()
+        defer receiver.release()
+        let control = NvstUdpReceiverControl { commands: move commands, input_ready: Shared.new_atomic(true), microphone: Shared.new_mutex(MicrophoneQueue.new(false)) }
+        defer control.release()
+        let refused = false
+        for _ in 0..257 { if (try control.queue_input(input_event(3, 18))).is_err() { refused = true } }
+        assert refused
+    }
+}
+
+test "durations are written as rust writes them" {
+    for (ns, text) in [(5_003_100_000u64, "5.0031s"), (1_000_000_000, "1s"), (250_000_000, "250ms"), (1_500, "1.5µs"), (999, "999ns"), (0, "0ns")] { assert duration_text(ns) == text }
+}
