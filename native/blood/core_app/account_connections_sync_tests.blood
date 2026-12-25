@@ -49,7 +49,7 @@ test "sync acceptance requires a new remote success then a library acknowledgeme
         let context = AccountContext { client, auth, generation: 4, graphql: url, als: url, definitions: known, requests }
         let served = std.sync.Atomic.new(0u64)
         scope {
-            let serving = fork { server.answer(4) { request =>
+            let serving = fork { server.answer(4) { _ =>
                 let index = served.fetch_add(1, .AcqRel)
                 if index == 1 { reply(202, "{}") } else { reply(200, account(if index == 3 { "2026-09-14T01:00:00Z" } else { "2026-09-14T00:00:00Z" }, "SYNC_SUCCESS")) }
             } }
@@ -81,8 +81,16 @@ test "sync acceptance requires a new remote success then a library acknowledgeme
     }
 }
 
+/// An hour ahead: the clock counts from boot, so on a machine that just started nothing is two minutes old.
+priv layer AnHourOn: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + 3600 * SECOND_NS }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
 test "observation timeout, cancel and scope rejection send no requests" {
-    provide { Machine, Account.Same } {
+    provide { Machine, Account.Same, AnHourOn } {
         let client = direct()?
         defer base.http.Client.release(move client)
         let requests = core_gfn.store_requests.StoreRequests.new()
@@ -94,7 +102,6 @@ test "observation timeout, cancel and scope rejection send no requests" {
         let known = json("{}")
         let context = AccountContext { client, auth, generation: 4, graphql: url, als: url, definitions: known, requests }
         let now = std.sys.Clock.now()
-        assert now > 121 * SECOND_NS
         service.syncs.with { operations => operations.push(SyncOperation {
             id: "fixture", provider: "STEAM", scope: scope_of(context), baseline: json("{}"), phase: "waiting_remote"
             started_ns: now - 121 * SECOND_NS, next_poll_ns: now, message: "", invalidated: false
