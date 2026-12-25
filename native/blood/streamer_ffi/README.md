@@ -39,8 +39,9 @@ A trap in a thread the engine started is raised again when the engine joins that
 
 ## Tests
 
-- `blood test streamer_ffi` has the Rust crate's tests. The one that stops a start while the TLS peer stays silent
-  waits for the engine to start sessions.
+- `blood test streamer_ffi` has the Rust crate's tests.
+- Qt's own tests also run on this library, unchanged. `opennow-sonychain-tests` starts sessions against a real peer.
+  Build the library with `build.py` for it, because it needs FFmpeg.
 - `host/run.sh WORK [RUST_LIBRARY]` builds the library and runs a C program against it. With a Rust library, both must
   print the same. It then builds a copy with faults added, and checks what a shell sees.
 

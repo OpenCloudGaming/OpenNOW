@@ -11,6 +11,13 @@ pub linear struct SessionEvents {
     pub tuning: InputTuning
 }
 
+pub fn SessionEvents.new(
+    start_id: str, move nvst_events: std.sync.Channel<transport.NvstReceiveEvent>, move media_feedback: Option<std.sync.Channel<platform.MediaFeedback>>,
+    move captured_input: Option<platform.CapturedInputQueue>, tuning: InputTuning,
+) -> SessionEvents {
+    SessionEvents { start_id: start_id.clone(), nvst_events: move nvst_events, media_feedback: move media_feedback, captured_input: move captured_input, tuning }
+}
+
 /// What outlives the loop. The media threads may still report drops while they stop.
 pub linear struct PendingMediaFeedback {
     pub receiver: Option<std.sync.Channel<platform.MediaFeedback>>

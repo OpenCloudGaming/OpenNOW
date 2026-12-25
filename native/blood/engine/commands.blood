@@ -1,18 +1,27 @@
 /// The engine behind the shell's commands: one session at a time, and what it takes to end it.
 namespace engine
 
-pub bundle Host = { platform.Host, std.sys.SystemFs, std.os.Libc, platform.Rename, platform.DiskFiles }
+pub bundle Host = {
+    platform.Host, std.sys.SystemFs, std.os.Libc, platform.Rename, platform.DiskFiles, base.net.Live, webrtc.Native, transport.Native
+}
 
 /// Belongs to the thread that handles commands. Ending it with [[Engine.release]] ends its session.
 pub linear struct Engine {
     priv cancellation: EngineCancellation
     lifecycle: engine.session.SharedLifecycle
-    priv events: EventSender
-    priv runtime: Option<platform.MediaRuntime>
-    priv media: Option<platform.MediaSession>
-    priv recorder: Recorder
-    priv presentation: transport.PresentationTimingState
-    priv hid: hid.HidRuntime
+    events: EventSender
+    runtime: Option<platform.MediaRuntime>
+    media: Option<platform.MediaSession>
+    /// Feeds `media` from the network.
+    consumer: Option<MediaConsumer> = .None
+    /// The decoder's reports, until the event loop takes them.
+    media_feedback: Option<std.sync.Channel<platform.MediaFeedback>> = .None
+    event_loop: Option<std.sys.Thread<engine.session.PendingMediaFeedback>> = .None
+    transports: Transports
+    microphone: Option<MicrophoneController> = .None
+    recorder: Recorder
+    presentation: transport.PresentationTimingState
+    hid: hid.HidRuntime
 }
 
 /// The replies to one command. The engine takes no more once `running` is false.
@@ -29,7 +38,7 @@ pub fn Engine.with_media_runtime(move events: EventSender, move runtime: platfor
 priv fn with_runtime(move events: EventSender, move runtime: Option<platform.MediaRuntime>) -> Engine {
     Engine {
         cancellation: EngineCancellation.new(), lifecycle: engine.session.SharedLifecycle.new(engine.session.Lifecycle {}), events: move events
-        runtime: move runtime, media: .None, recorder: Recorder.new()
+        runtime: move runtime, media: .None, transports: Transports {}, recorder: Recorder.new()
         presentation: transport.PresentationTimingState.new(), hid: hid.HidRuntime.new()
     }
 }
@@ -47,24 +56,29 @@ pub fn Engine.set_hid_runtime(mut e: Engine, move runtime: hid.HidRuntime) { std
 
 pub fn Engine.release(move e: Engine) needs { Host } {
     let _ = e.stop("process closed")
-    let Engine { cancellation, lifecycle, events, runtime, media, recorder, presentation, hid: controllers } = move e
+    let Engine { cancellation, lifecycle, events, runtime, media, consumer, media_feedback, event_loop, transports, microphone, recorder, presentation, hid: controllers } = move e
+    match move microphone { .Some(controller) => controller.release(), .None => () }
+    transports.release()
     presentation.release()
     controllers.release()
     recorder.release()
     match move media { .Some(session) => session.stop(), .None => () }
+    match move consumer { .Some(feeding) => feeding.join(), .None => () }
+    match move event_loop { .Some(thread) => thread.join().settle(events), .None => () }
+    match move media_feedback { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
     match move runtime { .Some(r) => r.release(), .None => () }
     cancellation.release()
     lifecycle.release()
     events.release()
 }
 
-pub fn Engine.handle(mut e: Engine, command: protocol.Command) -> Handled needs { Host } {
+pub fn Engine.handle(mut e: Engine, command: protocol.Command) -> Handled needs { Host, std.sys.Env } {
     let token = e.cancellation.token()
     e.handle_with_startup_token(command, move token)
 }
 
 /// Handles a command that waited in a queue: `token` is from when it went in.
-pub fn Engine.handle_with_startup_token(mut e: Engine, command: protocol.Command, move token: StartupToken) -> Handled needs { Host } {
+pub fn Engine.handle_with_startup_token(mut e: Engine, command: protocol.Command, move token: StartupToken) -> Handled needs { Host, std.sys.Env } {
     defer token.release()
     let summary = protocol.log.message_summary(protocol.response(command.id, command.kind))
     protocol.log.log_line("INFO", "engine-command", "begin $summary")
@@ -77,7 +91,7 @@ pub fn Engine.handle_with_startup_token(mut e: Engine, command: protocol.Command
     Handled { replies: match result { .Ok(replies) => replies, .Err(refusal) => [refusal.reply.clone()] }, running: command.kind != "shutdown" }
 }
 
-priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken) -> Vec<std.json.Value> needs { Host } fails { Refused } {
+priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken) -> Vec<std.json.Value> needs { Host, std.sys.Env } fails { Refused } {
     let id = command.id
     match command.kind {
         "hello" => [e.hello(command)?]
@@ -88,23 +102,19 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
             runtime.set_audio_muted(muted)
             [protocol.response(id, "ok")]
         }
-        "nvst-bind" => fail refused(id, "nvst-bind-failed", "failed to reserve NVST UDP socket: $NOT_PORTED")
+        "nvst-bind" => [e.transports.bind(id)?]
         "nvst-unbind" => {
-            if e.state() != .Idle { fail refused(id, "nvst-unbind-in-use", "Cannot release an NVST UDP reservation after session start") }
+            if e.state() != .Idle || e.transports.bundle.is_some() || e.transports.mjolnir.is_some() {
+                fail refused(id, "nvst-unbind-in-use", "Cannot release an NVST UDP reservation after session start")
+            }
+            e.transports.release_reservation()
             [protocol.response(id, "ok")]
         }
         "nvst-send" => {
-            if command.host.is_none() { fail refused(id, "nvst-send-failed", "nvst-send requires host") }
-            if command.port.is_none() { fail refused(id, "nvst-send-failed", "nvst-send requires port") }
-            if (try std.enc.base64_decode_vec(std.bytes.of_str(command.payload_base64 ?? ""), .Standard)) is .Err(bad) {
-                fail refused(id, "nvst-send-failed", "nvst-send payload is not valid base64: $bad")
-            }
-            fail refused(id, "nvst-send-failed", "NVST UDP socket has not been reserved")
+            e.transports.send(command)?
+            [protocol.response(id, "ok")]
         }
-        "start" => {
-            e.start(command, token)?
-            []
-        }
+        "start" => [e.start(command, token)?]
         "input-paused" => [e.set_paused(command)?]
         "surface" => {
             if e.runtime.is_none() { fail refused(id, "unsupported-command", "Native streamer has no media runtime for surface") }
@@ -117,7 +127,8 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
         "anti-afk-pulse" => {
             let state = e.state()
             if state != .Connected { fail invalid_state(id, "anti-afk-pulse", state, "Connected with an initialized input channel") }
-            fail refused(id, transport.TransportError.Closed.code(), "${transport.TransportError.Closed}")
+            for pressed in [true, false] { e.press_nothing(id, pressed)? }
+            [protocol.response(id, "ok")]
         }
         "recording-start" => {
             let media = e.control()
@@ -142,7 +153,13 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
         "microphone-set" | "microphone-toggle" => {
             let state = e.state()
             if state != .Connected { fail invalid_state(id, command.kind, state, "Connected") }
-            fail refused(id, "microphone-unavailable", "Microphone audio was not enabled and negotiated for this session")
+            let current: Option<bool> = match e.microphone { .Some(microphone) => .Some(microphone.is_enabled()), .None => .None }
+            let was_enabled = current ?? fail refused(id, "microphone-unavailable", "Microphone audio was not enabled and negotiated for this session")
+            let enabled = if command.kind == "microphone-toggle" { !was_enabled } else {
+                command.enabled ?? fail refused(id, "invalid-command", "microphone-set requires a boolean enabled value")
+            }
+            if e.switch_microphone(enabled) is .Err(why) { fail refused(id, "microphone-failed", why) }
+            [protocol.response(id, "ok")]
         }
         "bitrate" | "update-shortcuts" => fail refused(id, "unsupported-command", "Native streamer cannot apply the ${command.kind} command")
         "stop" => {
@@ -161,7 +178,12 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
     }
 }
 
-priv const NOT_PORTED: str = "the Blood backend cannot open network sessions yet"
+/// A key no game uses, so that the server sees a player.
+priv fn Engine.press_nothing(e: Engine, id: str, pressed: bool) needs { protocol.log.LogSink } fails { Refused } {
+    let packet = engine.session.captured_input_packet(.Key { virtual_key: 0x7c, modifiers: 0, pressed }, 0, engine.session.InputTuning {})
+    let sent: Result<(), transport.TransportError> = match e.transports.bundle { .Some(bundle) => try bundle.send_input(std.bytes.Bytes.into_vec(move packet)), .None => .Err(.Closed) }
+    if sent is .Err(why) { fail refused(id, why.code(), "$why") }
+}
 
 priv fn shell_action(id: str, action: str) -> Vec<std.json.Value> {
     let out = engine.json.Object.new()
@@ -170,7 +192,7 @@ priv fn shell_action(id: str, action: str) -> Vec<std.json.Value> {
     [protocol.response(id, "ok"), protocol.event("shortcut-action", out.finish())]
 }
 
-priv fn invalid_state(id: str, command: str, state: engine.session.State, required: str) -> Refused {
+fn invalid_state(id: str, command: str, state: engine.session.State, required: str) -> Refused {
     let name = match state { .Idle => "Idle", .Connected => "Connected" }
     refused(id, "invalid-state", "Cannot apply $command while lifecycle is $name; required state: $required")
 }
@@ -236,24 +258,13 @@ priv fn Engine.set_paused(e: Engine, command: protocol.Command) -> std.json.Valu
     let paused = command.paused ?? fail refused(command.id, "missing-paused", "Pause command does not include paused state")
     runtime.set_paused(paused)
     if e.media is .Some(session) { session.set_paused(paused) }
+    if e.transports.bundle is .Some(session) { steered(command.id, if paused { try session.pause() } else { try session.resume() })? }
+    if e.transports.mjolnir is .Some(session) { steered(command.id, if paused { try session.pause() } else { try session.resume() })? }
     protocol.response(command.id, "ok")
 }
 
-/// Refuses what Rust refuses before it touches the network, and then every session.
-priv fn Engine.start(mut e: Engine, command: protocol.Command, token: StartupToken) needs { Host } fails { Refused } {
-    let id = command.id
-    if token.is_cancelled() { fail refused(id, "nvst-start-aborted", "Session startup was cancelled before dispatch") }
-    let context = parse_context(command.context.clone(), id)?
-    validate_context(context, id)?
-    if (try protocol.AudioOutputDevice.from_settings(context.settings)) is .Err(why) { fail refused(id, "invalid-context", why.message) }
-    protocol.log.log_line("INFO", "session", "context validated; checking media backend")
-    if e.runtime is .Some(runtime) {
-        let requested = engine.json.str_at(context.settings, "nativeVideoBackend") ?? "auto"
-        if (try runtime.validate_backend(requested)) is .Err(why) { fail refused(id, "media-backend-unavailable", why.message) }
-    }
-    let state = e.state()
-    if state != .Idle { fail invalid_state(id, "start", state, "Idle") }
-    fail refused(id, "nvst-start-failed", NOT_PORTED)
+priv fn steered(id: str, result: Result<(), transport.NvstUdpReceiverError>) fails { Refused } {
+    if result is .Err(why) { fail refused(id, "nvst-control-failed", "$why") }
 }
 
 priv fn Engine.cut_recording(e: Engine) needs { Host } {
@@ -291,6 +302,8 @@ fn Engine.stop(mut e: Engine, reason: str) -> std.json.Value needs { Host } {
         current.state = .Idle
         active
     })
+    e.transports.stop_receivers()
+    e.transports.release_reservation()
     e.stop_recording()
     let recording = e.recorder.terminal.clone() ?? .Null
     e.stop_media_resources()
@@ -307,9 +320,14 @@ fn Engine.stop(mut e: Engine, reason: str) -> std.json.Value needs { Host } {
     recording
 }
 
+/// The receive threads must have stopped, or the thread that feeds the decoder waits for them.
 fn Engine.stop_media_resources(mut e: Engine) needs { Host } {
     e.stop_replay()
+    e.release_microphone()
     e.cut_recording()
     e.stop_recording()
     match move std.mem.replace(mut e.media, .None) { .Some(session) => session.stop(), .None => () }
+    match move std.mem.replace(mut e.consumer, .None) { .Some(consumer) => consumer.join(), .None => () }
+    match move std.mem.replace(mut e.media_feedback, .None) { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+    match move std.mem.replace(mut e.event_loop, .None) { .Some(thread) => thread.join().settle(e.events), .None => () }
 }

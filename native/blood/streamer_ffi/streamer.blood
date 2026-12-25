@@ -155,7 +155,7 @@ fn WorkerJob.run(move j: WorkerJob) needs { Host, std.sys.Env } {
     std.sync.Sink.release(move responses)
 }
 
-priv fn run_engine(commands: std.sync.Channel<WorkerCommand>, responses: std.sync.Sink<std.json.Value>, mut e: engine.Engine) needs { Host } {
+priv fn run_engine(commands: std.sync.Channel<WorkerCommand>, responses: std.sync.Sink<std.json.Value>, mut e: engine.Engine) needs { Host, std.sys.Env } {
     loop {
         let (bytes, token) = match move (try commands.recv()) {
             .Err(_) => return,

@@ -192,3 +192,58 @@ test "Qt's Windows adapter must be the one the streamer was made for" {
         == .Some("configured Windows adapter LUID 0x0000000111223344 does not match Qt D3D11 device LUID 0x0000000255667788")
     assert platform_windows.WindowsAdapterLuid.new(0).is_none()
 }
+
+/// A server that takes the connection and never answers.
+priv linear struct Silent { server: base.fixture.Server, spoke: std.sync.Sink<()>, leave: std.sync.Channel<()> }
+
+priv fn Silent.run(move s: Silent) needs { base.net.Online } {
+    let Silent { server, spoke, leave } = move s
+    match move try server.accept() {
+        .Ok(stream) => {
+            let data = std.bytes.Bytes.new()
+            let _ = try stream.read(mut data, 4096, base.net.Deadline.after(std.time.seconds(5)), { => false })
+            let _ = spoke.send(()).is_ok()
+            let _ = leave.recv_timeout(5_000_000_000)
+            base.net.Stream.close(move stream)
+        }
+        .Err(_) => ()
+    }
+    base.fixture.Server.release(move server)
+    std.sync.Sink.release(move spoke)
+    std.sync.Channel.release(move leave)
+}
+
+test "stop and destroy end a start while the server says nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        for stops in [true, false] {
+            let server = base.fixture.Server.new()?
+            let port = server.port
+            let spoke = std.sync.Channel.new<()>(1)
+            defer spoke.release()
+            let leave = std.sync.Channel.new<()>(1)
+            let go = leave.sink()
+            defer std.sync.Sink.release(move go)
+            let serving = match move std.sys.Thread.spawn(Silent { server: move server, spoke: spoke.sink(), leave: move leave }, { move s => s.run() }) {
+                .Ok(thread) => move thread
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    arg.run()
+                    assert false
+                }
+            }
+            let r = Rig.new()
+            assert r.send("{\"id\":\"in-flight\",\"type\":\"start\",\"context\":{\"session\":{\"sessionId\":\"ffi-startup-test\",\"serverIp\":\"127.0.0.1\",\"rtspsEndpoints\":[\"rtsps://127.0.0.1:$port\"]},\"settings\":{\"transportMode\":\"nvst\"},\"shortcuts\":{}}}") == .Ok
+            assert spoke.recv_timeout(5_000_000_000).is_ok()
+            let asked = std.sys.Clock.now()
+            if stops {
+                assert r.send(r#"{"id":"stop-in-flight","type":"stop"}"#) == .Ok
+                assert said(r.listener.answer("in-flight"), "code") == "nvst-start-aborted"
+                assert said(r.listener.answer("stop-in-flight"), "type") == "ok"
+            } else { assert destroy(r.handle) == .Ok }
+            assert std.sys.Clock.now() - asked < 1_000_000_000
+            let _ = go.send(()).is_ok()
+            std.sys.Thread.join(move serving)
+            r.release()
+        }
+    } }
+}

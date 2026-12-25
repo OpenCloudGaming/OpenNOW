@@ -2,6 +2,7 @@
 Package {
     name: "streamer_ffi"
     deps: [
+        Dep { name: "base", allow_ffi: true }
         Dep { name: "engine", allow_ffi: true }
         Dep { name: "hid", allow_ffi: true }
         Dep { name: "platform", allow_ffi: true }

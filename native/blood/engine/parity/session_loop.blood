@@ -324,7 +324,7 @@ priv fn commands(c: Row) -> std.json.Value needs { engine.Host, std.sys.Env } fa
     list(move sent)
 }
 
-priv fn replies(mut e: engine.Engine, c: Row) -> Vec<std.json.Value> needs { engine.Host } fails { std.json.Bad } {
+priv fn replies(mut e: engine.Engine, c: Row) -> Vec<std.json.Value> needs { engine.Host, std.sys.Env } fails { std.json.Bad } {
     let out: Vec<std.json.Value> = []
     if c.flag(2) { e.lifecycle.with { mut current => current.state = .Connected } }
     let given = c.row(3)

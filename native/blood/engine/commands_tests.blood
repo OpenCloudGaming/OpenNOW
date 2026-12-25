@@ -2,7 +2,7 @@ namespace engine
 
 priv fn command(text: str) -> protocol.Command fails { std.json.Bad } { protocol.Command.parse(std.bytes.of_str(text))? }
 
-priv fn said(value: std.json.Value, key: str) -> str { engine.json.str_at(value, key) ?? "" }
+fn said(value: std.json.Value, key: str) -> str { engine.json.str_at(value, key) ?? "" }
 
 priv fn shown(value: std.json.Value, key: str) -> str { match value.get_view(key) { .Some(v) => std.json.encode(v), .None => "missing" } }
 
@@ -45,7 +45,7 @@ priv fn Bench.connect(mut b: Bench) -> platform.MediaSink needs { Host } fails {
     sink
 }
 
-priv fn Bench.ask(mut b: Bench, text: str) -> std.json.Value needs { Host } fails { std.json.Bad } {
+priv fn Bench.ask(mut b: Bench, text: str) -> std.json.Value needs { Host, std.sys.Env } fails { std.json.Bad } {
     let handled = b.engine.handle(command(text)?)
     assert handled.running && handled.replies.len() == 1
     handled.replies[0].clone()

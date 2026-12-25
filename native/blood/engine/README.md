@@ -11,7 +11,10 @@ Port of `opennow-streamer-core`.
 | `ws_error.blood` | the text of tungstenite's errors |
 | `stream_config.blood` | `media_stream_config` from `lib.rs` |
 | `context.blood` | `parse_context` and `validate_context` from `lib.rs` |
-| `commands.blood` | `Engine` and its commands from `lib.rs`, without starting a session |
+| `commands.blood` | `Engine` and its commands from `lib.rs` |
+| `start.blood` | socket reservation and session start from `lib.rs` |
+| `media_consumer.blood` | `consume_encoded_media` from `lib.rs` |
+| `microphone.blood` | `microphone.rs` |
 | `recording.blood` | the recording and clip commands and their threads from `lib.rs` |
 | `events.blood` | `EventSender` from `lib.rs` |
 | `telemetry.blood`, `queue_drops.blood`, `decode_progress.blood`, `startup.blood` | the Rust files of the same names |
@@ -22,16 +25,25 @@ Port of `opennow-streamer-core`.
 | `webrtc/answer.blood`, `webrtc/progress.blood` | `webrtc/sdp.rs`, and `Progress` from `webrtc/mod.rs` |
 | `session/session.blood`, `receive.blood`, `feedback.blood`, `captured.blood`, `input_packets.blood` | the NVST event loop in `lib.rs`: transport events, decoder reports and telemetry, captured input and its packets |
 | `session/scope.blood`, `lifecycle.blood`, `link.blood` | `Lifecycle`, the terminal events and `NvstSessionResources` from `lib.rs` |
+| `session/live.blood` | `ActiveNvstResources` from `lib.rs`, and the loop's thread |
 | `session/debug.blood` | the `{:?}` text of transport values that reach a message |
 | `uri.blood` | the `http` crate's URI rules |
 | `time.blood` | `Instant` arithmetic |
 | `parity/` | runs the ported code and the Rust source on the same generated inputs. `parity/rust/run.sh` covers parsing and message building with extracted Rust code. `parity/rust/run_loop.sh` covers the session loop's handlers, input packets, context checks and the engine's commands with the whole Rust crate |
 
-Not ported yet: the WebRTC session worker, the microphone, and starting a session. `start` makes every
-check Rust makes before it opens a connection, and then fails with `nvst-start-failed`. `nvst-bind` fails
-with `nvst-bind-failed`. Both need the UDP receiver in `transport`. These Rust tests come with it: the one in
-`startup.rs` that cancels a running start, `queue_drop_shutdown_preserves_invalidated_and_late_producer_feedback`,
-and `active_video_telemetry_requires_a_network_ping_sample`.
+Not ported yet: the WebRTC session worker. `start` with `transportMode` `webrtc` fails with `webrtc-start-failed`.
+
+`Engine` commands and its start need `std.sys.Env` next to `engine.Host`. A thread cannot hold it, so run the engine
+where a root provides it.
+
+## Behaviour that differs from Rust
+
+- When the event loop ends a session itself, Rust stops the decoder before it tells the shell. Here the network stops
+  first, then the shell is told, then the decoder stops: Blood lets only a program's root provide a service that uses
+  the decoder. While the shell's queue is full the decoder keeps running, but gets no new frames.
+- The microphone reports `ready` just before its upload thread starts. If the system refuses that thread, an `error`
+  state follows. Rust sends the `error` alone.
+- `nvst-send` prefers an IPv4 address of a host name, because the sockets are IPv4. Rust takes the first address.
 
 ## Interface changes
 

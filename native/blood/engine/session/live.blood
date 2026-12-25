@@ -1,0 +1,122 @@
+/// The event loop's hold on a running session, in place of `ActiveNvstResources`.
+namespace engine.session
+
+/// Neither receive thread nor the decoder needs these handles: each is a share, and release gives them back.
+pub linear struct LiveSession {
+    pub bundle: transport.NvstUdpReceiverControl
+    /// Set when the server sends the video to a socket of its own.
+    pub mjolnir: Option<transport.NvstUdpReceiverControl>
+    pub feedback: transport.SharedNvstFeedback
+    pub media: Option<platform.MediaControl>
+    /// Whether video plays inside the shell, which then owns the pointer.
+    pub embedded: bool
+    /// Set by the loop when it ends the session itself. The decoder is stopped right after the loop: Blood lets
+    /// only a program's root provide a service that uses the decoder.
+    ended: Shared<std.sync.Atomic<bool>>
+}
+
+pub fn LiveSession.new(
+    move bundle: transport.NvstUdpReceiverControl, move mjolnir: Option<transport.NvstUdpReceiverControl>, move feedback: transport.SharedNvstFeedback,
+    move media: Option<platform.MediaControl>, embedded: bool,
+) -> LiveSession {
+    LiveSession { bundle: move bundle, mjolnir: move mjolnir, feedback: move feedback, media: move media, embedded, ended: Shared.new_atomic<bool>(false) }
+}
+
+pub fn LiveSession.release(move l: LiveSession) needs { platform.MediaHost } {
+    let LiveSession { bundle, mjolnir, feedback, media, ended, .. } = move l
+    Shared.release_atomic(move ended)
+    bundle.release()
+    match move mjolnir { .Some(control) => control.release(), .None => () }
+    feedback.release()
+    match move media { .Some(control) => control.release(), .None => () }
+}
+
+priv fn refusal(e: transport.TransportError) -> InputRefused { if e == .InputNotReady { .NotReady } else { .Failed { message: "$e" } } }
+
+layer SessionLink.Live(live: LiveSession): SessionLink needs { protocol.log.LogSink } {
+    fn take_rumble() -> transport.PendingRumble { live.feedback.with({ mut f => f.haptics.take() }) }
+    fn ping_ms() -> Option<f64> { live.feedback.with({ mut f => f.ping_ms(std.perf.now_ns()) }) }
+    fn network_metrics() -> Option<transport.NetworkMetrics> { live.feedback.with({ mut f => f.recent_network_metrics(std.perf.now_ns()) }) }
+    fn socket_receive_bytes() -> Option<u64> { .Some(live.feedback.with({ mut f => f.socket_receive_bytes() })) }
+    fn frame_stage_timings() -> Option<transport.FrameStageTimings> {
+        let timings = live.feedback.with({ mut f => f.frame_stage_timings() })
+        if timings.is_empty() { .None } else { .Some(timings) }
+    }
+    fn decode_progress_policy() -> engine.DecodeProgressPolicy {
+        let limit = std.time.millis(engine.rtsp.VIDEO_TIMEOUT_MS.to_i64())
+        engine.DecodeProgressPolicy { stall: limit, keyframe_grace: limit, recovery_grace: limit }
+    }
+    fn request_keyframe() { live.feedback.with({ mut f => f.request_keyframe() }) }
+    fn cut_recording(reason: protocol.RecordingCutReason) { if live.media is .Some(media) { media.cut_recording(reason) } }
+    fn acknowledge_video_frame(frame_index: u32, bytes: u32) { live.feedback.with({ mut f => f.publish_accepted_frame(frame_index, bytes, std.perf.now_ns()) }) }
+    fn invalidate_presentation() { live.feedback.presentation.invalidate_scene() }
+    fn observe_video_admission(generation: u64, frame: u32, timestamp: u64, clock_rate_hz: u32, at: std.time.Instant) {
+        live.feedback.presentation.admit(generation, frame, timestamp, clock_rate_hz, at.ns)
+    }
+    fn send_input(packet: [u8]) fails { InputRefused } {
+        if (try live.bundle.queue_input(packet.to_vec())) is .Err(e) { fail refusal(e) }
+    }
+    fn send_text(text: protocol.text_input.UnicodeText, timestamp_us: u64) fails { InputRefused } {
+        if (try live.bundle.queue_text(text.share(), timestamp_us)) is .Err(e) { fail refusal(e) }
+    }
+    fn apply_cursor(start_id: str, message: [u8]) { if live.media is .Some(media) { media.update_cursor(start_id.clone(), message.to_vec()) } }
+    fn toggle_pointer_lock() -> PointerLock { if live.embedded { .Shell } else { .Toggled } }
+    fn recover() fails { RecoveryRefused } {
+        live.feedback.presentation.invalidate_scene()
+        if (try live.bundle.recover()) is .Err(e) { fail RecoveryRefused { message: "bundle recovery failed: $e" } }
+        if live.mjolnir is .Some(mjolnir) {
+            if (try mjolnir.recover()) is .Err(e) { fail RecoveryRefused { message: "Mjolnir recovery failed: $e" } }
+        }
+    }
+    fn stop() {
+        live.feedback.presentation.deactivate()
+        let _ = try live.bundle.stop()
+        if live.mjolnir is .Some(mjolnir) { let _ = try mjolnir.stop() }
+        live.ended.with { flag => flag.store(true, .Release) }
+    }
+}
+
+/// Everything the loop's thread takes over.
+linear struct LoopJob { scope: SessionScope, live: LiveSession, events: SessionEvents }
+
+fn LoopJob.run(move j: LoopJob) -> PendingMediaFeedback needs { platform.MediaHost, std.sys.Clock, protocol.log.LogSink } {
+    let LoopJob { scope, live, events } = move j
+    let left = provide { SessionLink.Live(live) } { scope.run(move events) }
+    if live.ended.with({ flag => flag.load(.Acquire) }) && live.media is .Some(media) { media.stop() }
+    live.release()
+    scope.release()
+    left
+}
+
+priv fn LoopJob.release(move j: LoopJob) needs { platform.MediaHost } {
+    let LoopJob { scope, live, events } = move j
+    let SessionEvents { nvst_events, media_feedback, captured_input, .. } = move events
+    scope.release()
+    live.release()
+    std.sync.Channel.release(move nvst_events)
+    match move media_feedback { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+    match move captured_input { .Some(queue) => platform.CapturedInputQueue.release(move queue), .None => () }
+}
+
+/// Runs the loop on its own thread, or gives everything back when the system refuses one.
+fn spawn_loop(move scope: SessionScope, move live: LiveSession, move events: SessionEvents) -> Option<std.sys.Thread<PendingMediaFeedback>> needs { platform.MediaHost, std.sys.Threads, std.sys.Clock, protocol.log.LogSink } {
+    let job = LoopJob { scope: move scope, live: move live, events: move events }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-nvst-events") }, { move j => j.run() }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            .None
+        }
+    }
+}
+
+/// Reports what the media threads dropped after the loop had ended.
+fn PendingMediaFeedback.settle(move p: PendingMediaFeedback, output: engine.EventSender) needs { std.sys.Clock, protocol.log.LogSink } {
+    let PendingMediaFeedback { receiver, reports } = move p
+    if move receiver is .Some(channel) {
+        while channel.try_recv() is .Ok(report) { if report is .QueueDropped { media, count } { reports.record(media, count) } }
+        std.sync.Channel.release(move channel)
+    }
+    reports.flush(output, engine.time.now(), true)
+}

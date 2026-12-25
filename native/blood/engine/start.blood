@@ -1,0 +1,468 @@
+/// Starts a session: negotiation, decoder, receive threads and event loop, in Rust's order.
+namespace engine
+
+priv const READY_TIMEOUT: std.time.Duration = std.time.seconds(20)
+
+/// What a session holds on the network.
+linear struct Transports {
+    /// Made ahead of the session, because the server has to know its ports.
+    reserved: Option<transport.ReservedNvstBundle> = .None
+    /// Another handle to the bundle's socket, for pings the shell sends once the session has taken it.
+    hole_punch: Option<transport.UdpSocket> = .None
+    bundle: Option<transport.NvstUdpReceiverSession> = .None
+    mjolnir: Option<transport.NvstUdpReceiverSession> = .None
+    rtsp: Option<engine.rtsp.ActiveNvstRtspSession> = .None
+}
+
+fn Transports.release(move t: Transports) needs { Host } {
+    t.stop_receivers()
+    t.release_reservation()
+    let Transports { reserved, hole_punch, bundle, mjolnir, rtsp } = move t
+    match move reserved { .Some(held) => held.release(), .None => () }
+    match move hole_punch { .Some(socket) => socket.release(), .None => () }
+    match move bundle { .Some(session) => session.stop(), .None => () }
+    match move mjolnir { .Some(session) => session.stop(), .None => () }
+    match move rtsp { .Some(session) => session.shutdown(), .None => () }
+}
+
+fn Transports.stop_receivers(mut t: Transports) needs { Host } {
+    match move std.mem.replace(mut t.bundle, .None) { .Some(session) => session.stop(), .None => () }
+    match move std.mem.replace(mut t.mjolnir, .None) { .Some(session) => session.stop(), .None => () }
+    match move std.mem.replace(mut t.rtsp, .None) { .Some(session) => session.shutdown(), .None => () }
+}
+
+fn Transports.release_reservation(mut t: Transports) needs { Host } {
+    match move std.mem.replace(mut t.reserved, .None) { .Some(held) => held.release(), .None => () }
+    match move std.mem.replace(mut t.hole_punch, .None) { .Some(socket) => socket.release(), .None => () }
+}
+
+priv fn Transports.reserve(mut t: Transports) needs { Host } fails { transport.NvstUdpReceiverError } {
+    if t.reserved.is_some() { return }
+    match move std.mem.replace(mut t.reserved, .Some(transport.ReservedNvstBundle.reserve()?)) { .Some(old) => old.release(), .None => () }
+}
+
+/// `nvst-bind`: reserves the sockets, or reports the ones already reserved.
+fn Transports.bind(mut t: Transports, id: str) -> std.json.Value needs { Host } fails { Refused } {
+    let fresh = t.reserved.is_none()
+    if (try t.reserve()) is .Err(e) { fail refused(id, "nvst-bind-failed", "failed to reserve NVST UDP socket: $e") }
+    let .Some(held) = t.reserved else { fail refused(id, "nvst-bind-failed", "reserved NVST UDP socket has no local port") }
+    let port = held.local_port() catch { _ => fail refused(id, "nvst-bind-failed", "reserved NVST UDP socket has no local port") }
+    let mjolnir_port = held.mjolnir_local_port() catch { _ => fail refused(id, "nvst-bind-failed", "reserved NVST Mjolnir UDP socket has no local port") }
+    if fresh { protocol.log.LogSink.stderr("NVST reserved video UDP socket on 0.0.0.0:$port (Mjolnir on 0.0.0.0:$mjolnir_port)") }
+    let identity = held.identity()
+    let out = engine.json.Object.new()
+    out.set_str("id", id)
+    out.set_str("type", "nvst-bound")
+    out.set_u64("port", port.to_u64())
+    out.set_u64("mjolnirPort", mjolnir_port.to_u64())
+    out.set("localAddress", match held.advertised_local_address() { .Some(address) => engine.json.text(address), .None => .Null })
+    out.set_str("iceUsernameFragment", identity.ice_username_fragment)
+    out.set_str("icePassword", identity.ice_password)
+    out.set_str("dtlsFingerprint", identity.dtls_fingerprint)
+    out.finish()
+}
+
+/// `nvst-send`: one datagram from the reserved socket, or from the running session's.
+fn Transports.send(t: Transports, command: protocol.Command) needs { Host } fails { Refused } {
+    let id = command.id
+    let host = command.host.clone() ?? fail refused(id, "nvst-send-failed", "nvst-send requires host")
+    let port = command.port ?? fail refused(id, "nvst-send-failed", "nvst-send requires port")
+    let payload = std.enc.base64_decode_vec(std.bytes.of_str(command.payload_base64 ?? ""), .Standard) catch {
+        bad => fail refused(id, "nvst-send-failed", "nvst-send payload is not valid base64: $bad")
+    }
+    if t.reserved.is_none() && t.hole_punch.is_none() { fail refused(id, "nvst-send-failed", "NVST UDP socket has not been reserved") }
+    let addresses = base.net.resolve(host, port, base.net.Deadline.never(), { => false }) catch {
+        e => fail refused(id, "nvst-send-failed", "failed to send NVST UDP datagram: $e")
+    }
+    // Our sockets are IPv4, and a name may list an IPv6 address first.
+    let to = addresses[0]
+    for address in addresses {
+        if address.is_v4() {
+            to = address
+            break
+        }
+    }
+    let sent: Result<(), transport.UdpError> = if t.reserved is .Some(held) { try held.send_to(payload, to) } else if t.hole_punch is .Some(socket) { try socket.send_to(payload, to) } else { .Ok(()) }
+    if sent is .Err(e) { fail refused(id, "nvst-send-failed", "failed to send NVST UDP datagram: $e") }
+}
+
+fn Engine.start(mut e: Engine, command: protocol.Command, token: StartupToken) -> std.json.Value needs { Host, std.sys.Env } fails { Refused } {
+    let id = command.id
+    if token.is_cancelled() { fail refused(id, "nvst-start-aborted", "Session startup was cancelled before dispatch") }
+    let context = parse_context(command.context.clone(), id)?
+    validate_context(context, id)?
+    let device = match try protocol.AudioOutputDevice.from_settings(context.settings) {
+        .Ok(found) => found
+        .Err(why) => fail refused(id, "invalid-context", why.message)
+    }
+    protocol.log.log_line("INFO", "session", "context validated; checking media backend")
+    if e.runtime is .Some(runtime) {
+        if (try runtime.validate_backend(video_backend(context))) is .Err(why) { fail refused(id, "media-backend-unavailable", why.message) }
+    }
+    let state = e.state()
+    if state != .Idle { fail invalid_state(id, "start", state, "Idle") }
+    let scoped = e.events.for_session(id)
+    std.mem.replace(mut e.events, move scoped).release()
+    let mode = engine.json.str_at(context.settings, "transportMode") ?? ""
+    if mode == "webrtc" { fail refused(id, "webrtc-start-failed", "the Blood backend cannot start WebRTC sessions yet") }
+    let negotiates = std.text.ascii_lower_str(mode) == "nvst" && context.nvst_video.is_none()
+    let prepared: Option<engine.rtsp.PreparedNvstRtspSession> = if negotiates { .Some(e.negotiate(id, context, token)?) } else { .None }
+    if prepared is .Some(session) { context.nvst_video = .Some(session.handoff.clone()) }
+    let started = try e.run_session(command, context, device, mut prepared, token)
+    // After everything else has stopped, as Rust drops it: this tells the server to end the session.
+    match move prepared { .Some(unused) => unused.release(), .None => () }
+    started?
+}
+
+priv fn drop_prepared(move prepared: Option<engine.rtsp.PreparedNvstRtspSession>) needs { Host } {
+    match move prepared { .Some(old) => old.release(), .None => () }
+}
+
+priv fn video_backend(context: protocol.SessionContext) -> str { engine.json.str_at(context.settings, "nativeVideoBackend") ?? "auto" }
+
+/// The way to the server: our address on it, and the video packet size that fits.
+priv fn media_route(context: protocol.SessionContext, bundle: transport.ReservedNvstBundle, peer: std.sys.SocketAddr, video_ip: str) -> engine.rtsp.MediaRoute needs { Host } fails { engine.rtsp.NvstRtspError } {
+    let local_address = bundle.advertised_local_address_for(peer) catch {
+        e => fail engine.rtsp.NvstRtspError.new("nvst-bind-failed", "Could not select the local route to the NVST media peer: $e")
+    }
+    let video = std.sys.SocketAddr.parse_ip(video_ip, 0) catch { _ => fail engine.rtsp.NvstRtspError.new("invalid-media-peer", "NVST video peer is not an IP address") }
+    let video_packet_size = transport.nvst_video_packet_size(video.ip()) catch { e => fail engine.rtsp.NvstRtspError.new("nvst-video-mtu-invalid", "$e") }
+    if context.session.extra.get("networkTest") is .Some(measured_path) && engine.json.u64_at(measured_path, "measuredDatagramBytes") is .Some(datagram) {
+        if transport.measured_video_packet_size(datagram, video.ip()) is .Some(measured) { video_packet_size = std.num.min(video_packet_size, measured) }
+    }
+    engine.rtsp.MediaRoute { local_address, video_packet_size }
+}
+
+/// Agrees on a session with the server. The sockets stay reserved unless it fails.
+priv fn Engine.negotiate(mut e: Engine, id: str, context: protocol.SessionContext, token: StartupToken) -> engine.rtsp.PreparedNvstRtspSession needs { Host } fails { Refused } {
+    if (try e.transports.reserve()) is .Err(why) { fail refused(id, "nvst-bind-failed", "Native streamer could not reserve its NVST sockets: $why") }
+    let stage = protocol.log.Stage.begin("nvst.negotiate")
+    let result = try negotiated(e.transports.reserved, context, token)
+    if result.is_ok() { stage.complete() }
+    stage.end()
+    match move result {
+        .Ok(prepared) => move prepared
+        .Err(why) => {
+            e.transports.release_reservation()
+            fail refused(id, why.code, why.message)
+        }
+    }
+}
+
+priv fn negotiated(reserved: Option<transport.ReservedNvstBundle>, context: protocol.SessionContext, token: StartupToken) -> engine.rtsp.PreparedNvstRtspSession needs { Host } fails { engine.rtsp.NvstRtspError } {
+    let .Some(bundle) = reserved else { fail engine.rtsp.NvstRtspError.new("nvst-bind-failed", "reserved NVST UDP socket has no local port") }
+    let client_port = bundle.local_port() catch { e => fail engine.rtsp.NvstRtspError.new("nvst-bind-failed", "$e") }
+    let mjolnir_port = bundle.mjolnir_local_port() catch { e => fail engine.rtsp.NvstRtspError.new("nvst-bind-failed", "$e") }
+    let transport.NvstBundleIdentity { ice_username_fragment, ice_password, dtls_fingerprint } = bundle.identity()
+    let local = engine.rtsp.LocalBundle { client_port, mjolnir_port, ice_username_fragment, ice_password, dtls_fingerprint }
+    let tls = base.tls.Config.client(.System) catch { e => fail engine.rtsp.NvstRtspError.new("tls-provider-unavailable", "Could not load the system's TLS certificates: $e") }
+    defer base.tls.Config.release(move tls)
+    engine.rtsp.prepare_owned_nvst(context, local, tls, token.share(), { peer, video => try media_route(context, bundle, peer, video) })?
+}
+
+/// Runs the session that was agreed on. Whatever fails, what had started is stopped again.
+priv fn Engine.run_session(
+    mut e: Engine, command: protocol.Command, context: protocol.SessionContext, device: protocol.AudioOutputDevice,
+    mut prepared: Option<engine.rtsp.PreparedNvstRtspSession>, token: StartupToken,
+) -> std.json.Value needs { Host, std.sys.Env } fails { Refused } {
+    let id = command.id
+    let config = match try transport.parse_nvst_video_handoff(context.to_value()) {
+        .Ok(.Some(found)) => found
+        .Ok(.None) => fail refused(id, "nvst-handoff-required", "Native streaming requires an NVST handoff")
+        .Err(why) => fail refused(id, "invalid-nvst-handoff", "NVST transport is invalid: ${why.text()}")
+    }
+    let has_bundle = config.remote_dtls_fingerprint.is_some()
+    let has_audio = config.audio_track.is_some()
+    let microphone_available = e.runtime.is_some() && config.microphone_available
+
+    e.release_microphone()
+    e.transports.stop_receivers()
+    e.stop_media_resources()
+    let stream = if prepared is .Some(p) { p.media_config } else { media_stream_config(context) }
+    e.open_media(id, context, device, stream, has_audio, has_bundle)?
+
+    if announce(mut prepared) is .Some(why) {
+        e.stop_media_resources()
+        e.transports.release_reservation()
+        fail refused(id, why.code, why.message)
+    }
+
+    let gate: Option<std.sync.Sink<()>> = .None
+    let result = try e.connect(id, context, config, prepared.is_some(), mut gate)
+    let feedback = match move result {
+        .Ok(found) => move found
+        .Err(why) => {
+            release_gate(move gate)
+            fail why
+        }
+    }
+    let ready: Result<(), Refused> = if prepared.is_some() { try e.play(id, mut prepared, feedback, gate, token) } else { .Ok(()) }
+    feedback.release()
+    release_gate(move gate)
+    ready?
+    e.open_microphone(command, context, microphone_available)
+    let status = engine.json.Object.new()
+    status.set_str("status", "ready")
+    status.set_str("message", "NVST authenticated media path initialized")
+    let _ = e.events.send(protocol.event("status", status.finish()))
+
+    let capabilities = engine.json.Object.new()
+    capabilities.set_bool("supportsInput", has_bundle)
+    capabilities.set_bool("supportsAudioDecode", has_audio)
+    capabilities.set_bool("supportsAudioOutput", has_audio)
+    capabilities.set_bool("supportsMicrophone", microphone_available)
+    let reply = protocol.response(id, "ok")
+    reply = engine.json.with_member(move reply, "replayEnabled", engine.json.boolean(e.media.is_some() && protocol.ReplayBufferConfig.from_settings(context.settings).enabled))
+    reply = engine.json.with_member(move reply, "transport", engine.json.text("nvst"))
+    engine.json.with_member(move reply, "capabilities", capabilities.finish())
+}
+
+/// Why the server refused, if it did.
+priv fn announce(mut prepared: Option<engine.rtsp.PreparedNvstRtspSession>) -> Option<engine.rtsp.NvstRtspError> needs { Host } {
+    let .Some(session) = std.mem.replace(mut prepared, .None) else { return .None }
+    let result = try session.announce()
+    drop_prepared(std.mem.replace(mut prepared, .Some(move session)))
+    match result { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
+}
+
+priv fn release_gate(move gate: Option<std.sync.Sink<()>>) { match move gate { .Some(sink) => std.sync.Sink.release(move sink), .None => () } }
+
+/// Starts the decoder and the thread that feeds it. Without a runtime there is nothing to start.
+priv fn Engine.open_media(
+    mut e: Engine, id: str, context: protocol.SessionContext, device: protocol.AudioOutputDevice, stream: platform.MediaStreamConfig, has_audio: bool, has_bundle: bool,
+) needs { Host } fails { Refused } {
+    let .Some(runtime) = e.runtime else { return }
+    let codec = match stream.codec { .H264 => "H264", .H265 => "H265", .Av1 => "Av1" }
+    let color = match stream.color_quality { .EightBit420 => "EightBit420", .EightBit444 => "EightBit444", .TenBit420 => "TenBit420", .TenBit444 => "TenBit444" }
+    protocol.log.log_line("INFO", "media-config", "codec=$codec color=$color width=${stream.width} height=${stream.height} fps=${stream.fps} bitrate_bps=${stream.bitrate_bps} audio_negotiated=$has_audio dtls_bundle=$has_bundle")
+    let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()
+    let to_feedback = feedback.sink()
+    let opened = try runtime.start_with_audio_device(to_feedback, stream, video_backend(context), device)
+    std.sync.Sink.release(move to_feedback)
+    let session = match move opened {
+        .Ok(session) => move session
+        .Err(why) => {
+            std.sync.Channel.release(move feedback)
+            fail refused(id, "media-output-unavailable", why.message)
+        }
+    }
+    let control = session.control()
+    control.start_replay(protocol.ReplayBufferConfig.from_settings(context.settings))
+    control.release()
+    match move MediaConsumer.start(e.events, session, e.presentation, e.lifecycle.generation().wrapping_add(1)) {
+        .Ok(consumer) => {
+            match move std.mem.replace(mut e.consumer, .Some(move consumer)) { .Some(old) => old.join(), .None => () }
+            match move std.mem.replace(mut e.media, .Some(move session)) { .Some(old) => old.stop(), .None => () }
+            match move std.mem.replace(mut e.media_feedback, .Some(move feedback)) { .Some(old) => std.sync.Channel.release(move old), .None => () }
+        }
+        .Err(why) => {
+            session.stop()
+            std.sync.Channel.release(move feedback)
+            fail refused(id, "media-worker-failed", why)
+        }
+    }
+}
+
+/// Starts the receive threads and the event loop. With `gated`, `gate` gets the sink that lets the control
+/// connection talk to the server.
+priv fn Engine.connect(
+    mut e: Engine, id: str, context: protocol.SessionContext, config: transport.NvstVideoConfig, gated: bool, mut gate: Option<std.sync.Sink<()>>,
+) -> transport.SharedNvstFeedback needs { Host, std.sys.Env } fails { Refused } {
+    if e.consumer.is_none() {
+        e.stop_media_resources()
+        fail refused(id, "media-consumer-unavailable", "NVST video requires an in-process encoded media consumer")
+    }
+    let events = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+    let feedback = config.new_feedback(e.presentation.share())
+    if (try e.open_receivers(id, config, feedback, events, gated, mut gate)) is .Err(why) {
+        std.sync.Channel.release(move events)
+        feedback.release()
+        e.transports.stop_receivers()
+        e.stop_media_resources()
+        fail why
+    }
+    let generation = e.lifecycle.with({ mut current =>
+        current.generation = current.generation.wrapping_add(1)
+        current.context = .Some(context.clone())
+        current.state = .Connected
+        current.generation
+    })
+    if e.hid.bind_session(generation).is_none() {
+        std.sync.Channel.release(move events)
+        feedback.release()
+        let reason = "NVST association exited before the session start was accepted"
+        let _ = e.stop(reason)
+        fail refused(id, "nvst-start-failed", reason)
+    }
+    let stream = media_stream_config(context)
+    feedback.activate_presentation(generation, stream.fps, stream.cloud_gsync, std.os.target() is .Windows)
+    if !e.spawn_loop(id, generation, feedback, move events) {
+        feedback.release()
+        e.presentation.deactivate()
+        e.transports.stop_receivers()
+        e.stop_media_resources()
+        e.lifecycle.with { mut current =>
+            if current.generation == generation {
+                current.context = .None
+                current.state = .Idle
+            }
+        }
+        e.hid.unbind_session(generation)
+        fail refused(id, "media-worker-failed", "Failed to start NVST lifecycle worker")
+    }
+    feedback
+}
+
+priv fn Engine.setup(e: Engine, config: transport.NvstVideoConfig, feedback: transport.SharedNvstFeedback, events: std.sync.Channel<transport.NvstReceiveEvent>) -> transport.NvstReceiverSetup {
+    let media = match e.consumer {
+        .Some(consumer) => consumer.frames.share()
+        .None => {
+            // Refused before this point.
+            let nobody = std.sync.Channel.new<transport.EncodedMediaFrame>(1)
+            let sink = nobody.sink()
+            std.sync.Channel.release(move nobody)
+            move sink
+        }
+    }
+    transport.NvstReceiverSetup.new(config.clone(), feedback.share(), move media, events.sink())
+}
+
+/// Starts the control and audio thread, and the video thread when the server uses a second socket.
+priv fn Engine.open_receivers(
+    mut e: Engine, id: str, config: transport.NvstVideoConfig, feedback: transport.SharedNvstFeedback, events: std.sync.Channel<transport.NvstReceiveEvent>, gated: bool,
+    mut gate: Option<std.sync.Sink<()>>,
+) needs { Host, std.sys.Env } fails { Refused } {
+    let (socket, rtc, video_socket): (Option<transport.UdpSocket>, Option<webrtc.Rtc>, Option<transport.UdpSocket>) = match move std.mem.replace(mut e.transports.reserved, .None) {
+        .Some(held) => {
+            match move std.mem.replace(mut e.transports.hole_punch, .Some(held.share_socket())) { .Some(old) => old.release(), .None => () }
+            let (socket, rtc, video) = held.into_parts()
+            (.Some(move socket), .Some(move rtc), .Some(move video))
+        }
+        .None => (.None, .None, .None)
+    }
+    let waiting: Option<std.sync.Channel<()>> = .None
+    if gated {
+        let channel = std.sync.Channel.new<()>(1)
+        release_gate(std.mem.replace(mut gate, .Some(channel.sink())))
+        match move std.mem.replace(mut waiting, .Some(move channel)) { .Some(old) => std.sync.Channel.release(move old), .None => () }
+    }
+    let bundle = try transport.spawn_nvst_udp_receiver_with_socket(e.setup(config, feedback, events), move socket, move rtc, e.hid.share(), move waiting)
+    match move bundle {
+        .Ok(session) => match move std.mem.replace(mut e.transports.bundle, .Some(move session)) { .Some(old) => old.stop(), .None => () }
+        .Err(why) => {
+            match move video_socket { .Some(unused) => unused.release(), .None => () }
+            fail refused(id, "nvst-start-failed", "$why")
+        }
+    }
+    let .Some(expected) = config.mjolnir_udp_port else {
+        match move video_socket { .Some(unused) => unused.release(), .None => () }
+        return
+    }
+    let bound = match move video_socket {
+        .Some(reserved) => {
+            let actual = reserved.local_port() ?? 0
+            if actual != expected {
+                protocol.log.LogSink.stderr("NVST Mjolnir socket port mismatch: reserved $actual, handoff expects $expected; NATT keepalive determines routing")
+            }
+            Result<transport.UdpSocket, transport.UdpError>.Ok(move reserved)
+        }
+        .None => {
+            protocol.log.LogSink.stderr("NVST Mjolnir reservation missing at start; binding a fresh video UDP socket")
+            try transport.reserve_nvst_mjolnir_udp_socket()
+        }
+    }
+    let video = match move bound {
+        .Ok(found) => move found
+        .Err(why) => fail refused(id, "nvst-start-failed", "failed to reserve NVST Mjolnir UDP socket: $why")
+    }
+    match move try transport.spawn_nvst_mjolnir_receiver(e.setup(config, feedback, events), move video) {
+        .Ok(session) => match move std.mem.replace(mut e.transports.mjolnir, .Some(move session)) { .Some(old) => old.stop(), .None => () }
+        .Err(why) => fail refused(id, "nvst-start-failed", "$why")
+    }
+}
+
+/// Takes `events` whether or not the system gives a thread.
+priv fn Engine.spawn_loop(mut e: Engine, id: str, generation: u64, feedback: transport.SharedNvstFeedback, move events: std.sync.Channel<transport.NvstReceiveEvent>) -> bool needs { Host, std.sys.Env } {
+    let .Some(bundle) = e.transports.bundle else {
+        std.sync.Channel.release(move events)
+        return false
+    }
+    let mjolnir: Option<transport.NvstUdpReceiverControl> = match e.transports.mjolnir { .Some(session) => .Some(session.control()), .None => .None }
+    let embedded = match e.runtime { .Some(runtime) => runtime.is_embedded(), .None => false }
+    let live = engine.session.LiveSession.new(bundle.control(), move mjolnir, feedback.share(), e.control(), embedded)
+    let captured: Option<platform.CapturedInputQueue> = match e.media { .Some(session) => .Some(session.captured_input()), .None => .None }
+    let feedback_channel = std.mem.replace(mut e.media_feedback, .None)
+    let inputs = engine.session.SessionEvents.new(id, move events, move feedback_channel, move captured, engine.session.InputTuning.from_env())
+    let scope = engine.session.SessionScope.new(e.events.share(), e.lifecycle.share(), generation)
+    match move engine.session.spawn_loop(move scope, move live, move inputs) {
+        .Some(thread) => {
+            match move std.mem.replace(mut e.event_loop, .Some(move thread)) { .Some(old) => old.join().settle(e.events), .None => () }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Waits until the server has proved who it is, then starts playback and lets our side talk.
+priv fn Engine.play(
+    mut e: Engine, id: str, mut prepared: Option<engine.rtsp.PreparedNvstRtspSession>, feedback: transport.SharedNvstFeedback, gate: Option<std.sync.Sink<()>>, token: StartupToken,
+) needs { Host } fails { Refused } {
+    let .Some(session) = std.mem.replace(mut prepared, .None) else { return }
+    let generation = e.lifecycle.generation()
+    let ready = try engine.rtsp.wait_authenticated_transport({ =>
+        let checked = try session.check_startup()
+        let connected = e.lifecycle.with({ mut current => current.generation == generation && current.state == .Connected })
+        if checked is .Err(why) { Result<bool, engine.rtsp.NvstRtspError>.Err(why.clone()) } else if connected {
+            Result<bool, engine.rtsp.NvstRtspError>.Ok(feedback.with({ mut f => f.authenticated_transport_ready() }))
+        } else {
+            Result<bool, engine.rtsp.NvstRtspError>.Err(engine.rtsp.NvstRtspError.new("nvst-start-aborted", "NVST session stopped while waiting for authenticated transport"))
+        }
+    }, READY_TIMEOUT)
+    if ready is .Err(why) {
+        drop_prepared(std.mem.replace(mut prepared, .Some(move session)))
+        let _ = e.stop("NVST authenticated transport readiness failed")
+        fail refused(id, why.code, why.message)
+    }
+    match move try session.finish() {
+        .Ok(active) => match move std.mem.replace(mut e.transports.rtsp, .Some(move active)) { .Some(old) => old.shutdown(), .None => () }
+        .Err(why) => {
+            let _ = e.stop("Native-owned NVST negotiation failed")
+            fail refused(id, why.code, why.message)
+        }
+    }
+    if token.is_cancelled() {
+        let _ = e.stop("NVST startup was cancelled")
+        fail refused(id, "nvst-start-aborted", "NVST startup was cancelled")
+    }
+    let told = match gate { .Some(sink) => sink.try_send(()).is_ok(), .None => true }
+    if !told {
+        let _ = e.stop("NVST bundle exited before PLAY completed")
+        fail refused(id, "nvst-start-failed", "NVST bundle exited before PLAY completed")
+    }
+}
+
+priv fn Engine.open_microphone(mut e: Engine, command: protocol.Command, context: protocol.SessionContext, available: bool) needs { Host } {
+    let requested = engine.json.str_at(context.settings, "microphoneMode") == .Some("voice-activity")
+    if available && e.runtime is .Some(runtime) && e.transports.bundle is .Some(bundle) {
+        let scope = engine.session.SessionScope.new(e.events.share(), e.lifecycle.share(), e.lifecycle.generation())
+        let microphone = MicrophoneController.new(runtime.share(), bundle.control(), engine.json.str_at(context.settings, "microphoneDeviceId") ?? "", move scope)
+        // The shell learns of a failure from the event.
+        let _ = microphone.set_enabled(command.microphone_enabled ?? requested)
+        match move std.mem.replace(mut e.microphone, .Some(move microphone)) { .Some(old) => old.release(), .None => () }
+        return
+    }
+    let out = engine.json.Object.new()
+    out.set_str("state", if requested { "unavailable" } else { "disabled" })
+    out.set_bool("enabled", false)
+    out.set("message", if requested { engine.json.text("The server did not offer microphone audio on the native bundle") } else { .Null })
+    let _ = e.events.send(protocol.event("microphone-state", out.finish()))
+}
+
+fn Engine.switch_microphone(mut e: Engine, enabled: bool) -> Result<(), str> needs { Host } {
+    let .Some(microphone) = std.mem.replace(mut e.microphone, .None) else { return .Ok(()) }
+    let result = microphone.set_enabled(enabled)
+    match move std.mem.replace(mut e.microphone, .Some(move microphone)) { .Some(old) => old.release(), .None => () }
+    result
+}
+
+fn Engine.release_microphone(mut e: Engine) needs { Host } { match move std.mem.replace(mut e.microphone, .None) { .Some(old) => old.release(), .None => () } }
