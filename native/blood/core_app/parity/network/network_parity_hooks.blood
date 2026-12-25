@@ -1,0 +1,45 @@
+/// Lets the parity program reach private functions of the ported modules.
+namespace core_app.account_connections
+
+pub fn parity_date(text: str) -> str {
+    match parse_rfc3339(text) { .Some(at) => "${at.seconds} ${at.nanos}", .None => "none" }
+}
+
+pub fn parity_callback(request: [u8]) -> str {
+    let callback = read_callback(request, "GOG")
+    let response = callback_response(callback, "GOG")
+    match callback {
+        .Ignored => response
+        .Failed { message, .. } => "${response}Err(${core_app.json.string(message).to_text()})"
+        .Linked { display_name, expires_in } => "${response}Ok(${core_app.json.string(linked_value("GOG", display_name, expires_in).to_text()).to_text()})"
+    }
+}
+
+pub fn parity_json(operation: str, input: core_app.json.Value) -> str fails { NotFound } {
+    let second: Option<view core_app.json.Value> = input.get_at(1)
+    if operation == "connection" {
+        let store: Option<view core_app.json.Value> = if input.index_at(3).is_true() { second } else { .None }
+        return connection_from_store(input.index_at(0).to_value(), store, input.index_at(2).as_i64() ?? 0).to_text()
+    }
+    if operation == "sync-phase" {
+        let current: Option<view core_app.json.Value> = if input.index_at(2).is_true() { second } else { .None }
+        return observed_sync_phase(input.index_at(0).to_value(), current)
+    }
+    if operation == "providers" { return core_app.json.array(context_providers(input)).to_text() }
+    if operation == "provider" {
+        let found = try {
+            let provider = required_provider(input)?
+            ensure_provider_feature(provider_definitions(), provider, input.index("feature").str_or(""))?
+            provider
+        }
+        return match found { .Ok(provider) => provider.clone(), .Err(error) => "${error.code}: ${error.message}" }
+    }
+    fail NotFound {}
+}
+
+namespace core_app.persistent_storage
+
+pub fn parity(input: core_app.json.Value) -> str {
+    let code: Option<str> = match input.index_at(1).as_str() { .Some(found) => .Some(found.to_owned()), .None => .None }
+    core_app.json.array(locations_from_products(input.index_at(0).to_value(), code)).to_text()
+}
