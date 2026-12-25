@@ -54,7 +54,8 @@ def make_disk(programs, packages, work, port):
     run("bash", disk / "run.sh", f"http://127.0.0.1:{port}", cwd=disk)
     (disk / "want").rmdir()
     (disk / "got").rename(disk / "want")
-    run("hdiutil", "create", "-quiet", "-srcfolder", disk, "-fs", "HFS+", "-volname", "TEST", "-format", "UDRW", "-size", "400m", "-layout", "GPTSPUD", work / "test.dmg")
+    # hdiutil fails now and then on hosted Macs, because something else is looking at the new disk.
+    run("bash", "-c", 'for n in 1 2 3 4; do "$@" && exit; sleep 10; done; exit 1', "-", "hdiutil", "create", "-ov", "-srcfolder", disk, "-fs", "HFS+", "-volname", "TEST", "-format", "UDRW", "-size", "400m", "-layout", "GPTSPUD", work / "test.dmg")
     run("hdiutil", "convert", "-quiet", work / "test.dmg", "-format", "UDTO", "-o", work / "test")
 
 

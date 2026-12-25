@@ -21,7 +21,7 @@ platform_macos/opus/build_opus.sh 2>/dev/null
 blood pkg fetch
 for package in base core_app core_services engine hid platform protocol webrtc; do
     entry=$package.parity.main
-    case $package in core_app) entry=core_app.parity.core.main ;; engine) entry=engine.parity.rtsp.main ;; esac
+    case $package in core_app) entry=core_app.parity.core.main ;; esac
     platform_macos/build.sh $entry exe "$arch" "$out/$package" || { echo "$entry: not built"; failed=1; }
 done
 ls -l "$out"

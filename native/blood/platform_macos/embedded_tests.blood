@@ -229,6 +229,7 @@ test "an HDR session records SDR, PQ and SDR frames without relabeling them" {
 }
 
 @target(os: "macos")
+@tag("video-decoder")
 test "a decoded frame survives losing its graphics resources before the GPU runs" {
     provide { Cf, Media, Toolbox, DecoderSymbols, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Host } {
         let device = must(Metal.system_device())

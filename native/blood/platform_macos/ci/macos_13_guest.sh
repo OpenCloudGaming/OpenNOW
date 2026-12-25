@@ -6,15 +6,13 @@ mkdir got 2>/dev/null || exit 0
 url=${1:-$(cat in/url)}
 # Runs a program that reads INPUT and writes OUTPUT, for a minute at most.
 limited() {
-    local input=$1 output=$2 program watch
+    local input=$1 output=$2 seconds=0
     shift 2
     "$@" < "$input" > "$output" &
-    program=$!
-    { sleep 60; kill -9 $program; } 2> /dev/null &
-    watch=$!
-    wait $program
+    while [ $((seconds += 1)) -le 60 ] && kill -0 $! 2> /dev/null; do sleep 1; done
+    kill -9 $! 2> /dev/null
+    wait $!
     echo "${1##*/}: exit $?"
-    kill $watch
 }
 export TMPDIR=$PWD/tmp HOME=$PWD/tmp/home
 mkdir -p "$HOME"

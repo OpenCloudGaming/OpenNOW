@@ -7,6 +7,8 @@ blood=$(cd "$1" && pwd)
 work=$(mktemp -d)
 cd "$(dirname "$0")/../.."
 chmod +x "$blood"/*
+# The Opus that Cargo downloads for platform's comparison predates today's CMake.
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 failed=0
 check() { "$@" || { echo "failed: $*"; failed=1; }; }
 
@@ -27,7 +29,7 @@ echo "== opennow-streamer"
 streamer=../opennow-streamer
 if check cargo build --quiet --release --manifest-path $streamer/Cargo.toml --target-dir "$work/streamer" -p opennow-streamer -p opennow-streamer-ffi; then
     rust=$work/streamer/release
-    answers() { "$1" < platform_macos/ci/streamer_commands.jsonl | python3 -m json.tool --json-lines --sort-keys --no-indent | sort; } # Events come from a thread of their own.
+    answers() { "$1" < platform_macos/ci/streamer_commands.jsonl | python3 -m json.tool --json-lines --sort-keys --no-indent | sed 's/"processId": [0-9]*/"processId": 0/' | sort; } # Events come from a thread of their own.
     answers "$rust/opennow-streamer" > "$work/rust-answers"
     answers "$blood/opennow-streamer" > "$work/blood-answers"
     wc -l "$work"/*-answers

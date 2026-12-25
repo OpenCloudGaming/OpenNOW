@@ -81,6 +81,7 @@ priv fn proof_dictionary(keys: [Ref], values: [Ref]) -> Ref needs { Cf } {
 }
 
 @target(os: "macos")
+@tag("video-decoder")
 test "VideoToolbox hardware decode calls back into Blood with IOSurface frames" {
     provide { Cf, Media, Toolbox, ProofSymbols, std.Unsafe, std.sys.Host } {
         assert Toolbox.hardware_supported(0x61766331) != 0

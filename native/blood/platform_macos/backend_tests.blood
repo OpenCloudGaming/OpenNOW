@@ -60,6 +60,7 @@ priv fn embedded_config() -> EmbeddedBackendConfig fails { FormatError } {
 }
 
 @target(os: "macos")
+@tag("video-decoder")
 test "the embedded backend decodes, pauses, reconfigures and stops" {
     provide { Host } {
         let config = embedded_config()?
@@ -100,6 +101,7 @@ test "the embedded backend decodes, pauses, reconfigures and stops" {
 }
 
 @target(os: "macos")
+@tag("video-decoder")
 test "reports which video profiles this Mac decodes and imports" {
     provide { Host } {
         std.sys.Stdio.eprintln("hardware decode: H.264 ${probe_h264_hardware()}, H.265 ${probe_h265_hardware()}, AV1 ${probe_av1_hardware()}")

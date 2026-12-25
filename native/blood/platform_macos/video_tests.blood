@@ -73,6 +73,7 @@ fn h264_test_format() -> VideoFormat fails { FormatError } {
 }
 
 @target(os: "macos")
+@tag("video-decoder")
 test "VideoDecoder fills the mailbox signals once and reports bad data" {
     provide { Cf, Media, Toolbox, DecoderSymbols, std.sys.Host } {
         let format = h264_test_format()?

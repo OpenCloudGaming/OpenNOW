@@ -24,6 +24,7 @@ blood pkg fetch
 failed=0
 for package; do
     echo "== $package"
-    blood test "$package" --slowest 3 || { echo "failed: $package"; failed=1; }
+    # The hosted Intel Macs have no video decoder.
+    blood test "$package" --skip-tag video-decoder --slowest 3 || { echo "failed: $package"; failed=1; }
 done
 exit $failed
