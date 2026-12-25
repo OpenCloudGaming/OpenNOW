@@ -161,6 +161,16 @@ priv fn take_complete_unordered(mut q: ReassemblyQueue) -> bool {
     true
 }
 
+/// Moves on to the first message when no earlier one can come: every TSN up to its own has arrived,
+/// and a sender numbers the messages of a stream in order. `sctp-proto` takes a sequence number for
+/// an empty message that it never sends. Returns whether that made the message readable.
+pub fn ReassemblyQueue.skip_unsent(mut q: ReassemblyQueue, cumulative_tsn: u32) -> bool {
+    if q.ordered.is_empty() || !sna16lt(q.next_ssn, q.ordered[0].ssn) { return false }
+    if !q.ordered[0].is_complete() || !sna32lte(q.ordered[0].chunks[0].tsn, cumulative_tsn) { return false }
+    q.next_ssn = q.ordered[0].ssn
+    true
+}
+
 pub fn ReassemblyQueue.is_readable(q: ReassemblyQueue) -> bool {
     if !q.unordered.is_empty() { return true }
     !q.ordered.is_empty() && q.ordered[0].is_complete() && sna16lte(q.ordered[0].ssn, q.next_ssn)

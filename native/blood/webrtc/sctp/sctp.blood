@@ -14,7 +14,6 @@ priv const MAX_DTLS_OVERHEAD: u64 = 48
 priv const SCTP_OVERHEAD: u64 = 40
 priv const STREAM_OPEN_TIMEOUT: u64 = 10 * webrtc.NS_PER_SEC
 priv const STREAM_OPEN_RETRY_INTERVAL: u64 = 500 * webrtc.NS_PER_MS
-priv const MAX_ASSOCIATIONS: u64 = 100_000
 
 @derive(Copy, Eq)
 priv enum RtcSctpState { Uninited, AwaitRemoteAssociation, AwaitAssociationEstablished, Established }
@@ -53,6 +52,9 @@ pub enum SctpEvent {
     Data { id: u16, binary: bool, data: Vec<u8> }
     BufferedAmountLow(u16)
     AssociationLost
+    /// The peer started again. No reset can finish any more, and a [[SctpEvent.Close]] follows for every
+    /// stream that was open.
+    Restarted
 }
 
 pub struct RtcSctp {
@@ -65,19 +67,16 @@ pub struct RtcSctp {
     /// None or one: Blood cannot change a value inside an `Option`.
     priv assoc: Vec<webrtc.sctp.proto.Association>
 
-    /// The tag that leads a datagram to `assoc`, until it shuts down.
-    priv local_tag: Option<u32>
-    /// The tag of the INIT that made `assoc`.
-    priv remote_tag: Option<u32>
-    /// Tags of every INIT so far. Rust hands a repeated one to `assoc`, whoever it was for.
-    priv init_tags: Vec<u32>
-    priv associations: u64
+    /// Set when `assoc` starts to shut down. It gets no more datagrams then, as in Rust.
+    priv forgotten: bool
 
     priv entries: Vec<StreamEntry>
     /// Streams that still owe a `ResetComplete`.
     priv reset_pending: webrtc.sctp.proto.StreamCounts
     /// Finished resets, reported after every `Close`.
     priv reset_complete: std.VecDeque<u16>
+    /// Streams of an association that a restart replaced, whose `Close` is due.
+    priv replaced: std.VecDeque<u16>
     priv pushed_back: Option<std.VecDeque<Vec<u8>>>
 }
 
@@ -91,8 +90,8 @@ pub fn RtcSctp.with_secrets(mtu: u64, move secrets: webrtc.sctp.proto.Secrets) -
     RtcSctp {
         state: .Uninited, client: false, last_now: 0, remote_max_message_size: DEFAULT_REMOTE_MAX_MESSAGE_SIZE
         max_payload_size: webrtc.since(mtu, MAX_DTLS_OVERHEAD + SCTP_OVERHEAD).to_u32()
-        secrets: .Some(move secrets), assoc: [], local_tag: .None, remote_tag: .None, init_tags: [], associations: 0
-        entries: [], reset_pending: webrtc.sctp.proto.StreamCounts.new(), reset_complete: std.VecDeque.new(), pushed_back: .None
+        secrets: .Some(move secrets), assoc: [], forgotten: false
+        entries: [], reset_pending: webrtc.sctp.proto.StreamCounts.new(), reset_complete: std.VecDeque.new(), replaced: std.VecDeque.new(), pushed_back: .None
     }
 }
 
@@ -122,8 +121,6 @@ pub fn RtcSctp.init(mut s: RtcSctp, client: bool, now: u64, remote_max_message_s
 priv fn create_association(mut s: RtcSctp, client: bool, max_send_message_size: u32, now: u64) {
     match move std.mem.replace(mut s.secrets, .None) {
         .Some(secrets) => {
-            s.local_tag = .Some(secrets.tag)
-            s.associations += 1
             s.assoc.push(webrtc.sctp.proto.Association.new(client, s.max_payload_size, max_send_message_size, LOCAL_MAX_MESSAGE_SIZE, move secrets, now))
         }
         .None => {}
@@ -222,28 +219,29 @@ pub fn RtcSctp.set_buffered_amount_low_threshold(mut s: RtcSctp, id: u16, thresh
     if s.entries[i].threshold != .Configured(threshold) { s.entries[i].threshold = .Desired(threshold) }
 }
 
+/// Fixes the values of the next INIT ACK to an unexpected INIT. [[RtcSctp.handle_input]] draws them otherwise.
+pub fn RtcSctp.set_next_secrets(mut s: RtcSctp, move secrets: webrtc.sctp.proto.Secrets) {
+    if !s.assoc.is_empty() { s.assoc[0].fresh = .Some(move secrets) }
+}
+
 /// Takes one decrypted datagram.
-pub fn RtcSctp.handle_input(mut s: RtcSctp, now: u64, data: [u8]) {
+pub fn RtcSctp.handle_input(mut s: RtcSctp, now: u64, data: [u8]) needs { webrtc.Native } {
     let .Some(d) = (try webrtc.sctp.proto.PartialDecode.parse(data)).ok() else { return }
     let tag = d.common_header.verification_tag
     let is_init = d.first_chunk_type == webrtc.sctp.proto.CT_INIT
-    let initiate_tag = d.initiate_tag ?? 0
-    let known = if tag > 0 { s.local_tag == .Some(tag) } else { is_init && s.init_tags.contains(initiate_tag) }
-    if known {
-        if !s.assoc.is_empty() { s.assoc[0].handle_packet(d.common_header, data, now) }
+    if s.assoc.is_empty() {
+        if !is_init { return }
+        create_association(mut s, false, DEFAULT_REMOTE_MAX_MESSAGE_SIZE, now)
+        s.state = .AwaitAssociationEstablished
+    } else if s.forgotten {
         return
+    } else if tag > 0 {
+        if tag != s.assoc[0].my_verification_tag && !s.assoc[0].has_offered(tag) { return }
+    } else {
+        if !is_init { return }
+        if s.assoc[0].fresh.is_none() { s.assoc[0].fresh = .Some(webrtc.sctp.proto.Secrets.random()) }
     }
-    if !is_init || s.associations >= MAX_ASSOCIATIONS { return }
-    if !s.init_tags.contains(initiate_tag) { s.init_tags.push(initiate_tag) }
-    if !s.assoc.is_empty() {
-        // Rust makes a second association here and drops it, but its endpoint keeps count.
-        s.associations += 1
-        return
-    }
-    create_association(mut s, false, DEFAULT_REMOTE_MAX_MESSAGE_SIZE, now)
-    s.remote_tag = .Some(initiate_tag)
     s.assoc[0].handle_packet(d.common_header, data, now)
-    s.state = .AwaitAssociationEstablished
 }
 
 pub fn RtcSctp.handle_timeout(mut s: RtcSctp, now: u64) {
@@ -255,9 +253,7 @@ pub fn RtcSctp.handle_timeout(mut s: RtcSctp, now: u64) {
     if s.assoc[0].drained {
         // Rust's endpoint forgets the association here, so the peer's SHUTDOWN-ACK is not seen.
         s.assoc[0].drained = false
-        s.local_tag = .None
-        s.associations -= 1
-        if s.remote_tag is .Some(t) { s.init_tags.retain { x => x != t } }
+        s.forgotten = true
     }
 }
 
@@ -288,6 +284,7 @@ pub fn RtcSctp.poll(mut s: RtcSctp) -> Option<SctpEvent> {
             .Nothing => {}
         }
         if s.state != .Established { return .None }
+        if s.replaced.pop_front() is .Some(id) { return .Some(.Close { id, reset_pending: false }) }
         let again = for i in 0..s.entries.len() {
             match move poll_entry(mut s, i) {
                 .Again => { break true }
@@ -311,6 +308,15 @@ priv fn poll_association(mut s: RtcSctp) -> Step {
                 s.assoc[0].max_send_message_size = s.remote_max_message_size
                 s.state = .Established
                 return .Again
+            }
+            .Restarted => {
+                s.assoc[0].max_send_message_size = s.remote_max_message_size
+                s.state = .Established
+                s.reset_pending.clear()
+                s.reset_complete.clear()
+                for e in s.entries { if e.state != .AwaitOpen { s.replaced.push_back(e.id) } }
+                s.entries.retain { e => e.state == .AwaitOpen }
+                return .Event(.Restarted)
             }
             .AssociationLost => {
                 s.reset_pending.clear()

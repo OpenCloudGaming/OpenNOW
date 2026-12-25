@@ -88,17 +88,44 @@ priv fn flush(mut b: Bundle, mut out: std.VecDeque<Vec<u8>>) {
     b.size = COMMON_HEADER.to_u32()
 }
 
-/// Marks a chunk that has used up its lifetime or its retransmissions.
-priv fn check_reliability(mut a: Association, i: u64, now: u64) {
-    if !a.use_forward_tsn || a.inflight.items[i].payload_type == .Dcep { return }
-    let .Some(s) = a.streams.find(a.inflight.items[i].stream_identifier) else { return }
+/// Whether a chunk in flight may not be sent again: its lifetime or its retransmissions are used up.
+priv fn is_spent(a: Association, i: u64, now: u64) -> bool {
+    if !a.use_forward_tsn || a.inflight.items[i].payload_type == .Dcep { return false }
+    let .Some(s) = a.streams.find(a.inflight.items[i].stream_identifier) else { return false }
     let limit = a.streams.items[s].reliability_value
-    let spent = match a.streams.items[s].reliability {
+    match a.streams.items[s].reliability {
         .Reliable => false,
-        .Rexmit => a.inflight.items[i].nsent >= limit,
+        .Rexmit => a.inflight.items[i].nsent > limit,
         .Timed => match a.inflight.items[i].since { .Some(since) => elapsed_ms(since, now).to_u32() >= limit, .None => false },
     }
-    if spent { a.inflight.items[i].marked_abandoned = true }
+}
+
+/// Marks a chunk that was just sent for the last time.
+priv fn mark_if_spent(mut a: Association, i: u64, now: u64) {
+    if is_spent(a, i, now) { a.inflight.items[i].marked_abandoned = true }
+}
+
+/// Gives up the whole message that a chunk in flight belongs to (RFC 3758 section 3.5, A3), also
+/// the fragments that were not sent yet. Its round trips say nothing any more. Only an established
+/// association can tell the peer to skip it.
+priv fn abandon_message(mut a: Association, i: u64) {
+    let from = i
+    while from > a.inflight.head && !a.inflight.items[from].beginning_fragment { from -= 1 }
+    let to = i
+    while to + 1 < a.inflight.items.len() && !a.inflight.items[to].ending_fragment { to += 1 }
+    if !a.inflight.items[to].ending_fragment {
+        let id = a.inflight.items[i].stream_identifier
+        let dropped = a.pending.drop_rest()
+        if a.streams.find(id) is .Some(s) {
+            if a.streams.items[s].on_released(dropped) { a.events.push(.BufferedAmountLow(id)) }
+        }
+    }
+    for x in from..to + 1 {
+        a.inflight.items[x].marked_abandoned = true
+        a.inflight.items[x].all_inflight = true
+        a.inflight.items[x].retransmit = false
+        a.inflight.items[x].since = .None
+    }
 }
 
 /// Sends what the T3 timer marked, as far as both windows allow.
@@ -108,21 +135,28 @@ priv fn write_retransmits(mut a: Association, now: u64, mut out: std.VecDeque<Ve
     let sent: u64 = 0
     let tsn = a.cumulative_tsn_ack_point
     let first = true
+    let gave_up = false
     while a.inflight.find(tsn.wrapping_add(1)) is .Some(i) {
         tsn = tsn.wrapping_add(1)
         let probes = first
         first = false
         if !a.inflight.items[i].retransmit { continue }
+        if a.state == .Established && is_spent(a, i, now) {
+            abandon_message(mut a, i)
+            gave_up = true
+            continue
+        }
         let len = a.inflight.items[i].user_data.len()
         let is_probe = probes && a.rwnd.to_u64() < len
         if !is_probe && sent + len > window { break }
         sent += len
         a.inflight.items[i].retransmit = false
         a.inflight.items[i].nsent += 1
-        check_reliability(mut a, i, now)
+        mark_if_spent(mut a, i, now)
         bundle_chunk(mut bundle, a, i, mut out)
         if is_probe { break }
     }
+    if gave_up { advance_over_abandoned(mut a) }
     flush(mut bundle, mut out)
 }
 
@@ -137,7 +171,7 @@ priv fn start_chunk(mut a: Association, now: u64) -> Option<u64> {
             a.my_next_tsn = a.my_next_tsn.wrapping_add(1)
             a.inflight.push(move c)
             let i = a.inflight.items.len() - 1
-            check_reliability(mut a, i, now)
+            mark_if_spent(mut a, i, now)
             .Some(i)
         }
         .None => .None,
@@ -198,19 +232,26 @@ priv fn write_fast_retransmits(mut a: Association, now: u64, mut out: std.VecDeq
     a.will_retransmit_fast = false
     let packet: Vec<u8> = []
     let size = COMMON_HEADER
+    let gave_up = false
     let tsn = a.cumulative_tsn_ack_point
     while a.inflight.find(tsn.wrapping_add(1)) is .Some(i) {
         tsn = tsn.wrapping_add(1)
         if a.inflight.items[i].acked || a.inflight.items[i].abandoned() || a.inflight.items[i].nsent > 1 || a.inflight.items[i].miss_indicator < 3 { continue }
+        if a.state == .Established && is_spent(a, i, now) {
+            abandon_message(mut a, i)
+            gave_up = true
+            continue
+        }
         let len = CHUNK_HEADER + DATA_VALUE_HEADER + a.inflight.items[i].user_data.len()
         if a.mtu.to_u64() < size + len { break }
         size += len
         a.inflight.items[i].nsent += 1
-        check_reliability(mut a, i, now)
+        mark_if_spent(mut a, i, now)
         if packet.is_empty() { packet = begin_packet(a.header(), a.mtu.to_u64()) }
         a.inflight.items[i].write(mut packet)
         end_chunk(mut packet)
     }
+    if gave_up { advance_over_abandoned(mut a) }
     if !packet.is_empty() {
         finish_packet(mut packet)
         out.push_back(packet)

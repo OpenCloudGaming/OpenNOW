@@ -15,6 +15,8 @@ pub enum AssociationState { Closed, CookieWait, CookieEchoed, Established, Shutd
 @derive(Copy, Eq, Show)
 pub enum AssociationEvent {
     Connected
+    /// The peer started again, and this is a new association with it. All streams are gone.
+    Restarted
     AssociationLost
     /// The stream has a message to read.
     Readable(u16)
@@ -28,7 +30,7 @@ pub enum AssociationEvent {
 
 pub fn AssociationEvent.stream(e: AssociationEvent) -> Option<u16> {
     match e {
-        .Connected | .AssociationLost => .None,
+        .Connected | .Restarted | .AssociationLost => .None,
         .Readable(id) | .Finished(id) | .ResetComplete(id) | .ResetFailed(id) | .BufferedAmountLow(id) => .Some(id),
     }
 }
@@ -37,6 +39,7 @@ pub fn AssociationEvent.stream(e: AssociationEvent) -> Option<u16> {
 priv enum AckState { Idle, Immediate, Delay }
 
 /// The values an association must not let others guess.
+@derive(Eq)
 pub struct Secrets { pub tag: u32, pub initial_tsn: u32, pub cookie: Vec<u8> }
 
 /// Draws them from OpenSSL. The tag and the TSN are never zero.
@@ -48,6 +51,10 @@ pub fn Secrets.random() -> Secrets needs { webrtc.Native } {
     let tsn = std.bytes.load_u32_be(bytes, 4)
     Secrets { tag: if tag == 0 { 1 } else { tag }, initial_tsn: if tsn == 0 { 1 } else { tsn }, cookie: bytes[8..].to_vec() }
 }
+
+/// An INIT that did not fit the association, and what our INIT ACK for it promised. Nothing else
+/// changes until the peer echoes the cookie.
+priv struct Offer { init: InitChunk, secrets: Secrets }
 
 /// A control packet that waits for the next transmit.
 pub enum Control {
@@ -73,6 +80,9 @@ pub struct Association {
     priv max_inbound_streams: u16
     priv max_outbound_streams: u16
     priv cookie: Vec<u8>
+    /// Values for the next [[Offer]]. Without them an unexpected INIT is ignored.
+    pub fresh: Option<Secrets>
+    priv offer: Option<Offer>
     priv stored_init: Option<InitChunk>
     priv stored_cookie_echo: Option<Vec<u8>>
 
@@ -122,7 +132,7 @@ pub fn Association.new(client: bool, max_payload_size: u32, max_send_message_siz
         state: .Closed, max_send_message_size, max_receive_message_size, drained: false
         peer_verification_tag: 0, my_verification_tag: secrets.tag, my_next_tsn: tsn, peer_last_tsn: 0, min_tsn_to_measure: tsn
         source_port: DEFAULT_SCTP_PORT, destination_port: DEFAULT_SCTP_PORT, max_inbound_streams: 0xFFFF, max_outbound_streams: 0xFFFF
-        cookie: std.mem.replace(mut secrets.cookie, []), stored_init: .None, stored_cookie_echo: .None
+        cookie: std.mem.replace(mut secrets.cookie, []), fresh: .None, offer: .None, stored_init: .None, stored_cookie_echo: .None
         will_send_forward_tsn: false, will_retransmit_fast: false, will_retransmit_reconfig: false
         will_send_shutdown: false, will_send_shutdown_ack: false, will_send_shutdown_complete: false
         reset: ResetState.new(tsn), streams: ByStream.new(), events: []
@@ -191,6 +201,7 @@ pub fn Association.close(mut a: Association) {
     for t in TIMERS { a.timers.stop(t) }
     a.streams.clear()
     a.reset.clear()
+    a.offer = .None
     a.control.clear()
     a.will_retransmit_reconfig = false
     a.events.push(.AssociationLost)
@@ -264,6 +275,7 @@ pub fn Association.handle_timeout(mut a: Association, now: u64) {
 pub fn Association.handle_packet(mut a: Association, h: CommonHeader, raw: [u8], now: u64) {
     let .Some(chunks) = (try parse_chunks(raw)).ok() else { return }
     if (try check_packet(h, chunks)).is_err() { return }
+    if a.has_offered(h.verification_tag) && !echoes_offer(a, chunks) { return }
     a.delayed_ack_triggered = false
     a.immediate_ack_triggered = false
     for c in chunks {
@@ -282,11 +294,17 @@ pub fn Association.handle_packet(mut a: Association, h: CommonHeader, raw: [u8],
 }
 
 priv fn handle_chunk(mut a: Association, h: CommonHeader, c: Chunk, raw: [u8], now: u64) fails { ProtoError } {
+    if c is .Init(i) {
+        if !i.is_ack {
+            if (try c.check()).is_ok() { handle_init(mut a, h, i) }
+            return
+        }
+    }
     c.check()?
     match c {
         .Data(d) => { handle_data(mut a, d, raw)? }
         .Sack(s) => { handle_sack(mut a, s, now)? }
-        .Init(i) => { if i.is_ack { handle_init_ack(mut a, h, i, now)? } else { handle_init(mut a, h, i)? } }
+        .Init(i) => { handle_init_ack(mut a, h, i, now)? }
         .Abort(causes) => {
             let text = ""
             for e in causes {
@@ -305,7 +323,7 @@ priv fn handle_chunk(mut a: Association, h: CommonHeader, c: Chunk, raw: [u8], n
         }
         .Heartbeat(p) => { a.send_control(.HeartbeatAck(p.clone())) }
         .HeartbeatAck(_) => { fail .ChunkTypeUnhandled }
-        .CookieEcho(cookie) => { handle_cookie_echo(mut a, cookie) }
+        .CookieEcho(cookie) => { handle_cookie_echo(mut a, h, cookie, now) }
         .CookieAck => {
             if a.state != .CookieEchoed { return }
             a.timers.stop(.T1Cookie)
@@ -361,25 +379,76 @@ priv fn apply_remote_init(mut a: Association, i: InitChunk) {
     }
 }
 
-priv fn handle_init(mut a: Association, h: CommonHeader, i: InitChunk) fails { ProtoError } {
-    if a.state != .Closed && a.state != .CookieWait && a.state != .CookieEchoed { fail .HandleInitState }
+/// Takes over what the peer's INIT or our copy of it says.
+priv fn accept_init(mut a: Association, h: CommonHeader, i: InitChunk) {
     a.max_inbound_streams = std.num.min(i.num_inbound_streams, a.max_inbound_streams)
     a.max_outbound_streams = std.num.min(i.num_outbound_streams, a.max_outbound_streams)
     a.peer_verification_tag = i.initiate_tag
     a.source_port = h.destination_port
     a.destination_port = h.source_port
     apply_remote_init(mut a, i)
+}
+
+priv fn send_init_ack(mut a: Association, h: CommonHeader, i: InitChunk, s: Secrets) {
     let ack = InitChunk {
         is_ack: true
-        initiate_tag: a.my_verification_tag
+        initiate_tag: s.tag
         advertised_receiver_window_credit: RECEIVE_BUFFER
         num_outbound_streams: a.max_outbound_streams
         num_inbound_streams: a.max_inbound_streams
-        initial_tsn: a.my_next_tsn
-        params: [Param.StateCookie(a.cookie.clone())]
+        initial_tsn: s.initial_tsn
+        params: [Param.StateCookie(s.cookie.clone())]
     }
     ack.set_supported_extensions()
-    a.send_control(.Init(move ack))
+    let to = CommonHeader { source_port: h.destination_port, destination_port: h.source_port, verification_tag: i.initiate_tag }
+    a.control.push_back(.Ready(single_chunk_packet(to, .Init(move ack))))
+}
+
+/// RFC 9260 section 5.2. Only an association that waits for its first INIT changes here. Any other
+/// answers with a cookie and stays as it is; [[handle_cookie_echo]] decides what the cookie does.
+priv fn handle_init(mut a: Association, h: CommonHeader, i: InitChunk) {
+    let is_known_peer = i.initiate_tag == a.peer_verification_tag
+    if a.state == .Closed && (a.peer_verification_tag == 0 || is_known_peer) {
+        accept_init(mut a, h, i)
+        send_init_ack(mut a, h, i, Secrets { tag: a.my_verification_tag, initial_tsn: a.my_next_tsn, cookie: a.cookie.clone() })
+        return
+    }
+    if h.source_port != a.destination_port || h.destination_port != a.source_port { return }
+    if a.state == .ShutdownAckSent {
+        a.will_send_shutdown_ack = true
+        return
+    }
+    // Both sides started at once: the association that forms keeps the tag and TSN of our own INIT.
+    let collides = a.state == .CookieWait || a.state == .CookieEchoed
+    if a.offer is .Some(o) {
+        if o.init == i && (o.secrets.tag == a.my_verification_tag) == collides {
+            send_init_ack(mut a, h, i, o.secrets.clone())
+            return
+        }
+    }
+    let secrets = match move std.mem.replace(mut a.fresh, .None) { .Some(x) => x, .None => { return } }
+    if collides {
+        secrets.tag = a.my_verification_tag
+        secrets.initial_tsn = a.my_next_tsn
+    } else if secrets.tag == a.my_verification_tag {
+        return
+    }
+    send_init_ack(mut a, h, i, secrets)
+    // A late copy of the INIT that made this association: its cookie would only be discarded, and
+    // must not push out the offer to a peer that did restart.
+    if !collides && is_known_peer { return }
+    a.offer = .Some(Offer { init: i.clone(), secrets })
+}
+
+/// Whether `tag` is one that an INIT ACK promised for an association that would replace this one.
+pub fn Association.has_offered(a: Association, tag: u32) -> bool {
+    match a.offer { .Some(o) => o.secrets.tag == tag && tag != a.my_verification_tag, .None => false }
+}
+
+priv fn echoes_offer(a: Association, chunks: Vec<Chunk>) -> bool {
+    let .Some(o) = a.offer else { return false }
+    if chunks.is_empty() { return false }
+    match chunks[0] { .CookieEcho(cookie) => o.secrets.cookie == cookie, _ => false }
 }
 
 priv fn handle_init_ack(mut a: Association, h: CommonHeader, i: InitChunk, now: u64) fails { ProtoError } {
@@ -403,16 +472,53 @@ priv fn handle_init_ack(mut a: Association, h: CommonHeader, i: InitChunk, now: 
     fail .InitAckNoCookie
 }
 
-priv fn handle_cookie_echo(mut a: Association, cookie: Vec<u8>) {
-    if a.is_closing() || a.cookie != cookie { return }
-    if a.state != .Established {
-        a.timers.stop(.T1Init)
-        a.stored_init = .None
-        a.timers.stop(.T1Cookie)
-        a.stored_cookie_echo = .None
-        a.events.push(.Connected)
-        a.state = .Established
+/// RFC 9260 section 5.2.4. A cookie that is neither the association's own nor the offered one is discarded.
+priv fn handle_cookie_echo(mut a: Association, h: CommonHeader, cookie: Vec<u8>, now: u64) {
+    let is_offer = match a.offer { .Some(o) => o.secrets.cookie == cookie, .None => false }
+    if is_offer {
+        match move std.mem.replace(mut a.offer, .None) { .Some(o) => { take_offer(mut a, h, move o, now) }, .None => {} }
+        return
     }
+    if a.is_closing() || a.cookie != cookie { return }
+    if a.state != .Established { establish(mut a) }
+    a.send_control(.CookieAck)
+}
+
+priv fn establish(mut a: Association) {
+    a.timers.stop(.T1Init)
+    a.stored_init = .None
+    a.timers.stop(.T1Cookie)
+    a.stored_cookie_echo = .None
+    a.events.push(.Connected)
+    a.state = .Established
+}
+
+priv fn take_offer(mut a: Association, h: CommonHeader, move o: Offer, now: u64) {
+    if o.secrets.tag == a.my_verification_tag {
+        // Actions B and D: both sides started at once.
+        if a.is_closing() { return }
+        if a.state == .Established {
+            a.peer_verification_tag = o.init.initiate_tag
+        } else {
+            if a.state == .CookieWait || a.peer_verification_tag != o.init.initiate_tag { accept_init(mut a, h, o.init) }
+            establish(mut a)
+        }
+        a.cookie = o.secrets.cookie.clone()
+        a.send_control(.CookieAck)
+        return
+    }
+    if a.state == .ShutdownAckSent {
+        a.will_send_shutdown_ack = true
+        a.send_control(.Error([ErrorCause { code: CAUSE_COOKIE_WHILE_SHUTTING_DOWN }]))
+        a.offer = .Some(move o)
+        return
+    }
+    // Action A: the peer restarted. Nothing of the old association goes on.
+    let was_up = a.state != .Closed
+    a = Association.new(false, a.max_payload_size, a.max_send_message_size, a.max_receive_message_size, o.secrets.clone(), now)
+    accept_init(mut a, h, o.init)
+    a.state = .Established
+    a.events.push(if was_up { .Restarted } else { .Connected })
     a.send_control(.CookieAck)
 }
 
@@ -496,6 +602,9 @@ priv fn advance_and_acknowledge(mut a: Association, sack_immediately: bool) fail
     }
     if !a.reset.deferred_forwards.ids.is_empty() {
         for id in a.reset.deferred_forwards.ids.clone() { a.apply_deferred_forwards(id) }
+    }
+    for i in 0..a.streams.items.len() {
+        if a.streams.items[i].readable && a.streams.items[i].reassembly.skip_unsent(a.peer_last_tsn) { a.events.push(.Readable(a.streams.ids[i])) }
     }
     if a.ack_state == .Idle && !sack_immediately && a.received.is_empty() {
         a.delayed_ack_triggered = true

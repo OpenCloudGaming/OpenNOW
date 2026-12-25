@@ -38,7 +38,6 @@ pub enum ProtoError {
     SctpPacketDestinationPortZero
     InitChunkBundled
     InitChunkVerifyTagNotZero
-    HandleInitState
     InitAckNoCookie
     StreamAlreadyExist
     StreamResetPending
@@ -101,7 +100,6 @@ priv fn plain_message(x: ProtoError) -> str {
         .SctpPacketDestinationPortZero => "sctp packet must not have a destination port of 0",
         .InitChunkBundled => "init chunk must not be bundled with any other chunk",
         .InitChunkVerifyTagNotZero => "init chunk expects a verification tag of 0 on the packet when out-of-the-blue",
-        .HandleInitState => "todo: handle Init when in state",
         .InitAckNoCookie => "no cookie in InitAck",
         .StreamAlreadyExist => "there already exists a stream with identifier",
         .StreamResetPending => "stream ID has a pending RE-CONFIG and cannot be reused yet",

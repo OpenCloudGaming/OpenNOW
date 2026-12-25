@@ -47,6 +47,7 @@ pub fn Association.open_stream(mut a: Association, id: u16) fails { ProtoError }
 pub fn Association.read_stream(mut a: Association, id: u16) -> Option<Message> fails { ProtoError } {
     let .Some(i) = a.streams.find(id) else { fail .StreamClosed }
     if !a.streams.items[i].readable { fail .StreamClosed }
+    let _ = a.streams.items[i].reassembly.skip_unsent(a.peer_last_tsn)
     let message = a.streams.items[i].reassembly.read()
     if message.is_some() && a.streams.items[i].reassembly.n_bytes == 0 { a.finish_retiring_stream(id)? }
     message
@@ -57,9 +58,15 @@ pub fn Association.is_writable(a: Association, id: u16) -> bool {
     match a.streams.find(id) { .Some(i) => a.streams.items[i].writable, .None => false }
 }
 
-/// Queues a message. As in Rust, an empty one takes a sequence number but sends nothing, and one
-/// that is refused because the association is not established still counts as buffered.
+/// Queues a message. SCTP cannot carry an empty one, so it goes out as one zero byte, which the
+/// payload type tells the peer to ignore (RFC 8831 section 6.6). As in Rust, a message that is
+/// refused because the association is not established still counts as buffered.
 pub fn Association.write_stream(mut a: Association, id: u16, data: [u8], payload_type: PayloadProtocolIdentifier) -> u64 fails { ProtoError } {
+    if data.is_empty() {
+        let zero: [u8; 1] = [0]
+        let _ = a.write_stream(id, zero, payload_type)?
+        return 0
+    }
     if !a.is_writable(id) { fail .StreamClosed }
     if data.len() > a.max_send_message_size.to_u64() { fail .OutboundPacketTooLarge }
     if a.is_closing() { fail .StreamClosed }

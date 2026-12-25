@@ -38,6 +38,18 @@ pub fn PendingQueue.pop(mut q: PendingQueue) -> Option<DataChunk> {
     popped
 }
 
+/// Drops what is left of the message that is partly taken. Returns its payload bytes.
+pub fn PendingQueue.drop_rest(mut q: PendingQueue) -> u64 {
+    let dropped: u64 = 0
+    while q.selected {
+        match move q.pop() {
+            .Some(c) => { dropped += c.user_data.len() }
+            .None => { q.selected = false }
+        }
+    }
+    dropped
+}
+
 pub fn PendingQueue.len(q: PendingQueue) -> u64 { q.unordered.len() + q.ordered.len() }
 
 pub fn PendingQueue.is_empty(q: PendingQueue) -> bool { q.unordered.is_empty() && q.ordered.is_empty() }

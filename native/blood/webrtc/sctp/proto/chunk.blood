@@ -22,6 +22,7 @@ pub const CT_FORWARD_TSN: u8 = 192
 pub const CT_I_FORWARD_TSN: u8 = 194
 
 pub const CAUSE_UNRECOGNIZED_CHUNK_TYPE: u16 = 6
+pub const CAUSE_COOKIE_WHILE_SHUTTING_DOWN: u16 = 10
 pub const CAUSE_USER_INITIATED_ABORT: u16 = 12
 
 /// What a message holds, as WebRTC numbers it.
@@ -103,8 +104,8 @@ pub fn DataChunk.outline(c: DataChunk) -> DataChunk {
     }
 }
 
-/// Rust sets `all_inflight` on the last fragment only, so the earlier fragments of a split message
-/// are never abandoned. This matches it.
+/// `all_inflight` is set on the last fragment, so one transmission too many gives up the end of a
+/// split message only. `abandon_message` sets it on every fragment.
 pub fn DataChunk.abandoned(c: DataChunk) -> bool { c.marked_abandoned && c.all_inflight }
 
 pub fn DataChunk.write(c: DataChunk, mut out: Vec<u8>) {

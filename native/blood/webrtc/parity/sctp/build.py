@@ -1,5 +1,7 @@
-"""Builds the Rust side twice: from a copy of sctp-proto with fixed secrets, and from the published crate."""
+"""Builds the Rust side twice: from a copy of sctp-proto with fixed secrets, and from the published crate.
+Builds Blood twice as well: as it is, and from a copy that waits for message numbers that never come."""
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -9,6 +11,7 @@ NATIVE = BLOOD.parent
 TARGET = HERE / "target"
 PROGRAMS = [[str(TARGET / n / "target/release" / n)] for n in ("fixed", "published")]
 BLOOD_PROGRAM = [str(TARGET / "webrtc-parity"), "sctp"]
+WAITING_PROGRAM = [str(TARGET / "webrtc-parity-waiting"), "sctp"]
 
 MANIFEST = """[package]
 name = "sctp-parity"
@@ -74,5 +77,14 @@ def rust():
 
 def blood():
     TARGET.mkdir(exist_ok=True)
-    subprocess.run(["blood", "build", "webrtc.parity.main", "-o", BLOOD_PROGRAM[0]], cwd=BLOOD, check=True)
+    waiting = TARGET / "blood"
+    shutil.rmtree(waiting, ignore_errors=True)
+    for package in ("base", "webrtc"):
+        shutil.copytree(BLOOD / package, waiting / package, ignore=shutil.ignore_patterns("target"))
+    shutil.copy(BLOOD / "package.lock", waiting)
+    workspace = (BLOOD / "workspace.blood").read_text()
+    (waiting / "workspace.blood").write_text(re.sub(r"members: \[.*?\]", 'members: ["base", "webrtc"]', workspace, flags=re.S))
+    replace(waiting / "webrtc/sctp/proto/reassembly.blood", "    q.next_ssn = q.ordered[0].ssn\n    true\n", "    false\n")
+    for program, cwd in ((BLOOD_PROGRAM, BLOOD), (WAITING_PROGRAM, waiting)):
+        subprocess.run(["blood", "build", "webrtc.parity.main", "-o", program[0]], cwd=cwd, check=True)
     return BLOOD_PROGRAM

@@ -4,10 +4,10 @@ namespace webrtc.parity.sctp
 
 priv const START: u64 = 1_000_000_000
 
-priv struct Endpoint { sctp: webrtc.sctp.RtcSctp, chan: webrtc.channel.ChannelHandler, hold: bool }
+priv struct Endpoint { sctp: webrtc.sctp.RtcSctp, chan: webrtc.channel.ChannelHandler, hold: bool, inputs: u32 }
 
-priv fn endpoint() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let e = Endpoint { sctp: new_sctp(1200, 1, 1, []), chan: webrtc.channel.ChannelHandler.new(), hold: false }
+priv fn endpoint() needs { std.sys.Stdio, webrtc.Native } fails { std.sys.IoError, std.Malformed } {
+    let e = Endpoint { sctp: new_sctp(1200, 1, 1, []), chan: webrtc.channel.ChannelHandler.new(), hold: false, inputs: 0 }
     let input = std.bytes.Bytes.new()
     loop {
         if std.sys.Stdio.read_in(mut input)? == 0 { return }
@@ -56,11 +56,11 @@ priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
 
 priv fn negotiated(id: u16) -> webrtc.channel.ChannelConfig { webrtc.channel.ChannelConfig { negotiated: .Some(id) } }
 
-priv fn command(mut e: Endpoint, line: str, mut out: std.bytes.Bytes) {
+priv fn command(mut e: Endpoint, line: str, mut out: std.bytes.Bytes) needs { webrtc.Native } {
     let w: Vec<str> = []
     for part in line.split(" ") { w.push(part.clone()) }
     if w[0] == "new" {
-        e = Endpoint { sctp: new_sctp(number(w[1]), number(w[2]).to_u32(), number(w[3]).to_u32(), unhex(w[4])), chan: webrtc.channel.ChannelHandler.new(), hold: false }
+        e = Endpoint { sctp: new_sctp(number(w[1]), number(w[2]).to_u32(), number(w[3]).to_u32(), unhex(w[4])), chan: webrtc.channel.ChannelHandler.new(), hold: false, inputs: 0 }
     } else if w[0] == "init" {
         let max: Option<u32> = if w[3] == "-" { Option.None } else { Option.Some(number(w[3]).to_u32()) }
         e.sctp.init(w[1] == "1", at(w[2]), max) catch { x => out.push_str("failed $x\n") }
@@ -96,6 +96,8 @@ priv fn command(mut e: Endpoint, line: str, mut out: std.bytes.Bytes) {
         let id = number(w[1]).to_u16()
         if e.sctp.is_open(id) { e.sctp.set_buffered_amount_low_threshold(id, number(w[2])) }
     } else if w[0] == "input" {
+        e.inputs += 1
+        e.sctp.set_next_secrets(webrtc.sctp.proto.Secrets { tag: 0x5EED_0000 + e.inputs, initial_tsn: e.inputs, cookie: Vec.filled(32, e.inputs.to_u8()) })
         e.sctp.handle_input(at(w[1]), unhex(w[2]))
     } else if w[0] == "timeout" {
         e.sctp.handle_timeout(at(w[1]))
@@ -162,6 +164,10 @@ priv fn report(mut e: Endpoint, move event: webrtc.sctp.SctpEvent, mut out: std.
         }
         .Data { id, binary, data } => { out.push_str("data $id ${bit(binary)} ${data.len()} ${hash(data)}\n") }
         .BufferedAmountLow(id) => { out.push_str("low $id\n") }
+        .Restarted => {
+            e.chan.association_lost()
+            out.push_str("restarted\n")
+        }
         .AssociationLost => {
             e.chan.association_lost()
             out.push_str("lost\n")

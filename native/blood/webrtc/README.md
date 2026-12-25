@@ -51,7 +51,18 @@ Everything that reaches OpenSSL says `needs { webrtc.Native }`. Provide it once 
 
 A packet from an unknown SSRC that names a known media section moves that stream only after it opened with
 the session's key and proved newer than any seen from its SSRC. str0m moves the stream first, so one forged
-packet cuts it off. The SCTP exceptions are listed in `parity/sctp/README.md`.
+packet cuts it off.
+
+## Where it follows the RFCs instead of `sctp-proto`
+
+- A late, repeated or forged INIT leaves a live association alone. When the peer did restart, every open
+  channel gets `ChannelClose`, and new channels can be opened.
+- A channel with a limit of N retransmissions gets N, not N - 1.
+- A message past its lifetime is not sent again, and a message is given up with all its fragments.
+- An empty message is sent as one zero byte and no longer blocks an ordered channel. An empty message that
+  a Rust peer writes is still lost, but the messages after it arrive.
+
+`parity/sctp/README.md` has the details, and the faults of `sctp-proto` that are kept.
 
 ## Left out
 

@@ -212,6 +212,7 @@ priv fn Rtc.poll_sctp(mut r: Rtc) -> Option<Event> needs { Native } fails { RtcE
                 }
             }
             .StreamResetComplete(id) => { r.chan.stream_reset_complete(id) }
+            .Restarted => { r.chan.association_lost() }
             .AssociationLost => {
                 r.chan.association_lost()
                 r.close()?

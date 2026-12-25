@@ -862,7 +862,7 @@ test "an init is accepted only before the association is up" {
     let a = established()
     a.state = .Closed
     a.use_forward_tsn = false
-    handle_init(mut a, h, remote_init())?
+    handle_init(mut a, h, remote_init())
     assert a.peer_last_tsn == 1233
     assert a.max_outbound_streams == 1001 && a.max_inbound_streams == 1002
     assert a.peer_verification_tag == 5678
@@ -872,7 +872,9 @@ test "an init is accepted only before the association is up" {
     for s in [AssociationState.Established, .ShutdownAckSent, .ShutdownReceived, .ShutdownSent] {
         let b = established()
         b.state = s
-        assert (try handle_init(mut b, h, remote_init())).err() == .Some(.HandleInitState)
+        b.fresh = .Some(Secrets { tag: 3, initial_tsn: 3, cookie: [3] })
+        handle_init(mut b, h, remote_init())
+        assert b.state == s && b.peer_verification_tag == 0 && b.my_verification_tag == 1 && b.peer_last_tsn == 0
     }
 }
 

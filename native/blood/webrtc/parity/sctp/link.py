@@ -69,7 +69,7 @@ class Link:
 
     def tell(self, side, command):
         answer = self.sides[side].ask(command)
-        self.log.append((side, command[:60], answer))
+        self.log.append((side, command, answer))
         return answer
 
     def poll(self, side):

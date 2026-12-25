@@ -2,7 +2,7 @@
 namespace webrtc.parity.sctp
 
 /// `packets FILE` describes the packet on each line; without arguments this is an endpoint.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, webrtc.Native } {
     try {
         if args.len() == 2 && args[0] == "packets" { packets(args[1])? } else { endpoint()? }
         0

@@ -215,34 +215,196 @@ test "an unreliable message that was lost is given up" {
     }
 }
 
-/// Rust looks at the lifetime only when it sends a chunk, and still sends that one.
-test "a lost message past its lifetime is sent once more, then given up" {
-    let l = connected(3)?
-    l.sides[CLIENT].a.set_reliability(3, false, .Timed, 10)?
-    write_numbered(mut l, 3, 0, 100)?
-    lose(mut l)
-    l.now += 15 * MS
-    write_numbered(mut l, 3, 1, 100)?
-    let since = l.now
-    let again = l.sides[CLIENT].a.timers.at[index(.T3Rtx)] ?? 0
-    settle(mut l)
-    assert again > since && l.now >= again
-    assert read_numbered(mut l, 3, 100)? == .Some(0)
-    assert read_numbered(mut l, 3, 100)? == .Some(1)
+/// Loses everything the client sends until it is silent. Returns how many DATA packets that were.
+priv fn lose_all(mut l: Link) -> u64 {
+    let sent: u64 = 0
+    for _ in 0u32..40 {
+        drive(mut l, CLIENT)
+        for i in 0..l.sides[SERVER].inbound.len() {
+            if l.sides[SERVER].inbound.get(i) is .Some(x) { if x.raw[12] == CT_PAYLOAD_DATA { sent += 1 } }
+        }
+        l.sides[SERVER].inbound.clear()
+        l.now = next_wakeup(l.sides[CLIENT]) ?? l.now
+    }
+    sent
+}
 
-    write_numbered(mut l, 3, 2, 100)?
+/// Whether the peer moved on past everything the client ever sent.
+priv fn caught_up(l: Link) -> bool {
+    l.sides[CLIENT].a.inflight.is_empty() && l.sides[CLIENT].a.pending.is_empty()
+        && l.sides[SERVER].a.peer_last_tsn == l.sides[CLIENT].a.my_next_tsn.wrapping_sub(1)
+}
+
+test "a limit of n allows n retransmissions" {
+    for limit in [0u32, 1, 2, 5] {
+        let l = connected(3)?
+        l.sides[CLIENT].a.set_reliability(3, false, .Rexmit, limit)?
+        write_numbered(mut l, 3, 0, 100)?
+        assert lose_all(mut l) == limit.to_u64() + 1
+        write_numbered(mut l, 3, 1, 100)?
+        settle(mut l)
+        assert read_numbered(mut l, 3, 100)? == .Some(1)
+        assert caught_up(l) && buffered(l, CLIENT) == 0
+    }
+}
+
+test "a lost message past its lifetime is not sent again" {
+    for unordered in [false, true] {
+        // One chunk, several, and more than the congestion window lets out.
+        for len in [100u64, 3000, 60_000] {
+            let l = connected(3)?
+            for side in [CLIENT, SERVER] { l.sides[side].a.set_reliability(3, unordered, .Timed, 10)? }
+            write_numbered(mut l, 3, 0, len)?
+            lose(mut l)
+            l.now += 15 * MS
+            assert lose_all(mut l) == 0
+            assert l.sides[CLIENT].a.pending.is_empty()
+            write_numbered(mut l, 3, 1, 100)?
+            settle(mut l)
+            assert read_numbered(mut l, 3, 100)? == .Some(1)
+            assert read_numbered(mut l, 3, 100)?.is_none()
+            assert caught_up(l) && buffered(l, CLIENT) == 0 && unordered_left(l, SERVER, 3) == 0
+        }
+    }
+}
+
+test "a message that lost one fragment is given up whole" {
+    for unordered in [false, true] {
+        let l = connected(3)?
+        for side in [CLIENT, SERVER] { l.sides[side].a.set_reliability(3, unordered, .Timed, 10)? }
+        write_numbered(mut l, 3, 0, 3000)?
+        drive(mut l, CLIENT)
+        assert l.sides[SERVER].inbound.len() == 3
+        let first = l.sides[SERVER].inbound.pop_front()
+        let _ = l.sides[SERVER].inbound.pop_front()
+        if first is .Some(x) { l.sides[SERVER].inbound.push_front(x) }
+        settle(mut l)
+        assert read_numbered(mut l, 3, 3000)?.is_none()
+        assert caught_up(l) && unordered_left(l, SERVER, 3) == 0
+    }
+}
+
+test "three later packets bring back a lost one until its lifetime is over" {
+    for age in [9u64, 10] {
+        let l = connected(6)?
+        l.sides[CLIENT].a.set_reliability(6, false, .Timed, 10)?
+        write_numbered(mut l, 6, 0, 1000)?
+        lose(mut l)
+        l.now += age * MS
+        let since = l.now
+        for i in 1u32..5 {
+            write_numbered(mut l, 6, i, 1000)?
+            drive(mut l, CLIENT)
+            drive(mut l, SERVER)
+        }
+        drive(mut l, CLIENT)
+        drive(mut l, SERVER)
+        assert l.now == since
+        if age < 10 { assert read_numbered(mut l, 6, 1000)? == .Some(0) }
+        for i in 1u32..5 { assert read_numbered(mut l, 6, 1000)? == .Some(i) }
+        settle(mut l)
+        assert read_numbered(mut l, 6, 1000)?.is_none() && caught_up(l)
+    }
+}
+
+test "an empty message does not block the ones after it" {
+    let l = connected(3)?
+    write_numbered(mut l, 3, 0, 10)?
+    assert l.sides[CLIENT].a.write_stream(3, [], .BinaryEmpty)? == 0
+    write_numbered(mut l, 3, 1, 10)?
+    settle(mut l)
+    assert read_numbered(mut l, 3, 10)? == .Some(0)
+    match l.sides[SERVER].a.read_stream(3)? {
+        .Some(m) => { assert m.payload_type == .BinaryEmpty && m.data == [0] }
+        .None => { assert false }
+    }
+    assert read_numbered(mut l, 3, 10)? == .Some(1)
+    assert buffered(l, CLIENT) == 0
+}
+
+/// `sctp-proto` takes a sequence number for an empty message and sends nothing.
+test "a sequence number the peer never sends does not block a stream" {
+    let l = connected(3)?
+    write_numbered(mut l, 3, 0, 10)?
+    let at = l.sides[CLIENT].a.streams.find(3) ?? 0
+    l.sides[CLIENT].a.streams.items[at].sequence_number += 1
+    write_numbered(mut l, 3, 1, 10)?
+    settle(mut l)
+    while l.sides[SERVER].a.poll() is .Some(_) {}
+    assert read_numbered(mut l, 3, 10)? == .Some(0)
+    assert read_numbered(mut l, 3, 10)? == .Some(1)
+
+    // With a TSN missing, the gap may still be filled.
+    write_numbered(mut l, 3, 2, 10)?
     lose(mut l)
-    write_numbered(mut l, 3, 3, 100)?
+    write_numbered(mut l, 3, 3, 10)?
     drive(mut l, CLIENT)
     drive(mut l, SERVER)
-    while l.sides[CLIENT].a.inflight.find(l.sides[CLIENT].a.cumulative_tsn_ack_point.wrapping_add(1)) is .Some(i) {
-        if l.sides[CLIENT].a.inflight.items[i].nsent > 1 { break }
-        l.now = next_wakeup(l.sides[CLIENT]) ?? l.now
-        lose(mut l)
-    }
+    assert read_numbered(mut l, 3, 10)?.is_none()
     settle(mut l)
-    assert read_numbered(mut l, 3, 100)? == .Some(3)
-    assert read_numbered(mut l, 3, 100)?.is_none()
+    assert read_numbered(mut l, 3, 10)? == .Some(2)
+    assert read_numbered(mut l, 3, 10)? == .Some(3)
+}
+
+test "a skipped sequence number is not reported on a closed stream" {
+    let l = connected(3)?
+    l.sides[SERVER].a.close_stream(3)?
+    let at = l.sides[CLIENT].a.streams.find(3) ?? 0
+    l.sides[CLIENT].a.streams.items[at].sequence_number += 1
+    write_numbered(mut l, 3, 1, 10)?
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    while l.sides[SERVER].a.poll() is .Some(e) { assert e != .Readable(3) }
+}
+
+priv fn spare(tag: u32) -> Secrets { Secrets { tag, initial_tsn: 100 * tag, cookie: Vec.filled(32, tag.to_u8()) } }
+
+/// What the server answers to one chunk with a good tag, as chunk types.
+priv fn answers(mut l: Link, tag: u32, c: Chunk) -> Vec<u8> {
+    let raw = single_chunk_packet(CommonHeader { source_port: DEFAULT_SCTP_PORT, destination_port: DEFAULT_SCTP_PORT, verification_tag: tag }, c)
+    l.sides[SERVER].inbound.push_back(Arrival { at: l.now, raw })
+    drive(mut l, SERVER)
+    let types: Vec<u8> = []
+    while l.sides[CLIENT].inbound.pop_front() is .Some(x) { types.push(x.raw[12]) }
+    types
+}
+
+test "a late, repeated or forged init leaves a live association alone" {
+    let l = connected(3)?
+    write_numbered(mut l, 3, 0, 10)?
+    lose(mut l)
+    while l.sides[SERVER].a.poll() is .Some(_) {}
+    for tag in [1u32, 77, 77, 78] {
+        l.sides[SERVER].a.fresh = .Some(spare(tag + 10))
+        let init = InitChunk { initiate_tag: tag, initial_tsn: 100 * tag, num_outbound_streams: 9, num_inbound_streams: 9, advertised_receiver_window_credit: 5000 }
+        assert answers(mut l, 0, .Init(init)) == [CT_INIT_ACK]
+    }
+    assert l.sides[SERVER].a.has_offered(88) && !l.sides[SERVER].a.has_offered(87)
+    // Only the cookie may come with an offered tag, and only the offered one counts.
+    assert answers(mut l, 88, .Abort([])).is_empty()
+    assert answers(mut l, 88, .CookieEcho([1, 2, 3])).is_empty()
+    assert answers(mut l, 2, .CookieEcho([1, 2, 3])).is_empty()
+    for _ in 0u32..2 { assert answers(mut l, 2, .CookieEcho(Vec.filled(32, 2))) == [CT_COOKIE_ACK] }
+    assert l.sides[SERVER].a.state == .Established && l.sides[SERVER].a.poll().is_none()
+    write_numbered(mut l, 3, 1, 10)?
+    settle(mut l)
+    assert read_numbered(mut l, 3, 10)? == .Some(0)
+    assert read_numbered(mut l, 3, 10)? == .Some(1)
+    assert caught_up(l)
+}
+
+test "two sides that start at once make one association" {
+    let l = Link { sides: [link_side(true, 1, T0), link_side(true, 2, T0)], now: T0, latency: 20 * MS }
+    for side in [CLIENT, SERVER] { l.sides[side].a.fresh = .Some(spare(5)) }
+    settle(mut l)
+    for side in [CLIENT, SERVER] {
+        assert l.sides[side].a.poll() == .Some(.Connected) && l.sides[side].a.poll().is_none()
+        assert l.sides[side].a.my_verification_tag == l.sides[1 - side].a.peer_verification_tag
+        l.sides[side].a.open_stream(3)?
+    }
+    write_numbered(mut l, 3, 0, 3000)?
+    settle(mut l)
+    assert read_numbered(mut l, 3, 3000)? == .Some(0) && caught_up(l)
 }
 
 test "three later packets bring back a lost one before the timer" {
