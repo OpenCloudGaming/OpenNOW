@@ -22,6 +22,7 @@ pub fn Bench.open() -> Option<Bench> needs { Host } fails { vk.Failure } {
     let app = vk.ApplicationInfo { api_version: vk.API_VERSION_1_2 }.put(mut s)
     let instance = entry.create_instance(vk.InstanceCreateInfo { p_application_info: app })?
     let devices = instance.physical_devices()?
+    devices.retain { d => platform_linux.physical_device_allowed(instance.get_physical_device_properties(d).device_type) }
     if devices.is_empty() {
         sys.log("skipped, no Vulkan device")
         instance.destroy_instance()

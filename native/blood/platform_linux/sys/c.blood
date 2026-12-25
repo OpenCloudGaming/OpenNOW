@@ -31,6 +31,7 @@ pub struct PollFd {
 
 /// Every address is a `u64`. `ioctl` and `fcntl` are variadic in C; one pointer-sized argument
 /// travels the same way as a named one on x86-64 and aarch64 Linux.
+@target(os: "linux")
 pub shareable extern service C {
     fn malloc(bytes: u64) -> u64 = "malloc";
     fn calloc(count: u64, bytes: u64) -> u64 = "calloc";

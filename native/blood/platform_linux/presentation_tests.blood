@@ -220,6 +220,18 @@ priv fn wrong_pixel(window: TestWindow, format: StreamFormat) -> str needs { Hos
     ""
 }
 
+/// `.None`, after saying so, when a hardware-only build finds no GPU.
+priv fn test_presenter(window: TestWindow, width: u32, height: u32) -> Option<VulkanPresenter> needs { Host, Xlib } fails { Error } {
+    match move (try VulkanPresenter.new(window.surface(), width, height)) {
+        .Ok(presenter) => .Some(move presenter),
+        .Err(e) => {
+            if !HARDWARE_ONLY || !(e is .Unavailable { .. }) { fail e }
+            sys.log("SKIPPED a presenter test in a hardware-only build: ${e.message()}")
+            .None
+        },
+    }
+}
+
 test "decoded pictures reach a window with the right colors" {
     provide { std.Unsafe } { provide { Host, Xlib } {
         let Some(window) = TestWindow.open_at(0, 0, 200, 160) else {
@@ -227,7 +239,7 @@ test "decoded pictures reach a window with the right colors" {
             return
         }
         defer window.close()
-        let presenter = VulkanPresenter.new(window.surface(), 200, 160)?
+        let .Some(presenter) = test_presenter(window, 200, 160)? else { return }
         defer presenter.release()
         assert presenter.extent() == (200, 160)
         let format = StreamFormat.video_default(128, 64)?
@@ -294,7 +306,7 @@ test "a picture on the decoder's own device is shown without a copy and given ba
         let Some(target) = TestWindow.open_at(300, 0, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
         defer target.close()
         let format = StreamFormat.video_default(128, 64)?
-        let decoder = VulkanPresenter.new(source.surface(), 64, 64)?
+        let .Some(decoder) = test_presenter(source, 64, 64)? else { return }
         defer decoder.release()
         assert shown_wrong(mut decoder, source, format, 0) == ""
 

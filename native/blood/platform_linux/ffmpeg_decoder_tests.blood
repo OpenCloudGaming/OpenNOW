@@ -16,6 +16,12 @@ priv fn ff_library() -> Option<av.Library> needs { Host } {
     }
 }
 
+/// Whether software decoding can be tested. A hardware-only build refuses it.
+priv fn ff_software() -> bool needs { Host } {
+    if HARDWARE_ONLY { sys.log("SKIPPED a software decode test: this is a hardware-only build") }
+    !HARDWARE_ONLY && ff_library() is .Some(_)
+}
+
 /// FNV-1a.
 priv fn ff_hash(plane: FramePlane) -> u64 {
     let h: u64 = 0xcbf2_9ce4_8422_2325
@@ -63,7 +69,7 @@ test "VA-API picture errors are recoverable and others are not" {
 
 test "software decoders open with low delay and a bounded thread pool" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let format = StreamFormat.video_default(64, 64)?
         for codec in [VideoCodec.H264, VideoCodec.H265] {
             let d = FfmpegDecoder.open(codec, format, .Software)?
@@ -81,7 +87,7 @@ test "software decoders open with low delay and a bounded thread pool" {
 
 test "the probe streams decode to a full HD frame" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let format = StreamFormat.video_default(1920, 1080)?
         for codec in [VideoCodec.H264, VideoCodec.H265] {
             let d = FfmpegDecoder.open(codec, format, .Software)?
@@ -94,7 +100,7 @@ test "the probe streams decode to a full HD frame" {
 
 test "a decode probe insists on the hardware format and reports a refused format" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let format = StreamFormat.video_default(1920, 1080)?
         let d = FfmpegDecoder.open(.H264, format, .Software)?
         defer d.release()
@@ -116,7 +122,7 @@ test "a decode probe insists on the hardware format and reports a refused format
 
 test "decode keeps the packet's timestamp, reports a new size once, and drains on flush" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let d = FfmpegDecoder.open(.H264, StreamFormat.video_default(1280, 720)?, .Software)?
         defer d.release()
         let packet = EncodedVideoFrame.new(av.PROBE_H264.to_vec(), 1_234_567, true)?
@@ -139,7 +145,7 @@ test "decode keeps the packet's timestamp, reports a new size once, and drains o
 
 test "a new size in the middle of a stream is decoded and reported once" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         // The small stream declares this matrix, which would otherwise count as a change too.
         let d = FfmpegDecoder.open(.H264, StreamFormat { color_matrix: .Bt601, ..StreamFormat.video_default(64, 64)? }, .Software)?
         defer d.release()
@@ -163,7 +169,7 @@ test "a new size in the middle of a stream is decoded and reported once" {
 /// The hashes come from the Rust decoder on the same input.
 test "decoded pixels match the Rust decoder's" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         for (codec, size, data, expected) in [
             (VideoCodec.H264, (64u32, 64u32), av.SMALL_H264.to_vec(), (0xe587_092c_e015_165au64, 0x75d1_e067_5509_7b10u64)),
             (.H264, (1920, 1080), av.PROBE_H264.to_vec(), (0xd46d_ae54_679c_f325, 0x8a42_d5ac_83b9_8b25)),
@@ -187,7 +193,7 @@ test "decoded pixels match the Rust decoder's" {
 
 test "garbage is a decode error, not a trap" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let d = FfmpegDecoder.open(.H264, StreamFormat.video_default(64, 64)?, .Software)?
         defer d.release()
         let packet = EncodedVideoFrame.new([0u8, 0, 0, 1, 0x65, 0xff, 0xff, 0xff, 0x12].to_vec(), 1, true)?
@@ -205,7 +211,7 @@ test "garbage is a decode error, not a trap" {
 
 test "software AV1 requires a CPU decoder" {
     provide { std.Unsafe } { provide { Host } {
-        if ff_library() is .None { return }
+        if !ff_software() { return }
         let l = av.Library.load()?
         let format = StreamFormat.video_default(64, 64)?
         if find_software(l, .Av1) == 0 {
@@ -554,7 +560,10 @@ test "4:4:4 never opens a decoder without the shared device" {
     provide { std.Unsafe } { provide { Host } {
         for pixel_format in [PixelFormat.Nv24, PixelFormat.P410] {
             let format = StreamFormat { pixel_format, ..StreamFormat.video_default(1920, 1080)? }
-            for mode in FF_MODES { assert ff_refusal(.H265, format, mode).contains("4:4:4 requires shared Vulkan Video") }
+            for mode in FF_MODES {
+                let reason = if HARDWARE_ONLY && mode == .Software { "hardware-only" } else { "4:4:4 requires shared Vulkan Video" }
+                assert ff_refusal(.H265, format, mode).contains(reason)
+            }
         }
     } }
 }
@@ -588,7 +597,10 @@ test "HDR and 10-bit never open decoders that convert on the CPU" {
     provide { std.Unsafe } { provide { Host } {
         for transfer in [ColorTransfer.Sdr, ColorTransfer.Pq, ColorTransfer.Hlg] {
             let format = StreamFormat { pixel_format: .P010, color_transfer: transfer, ..StreamFormat.video_default(1920, 1080)? }
-            for mode in [FfmpegMode.Cuda, FfmpegMode.Software] { assert ff_refusal(.H265, format, mode).contains("HDR/10-bit requires") }
+            for mode in [FfmpegMode.Cuda, FfmpegMode.Software] {
+                let reason = if HARDWARE_ONLY && mode == .Software { "hardware-only" } else { "HDR/10-bit requires" }
+                assert ff_refusal(.H265, format, mode).contains(reason)
+            }
         }
     } }
 }

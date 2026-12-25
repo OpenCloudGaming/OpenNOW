@@ -34,6 +34,7 @@ priv const EINPROGRESS: i32 = 115
 priv const ADDRESS_BYTES: u64 = 110
 priv const PATH_CAPACITY: u64 = 108
 
+@target(os: "linux")
 pub shareable extern service Sockets {
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket";
     fn connect(fd: i32, @ptr address: [u8], bytes: u32) -> i32 = "connect";

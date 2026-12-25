@@ -21,6 +21,7 @@ priv const STATX_TYPE_AND_MODE: u32 = 3
 priv const STATX_BYTES: u64 = 256
 priv const STATX_MODE_AT: u64 = 28
 
+@target(os: "linux")
 pub shareable extern service Process {
     fn pipe2(fds: u64, flags: i32) -> i32 = "pipe2";
     fn actions_init(actions: u64) -> i32 = "posix_spawn_file_actions_init";

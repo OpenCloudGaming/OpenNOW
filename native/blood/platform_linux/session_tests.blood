@@ -343,7 +343,13 @@ test "a session reports its start, decodes, pauses, resumes and stops" {
             let paused = try session.set_paused(true)
             let refused = try session.submit_video(keyframe(8))
             let resumed = try session.set_paused(false)
+            // The session refuses pictures while the worker reopens the decoder.
             let again = try session.submit_video(keyframe(9))
+            let deadline = std.sys.Clock.now() + 3_000_000_000
+            while again == .Err(Error.NotRunning) && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(1))
+                again = try session.submit_video(keyframe(9))
+            }
             let later = next_picture(session)
             let audio = try session.submit_audio(AudioPacket { data: [8], rtp_timestamp: 0, clock_rate_hz: 48_000, ssrc: 1 })
             let events = waiting_events(session)
@@ -410,5 +416,113 @@ test "a decoder that cannot open fails the start with its reason" {
             .Err(e) => e.message(),
         }
         assert message == "Session is unavailable: no requested h264 decoder opened: MediaCodec I/O failed: No such file or directory (os error 2)"
+    } }
+}
+
+/// The pictures of the 64x64 test stream, each with whether it is a keyframe.
+priv fn small_stream_units() -> Vec<(Vec<u8>, bool)> {
+    let stream = av.SMALL_STREAM.to_vec()
+    let starts: Vec<u64> = [i for i in 0..stream.len() - 3 if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1]
+    starts.push(stream.len())
+    let units: Vec<(Vec<u8>, bool)> = []
+    let begin: u64 = 0
+    let key = false
+    for i in 0..starts.len() - 1 {
+        let kind = stream[starts[i] + 3] & 0x1f
+        key = key || kind == 5 || kind == 7
+        if kind == 1 || kind == 5 {
+            units.push((stream[starts[begin]..starts[i + 1]].to_vec(), key))
+            begin = i + 1
+            key = false
+        }
+    }
+    units
+}
+
+/// Moves what is decoded into `frames` until nothing comes for `silence`.
+priv fn drain_session(session: LinuxSession, silence: std.time.Duration, mut frames: Vec<DecodedVideoFrame>) needs { Host } {
+    loop {
+        match move session.recv_frame_timeout(silence) {
+            .Some(frame) => frames.push_linear(move frame),
+            .None => return,
+        }
+    }
+}
+
+test "a software session decodes a stream in order across keyframes" {
+    provide { std.Unsafe } { provide { Host } {
+        if !ff_software() { return }
+        let config = SessionConfig.new(StreamFormat.video_default(64, 64)?)
+        config.decoder_preference = .SoftwareOnly
+        config.embedded_presentation = true
+        config.audio = .None
+        let session = LinuxSession.start(move config, .None, .None)?
+        let units = small_stream_units()
+        let frames = Vec.new_linear<DecodedVideoFrame>()
+        let admitted: u64 = 0
+        for i in 0..units.len() {
+            let unit = units[i]
+            let pushed = try session.submit_video(EncodedVideoFrame { data: unit.0.clone(), timestamp_us: i * 33_333, keyframe: unit.1 })
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while session.decode_timings().submissions_total <= i && std.sys.Clock.now() < deadline {
+                drain_session(session, std.time.millis(1), mut frames)
+            }
+            drain_session(session, std.time.millis(0), mut frames)
+            if pushed == .Ok(.Queued) && session.decode_timings().submissions_total == i + 1 { admitted += 1 }
+        }
+        drain_session(session, std.time.millis(500), mut frames)
+        let delivered = frames.len()
+        let fresh = try session.submit_video(EncodedVideoFrame { data: units[0].0.clone(), timestamp_us: 1_000_000, keyframe: true })
+        drain_session(session, std.time.millis(500), mut frames)
+        let total = frames.len()
+        let stopped = try session.stop()
+
+        let at: u64 = 0
+        let wrong: Vec<u64> = []
+        frames.drain_with { move frame =>
+            let format = frame.format
+            let sizes: Vec<(u64, u64, u64)> = [(p.stride, p.rows, p.data.len()) for p in frame.planes]
+            let expected = format.width == 64 && format.height == 64 && format.pixel_format == .Nv12 && format.color_transfer == .Sdr
+                && !frame.is_vulkan() && frame.dmabuf is .None && sizes == [(64u64, 64u64, 4096u64), (64, 32, 2048)].to_vec()
+                && (at >= delivered || frame.timestamp_us == at * 33_333)
+            if !expected { wrong.push(at) }
+            at += 1
+            frame.release()
+        }
+        assert units.len() == 30 && admitted == 30
+        assert delivered > 15 && total > delivered && wrong.is_empty()
+        assert fresh == .Ok(.Queued) && stopped is .Ok(_)
+    } }
+}
+
+test "a hardware-only build refuses a software session before it starts" {
+    if !HARDWARE_ONLY { return }
+    provide { std.Unsafe } { provide { Host } {
+        for codec in [VideoCodec.H264, .H265, .Av1] {
+            for embedded in [false, true] {
+                let config = SessionConfig.new(StreamFormat.video_default(64, 64)?)
+                config.codec = codec
+                config.embedded_presentation = embedded
+                config.decoder_preference = .SoftwareOnly
+                config.audio = .None
+                let message = match try LinuxSession.start(move config, .None, .None) {
+                    .Ok(session) => {
+                        let _ = try session.stop()
+                        "started"
+                    },
+                    .Err(e) => e.message(),
+                }
+                assert message.contains("hardware-only")
+            }
+        }
+    } }
+}
+
+test "a hardware-only build never offers software decoding" {
+    provide { std.Unsafe } { provide { Host } {
+        let (decoders, _) = probe_video_capabilities()
+        let software: Vec<BackendCapability> = [d.clone() for d in decoders if d.name.starts_with("ffmpeg-software")]
+        assert software.len() == 3
+        assert !HARDWARE_ONLY || software.all { d => !d.available }
     } }
 }

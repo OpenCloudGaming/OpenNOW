@@ -13,8 +13,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
             "frames" => platform_linux.parity.frames.run(),
             "h264" => platform_linux.parity.h264.run(),
             "vaapi" => platform_linux.vaapi_parity(),
+            "session" => platform_linux.parity.session.run(),
             _ => {
-                std.sys.Stdio.eprintln("usage: parity audio|decoders|frames|h264|vaapi")
+                std.sys.Stdio.eprintln("usage: parity audio|decoders|frames|h264|vaapi|session")
                 2
             },
         }

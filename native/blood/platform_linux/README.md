@@ -164,3 +164,14 @@ one, and compares every pixel and error. It needs cargo and a Vulkan driver such
 ```sh
 platform_linux/parity/frames/run.sh
 ```
+
+## Session comparison
+
+`parity/session/run.py` plays H.264 and HEVC streams through a whole Rust session and a whole session of
+this package, software decode only: whole, damaged, paused, reconfigured and changing size. It compares
+every picture, event, answer and timing count. It needs cargo, `ffmpeg` with libx264 and libx265, and the
+FFmpeg libraries above in `LD_LIBRARY_PATH`.
+
+```sh
+python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
+```

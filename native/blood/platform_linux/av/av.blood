@@ -41,6 +41,7 @@ pub shareable extern service Calls {
 }
 
 /// The parts written in C, in `state.c`.
+@target(os: "linux")
 pub shareable extern service State {
     fn set_log_functions(format_line: u64, get_level: u64) = "opennow_linux_av_set_log_functions";
     /// `format_line` for 0, `get_level` for 1.

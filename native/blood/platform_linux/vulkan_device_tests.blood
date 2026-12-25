@@ -131,7 +131,7 @@ test "a machine without a video decode queue is refused with the reason" {
             .Err(e) => {
                 sys.log("SharedVulkanDevice.create: ${e.message()}")
                 assert e is .Unavailable { subsystem, .. } && subsystem == .Vulkan
-                assert any_video_decode_queue() || e.message().contains("no Vulkan device exposes a video decode queue (") || e.message().contains("candidate Vulkan device default creation failed")
+                assert any_video_decode_queue() || e.message().contains("no Vulkan device exposes a video decode queue (") || e.message().contains("candidate Vulkan device default creation failed") || HARDWARE_ONLY && e.message().contains("found no hardware Vulkan GPU")
             },
         }
     } }

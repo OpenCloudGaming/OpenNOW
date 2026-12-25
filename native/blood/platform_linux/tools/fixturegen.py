@@ -20,7 +20,9 @@ stream = (SOURCE.parents[2] / "tests/fixtures/software_decode_64x64.h264").read_
 # The first access unit ends at the first slice after the key frame.
 end = stream.index(b"\0\0\x01\x41")
 unit = stream[:end]
-lines = ["/// The first key frame of the Rust crate's 64x64 H.264 stream. Written by tools/fixturegen.py.",
-         "namespace platform_linux.av", "", f"pub const SMALL_H264: [u8; {len(unit)}] = ["]
-lines += ["    " + ", ".join(map(str, unit[i:i + 24])) + "," for i in range(0, len(unit), 24)] + ["]"]
+lines = ["/// The Rust crate's 64x64 H.264 stream of 30 pictures, and its first key frame. Written by tools/fixturegen.py.",
+         "namespace platform_linux.av"]
+for name, data in (("SMALL_STREAM", stream), ("SMALL_H264", unit)):
+    lines += ["", f"pub const {name}: [u8; {len(data)}] = ["]
+    lines += ["    " + ", ".join(map(str, data[i:i + 24])) + "," for i in range(0, len(data), 24)] + ["]"]
 (HERE.parent / "av/fixtures_tests.blood").write_text("\n".join(lines) + "\n")

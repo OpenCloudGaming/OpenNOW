@@ -1,0 +1,130 @@
+/// Runs the commands on standard input through a software-only `LinuxSession` and prints what came back,
+/// as `src/main.rs` does with the Rust session. `run.py` holds the two together.
+namespace platform_linux.parity.session
+
+priv struct Input { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Input.take(mut i: Input, size: u64) -> Vec<u8> {
+    i.at += size
+    i.bytes.view_of()[(i.at - size)..i.at].to_vec()
+}
+
+priv fn Input.number(mut i: Input, size: u64) -> u64 {
+    let value: u64 = 0
+    let bytes = i.take(size)
+    for k in 0..size { value = value << 8 | bytes[size - 1 - k].to_u64() }
+    value
+}
+
+priv fn Input.format(mut i: Input) -> platform_linux.StreamFormat fails { platform_linux.Error } {
+    let width = i.number(4).to_u32()
+    platform_linux.StreamFormat.video_default(width, i.number(4).to_u32())?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+
+priv fn name<T: Show>(value: T) -> str { platform_linux.debug_name(value) }
+
+priv fn describe(f: platform_linux.StreamFormat) -> str {
+    "${f.width}x${f.height} ${name(f.pixel_format)} ${name(f.color_range)} ${name(f.color_matrix)} ${name(f.color_transfer)} ${name(f.color_primaries)} ${name(f.chroma_location)}"
+}
+
+priv fn hash(bytes: [u8]) -> u64 {
+    let sum: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { sum = std.u64.wrapping_mul(sum ^ byte.to_u64(), 0x100_0000_01b3) }
+    sum
+}
+
+priv fn picture(move frame: platform_linux.DecodedVideoFrame) needs { platform_linux.Host, std.sys.Stdio } {
+    let planes: Vec<str> = ["${p.stride}x${p.rows}:${platform_linux.sys.hex(hash(p.data), 16)}" for p in frame.planes]
+    say("picture ${frame.timestamp_us} ${describe(frame.format)} ${std.text.join(planes, " ")}")
+    frame.release()
+}
+
+priv fn event(e: platform_linux.BackendEvent) needs { std.sys.Stdio } {
+    match e {
+        .StateChanged { state } => say("event state ${name(state)}"),
+        .DecoderSelected { backend } => say("event selected ${name(backend)}"),
+        .DecoderChanged { from, to, reason } => say("event changed ${name(from)} ${name(to)} $reason"),
+        .FormatChanged { format } => say("event format ${describe(format)}"),
+        .NeedKeyframe => say("event keyframe"),
+        .QueueOverflow { media, count } => say("event overflow $media $count"),
+        .DeviceLost { subsystem, reason } => say("event lost ${name(subsystem)} $reason"),
+        .Error { message } => say("event error $message"),
+        _ => say("event other"),
+    }
+}
+
+/// Waits until the worker has been quiet for long enough to have finished the last command.
+priv fn settle(session: platform_linux.LinuxSession, mut pictures: Vec<platform_linux.DecodedVideoFrame>) needs { platform_linux.Host } {
+    let seen = session.decode_timings().submissions_total
+    let quiet = std.sys.Clock.now()
+    while std.sys.Clock.now() - quiet < 12_000_000 {
+        if session.recv_frame_timeout(std.time.millis(2)) is .Some(frame) {
+            pictures.push_linear(move frame)
+            quiet = std.sys.Clock.now()
+        }
+        let now = session.decode_timings().submissions_total
+        if now != seen {
+            seen = now
+            quiet = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn command(mut input: Input, session: platform_linux.LinuxSession) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
+    match input.number(1) {
+        0 => {
+            let keyframe = input.number(1) != 0
+            let timestamp = input.number(8)
+            let size = input.number(4)
+            let frame = platform_linux.EncodedVideoFrame.new(input.take(size), timestamp, keyframe)?
+            name(session.submit_video(move frame)?)
+        },
+        1 => {
+            session.set_paused(input.number(1) != 0)?
+            "done"
+        },
+        _ => {
+            session.reconfigure(input.format()?)?
+            "done"
+        },
+    }
+}
+
+priv fn play(mut input: Input) needs { platform_linux.Host, std.sys.Stdio } {
+    let codec = [platform_linux.VideoCodec.H264, .H265, .Av1][input.number(1)]
+    let format = match try input.format() {
+        .Ok(format) => format,
+        .Err(e) => { say("format ${e.message()}"); return },
+    }
+    let config = platform_linux.SessionConfig.new(format)
+    config.codec = codec
+    config.decoder_preference = .SoftwareOnly
+    config.decoded_queue_depth = 16
+    config.audio = .None
+    let session = match try platform_linux.LinuxSession.start(move config, .None, .None) {
+        .Ok(session) => session,
+        .Err(e) => { say("start ${e.message()}"); return },
+    }
+    while input.at < input.bytes.len() {
+        let answer = match try command(mut input, session) { .Ok(text) => text, .Err(e) => e.message() }
+        say("command $answer")
+        let pictures = Vec.new_linear<platform_linux.DecodedVideoFrame>()
+        settle(session, mut pictures)
+        pictures.drain_with { move frame => picture(move frame) }
+        while session.try_recv_event() is .Some(e) { event(e) }
+    }
+    let state = session.state()
+    let t = session.decode_timings()
+    say("timings ${t.submissions_total} ${t.outputs_total} ${t.output_calls_total} ${t.in_flight} ${t.epoch} ${t.unmatched_outputs} ${t.unmatched_submissions} ${t.duplicate_timestamps}")
+    let stopped = match try session.stop() { .Ok(_) => "done", .Err(e) => e.message() }
+    say("stop ${name(state)} $stopped")
+}
+
+pub fn run() -> u8 needs { platform_linux.Host, std.sys.Stdio } {
+    let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let input = Input { bytes: all.into_vec() }
+    play(mut input)
+    0
+}

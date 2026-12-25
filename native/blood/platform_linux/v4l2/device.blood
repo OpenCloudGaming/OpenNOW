@@ -46,6 +46,7 @@ pub shareable service Device {
     fn names(directory: str) -> Result<Vec<str>, i32>;
 }
 
+@target(os: "linux")
 pub shareable extern service Files {
     fn opendir(path: u64) -> u64 = "opendir";
     fn readdir(directory: u64) -> u64 = "readdir";
