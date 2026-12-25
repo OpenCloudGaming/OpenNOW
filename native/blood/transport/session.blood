@@ -170,9 +170,9 @@ pub fn NvstReceiverSetup.release(move s: NvstReceiverSetup) {
     std.sync.Sink.release(move events)
 }
 
-priv linear struct Connection { rtc: Option<webrtc.Rtc>, hid: Option<HidEndpoint>, upstream_ready: Option<std.sync.Channel<()>> }
+linear struct Connection { rtc: Option<webrtc.Rtc>, hid: Option<HidEndpoint>, upstream_ready: Option<std.sync.Channel<()>> }
 
-priv fn Connection.release(move c: Connection) needs { webrtc.Native } {
+fn Connection.release(move c: Connection) needs { webrtc.Native } {
     let Connection { rtc, hid, upstream_ready } = move c
     if move rtc is .Some(connection) { connection.free() }
     if move upstream_ready is .Some(gate) { std.sync.Channel.release(move gate) }
@@ -208,7 +208,7 @@ pub fn spawn_nvst_udp_receiver_with_socket(
             fail .Bind("$error")
         }
     }
-    let prepared = try prepared_rtc(socket.port_or_zero(), setup.config, move reserved_rtc)
+    let prepared = try prepared_rtc(socket.address, setup.config, move reserved_rtc)
     match move prepared {
         .Ok(rtc) => spawn_receiver_thread("opennow-nvst-video", move socket, move setup, Connection { rtc: move rtc, hid: .Some(move hid), upstream_ready: move upstream_ready })?
         .Err(error) => {
@@ -221,7 +221,7 @@ pub fn spawn_nvst_udp_receiver_with_socket(
 }
 
 /// The connection to run, or `None` when the server negotiated none.
-priv fn prepared_rtc(local_port: u16, config: NvstVideoConfig, move reserved: Option<webrtc.Rtc>) -> Option<webrtc.Rtc> needs { Receiving } fails { NvstUdpReceiverError } {
+priv fn prepared_rtc(bound: std.sys.SocketAddr, config: NvstVideoConfig, move reserved: Option<webrtc.Rtc>) -> Option<webrtc.Rtc> needs { Receiving } fails { NvstUdpReceiverError } {
     if config.remote_dtls_fingerprint is .None {
         if move reserved is .Some(unused) { unused.free() }
         return .None
@@ -230,7 +230,7 @@ priv fn prepared_rtc(local_port: u16, config: NvstVideoConfig, move reserved: Op
         .Some(rtc) => move rtc
         .None => create_nvst_bundle_rtc()?
     }
-    match try prepare_nvst_webrtc_bundle(mut rtc, local_port, config) {
+    match try prepare_nvst_webrtc_bundle(mut rtc, bound, config) {
         .Ok(_) => .Some(move rtc)
         .Err(error) => {
             rtc.free()
@@ -309,7 +309,7 @@ fn start_worker(name: str, move control: NvstUdpReceiverControl, move worker: Re
 
 fn ReceiverWorker.run(mut w: ReceiverWorker) needs { Receiving } {
     if w.rtc.is_some() {
-        w.emit(.Lifecycle { state: .Stopped { cause: .WebRtc { operation: "start", error: "not-ported" } } })
+        run_nvst_webrtc_bundle(mut w, { socket, packet, peer => try socket.send_to(packet, peer) })
         return
     }
     run_nvst_video_receiver(mut w, { socket, packet, peer => try socket.send_to(packet, peer) })

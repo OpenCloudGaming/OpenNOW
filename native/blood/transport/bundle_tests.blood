@@ -1,0 +1,794 @@
+/// Tests of what travels on the bundle, between two connections in memory. From `nvst.rs`,
+/// `nvst_budget_tests.rs`, `nvst_nack_tests.rs`, `nvst_server_control_tests.rs`, `nvst_ping_tests.rs` and
+/// `nvst_audio_tests.rs`.
+namespace transport
+
+/// Two connected ends that trade packets in memory. `now` runs ahead of the real clock.
+linear struct Pair { local: webrtc.Rtc, remote: webrtc.Rtc, channels: NvstInputChannels, now: u64 }
+
+fn Pair.release(move p: Pair) needs { webrtc.Native } {
+    let Pair { local, remote, .. } = move p
+    local.free()
+    remote.free()
+}
+
+priv fn local_address() -> std.sys.SocketAddr { address("192.0.2.1", 1000) }
+priv fn remote_address() -> std.sys.SocketAddr { address("192.0.2.2", 2000) }
+
+/// Introduces one end to the other.
+priv fn introduce(mut rtc: webrtc.Rtc, peer: webrtc.Rtc, own: std.sys.SocketAddr, other: std.sys.SocketAddr, active: bool) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+    let _ = rtc.add_local_candidate(webrtc.Candidate.host(own, .Udp)?)
+    rtc.add_remote_candidate(webrtc.Candidate.host(other, .Udp)?)
+    rtc.set_remote_fingerprint(peer.local_dtls_fingerprint())
+    rtc.set_remote_ice_credentials(peer.local_ice_credentials())
+    rtc.set_ice_controlling(active)
+    rtc.start_dtls(active)?
+}
+
+/// Moves everything `from` has ready to `to` and collects its events.
+fn carry(mut from: webrtc.Rtc, mut to: webrtc.Rtc, now: u64, mut events: Vec<webrtc.Event>) needs { webrtc.Native } fails { webrtc.RtcError } {
+    loop {
+        match move from.poll_output()? {
+            .Timeout(_) => return
+            .Transmit(p) => to.handle_receive(now, webrtc.net.Receive { proto: p.proto, source: p.source, destination: p.destination, contents: p.contents })?
+            .Event(e) => events.push(move e)
+        }
+    }
+}
+
+/// Two bundle connections that know each other but have not spoken yet.
+priv fn unconnected_pair() -> Pair needs { webrtc.Native } fails { NvstUdpReceiverError, webrtc.RtcError, webrtc.IceError } {
+    let local = create_nvst_bundle_rtc()?
+    let remote = create_nvst_bundle_rtc() catch { e => { local.free(); fail e } }
+    let unopened = webrtc.channel.ChannelId { value: 0 }
+    let channels = NvstInputChannels { control_reliable: unopened, custom_reliable: unopened, custom_partial: unopened, control_partial: unopened, control_unreliable: unopened, input_partial: unopened, cursor: .None, rtcp: .None }
+    let p = Pair { local: move local, remote: move remote, channels, now: std.perf.now_ns() }
+    let met: Option<()> = try p.introduce_both()
+    if met is .None { p.release(); fail NvstUdpReceiverError.WebrtcBundle("the two ends could not be introduced") }
+    move p
+}
+
+priv fn Pair.introduce_both(mut p: Pair) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+    introduce(mut p.local, p.remote, local_address(), remote_address(), true)?
+    introduce(mut p.remote, p.local, remote_address(), local_address(), false)?
+}
+
+/// A pair whose data channels are open.
+fn connected_pair() -> Pair needs { webrtc.Native } fails { NvstUdpReceiverError, webrtc.RtcError, webrtc.IceError } {
+    let p = unconnected_pair()?
+    let connected = p.connect() catch { e => { p.release(); fail e } }
+    assert connected
+    move p
+}
+
+priv fn Pair.connect(mut p: Pair) -> bool needs { webrtc.Native } fails { webrtc.RtcError } {
+    p.channels = NvstInputChannels.create(mut p.local, true)
+    let _ = NvstInputChannels.create(mut p.remote, true)
+    p.local.start_sctp(true)?
+    p.remote.start_sctp(false)?
+    let events: Vec<webrtc.Event> = []
+    for tick in 0u64..4000 {
+        p.tick(mut events)?
+        if tick % 16 == 0 && p.local.is_connected() && p.remote.is_connected() && p.channels.send_control(mut p.local, control_keepalive(1)) { return true }
+    }
+    false
+}
+
+/// One millisecond, both ways.
+priv fn Pair.tick(mut p: Pair, mut events: Vec<webrtc.Event>) needs { webrtc.Native } fails { webrtc.RtcError } {
+    p.now += NS_PER_MS
+    p.local.handle_timeout(p.now)?
+    p.remote.handle_timeout(p.now)?
+    carry(mut p.local, mut p.remote, p.now, mut events)?
+    carry(mut p.remote, mut p.local, p.now, mut events)?
+}
+
+/// What the far end received by `now`, each message after the label of its channel.
+fn Pair.received_at(mut p: Pair, now: u64) -> Vec<(str, Vec<u8>)> needs { webrtc.Native } fails { webrtc.RtcError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let ignored: Vec<webrtc.Event> = []
+    for _ in 0..4 {
+        carry(mut p.local, mut p.remote, now, mut ignored)?
+        let events: Vec<webrtc.Event> = []
+        carry(mut p.remote, mut p.local, now, mut events)?
+        for event in move events {
+            if move event is .ChannelData(data) {
+                assert data.binary
+                let label = if p.remote.channel_config(data.id) is .Some(c) { c.label } else { "" }
+                out.push((label, data.data))
+            }
+        }
+    }
+    out
+}
+
+/// A pair with nothing under way, and a moment just after.
+priv fn settled_pair() -> Pair needs { webrtc.Native } fails { NvstUdpReceiverError, webrtc.RtcError, webrtc.IceError } {
+    let p = connected_pair()?
+    p.now += webrtc.NS_PER_SEC
+    match try p.received_at(p.now) {
+        .Ok(_) => move p
+        .Err(e) => { p.release(); fail e }
+    }
+}
+
+priv fn state_feedback() -> SharedNvstFeedback { SharedNvstFeedback.new(true, PresentationTimingState.new()) }
+
+test "missing packets are asked for on the partial control channel with their wrapped sequences" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let p = settled_pair()?
+        defer p.release()
+        let .Some(partial) = p.local.channel_config(p.channels.control_partial) else { assert false; return }
+        assert !partial.ordered && partial.reliability == .MaxPacketLifetime { lifetime: 300 }
+        let .Some(rtcp) = p.channels.rtcp else { assert false; return }
+        p.local.close_data_channel(rtcp)
+        let _ = p.received_at(p.now)?
+        assert !p.local.has_channel(rtcp)
+        let feedback = state_feedback()
+        defer SharedNvstFeedback.release(move feedback)
+        feedback.with({ mut f => f.request_nack(65_534, 65_537, p.now) })
+        assert send_pending_nack(feedback, p.now, mut p.local, p.channels, true, 0x1234_5678)
+        let got = p.received_at(p.now)?
+        assert got.len() == 1 && got[0].0 == "control_channel_partially_reliable"
+        assert got[0].1 == [0x17u8, 3, 13, 0, 2, 0, 1, 0xfe, 0xff, 7, 0, 0, 0, 0, 0, 0, 0]
+        assert feedback.with({ mut f => f.take_nack(p.now, .Some(DEFAULT_NACK_RTT_NS)) }) == .None
+        assert feedback.with({ mut f => f.resolve_nack(65_536) })
+        assert !feedback.with({ mut f => f.keyframe_request_pending() })
+    }
+}
+
+test "without a video socket missing packets are asked for with rtcp" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let p = settled_pair()?
+        defer p.release()
+        p.local.close_data_channel(p.channels.control_partial)
+        let _ = p.received_at(p.now)?
+        assert !p.local.has_channel(p.channels.control_partial)
+        let feedback = state_feedback()
+        defer SharedNvstFeedback.release(move feedback)
+        feedback.with({ mut f => f.request_nack(65_534, 65_537, p.now) })
+        assert send_pending_nack(feedback, p.now, mut p.local, p.channels, false, 2)
+        let got = p.received_at(p.now)?
+        assert got.len() == 1 && got[0].0 == "rtcp_on_sctp_private"
+        assert got[0].1 == [0x81u8, 205, 0, 3, 0x4f, 0x4e, 0x4f, 0x57, 0, 0, 0, 2, 0xff, 0xfe, 0, 7]
+        assert feedback.with({ mut f => f.resolve_nack(65_536) })
+    }
+}
+
+test "a closed nack channel does not spend an attempt or fall back" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        for mjolnir in [true, false] {
+            let p = settled_pair()?
+            defer p.release()
+            p.local.close_data_channel(if mjolnir { p.channels.control_partial } else { p.channels.rtcp ?? p.channels.control_partial })
+            let _ = p.received_at(p.now)?
+            let feedback = state_feedback()
+            defer SharedNvstFeedback.release(move feedback)
+            feedback.with({ mut f => f.request_nack(42, 42, p.now) })
+            for _ in 0..MAX_NACK_ATTEMPTS + 1 { assert !send_pending_nack(feedback, p.now, mut p.local, p.channels, mjolnir, 2) }
+            assert p.received_at(p.now)?.is_empty()
+            assert !feedback.with({ mut f => f.resolve_nack(42) })
+        }
+    }
+}
+
+test "rejected nacks preserve the shared budget and retry attempts" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        for mjolnir in [true, false] {
+            let p = connected_pair()?
+            defer p.release()
+            let filler: Vec<u8> = Vec.filled(NORMAL_BUDGET - p.channels.buffered_total(p.local), 0)
+            assert p.channels.send_control(mut p.local, filler)
+            let feedback = state_feedback()
+            defer SharedNvstFeedback.release(move feedback)
+            feedback.with({ mut f => f.request_nack(42, 42, p.now) })
+            for _ in 0..MAX_NACK_ATTEMPTS + 1 { assert !send_pending_nack(feedback, p.now, mut p.local, p.channels, mjolnir, 2) }
+            assert p.channels.buffered_total(p.local) == NORMAL_BUDGET
+            assert !feedback.with({ mut f => f.resolve_nack(42) })
+            feedback.with({ mut f => f.request_nack(43, 43, p.now) })
+            assert !send_pending_nack(feedback, p.now, mut p.local, p.channels, mjolnir, 2)
+            assert feedback.with({ mut f => f.take_nack(p.now, .Some(DEFAULT_NACK_RTT_NS)) }) == .Some(NackRange { first: 43, last: 43 })
+        }
+    }
+}
+
+test "nacks keep their batch retry and expiry limits" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let p = settled_pair()?
+        defer p.release()
+        let feedback = state_feedback()
+        defer SharedNvstFeedback.release(move feedback)
+        let top: u64 = 0xffff_ffff_ffff_ffff
+        let interval = 5 * NS_PER_MS + NACK_RETRY_INTERVAL_NS
+        feedback.with({ mut f =>
+            f.publish_ping(.Video, p.now, 5 * NS_PER_MS)
+            f.request_nack(top - 64, top, p.now)
+        })
+        for _ in 0..2 { assert send_pending_nack(feedback, p.now, mut p.local, p.channels, true, 2) }
+        let got = p.received_at(p.now)?
+        let first: Vec<u16> = []
+        for n in 65_471u16..65_535 { first.push(n) }
+        assert got.len() == 2
+        assert nack_v2(0, first) is .Some(a) && got[0].1 == a.encoded
+        assert nack_v2(0, [65_535u16]) is .Some(b) && got[1].1 == b.encoded
+        for attempt in 1..MAX_NACK_ATTEMPTS {
+            let retry_at = p.now + interval * attempt
+            assert !send_pending_nack(feedback, retry_at - 1, mut p.local, p.channels, true, 2)
+            for _ in 0..2 { assert send_pending_nack(feedback, retry_at, mut p.local, p.channels, true, 2) }
+            assert p.received_at(retry_at)?.len() == 2
+        }
+        assert !send_pending_nack(feedback, p.now + interval * 3, mut p.local, p.channels, true, 2)
+        assert feedback.with({ mut f => f.take_nack(p.now + NACK_TRACKING_TIMEOUT_NS, .Some(5 * NS_PER_MS)) }) == .None
+        assert !feedback.with({ mut f => f.resolve_nack(top) })
+        assert !feedback.with({ mut f => f.keyframe_request_pending() })
+    }
+}
+
+/// The milliseconds at which one missing packet is asked for.
+priv fn nack_times(mut p: Pair, feedback: SharedNvstFeedback, mjolnir: bool) -> Vec<u64> needs { webrtc.Native, protocol.log.LogSink } fails { webrtc.RtcError } {
+    feedback.with({ mut f => f.request_nack(42, 42, p.now) })
+    let out: Vec<u64> = []
+    for ms in 0u64..53 {
+        let at = p.now + ms * NS_PER_MS
+        let _ = send_pending_nack(feedback, at, mut p.local, p.channels, mjolnir, 2)
+        for got in p.received_at(at)? {
+            assert (got.0 == "rtcp_on_sctp_private") == !mjolnir
+            out.push(ms)
+        }
+    }
+    out
+}
+
+test "nack spacing uses a fresh round trip and falls back when it is unknown or stale" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let unknown: Option<u64> = .None
+        let once: Vec<u64> = [0]
+        let twice: Vec<u64> = [0, 24]
+        let thrice: Vec<u64> = [0, 4, 8]
+        for (rtt, age, mjolnir, expected) in [
+            (unknown, 0u64, true, once.clone()), (.Some(5u64), STREAM_PING_TIMEOUT_NS, true, once), (.Some(0), 0, true, thrice.clone()), (.Some(20), 0, true, twice)
+            (.Some(40), 0, false, thrice)
+        ] {
+            let p = settled_pair()?
+            defer p.release()
+            let feedback = state_feedback()
+            defer SharedNvstFeedback.release(move feedback)
+            if rtt is .Some(ms) { feedback.with({ mut f => f.publish_ping(.Video, p.now - age, ms * NS_PER_MS) }) }
+            assert nack_times(mut p, feedback, mjolnir)? == expected
+        }
+    }
+}
+
+test "nack spacing follows a new round trip without starting the attempts again" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let p = settled_pair()?
+        defer p.release()
+        let feedback = state_feedback()
+        defer SharedNvstFeedback.release(move feedback)
+        feedback.with({ mut f =>
+            f.publish_ping(.Bundle, p.now, 5 * NS_PER_MS)
+            f.request_nack(42, 42, p.now)
+        })
+        for (ms, video_rtt, expected) in [(0u64, 0u64, true), (8, 0, false), (9, 20, false), (23, 0, false), (24, 0, true), (28, 1, false), (29, 0, true), (34, 0, false)] {
+            let at = p.now + ms * NS_PER_MS
+            if video_rtt > 0 { feedback.with({ mut f => f.publish_ping(.Video, at, video_rtt * NS_PER_MS) }) }
+            assert send_pending_nack(feedback, at, mut p.local, p.channels, true, 2) == expected
+        }
+        assert feedback.with({ mut f => f.resolve_nack(42) })
+    }
+}
+
+test "a frame invalidation goes once on the keyframe channel and again after a refused send" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let p = settled_pair()?
+        defer p.release()
+        let feedback = state_feedback()
+        defer SharedNvstFeedback.release(move feedback)
+        feedback.with({ mut f => f.frame_invalidation.queue(FrameRange { first: 41, last: 43 }) })
+        send_pending_frame_invalidation(feedback, p.now, mut p.local, p.channels)
+        send_pending_frame_invalidation(feedback, p.now, mut p.local, p.channels)
+        let got = p.received_at(p.now)?
+        assert got.len() == 1 && got[0].0 == "control_channel_reliable" && got[0].1 == frame_invalidation_range(41, 43, 0).encoded
+        assert feedback.with({ mut f => f.frame_invalidation.stats() }).starts_with("rfiSent=1 ")
+        assert !feedback.with({ mut f => f.keyframe_request_pending() })
+        p.local.close_data_channel(p.channels.control_reliable)
+        let _ = p.received_at(p.now)?
+        feedback.with({ mut f => f.frame_invalidation.queue(FrameRange { first: 44, last: 50 }) })
+        send_pending_frame_invalidation(feedback, p.now, mut p.local, p.channels)
+        assert p.received_at(p.now)?.is_empty()
+        assert feedback.with({ mut f => f.frame_invalidation.take() }) is .Some(range) && range.first == 44 && range.last == 50
+        assert feedback.with({ mut f => f.frame_invalidation.stats() }).starts_with("rfiSent=1 ")
+    }
+}
+
+priv fn reliable(length: u64) -> NvstEncodedInput { NvstEncodedInput { route: .ControlReliable, bytes: Vec.filled(length, 1), meaningful: true } }
+
+test "encoded input tells open full and closed channels apart" {
+    provide { webrtc.Native } {
+        let p = connected_pair()?
+        defer p.release()
+        let kilobyte = reliable(1024)
+        assert p.channels.send_encoded(mut p.local, reliable(64)) == .Sent
+        while p.channels.send_control(mut p.local, kilobyte.bytes) {}
+        assert p.channels.send_encoded(mut p.local, kilobyte) == .Deferred
+        p.local.disconnect()
+        assert p.channels.send_encoded(mut p.local, reliable(64)) == .Closed
+        let unestablished = webrtc.RtcConfig.new().build(std.perf.now_ns())?
+        defer unestablished.free()
+        let unopened = NvstInputChannels.create(mut unestablished, true)
+        assert unopened.send_encoded(mut unestablished, reliable(64)) == .Closed
+    }
+}
+
+test "input waits without a write until the server is ready but a dead channel is closed" {
+    provide { webrtc.Native } {
+        let waiting = webrtc.RtcConfig.new().build(std.perf.now_ns())?
+        defer waiting.free()
+        assert InputGate { allowed: true }.send(mut waiting, reliable(64)) == .Deferred
+        let p = connected_pair()?
+        defer p.release()
+        let buffered = p.channels.buffered_total(p.local)
+        for allowed in [true, false] { assert InputGate { channels: .Some(p.channels), allowed }.send(mut p.local, reliable(64)) == .Deferred }
+        assert p.channels.buffered_total(p.local) == buffered
+        p.local.disconnect()
+        assert InputGate { channels: .Some(p.channels), allowed: true }.send(mut p.local, reliable(64)) == .Closed
+        waiting.disconnect()
+        assert InputGate { allowed: true }.send(mut waiting, reliable(64)) == .Closed
+    }
+}
+
+/// The largest controller messages a shutdown can need: a release and a removal for each Sony pad.
+priv fn sony_teardown_commands() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for low_id in 6u8..10 {
+        if sony_report_command(low_id, [0; 64]) is .Some(report) { out.push(report) }
+        if sony_device_change_command(.Removal, low_id) is .Some(removal) { out.push(removal) }
+    }
+    out
+}
+
+test "ordinary writes leave room for a whole shutdown" {
+    provide { webrtc.Native } {
+        let commands = sony_teardown_commands()
+        let batch: u64 = 0
+        for command in commands { batch += command.len() }
+        assert commands.len() == 8 && batch == 4 * (76 + 26) && batch <= TEARDOWN_RESERVE
+        let p = connected_pair()?
+        defer p.release()
+        let report = commands[0]
+        let normal: u64 = 0
+        while p.channels.send_control(mut p.local, report) { normal += report.len() }
+        assert normal <= NORMAL_BUDGET && normal + report.len() > NORMAL_BUDGET
+        assert p.channels.send_encoded(mut p.local, reliable(report.len())) == .Deferred
+        let teardown: u64 = 0
+        let sent: u64 = 0
+        while p.channels.send_control_teardown(mut p.local, commands[sent % 8]) {
+            teardown += commands[sent % 8].len()
+            sent += 1
+        }
+        assert teardown >= batch && teardown <= TEARDOWN_RESERVE + report.len()
+        assert !p.channels.send_control(mut p.local, report)
+        assert p.channels.buffered_total(p.local) <= TRANSPORT_AGGREGATE_CAPACITY
+    }
+}
+
+test "rtcp counts as ordinary traffic" {
+    provide { webrtc.Native } {
+        let p = connected_pair()?
+        defer p.release()
+        let report = build_rtcp_receiver_report(1, RtcpReportBlock { media_ssrc: 2, fraction_lost: 0, cumulative_lost: 0, highest_sequence: 0, jitter: 0 })
+        let written: u64 = 0
+        while p.channels.send_rtcp(mut p.local, report) { written += report.len() }
+        assert written > 0 && written <= NORMAL_BUDGET
+        assert TRANSPORT_AGGREGATE_CAPACITY - p.channels.buffered_total(p.local) >= TEARDOWN_RESERVE
+    }
+}
+
+/// A runtime with one DualShock 4 in slot 0, bound to a session.
+priv fn sony_runtime() -> hid.HidRuntime {
+    let runtime = hid.HidRuntime.new()
+    let _ = runtime.replace_inventory([hid.SdlDeviceClaim.new(0, 11, 0x054c, 0x05c4)])
+    let _ = runtime.open_endpoint()
+    assert runtime.bind_session(1).is_some()
+    runtime
+}
+
+priv fn sony_session() -> hid.HidSession { hid.HidSession.new(hid.SonyCapability { server_mask: 5 }) }
+
+/// One end of a pair with the controller state of its session.
+priv linear struct SonyRig { p: Pair, runtime: hid.HidRuntime, session: hid.HidSession, codec: NvstInputCodec = NvstInputCodec {}, mask: u16 = 0 }
+
+priv fn SonyRig.new(move runtime: hid.HidRuntime) -> SonyRig needs { webrtc.Native } fails { NvstUdpReceiverError, webrtc.RtcError, webrtc.IceError } {
+    let p = settled_pair() catch { e => { runtime.release(); fail e } }
+    SonyRig { p: move p, runtime: move runtime, session: sony_session() }
+}
+
+priv fn SonyRig.release(move r: SonyRig) needs { webrtc.Native } {
+    let SonyRig { p, runtime, .. } = move r
+    p.release()
+    runtime.release()
+}
+
+priv fn SonyRig.pump(mut r: SonyRig, at_us: u64) -> bool needs { protocol.log.LogSink } {
+    pump_hid_pending(r.runtime, mut r.session, mut r.codec, r.p.channels, mut r.p.local, mut r.mask, at_us)
+}
+
+test "pausing capture keeps the sony attachment" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let r = SonyRig.new(sony_runtime())?
+        defer r.release()
+        r.runtime.set_active(true)
+        assert r.pump(1) && r.session.attached(0) == .Some(11)
+        r.runtime.set_active(false)
+        assert r.pump(2) && r.session.attached(0) == .Some(11) && !r.session.is_tombstoned(0)
+    }
+}
+
+test "resuming capture keeps a release nobody has read" {
+    let runtime = sony_runtime()
+    defer runtime.release()
+    runtime.set_active(true)
+    let snapshot = hid.SonySnapshot.neutral(0, 11, 1)
+    snapshot.buttons = 1
+    let _ = runtime.submit_snapshot(snapshot)
+    let _ = runtime.drain(32)
+    runtime.set_active(false)
+    runtime.set_active(true)
+    let released = false
+    for item in runtime.drain(32) { if item is .Release { .. } { released = true } }
+    assert released
+}
+
+test "capture without a session sends nothing" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let runtime = hid.HidRuntime.new()
+        let _ = runtime.replace_inventory([hid.SdlDeviceClaim.new(0, 11, 0x054c, 0x05c4)])
+        runtime.set_active(true)
+        let r = SonyRig.new(move runtime)?
+        defer r.release()
+        assert r.pump(1) && r.session.attached(0) == .None && r.mask == 0
+        let snapshot = hid.SonySnapshot.neutral(0, 11, 1)
+        snapshot.buttons = 0x1000
+        assert r.runtime.submit_snapshot(snapshot) == .Unbound
+        assert r.runtime.drain(8).is_empty()
+    }
+}
+
+test "each capture pause sends one neutral report per pad" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let r = SonyRig.new(sony_runtime())?
+        defer r.release()
+        r.runtime.set_active(true)
+        assert r.pump(1) && r.mask == 1
+        for cycle in 0u64..8 {
+            let before = r.p.channels.buffered_total(r.p.local)
+            r.runtime.set_active(false)
+            assert r.pump(100 + cycle)
+            let after = r.p.channels.buffered_total(r.p.local)
+            assert after - before == 76
+            r.runtime.set_active(true)
+            assert r.pump(200 + cycle) && r.p.channels.buffered_total(r.p.local) == after
+        }
+        assert r.session.attached(0) == .Some(11) && !r.session.is_tombstoned(0) && r.mask == 1
+        assert TRANSPORT_AGGREGATE_CAPACITY - r.p.channels.buffered_total(r.p.local) >= TEARDOWN_RESERVE
+    }
+}
+
+test "sony reports reach the server once the pad is admitted" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let r = SonyRig.new(sony_runtime())?
+        defer r.release()
+        r.runtime.set_active(true)
+        assert r.pump(1) && r.mask == 1
+        let snapshot = hid.SonySnapshot.neutral(0, 11, 2_000_000)
+        snapshot.buttons = 0x1000
+        snapshot.left_stick_x = 12_000
+        assert r.runtime.submit_snapshot(snapshot) == .Admitted
+        assert r.pump(2)
+        let now = r.p.now
+        let got = r.p.received_at(now)?
+        assert sony_device_change_command(.Attach, 6) is .Some(attach) && got[0].1 == attach
+        let report = got[got.len() - 1].1
+        assert report.len() == 76 && report[12] == 1 && report[17] & 0x20 == 0x20
+    }
+}
+
+test "shutdown releases and removes a sony pad at the server" {
+    provide { webrtc.Native, protocol.log.LogSink } {
+        let r = SonyRig.new(hid.HidRuntime.new())?
+        defer r.release()
+        let .Some(claim) = hid.SdlDeviceClaim.new(0, 11, 0x054c, 0x05c4) else { assert false; return }
+        let _ = r.session.adopt(claim)?
+        let snapshot = hid.SonySnapshot.neutral(0, 11, 1_000_000)
+        snapshot.buttons = 0x1000
+        let .Some((_, prior)) = r.session.build_report(snapshot) else { assert false; return }
+        assert queue_hid_shutdown(mut r.session, r.p.channels, mut r.p.local)
+        let now = r.p.now
+        let got = r.p.received_at(now)?
+        assert got.len() == 2 && got[0].1.len() == 76
+        assert got[0].1[12] == 1 && got[0].1[22] == prior[10] && got[0].1[23] == prior[11]
+        assert sony_device_change_command(.Removal, 6) is .Some(removal) && got[1].1 == removal
+    }
+}
+
+test "sony rumble replaces what waits for its slot and keeps the incarnation" {
+    let haptics = NvstHaptics {}
+    for (low, high) in [(0x4000u16, 0x8000u16), (0x1000, 0x2000)] { haptics.store_sony(hid.SonyRumble { slot: 3, incarnation: 77, low_frequency: low, high_frequency: high }) }
+    let pending = haptics.take()
+    assert pending.coalesced == 1 && pending.commands[0] == .None
+    assert pending.commands[3] == .Some(NvstControllerRumble { controller_id: 3, low_frequency: 0x1000, high_frequency: 0x2000, duration_ms: 0, source_incarnation: .Some(77) })
+}
+
+/// The feedback state with a queue for what it reports.
+priv linear struct ControlRig { feedback: SharedNvstFeedback, events: std.sync.Channel<NvstReceiveEvent>, sink: std.sync.Sink<NvstReceiveEvent>, diagnostics: ServerControlDiagnostics = ServerControlDiagnostics {} }
+
+priv fn ControlRig.new() -> ControlRig {
+    let events = std.sync.Channel.unbounded<NvstReceiveEvent>()
+    let sink = events.sink()
+    ControlRig { feedback: state_feedback(), events: move events, sink: move sink }
+}
+
+priv fn ControlRig.release(move r: ControlRig) {
+    let ControlRig { feedback, events, sink, .. } = move r
+    (move feedback).release()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move events)
+}
+
+priv fn ControlRig.take(mut r: ControlRig, bytes: [u8]) -> bool { r.feedback.receive_server_control(bytes, mut r.diagnostics, r.sink) }
+priv fn ControlRig.warned(r: ControlRig) -> bool { r.feedback.with({ mut f => f.idle_warning_active }) }
+
+test "an idle warning and its expiry change state without ending the session" {
+    let r = ControlRig.new()
+    defer r.release()
+    assert !r.take(server_command(0x104, [60, 0, 0, 0])) && r.warned()
+    assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 4, seconds_left: 60, active: true } })
+    assert !r.take(server_command(0x105, [0, 0, 0, 0])) && !r.warned()
+    assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 5, seconds_left: 0, active: false } })
+    assert r.diagnostics == ServerControlDiagnostics {}
+    assert !r.take(server_command(0x104, [0, 0, 0, 0])) && r.warned()
+}
+
+test "a termination keeps the server's code and ends the session" {
+    let shutdown: Vec<u8> = [0, 1, 0, 2, 0xaa, 0xbb, 0, 0, 1, 4]
+    let failed: Vec<u8> = [0, 0, 0x80, 6]
+    let ignored: Vec<u8> = [0, 0, 1, 4]
+    let nothing: Vec<u8> = []
+    let no_reason: Option<u16> = .None
+    for (wire_code, records, shutdown_reason, reason, session_alive, extended_code) in [
+        (0x8003_0023u32, nothing.clone(), no_reason, 0x35u32, false, 0xc0f5_2003u32), (0x8003_0023, shutdown, .Some(0x104u16), 0x38, false, 0x8003_0007)
+        (0x8003_0023, failed, .Some(0x8006), 0x35, false, 0x8004_0010), (0x8004_0010, ignored, .None, 0x35, true, 0x8004_0010), (0xdead_beef, nothing, .None, 0x35, true, 0xdead_beef)
+    ] {
+        let r = ControlRig.new()
+        defer r.release()
+        r.feedback.with({ mut f => f.idle_warning_active = true })
+        let payload: Vec<u8> = []
+        payload.push_u32_be(wire_code)
+        payload.push_bytes(records)
+        assert r.take(server_command(0x109, payload)) && !r.warned()
+        let expected = NvstServerTermination { wire_code, shutdown_reason, reason, session_alive, extended_code }
+        assert !expected.resumable()
+        assert r.events.try_recv() == .Ok(.ServerTermination { termination: expected })
+    }
+}
+
+test "the feedback mode changes only for the first video stream" {
+    let r = ControlRig.new()
+    defer r.release()
+    for (stream, mode, enabled) in [(0u8, 0u8, false), (0, 1, true), (1, 0, true), (0, 99, false)] {
+        assert !r.take(server_command(0x112, [stream, 0, 0, 0, mode, 0, 0, 0]))
+        assert (r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 1) == enabled
+        assert (r.feedback.presentation.config().feedback_mode == 1) == enabled
+    }
+    assert r.diagnostics.invalid_stream == 1 && r.events.try_recv().is_err()
+}
+
+test "unknown and malformed server commands are counted and end nothing" {
+    let r = ControlRig.new()
+    defer r.release()
+    let bytes = server_command(0x999, [1, 2, 3])
+    bytes.push_bytes(server_command(0x104, [0]))
+    bytes.push_bytes(server_command(0x112, [0u8; 8]))
+    assert !r.take(bytes)
+    assert r.diagnostics.unknown == 1 && r.diagnostics.last_unknown == .Some(0x999) && r.diagnostics.malformed == 1
+    assert r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 0 && r.events.try_recv().is_err()
+    r.diagnostics.unknown = 0xffff_ffff_ffff_ffff
+    assert !r.take(server_command(0x999, []))
+    assert r.diagnostics.unknown == 0xffff_ffff_ffff_ffff
+}
+
+test "the selected ice pair's round trip comes first and is not refreshed by old answers" {
+    let f = NvstFeedbackState {}
+    let now = 10 * webrtc.NS_PER_SEC
+    let responses: u64 = 0
+    let end = webrtc.stats.CandidateStats { addr: local_address() }
+    let pair = webrtc.stats.CandidatePairStats { protocol: .Udp, local: end, remote: end, current_round_trip_time: .None, total_round_trip_time: 0, responses_received: 0 }
+    f.update_ice_ping(.Some(pair), mut responses, now)
+    assert f.ping(now) == .None
+    f.publish_ping(.Video, now, 40 * NS_PER_MS)
+    pair.responses_received = 1
+    pair.current_round_trip_time = .Some(25_500 * webrtc.NS_PER_US)
+    f.update_ice_ping(.Some(pair), mut responses, now)
+    assert f.ping_ms(now) == .Some(25.5)
+    f.publish_ping(.Video, now + webrtc.NS_PER_SEC, 30 * NS_PER_MS)
+    let later = now + STREAM_PING_TIMEOUT_NS
+    f.update_ice_ping(.Some(pair), mut responses, later)
+    assert f.ping_ms(later) == .Some(30.0)
+    pair.responses_received = 2
+    pair.current_round_trip_time = .Some(0)
+    f.update_ice_ping(.Some(pair), mut responses, later)
+    assert f.ping_ms(later) == .Some(0.0)
+    f.update_ice_ping(.None, mut responses, later)
+    assert f.ping_ms(later) == .Some(30.0) && responses == 0
+    f.update_ice_ping(.Some(pair), mut responses, later)
+    assert f.ping_ms(later) == .Some(0.0)
+}
+
+test "repeated ice answers do not count as new round trips" {
+    provide { webrtc.Native } {
+        let rtc = create_nvst_bundle_rtc()?
+        defer rtc.free()
+        let credentials = stun_credentials()
+        let _ = rtc.add_local_candidate(webrtc.Candidate.host(local_address(), .Udp)?)
+        rtc.add_remote_candidate(webrtc.Candidate.host(remote_address(), .Udp)?)
+        rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: credentials.remote_username_fragment, pass: credentials.remote_password.clone() })
+        rtc.set_ice_controlling(true)
+        let f = NvstFeedbackState {}
+        let tracker = IceResponseTracker {}
+        let responses: u64 = 0
+        let last: Vec<u8> = []
+        let samples: Vec<f64> = []
+        let start = std.perf.now_ns()
+        for tick in 0u64..351 {
+            let now = start + tick * 10 * NS_PER_MS
+            rtc.handle_timeout(now)?
+            loop {
+                match move rtc.poll_output()? {
+                    .Timeout(_) => break
+                    .Transmit(packet) => {
+                        if !looks_like_stun(packet.contents) || std.bytes.load_u16_be(packet.contents, 0) != STUN_BINDING_REQUEST { continue }
+                        tracker.sent(packet.contents)
+                        if tick >= 50 { continue }
+                        let transaction = transaction_of(packet.contents)
+                        last = build_authenticated_stun_packet(STUN_BINDING_SUCCESS_RESPONSE, transaction, credentials.remote_password, .Some((STUN_ATTR_XOR_MAPPED_ADDRESS, xor_mapped_address(local_address(), transaction))))
+                        assert tracker.accept(last, credentials.remote_password)
+                        rtc.handle_receive(now + 5 * NS_PER_MS, webrtc.net.Receive { proto: .Udp, source: remote_address(), destination: local_address(), contents: last.clone() })?
+                    }
+                    .Event(event) => {
+                        if event is .PeerStats(stats) {
+                            f.update_ice_ping(stats.selected_candidate_pair, mut responses, now)
+                            if f.ping_ms(now) is .Some(sample) { samples.push(sample) }
+                        }
+                    }
+                }
+            }
+            if (tick == 100 || tick == 200) && tracker.accept(last, credentials.remote_password) {
+                rtc.handle_receive(now, webrtc.net.Receive { proto: .Udp, source: remote_address(), destination: local_address(), contents: last.clone() })?
+            }
+        }
+        assert samples.len() == 3
+        for sample in samples { assert sample <= 5.0 }
+    }
+}
+
+priv fn rtp_packets(move events: Vec<webrtc.Event>, mut out: Vec<webrtc.rtp.RtpPacket>) {
+    for event in move events { if move event is .RtpPacket(packet) { out.push(move packet) } }
+}
+
+/// Sends one packet of silence on source 1, on a stream made for it.
+priv fn write_silence(mut rtc: webrtc.Rtc, mid: str, sequence: u64, timestamp: u32, now: u64) fails { webrtc.RtcError } {
+    let _ = rtc.remove_stream_tx(MICROPHONE_SSRC)
+    rtc.declare_stream_tx(MICROPHONE_SSRC, .None, webrtc.media.Mid.from_str(mid), .None)
+    rtc.write_rtp(MICROPHONE_SSRC, webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(OPUS_PAYLOAD_TYPE), webrtc.rtp.SeqNo.new(sequence), timestamp, now, [0xf8, 0xff, 0xfe]))?
+}
+
+test "the microphone stream survives a sequence rollover beside the audio from the server" {
+    provide { webrtc.Native } {
+        let p = unconnected_pair()?
+        defer p.release()
+        for mid in ["0", "2"] {
+            p.local.declare_media(webrtc.media.Mid.from_str(mid), .Audio)
+            p.remote.declare_media(webrtc.media.Mid.from_str(mid), .Audio)
+        }
+        p.local.expect_stream_rx(MICROPHONE_SSRC, .None, webrtc.media.Mid.from_str("0"), .None)
+        p.remote.expect_stream_rx(MICROPHONE_SSRC, .None, microphone_mid(), .None)
+        let microphone: Vec<webrtc.rtp.RtpPacket> = []
+        let downlink: Vec<webrtc.rtp.RtpPacket> = []
+        for tick in 0u64..2000 {
+            p.now += NS_PER_MS
+            p.local.handle_timeout(p.now)?
+            p.remote.handle_timeout(p.now)?
+            if tick == 1250 {
+                p.local.write_rtp(MICROPHONE_SSRC, webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(OPUS_PAYLOAD_TYPE), webrtc.rtp.SeqNo.new(65_536), 0, p.now, [0]))?
+                assert p.local.remove_stream_tx(MICROPHONE_SSRC)
+            }
+            if tick == 1000 || tick == 1500 {
+                assert p.local.is_connected() && p.remote.is_connected()
+                let (sequence, timestamp): (u64, u32) = if tick == 1000 { (65_535, 0xffff_ffff - 959) } else { (65_537, 0) }
+                write_silence(mut p.local, "2", sequence, timestamp, p.now)?
+                write_silence(mut p.remote, "0", sequence, timestamp, p.now)?
+            }
+            let from_local: Vec<webrtc.Event> = []
+            let from_remote: Vec<webrtc.Event> = []
+            carry(mut p.local, mut p.remote, p.now, mut from_local)?
+            carry(mut p.remote, mut p.local, p.now, mut from_remote)?
+            rtp_packets(move from_local, mut downlink)
+            rtp_packets(move from_remote, mut microphone)
+        }
+        for packets in [microphone, downlink] {
+            assert packets.len() == 2
+            assert packets[0].header.sequence_number == 65_535 && packets[1].header.sequence_number == 1
+            assert packets[0].header.timestamp == 0xffff_ffff - 959 && packets[1].header.timestamp == 0
+            for packet in packets { assert packet.header.ssrc == MICROPHONE_SSRC && packet.header.payload_type.value == OPUS_PAYLOAD_TYPE && packet.payload == [0xf8, 0xff, 0xfe] }
+        }
+    }
+}
+
+test "audio sources are admitted again after forged packets and real changes of source" {
+    provide { webrtc.Native } {
+        let p = unconnected_pair()?
+        defer p.release()
+        let mid = webrtc.media.Mid.from_str("audio")
+        p.local.declare_media(mid, .Audio)
+        p.remote.declare_media(mid, .Audio)
+        let streams = NvstAudioStreams {}
+        let received: Vec<u32> = []
+        let sender: u32 = 0
+        for tick in 0u64..1800 {
+            p.now += NS_PER_MS
+            p.local.handle_timeout(p.now)?
+            p.remote.handle_timeout(p.now)?
+            let forged = tick >= 1250 && tick < 1350
+            let ssrc: u32 = if forged || tick == 1200 || tick == 1400 || tick == 1600 { 1 } else if tick == 1450 { 2 } else if tick == 1500 { 3 } else { 0 }
+            if ssrc != 0 {
+                if sender != 0 && sender != ssrc { assert p.remote.remove_stream_tx(webrtc.rtp.Ssrc.new(sender)) }
+                sender = ssrc
+                p.remote.declare_stream_tx(webrtc.rtp.Ssrc.new(ssrc), .None, mid, .None)
+                p.remote.write_rtp(webrtc.rtp.Ssrc.new(ssrc), webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(OPUS_PAYLOAD_TYPE), webrtc.rtp.SeqNo.new(tick), (tick * 48).to_u32(), p.now, [0xf8, 0xff, 0xfe]))?
+            }
+            let events: Vec<webrtc.Event> = []
+            carry(mut p.local, mut p.remote, p.now, mut events)?
+            for event in move events {
+                if move event is .RtpPacket(packet) {
+                    streams.authenticate(mut p.local, packet.header.ssrc.value)
+                    received.push(packet.header.ssrc.value)
+                }
+            }
+            streams.finish_poll(mut p.local)
+            deliver_audio(mut p, mut streams, if forged { .Some(tick.to_u32()) } else { .None })?
+            if tick > 1250 && tick <= 1350 { assert p.local.has_stream_rx(webrtc.rtp.Ssrc.new(1)) && streams.authenticated.len() == 1 }
+            assert streams.authenticated.len() <= 2
+        }
+        assert received == [1u32, 1, 2, 3, 1] && streams.authenticated == [3u32, 1] && streams.provisional == .None
+        for ssrc in 1250u32..1350 { assert !p.local.has_stream_rx(webrtc.rtp.Ssrc.new(ssrc)) }
+    }
+}
+
+/// Carries the server's packets through admission, under a false source if `forged` names one.
+priv fn deliver_audio(mut p: Pair, mut streams: NvstAudioStreams, forged: Option<u32>) needs { webrtc.Native } fails { webrtc.RtcError } {
+    loop {
+        match move p.remote.poll_output()? {
+            .Timeout(_) => return
+            .Event(_) => {}
+            .Transmit(packet) => {
+                let bytes = packet.contents
+                if looks_like_rtp(bytes) {
+                    if forged is .Some(ssrc) { bytes.put_u32_be(8, ssrc) }
+                    assert streams.admit(mut p.local, track(), bytes)
+                }
+                p.local.handle_receive(p.now, webrtc.net.Receive { proto: packet.proto, source: packet.source, destination: packet.destination, contents: move bytes })?
+            }
+        }
+    }
+}
+
+test "the liveness line gives the idle time of each direction" {
+    let now = std.perf.now_ns() + 30 * webrtc.NS_PER_SEC
+    assert BundleLiveness {}.snapshot(now) == "rx_idle_ms=none peer_rx_idle_ms=none tx_idle_ms=none sctp_rx_idle_ms=none ice_state=none port_unreachable=0 channels_closed=0"
+    let heard: Option<u64> = .Some(now - 2_100 * NS_PER_MS)
+    let liveness = BundleLiveness {
+        last_inbound: heard, last_peer_inbound: heard, last_outbound: .Some(now - 40 * NS_PER_MS), last_channel_data: .Some(now - 9_500 * NS_PER_MS)
+        ice_state: .Some(.Completed), port_unreachable: 3, channels_closed: 2
+    }
+    assert liveness.snapshot(now) == "rx_idle_ms=2100 peer_rx_idle_ms=2100 tx_idle_ms=40 sctp_rx_idle_ms=9500 ice_state=Completed port_unreachable=3 channels_closed=2"
+}

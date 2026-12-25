@@ -53,12 +53,16 @@ priv fn unwrapped<T>(move result: Result<T, std.os.Errno>) -> T fails { UdpError
 }
 
 /// A socket that several threads may send on. Every handle needs a `release`; the last one closes it.
-pub linear struct UdpSocket { fd: Shared<std.os.Fd> }
+pub linear struct UdpSocket {
+    fd: Shared<std.os.Fd>
+    /// Where it is bound, with the port the system chose.
+    address: std.sys.SocketAddr
+}
 
-pub fn UdpSocket.share(s: UdpSocket) -> UdpSocket { UdpSocket { fd: s.fd.share() } }
+pub fn UdpSocket.share(s: UdpSocket) -> UdpSocket { UdpSocket { fd: s.fd.share(), address: s.address } }
 
 pub fn UdpSocket.release(move s: UdpSocket) needs { std.os.Libc } {
-    let UdpSocket { fd } = move s
+    let UdpSocket { fd, .. } = move s
     Shared.release_with(move fd) { move last => std.os.close_quiet(move last) }
 }
 
@@ -105,7 +109,7 @@ pub fn bind_nvst_udp_socket(address: std.sys.SocketAddr) -> UdpSocket needs { st
     } }
     let buffer = std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF) ?? 0
     protocol.log.log_async("INFO", "nvst-udp", "bound local_port=$bound ipv4=${address.is_v4()} exclusive=${std.os.target() is .Windows} receive_buffer_bytes=$buffer reachability=unverified")
-    UdpSocket { fd: Shared.new(move fd) }
+    UdpSocket { fd: Shared.new(move fd), address: std.sys.SocketAddr.from_ip(address.ip(), bound) }
 }
 
 /// The separate video socket, always our own.

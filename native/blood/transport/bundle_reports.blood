@@ -1,0 +1,162 @@
+/// What the bundle thread tells the server about the video: acknowledgements, quality, loss and pacing.
+namespace transport
+
+priv const FRAME_ACK_RECORD_LEN: u64 = 4 + FRAME_ACK_PAYLOAD_LEN
+priv const RTCP_RECOVERY_INTERVAL_NS: u64 = 4 * NS_PER_MS
+priv const MAX_NACK_REPORTS_PER_TICK: u64 = 8
+const DEFAULT_NACK_RTT_NS: u64 = 30 * NS_PER_MS
+priv const STATS_LOG_INTERVAL_NS: u64 = 10 * webrtc.NS_PER_SEC
+
+struct BundleReports {
+    batch: ControlReportBatch
+    /// The channels these go on, while they are open.
+    partial_open: bool = false
+    rtcp_open: bool = false
+    pacing_sent: u64 = 0
+    receiver_reports: u64 = 0
+    last_receiver_report: u64
+    last_recovery: u64
+    last_keyframe_attempt: u64
+    keyframe_attempts: u64 = 0
+    last_keyframe_log: Option<u64> = .None
+    keepalive: ControlKeepaliveHealth = ControlKeepaliveHealth {}
+    server_control: ServerControlDiagnostics = ServerControlDiagnostics {}
+    started: u64
+    last_stats_log: u64
+}
+
+fn BundleReports.new(max_control_report_bytes: u64, now: u64) -> BundleReports {
+    BundleReports {
+        batch: ControlReportBatch.new(max_control_report_bytes)
+        last_receiver_report: now.saturating_sub(SRTCP_RR_INTERVAL_NS)
+        last_recovery: now
+        last_keyframe_attempt: now.saturating_sub(IDR_RETRY_INTERVAL_NS)
+        started: now
+        last_stats_log: now
+    }
+}
+
+priv fn BundleReports.flush(mut r: BundleReports, w: ReceiverWorker, channels: NvstInputChannels, mut rtc: webrtc.Rtc, now: u64) -> bool {
+    r.batch.flush(now, w.feedback, { bytes => channels.send_partial_control(mut rtc, bytes) })
+}
+
+/// Sends acknowledgements, pacing and quality reports until the channel takes no more.
+fn BundleReports.send_control_reports(mut r: BundleReports, w: ReceiverWorker, channels: NvstInputChannels, mut rtc: webrtc.Rtc, now: u64) {
+    if !r.partial_open { return }
+    if r.batch.flush_due(now) && !r.flush(w, channels, mut rtc, now) { return }
+    loop {
+        if !r.batch.fits(FRAME_ACK_RECORD_LEN) && !r.flush(w, channels, mut rtc, now) { return }
+        let .Some(frame) = w.feedback.with({ mut f => f.take_completed_frame() }) else { break }
+        r.batch.append_ack(frame, frame.command(w.origin).encoded, now)
+        if !r.batch.fits(FRAME_ACK_RECORD_LEN) && !r.flush(w, channels, mut rtc, now) { return }
+    }
+    if w.feedback.presentation.send_due(now, { report => channels.send_partial_control(mut rtc, frame_pacing_report(report).encoded) }) { r.pacing_sent = r.pacing_sent.saturating_add(1) }
+    if r.batch.last_qos_send is .Some(last) && webrtc.since(now, last) < QOS_REPORT_INTERVAL_NS { return }
+    let previous = r.batch.last_qos_report
+    let report = w.feedback.with({ mut f => f.qos_report_at(previous, webrtc.since(now, w.origin), now) })
+    let record = report.command()
+    if !r.batch.fits(record.encoded.len()) && !r.flush(w, channels, mut rtc, now) { return }
+    r.batch.append_qos(report, record.encoded, now)
+    let _ = r.flush(w, channels, mut rtc, now)
+}
+
+/// Whether video feedback goes as RTCP over the data channel instead of as the server's own messages.
+priv fn BundleReports.uses_rtcp(r: BundleReports, w: ReceiverWorker) -> bool { !w.config.carries_mjolnir_video() && r.rtcp_open }
+
+fn BundleReports.send_receiver_report(mut r: BundleReports, w: ReceiverWorker, channels: NvstInputChannels, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
+    if !r.uses_rtcp(w) || webrtc.since(now, r.last_receiver_report) < SRTCP_RR_INTERVAL_NS { return }
+    let .Some(block) = w.feedback.with({ mut f => f.report_snapshot(true) }) else { return }
+    r.last_receiver_report = now
+    if !channels.send_rtcp(mut rtc, build_rtcp_receiver_report(RTCP_SENDER_SSRC, block)) { return }
+    r.receiver_reports += 1
+    if r.receiver_reports == 1 || r.receiver_reports % 10 == 0 {
+        protocol.log.LogSink.stderr("NVST rtcp1 RR sent=${r.receiver_reports} mediaSsrc=${block.media_ssrc} highestSeq=${block.highest_sequence}")
+    }
+}
+
+/// Asks for missing packets while the reorder buffer still holds the ones after them.
+fn BundleReports.send_nacks(mut r: BundleReports, w: ReceiverWorker, channels: NvstInputChannels, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
+    if webrtc.since(now, r.last_recovery) < RTCP_RECOVERY_INTERVAL_NS { return }
+    let .Some(media_ssrc) = w.feedback.with({ mut f => f.stream_ssrc() }) else { return }
+    r.last_recovery = now
+    for _ in 0..MAX_NACK_REPORTS_PER_TICK {
+        if !send_pending_nack(w.feedback, now, mut rtc, channels, w.config.carries_mjolnir_video(), media_ssrc) { return }
+    }
+}
+
+/// Sends the next range of missing packets. False when there is none, or it could not go.
+fn send_pending_nack(feedback: SharedNvstFeedback, now: u64, mut rtc: webrtc.Rtc, channels: NvstInputChannels, mjolnir: bool, media_ssrc: u32) -> bool needs { protocol.log.LogSink } {
+    let carrier: Option<webrtc.channel.ChannelId> = if mjolnir { .Some(channels.control_partial) } else { channels.rtcp }
+    let .Some(channel) = carrier else { return false }
+    if !rtc.has_channel(channel) { return false }
+    let next = feedback.with({ mut f =>
+        let retry_rtt: Option<u64> = if mjolnir { .Some(f.ping(now) ?? DEFAULT_NACK_RTT_NS) } else { .None }
+        f.take_nack(now, retry_rtt)
+    })
+    let .Some(range) = next else { return false }
+    let admitted = if mjolnir {
+        let missing: Vec<u16> = []
+        for n in 0..range.last - range.first + 1 { missing.push(((range.first + n) & 0xffff).to_u16()) }
+        if nack_v2(0, missing) is .Some(command) { channels.send_partial_control(mut rtc, command.encoded) } else { false }
+    } else {
+        channels.send_rtcp(mut rtc, build_rtcp_nack(RTCP_SENDER_SSRC, media_ssrc, range.first, range.last))
+    }
+    if !admitted {
+        feedback.with({ mut f => f.mark_nack_send_failed(range) })
+        return false
+    }
+    protocol.log.LogSink.stderr("NVST NACK sent format=${if mjolnir { "private-v2" } else { "rtcp-generic" }} channel=${channels.label(channel)} mediaSsrc=$media_ssrc missing=${range.first}..=${range.last}")
+    true
+}
+
+fn send_pending_frame_invalidation(feedback: SharedNvstFeedback, now: u64, mut rtc: webrtc.Rtc, channels: NvstInputChannels) needs { protocol.log.LogSink } {
+    let .Some(range) = feedback.with({ mut f => f.frame_invalidation.take() }) else { return }
+    let sent = channels.send_control(mut rtc, frame_invalidation_range(range.first, range.last, 0).encoded)
+    feedback.with({ mut f => if sent { f.frame_invalidation.record_sent(now) } else { f.frame_invalidation.restore(range) } })
+    if sent { protocol.log.log_async("INFO", "nvst-rfi", "invalidation sent frames=${range.first}..=${range.last}") }
+}
+
+/// Asks for a keyframe until one arrives. It does not wait for video to be seen first, because a
+/// server that has sent none is when it matters most.
+fn BundleReports.request_keyframe(mut r: BundleReports, w: ReceiverWorker, gate: InputGate, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
+    let last_attempt = r.last_keyframe_attempt
+    let rtcp = r.uses_rtcp(w)
+    let (routes, ssrc, needed) = w.feedback.with({ mut f => (f.keyframe_request_routes(now, last_attempt, rtcp, gate.state.control_is_open()), f.stream_ssrc(), f.keyframe_request_pending()) })
+    if !gate.allowed || (!routes.rtcp && !routes.control) {
+        if !needed { r.last_keyframe_log = .None }
+        return
+    }
+    let pli_queued = false
+    let idr_queued = false
+    if gate.channels is .Some(channels) {
+        if routes.rtcp && ssrc is .Some(media_ssrc) { pli_queued = channels.send_rtcp(mut rtc, build_rtcp_pli(RTCP_SENDER_SSRC, media_ssrc)) }
+        if routes.control { idr_queued = channels.send_control(mut rtc, idr_request().encoded) }
+    }
+    r.last_keyframe_attempt = now
+    r.keyframe_attempts = r.keyframe_attempts.saturating_add(1)
+    if r.last_keyframe_log is .Some(last) && webrtc.since(now, last) < STATS_LOG_INTERVAL_NS { return }
+    protocol.log.log_async("INFO", "nvst-keyframe", "attempt=${r.keyframe_attempts} pli_queued=$pli_queued idr_queued=$idr_queued stream_known=${ssrc.is_some()} awaiting_assembled_keyframe=true")
+    r.last_keyframe_log = .Some(now)
+}
+
+/// Whether the ten-second statistics are due.
+fn BundleReports.stats_due(mut r: BundleReports, now: u64) -> bool {
+    if webrtc.since(now, r.last_stats_log) < STATS_LOG_INTERVAL_NS { return false }
+    r.last_stats_log = now
+    true
+}
+
+/// `transport` is what the loop itself counted.
+fn BundleReports.log_stats(r: BundleReports, w: ReceiverWorker, receiver: NvstVideoReceiver, input: NvstInputDeliverySnapshot, transport: str, now: u64) needs { protocol.log.LogSink } {
+    let elapsed = webrtc.since(now, r.started)
+    let last_unknown = if r.server_control.last_unknown is .Some(code) { "Some($code)" } else { "None" }
+    let last_ack = if r.batch.last_ack_frame is .Some(frame) { "Some($frame)" } else { "None" }
+    let bandwidth = r.batch.last_qos_report.bandwidth
+    let quality = "qosBweKbps=${bandwidth.estimate_kbps} qosUtilPercent=${bandwidth.utilization_percent} qosOwdUs=${bandwidth.queue_delay_us} qosJitterUs=${bandwidth.jitter_us}"
+    let (assembled, stages) = w.feedback.with({ mut f => (f.completed_frame_bytes, f.frame_stage_timings()) })
+    protocol.log.log_async("INFO", "nvst-input", "pendingMessages=${input.pending_messages} pendingBytes=${input.pending_bytes} pendingTextMessages=${input.pending_text_messages} pendingTextBytes=${input.pending_text_bytes} deferredWrites=${input.deferred_writes} droppedMotion=${input.dropped_motion}")
+    protocol.log.log_async("INFO", "nvst-control", "keepaliveFailures=${r.keepalive.failures} keepaliveConsecutiveFailures=${r.keepalive.consecutive_failures} keepaliveRecoveries=${r.keepalive.recoveries} unknownCommands=${r.server_control.unknown} lastUnknownCommand=$last_unknown malformedCommands=${r.server_control.malformed} invalidStreamCommands=${r.server_control.invalid_stream}")
+    protocol.log.log_async("INFO", "nvst-bundle", "${receiver.stats_line(elapsed)} $transport frame_ack=${r.batch.frame_acks_sent} pacing=${r.pacing_sent} qos=${r.batch.qos_reports_sent} videoBytesAssembled=$assembled $quality")
+    protocol.log.LogSink.stderr("NVST control-stats elapsed=${std.text.fmt_f64_fixed_ties_even(secs_f64(elapsed), 1)}s frameAck=${r.batch.frame_acks_sent} lastAck=$last_ack pacing=${r.pacing_sent} qos=${r.batch.qos_reports_sent} assembledBytesAtLastQos=${r.batch.last_qos_report.bytes_received} $quality")
+    protocol.log.LogSink.stderr("NVST frame-stage-timings ${stages.log_line()}")
+}

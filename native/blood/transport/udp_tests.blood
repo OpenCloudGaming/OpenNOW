@@ -111,8 +111,11 @@ test "the route to loopback is known without sending anything" {
         let route = interface_and_mtu(loopback(0).ip())?
         assert route.name.len() > 0 && route.mtu >= 1_280 && !is_vpn_interface(route.name)
         assert nvst_video_packet_size(loopback(0).ip())? == 1_280
-        let local = routed_host_addr(loopback(5004), 49_006)
-        assert local == std.sys.SocketAddr.unspecified(49_006)
+        let anywhere = std.sys.SocketAddr.unspecified(49_006)
+        assert routed_host_addr(loopback(5004), anywhere) == anywhere
+        assert routed_host_addr(loopback(5004), loopback(49_006)) == loopback(49_006)
+        let chosen = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]), 49_006)
+        assert routed_host_addr(loopback(5004), chosen) == chosen
     }
 }
 

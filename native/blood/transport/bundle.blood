@@ -101,12 +101,12 @@ fn parse_nvst_fingerprint(value: str) -> webrtc.crypto.Fingerprint fails { NvstU
 }
 
 /// Points `rtc` at the server and starts its handshake.
-fn prepare_nvst_webrtc_bundle(mut rtc: webrtc.Rtc, local_port: u16, config: NvstVideoConfig) needs { webrtc.Native, Native, std.os.Libc, protocol.log.LogSink } fails { NvstUdpReceiverError } {
+fn prepare_nvst_webrtc_bundle(mut rtc: webrtc.Rtc, bound: std.sys.SocketAddr, config: NvstVideoConfig) needs { webrtc.Native, Native, std.os.Libc, protocol.log.LogSink } fails { NvstUdpReceiverError } {
     let .Some(fingerprint) = config.remote_dtls_fingerprint else { fail .WebrtcBundle("missing remote DTLS fingerprint") }
     let remote_fingerprint = parse_nvst_fingerprint(fingerprint)?
     let .Some(credentials) = config.stun_credentials else { fail .WebrtcBundle("DTLS bundle requires local and remote ICE credentials") }
     let peer = config.bundle_peer()
-    let physical_local = routed_host_addr(peer, local_port)
+    let physical_local = routed_host_addr(peer, bound)
     let local = webrtc.Candidate.host(logical_ice_addr(physical_local, 1), .Udp) catch { e => fail .WebrtcBundle("$e") }
     let remote = webrtc.Candidate.host(logical_ice_addr(peer, 2), .Udp) catch { e => fail .WebrtcBundle("$e") }
     let _ = rtc.add_local_candidate(move local)

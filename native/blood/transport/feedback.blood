@@ -203,6 +203,18 @@ pub fn NvstFeedbackState.set_ice_ping(mut f: NvstFeedbackState, now: u64, elapse
     f.ice_ping = if elapsed is .Some(e) { .Some(PingSample { at: now, elapsed: e }) } else { .None }
 }
 
+/// Takes the round trip of the selected pair when `pair` has had an answer since `previous_responses`.
+fn NvstFeedbackState.update_ice_ping(mut f: NvstFeedbackState, pair: Option<webrtc.stats.CandidatePairStats>, mut previous_responses: u64, now: u64) {
+    let .Some(p) = pair else {
+        previous_responses = 0
+        f.set_ice_ping(now, .None)
+        return
+    }
+    if p.responses_received == previous_responses { return }
+    previous_responses = p.responses_received
+    f.set_ice_ping(now, p.current_round_trip_time)
+}
+
 pub fn NvstFeedbackState.publish_ping(mut f: NvstFeedbackState, socket: StreamSocket, now: u64, elapsed: u64) {
     let sample: Option<PingSample> = .Some(PingSample { at: now, elapsed })
     match socket {
@@ -588,4 +600,40 @@ pub fn SharedNvstFeedback.with<R>(s: SharedNvstFeedback, body: |mut NvstFeedback
 pub fn SharedNvstFeedback.activate_presentation(s: SharedNvstFeedback, generation: u64, fps: u32, cloud_gsync: bool, windows_pts: bool) {
     let mode = s.with({ mut f => f.pacing_feedback_mode() })
     s.presentation.activate(generation, fps, cloud_gsync, mode, windows_pts)
+}
+
+/// Takes in a message from the server's control channel. True when it ends the session.
+fn SharedNvstFeedback.receive_server_control(s: SharedNvstFeedback, bytes: [u8], mut diagnostics: ServerControlDiagnostics, events: std.sync.Sink<NvstReceiveEvent>) -> bool {
+    let messages = ServerControlMessages {}
+    loop {
+        let .Some(message) = messages.next(bytes) else { return false }
+        match message {
+            .Timer { timer } => {
+                s.with({ mut f => f.idle_warning_active = timer.active })
+                let _ = events.try_send(.SessionTimer { timer })
+            }
+            .Termination { termination } => {
+                s.with({ mut f => f.idle_warning_active = false })
+                let _ = events.try_send(.ServerTermination { termination })
+                return true
+            }
+            .FramePacingMode { stream_index, mode } => {
+                if stream_index == 0 {
+                    let mode_number = s.with({ mut f =>
+                        f.frame_pacing_enabled = mode == .Interval
+                        f.pacing_feedback_mode()
+                    })
+                    s.presentation.set_feedback_mode(mode_number)
+                } else {
+                    diagnostics.invalid_stream = diagnostics.invalid_stream.saturating_add(1)
+                }
+            }
+            .Unhandled => {}
+            .Unknown { code } => {
+                diagnostics.unknown = diagnostics.unknown.saturating_add(1)
+                diagnostics.last_unknown = .Some(code)
+            }
+            .Malformed { .. } => { diagnostics.malformed = diagnostics.malformed.saturating_add(1) }
+        }
+    }
 }

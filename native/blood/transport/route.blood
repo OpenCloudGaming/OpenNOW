@@ -260,11 +260,12 @@ pub fn advertised_nvst_ipv4() -> Option<std.sys.IpAddr> needs { Native, std.os.L
     if is_unspecified_or_loopback(ip) { .None } else { .Some(ip) }
 }
 
-/// `local` with a real address in place of "any": ICE candidates need one.
-fn routed_host_addr(peer: std.sys.SocketAddr, local_port: u16) -> std.sys.SocketAddr needs { Native, std.os.Libc } {
+/// `local` with the address that reaches `peer` in place of "any" or loopback: ICE candidates need a real one.
+fn routed_host_addr(peer: std.sys.SocketAddr, local: std.sys.SocketAddr) -> std.sys.SocketAddr needs { Native, std.os.Libc } {
+    if !is_unspecified_or_loopback(local.ip()) { return local }
     let routed = try routed_address(peer)
-    if routed is .Ok(ip) && !is_unspecified_or_loopback(ip) { return std.sys.SocketAddr.from_ip(ip, local_port) }
-    if peer.is_v4() { std.sys.SocketAddr.unspecified(local_port) } else { std.sys.SocketAddr.unspecified_v6(local_port) }
+    if routed is .Ok(ip) && !is_unspecified_or_loopback(ip) { return std.sys.SocketAddr.from_ip(ip, local.port()) }
+    local
 }
 
 /// ICE refuses link-local addresses, so both ends of such a path stand in as loopback ones.

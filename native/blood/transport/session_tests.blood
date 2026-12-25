@@ -80,6 +80,8 @@ linear struct Fault {
     client: std.sys.SocketAddr
     key: NvstSrtpMaterial
     sequence: u16 = 0
+    /// Send the server's plain ping instead of a frame.
+    sends_ping: bool = false
 }
 
 fn Fault.release(move f: Fault) needs { std.os.Libc } {
@@ -94,7 +96,8 @@ fn Fault.send(mut f: Fault, socket: UdpSocket, packet: [u8], peer: std.sys.Socke
     f.failed = true
     if f.always {
         f.sequence += 1
-        let _ = try f.server.send_to(sealed_frame(f.key, f.sequence, f.sequence.to_u32()), f.client)
+        let packet = if f.sends_ping { b"PING".to_vec() } else { sealed_frame(f.key, f.sequence, f.sequence.to_u32()) }
+        let _ = try f.server.send_to(packet, f.client)
     }
     .Err(f.error.clone())
 }
@@ -103,7 +106,11 @@ priv linear struct FaultyWorker { worker: ReceiverWorker, fault: Fault }
 
 priv fn FaultyWorker.run(move j: FaultyWorker) needs { Receiving } {
     let FaultyWorker { worker, fault } = move j
-    run_nvst_video_receiver(mut worker, { socket, packet, peer => fault.send(socket, packet, peer) })
+    if worker.rtc.is_some() {
+        run_nvst_webrtc_bundle(mut worker, { socket, packet, peer => fault.send(socket, packet, peer) })
+    } else {
+        run_nvst_video_receiver(mut worker, { socket, packet, peer => fault.send(socket, packet, peer) })
+    }
     worker.finish()
     fault.release()
 }
@@ -119,7 +126,7 @@ fn start_live(move server: UdpReader, move socket: UdpSocket, settings: NvstVide
     let key = settings.srtp.clone()
     let started: Result<NvstUdpReceiverSession, NvstUdpReceiverError> = if error is .Some(failure) {
         let fault = Fault { error: failure.clone(), always, attempts: attempts.sink(), server: server.socket.share(), client, key: key.clone() }
-        try start_faulty(move setup, move socket, move fault)
+        try start_faulty(move setup, move socket, move fault, Connection { rtc: .None, hid: .None, upstream_ready: .None })
     } else {
         try spawn_nvst_mjolnir_receiver(move setup, move socket)
     }
@@ -133,13 +140,13 @@ fn start_live(move server: UdpReader, move socket: UdpSocket, settings: NvstVide
     }
 }
 
-priv fn start_faulty(move setup: NvstReceiverSetup, move socket: UdpSocket, move fault: Fault) -> NvstUdpReceiverSession needs { Live } fails { NvstUdpReceiverError } {
+priv fn start_faulty(move setup: NvstReceiverSetup, move socket: UdpSocket, move fault: Fault, move connection: Connection) -> NvstUdpReceiverSession needs { Live } fails { NvstUdpReceiverError } {
     let opened = try UdpReader.new(move socket)
     let reader = match move opened {
         .Ok(reader) => move reader
-        .Err(e) => { setup.release(); fault.release(); fail .Configure("$e") }
+        .Err(e) => { setup.release(); fault.release(); connection.release(); fail .Configure("$e") }
     }
-    let (control, worker) = receiver_worker(move reader, move setup, Connection { rtc: .None, hid: .None, upstream_ready: .None })
+    let (control, worker) = receiver_worker(move reader, move setup, move connection)
     match move std.sys.Thread.spawn(FaultyWorker { worker: move worker, fault: move fault }, std.sys.Thread.Options {}, { move j => j.run() }) {
         .Ok(thread) => NvstUdpReceiverSession { control: move control, worker: move thread }
         .Err(refused) => {

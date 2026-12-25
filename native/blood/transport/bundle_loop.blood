@@ -1,0 +1,525 @@
+/// The control and audio thread: runs the WebRTC connection and everything that travels on it.
+namespace transport
+
+const CONTROL_RECEIVE_POLL_INTERVAL_NS: u64 = NS_PER_MS
+priv const SHUTDOWN_FLUSH_BUDGET_NS: u64 = 50 * NS_PER_MS
+
+/// When each direction was last heard from, for the lines that explain a stop.
+struct BundleLiveness {
+    last_inbound: Option<u64> = .None
+    last_peer_inbound: Option<u64> = .None
+    last_outbound: Option<u64> = .None
+    last_channel_data: Option<u64> = .None
+    ice_state: Option<webrtc.IceConnectionState> = .None
+    port_unreachable: u64 = 0
+    channels_closed: u64 = 0
+}
+
+priv fn ice_state_name(state: webrtc.IceConnectionState) -> str {
+    match state { .New => "New", .Checking => "Checking", .Connected => "Connected", .Completed => "Completed", .Disconnected => "Disconnected" }
+}
+
+fn BundleLiveness.snapshot(l: BundleLiveness, now: u64) -> str {
+    let ice = if l.ice_state is .Some(state) { ice_state_name(state) } else { "none" }
+    "rx_idle_ms=${idle_ms(l.last_inbound, now)} peer_rx_idle_ms=${idle_ms(l.last_peer_inbound, now)} tx_idle_ms=${idle_ms(l.last_outbound, now)} sctp_rx_idle_ms=${idle_ms(l.last_channel_data, now)} ice_state=$ice port_unreachable=${l.port_unreachable} channels_closed=${l.channels_closed}"
+}
+
+priv struct BundleAudio {
+    streams: NvstAudioStreams = NvstAudioStreams {}
+    receiver: NvstAudioReceiver = NvstAudioReceiver {}
+    jitter: AudioJitterBuffer
+    frames: Vec<EncodedMediaFrame> = []
+    last_log: u64
+}
+
+priv linear struct BundleLoop {
+    rtc: webrtc.Rtc
+    receiver: NvstVideoReceiver
+    input: BundleInput
+    reports: BundleReports
+    /// Idle when the server offered no audio.
+    audio: BundleAudio
+    keepalive: UdpKeepaliveState = UdpKeepaliveState {}
+    last_ping: u64
+    keepalive_at: u64
+    ice_responses: IceResponseTracker = IceResponseTracker {}
+    ice_ping_responses: u64 = 0
+    liveness: BundleLiveness = BundleLiveness {}
+    delivery: MediaDelivery = MediaDelivery {}
+    events: Vec<NvstReceiveEvent> = []
+    dtls_ready: bool = false
+    inbound: u64 = 0
+    outbound: u64 = 0
+    microphone_generation: u64 = 0
+    microphone_sequence: u64 = 0
+    local_port: u16
+    peer: std.sys.SocketAddr
+    /// The datagram being given to `rtc`, whose buffer is used again for the next one.
+    packet: webrtc.net.Receive
+}
+
+/// Runs until it is told to stop or cannot go on. `send_keepalive` sends the pings.
+fn run_nvst_webrtc_bundle(mut w: ReceiverWorker, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } {
+    let .Some(rtc) = move w.rtc.take() else { return }
+    let b = BundleLoop.new(w, move rtc)
+    let reason = loop { if move (try b.step(mut w, send_keepalive)) is .Err(end) { break end } }
+    if reason.cause is .Some(cause) { w.emit_optional(b.receiver.stop(cause, std.perf.now_ns())) }
+    b.shut_down(w)
+}
+
+priv fn BundleLoop.new(w: ReceiverWorker, move rtc: webrtc.Rtc) -> BundleLoop needs { Receiving } {
+    let now = std.perf.now_ns()
+    let peer = w.config.bundle_peer()
+    let local_port = w.reader.socket.port_or_zero()
+    log_udp_receiver_start("bundle", local_port, peer, w.config, bundle_ping_name(w.config).len())
+    BundleLoop {
+        rtc: move rtc
+        receiver: NvstVideoReceiver.new(w.config.clone(), w.feedback.share(), now)
+        input: BundleInput.new(w)
+        reports: BundleReports.new(w.config.max_control_report_bytes, now)
+        audio: BundleAudio { jitter: AudioJitterBuffer.new(if w.config.audio_track is .Some(track) && track.clock_rate_hz > 0 { track.clock_rate_hz } else { 48_000 }), last_log: now }
+        last_ping: now.saturating_sub(PING_INTERVAL_BEFORE_CONNECTION_NS)
+        keepalive_at: now + CONTROL_KEEPALIVE_INTERVAL_NS
+        local_port
+        peer
+        packet: webrtc.net.Receive { proto: .Udp, source: logical_ice_addr(peer, 2), destination: logical_ice_addr(routed_host_addr(peer, w.reader.socket.address), 1), contents: [] }
+    }
+}
+
+/// The name the bundle's pings carry. It must not be the video's, or the server would send video here.
+priv fn bundle_ping_name(config: NvstVideoConfig) -> str { (config.bundle_natt_remote_username ?? "PING").clone() }
+
+priv fn webrtc_cause(operation: str, error: webrtc.RtcError) -> NvstStopCause {
+    let kind = match error {
+        .RemoteSdp(_) | .Sdp(_) => "sdp"
+        .Packet { .. } => "rtp"
+        .Dtls(_) => "dtls"
+        .Ice(_) => "ice"
+        .Sctp(_) => "sctp"
+        _ => "other"
+    }
+    .WebRtc { operation: operation.clone(), error: kind }
+}
+
+priv fn BundleLoop.counters(b: BundleLoop) -> str {
+    "inbound=${b.inbound} outbound=${b.outbound} dtls_ready=${b.dtls_ready} sctp_started=${b.input.gate.channels.is_some()}"
+}
+
+priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { BundleEnd } {
+    let now = std.perf.now_ns()
+    b.check_upstream(mut w, now)?
+    b.input.finish_handshake(w, mut b.rtc, now)
+    b.take_commands(w)?
+    b.input.flush(w, mut b.rtc)?
+    let gate = b.input.gate
+    if gate.allowed && gate.state.control_is_open() && now >= b.keepalive_at {
+        if gate.channels is .Some(channels) { b.reports.keepalive.record(channels.send_control(mut b.rtc, control_keepalive(0))) }
+        b.keepalive_at = now + CONTROL_KEEPALIVE_INTERVAL_NS
+    }
+    b.input.update_cursor(w, mut b.rtc, now)
+    b.input.pump_controllers(w, mut b.rtc, now)?
+    if gate.allowed && gate.state.handshake_timed_out(b.input.started_at, now) { fail w.input_lost("input handshake timed out", .InputDeliveryFailed) }
+    b.send_pings(w, now, send_keepalive)?
+    if gate.allowed && gate.channels is .Some(channels) { b.reports.send_control_reports(w, channels, mut b.rtc, now) }
+    if b.reports.stats_due(now) {
+        b.reports.log_stats(w, b.receiver, b.input.delivery.snapshot(), "local_port=${b.local_port} peer_port=${b.peer.port()} ${b.counters()} pings=${b.keepalive.pings_sent} keepalive_deferred=${b.keepalive.deferred_total}", now)
+    }
+    if gate.allowed && gate.channels is .Some(channels) {
+        b.reports.send_receiver_report(w, channels, mut b.rtc, now)
+        b.reports.send_nacks(w, channels, mut b.rtc, now)
+        if gate.state.control_is_open() { send_pending_frame_invalidation(w.feedback, now, mut b.rtc, channels) }
+    }
+    b.reports.request_keyframe(w, gate, mut b.rtc, now)
+    b.send_microphone(w)
+    let next = b.poll_rtc(w)?
+    b.play_audio(w)?
+    if b.wait_for_datagram(mut w, next)? { b.check_video(w)? }
+}
+
+/// Lets messages go out once the server has been told to play.
+priv fn BundleLoop.check_upstream(mut b: BundleLoop, mut w: ReceiverWorker, now: u64) fails { BundleEnd } {
+    let answer: std.Result<(), std.sync.TryRecvError> = if w.upstream_ready is .Some(gate) { gate.try_recv() } else { return }
+    match answer {
+        .Ok(_) => {
+            w.feedback.with({ mut f => f.complete_play(now) })
+            b.input.gate.allowed = true
+            if move w.upstream_ready.take() is .Some(gate) { std.sync.Channel.release(move gate) }
+            b.keepalive_at = now
+            if b.input.started_at is .Some(_) { b.input.started_at = .Some(now) }
+        }
+        .Err(.Closed) => { fail ended_by(.UpstreamGateClosed) }
+        .Err(.Empty) => {}
+    }
+}
+
+priv fn BundleLoop.take_commands(mut b: BundleLoop, w: ReceiverWorker) needs { Receiving } fails { BundleEnd } {
+    for _ in 0..COMMANDS_PER_ITERATION {
+        let now = std.perf.now_ns()
+        match move w.commands.try_recv() {
+            .Command { command } => match move command {
+                .Pause => w.emit_optional(b.receiver.pause(now))
+                .Resume => w.emit_optional(b.receiver.resume(now))
+                .Recover => {
+                    protocol.log.log_async("WARN", "nvst-bundle", "recovery-snapshot ${b.liveness.snapshot(std.perf.now_ns())} ${b.counters()} input_ready=${w.input_ready.with({ ready => ready.load(.Acquire) })}")
+                    w.emit_optional(b.receiver.recover(now))
+                }
+                .SendText { text, timestamp_us } => b.input.submit_text(w, mut b.rtc, move text, timestamp_us)?
+                .SendInput { bytes, reply } => b.input.submit(w, mut b.rtc, bytes, move reply)?
+                .Stop { cause } => { fail b.stopped(w, cause) }
+            }
+            .Disconnected => { fail b.stopped(w, .ControllerClosed) }
+            .Empty => return
+        }
+    }
+}
+
+priv fn BundleLoop.stopped(b: BundleLoop, w: ReceiverWorker, move cause: NvstStopCause) -> BundleEnd needs { protocol.log.LogSink } {
+    protocol.log.log_async("INFO", "nvst-bundle", "stop-snapshot $cause ${b.liveness.snapshot(std.perf.now_ns())} ${b.counters()}")
+    if cause is .InputDeliveryFailed { return w.input_lost("discrete input admission exhausted; stopping to prevent stuck input", move cause) }
+    ended_by(move cause)
+}
+
+/// Keeps the server's route to this socket open. Until DTLS is up, three ICE checks go first, as the
+/// official client sends them.
+priv fn BundleLoop.send_pings(mut b: BundleLoop, w: ReceiverWorker, now: u64, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { BundleEnd } {
+    let interval = if b.dtls_ready { PING_INTERVAL_AFTER_CONNECTION_NS } else { PING_INTERVAL_BEFORE_CONNECTION_NS }
+    if webrtc.since(now, b.last_ping) < interval { return }
+    let .Some(credentials) = w.config.stun_credentials else { return }
+    b.last_ping = now
+    let ice_bytes: u64 = 0
+    if !b.dtls_ready {
+        for _ in 0..3 {
+            let .Some(transaction) = random_transaction() else { continue }
+            let request = build_stun_binding_request(credentials, transaction)
+            ice_bytes = request.len()
+            w.reader.socket.send_to(request, b.peer) catch { error => {
+                if error.is_port_unreachable() { continue }
+                protocol.log.LogSink.stderr("NVST ICE send failed: $error")
+                fail ended_by(socket_cause("bundle-ice-send", error))
+            } }
+        }
+    }
+    let .Some(transaction) = random_transaction() else { return }
+    let ping = build_natt_hole_punch_request(credentials, bundle_ping_name(w.config), transaction)
+    let sent_at = std.perf.now_ns()
+    let result = send_keepalive(w.reader.socket, ping, b.peer)
+    let sent = result.is_ok()
+    b.keepalive.record_send(move result, .Some(transaction), sent_at, w.config.timeout_ns, "bundle-natt-send", b.local_port) catch { error => {
+        log_udp_error("bundle-natt-send", b.local_port, error)
+        protocol.log.LogSink.stderr("NVST NATT send failed: $error")
+        fail ended_by(socket_cause("bundle-natt-send", error))
+    } }
+    if sent && (b.keepalive.pings_sent == 1 || b.keepalive.pings_sent % 50 == 0) {
+        protocol.log.LogSink.stderr("NVST hole-punch ping=${b.keepalive.pings_sent} dest=${b.peer} iceBurst=${if b.dtls_ready { "0" } else { "3" }} iceBytes=$ice_bytes nattBytes=${ping.len()} credentials=redacted")
+    }
+}
+
+/// Gives waiting microphone frames to the connection. A new stream starts whenever the queue was
+/// emptied on purpose, so nothing old is sent again.
+priv fn BundleLoop.send_microphone(mut b: BundleLoop, w: ReceiverWorker) {
+    if !b.input.gate.allowed { return }
+    let now = std.perf.now_ns()
+    let ready = b.dtls_ready
+    let frames: Vec<MicrophoneFrame> = []
+    let generation = Shared.with_mutex(w.microphone, { mut q =>
+        while ready {
+            let .Some(frame) = q.pop(now) else { break }
+            frames.push(move frame)
+        }
+        q.generation
+    })
+    if generation != b.microphone_generation {
+        b.microphone_generation = generation
+        let _ = b.rtc.remove_stream_tx(MICROPHONE_SSRC)
+    }
+    for frame in move frames {
+        b.rtc.declare_stream_tx(MICROPHONE_SSRC, .None, microphone_mid(), .None)
+        let packet = webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(OPUS_PAYLOAD_TYPE), webrtc.rtp.SeqNo.new(b.microphone_sequence), frame.timestamp, frame.queued_at, std.mem.replace(mut frame.payload, []))
+        // The line above made the stream this can fail for.
+        let _ = try b.rtc.write_rtp(MICROPHONE_SSRC, move packet)
+        b.microphone_sequence += 1
+    }
+}
+
+/// Sends and handles everything the connection has ready, and answers when it next needs a call.
+priv fn BundleLoop.poll_rtc(mut b: BundleLoop, w: ReceiverWorker) -> u64 needs { Receiving } fails { BundleEnd } {
+    loop {
+        let output = b.rtc.poll_output() catch { error => {
+            protocol.log.LogSink.stderr("NVST WebRTC bundle failed: $error")
+            fail ended_by(webrtc_cause("poll-output", error))
+        } }
+        match move output {
+            .Timeout(at) => {
+                b.audio.streams.finish_poll(mut b.rtc)
+                return at
+            }
+            .Transmit(packet) => b.transmit(w, packet.contents)?
+            .Event(event) => b.handle_event(w, move event)?
+        }
+    }
+}
+
+priv fn BundleLoop.transmit(mut b: BundleLoop, w: ReceiverWorker, packet: [u8]) needs { Receiving } fails { BundleEnd } {
+    b.outbound += 1
+    b.liveness.last_outbound = .Some(std.perf.now_ns())
+    if b.outbound <= 8 || (w.trace && b.outbound % 50 == 0) {
+        let kind = if looks_like_stun(packet) { "stun" } else if looks_like_dtls(packet) { "dtls" } else { "other" }
+        protocol.log.LogSink.stderr("NVST WebRTC outbound=${b.outbound} kind=$kind dest=${b.peer} bytes=${packet.len()}")
+    }
+    w.reader.socket.send_to(packet, b.peer) catch { error => {
+        if error.is_port_unreachable() { return }
+        if peek_rtp_ssrc(packet) == .Some(MICROPHONE_SSRC.value) {
+            b.microphone_generation = Shared.with_mutex(w.microphone, { mut q =>
+                q.close()
+                q.generation
+            })
+            let _ = b.rtc.remove_stream_tx(MICROPHONE_SSRC)
+            w.emit(.MicrophoneError { message: "$error" })
+            return
+        }
+        protocol.log.LogSink.stderr("NVST WebRTC send failed: $error")
+        fail ended_by(socket_cause("bundle-webrtc-send", error))
+    } }
+    b.ice_responses.sent(packet)
+}
+
+priv fn BundleLoop.handle_event(mut b: BundleLoop, w: ReceiverWorker, move event: webrtc.Event) needs { Receiving } fails { BundleEnd } {
+    match move event {
+        .PeerStats(stats) => w.feedback.with({ mut f => f.update_ice_ping(stats.selected_candidate_pair, mut b.ice_ping_responses, std.perf.now_ns()) })
+        .IceConnectionStateChange(state) => {
+            // A failed hole punch or ICE check ends nothing: only DTLS decides whether media can flow.
+            b.liveness.ice_state = .Some(state)
+            protocol.log.log_async("INFO", "nvst-ice", "state=${ice_state_name(state)}")
+            protocol.log.LogSink.stderr("NVST ICE state: ${ice_state_name(state)}")
+        }
+        .Connected => b.start_channels(w)?
+        .ChannelOpen { id, label } => b.channel_opened(id, label)
+        .ChannelData(data) => b.receive_message(w, data.id, data.data)?
+        .ChannelClose(id) => b.channel_closed(w, id)?
+        .RtpPacket(packet) => b.receive_rtp(w, move packet)?
+        _ => {}
+    }
+}
+
+priv fn BundleLoop.start_channels(mut b: BundleLoop, w: ReceiverWorker) needs { Receiving } fails { BundleEnd } {
+    b.dtls_ready = true
+    w.feedback.with({ mut f => f.set_dtls_ready() })
+    w.emit(.TransportReady { stage: "dtls" })
+    protocol.log.LogSink.stderr("NVST DTLS handshake complete; waiting for SRTP/Mjolnir")
+    if b.input.gate.channels is .Some(_) { return }
+    b.rtc.start_sctp(true) catch { error => fail ended_by(webrtc_cause("start-sctp", error)) }
+    let channels = NvstInputChannels.create(mut b.rtc, !w.config.carries_mjolnir_video())
+    b.input.gate.channels = .Some(channels)
+    b.input.started_at = .Some(std.perf.now_ns())
+    w.emit(.TransportReady { stage: "sctp" })
+    protocol.log.LogSink.stderr("NVST SCTP started with ${channels.all().len()} data channels")
+}
+
+priv fn BundleLoop.channel_opened(mut b: BundleLoop, id: webrtc.channel.ChannelId, label: str) needs { protocol.log.LogSink } {
+    protocol.log.LogSink.stderr("NVST data channel open: id=${id.value} label=$label")
+    let .Some(channels) = b.input.gate.channels else { return }
+    if id == channels.control_reliable { b.keepalive_at = std.perf.now_ns() }
+    if id == channels.control_partial { b.reports.partial_open = true }
+    if channels.rtcp == .Some(id) { b.reports.rtcp_open = true }
+    if b.input.gate.state.channel_opened(channels, id) is .Some(version) { b.input.pending_version = .Some(version) }
+}
+
+priv fn BundleLoop.channel_closed(mut b: BundleLoop, w: ReceiverWorker, id: webrtc.channel.ChannelId) needs { Receiving } fails { BundleEnd } {
+    b.liveness.channels_closed += 1
+    let label = if b.input.gate.channels is .Some(channels) { channels.label(id) } else { "unknown" }
+    protocol.log.log_async("WARN", "nvst-sctp", "channel-close label=$label ${b.liveness.snapshot(std.perf.now_ns())}")
+    let .Some(channels) = b.input.gate.channels else { return }
+    if id == channels.control_reliable { b.input.cursor.reset() }
+    if b.input.gate.state.channel_closed(channels, id) {
+        fail w.input_lost(if id == channels.input_partial { "partially reliable input data channel closed" } else { "reliable input data channel closed" }, .InputDeliveryFailed)
+    }
+    if id == channels.control_partial { b.reports.partial_open = false }
+    if channels.rtcp == .Some(id) { b.reports.rtcp_open = false }
+}
+
+priv fn BundleLoop.receive_message(mut b: BundleLoop, w: ReceiverWorker, id: webrtc.channel.ChannelId, bytes: [u8]) needs { Receiving } fails { BundleEnd } {
+    b.liveness.last_channel_data = .Some(std.perf.now_ns())
+    let .Some(channels) = b.input.gate.channels else { return }
+    if channels.contains(id) {
+        let reliable = id == channels.control_reliable
+        if reliable || id == channels.control_partial {
+            if w.feedback.receive_server_control(bytes, mut b.reports.server_control, w.events) {
+                w.set_input_ready(false)
+                fail BundleEnd { cause: .None }
+            }
+            w.feedback.with({ mut f => f.haptics.receive(bytes) })
+        }
+        if reliable { b.input.receive_controller_output(w, mut b.rtc, channels, bytes)? }
+        b.input.receive_cursor(w, channels, id, bytes)
+        if channels.cursor == .Some(id) { return }
+        if w.trace { protocol.log.LogSink.stderr("NVST data channel rx: channel=${channels.label(id)} id=${id.value} bytes=${bytes.len()} raw=${diagnostic_hex(bytes, 128)}") }
+    }
+    if b.input.gate.state.channel_data(channels, id, bytes) is .Some(version) {
+        b.input.pending_version = .Some(version)
+    } else if channels.rtcp == .Some(id) {
+        protocol.log.LogSink.stderr("NVST rtcp1 inbound: id=${id.value} bytes=${bytes.len()}")
+    }
+}
+
+priv fn BundleLoop.receive_rtp(mut b: BundleLoop, w: ReceiverWorker, move packet: webrtc.rtp.RtpPacket) needs { Receiving } fails { BundleEnd } {
+    let now = std.perf.now_ns()
+    let ssrc = packet.header.ssrc.value
+    let payload_type = packet.header.payload_type.value
+    if w.config.audio_track is .Some(track) && matches_audio_track(track, payload_type, ssrc) {
+        b.audio.streams.authenticate(mut b.rtc, ssrc)
+        b.audio.jitter.push(AudioPacket {
+            ssrc
+            payload_type
+            sequence_number: packet.header.sequence_number
+            timestamp: packet.header.timestamp
+            received_at_us: webrtc.since(packet.timestamp, w.origin) / webrtc.NS_PER_US
+            payload: std.mem.replace(mut packet.payload, [])
+        }, now)
+        return
+    }
+    b.receiver.note_bundle_packet(ssrc, now, mut b.events)
+    b.forward_events(w, now)?
+}
+
+priv fn BundleLoop.forward_events(mut b: BundleLoop, w: ReceiverWorker, now: u64) fails { BundleEnd } {
+    if !b.delivery.forward_all(w, now, mut b.events) { fail ended_by(.MediaConsumerClosed) }
+}
+
+/// Hands on the audio whose time has come.
+priv fn BundleLoop.play_audio(mut b: BundleLoop, w: ReceiverWorker) needs { protocol.log.LogSink } fails { BundleEnd } {
+    let .Some(track) = w.config.audio_track else { return }
+    loop {
+        let .Some(packet) = b.audio.jitter.pop(std.perf.now_ns()) else { break }
+        b.audio.receiver.depacketize(track, move packet, mut b.audio.frames) catch { reason => {
+            w.emit(.Dropped { reason })
+            continue
+        } }
+        for frame in move std.mem.replace(mut b.audio.frames, []) {
+            b.audio.receiver.deliver(w.media, move frame) catch { error => {
+                if error == .MediaConsumerBackpressured { continue }
+                w.emit(.Dropped { reason: .MediaConsumerClosed })
+                fail ended_by(.MediaConsumerClosed)
+            } }
+        }
+    }
+    let now = std.perf.now_ns()
+    if webrtc.since(now, b.audio.last_log) >= webrtc.NS_PER_SEC {
+        b.audio.last_log = now
+        protocol.log.log_async("INFO", "audio-jitter", "target_ms=${b.audio.jitter.target_ms()} queued=${b.audio.jitter.len()} stats=${b.audio.jitter.stats}")
+    }
+}
+
+/// Waits for a datagram until `next`, a millisecond at most, and takes it in. False when it was dealt
+/// with here and the timers can wait.
+priv fn BundleLoop.wait_for_datagram(mut b: BundleLoop, mut w: ReceiverWorker, next: u64) -> bool needs { Receiving } fails { BundleEnd } {
+    let now = std.perf.now_ns()
+    let wait = std.num.min(webrtc.since(next, now), CONTROL_RECEIVE_POLL_INTERVAL_NS)
+    if wait == 0 {
+        b.rtc.handle_timeout(now) catch { error => {
+            protocol.log.LogSink.stderr("NVST WebRTC timer failed: $error")
+            fail ended_by(webrtc_cause("timer", error))
+        } }
+        return true
+    }
+    let received = w.reader.receive(wait) catch { error => {
+        if !error.is_idle() {
+            log_udp_error("bundle-receive", b.local_port, error)
+            fail ended_by(socket_cause("bundle-receive", error))
+        }
+        if error.is_port_unreachable() {
+            b.liveness.port_unreachable += 1
+            if b.liveness.port_unreachable == 1 { log_udp_error("bundle-receive-port-unreachable", b.local_port, error) }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        .None
+    } }
+    if received is .Some(source) { return b.receive_datagram(w, source)? }
+    // Rust ignores a failure here too; the next poll reports it.
+    let _ = try b.rtc.handle_timeout(std.perf.now_ns())
+    true
+}
+
+/// Takes in the datagram in `w.reader`.
+priv fn BundleLoop.receive_datagram(mut b: BundleLoop, w: ReceiverWorker, source: std.sys.SocketAddr) -> bool needs { Receiving } fails { BundleEnd } {
+    let datagram = w.reader.datagram.view_of()
+    let length = datagram.len()
+    let now = std.perf.now_ns()
+    let expected = source == b.peer
+    b.inbound += 1
+    b.liveness.last_inbound = .Some(now)
+    if b.inbound == 1 { log_udp_first_inbound("bundle", b.local_port, expected, source, length, webrtc.since(now, w.origin)) }
+    if b.inbound == 1 || (w.trace && b.inbound % 50 == 0) {
+        protocol.log.LogSink.stderr("NVST WebRTC inbound=${b.inbound} source=$source bytes=$length dtlsReady=${b.dtls_ready}")
+    }
+    if !expected { return false }
+    b.liveness.last_peer_inbound = .Some(now)
+    let ready = b.dtls_ready
+    let round_trip: Option<u64> = if w.config.stun_credentials is .Some(credentials) { b.keepalive.ping_tracker.receive(datagram, source, credentials, now) } else { .None }
+    w.feedback.with({ mut f =>
+        f.record_socket_receive(.Bundle, true, ready, length)
+        if round_trip is .Some(elapsed) { f.publish_ping(.Bundle, now, elapsed) }
+    })
+    if datagram.eq(b"PING") {
+        w.reader.socket.send_to(b"PONG", source) catch { error => {
+            if error.is_port_unreachable() { return false }
+            protocol.log.LogSink.stderr("NVST PONG send failed: $error")
+            fail ended_by(socket_cause("bundle-pong-send", error))
+        } }
+        return false
+    }
+    if looks_like_rtp(datagram) && !(ready && b.admits_audio(w, datagram)) {
+        if w.config.unified_socket {
+            b.receiver.process_datagram(source, datagram, now, mut b.events)
+            b.forward_events(w, now)?
+        }
+        return false
+    }
+    if w.config.stun_credentials is .Some(credentials) && !b.ice_responses.accept(datagram, credentials.remote_password) { return false }
+    b.packet.contents.clear()
+    b.packet.contents.push_bytes(datagram)
+    b.rtc.handle_receive(std.perf.now_ns(), b.packet) catch { error => {
+        protocol.log.LogSink.stderr("NVST WebRTC handle_input failed: $error")
+        fail ended_by(webrtc_cause("receive", error))
+    } }
+    true
+}
+
+priv fn BundleLoop.admits_audio(mut b: BundleLoop, w: ReceiverWorker, datagram: [u8]) -> bool {
+    let .Some(track) = w.config.audio_track else { return false }
+    b.audio.streams.admit(mut b.rtc, track, datagram)
+}
+
+/// The timers of video on this socket. With a video socket of its own, that thread minds the timeout.
+priv fn BundleLoop.check_video(mut b: BundleLoop, w: ReceiverWorker) needs { protocol.log.LogSink } fails { BundleEnd } {
+    let now = std.perf.now_ns()
+    if w.config.unified_socket {
+        b.receiver.poll_recovery(now, mut b.events)
+        b.forward_events(w, now)?
+    }
+    if w.config.mjolnir_udp_port is .None && b.receiver.poll_timeout(now) is .Some(timeout) {
+        protocol.log.LogSink.stderr("NVST WebRTC timeout counters: inbound=${b.inbound}, dtlsReady=${b.dtls_ready}")
+        w.emit(timeout)
+        return
+    }
+    if w.config.unified_socket { forward_frame_progress(w, mut b.receiver, now) }
+}
+
+/// Releases what the server holds down, gives that a moment to leave, and ends the connection.
+priv fn BundleLoop.shut_down(move b: BundleLoop, w: ReceiverWorker) needs { Receiving } {
+    let BundleLoop { rtc, receiver, input, peer, .. } = move b
+    w.set_input_ready(false)
+    let queued = input.shut_down(w, mut rtc)
+    input.release()
+    let deadline = std.perf.now_ns() + SHUTDOWN_FLUSH_BUDGET_NS
+    while std.perf.now_ns() < deadline {
+        let .Ok(.Transmit(packet)) = try rtc.poll_output() else { break }
+        let _ = try w.reader.socket.send_to(packet.contents, peer)
+    }
+    if w.hid is .Some(endpoint) {
+        if endpoint.runtime.session_generation() is .Some(generation) { endpoint.runtime.unbind_session(generation) }
+    }
+    if !queued { w.emit(.Lifecycle { state: .Stopped { cause: .HidOutputBlocked } }) }
+    receiver.release()
+    rtc.disconnect()
+    rtc.free()
+}

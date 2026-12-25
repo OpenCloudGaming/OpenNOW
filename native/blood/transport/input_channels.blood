@@ -140,6 +140,10 @@ priv fn NvstInputChannels.encoded_channel(c: NvstInputChannels, message: NvstEnc
     }
 }
 
+pub fn NvstInputChannels.send_encoded(c: NvstInputChannels, mut rtc: webrtc.Rtc, message: NvstEncodedInput) -> NvstInputWrite {
+    c.write(mut rtc, c.encoded_channel(message), message.bytes, .Normal)
+}
+
 pub fn NvstInputChannels.encoded_channel_is_open(c: NvstInputChannels, rtc: webrtc.Rtc, message: NvstEncodedInput) -> bool {
     rtc.has_channel(c.encoded_channel(message))
 }

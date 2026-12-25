@@ -181,9 +181,8 @@ pub struct VideoAccessUnitAssembler {
     invalid_length_noted: bool = false
 }
 
-/// The first bytes of a payload for a diagnostic line.
-priv fn diagnostic_hex(bytes: [u8]) -> str {
-    let limit: u64 = 64
+/// The first `limit` bytes for a diagnostic line.
+fn diagnostic_hex(bytes: [u8], limit: u64) -> str {
     if bytes.len() <= limit { return std.text.to_hex(bytes.to_vec()) }
     "${std.text.to_hex(bytes[..limit].to_vec())}..."
 }
@@ -234,7 +233,7 @@ pub fn VideoAccessUnitAssembler.push(mut a: VideoAccessUnitAssembler, header: Nv
     let frame_header_size = parsed.offset
     if !a.payload_noted {
         a.payload_noted = true
-        a.notes.push("NVST first ${a.codec.label()} assembled payload: frame=${header.frame_index} bytes=${bytes.len()} frameHeader=$frame_header_size raw=${diagnostic_hex(bytes)}")
+        a.notes.push("NVST first ${a.codec.label()} assembled payload: frame=${header.frame_index} bytes=${bytes.len()} frameHeader=$frame_header_size raw=${diagnostic_hex(bytes, 64)}")
     }
     let legacy_av1 = a.codec is .Av1 && parsed.sender_timing is .None && bytes.len() > 1 && bytes[1] == 0
     if legacy_av1 && bytes[0] == 0x01 {
@@ -275,7 +274,7 @@ pub fn VideoAccessUnitAssembler.push(mut a: VideoAccessUnitAssembler, header: Nv
     if !a.access_unit_noted {
         a.access_unit_noted = true
         let frame_type = if parsed.frame_type is .Some(kind) { "Some($kind)" } else { "None" }
-        a.notes.push("NVST first ${a.codec.label()} access unit: frame=${header.frame_index} bytes=${bytes.len()} frameType=$frame_type raw=${diagnostic_hex(bytes)}")
+        a.notes.push("NVST first ${a.codec.label()} access unit: frame=${header.frame_index} bytes=${bytes.len()} frameType=$frame_type raw=${diagnostic_hex(bytes, 64)}")
     }
     a.current_frame = .None
     let first_stream_packet_index = a.first_stream_packet_index ?? 0

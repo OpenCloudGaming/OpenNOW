@@ -61,6 +61,17 @@ pub fn NvstHaptics.take(mut h: NvstHaptics) -> PendingRumble {
     pending
 }
 
+/// Rumble a Sony pad was sent as its own output report.
+fn NvstHaptics.store_sony(mut h: NvstHaptics, rumble: hid.SonyRumble) {
+    h.store(NvstControllerRumble {
+        controller_id: rumble.slot
+        low_frequency: rumble.low_frequency
+        high_frequency: rumble.high_frequency
+        duration_ms: 0
+        source_incarnation: .Some(rumble.incarnation)
+    })
+}
+
 priv fn NvstHaptics.store(mut h: NvstHaptics, rumble: NvstControllerRumble) {
     let slot = rumble.controller_id.to_u64()
     if h.pending.commands[slot] is .Some(_) { h.pending.coalesced = h.pending.coalesced.saturating_add(1) }

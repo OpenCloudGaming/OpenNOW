@@ -316,6 +316,26 @@ pub fn NvstVideoReceiver.process_datagram(mut r: NvstVideoReceiver, source: std.
     r.media.receive(r.feedback, mut r.srtp, move packet, now, mut events)
 }
 
+/// Counts an authenticated packet of the control connection as a sign of life. Its payload is not used:
+/// video there lacks the header extension that says which frame it belongs to.
+fn NvstVideoReceiver.note_bundle_packet(mut r: NvstVideoReceiver, ssrc: u32, now: u64, mut events: Vec<NvstReceiveEvent>) { r.media.note_bundle_packet(r.feedback, ssrc, now, mut events) }
+
+priv fn VideoMedia.note_bundle_packet(mut r: VideoMedia, feedback: SharedNvstFeedback, ssrc: u32, now: u64, mut events: Vec<NvstReceiveEvent>) {
+    let refused: Option<NvstDropReason> = match r.state {
+        .Running => .None
+        .Paused => .Some(.Paused)
+        .Stopped { .. } => .Some(.Stopped)
+        .RecoveryRequired => .Some(.RecoveryRequired)
+    }
+    if refused is .Some(reason) {
+        events.push(.Dropped { reason })
+        return
+    }
+    r.bound_ssrc = .Some(r.bound_ssrc ?? ssrc)
+    r.last_authenticated_packet = .Some(now)
+    if r.initial_timeout_pending && feedback.with({ mut f => f.video_timeout_origin(now) }) is .Some(_) { r.initial_timeout_pending = false }
+}
+
 priv fn VideoMedia.receive(mut r: VideoMedia, feedback: SharedNvstFeedback, mut srtp: SrtpReceiver, move packet: RtpPacket, now: u64, mut events: Vec<NvstReceiveEvent>) needs { protocol.log.LogSink } {
     if r.config.expected_payload_type is .Some(expected) {
         if packet.header.payload_type != expected {
