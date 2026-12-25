@@ -1,0 +1,175 @@
+namespace core_app.update_apply
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { core_app.Failure, std.sys.IoError } {
+    create_dir_all(parent(path, "no parent")?)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn copy_error(source: str, destination: str, mut budget: CopyBudget, policy: CopyPolicy) -> str needs { std.sys.Fs, std.os.Libc, Sys } {
+    match try copy_tree(source, destination, mut budget, policy) { .Ok(_) => "copied", .Err(e) => e.message.clone() }
+}
+
+test "bundle copies framework symlinks and rejects escaping ones" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let source = join(directory.path(), "OpenNOW.app")
+        let framework = "Contents/Frameworks/Qt.framework"
+        put(join(source, "$framework/Versions/A/Qt"), "framework")?
+        std.sys.Fs.symlink("A", join(source, "$framework/Versions/Current"))?
+        std.sys.Fs.symlink("Versions/Current/Qt", join(source, "$framework/Qt"))?
+        let copy = join(directory.path(), "copied.app")
+        let budget = CopyBudget.new()
+        assert copy_error(source, copy, mut budget, .Bundle) == "copied"
+        assert std.sys.Fs.lstat(join(copy, "$framework/Qt"))?.kind is .Symlink
+        assert std.sys.Fs.read_text(join(copy, "$framework/Qt"))? == "framework"
+        std.sys.write_text(join(directory.path(), "secret"), "outside")?
+        std.sys.Fs.symlink("../secret", join(source, "escape"))?
+        let bad = join(directory.path(), "bad.app")
+        assert copy_error(source, bad, mut budget, .Bundle) == "Application bundle symlink escapes its root"
+        assert !std.sys.Fs.exists(bad)?
+    }
+}
+
+test "bundle profile copies keep restrictive permissions and ownership" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let source = join(directory.path(), "profile")
+        put(join(source, "credentials/account.json"), "private fixture data")?
+        set_mode(source, 0o700)?
+        set_mode(join(source, "credentials"), 0o750)?
+        set_mode(join(source, "credentials/account.json"), 0o600)?
+        let destination = join(directory.path(), "preserved-profile")
+        let budget = CopyBudget.new()
+        assert copy_error(source, destination, mut budget, .UserData) == "copied"
+        for part in ["", "credentials", "credentials/account.json"] {
+            let before = std.os.lstat(join(source, part))?
+            let after = std.os.lstat(join(destination, part))?
+            assert std.sys.stat_mode(before) == std.sys.stat_mode(after)
+            assert std.sys.stat_uid(before) == std.sys.stat_uid(after)
+            assert std.sys.stat_gid(before) == std.sys.stat_gid(after)
+        }
+    }
+}
+
+test "bundle copies share one entry and byte budget" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        put(join(root, "first/data"), "123456")?
+        put(join(root, "second/data"), "123456")?
+        let bytes = CopyBudget { remaining_entries: 10, remaining_bytes: 10 }
+        assert copy_error(join(root, "first"), join(root, "copy-first"), mut bytes, .UserData) == "copied"
+        assert copy_error(join(root, "second"), join(root, "copy-second"), mut bytes, .UserData).contains("byte budget")
+        assert !std.sys.Fs.exists(join(root, "copy-second"))?
+        let entries = CopyBudget { remaining_entries: 3, remaining_bytes: 100 }
+        assert copy_error(join(root, "first"), join(root, "entries-first"), mut entries, .UserData) == "copied"
+        assert copy_error(join(root, "second"), join(root, "entries-second"), mut entries, .UserData).contains("entry limit")
+        assert !std.sys.Fs.exists(join(root, "entries-second"))?
+    }
+}
+
+test "bundle transaction directory is private at creation" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let transaction = join(directory.path(), "transaction")
+        create_private_directory(transaction)?
+        assert std.sys.Fs.stat(transaction)?.mode & 0o777 == 0o700
+    }
+}
+
+test "bundle streaming copy rejects file growth without writing past the budget" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let source = join(directory.path(), "live-data")
+        let copy = join(directory.path(), "copy")
+        std.sys.write_text(source, "beforeappended after metadata")?
+        let input = std.sys.Fs.open(source, .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.sys.Fs.open(copy, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let result = try copy_bounded(input, output, 6)
+        assert result is .Err(e) && e.message.contains("streaming byte budget")
+        assert std.sys.Fs.read_text(copy)? == "before"
+    }
+}
+
+test "bundle cleanup of a copied file leaves a directory in its place alone" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = join(directory.path(), "copy")
+        create_dir(path)?
+        remove_file_quietly(path)
+        assert std.sys.Fs.exists(path)?
+        put(join(path, "kept"), "kept")?
+        remove_file_quietly(path)
+        assert std.sys.Fs.read_text(join(path, "kept"))? == "kept"
+    }
+}
+
+priv fn acl_of(path: str, name: std.ffi.CStr) -> Vec<u8> needs { Sys, std.mem.Arena } fails { core_app.Failure } {
+    let value: Vec<u8> = Vec.filled(256, 0)
+    let target = c_path(path)?
+    let length = Sys.getxattr(target, name, mut value) catch { e => {
+        if no_acl(e) { return [] }
+        fail core_app.Failure.new(errno_text(e))
+    } }
+    value.truncate(length.to_u64())
+    value
+}
+
+test "bundle profile copies carry access lists and drop inherited ones" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, Sys, std.mem.Arena } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let access = c"system.posix_acl_access"
+        let inherited = c"system.posix_acl_default"
+        let acl: Vec<u8> = [
+            2, 0, 0, 0
+            1, 0, 7, 0, 255, 255, 255, 255
+            2, 0, 4, 0, 210, 4, 0, 0
+            4, 0, 0, 0, 255, 255, 255, 255
+            16, 0, 4, 0, 255, 255, 255, 255
+            32, 0, 0, 0, 255, 255, 255, 255
+        ]
+        let source = join(directory.path(), "profile")
+        put(join(source, "shared"), "one")?
+        put(join(source, "plain"), "two")?
+        let _ = Sys.setxattr(c_path(join(source, "shared"))?, access, acl, 0)?
+        let parent = join(directory.path(), "parent")
+        create_dir(parent)?
+        let _ = Sys.setxattr(c_path(parent)?, inherited, acl, 0)?
+        let copy = join(parent, "copy")
+        let budget = CopyBudget.new()
+        assert copy_error(source, copy, mut budget, .UserData) == "copied"
+        assert acl_of(join(copy, "shared"), access)? == acl
+        assert acl_of(join(copy, "plain"), access)?.is_empty()
+        assert acl_of(copy, access)?.is_empty()
+        assert acl_of(copy, inherited)?.is_empty()
+    }
+}
+
+test "bundle cleanup of a directory leaves a file in its place alone" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("bundle")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = join(directory.path(), "staged")
+        std.sys.write_text(path, "someone else's")?
+        remove_quietly(path)
+        assert std.sys.Fs.read_text(path)? == "someone else's"
+        assert (try remove_dir_all(join(directory.path(), "missing"))) is .Err(e) && e.kind is .NotFound
+        create_dir(join(directory.path(), "real"))?
+        remove_quietly(join(directory.path(), "real"))
+        assert !std.sys.Fs.exists(join(directory.path(), "real"))?
+    }
+}

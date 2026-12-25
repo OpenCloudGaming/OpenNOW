@@ -4,4 +4,22 @@ namespace core_app.update_apply
 pub shareable extern service Sys {
     @target(os = "linux", os = "macos")
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    @target(os = "linux", os = "macos")
+    fn chown(path: std.ffi.CStr, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "chown";
+    @target(os = "linux", os = "macos")
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os = "linux")
+    fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8]) -> i64 fails { std.os.Errno } = "getxattr";
+    @target(os = "linux")
+    fn setxattr(path: std.ffi.CStr, name: std.ffi.CStr, value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr";
+    @target(os = "linux")
+    fn removexattr(path: std.ffi.CStr, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "removexattr";
+    @target(os = "macos")
+    fn copyfile(from: std.ffi.CStr, to: std.ffi.CStr, state: u64, flags: u32) -> i32 fails { std.os.Errno } = "copyfile";
+}
+
+priv fn errno_text(e: std.os.Errno) -> str { core_app.io_text(std.sys.io_of(e.code, "")) }
+
+priv fn c_path(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { core_app.Failure } {
+    std.ffi.CStr.from_str(path) ?? fail core_app.Failure.new("nul byte found in provided data")
 }

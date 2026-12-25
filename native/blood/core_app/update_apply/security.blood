@@ -1,0 +1,70 @@
+namespace core_app.update_apply
+
+priv const MAX_ACL_BYTES: u64 = 65_536
+
+/// Creates a directory only its owner can enter.
+priv fn create_private_directory(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    if std.os.windows() { fail core_app.Failure.new("Private update directories are not ported to Windows yet") }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// Gives `destination` the owner, permissions and access list of `source`.
+priv fn preserve_permissions(source: str, destination: str) needs { std.os.Libc, Sys } fails { core_app.Failure } {
+    if std.os.windows() { fail core_app.Failure.new("Preserving user-data permissions is not ported to Windows yet") }
+    let stat = std.os.lstat(source) catch { e => fail core_app.Failure.new(errno_text(e)) }
+    let mode = std.sys.stat_mode(stat).to_u32()
+    if mode & TYPE_MASK == TYPE_LINK { fail core_app.Failure.new("Cannot preserve permissions through a user-data symlink") }
+    provide { std.mem.Arena } {
+        let from = c_path(source)?
+        let to = c_path(destination)?
+        let _ = Sys.chown(to, std.sys.stat_uid(stat), std.sys.stat_gid(stat)) catch { e =>
+            fail core_app.Failure.new("Cannot preserve user-data ownership: ${errno_text(e)}")
+        }
+        let _ = Sys.chmod(to, mode & 0o7777) catch { e =>
+            fail core_app.Failure.new("Cannot preserve user-data permissions: ${errno_text(e)}")
+        }
+        preserve_acl(from, to)?
+    }
+}
+
+priv fn preserve_acl(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Sys } fails { core_app.Failure } {
+    match std.os.target() {
+        .Linux => {
+            preserve_acl_attribute(source, destination, c"system.posix_acl_access")?
+            preserve_acl_attribute(source, destination, c"system.posix_acl_default")?
+        }
+        .MacOs => {
+            let _ = Sys.copyfile(source, destination, 0, 1) catch { e =>
+                fail core_app.Failure.new("Cannot preserve user-data ACL: ${errno_text(e)}")
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn preserve_acl_attribute(source: std.ffi.CStr, destination: std.ffi.CStr, name: std.ffi.CStr) needs { Sys } fails { core_app.Failure } {
+    let nothing: [u8; 0] = []
+    let found: Result<i64, std.os.Errno> = try Sys.getxattr(source, name, mut nothing)
+    let size: u64 = match found {
+        .Ok(length) => length.to_u64()
+        .Err(e) => {
+            if !no_acl(e) { fail core_app.Failure.new("Cannot inspect user-data ACL: ${errno_text(e)}") }
+            let removed: Result<i32, std.os.Errno> = try Sys.removexattr(destination, name)
+            if removed is .Err(e) && !no_acl(e) {
+                fail core_app.Failure.new("Cannot remove inherited user-data ACL: ${errno_text(e)}")
+            }
+            return
+        }
+    }
+    if size > MAX_ACL_BYTES { fail core_app.Failure.new("User-data ACL exceeds its size limit") }
+    let acl: Vec<u8> = Vec.filled(size, 0)
+    let copied: Result<i64, std.os.Errno> = try Sys.getxattr(source, name, mut acl)
+    if (copied.ok() ?? -1) != size.to_i64() {
+        fail core_app.Failure.new("User-data ACL changed while it was being copied")
+    }
+    let _ = Sys.setxattr(destination, name, acl, 0) catch { e =>
+        fail core_app.Failure.new("Cannot preserve user-data ACL: ${errno_text(e)}")
+    }
+}
+
+priv fn no_acl(e: std.os.Errno) -> bool { e.code == 61 || e.code == std.os.ENOTSUP }

@@ -6,7 +6,7 @@
 namespace core_app.update_apply
 
 /// Everything the public functions reach. Callers write `needs { core_app.update_apply.Host }`.
-pub bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, base.crypto.Native, Sys }
+pub bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, base.crypto.Native, Sys }
 
 @derive(Copy, Eq)
 pub enum InstallKind {

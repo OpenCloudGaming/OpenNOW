@@ -39,8 +39,20 @@ priv fn create_dir_all(path: str) needs { std.sys.Fs } fails { core_app.Failure 
     }
 }
 
+/// `fs::remove_dir_all`. `Fs.remove_tree` alone would also remove a file and answer for a missing path.
+priv fn remove_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = std.sys.Fs.lstat(path)?.kind
+    if !(kind is .Dir) && !(kind is .Symlink) { fail std.sys.io_of(std.os.ENOTDIR, path) }
+    std.sys.Fs.remove_tree(path)?
+}
+
 priv fn remove_quietly(path: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove_tree(path)
+    let _ = try remove_dir_all(path)
+}
+
+/// Undoes a file this process created, leaving a directory that took its place alone.
+priv fn remove_file_quietly(path: str) needs { std.sys.Fs } {
+    let _ = try core_app.files.remove_file(path)
 }
 
 /// The whole file as a read-only view. An empty file has nothing to map.
@@ -53,3 +65,61 @@ priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { core_app
 }
 
 priv fn unmap(move data: std.ReadMap) { let _ = try std.ReadMap.close(move data) }
+
+priv fn set_mode(path: str, mode: u32) needs { Sys } fails { core_app.Failure } {
+    provide { std.mem.Arena } {
+        let name = c_path(path)?
+        let _ = Sys.chmod(name, mode) catch { e => fail core_app.Failure.new(errno_text(e)) }
+    }
+}
+
+priv fn make_executable(path: str) needs { Sys } fails { core_app.Failure } {
+    if !std.os.windows() { set_mode(path, 0o755)? }
+}
+
+/// The path itself when it is a regular file and not a link to one, with the links above it followed.
+priv fn canonical_file(path: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    let stat = std.sys.Fs.lstat(path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if !(stat.kind is .File) { fail core_app.Failure.new("Expected a regular file, not a link or directory") }
+    canonical(path)?
+}
+
+priv fn copy_synced(source: str, destination: str) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let _ = copy_synced_bounded(source, destination, MAXIMUM_UPDATE_BYTES, .Bundle)?
+}
+
+/// Copies a regular file into a new one and flushes it, answering its length.
+priv fn copy_synced_bounded(source: str, destination: str, maximum: u64, policy: CopyPolicy) -> u64 needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    defer std.sys.Fs.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if !(stat.kind is .File) || stat.len > maximum {
+        fail core_app.Failure.new("Update copy exceeds its remaining byte budget or is not a regular file")
+    }
+    let mode: u32 = if policy == .UserData { 0o600 } else { 0o666 }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination), .CreateNew, mode) catch { e =>
+        fail core_app.Failure.new(core_app.io_text(e))
+    }
+    defer std.sys.Fs.close_quiet(move output)
+    errdefer remove_file_quietly(destination)
+    let copied = copy_bounded(input, output, maximum)?
+    if policy == .UserData { preserve_permissions(source, destination)? }
+    std.sys.Fs.sync(output, .Stable) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    copied
+}
+
+/// Copies what is left of `input`, writing no more than `maximum` bytes even when the file grows meanwhile.
+priv fn copy_bounded(input: std.os.Fd, output: std.os.Fd, maximum: u64) -> u64 needs { std.sys.Fs } fails { core_app.Failure } {
+    let copied: u64 = 0
+    let buffer = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+    loop {
+        buffer.clear()
+        let length = std.sys.Fs.read_some(input, mut buffer) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+        if length == 0 { return copied }
+        let kept = std.num.min<u64>(length, maximum - copied)
+        std.sys.Fs.write_all(output, buffer.view_of()[0..kept]) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+        copied += kept
+        if kept < length { fail core_app.Failure.new("Update copy exceeds its remaining streaming byte budget") }
+        continue
+    }
+}

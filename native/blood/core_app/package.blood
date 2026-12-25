@@ -13,7 +13,12 @@ Package {
     ffi: Ffi {
         symbols: [
             "chmod"
+            "chown"
+            "copyfile"
+            "getxattr"
             "kill"
+            "removexattr"
+            "setxattr"
             "symlink"
             "umask"
         ]
