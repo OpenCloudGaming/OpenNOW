@@ -145,5 +145,6 @@ Notes:
 - The pure parts (`VideoFormat.validate`, the queue and gap rules, `CapabilityProbe`) must work on every
   target, because `platform`'s tests use them on Linux.
 - `frame_rate_numerator` and `frame_rate_denominator` were `NonZeroU32`. Reject zero in `validate`.
-- `D3d11FrameProducer` signals `frame_ready` after each decoded frame reaches its own queue.
+- `D3d11FrameProducer` signals `frame_ready` after each decoded frame reaches its own queue. A decoder
+  thread that is stuck in a driver keeps its sink after `release`, so never wait for that channel to close.
 - `MAX_DECODE_*` and `graphics_adapter_capabilities` answer on every target, as in Rust.

@@ -56,6 +56,7 @@ ID3D12Device create_command_queue CreateCommandQueue(desc: CommandQueueDesc, iid
 ID3DBlob blob_pointer GetBufferPointer() => raw
 ID3DBlob blob_size GetBufferSize() => raw
 IDXGIAdapter adapter_desc GetDesc() -> AdapterDesc
+<I>IDXGIAdapter driver_version CheckInterfaceSupport(interface: guid) -> i64
 IDXGIAdapter adapter_parent GetParent(iid) -> @IDXGIFactory2
 IDXGIAdapter1 adapter_desc1 GetDesc1() -> AdapterDesc1
 IDXGIDevice device_adapter GetAdapter() -> @IDXGIAdapter

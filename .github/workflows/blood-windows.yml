@@ -97,7 +97,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           blood pkg fetch
           blood check platform_windows
+          blood check windows_pc_check
           blood lint platform_windows
+          blood lint windows_pc_check
           blood test platform_windows --show-output
 
       - name: Compare the capability probe with Rust
@@ -112,6 +114,46 @@ jobs:
           cmd /c "blood test platform_windows -k `"the capability probe explains`" --show-output > ..\..\blood-probe.txt 2>&1"
           Pop-Location
           python native/blood/platform_windows/tools/compare_probe.py rust-probe.txt blood-probe.txt
+
+      - name: Build the program for testers
+        if: ${{ !cancelled() }}
+        working-directory: native/blood/platform_windows
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          $source = "pc_check/pc_check.blood"
+          $commit = $env:GITHUB_SHA.Substring(0, 8)
+          (Get-Content -Raw $source).Replace('COMMIT: str = "unknown"', "COMMIT: str = `"$commit`"") | Set-Content -NoNewline $source
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/pc-check" | Out-Null
+          ./pc_check/build.ps1 -Target ${{ matrix.target }} -Out "$env:RUNNER_TEMP/pc-check/opennow-windows-check.exe"
+          git checkout -- $source
+          $needs = dumpbin /nologo /dependents "$env:RUNNER_TEMP/pc-check/opennow-windows-check.exe" | Select-String '\.dll'
+          $needs
+          if ($needs -match 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') { throw "the program needs the C runtime's DLLs" }
+
+      - name: Run the program for testers
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/pc-check
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "$env:SystemRoot\System32"
+          cmd /c "opennow-windows-check.exe < NUL 2> NUL"
+          $code = $LASTEXITCODE
+          $report = Get-Content -Raw opennow-windows-check.txt
+          $report
+          Remove-Item opennow-windows-check.txt
+          if ($code -ne 0) { throw "the program ended with $code" }
+          if ($report -notmatch 'RESULT  \d+ passed, 0 failed') { throw "the report has no clean result" }
+          foreach ($private in $env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE, ":\") {
+            if ($private -and $report.Contains($private)) { throw "the report names this PC or its user" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: opennow-windows-check-${{ matrix.arch }}
+          path: ${{ runner.temp }}/pc-check/opennow-windows-check.exe
+          if-no-files-found: error
 
       - name: Check and test the platform package
         if: ${{ !cancelled() }}

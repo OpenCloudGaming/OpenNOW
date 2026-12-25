@@ -1,22 +1,6 @@
 /// The tests that need Media Foundation return at once on other systems.
 namespace platform_windows
 
-fn hdr_stream() -> VideoFormat {
-    VideoFormat {
-        codec: .H265, width: 1920, height: 1080, frame_rate_numerator: 60, frame_rate_denominator: 1
-        average_bitrate: 20_000_000, pixel_format: .P010, chroma_format: .Cs420, chroma_siting: .Left
-        full_range: false, transfer_function: .Pq, color_primaries: .Bt2020, color_matrix: .Bt2020
-    }
-}
-
-fn sdr_stream(codec: VideoCodec) -> VideoFormat {
-    VideoFormat {
-        codec, width: 2560, height: 1440, pixel_format: .Nv12, transfer_function: .Sdr
-        color_primaries: .Bt709, color_matrix: .Bt709
-        ..hdr_stream()
-    }
-}
-
 fn new_type(media: win.MediaFoundation) -> win.Com<win.IMFMediaType> needs { Host } fails { win.WinError } {
     media.media_type() catch { e => fail e.plain() }
 }

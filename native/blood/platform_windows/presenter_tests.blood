@@ -1,16 +1,5 @@
 namespace platform_windows
 
-const HIDDEN_WINDOW: OwnedWindow = OwnedWindow {
-    parent: .None, bounds: Bounds { x: 0, y: 0, width: 64, height: 64 }, visible: false,
-}
-
-fn presented_format(pixel_format: VideoPixelFormat) -> VideoFormat {
-    VideoFormat { pixel_format, chroma_format: chroma_format(pixel_format), average_bitrate: 100_000_000, ..sdr_stream(.H265) }
-}
-
-/// Whether the failure is only that this machine has no GPU with video interfaces.
-fn is_missing_hardware_video_support(error: str) -> bool { error.contains("0x80004002") || error.contains("0x887A0004") }
-
 test "the standalone presenter refuses HDR instead of labelling it SDR" {
     let format = presented_format(.P010)
     assert (try validate_standalone_color(format)) is .Ok(_)
@@ -136,37 +125,13 @@ test "a chosen adapter that is gone never falls back to the default one" {
 test "10-bit frames reach the screen, or the hardware cannot do it" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        assert with_video_device("P010 presentation", { media, _ => failure(try present_p010(media)) }) == ""
+        assert passes_or_skips(.TenBitPresentation)
     } }
-}
-
-fn present_p010(media: win.MediaFoundation) needs { Host } fails { win.WinError } {
-    let presenter = Presenter.new(media, .D3d11, .None, .Owned { window: HIDDEN_WINDOW }, presented_format(.P010))?
-    defer Presenter.release(move presenter)
-    let desc = win.Texture2dDesc {
-        width: 64, height: 64, format: win.DXGI_FORMAT_P010, usage: win.D3D11_USAGE_DEFAULT
-        bind_flags: win.D3D11_BIND_DECODER | win.D3D11_BIND_SHADER_RESOURCE
-    }
-    let texture = win.create_texture_2d(presenter.device.device, desc, 0) catch { e => fail e.at("P010 texture") }
-    defer win.Com.release(move texture)
-    presenter.present(texture, 0)?
-    let known: Vec<u32> = [win.DXGI_FORMAT_R10G10B10A2_UNORM, win.DXGI_FORMAT_R8G8B8A8_UNORM]
-    if !presenter.has_presented || !known.contains(presenter.swap_format) {
-        fail win.WinError { message: "wrong scan-out format ${presenter.swap_format}" }
-    }
 }
 
 test "D3D11 on D3D12 offers video processing, or the hardware cannot do it" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        let runtime = MediaRuntime.start()?
-        defer MediaRuntime.stop(move runtime)
-        match move try Presenter.probe(runtime.media(), .D3d12, .None) {
-            .Ok(presenter) => Presenter.release(move presenter)
-            .Err(e) => {
-                protocol.log.LogSink.stderr("SKIP D3D11 on D3D12: ${e.message}")
-                assert is_missing_hardware_video_support(e.message)
-            }
-        }
+        assert passes_or_skips(.D3d11OnD3d12)
     } }
 }

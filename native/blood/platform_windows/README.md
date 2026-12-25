@@ -14,18 +14,29 @@ Port of `opennow-streamer-platform-windows`. The interface `platform` calls is i
   `BoundedQueue` has `share` and `release`, and each thread owns one handle.
 - **COM references are linear.** The compiler makes every path release them.
 
+## Stopping a decoder
+
+Nothing may wait for a decoder thread, because a driver that hangs would freeze Qt's render thread.
+Blood's own threads must be joined, so `c/state.c` starts this one and `DecoderThread.release` only
+closes its handle. The thread owns everything it uses. `on_windows_worker_start` gives its place back
+when it ends, and four stuck threads at most can exist. A stuck thread also keeps its `frame_ready`
+sink, so do not wait for that channel to close.
+
 ## Testing on a real PC
 
 CI machines have no GPU with video interfaces and no audio device, so the decode, conversion,
-presentation and playback tests skip there. On a Windows PC with a GPU, install Blood 0.0.23 and Clang,
-then run this in `native/blood`:
+presentation and playback tests skip there. `pc_check/` is a program that runs those checks on any
+Windows 10 or 11 PC, without Blood, Clang or a login. The "Blood Windows" workflow uploads it as
+`opennow-windows-check-x64` and `opennow-windows-check-arm64`. It saves `opennow-windows-check.txt` with
+the GPUs, their drivers, the Windows version and one line per check. A last line that starts with
+`STOPPED IN` names the check that crashed or hung.
+
+`hardware_checks.blood` holds the checks. The tests run the same ones, so with Blood 0.0.23 and Clang
+this does too, in `native/blood`:
 
 ```
 blood test platform_windows --show-output
 ```
-
-A line that starts with `SKIP` names what the machine lacks. "the capability probe explains what is
-missing" prints every format the machine can decode and convert, for D3D11 and for D3D11 on D3D12.
 
 ## Proof
 

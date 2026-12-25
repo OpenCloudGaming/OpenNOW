@@ -12,6 +12,7 @@ Workspace {
         "transport"
         "platform_linux"
         "platform_windows"
+        "platform_windows/pc_check"
         "platform_macos"
         "platform"
         "engine"

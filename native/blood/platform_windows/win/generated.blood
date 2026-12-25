@@ -339,6 +339,7 @@ pub shareable extern service Methods {
     @indirect fn blob_pointer(fp: u64, this: u64) -> u64;
     @indirect fn blob_size(fp: u64, this: u64) -> u64;
     @indirect fn adapter_desc(fp: u64, this: u64, mut out: AdapterDesc) -> i32;
+    @indirect fn driver_version(fp: u64, this: u64, interface: Guid, mut out: i64) -> i32;
     @indirect fn adapter_parent(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32;
     @indirect fn adapter_desc1(fp: u64, this: u64, mut out: AdapterDesc1) -> i32;
     @indirect fn device_adapter(fp: u64, this: u64, mut out: u64) -> i32;
@@ -661,6 +662,12 @@ pub fn blob_size(this: Com<ID3DBlob>) -> u64 needs { Calls } {
 pub fn adapter_desc(this: Com<IDXGIAdapter>) -> AdapterDesc needs { Calls } fails { ComError } {
     let out: AdapterDesc = AdapterDesc {}
     check(Methods.adapter_desc(method(this.raw(), 8), this.raw(), mut out))?
+    out
+}
+
+pub fn driver_version<I>(this: Com<I>, interface: Guid) -> i64 needs { Calls } fails { ComError } {
+    let out: i64 = 0
+    check(Methods.driver_version(method(this.raw(), 9), this.raw(), interface, mut out))?
     out
 }
 

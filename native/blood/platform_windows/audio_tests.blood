@@ -100,27 +100,6 @@ test "the clock catches up by a tenth at most" {
 test "the default output device opens and takes audio" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        let runtime = MediaRuntime.start()?
-        defer MediaRuntime.stop(move runtime)
-        let format = AudioFormat { sample_rate: 48_000, channels: 2 }
-        match move try AudioRenderer.new(format) {
-            .Ok(renderer) => {
-                defer AudioRenderer.release(move renderer)
-                let queue = BoundedQueue.new<PcmFrame>(8)
-                defer BoundedQueue.release(move queue)
-                let _ = queue.push(PcmFrame { samples: Vec.filled(4_800 * 2, 0.0), format })
-                assert !renderer.render(queue, false)?
-                assert renderer.started && renderer.pending.len() < 9_600
-                assert !renderer.default_endpoint_changed()?
-                renderer.set_paused(true)?
-                renderer.set_paused(false)?
-                assert !renderer.started
-            }
-            .Err(e) => {
-                // Server editions and CI machines have no output device.
-                protocol.log.LogSink.stderr("SKIP audio output: ${e.message}")
-                assert e.message.contains("0x80070490") || e.message.contains("0x800706BA")
-            }
-        }
+        assert passes_or_skips(.AudioOutput)
     } }
 }

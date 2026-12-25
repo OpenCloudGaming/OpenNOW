@@ -145,3 +145,21 @@ fn bounded_reason(value: str) -> str {
     }
     cleaned
 }
+
+/// Every GPU's name, vendor, device and driver version. The one Direct3D uses by default comes first.
+fn gpu_names() -> Vec<str> needs { Host } fails { win.WinError } {
+    let factory = win.dxgi_factory() catch { e => fail e.at("CreateDXGIFactory1") }
+    defer win.Com.release(move factory)
+    let names: Vec<str> = []
+    for index in 0u32..16 {
+        let adapter = match move try win.enum_adapters1(factory, index) { .Ok(a) => move a, .Err(_) => { break } }
+        defer win.Com.release(move adapter)
+        let desc = win.adapter_desc1(adapter) catch { e => fail e.at("GetDesc1") }
+        let driver = match try win.driver_version(adapter, win.IID_IDXGIDEVICE) {
+            .Ok(v) => "${(v >> 48) & 0xFFFF}.${(v >> 32) & 0xFFFF}.${(v >> 16) & 0xFFFF}.${v & 0xFFFF}"
+            .Err(_) => "unknown"
+        }
+        names.push("${sanitize_adapter_name(win.text_of(desc.description[..]))} (${hex4(desc.vendor)}:${hex4(desc.device)}), driver $driver")
+    }
+    names
+}

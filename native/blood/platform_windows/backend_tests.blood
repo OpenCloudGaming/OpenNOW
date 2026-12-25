@@ -1,12 +1,5 @@
 namespace platform_windows
 
-fn hidden_config(video: VideoFormat) -> BackendConfig {
-    BackendConfig {
-        video, audio: AudioFormat { sample_rate: 48_000, channels: 2 }, surface: .Owned { window: HIDDEN_WINDOW }
-        video_queue_capacity: 2, audio_queue_capacity: 2
-    }
-}
-
 /// A backend in `state` without a media thread.
 fn idle_backend(state: LifecycleState) -> WindowsBackend {
     let link = BackendLink.new(hidden_config(sdr_stream(.H264)), std.sync.Shared.new_atomic(false))
@@ -127,36 +120,6 @@ test "the capability probe explains what is missing" {
 test "the backend decodes and shows frames in its own window" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        let format = VideoFormat { width: 320, height: 192, ..sdr_stream(.H264) }
-        match move try WindowsBackend.start_for_mode(.D3d11, .Software, hidden_config(format), std.sync.Shared.new_atomic(true)) {
-            .Ok(backend) => {
-                defer WindowsBackend.release(move backend)
-                show_two_tone(backend)?
-            }
-            .Err(e) => {
-                // 0x80070490 is a machine without an audio device.
-                protocol.log.LogSink.stderr("SKIP standalone backend: ${e.message()}")
-                assert is_missing_hardware_video_support(e.message()) || e.message().contains("0x80070490")
-            }
-        }
+        assert passes_or_skips(.StandaloneBackend)
     } }
-}
-
-fn show_two_tone(backend: WindowsBackend) needs { Host } fails { BackendError } {
-    let sent: i64 = 0
-    let started = std.sys.Clock.now()
-    while backend.presented_frames() < 3 && std.sys.Clock.now() - started < 5_000_000_000 {
-        let _ = backend.submit_video(EncodedVideoFrame {
-            codec: .H264, data: TWO_TONE_H264.to_vec(), timestamp_100ns: sent * 166_667, duration_100ns: 166_667
-            key_frame: true, reset_decoder: false
-        })?
-        sent += 1
-        std.time.sleep(std.time.millis(16))
-    }
-    assert backend.presented_frames() >= 3
-    assert backend.state() == .Running
-    backend.set_paused(true)?
-    backend.set_paused(false)?
-    backend.stop()
-    assert backend.state() == .Stopped
 }
