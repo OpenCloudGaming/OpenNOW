@@ -6,7 +6,7 @@ the Rust crate. It covers what the Qt application uses inside its own process. T
 
 ## Still missing
 
-- Embedded sessions on Windows and macOS. `start_with_audio_device` fails with a message there.
+- Embedded sessions on Windows. `start_with_audio_device` fails with a message there.
 - Opening the microphone. `start_microphone` fails with a message, and stops the previous session.
 - Listing sound outputs on Windows. `audio_devices` fails with a message there.
 
@@ -30,6 +30,7 @@ the Rust crate. It covers what the Qt application uses inside its own process. T
   Rust they do nothing and succeed for an embedded runtime.
 - **Pasted text** reaches the engine as `CapturedInput.Text { paste }`, a number. Collect the text with
   `CapturedInputQueue.take_text`.
+- **On macOS the server's cursor updates go nowhere,** as in Rust: its embedded session ignores them.
 - **Errors use `fails`.** Runtime calls fail with `MediaError`, and its `message` has Rust's text.
 - **Only the host thread touches the microphone device.** Stopping a session drops new sound at once.
   The device closes shortly after.
@@ -42,6 +43,7 @@ sound device. Its two threads empty the queues, as in Rust.
 Some tests need more than the package, and say `SKIPPED` without it:
 
 - The live Linux sessions need FFmpeg 9 and a sound output. See `platform_linux/README.md`.
+- The macOS session's decisions are tested on every system, but no test starts VideoToolbox through it.
 - The X11 mouse test needs an X server, for example through `xvfb-run`.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust

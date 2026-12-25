@@ -313,6 +313,7 @@ priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaF
         let selection = select_embedded_path(requested, r.probes.policy, shares_vulkan(r.vulkan, stream), stream, r.video_backends())
         return MediaSession.start_embedded_linux(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames, selection, r.vulkan)?
     }
+    if std.os.target() is .MacOs { return MediaSession.start_embedded_macos(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames)? }
     fail MediaError { message: "embedded video is not available in the Blood backend on this system yet" }
 }
 

@@ -1,0 +1,448 @@
+/// The macOS decoder inside Qt's process: one thread owns it, one feeds it video, one feeds it sound, and one
+/// hands its frames on.
+namespace platform
+
+priv const DECODER_START_TIMEOUT_NS: u64 = 10_000_000_000
+/// VideoToolbox's `kVTVideoDecoderBadDataErr`.
+priv const BAD_DATA: i32 = -12_909
+
+/// What a session asks of the thread that owns its decoder.
+linear enum MacCommand {
+    Start { format: platform_macos.VideoFormat, reply: std.sync.Sink<Result<platform_macos.StreamSink, str>> }
+    Pause { paused: bool }
+    Stop
+}
+
+fn MacCommand.release(move c: MacCommand) {
+    match move c { .Start { reply, .. } => std.sync.Sink.release(move reply), .Pause { .. } | .Stop => () }
+}
+
+linear struct MacMedia {
+    commands: std.sync.Sink<MacCommand>
+    /// Frames are dropped until the next keyframe.
+    desynced: Shared<std.sync.Atomic<bool>>
+    /// Where sound goes. Empty until video has started the decoder.
+    decoder: Shared<std.sync.Mutex<Vec<platform_macos.StreamSink>>>
+}
+
+fn MacMedia.new(move commands: std.sync.Sink<MacCommand>) -> MacMedia {
+    MacMedia { commands: move commands, desynced: Shared.new_atomic<bool>(true), decoder: Shared.new_mutex(Vec.new_linear<platform_macos.StreamSink>()) }
+}
+
+fn MacMedia.share(m: MacMedia) -> MacMedia { MacMedia { commands: m.commands.share(), desynced: m.desynced.share(), decoder: m.decoder.share() } }
+
+fn MacMedia.release(move m: MacMedia) needs { MediaHost } {
+    let MacMedia { commands, desynced, decoder } = move m
+    std.sync.Sink.release(move commands)
+    Shared.release_atomic(move desynced)
+    Shared.release_mutex_with(move decoder) { move last => last.drain_with { move sink => release_sink(move sink) } }
+}
+
+priv fn release_sink(move sink: platform_macos.StreamSink) needs { MediaHost } { if std.os.target() is .MacOs { sink.release() } else { foreign(move sink) } }
+
+/// False when the thread that owns the decoder has ended.
+fn MacMedia.ask(m: MacMedia, move command: MacCommand) -> bool {
+    match move m.commands.try_send(move command) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+            false
+        }
+    }
+}
+
+fn MacMedia.set_paused(m: MacMedia, paused: bool) {
+    if !paused { m.set_desynced(true) }
+    let _ = m.ask(.Pause { paused })
+}
+
+fn MacMedia.set_desynced(m: MacMedia, desynced: bool) { m.desynced.with { flag => flag.store(desynced, .Release) } }
+
+fn MacMedia.is_desynced(m: MacMedia) -> bool { m.desynced.with { flag => flag.load(.Acquire) } }
+
+/// How reports name a codec's decoder.
+struct MacNames { codec: str, short: str, word: str, unit: str, queue: str }
+
+fn MediaVideoCodec.mac_names(c: MediaVideoCodec) -> MacNames {
+    match c {
+        .H264 => MacNames { codec: "h264", short: "H.264", word: "", unit: "an H.264 access unit", queue: "videotoolbox" }
+        .H265 => MacNames { codec: "h265", short: "HEVC", word: "HEVC ", unit: "an H.265 access unit", queue: "videotoolbox-hevc" }
+        .Av1 => MacNames { codec: "av1", short: "AV1", word: "AV1 ", unit: "an AV1 temporal unit", queue: "videotoolbox-av1" }
+    }
+}
+
+fn MacNames.loss_reason(n: MacNames, status: Option<i32>) -> str {
+    let .Some(code) = status else { return "VideoToolbox produced no decoded ${n.word}pixel buffer" }
+    if n.codec == "h264" && code == BAD_DATA { "VideoToolbox rejected damaged H.264 data" } else { "VideoToolbox lost ${n.word}decoder synchronization" }
+}
+
+fn MacNames.failure(n: MacNames, failure: platform_macos.BackendFailure) -> str {
+    if n.codec == "h264" { return "${failure.message}; the Qt Metal stream view requires hardware decoding" }
+    "${failure.subsystem.name()} failed while decoding ${n.short}: ${failure.message}"
+}
+
+fn MacNames.refused_update(n: MacNames) -> str {
+    let what = match n.codec { "h264" => "H.264 parameter-set", "h265" => "H.265 parameter-set", _ => "AV1 sequence-header" }
+    "rejected $what update; waiting for a clean keyframe"
+}
+
+fn mac_timing(timestamp: u64, clock_rate_hz: u32, fps: u32) -> platform_macos.FrameTiming {
+    let timescale: i32 = if clock_rate_hz == 0 || clock_rate_hz > 0x7fff_ffff { 90_000 } else { clock_rate_hz.to_i32() }
+    platform_macos.FrameTiming {
+        presentation_value: std.num.min(timestamp, 0x7fff_ffff_ffff_ffff).to_i64(), duration_value: timescale.to_i64() / std.num.max(fps, 1).to_i64(), timescale
+    }
+}
+
+/// One thread's hold on the session.
+linear struct MacFeed {
+    pipeline: MediaPipeline
+    media: MacMedia
+}
+
+fn MacFeed.release(move f: MacFeed) needs { MediaHost } {
+    let MacFeed { pipeline, media } = move f
+    pipeline.release()
+    media.release()
+}
+
+/// Drops frames until a keyframe, and asks for one unless that was already done.
+fn MacFeed.desync(f: MacFeed, mid: str, move reason: str) {
+    f.media.set_desynced(true)
+    if f.pipeline.claim_keyframe_request() { f.pipeline.report(.RequestKeyframe { mid: mid.clone(), reason }) }
+}
+
+fn MacFeed.run_video(f: MacFeed) needs { MediaHost } {
+    let p = f.pipeline
+    let names = p.stream.codec.mac_names()
+    let formats = MacFormats.new(p.stream)
+    let decoder = Vec.new_linear<platform_macos.StreamSink>()
+    defer decoder.drain_with { move sink => sink.release() }
+    let playing = false
+    while p.video.pop() is .Some(frame) {
+        if p.is_paused() { continue }
+        if decoder.len() != 0 { if !f.check(decoder[0], frame.mid, names) { return } }
+        match formats.step(frame, f.media.is_desynced()) {
+            .Skip => continue,
+            .Wait { reason, note } => {
+                if !note.is_empty() { protocol.log.log_async("WARN", "videotoolbox", note) }
+                f.desync(frame.mid, reason)
+                continue
+            }
+            .Refused { reason, message } => {
+                p.report(.DecoderError { codec: names.codec.clone(), message })
+                f.desync(frame.mid, reason)
+                continue
+            }
+            .Start(format) => match move (try f.start_decoder(format, names)) {
+                .Ok(sink) => {
+                    f.media.decoder.with_mutex { mut known => known.push_linear(sink.share()) }
+                    decoder.push_linear(move sink)
+                    formats.commit(format)
+                }
+                .Err(e) => {
+                    p.report(.DecoderError { codec: names.codec.clone(), message: e.message })
+                    return
+                }
+            },
+            .Update(format) => match try reconfigure(decoder[0], format) {
+                .Ok(_) => formats.commit(format),
+                .Err(e) => {
+                    protocol.log.log_async("WARN", "videotoolbox", "kept the last working ${names.short} decoder: ${e.message()}")
+                    f.desync(frame.mid, names.refused_update())
+                    continue
+                }
+            },
+            .Submit => (),
+        }
+        f.media.set_desynced(false)
+        p.allow_keyframe_request()
+        match try submit(decoder[0], frame, formats.framing, p.stream) {
+            .Ok(.Accepted) => p.report(frame.accepted()),
+            .Ok(.Paused) => (),
+            .Ok(.Backpressured | .ReplacedOldest) => {
+                p.report(.QueueDropped { media: names.queue.clone(), count: 1 })
+                f.desync(frame.mid, "VideoToolbox ${names.word}decode queue backpressure")
+            }
+            .Err(e) => f.desync(frame.mid, "VideoToolbox rejected ${names.unit}: ${e.message()}"),
+        }
+        if !playing {
+            let stats = decoder[0].stats()
+            playing = stats.video_presented > 0 || stats.video_metal_completed > 0
+            if playing { p.report(.PlaybackStarted { backend: if names.word.is_empty() { "VideoToolbox/Metal" } else { "VideoToolbox ${names.word.trim()}/Metal" } }) }
+        }
+    }
+}
+
+/// Passes on what the decoder lost since the last frame. False when it has failed for good.
+priv fn MacFeed.check(f: MacFeed, sink: platform_macos.StreamSink, mid: str, names: MacNames) -> bool {
+    let lost: Option<platform_macos.VideoDecodeLoss> = .None
+    while sink.pop_video_decode_loss() is .Some(loss) { lost = .Some(loss) }
+    if lost is .Some(loss) { f.desync(mid, names.loss_reason(loss.status)) }
+    let .Some(failure) = sink.fatal_failure() else { return true }
+    f.pipeline.report(.DecoderError { codec: names.codec.clone(), message: names.failure(failure) })
+    if names.codec != "h264" { f.desync(mid, "VideoToolbox ${names.word}backend failed") }
+    false
+}
+
+/// Has the owning thread start the decoder, which can hang inside VideoToolbox.
+priv fn MacFeed.start_decoder(f: MacFeed, format: platform_macos.VideoFormat, names: MacNames) -> platform_macos.StreamSink needs { MediaHost } fails { MediaError } {
+    let reply = std.sync.Channel.new<Result<platform_macos.StreamSink, str>>(1)
+    defer std.sync.Channel.close_drain(move reply) { move late => match move late { .Ok(sink) => sink.release(), .Err(_) => () } }
+    if !f.media.ask(.Start { format: format.clone(), reply: reply.sink() }) { fail MediaError { message: "the VideoToolbox host is no longer running" } }
+    match move reply.recv_timeout(DECODER_START_TIMEOUT_NS) {
+        .Ok(started) => match move started { .Ok(sink) => sink, .Err(message) => fail MediaError { message } },
+        .Err(_) => fail MediaError { message: "VideoToolbox ${names.word}initialization timed out on the main thread" },
+    }
+}
+
+priv fn reconfigure(sink: platform_macos.StreamSink, format: platform_macos.VideoFormat) needs { MediaHost } fails { platform_macos.BackendError } {
+    match format {
+        .H264(h264) => sink.reconfigure_h264(h264.clone())?,
+        .H265(h265) => sink.reconfigure_h265(h265.clone())?,
+        .Av1(av1) => sink.reconfigure_av1(av1.clone())?,
+    }
+}
+
+priv fn submit(sink: platform_macos.StreamSink, frame: EncodedFrame, framing: platform_macos.H264Framing, stream: MediaStreamConfig) -> platform_macos.SubmitOutcome needs { MediaHost } fails { platform_macos.BackendError } {
+    let timing = mac_timing(frame.timestamp, frame.clock_rate_hz, stream.fps)
+    match stream.codec {
+        .H264 => sink.submit_h264(frame.data, framing, timing)?,
+        .H265 => sink.submit_h265(frame.data, framing, timing)?,
+        .Av1 => sink.submit_av1(frame.data, timing)?,
+    }
+}
+
+fn MacFeed.run_audio(f: MacFeed) needs { MediaHost } {
+    let p = f.pipeline
+    let configured: u8 = 2
+    let output = Vec.new_linear<platform_macos.StreamSink>()
+    defer output.drain_with { move sink => sink.release() }
+    while p.audio.pop() is .Some(frame) {
+        if p.is_paused() { continue }
+        let .Opus { channels: sent } = frame.codec else { continue }
+        if output.len() == 0 {
+            f.media.decoder.with_mutex { known => if known.len() != 0 { output.push_linear(known[0].share()) } }
+            if output.len() == 0 { continue }
+        }
+        let sink = output[0]
+        // The video thread reports this and ends the stream.
+        if sink.fatal_failure().is_some() { continue }
+        let channels = std.num.clamp(sent, 1, 2)
+        if channels != configured {
+            match try sink.reconfigure_audio(platform_macos.AudioFormat { sample_rate: 48_000, channels }) {
+                .Ok(_) => configured = channels,
+                .Err(e) => {
+                    p.report(.DecoderError { codec: "opus", message: e.message() })
+                    continue
+                }
+            }
+        }
+        match try sink.submit_opus(frame.data) {
+            .Ok(.ReplacedOldest) => p.report(.QueueDropped { media: "coreaudio", count: 1 }),
+            .Ok(_) => (),
+            .Err(e) => if !p.is_stopped() { p.report(.DecoderError { codec: "opus", message: e.message() }) },
+        }
+    }
+}
+
+/// The thread that hands decoded frames to Qt.
+priv linear struct MacPublisher {
+    stopped: Shared<std.sync.Atomic<bool>>
+    ready: std.sync.Channel<()>
+    producer: platform_macos.EmbeddedFrameProducer
+    frames: GraphicsFramePublisher
+}
+
+priv fn MacPublisher.release(move m: MacPublisher) needs { MediaHost } {
+    let MacPublisher { stopped, ready, producer, frames } = move m
+    Shared.release_atomic(move stopped)
+    ready.release()
+    producer.release()
+    frames.release()
+}
+
+priv fn MacPublisher.run(m: MacPublisher) needs { MediaHost } {
+    while (try m.ready.recv()) is .Ok(_) {
+        if m.stopped.with({ flag => flag.load(.Acquire) }) { return }
+        let .Some(decoded) = m.producer.acquire_latest() else { continue }
+        match m.frames.context() {
+            .Some(lease) => { let _ = try m.frames.publish(lease, .Metal(move decoded)) }
+            .None => decoded.release(),
+        }
+    }
+}
+
+/// A running decoder and the thread that publishes its frames.
+priv linear struct MacRunning {
+    backend: platform_macos.MacOsBackend
+    ready: std.sync.Sink<()>
+    publisher: std.sys.Thread<()>
+}
+
+priv fn MacRunning.stop(move r: MacRunning) needs { MediaHost } {
+    let MacRunning { backend, ready, publisher } = move r
+    backend.stop()
+    // Wakes the publisher, which then sees that the session has stopped.
+    let _ = ready.try_send(())
+    std.sync.Sink.release(move ready)
+    std.sys.Thread.join(move publisher)
+}
+
+/// The thread that owns the decoder.
+priv linear struct MacHost {
+    commands: std.sync.Channel<MacCommand>
+    pipeline: MediaPipeline
+    frames: GraphicsFramePublisher
+    audio_device: str
+}
+
+priv fn MacHost.release(move h: MacHost) needs { MediaHost } {
+    let MacHost { commands, pipeline, frames, .. } = move h
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+    pipeline.release()
+    frames.release()
+}
+
+priv fn MacHost.run(h: MacHost) needs { MediaHost } {
+    let running = Vec.new_linear<MacRunning>()
+    defer running.drain_with { move r => r.stop() }
+    let paused = false
+    loop {
+        match move (try h.commands.recv()) {
+            .Err(_) => return,
+            .Ok(command) => match move command {
+                .Stop => return,
+                .Pause { paused: wanted } => {
+                    let changed = if running.len() == 0 { true } else { match try running[0].backend.set_paused(wanted) { .Ok(_) => true, .Err(_) => false } }
+                    if changed { paused = wanted }
+                }
+                .Start { format, reply } => {
+                    let answer: Result<platform_macos.StreamSink, str> = match move (try h.start(format, paused)) {
+                        .Ok(started) => {
+                            let sink = started.backend.sink()
+                            running.push_linear(move started)
+                            .Ok(move sink)
+                        }
+                        .Err(e) => .Err(e.message),
+                    }
+                    match move reply.try_send(move answer) {
+                        .Ok(_) => (),
+                        .Err(refused) => {
+                            let late = match move refused { .Full { item } => item, .Closed { item } => item }
+                            match move late { .Ok(sink) => sink.release(), .Err(_) => () }
+                        }
+                    }
+                    std.sync.Sink.release(move reply)
+                }
+            },
+        }
+    }
+}
+
+/// The decoder, signalling `ready` for each frame, and where its frames wait.
+priv fn MacHost.open(h: MacHost, format: platform_macos.VideoFormat, paused: bool, ready: std.sync.Channel<()>) -> (platform_macos.MacOsBackend, platform_macos.EmbeddedFrameProducer) needs { MediaHost } fails { MediaError } {
+    let config = platform_macos.EmbeddedBackendConfig {
+        video: format.clone(), audio: platform_macos.AudioFormat { sample_rate: 48_000, channels: 2 }
+        audio_output_device: if h.audio_device.is_empty() { .None } else { .Some(h.audio_device.clone()) }, queues: platform_macos.QueueLimits.default()
+    }
+    let backend = platform_macos.MacOsBackend.start_embedded(config, h.pipeline.output.muted.share(), ready.sink()) catch { e => fail MediaError { message: e.message() } }
+    errdefer backend.stop()
+    backend.set_paused(paused) catch { e => fail MediaError { message: e.message() } }
+    let .Some(producer) = backend.frame_producer() else { fail MediaError { message: "VideoToolbox has no embedded frame producer" } }
+    (move backend, move producer)
+}
+
+priv fn MacHost.start(h: MacHost, format: platform_macos.VideoFormat, paused: bool) -> MacRunning needs { MediaHost } fails { MediaError } {
+    let ready = std.sync.Channel.new<()>(1)
+    let opened = match move (try h.open(format, paused, ready)) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            ready.release()
+            fail e
+        }
+    }
+    let (backend, producer) = move opened
+    let wake = ready.sink()
+    let publisher = MacPublisher { stopped: h.pipeline.stopped.share(), ready: move ready, producer: move producer, frames: h.frames.share() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-embedded-videotoolbox-publisher") }
+    let spawned = std.sys.Thread.spawn<MacPublisher, ()>(move publisher, options) { move m =>
+        m.run()
+        m.release()
+    }
+    match move spawned {
+        .Ok(thread) => MacRunning { backend: move backend, ready: move wake, publisher: move thread },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            std.sync.Sink.release(move wake)
+            backend.stop()
+            fail MediaError { message: "failed to start the VideoToolbox frame publisher: $error" }
+        }
+    }
+}
+
+/// Starts the session's threads. The decoder itself starts when the stream first describes its format.
+fn MediaSession.start_embedded_macos(
+    output: OutputBuffers, feedback: std.sync.Sink<MediaFeedback>, commands: std.sync.Sink<HostCommand>, replay_bytes: Shared<std.sync.Atomic<u64>>
+    stream: MediaStreamConfig, audio_device: str, frames: GraphicsFramePublisher,
+) -> MediaSession needs { MediaHost } fails { MediaError } {
+    let decodes_444 = stream.codec == .H265 && stream.color_quality == .TenBit444 && platform_macos.probe_h265_444_ten_bit_hardware()
+    if stream.color_quality.is_444() && !decodes_444 { fail MediaError { message: "embedded VideoToolbox decode does not support negotiated 4:4:4 color" } }
+    let owner = std.sync.Channel.unbounded<MacCommand>()
+    let media = MacMedia.new(owner.sink())
+    let pipeline = MediaPipeline.new(output.share(), feedback.share(), commands.share(), replay_bytes.share(), stream.clone(), .Mac(media.share()))
+    let session = MediaSession { pipeline: move pipeline, frames: frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
+    let host = MacHost { commands: move owner, pipeline: session.pipeline.share(), frames: frames.share(), audio_device: audio_device.clone() }
+    let failed = session.start_mac_host(move host)
+    for video in [true, false] {
+        if failed.is_none() { failed = session.start_mac_feed(MacFeed { pipeline: session.pipeline.share(), media: media.share() }, video) }
+    }
+    media.release()
+    if failed is .Some(message) {
+        session.stop()
+        fail MediaError { message }
+    }
+    session
+}
+
+/// Answers why the thread could not start.
+priv fn MediaSession.start_mac_host(mut s: MediaSession, move host: MacHost) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some("opennow-embedded-videotoolbox-host") }
+    let spawned = std.sys.Thread.spawn<MacHost, ()>(move host, options) { move h =>
+        h.run()
+        h.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            .Some("failed to start embedded VideoToolbox host: $error")
+        }
+    }
+}
+
+priv fn MediaSession.start_mac_feed(mut s: MediaSession, move feeding: MacFeed, for_video: bool) -> Option<str> needs { MediaHost } {
+    let name = if for_video { "opennow-embedded-videotoolbox-submit" } else { "opennow-embedded-coreaudio-submit" }
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let spawned = std.sys.Thread.spawn<(MacFeed, bool), ()>((move feeding, for_video), options) { move job =>
+        let (feed, video) = move job
+        if video { feed.run_video() } else { feed.run_audio() }
+        feed.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (feed, _) = move arg
+            feed.release()
+            .Some("failed to start $name: $error")
+        }
+    }
+}

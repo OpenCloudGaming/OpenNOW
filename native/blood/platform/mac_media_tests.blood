@@ -1,0 +1,216 @@
+/// What the macOS session decides, on every system. Nothing here reaches VideoToolbox.
+namespace platform
+
+priv const SPS_PPS: [u8; 16] = [0, 0, 0, 1, 0x67, 0x64, 0, 0x29, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]
+
+priv fn unit(data: [u8], keyframe: bool) -> EncodedFrame {
+    EncodedFrame { mid: "video", codec: .H264, data: data.to_vec(), frame_index: .Some(1), timestamp: 3000, clock_rate_hz: 90_000, keyframe, contiguous: true, ssrc: .None }
+}
+
+priv fn formats_of(codec: MediaVideoCodec) -> MacFormats { MacFormats.new(MediaStreamConfig { codec, ..MediaStreamConfig.new() }) }
+
+priv fn h264_sets(step: MacStep) -> str {
+    match step {
+        .Start(.H264(format)) => "start ${std.enc.hex_str(format.parameter_sets.sequence())} ${std.enc.hex_str(format.parameter_sets.picture())}",
+        .Update(.H264(format)) => "update ${std.enc.hex_str(format.parameter_sets.sequence())} ${std.enc.hex_str(format.parameter_sets.picture())}",
+        .Submit => "submit", .Skip => "skip", .Wait { reason, .. } => reason.clone(), .Refused { message, .. } => message.clone(), _ => "other",
+    }
+}
+
+/// Runs a step and lets the decoder take what it asks for.
+priv fn advance(mut formats: MacFormats, frame: EncodedFrame, desynced: bool) -> str {
+    let step = formats.step(frame, desynced)
+    let said = h264_sets(step)
+    match step { .Start(format) | .Update(format) => formats.commit(format.clone()), _ => () }
+    said
+}
+
+test "H.264 parameter sets are found in an Annex B access unit" {
+    let (framing, sets) = parameter_sets_in([0, 0, 0, 1, 0x67, 0x64, 0, 0x29, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 1], .H264)?
+    assert framing == .AnnexB
+    assert sets == [.Some([0x67, 0x64, 0, 0x29]), .Some([0x68, 0xee, 0x3c, 0x80])]
+}
+
+test "H.265 parameter sets are found in an Annex B access unit" {
+    let (framing, sets) = parameter_sets_in([0, 0, 0, 1, 0x40, 1, 0x0c, 0, 0, 1, 0x42, 1, 1, 0, 0, 0, 1, 0x44, 1, 0xc0, 0, 0, 1, 0x26, 1], .H265)?
+    assert framing == .AnnexB
+    assert sets == [.Some([0x40, 1, 0x0c]), .Some([0x42, 1, 1]), .Some([0x44, 1, 0xc0])]
+}
+
+test "H.264 sets from separate AVCC access units start the decoder together" {
+    let formats = formats_of(.H264)
+    assert advance(mut formats, unit([0, 0, 0, 2, 0x67, 1], true), true) == "VideoToolbox is waiting for H.264 SPS/PPS"
+    assert advance(mut formats, unit([0, 0, 0, 2, 0x68, 2], true), true) == "start 6701 6802"
+    assert formats.framing == .Avcc
+}
+
+test "H.265 sets from separate HVCC access units start the decoder together" {
+    let formats = formats_of(.H265)
+    for data in [[0u8, 0, 0, 3, 0x40, 1, 1], [0, 0, 0, 3, 0x42, 1, 2]] {
+        assert formats.step(unit(data, true), true) == .Wait { reason: "VideoToolbox is waiting for H.265 VPS/SPS/PPS", note: "" }
+    }
+    assert formats.step(unit([0, 0, 0, 3, 0x44, 1, 3], true), true) is .Start(.H265(format)) && format.parameter_sets.sequence() == [0x42, 1, 2]
+}
+
+test "sets that arrive between keyframes are kept for the first decoder" {
+    let formats = formats_of(.H264)
+    assert advance(mut formats, unit([0, 0, 0, 1, 0x67, 1], false), true) == "skip"
+    assert advance(mut formats, unit([0, 0, 0, 1, 0x68, 2], true), true) == "start 6701 6802"
+}
+
+test "a lone new sequence set never joins the old picture set" {
+    let formats = formats_of(.H264)
+    assert advance(mut formats, unit(SPS_PPS, true), true) == "start 67640029 68ee3c80"
+    let lone = unit([0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x65, 1], true)
+    assert advance(mut formats, lone, false) == "submit"
+    assert advance(mut formats, lone, true) == "update 67640029 68ee3c80"
+}
+
+test "a format the decoder refused is forgotten" {
+    let formats = formats_of(.H264)
+    assert advance(mut formats, unit([0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2], true), true) == "start 6701 6802"
+    assert h264_sets(formats.step(unit([0, 0, 0, 1, 0x67, 3, 0, 0, 0, 1, 0x68, 4], true), false)) == "update 6703 6804"
+    assert advance(mut formats, unit([0, 0, 0, 1, 0x65, 5], true), true) == "update 6701 6802"
+}
+
+test "H.264 starts again after a gap, and H.265 only for new sets" {
+    let formats = formats_of(.H264)
+    assert advance(mut formats, unit(SPS_PPS, true), true).starts_with("start")
+    assert advance(mut formats, unit(SPS_PPS, true), false) == "submit"
+    assert advance(mut formats, unit(SPS_PPS, false), false) == "submit"
+    assert advance(mut formats, EncodedFrame { contiguous: false, ..unit(SPS_PPS, true) }, false).starts_with("update")
+    let hevc = formats_of(.H265)
+    let first = unit([0, 0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 2, 0, 0, 1, 0x44, 1, 3], true)
+    let second = unit([0, 0, 0, 1, 0x40, 1, 7, 0, 0, 1, 0x42, 1, 8, 0, 0, 1, 0x44, 1, 9], true)
+    match hevc.step(first, true) { .Start(format) => hevc.commit(format), _ => assert false }
+    assert hevc.step(first, true) == .Submit
+    assert hevc.step(unit([0, 0, 0, 1, 0x42, 1, 9, 0, 0, 0, 1, 0x26, 1], true), true) == .Submit
+    assert hevc.step(EncodedFrame { keyframe: false, ..second.clone() }, false) == .Submit
+    assert hevc.step(second, false) is .Update(.H265(_))
+}
+
+priv fn mac_refusal(codec: MediaVideoCodec, data: [u8]) -> str {
+    let formats = formats_of(codec)
+    match formats.step(unit(data, true), true) { .Refused { reason, message } => "$reason: $message", _ => "" }
+}
+
+test "broken framing is refused with its reason" {
+    assert mac_refusal(.H264, [1, 0, 0, 1, 0x65]) == "invalid H.264 framing: H.264 access unit has invalid Annex B framing"
+    for empty in ["00000100000165", "000001", "00000000"] {
+        let data: Vec<u8> = []
+        data.push_hex_decoded(empty)?
+        assert mac_refusal(.H264, data) == "invalid H.264 framing: H.264 access unit contains an empty NAL unit"
+    }
+    assert mac_refusal(.H264, []) == "invalid H.264 framing: H.264 access unit is empty"
+    assert mac_refusal(.H264, [0, 0, 0, 9, 0x65]) == "invalid H.264 framing: H.264 access unit has invalid AVCC framing"
+    assert mac_refusal(.H265, [0, 0, 0]) == "invalid H.265 framing: H.265 access unit has truncated HVCC framing"
+}
+
+test "AV1 waits for a sequence header" {
+    let formats = formats_of(.Av1)
+    assert formats.step(unit([0x12, 0], false), true) == .Skip
+    for keyframe in [true, false] {
+        assert formats.step(unit([0x12, 0], keyframe), false) == .Wait { reason: "VideoToolbox is waiting for an AV1 sequence-header keyframe", note: "" }
+    }
+}
+
+test "AV1 starts on a sequence header and starts again only for another" {
+    let formats = formats_of(.Av1)
+    let frame = unit(T_AV1_SEQUENCE, true)
+    match formats.step(frame, true) { .Start(format) => formats.commit(format), _ => assert false }
+    assert formats.step(frame, true) == .Submit
+    formats.stream.height = 720
+    assert formats.step(EncodedFrame { keyframe: false, ..frame.clone() }, false) == .Submit
+    assert formats.step(frame, false) is .Update(.Av1(_))
+    formats.stream.height = 0
+    let size = "encoded video dimensions must fit positive signed 32-bit values"
+    assert formats.step(frame, false) == .Wait { reason: "rejected AV1 configuration update; waiting for a clean keyframe", note: "Rejected AV1 configuration update: $size" }
+    formats.committed = .None
+    assert formats.step(frame, false) == .Refused { reason: "invalid AV1 VideoToolbox configuration", message: "invalid AV1 VideoToolbox format: $size" }
+}
+
+test "HDR comes from what the server accepted, not from the bit depth" {
+    for color_quality in [MediaColorQuality.TenBit420, .TenBit444] {
+        let stream = MediaStreamConfig { color_quality, codec: .H265, ..MediaStreamConfig.new() }
+        assert stream.mac_color() == (.Bt709, .Sdr)
+        stream.hdr = true
+        assert stream.mac_color() == (.Bt2020, .Pq)
+        let format = stream.mac_h265_format(platform_macos.H265ParameterSets.new([0x40, 1, 1], [0x42, 1, 1], [0x44, 1, 1])?)
+        assert format.bit_depth == .Ten && format.transfer == .Pq && format.color_space == .Bt2020
+        assert (format.chroma == .Yuv444) == color_quality.is_444()
+    }
+}
+
+test "frame times keep the sender's clock" {
+    let timing = mac_timing(180_000, 90_000, 120)
+    assert timing.presentation_value == 180_000 && timing.duration_value == 750 && timing.timescale == 90_000
+    assert mac_timing(1, 0, 0).timescale == 90_000 && mac_timing(1, 0, 0).duration_value == 90_000
+    assert mac_timing(u64.MAX, u32.MAX, 60).timescale == 90_000 && mac_timing(u64.MAX, 1, 60).presentation_value == 0x7fff_ffff_ffff_ffff
+}
+
+test "decoder trouble is named for its codec" {
+    let h264 = MediaVideoCodec.H264.mac_names()
+    let hevc = MediaVideoCodec.H265.mac_names()
+    assert h264.loss_reason(.None) == "VideoToolbox produced no decoded pixel buffer"
+    assert h264.loss_reason(.Some(-12_909)) == "VideoToolbox rejected damaged H.264 data"
+    assert h264.loss_reason(.Some(-1)) == "VideoToolbox lost decoder synchronization"
+    assert hevc.loss_reason(.None) == "VideoToolbox produced no decoded HEVC pixel buffer"
+    assert hevc.loss_reason(.Some(-12_909)) == "VideoToolbox lost HEVC decoder synchronization"
+    let failure = platform_macos.BackendFailure { subsystem: .VideoToolbox, message: "gone" }
+    assert h264.failure(failure) == "gone; the Qt Metal stream view requires hardware decoding"
+    assert hevc.failure(failure) == "${failure.subsystem.name()} failed while decoding HEVC: gone"
+    assert h264.refused_update() == "rejected H.264 parameter-set update; waiting for a clean keyframe"
+}
+
+priv fn next_command(commands: std.sync.Channel<MacCommand>) -> str {
+    match move commands.try_recv() {
+        .Err(_) => "",
+        .Ok(command) => match move command {
+            .Pause { paused } => "pause $paused",
+            .Stop => "stop",
+            other => {
+                other.release()
+                "start"
+            }
+        },
+    }
+}
+
+test "pausing and stopping a macOS session reach the thread that owns its decoder" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let host = std.sync.Channel.unbounded<HostCommand>()
+        defer std.sync.Channel.close_drain(move host) { move command => command.release() }
+        let owner = std.sync.Channel.unbounded<MacCommand>()
+        defer std.sync.Channel.close_drain(move owner) { move command => command.release() }
+        let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer graphics.release()
+        let media = MacMedia.new(owner.sink())
+        defer media.release()
+        let pipeline = MediaPipeline.new(OutputBuffers.new(CapturedInputQueue.new()), feedback.sink(), host.sink(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Mac(media.share()))
+        let session = MediaSession { pipeline: move pipeline, frames: move frames, workers: Vec.new_linear<std.sys.Thread<()>>() }
+        let feed = MacFeed { pipeline: session.pipeline.share(), media: media.share() }
+        defer feed.release()
+        media.set_desynced(false)
+        session.set_paused(true)
+        assert next_command(owner) == "pause true" && !media.is_desynced()
+        feed.desync("video", "lost")
+        feed.desync("video", "lost again")
+        session.set_paused(false)
+        assert next_command(owner) == "pause false" && media.is_desynced()
+        feed.desync("video", "after the pause")
+        let control = session.control()
+        control.update_cursor("id", [1])
+        control.release()
+        session.stop()
+        assert next_command(owner) == "stop"
+        let asked: Vec<str> = []
+        while feedback.try_recv() is .Ok(report) { if report is .RequestKeyframe { reason, .. } { asked.push(reason) } }
+        assert asked == ["lost", "after the pause"]
+        while host.try_recv() is .Ok(command) {
+            assert !(command is .Cursor(_))
+            command.release()
+        }
+    } }
+}

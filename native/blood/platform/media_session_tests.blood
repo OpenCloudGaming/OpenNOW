@@ -65,7 +65,7 @@ priv fn frame_of(codec: MediaCodec, index: u32, data: [u8], keyframe: bool) -> E
 
 test "the video queue holds a quarter second within its limits" {
     assert video_queue_capacity(0) == 2
-    assert video_queue_capacity(60) == 15
+    for (fps, held) in [(30u32, 8u64), (60, 15), (120, 30), (240, 60)] { assert video_queue_capacity(fps) == held }
     assert video_queue_capacity(u32.MAX) == 60
 }
 
