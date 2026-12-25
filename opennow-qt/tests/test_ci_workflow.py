@@ -326,6 +326,12 @@ class CIWorkflowTest(unittest.TestCase):
                             self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
                             self.assertIn("            macos-arch: x86_64\n", source)
                         continue
+                    if runner == "windows-11-arm":
+                        # Runs the ARM64 tests it built. Blacksmith has no Windows ARM64 runner.
+                        self.assertEqual(workflow.name, "blood-windows.yml")
+                        self.assertIn("          - arch: arm64\n            runner: windows-11-arm\n", source)
+                        self.assertEqual(source.count("windows-11-arm"), 1)
+                        continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),
                     )
