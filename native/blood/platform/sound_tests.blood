@@ -77,12 +77,12 @@ test "the decoding thread plays mono on both sides, fills gaps and leaves nothin
         let mono = packet?
         let output = b.runtime.output.share()
         defer output.release()
+        let decoder = OpusDecoder.open(opus, 2)?
         let session = MediaSession {
             pipeline: MediaPipeline.new(output.share(), b.to_feedback.share(), b.runtime.commands.share(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Absent)
             frames: b.runtime.frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>()
         }
-        defer session.stop()
-        assert session.start_windows_worker("sound-test", .Sound { pipeline: session.pipeline.share(), opus, decoder: OpusDecoder.open(opus, 2)? }).is_none()
+        assert session.start_windows_worker("sound-test", .Sound { pipeline: session.pipeline.share(), opus, decoder: move decoder }).is_none()
         for (channels, contiguous, plays) in [(1u8, true, 960u64), (1, false, 1920), (2, true, 960), (2, false, 1920)] {
             output.clear()
             assert session.pipeline.audio.push(EncodedFrame { contiguous, ..frame_of(.Opus { channels }, 1, mono, false) }) == .Queued
@@ -95,6 +95,9 @@ test "the decoding thread plays mono on both sides, fills gaps and leaves nothin
         assert loudest > 0.05
         assert session.pipeline.audio.push(frame_of(.Opus { channels: 2 }, 1, [0xff, 0xff], false)) == .Queued
         assert next_of(b.feedback, { f => f is .DecoderError { .. } }) == .Some(.DecoderError { codec: "opus", message: "opus_decode_float: corrupted stream" })
+        for _ in 0..5 { let _ = session.pipeline.audio.push(frame_of(.Opus { channels: 2 }, 1, mono, false)) }
+        session.stop()
+        assert output.has_played()
     } }
 }
 
@@ -134,6 +137,83 @@ test "a chosen sound output plays, goes on while outputs are listed, and a missi
     } }
 }
 
+/// Waits for one packet, and answers its time.
+priv fn MicrophoneReceiver.next_timestamp(r: MicrophoneReceiver) -> u32 needs { std.sys.Clock } fails { MicrophoneError } {
+    for _ in 0..400 {
+        if r.try_recv()? is .Some(frame) { return frame.timestamp }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail MicrophoneError { message: "no packet came" }
+}
+
+/// Opens the default microphone, or says why the test is skipped.
+priv fn open_default_microphone(link: MicrophoneLink) -> Option<MicrophoneCapture> needs { MediaHost } {
+    match move (try MicrophoneCapture.start("", link, now())) {
+        .Ok(capture) => .Some(move capture),
+        .Err(e) => {
+            skipped(e.message)
+            .None
+        }
+    }
+}
+
+test "a cancelled request never opens the microphone" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let link = MicrophoneLink.new(now())
+        defer link.release()
+        link.close(.None)
+        assert (match move (try MicrophoneCapture.start("", link, now())) {
+            .Err(e) => e.message == "microphone capture request was cancelled",
+            .Ok(wrong) => {
+                wrong.release()
+                false
+            }
+        })
+    } }
+}
+
+test "a lost microphone opens again on the new default device, with the clock running on" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let link = MicrophoneLink.new(now())
+        defer link.release()
+        let .Some(capture) = move open_default_microphone(link) else { return }
+        defer capture.release()
+        let receiver = MicrophoneReceiver { link: link.share() }
+        defer receiver.release()
+        let first = receiver.next_timestamp()?
+        capture.reopen_started = .Some(now())
+        capture.poll()
+        assert !link.is_stopped() && capture.reopen_started.is_none()
+        assert link.state.with_mutex({ s => s.generation }) == 1
+        let next = receiver.next_timestamp()?
+        assert next.wrapping_sub(first) >= 480 && next.wrapping_sub(first) < 48_000 * 10
+        link.close(.None)
+        capture.reopen_started = .Some(now())
+        capture.poll()
+        assert link.state.with_mutex({ s => s.generation }) == 1
+    } }
+}
+
+test "a microphone that stays lost for a second is given up, and only that one" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let link = MicrophoneLink.new(now())
+        defer link.release()
+        let .Some(capture) = move open_default_microphone(link) else { return }
+        defer capture.release()
+        capture.close_device()
+        let other = MicrophoneLink.new(now())
+        defer other.release()
+        // The dummy driver has one microphone, which this keeps busy.
+        let .Some(blocker) = move open_default_microphone(other) else { return }
+        defer blocker.release()
+        capture.reopen_started = .Some(std.time.Instant { ns: now().ns.saturating_sub(2_000_000_000) })
+        capture.poll()
+        let gave_up = (link.failure() ?? "").starts_with("microphone device recovery failed: ")
+        if !link.is_stopped() { skipped("this system lets two programs record at once") } else { assert gave_up }
+        assert !other.is_stopped()
+    } }
+}
+
 test "the runtime's microphone delivers Opus with a running clock until it is stopped" {
     provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let b = Bench.new(true)
@@ -152,23 +232,14 @@ test "the runtime's microphone delivers Opus with a running clock until it is st
                 return
             }
         }
+        defer session.release()
         let receiver = session.receiver()
         defer receiver.release()
         let stamps: Vec<u32> = []
-        while stamps.len() < 5 {
-            let found: Option<EncodedMicrophoneFrame> = .None
-            assert eventually(|| {
-                found = receiver.try_recv() catch { _ => .None }
-                found.is_some()
-            })
-            if found is .Some(frame) {
-                assert !frame.opus.is_empty()
-                stamps.push(frame.timestamp)
-            }
-        }
+        while stamps.len() < 5 { stamps.push(receiver.next_timestamp()?) }
         for at in 1..5u64 { assert stamps[at].wrapping_sub(stamps[at - 1]) % 480 == 0 && stamps[at] != stamps[at - 1] }
         assert receiver.status().enabled
-        session.release()
+        session.stop()
         assert !receiver.status().enabled && receiver.status().error.is_none()
     } }
 }

@@ -57,9 +57,10 @@ fn MicrophoneCapture.start(device_id: str, link: MicrophoneLink, origin: std.tim
             audio.pause(device.id, false)
             let capture = MicrophoneCapture { audio: move audio, device: .Some(device), encoder: move worker, link: link.share(), origin, next_reopen: now() }
             capture.poll()
-            if capture.link.failure() is .Some(message) {
+            if capture.link.is_stopped() {
+                let why = capture.link.failure()
                 capture.release()
-                fail MediaError { message }
+                fail match why { .Some(message) => MediaError { message }, .None => cancelled() }
             }
             capture
         }
@@ -149,7 +150,7 @@ fn MicrophoneCapture.poll(mut m: MicrophoneCapture) needs { SoundHost, std.sys.C
     }
 }
 
-priv fn MicrophoneCapture.close_device(mut m: MicrophoneCapture) needs { SdlCalls } { if m.device.take() is .Some(device) { m.audio.close_capture(device) } }
+fn MicrophoneCapture.close_device(mut m: MicrophoneCapture) needs { SdlCalls } { if m.device.take() is .Some(device) { m.audio.close_capture(device) } }
 
 fn MicrophoneCapture.release(move m: MicrophoneCapture) needs { SdlCalls, std.sys.Threads } {
     m.close_device()
