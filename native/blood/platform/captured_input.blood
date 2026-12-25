@@ -165,18 +165,19 @@ priv fn CapturedState.admit(mut s: CapturedState, sample: CapturedInputSample) {
     s.pending.push_back(sample)
 }
 
+/// Runs for every mouse move while the queue is full, so it touches only what lies in front of the oldest one.
 priv fn CapturedState.drop_oldest_move(mut s: CapturedState) -> bool {
-    // Usually nothing but motion fills the queue, and moving every entry costs 2 us for each new one.
-    if s.pending.front() is .Some(oldest) && oldest.input is .MouseMove { .. } | .MouseAbsolute { .. } {
-        let _ = s.pending.pop_front()
-        return true
+    let index = 0u64
+    loop {
+        let .Some(sample) = s.pending.get(index) else { return false }
+        if sample.input is .MouseMove { .. } | .MouseAbsolute { .. } { break }
+        index += 1
     }
-    let dropped = false
-    for _ in 0..s.pending.len() {
-        let .Some(sample) = s.pending.pop_front() else { break }
-        if !dropped && sample.input is .MouseMove { .. } | .MouseAbsolute { .. } { dropped = true } else { s.pending.push_back(sample) }
-    }
-    dropped
+    let kept: Vec<CapturedInputSample> = []
+    for _ in 0..index { if s.pending.pop_front() is .Some(sample) { kept.push(sample) } }
+    let _ = s.pending.pop_front()
+    for back in 1..=kept.len() { s.pending.push_front(kept[kept.len() - back]) }
+    true
 }
 
 /// Lets go of everything the controller holds, also when the queue is full.
