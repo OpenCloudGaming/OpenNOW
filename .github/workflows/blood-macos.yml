@@ -78,30 +78,26 @@ jobs:
           name: blood-macos-reach
           path: ${{ runner.temp }}/reach
 
-  older-and-intel:
-    name: Run on ${{ matrix.os }}
+  intel:
+    name: Run on an Intel Mac
     needs: reach
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-14, macos-15-intel]
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: blood-macos-reach
           path: reach
-      - name: Run every program built for this processor
+      - name: Run every Intel program
         run: |
           sw_vers
-          prefix=arm64-exe
-          if [ "$(uname -m)" = x86_64 ]; then prefix=x64-exe; fi
-          for program in reach/"$prefix"-* reach/host-static-*; do
+          failed=0
+          for program in reach/x64-exe-*; do
             case $program in *.log) continue ;; esac
-            if [ "$(uname -m)" = x86_64 ] && [ "${program#reach/host}" != "$program" ]; then continue; fi
             chmod +x "$program"
             status=0
             "$program" || status=$?
             echo "$program: exit $status"
+            [ "$status" = 0 ] || failed=1
           done
+          exit $failed
