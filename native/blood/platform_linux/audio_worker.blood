@@ -153,14 +153,14 @@ priv fn AudioWorker.end(w: AudioWorker, link: AudioLink, backend: AudioBackend, 
 }
 
 /// Counts the packets the decoder refused.
-priv struct AudioRecovery {
+struct AudioRecovery {
     consecutive_rejections: u32 = 0
     rejections: u64 = 0
     resets: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
-priv enum AudioRecoveryAction { Skip, ResetDecoder, GiveUp }
+enum AudioRecoveryAction { Skip, ResetDecoder, GiveUp }
 
 fn AudioRecovery.record_decoded(mut r: AudioRecovery) { r.consecutive_rejections = 0 }
 
@@ -185,7 +185,7 @@ priv enum AudioWriteError {
 
 /// How often a stalled output may be reopened. Playing without a break for ten seconds restores
 /// the full budget.
-priv struct AudioOutputRetry {
+struct AudioOutputRetry {
     attempts: u32 = 0
     /// When the current run of accepted PCM began, and when it was last extended.
     accepted: Option<(u64, u64)> = .None
