@@ -17,6 +17,8 @@ permissions:
 
 env:
   BLOOD_CPU: generic
+  # The runners are set to UTC, which hides tests that only pass there.
+  TZ: Europe/Amsterdam
 
 jobs:
   core-gfn:

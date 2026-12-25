@@ -1,5 +1,14 @@
 namespace core_gfn.text
 
+/// The clock of a machine set to UTC, where the recordings were made. Requests name the local offset, and its
+/// digits change their length.
+pub layer UtcClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
 /// A recording made on Linux, with what Rust's `device_os`, `device_make`, `platform_name` and
 /// `bifrost_user_agent` answer on this system in place of their Linux values.
 pub fn on_this_system(recorded: str) -> str {

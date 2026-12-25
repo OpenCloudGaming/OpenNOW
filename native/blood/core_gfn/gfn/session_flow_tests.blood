@@ -8,7 +8,7 @@ test "runs of session calls match the recorded rust ones" {
     let path = provide { std.sys.SystemEnv } { std.sys.Env.var("GFN_SESSION_FLOWS") } ?? "core_gfn/gfn/testdata/flows.jsonl"
     let memory = core_app.keyring.Memory.new()
     defer core_app.keyring.Memory.release(move memory)
-    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()), core_gfn.text.UtcClock } {
         let (seen, calls, bad) = (0u64, 0u64, 0u64)
         for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
             if line.is_empty() { continue }

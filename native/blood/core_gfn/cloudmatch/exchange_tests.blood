@@ -164,7 +164,7 @@ priv fn play(case: core_app.json.Value) -> Vec<str> needs { base.net.Online, std
 /// Each line holds stored files, the steps with the server's answers, and what Rust did at each one.
 /// `CLOUDMATCH_EXCHANGES` names another file, for a larger run.
 test "scripted exchanges match the Rust service's" {
-    provide { Machine, core_app.requests.Current.Detached } {
+    provide { Machine, core_app.requests.Current.Detached, core_gfn.text.UtcClock } {
         let path = provide { std.sys.Host } { std.sys.Env.var("CLOUDMATCH_EXCHANGES") ?? "core_gfn/cloudmatch/testdata/exchanges.jsonl" }
         let (seen, bad) = (0u64, 0u64)
         for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
