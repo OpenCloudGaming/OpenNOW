@@ -9,7 +9,7 @@ with an unreachable store run on Linux alone. So do those with local files only,
 
 Each case starts from random, partly damaged files. Afterwards each build also reads what the other left.
 """
-import base64, hashlib, json, os, random, shutil, subprocess, sys
+import re, base64, hashlib, json, os, random, shutil, subprocess, sys
 
 RUST, BLOOD, WORK = sys.argv[1:4]
 CASES = int(sys.argv[4]) if len(sys.argv) > 4 else 300
@@ -156,7 +156,15 @@ def comparable(step, answer, created):
     # With two damaged files, the message names whichever the file system lists first; Blood sorts them.
     if step["op"] == "remove_all" and answer.startswith("err ") and "; " not in answer.replace("recovered; secure", ""):
         return "err " + answer[answer.rindex(" [") :]
-    return answer
+    # Rust adds which byte is wrong.
+    return re.sub(r"(in)?(valid|complete) utf-8 (byte )?sequence (of \d bytes )?from index \d+", "the file is not UTF-8", answer)
+
+
+def stored(items, answers):
+    """Stops when the keyring did not take the starting items, so that no build is blamed for a lost one."""
+    kept = [json.loads(answer[3:]) if answer.startswith("ok ") else answer for answer in answers[len(answers) - len(items) :]]
+    if items and kept != list(items.values()):
+        raise SystemExit(f"the keyring did not keep the starting items: {answers}")
 
 
 def item(op, service, user, **more):
@@ -184,7 +192,7 @@ for case in range(CASES):
     results = []
     for writer, reader in ((RUST, RUST), (BLOOD, BLOOD), (RUST, BLOOD), (BLOOD, RUST)):
         write(files)
-        run(RUST, clear + fill, environment)
+        stored(items, run(RUST, clear + fill + [item("get", service, user) for service, user in items], environment))
         answers = run(writer, steps, offline if unavailable else environment)
         after = left(files)
         identity = after.pop("device-identity.json", None)
