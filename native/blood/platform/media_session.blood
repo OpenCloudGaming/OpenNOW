@@ -8,12 +8,6 @@ priv fn video_queue_capacity(fps: u32) -> u64 { std.num.clamp((std.num.max(fps, 
 
 pub bundle MediaHost = { GraphicsHost, protocol.log.LogSink }
 
-/// What a session asks of the thread that owns the window and the audio device.
-enum HostCommand {
-    Pause { paused: bool }
-    Cursor { start_id: str, bytes: Vec<u8> }
-    Stop
-}
 
 /// What the network, decoder and control threads of a session share. Release every share.
 linear struct MediaPipeline {
@@ -32,11 +26,15 @@ linear struct MediaPipeline {
 }
 
 /// The decoder of the system this build is for.
-linear enum NativeMedia { Linux(LinuxMedia) }
+linear enum NativeMedia {
+    Linux(LinuxMedia)
+    /// Nothing decodes, in tests of what is built on a session.
+    Absent
+}
 
-priv fn NativeMedia.share(n: NativeMedia) -> NativeMedia { match n { .Linux(media) => .Linux(media.share()) } }
+priv fn NativeMedia.share(n: NativeMedia) -> NativeMedia { match n { .Linux(media) => .Linux(media.share()), .Absent => .Absent } }
 
-priv fn NativeMedia.release(move n: NativeMedia) needs { MediaHost } { match move n { .Linux(media) => media.release() } }
+priv fn NativeMedia.release(move n: NativeMedia) needs { MediaHost } { match move n { .Linux(media) => media.release(), .Absent => () } }
 
 fn MediaPipeline.new(
     move output: OutputBuffers, move feedback: std.sync.Sink<MediaFeedback>, move commands: std.sync.Sink<HostCommand>
@@ -170,17 +168,20 @@ pub fn MediaControl.unsubscribe_recording(c: MediaControl) { c.pipeline.recordin
 
 pub fn MediaControl.cut_recording(c: MediaControl, reason: protocol.RecordingCutReason) { c.pipeline.recording_tap.close(.Cut { reason }) }
 
-pub fn MediaControl.update_cursor(c: MediaControl, move start_id: str, move bytes: Vec<u8>) { let _ = c.pipeline.commands.try_send(.Cursor { start_id: move start_id, bytes: move bytes }) }
+pub fn MediaControl.update_cursor(c: MediaControl, move start_id: str, move bytes: Vec<u8>) {
+    let _ = ask_host(c.pipeline.commands, .Cursor(CursorUpdate { start_id: move start_id, bytes: move bytes }))
+}
 
 pub fn MediaControl.stop(c: MediaControl) needs { MediaHost } { c.pipeline.stop() }
 
 priv fn MediaPipeline.stop(p: MediaPipeline) needs { MediaHost } {
     if !p.close() { return }
-    match p.native { .Linux(media) => media.wake() }
+    match p.native { .Linux(media) => media.wake(), .Absent => () }
     p.recording_tap.close(.Cut { reason: .Interrupted })
     p.replay_tap.stop()
+    p.output.stop_microphone()
     p.output.clear()
-    let _ = p.commands.try_send(.Stop)
+    let _ = ask_host(p.commands, .Stop)
 }
 
 pub linear struct MediaSession {
@@ -202,9 +203,9 @@ pub fn MediaSession.set_paused(s: MediaSession, paused: bool) needs { MediaHost 
     p.audio.clear()
     p.output.clear()
     s.frames.clear()
-    match p.native { .Linux(media) => media.set_paused(paused) }
+    match p.native { .Linux(media) => media.set_paused(paused), .Absent => () }
     if !paused { p.allow_keyframe_request() }
-    let _ = p.commands.try_send(.Pause { paused })
+    let _ = ask_host(p.commands, .Pause { paused })
 }
 
 /// Stops the session and waits for its threads.

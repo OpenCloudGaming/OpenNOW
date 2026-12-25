@@ -10,7 +10,7 @@ priv linear struct Rig {
     commands: std.sync.Channel<HostCommand>
 }
 
-priv fn Rig.new(stream: MediaStreamConfig) -> Rig {
+priv fn Rig.new(stream: MediaStreamConfig) -> Rig needs { std.sys.Clock } {
     let feedback = std.sync.Channel.unbounded<MediaFeedback>()
     let commands = std.sync.Channel.unbounded<HostCommand>()
     let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
@@ -28,7 +28,22 @@ priv fn Rig.release(move r: Rig) needs { MediaHost } {
     media.release()
     graphics.release()
     feedback.release()
-    commands.release()
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+}
+
+/// The next request to the host thread, in short.
+priv fn Rig.command(r: Rig) -> str {
+    match move r.commands.try_recv() {
+        .Err(_) => "",
+        .Ok(command) => match move command {
+            .Pause { paused } => "pause $paused",
+            .Stop => "stop",
+            other => {
+                other.release()
+                "other"
+            }
+        },
+    }
 }
 
 priv fn Rig.next(r: Rig) -> Option<MediaFeedback> { match r.feedback.try_recv() { .Ok(found) => .Some(found), .Err(_) => .None } }
@@ -63,7 +78,7 @@ test "a session refuses frames while paused, once stopped, and in unknown codecs
         assert sink.push(frame_of(.Unsupported("vp9"), 1, [], true)) == .Unsupported
         r.session.set_paused(true)
         assert sink.push(frame_of(.H264, 1, [], false)) == .Paused
-        assert r.commands.try_recv() is .Ok(.Pause { paused: true })
+        assert r.command() == "pause true"
         r.session.set_paused(false)
         assert sink.push(frame_of(.H264, 1, [0, 0, 0, 1, 0x65], true)) == .Queued
         let control = r.session.control()
@@ -95,11 +110,11 @@ test "stopping twice acts on the window and the sound once" {
         let control = r.session.control()
         defer control.release()
         control.stop()
-        assert r.commands.try_recv() is .Ok(.Stop)
+        assert r.command() == "stop"
         assert r.session.pipeline.audio.pop().is_none() && r.session.pipeline.video.pop().is_none()
         let _ = r.session.pipeline.output.push_audio([0.25, -0.25])
         control.stop()
-        assert r.commands.try_recv() is .Err(_)
+        assert r.command().is_empty()
         assert !r.session.pipeline.output.audio.with_mutex { audio => audio.is_empty() }
     } }
 }
@@ -239,7 +254,7 @@ test "a Linux session decodes a stream and hands its pictures to Qt" {
         let feedback = std.sync.Channel.unbounded<MediaFeedback>()
         defer feedback.release()
         let commands = std.sync.Channel.unbounded<HostCommand>()
-        defer commands.release()
+        defer std.sync.Channel.close_drain(move commands) { move command => command.release() }
         let output = OutputBuffers.new(CapturedInputQueue.new())
         defer output.release()
         let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })

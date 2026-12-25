@@ -1,0 +1,359 @@
+/// What the engine starts sessions through, and the one thread that owns the microphone and lists sound outputs.
+namespace platform
+
+priv const START_TIMEOUT_NS: u64 = 10_000_000_000
+priv const CONTROL_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// A cursor the server sent, with the session it belongs to.
+@derive(Eq, Show)
+pub struct CursorUpdate {
+    pub start_id: str
+    pub bytes: Vec<u8>
+}
+
+/// What the runtime and its sessions ask of the host thread.
+linear enum HostCommand {
+    StartMicrophone { device_id: str, link: MicrophoneLink, reply: std.sync.Sink<Result<(), MediaError>> }
+    AudioDevices { reply: std.sync.Sink<Result<Vec<protocol.AudioDevice>, MediaError>>, pending: Shared<std.sync.Atomic<bool>> }
+    Pause { paused: bool }
+    Cursor(CursorUpdate)
+    Stop
+    Shutdown
+}
+
+fn HostCommand.release(move c: HostCommand) {
+    match move c {
+        .StartMicrophone { link, reply, .. } => {
+            link.release()
+            std.sync.Sink.release(move reply)
+        }
+        .AudioDevices { reply, pending } => finish_query(move reply, move pending),
+        .Pause { .. } | .Cursor(_) | .Stop | .Shutdown => (),
+    }
+}
+
+priv fn finish_query(move reply: std.sync.Sink<Result<Vec<protocol.AudioDevice>, MediaError>>, move pending: Shared<std.sync.Atomic<bool>>) {
+    pending.with { flag => flag.store(false, .Release) }
+    Shared.release_atomic(move pending)
+    std.sync.Sink.release(move reply)
+}
+
+/// False when the host thread has ended.
+fn ask_host(commands: std.sync.Sink<HostCommand>, move command: HostCommand) -> bool {
+    match move commands.try_send(move command) {
+        .Ok(_) => true,
+        .Err(refused) => {
+            match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RuntimeMode { Embedded, Test }
+
+/// A handle for each thread that starts or steers sessions. Release every share.
+pub linear struct MediaRuntime {
+    priv commands: std.sync.Sink<HostCommand>
+    priv query_pending: Shared<std.sync.Atomic<bool>>
+    priv output: OutputBuffers
+    priv paused: Shared<std.sync.Atomic<bool>>
+    priv replay_bytes: Shared<std.sync.Atomic<u64>>
+    priv probes: VideoProbes
+    priv frames: GraphicsFramePublisher
+    priv vulkan: Option<platform_linux.SharedVulkanDevice>
+    priv adapter: Option<platform_windows.WindowsAdapterLuid>
+    priv mode: RuntimeMode
+}
+
+/// The runtime's thread. Ask the runtime to shut down, then join it.
+pub linear struct MediaRuntimeHost { priv worker: Vec<std.sys.Thread<()>> }
+
+pub fn MediaRuntimeHost.join(move h: MediaRuntimeHost) needs { std.sys.Threads } {
+    let MediaRuntimeHost { worker } = move h
+    worker.drain_with { move thread => std.sys.Thread.join(move thread) }
+}
+
+priv linear struct HostLoop {
+    commands: std.sync.Channel<HostCommand>
+    output: OutputBuffers
+    cursors: Option<std.sync.Sink<CursorUpdate>>
+    mode: RuntimeMode
+}
+
+priv fn HostLoop.release(move h: HostLoop) {
+    let HostLoop { commands, output, cursors, .. } = move h
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+    output.stop_microphone()
+    output.release()
+    match move cursors { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
+}
+
+priv fn HostLoop.run(h: HostLoop) needs { Host } {
+    loop {
+        match move (try h.commands.recv()) {
+            .Err(_) => return,
+            .Ok(command) => match move command {
+                .Shutdown => return,
+                .Cursor(update) => match h.cursors { .Some(sink) => { let _ = sink.try_send(update) }, .None => () },
+                .StartMicrophone { device_id, link, reply } => {
+                    let message = if h.mode == .Test { "test media runtime has no microphone capture device" } else { microphone_refusal(device_id) }
+                    link.close(.None)
+                    link.release()
+                    let _ = reply.try_send(.Err(MediaError { message }))
+                    std.sync.Sink.release(move reply)
+                }
+                .AudioDevices { reply, pending } => {
+                    let _ = reply.try_send(if h.mode == .Test { .Ok([]) } else { try list_audio_devices() })
+                    finish_query(move reply, move pending)
+                }
+                .Stop => h.output.stop_microphone(),
+                .Pause { .. } => (),
+            },
+        }
+    }
+}
+
+priv fn microphone_refusal(device_id: str) -> str {
+    if !device_id.is_empty() { return "microphone device selection is not supported; select the default input device" }
+    "microphone capture is not available in the Blood backend yet"
+}
+
+priv fn list_audio_devices() -> Vec<protocol.AudioDevice> needs { Host } fails { MediaError } {
+    let found: Vec<protocol.AudioDevice> = []
+    match std.os.target() {
+        .Linux => {
+            let devices = platform_linux.audio_output_devices() catch { e => fail MediaError { message: e.message() } }
+            for device in devices { found.push(protocol.AudioDevice { id: device.id.clone(), name: device.name.clone() }) }
+        }
+        .MacOs => {
+            let devices = platform_macos.audio_output_devices() catch { e => fail MediaError { message: e.message() } }
+            for device in devices { found.push(protocol.AudioDevice { id: device.id.clone(), name: device.name.clone() }) }
+        }
+        _ => fail MediaError { message: "Native audio device enumeration is unavailable" }
+    }
+    found
+}
+
+priv fn start_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>, mode: RuntimeMode) -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
+    let commands = std.sync.Channel.unbounded<HostCommand>()
+    let runtime = MediaRuntime {
+        commands: commands.sink(), query_pending: Shared.new_atomic<bool>(false), output: OutputBuffers.new(move captured_input)
+        paused: Shared.new_atomic<bool>(false), replay_bytes: Shared.new_atomic<u64>(0), probes: VideoProbes.new(), frames: move frames, vulkan: move vulkan, adapter, mode
+    }
+    let host = HostLoop { commands: move commands, output: runtime.output.share(), cursors: move cursors, mode }
+    let worker = Vec.new_linear<std.sys.Thread<()>>()
+    let options = std.sys.Thread.Options { name: .Some("opennow-embedded-host") }
+    let spawned = std.sys.Thread.spawn<HostLoop, ()>(move host, options) { move h =>
+        h.run()
+        h.release()
+    }
+    match move spawned {
+        .Ok(thread) => worker.push_linear(move thread),
+        // Every command then answers that the host is no longer running.
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            protocol.log.log_async("ERROR", "media-runtime", "failed to start the embedded host: $error")
+            arg.release()
+        }
+    }
+    (MediaRuntimeHost { worker: move worker }, move runtime)
+}
+
+/// The runtime for pictures inside Qt. `cursors` gets the server's cursors, `vulkan` is Qt's Linux device and
+/// `adapter` its Windows graphics card.
+pub fn create_embedded_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>) -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
+    start_runtime(move frames, move captured_input, move cursors, move vulkan, adapter, .Embedded)
+}
+
+/// A runtime whose sessions have real queues, recording and replay, but no decoder and no sound device.
+pub fn create_test_runtime() -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
+    let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+    graphics.release()
+    start_runtime(move frames, CapturedInputQueue.new(), .None, .None, .None, .Test)
+}
+
+pub fn MediaRuntime.share(r: MediaRuntime) -> MediaRuntime {
+    MediaRuntime {
+        commands: r.commands.share(), query_pending: r.query_pending.share(), output: r.output.share(), paused: r.paused.share()
+        replay_bytes: r.replay_bytes.share(), probes: r.probes.share(), frames: r.frames.share()
+        vulkan: match r.vulkan { .Some(device) => .Some(device.share()), .None => .None }, adapter: r.adapter, mode: r.mode
+    }
+}
+
+pub fn MediaRuntime.release(move r: MediaRuntime) needs { Host } {
+    let MediaRuntime { commands, query_pending, output, paused, replay_bytes, probes, frames, vulkan, .. } = move r
+    std.sync.Sink.release(move commands)
+    Shared.release_atomic(move query_pending)
+    output.release()
+    Shared.release_atomic(move paused)
+    Shared.release_atomic(move replay_bytes)
+    probes.release()
+    frames.release()
+    match move vulkan { .Some(device) => if std.os.target() is .Linux { device.release() } else { foreign(move device) }, .None => () }
+}
+
+/// Stops the microphone and ends the host thread. Sessions stop on their own.
+pub fn MediaRuntime.shutdown(r: MediaRuntime) {
+    r.output.stop_microphone()
+    let _ = ask_host(r.commands, .Shutdown)
+}
+
+pub fn MediaRuntime.is_embedded(r: MediaRuntime) -> bool { r.mode == .Embedded }
+
+pub fn MediaRuntime.published_video_frames(r: MediaRuntime) -> Option<u64> { if r.is_embedded() { .Some(r.frames.published_frames()) } else { .None } }
+
+pub fn MediaRuntime.captured_input(r: MediaRuntime) -> CapturedInputQueue { r.output.captured_input.share() }
+
+/// Silences the sound without pausing anything. It outlasts the session.
+pub fn MediaRuntime.set_audio_muted(r: MediaRuntime, muted: bool) { r.output.muted.with { flag => flag.store(muted, .Release) } }
+
+/// Whether the next session starts paused.
+pub fn MediaRuntime.set_paused(r: MediaRuntime, paused: bool) { r.paused.with { flag => flag.store(paused, .Release) } }
+
+pub fn MediaRuntime.video_backends(r: MediaRuntime) -> Vec<protocol.VideoBackendCapability> needs { Host } {
+    if r.is_embedded() { r.probes.embedded(r.vulkan, r.adapter) } else { r.probes.standalone() }
+}
+
+pub fn MediaRuntime.graphics_adapters(r: MediaRuntime) -> Vec<protocol.GraphicsAdapterCapability> needs { Host } {
+    if !(std.os.target() is .Windows) { return [] }
+    platform_windows.graphics_adapter_capabilities(match r.adapter { .Some(luid) => .Some(luid.get()), .None => .None })
+}
+
+pub fn MediaRuntime.audio_devices(r: MediaRuntime) -> Vec<protocol.AudioDevice> fails { MediaError } {
+    if r.query_pending.with({ flag => flag.swap(true, .AcqRel) }) { fail MediaError { message: "native audio device enumeration is already in progress" } }
+    let reply = std.sync.Channel.new<Result<Vec<protocol.AudioDevice>, MediaError>>(1)
+    defer reply.release()
+    if !ask_host(r.commands, .AudioDevices { reply: reply.sink(), pending: r.query_pending.share() }) { fail MediaError { message: "native media host is no longer running" } }
+    match reply.recv_timeout(CONTROL_TIMEOUT_NS) {
+        .Ok(.Ok(devices)) => devices,
+        .Ok(.Err(e)) => fail e,
+        .Err(_) => fail MediaError { message: "native audio device enumeration timed out" },
+    }
+}
+
+/// Opens the microphone and stops the session before it. `device_id` must be empty, for the default input.
+pub fn MediaRuntime.start_microphone(r: MediaRuntime, device_id: str) -> MicrophoneSession needs { std.sys.Clock } fails { MediaError } {
+    let link = MicrophoneLink.new(std.time.Instant { ns: std.sys.Clock.now() })
+    let session = MicrophoneSession { link: link.share() }
+    errdefer session.release()
+    r.output.set_microphone(link)
+    let reply = std.sync.Channel.new<Result<(), MediaError>>(1)
+    defer reply.release()
+    if !ask_host(r.commands, .StartMicrophone { device_id: device_id.clone(), link: move link, reply: reply.sink() }) { fail MediaError { message: "native media host is no longer running" } }
+    match reply.recv_timeout(START_TIMEOUT_NS) {
+        .Ok(.Ok(_)) => session,
+        .Ok(.Err(e)) => fail e,
+        .Err(_) => fail MediaError { message: "native media host did not start microphone capture" },
+    }
+}
+
+/// Whether the settings may ask for `requested`, by name.
+pub fn MediaRuntime.validate_backend(r: MediaRuntime, requested: str) needs { Host } fails { MediaError } {
+    let name = setting_name(.Some(requested.clone()))
+    if platform_linux.HARDWARE_ONLY && (name == "software" || name == "ffmpeg") { fail MediaError { message: HARDWARE_ONLY_ERROR.clone() } }
+    if !r.is_embedded() || requested == "auto" { return }
+    let supported = match std.os.target() {
+        .Windows => requested == "d3d11",
+        .MacOs => requested == "videotoolbox",
+        .Linux => {
+            let wanted = if requested == "nvdec" { "cuda" } else if requested == "software" { "ffmpeg" } else { requested.clone() }
+            r.video_backends().any({ backend => backend.available && backend.backend == wanted })
+        }
+        _ => false,
+    }
+    if !supported { fail MediaError { message: "Backend $requested is not supported by this embedded stream view. Select Auto in Stream settings." } }
+}
+
+/// Refuses a colour profile that the stream's codec or this machine cannot show unchanged.
+priv fn MediaRuntime.validate_color(r: MediaRuntime, stream: MediaStreamConfig) needs { Host } fails { MediaError } {
+    let is_444 = stream.color_quality.is_444()
+    if stream.hdr {
+        if stream.codec == .H264 || stream.color_quality.bit_depth() != 10 { fail MediaError { message: "HDR requires a negotiated 10-bit HEVC or AV1 stream" } }
+        if is_444 && !r.supports_hdr_444(stream) {
+            fail MediaError { message: "HDR requires a negotiated 10-bit 4:2:0 stream unless HEVC 10-bit 4:4:4 hardware decode and GPU output are supported" }
+        }
+        if std.os.target() is .MacOs && (stream.codec != .H265 || !(if is_444 { platform_macos.probe_h265_hdr_444_hardware() } else { platform_macos.probe_h265_hdr_hardware() })) {
+            fail MediaError { message: "HDR requires a verified HEVC VideoToolbox and Metal output path" }
+        }
+    }
+    if stream.codec == .H264 && stream.color_quality != .EightBit420 || stream.codec == .Av1 && is_444 {
+        fail MediaError { message: "The negotiated codec and color profile cannot be preserved by the embedded decoder" }
+    }
+}
+
+fn MediaRuntime.supports_hdr_444(r: MediaRuntime, stream: MediaStreamConfig) -> bool needs { Host } {
+    if !r.is_embedded() || stream.codec != .H265 { return false }
+    match std.os.target() {
+        .Linux => match r.vulkan { .Some(device) => device.supports_format(.H265, .P410, stream.width, stream.height), .None => false },
+        .Windows => platform_windows.WindowsBackend.probe_for(.D3d11, r.adapter).supports_format(.H265, .Y410, true),
+        .MacOs => platform_macos.probe_h265_hdr_444_hardware(),
+        _ => false,
+    }
+}
+
+/// Starts a session. `requested` is the decoder setting, and `feedback` gets the session's reports.
+pub fn MediaRuntime.start_with_audio_device(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig, requested: str, audio_device: protocol.AudioOutputDevice) -> MediaSession needs { Host } fails { MediaError } {
+    r.validate_backend(requested)?
+    r.validate_color(stream)?
+    r.output.stop_microphone()
+    r.output.reset_microphone_clock()
+    let session = r.start_media(feedback, stream, requested, audio_device) catch { e => {
+        let _ = ask_host(r.commands, .Stop)
+        fail e
+    } }
+    if r.paused.with({ flag => flag.load(.Acquire) }) { session.set_paused(true) }
+    session
+}
+
+priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig, requested: str, audio_device: protocol.AudioOutputDevice) -> MediaSession needs { Host } fails { MediaError } {
+    if r.mode == .Test { return r.start_test(feedback, stream)? }
+    let device = (audio_device.device_name() ?? "").to_owned()
+    if std.os.target() is .Linux {
+        let selection = select_embedded_path(requested, r.probes.policy, shares_vulkan(r.vulkan, stream), stream, r.video_backends())
+        return MediaSession.start_embedded_linux(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames, selection, r.vulkan)?
+    }
+    fail MediaError { message: "embedded video is not available in the Blood backend on this system yet" }
+}
+
+priv fn MediaRuntime.start_test(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig) -> MediaSession needs { Host } fails { MediaError } {
+    let pipeline = MediaPipeline.new(r.output.share(), feedback.share(), r.commands.share(), r.replay_bytes.share(), stream.clone(), .Absent)
+    let session = MediaSession { pipeline: move pipeline, frames: r.frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
+    for video in [true, false] {
+        if session.start_consumer(video) is .Some(message) {
+            session.stop()
+            fail MediaError { message }
+        }
+    }
+    session
+}
+
+priv fn MediaPipeline.consume(p: MediaPipeline, video: bool) needs { std.sys.Clock } {
+    if video {
+        while p.video.pop() is .Some(frame) { p.report(frame.accepted()) }
+        return
+    }
+    while p.audio.pop().is_some() { () }
+}
+
+/// Empties one queue the way a decoder would. Answers why it could not start.
+priv fn MediaSession.start_consumer(mut s: MediaSession, video: bool) -> Option<str> needs { Host } {
+    let options = std.sys.Thread.Options { name: .Some(if video { "opennow-test-video-consumer" } else { "opennow-test-audio-consumer" }) }
+    let spawned = std.sys.Thread.spawn<(MediaPipeline, bool), ()>((s.pipeline.share(), video), options) { move job =>
+        let (pipeline, for_video) = move job
+        pipeline.consume(for_video)
+        pipeline.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (pipeline, _) = move arg
+            pipeline.release()
+            .Some("failed to start a test consumer: $error")
+        }
+    }
+}

@@ -1,0 +1,191 @@
+namespace platform
+
+priv fn ms(at: u64) -> std.time.Instant { std.time.Instant { ns: at * 1_000_000 } }
+
+priv fn tone(value: i16) -> [i16; 480] { [value; 480] }
+
+priv fn packet(timestamp: u32) -> EncodedMicrophoneFrame { EncodedMicrophoneFrame { opus: [1], timestamp } }
+
+priv fn next_timestamp(link: MicrophoneLink, at: u64) -> Option<u32> { match link.next_pcm(ms(at)) { .Frame(frame) => .Some(frame.timestamp), _ => .None } }
+
+priv fn MicrophoneLink.status(l: MicrophoneLink) -> MicrophoneStatus {
+    let receiver = MicrophoneReceiver { link: l.share() }
+    defer receiver.release()
+    receiver.status()
+}
+
+test "a stalled encoder skips sound older than 100 ms and keeps the clock of the rest" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    link.push_pcm(tone(1), 960, ms(0), ms(0))
+    link.push_pcm(tone(2), 48_000, ms(1000), ms(1000))
+    assert next_timestamp(link, 1000) == .Some(48_000)
+    assert link.status().dropped_pcm_frames == 1
+}
+
+test "a stalled network never gets old packets" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    link.push_encoded(packet(960), ms(0), 0, ms(0))
+    link.push_encoded(packet(48_000), ms(1000), 0, ms(1000))
+    assert link.receive(ms(1000))? == .Some(packet(48_000))
+    assert link.status().dropped_encoded_frames == 1
+    link.push_encoded(packet(999), ms(0), 0, ms(1000))
+    assert link.receive(ms(1000))? is .None
+    assert link.status().dropped_encoded_frames == 2
+}
+
+test "capture cuts exact frames and its clock wraps" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    let capture = CaptureAssembler.new(0)
+    capture.timestamp = u32.MAX - 239
+    capture.push(link, [11i16; 240], ms(0))
+    assert link.next_pcm(ms(0)) is .Wait
+    capture.push(link, [22i16; 720], ms(0))
+    let .Frame(first) = link.next_pcm(ms(0)) else { return assert false }
+    assert first.timestamp == u32.MAX - 239
+    assert first.samples[239] == 11 && first.samples[240] == 22 && first.samples[479] == 22
+    let .Frame(second) = link.next_pcm(ms(0)) else { return assert false }
+    assert second.timestamp == 240 && second.samples == tone(22)
+}
+
+test "half a frame keeps the age of its first sample" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    let capture = CaptureAssembler.new(0)
+    capture.push(link, [1i16; 240], ms(0))
+    capture.push(link, [2i16; 720], ms(1000))
+    let .Frame(frame) = link.next_pcm(ms(1000)) else { return assert false }
+    assert frame.timestamp == 480 && frame.samples == tone(2)
+    assert link.status().dropped_pcm_frames == 1
+}
+
+test "a full capture queue drops its oldest frame and leaves a gap in the clock" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    let capture = CaptureAssembler.new(0)
+    for value in 0..7 { capture.push(link, tone(value.to_i16()), ms(0)) }
+    assert link.status().dropped_pcm_frames == 2
+    let .Frame(frame) = link.next_pcm(ms(0)) else { return assert false }
+    assert frame.timestamp == 960 && frame.samples == tone(2)
+}
+
+test "the device's thread drops a frame instead of waiting for a busy queue" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    let capture = CaptureAssembler.new(0)
+    link.state.with_mutex { _ => capture.push(link, tone(1), ms(0)) }
+    assert link.status().dropped_pcm_frames == 1
+    let receiver = MicrophoneReceiver { link: link.share() }
+    defer receiver.release()
+    assert receiver.take_diagnostics().captured_pcm_frames == 1
+    capture.push(link, tone(2), ms(0))
+    assert next_timestamp(link, 0) == .Some(480)
+}
+
+test "the packet queue is bounded, and stopping drops what waits and what is on its way" {
+    let session = MicrophoneSession { link: MicrophoneLink.new(ms(0)) }
+    defer session.release()
+    let link = session.link
+    for timestamp in 0..7 { link.push_encoded(packet(timestamp.to_u32()), ms(0), 0, ms(0)) }
+    assert link.status().dropped_encoded_frames == 2
+    assert link.receive(ms(0))? == .Some(packet(2))
+    link.push_pcm(tone(1), 0, ms(0), ms(0))
+    session.stop()
+    link.push_encoded(packet(999), ms(0), 0, ms(0))
+    link.push_pcm(tone(2), 999, ms(0), ms(0))
+    assert !link.status().enabled
+    assert link.receive(ms(0))? is .None
+    assert link.next_pcm(ms(0)) is .Stopped
+}
+
+test "opening the device again drops sound from before, wherever it is" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    link.push_pcm(tone(1), 0, ms(0), ms(0))
+    let .Frame(in_flight) = link.next_pcm(ms(0)) else { return assert false }
+    link.push_pcm(tone(2), 480, ms(0), ms(0))
+    link.push_encoded(packet(480), ms(0), 0, ms(0))
+    link.flush_for_reopen(ms(10))
+    link.push_encoded(packet(in_flight.timestamp), in_flight.captured_at, in_flight.generation, ms(10))
+    assert link.next_pcm(ms(10)) is .Wait
+    assert link.receive(ms(10))? is .None
+    let status = link.status()
+    assert status.dropped_pcm_frames == 1 && status.dropped_encoded_frames == 2 && status.enabled
+    link.push_pcm(tone(3), 960, ms(10), ms(10))
+    let .Frame(fresh) = link.next_pcm(ms(10)) else { return assert false }
+    link.push_encoded(packet(fresh.timestamp), fresh.captured_at, fresh.generation, ms(10))
+    assert link.receive(ms(10))? == .Some(packet(960))
+}
+
+test "a failed device turns off its own session only" {
+    let session = MicrophoneSession { link: MicrophoneLink.new(ms(0)) }
+    defer session.release()
+    session.link.push_encoded(packet(0), ms(0), 0, ms(0))
+    session.link.close(.Some("device disconnected"))
+    assert (try session.link.receive(ms(0))) == .Err(MicrophoneError { message: "device disconnected" })
+    session.stop()
+    assert session.link.status() == MicrophoneStatus { enabled: false, error: .Some("device disconnected"), dropped_pcm_frames: 0, dropped_encoded_frames: 0 }
+    let next = MicrophoneSession { link: MicrophoneLink.new(ms(0)) }
+    defer next.release()
+    assert next.link.receive(ms(0))? is .None
+    assert next.link.status().error is .None
+}
+
+test "a microphone that delivers nothing for two seconds is reported" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    assert link.next_pcm(ms(1999)) is .Wait
+    assert link.next_pcm(ms(2000)) is .Stopped
+    assert link.status().error == .Some("microphone capture stopped delivering PCM")
+}
+
+test "the level tells silence from sound and starts over when read" {
+    let link = MicrophoneLink.new(ms(0))
+    defer link.release()
+    let receiver = MicrophoneReceiver { link: link.share() }
+    defer receiver.release()
+    link.measure(tone(0))
+    assert receiver.take_diagnostics() == MicrophoneDiagnostics { captured_pcm_frames: 0, encoded_frames: 0, signal_pcm_frames: 0, peak_pcm: 0 }
+    link.measure([5, i16.MIN, 7])
+    link.measure([9])
+    assert receiver.take_diagnostics() == MicrophoneDiagnostics { captured_pcm_frames: 0, encoded_frames: 0, signal_pcm_frames: 2, peak_pcm: 32_768 }
+    assert receiver.take_diagnostics().peak_pcm == 0
+}
+
+test "a waiting encoder wakes for a frame and for the stop" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let session = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: std.sys.Clock.now() }) }
+        let receiver = session.receiver()
+        defer receiver.release()
+        let spawned = std.sys.Thread.spawn<MicrophoneLink, u64>(session.link.share(), std.sys.Thread.Options {}) { move link =>
+            let seen = 0u64
+            while link.pop_pcm() is .Some(_) { seen += 1 }
+            link.release()
+            seen
+        }
+        match move spawned {
+            .Ok(worker) => {
+                let now = std.time.Instant { ns: std.sys.Clock.now() }
+                session.link.push_pcm(tone(1), 0, now, now)
+                while session.link.state.with_mutex({ s => !s.pcm.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                session.release()
+                assert std.sys.Thread.join(move worker) == 1
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.release()
+                session.release()
+                assert false
+            }
+        }
+        assert !receiver.status().enabled
+    }
+}
+
+test "a new capture goes on from the runtime's microphone clock" {
+    assert CaptureAssembler.new(0).timestamp == 0
+    assert CaptureAssembler.new(1_000_000_000).timestamp == 48_000
+    assert CaptureAssembler.new(100_000 * 1_000_000_000).timestamp == (100_000u64 * 48_000 % 0x1_0000_0000).to_u32()
+}

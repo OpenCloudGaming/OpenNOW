@@ -1,0 +1,311 @@
+/// The microphone's path from the capture device to the network: raw frames in, Opus out. Each step keeps
+/// only the newest 100 ms, and a stopped microphone gives nothing more.
+namespace platform
+
+pub const MICROPHONE_SAMPLE_RATE: u32 = 48_000
+/// 10 ms at 48 kHz, which the server asks for with `mic.frameSize:10`.
+pub const MICROPHONE_FRAME_SAMPLES: u64 = 480
+priv const MICROPHONE_QUEUE: u64 = 5
+priv const MAX_FRAME_AGE_NS: u64 = 100_000_000
+priv const PCM_WAIT_MS: i64 = 1_000
+priv const PCM_SILENCE_NS: u64 = 2_000_000_000
+
+@derive(Eq, Show)
+pub struct EncodedMicrophoneFrame {
+    pub opus: Vec<u8>
+    pub timestamp: u32
+}
+
+@derive(Eq, Show)
+pub struct MicrophoneStatus {
+    pub enabled: bool
+    pub error: Option<str>
+    pub dropped_pcm_frames: u64
+    pub dropped_encoded_frames: u64
+}
+
+/// Counters that tell a silent microphone from a broken encoder. They hold no sound and no names.
+@derive(Copy, Eq, Show)
+pub struct MicrophoneDiagnostics {
+    pub captured_pcm_frames: u64
+    pub encoded_frames: u64
+    pub signal_pcm_frames: u64
+    /// The loudest sample since the last look, as an absolute 16-bit value.
+    pub peak_pcm: u32
+}
+
+/// Why the microphone gives nothing.
+@derive(Eq, Show)
+pub struct MicrophoneError { pub message: str }
+
+@derive(Copy)
+struct PcmFrame {
+    samples: [i16; 480]
+    timestamp: u32
+    captured_at: std.time.Instant
+    generation: u64
+}
+
+priv struct EncodedPacket {
+    frame: EncodedMicrophoneFrame
+    captured_at: std.time.Instant
+}
+
+priv struct MicrophoneState {
+    pcm: std.VecDeque<PcmFrame>
+    encoded: std.VecDeque<EncodedPacket>
+    stopped: bool = false
+    error: Option<str> = .None
+    last_pcm: std.time.Instant
+    /// Goes up when the device is opened again, so that older sound is dropped wherever it is.
+    generation: u64 = 0
+}
+
+/// Counted outside the lock, because the device's own thread must not wait for it.
+priv struct MicrophoneCounters {
+    stopped: std.sync.Atomic<bool>
+    captured: std.sync.Atomic<u64>
+    encoded: std.sync.Atomic<u64>
+    signal: std.sync.Atomic<u64>
+    peak: std.sync.Atomic<u32>
+    dropped_pcm: std.sync.Atomic<u64>
+    dropped_encoded: std.sync.Atomic<u64>
+}
+
+/// What the device, the encoder and the network share. Release every share.
+linear struct MicrophoneLink {
+    state: Shared<std.sync.Mutex<MicrophoneState>>
+    counters: Shared<MicrophoneCounters>
+    bell: Shared<std.sync.Semaphore>
+}
+
+fn MicrophoneLink.new(now: std.time.Instant) -> MicrophoneLink {
+    MicrophoneLink {
+        state: Shared.new_mutex(MicrophoneState {
+            pcm: std.VecDeque.with_capacity<PcmFrame>(MICROPHONE_QUEUE), encoded: std.VecDeque.with_capacity<EncodedPacket>(MICROPHONE_QUEUE), last_pcm: now
+        })
+        counters: Shared.new(MicrophoneCounters {
+            stopped: std.sync.Atomic.new(false), captured: std.sync.Atomic.new(0u64), encoded: std.sync.Atomic.new(0u64), signal: std.sync.Atomic.new(0u64)
+            peak: std.sync.Atomic.new(0u32), dropped_pcm: std.sync.Atomic.new(0u64), dropped_encoded: std.sync.Atomic.new(0u64)
+        })
+        bell: Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+fn MicrophoneLink.share(l: MicrophoneLink) -> MicrophoneLink { MicrophoneLink { state: l.state.share(), counters: l.counters.share(), bell: l.bell.share() } }
+
+fn MicrophoneLink.release(move l: MicrophoneLink) {
+    let MicrophoneLink { state, counters, bell } = move l
+    Shared.release_mutex(move state)
+    Shared.release(move counters)
+    Shared.release(move bell)
+}
+
+fn MicrophoneLink.is_stopped(l: MicrophoneLink) -> bool { l.counters.with { c => c.stopped.load(.Acquire) } }
+
+/// Stops the microphone and drops what it still holds. The first reason given is the one kept.
+fn MicrophoneLink.close(l: MicrophoneLink, error: Option<str>) {
+    l.counters.with { c => c.stopped.store(true, .Release) }
+    l.state.with_mutex { mut s =>
+        if !s.stopped {
+            s.stopped = true
+            s.error = error.clone()
+            s.pcm.clear()
+            s.encoded.clear()
+        }
+    }
+    ring(l.bell)
+}
+
+/// Takes one frame from the device's thread. It never waits: a busy queue costs the frame.
+fn MicrophoneLink.push_pcm(l: MicrophoneLink, samples: [i16; 480], timestamp: u32, captured_at: std.time.Instant, now: std.time.Instant) {
+    if l.is_stopped() { return }
+    l.counters.with { c => { let _ = c.captured.fetch_add(1, .Relaxed) } }
+    let pushed = l.state.try_with_mutex { mut s =>
+        if s.stopped { return true }
+        s.last_pcm = now
+        let full = s.pcm.len() == MICROPHONE_QUEUE
+        if full { let _ = s.pcm.pop_front() }
+        s.pcm.push_back(PcmFrame { samples, timestamp, captured_at, generation: s.generation })
+        !full
+    }
+    if pushed != .Some(true) { l.counters.with { c => { let _ = c.dropped_pcm.fetch_add(1, .Relaxed) } } }
+    ring(l.bell)
+}
+
+/// What the encoder finds when it looks.
+priv enum NextPcm { Frame(PcmFrame), Wait, Stopped }
+
+fn MicrophoneLink.next_pcm(l: MicrophoneLink, now: std.time.Instant) -> NextPcm {
+    let expired = 0u64
+    let next = l.state.with_mutex { mut s =>
+        let found: NextPcm = if s.stopped { .Stopped } else { .Wait }
+        while s.pcm.pop_front() is .Some(frame) {
+            if now.ns.saturating_sub(frame.captured_at.ns) <= MAX_FRAME_AGE_NS {
+                found = .Frame(frame)
+                break
+            }
+            expired += 1
+        }
+        if found is .Wait && now.ns.saturating_sub(s.last_pcm.ns) >= PCM_SILENCE_NS { found = .Stopped }
+        found
+    }
+    if expired != 0 { l.counters.with { c => { let _ = c.dropped_pcm.fetch_add(expired, .Relaxed) } } }
+    if next is .Stopped && !l.is_stopped() { l.close(.Some("microphone capture stopped delivering PCM")) }
+    next
+}
+
+priv fn wait_briefly(bell: Shared<std.sync.Semaphore>) { bell.with { b => { let _ = b.acquire_timeout(1, std.time.millis(PCM_WAIT_MS)) } } }
+
+/// Waits for the encoder's next frame, or `None` once the microphone has stopped.
+fn MicrophoneLink.pop_pcm(l: MicrophoneLink) -> Option<PcmFrame> needs { std.sys.Clock } {
+    loop {
+        match l.next_pcm(std.time.Instant { ns: std.sys.Clock.now() }) {
+            .Frame(frame) => return .Some(frame),
+            .Stopped => return .None,
+            .Wait => (),
+        }
+        wait_briefly(l.bell)
+    }
+}
+
+/// Counts a frame that holds any sound at all, which is not the same as speech.
+fn MicrophoneLink.measure(l: MicrophoneLink, samples: [i16]) {
+    let peak = 0u32
+    for sample in samples {
+        let level = sample.to_i32()
+        peak = std.num.max(peak, (if level < 0 { -level } else { level }).to_u32())
+    }
+    if peak == 0 { return }
+    l.counters.with { c =>
+        let _ = c.signal.fetch_add(1, .Relaxed)
+        let seen = c.peak.load(.Relaxed)
+        while seen < peak {
+            let (current, swapped) = c.peak.compare_exchange(seen, peak, .Relaxed, .Relaxed)
+            if swapped { break }
+            seen = current
+        }
+    }
+}
+
+fn MicrophoneLink.push_encoded(l: MicrophoneLink, move frame: EncodedMicrophoneFrame, captured_at: std.time.Instant, generation: u64, now: std.time.Instant) {
+    l.counters.with { c => { let _ = c.encoded.fetch_add(1, .Relaxed) } }
+    let kept = l.state.with_mutex { mut s =>
+        if s.stopped { return true }
+        if s.generation != generation || now.ns.saturating_sub(captured_at.ns) > MAX_FRAME_AGE_NS { return false }
+        let full = s.encoded.len() == MICROPHONE_QUEUE
+        if full { let _ = s.encoded.pop_front() }
+        s.encoded.push_back(EncodedPacket { frame: move frame, captured_at })
+        !full
+    }
+    if !kept { l.counters.with { c => { let _ = c.dropped_encoded.fetch_add(1, .Relaxed) } } }
+}
+
+/// Drops everything recorded before the device was opened again.
+fn MicrophoneLink.flush_for_reopen(l: MicrophoneLink, now: std.time.Instant) {
+    let (pcm, encoded) = l.state.with_mutex { mut s =>
+        let held = (s.pcm.len(), s.encoded.len())
+        s.generation = s.generation.wrapping_add(1)
+        s.pcm.clear()
+        s.encoded.clear()
+        s.last_pcm = now
+        held
+    }
+    l.counters.with { c =>
+        let _ = c.dropped_pcm.fetch_add(pcm, .Relaxed)
+        let _ = c.dropped_encoded.fetch_add(encoded, .Relaxed)
+    }
+}
+
+fn MicrophoneLink.receive(l: MicrophoneLink, now: std.time.Instant) -> Option<EncodedMicrophoneFrame> fails { MicrophoneError } {
+    let expired = 0u64
+    let (found, error) = l.state.with_mutex { mut s =>
+        let found: Option<EncodedMicrophoneFrame> = .None
+        while s.encoded.pop_front() is .Some(packet) {
+            if now.ns.saturating_sub(packet.captured_at.ns) <= MAX_FRAME_AGE_NS {
+                found = .Some(packet.frame)
+                break
+            }
+            expired += 1
+        }
+        (found, s.error.clone())
+    }
+    if expired != 0 { l.counters.with { c => { let _ = c.dropped_encoded.fetch_add(expired, .Relaxed) } } }
+    if error is .Some(message) { fail MicrophoneError { message } }
+    found
+}
+
+/// One use of the microphone. Releasing it stops the capture.
+pub linear struct MicrophoneSession { priv link: MicrophoneLink }
+
+/// The network's end of a microphone session.
+pub linear struct MicrophoneReceiver { priv link: MicrophoneLink }
+
+pub fn MicrophoneSession.receiver(s: MicrophoneSession) -> MicrophoneReceiver { MicrophoneReceiver { link: s.link.share() } }
+
+pub fn MicrophoneSession.stop(s: MicrophoneSession) { s.link.close(.None) }
+
+pub fn MicrophoneSession.release(move s: MicrophoneSession) {
+    let MicrophoneSession { link } = move s
+    link.close(.None)
+    link.release()
+}
+
+pub fn MicrophoneReceiver.share(r: MicrophoneReceiver) -> MicrophoneReceiver { MicrophoneReceiver { link: r.link.share() } }
+
+pub fn MicrophoneReceiver.release(move r: MicrophoneReceiver) {
+    let MicrophoneReceiver { link } = move r
+    link.release()
+}
+
+/// The next encoded frame, if one is ready. Fails once the capture has broken down.
+pub fn MicrophoneReceiver.try_recv(r: MicrophoneReceiver) -> Option<EncodedMicrophoneFrame> needs { std.sys.Clock } fails { MicrophoneError } {
+    r.link.receive(std.time.Instant { ns: std.sys.Clock.now() })?
+}
+
+pub fn MicrophoneReceiver.status(r: MicrophoneReceiver) -> MicrophoneStatus {
+    let (dropped_pcm_frames, dropped_encoded_frames) = r.link.counters.with { c => (c.dropped_pcm.load(.Relaxed), c.dropped_encoded.load(.Relaxed)) }
+    r.link.state.with_mutex { s => MicrophoneStatus { enabled: !s.stopped, error: s.error.clone(), dropped_pcm_frames, dropped_encoded_frames } }
+}
+
+/// The counters cover the whole session. Only the peak starts over with each call.
+pub fn MicrophoneReceiver.take_diagnostics(r: MicrophoneReceiver) -> MicrophoneDiagnostics {
+    r.link.counters.with { c =>
+        MicrophoneDiagnostics {
+            captured_pcm_frames: c.captured.load(.Relaxed), encoded_frames: c.encoded.load(.Relaxed), signal_pcm_frames: c.signal.load(.Relaxed)
+            peak_pcm: c.peak.swap(0, .Relaxed)
+        }
+    }
+}
+
+pub fn MicrophoneReceiver.stop(r: MicrophoneReceiver) { r.link.close(.None) }
+
+/// Cuts the device's sound into frames and gives each the clock of its first sample.
+struct CaptureAssembler {
+    samples: [i16; 480]
+    filled: u64 = 0
+    timestamp: u32
+    captured_at: std.time.Instant
+}
+
+/// `elapsed_ns` is how long the runtime's microphone clock has run, so that a new session's times follow the last one's.
+fn CaptureAssembler.new(elapsed_ns: u64) -> CaptureAssembler {
+    CaptureAssembler { samples: [0i16; 480], timestamp: (elapsed_ns / 1_000 * 48 / 1_000 % 0x1_0000_0000).to_u32(), captured_at: std.time.Instant { ns: 0 } }
+}
+
+/// Runs on the device's thread.
+fn CaptureAssembler.push(mut a: CaptureAssembler, link: MicrophoneLink, input: [i16], now: std.time.Instant) {
+    if link.is_stopped() {
+        a.filled = 0
+        return
+    }
+    for sample in input {
+        if a.filled == 0 { a.captured_at = now }
+        a.samples[a.filled] = sample
+        a.filled += 1
+        if a.filled < MICROPHONE_FRAME_SAMPLES { continue }
+        link.push_pcm(a.samples, a.timestamp, a.captured_at, now)
+        a.timestamp = a.timestamp.wrapping_add(MICROPHONE_FRAME_SAMPLES.to_u32())
+        a.filled = 0
+    }
+}
