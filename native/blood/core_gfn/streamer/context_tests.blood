@@ -1,0 +1,294 @@
+/// Session preparation, surfaces and the report, ported from the tests of `streamer.rs`.
+namespace core_gfn.streamer
+
+/// The error `prepare_embedded` refuses with. Its code is `accepted` when it does not.
+priv fn prepare_refusal(params: core_app.json.Value, settings: core_app.json.Value) -> StreamerError {
+    match try StreamerService.prepare_embedded(params, settings) {
+        .Ok(_) => StreamerError.new("accepted", "")
+        .Err(error) => error
+    }
+}
+
+priv fn prepares(params: core_app.json.Value, settings: core_app.json.Value) -> bool { prepare_refusal(params, settings).code == "accepted" }
+
+priv fn member(value: core_app.json.Value, first: str, second: str) -> core_app.json.Value { value.index(first).index(second).to_value() }
+
+test "webrtc_hevc_preparation_preserves_owned_output" {
+    let settings = json(r#"{"codec":"h264","colorQuality":"8bit_420","resolution":"1280x720","fps":30,"enableHdr":true}"#)
+    for color in ["8bit_420", "10bit_420"] {
+        let session = filled(r#"{"sessionId":"hevc-seat","status":3,"transportMode":"webrtc","signalingUrl":"wss://seat.partner.example/nvst/","connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}],"negotiatedStreamProfile":{"codec":"H265","codecSource":"request","colorQuality":"@color","enableHdr":false,"resolution":"1920x1200","fps":60}}"#, [("@color", color.clone())])
+        let params = core_app.json.Object.new().with("session", session.clone()).into_value()
+        let prepared = StreamerService.prepare_embedded(params, settings)?
+        let output = member(prepared, "context", "settings")
+        assert output.index("codec").is_str("H265")
+        assert output.index("colorQuality").is_str(color)
+        assert output.index("resolution").is_str("1920x1200")
+        assert output.index("fps").as_u64() == .Some(60)
+        assert output.index("enableHdr").as_bool() == .Some(false)
+        assert member(prepared, "context", "session") == session
+        for available in [false, true] {
+            params.set("runtimeCapabilities", filled(r#"{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":@on,"colorQualities":["8bit_420","10bit_420"]}]}]}"#, [("@on", if available { ON } else { OFF })]))
+            assert prepares(params, settings) == available
+        }
+    }
+}
+
+test "alliance_webrtc_preparation_uses_owned_profile_not_current_preferences" {
+    let template = r#"{"session":{"sessionId":"seat","status":3,"transportMode":"webrtc","signalingUrl":"@url","connectionInfo":[{"usage":14,"appLevelProtocol":@level,"ip":"seat.partner.example","port":8443,"resourcePath":"/nvst/"}],"negotiatedStreamProfile":{"codec":"@codec","codecSource":"request","colorQuality":"@color","enableHdr":@hdr,"resolution":"1280x720","fps":30}@more}}"#
+    let url = "wss://seat.partner.example:8443/nvst/"
+    let plain = "wss://seat.partner.example/nvst/"
+    let settings = json(r#"{"transportMode":"nvst","allianceWebrtcCompatibility":false,"codec":"av1","colorQuality":"10bit_444","enableHdr":true,"microphoneMode":"open","resolution":"3840x2160","fps":240}"#)
+    let params = filled(template, [("@url", url.clone()), ("@level", "4"), ("@codec", "H264"), ("@color", "8bit_420"), ("@hdr", OFF), ("@more", "")])
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let service = StreamerService.new()
+        let started = try service.start(params, settings)
+        service.release()
+        assert started is .Err(_)
+    }
+    let prepared = StreamerService.prepare_embedded(params, settings)?
+    let output = member(prepared, "context", "settings")
+    assert output.index("transportMode").is_str("webrtc")
+    assert output.index("codec").is_str("H264")
+    assert output.index("colorQuality").is_str("8bit_420")
+    assert output.index("enableHdr").as_bool() == .Some(false)
+    assert output.index("microphoneMode").is_str("disabled")
+    assert output.index("resolution").is_str("1280x720")
+    assert output.index("fps").as_u64() == .Some(30)
+    assert member(prepared, "context", "session") == params.index("session").to_value()
+    let incompatible: [(str, str, str); 3] = [("AV1", "8bit_420", OFF), ("H264", "8bit_420", ON), ("H264", "10bit_420", OFF)]
+    for (codec, color, hdr) in incompatible {
+        assert !prepares(filled(template, [("@url", url.clone()), ("@level", "4"), ("@codec", codec.clone()), ("@color", color.clone()), ("@hdr", hdr.clone()), ("@more", "")]), settings)
+    }
+    let endpoints: [(str, str, str, bool); 3] = [
+        (url.clone(), "4", r#","reportedNativeTransport":true"#, false),
+        (url.clone(), "6", r#","reportedNativeTransport":false"#, false),
+        (plain.clone(), "6", r#","reportedNativeTransport":false"#, true),
+    ]
+    for (address, level, more, accepted) in endpoints {
+        assert prepares(filled(template, [("@url", address.clone()), ("@level", level.clone()), ("@codec", "H264"), ("@color", "8bit_420"), ("@hdr", OFF), ("@more", more.clone())]), settings) == accepted
+    }
+}
+
+test "invalid_accepted_color_never_falls_back_to_local_preferences" {
+    let sources: [str; 3] = ["request", "finalized", "server"]
+    for source in sources {
+        let params = filled(r#"{"session":{"sessionId":"seat","status":2,"negotiatedStreamProfile":{"codec":"H265","colorQuality":null,"bitDepthSource":"@source","chromaFormat":1}}}"#, [("@source", source.clone())])
+        assert prepare_refusal(params, json(r#"{"codec":"h265","colorQuality":"10bit_444"}"#)).message.contains("color profile")
+    }
+}
+
+test "hdr_444_attachment_preserves_accepted_profile_and_rechecks_capabilities" {
+    let session = r#"{"session":{"sessionId":"hdr-444","status":@status,"negotiatedStreamProfile":{"codec":"H265","colorQuality":"@color","enableHdr":true}}}"#
+    let caps = r#"{"protocolVersion":8,"nativeHdrSupported":@native,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":@colors,"hdrColorQualities":@range}]}]}"#
+    let both = r#"["10bit_420","10bit_444"]"#
+    let only = r#"["10bit_420"]"#
+    let settings = json(r#"{"codec":"h264","colorQuality":"8bit_420","enableHdr":false}"#)
+    for status in ["2", "3"] {
+        let full = filled(caps, [("@native", ON), ("@colors", both.clone()), ("@range", both.clone())])
+        let params = filled(session, [("@status", status.clone()), ("@color", "10bit_444")])
+        params.set("runtimeCapabilities", full.clone())
+        let output = member(StreamerService.prepare_embedded(params, settings)?, "context", "settings")
+        assert output.index("codec").is_str("H265")
+        assert output.index("colorQuality").is_str("10bit_444")
+        assert output.index("enableHdr").is_true()
+        assert output.index("nativeHdrSupported").is_true()
+        let colors: [str; 3] = ["8bit_420", "8bit_444", "10bit_422"]
+        for color in colors {
+            let unsupported = filled(session, [("@status", status.clone()), ("@color", color.clone())])
+            unsupported.set("runtimeCapabilities", full.clone())
+            assert !prepares(unsupported, settings)
+        }
+        params.set("runtimeCapabilities", filled(caps, [("@native", ON), ("@colors", only.clone()), ("@range", both.clone())]))
+        assert !prepares(params, settings)
+        params.set("runtimeCapabilities", filled(caps, [("@native", ON), ("@colors", both.clone()), ("@range", only.clone())]))
+        assert !prepares(params, settings)
+        params.set("runtimeCapabilities", filled(caps, [("@native", OFF), ("@colors", both.clone()), ("@range", both.clone())]))
+        assert !prepares(params, settings)
+        params.set("runtimeCapabilities", core_app.json.null())
+        assert !prepares(params, settings)
+    }
+}
+
+test "hdr_resume_uses_accepted_profile_and_rechecks_current_output" {
+    let session = r#"{"session":{"sessionId":"hdr-resume","status":2,"negotiatedStreamProfile":{"codec":"H265","colorQuality":"10bit_420","enableHdr":@hdr}},"runtimeCapabilities":@caps}"#
+    let caps = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#
+    let settings = json(r#"{"codec":"h264","colorQuality":"8bit_420","enableHdr":false}"#)
+    let output = member(StreamerService.prepare_embedded(filled(session, [("@hdr", ON), ("@caps", caps.clone())]), settings)?, "context", "settings")
+    assert output.index("enableHdr").is_true()
+    assert output.index("colorQuality").is_str("10bit_420")
+    assert output.index("nativeHdrSupported").is_true()
+    let no_output = std.text.replace(caps, "\"nativeHdrSupported\":true", "\"nativeHdrSupported\":false")
+    assert !prepares(filled(session, [("@hdr", ON), ("@caps", no_output.clone())]), settings)
+    assert !prepares(filled(session, [("@hdr", ON), ("@caps", "null")]), settings)
+    let stale = member(StreamerService.prepare_embedded(filled(session, [("@hdr", OFF), ("@caps", "null")]), json(r#"{"enableHdr":true,"nativeHdrSupported":true}"#))?, "context", "settings")
+    assert stale.index("enableHdr").as_bool() == .Some(false)
+    assert stale.index("nativeHdrSupported").as_bool() == .Some(false)
+}
+
+test "prepare_adopts_the_resolved_color_when_the_session_omits_one" {
+    let params = json(r#"{"session":{"sessionId":"seat","status":2,"negotiatedStreamProfile":{"codec":null,"codecSource":"unreported"}},"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}}"#)
+    let output = member(StreamerService.prepare_embedded(params, json(r#"{"codec":"auto","colorQuality":"10bit_444"}"#))?, "context", "settings")
+    assert output.index("codec").is_str("H265")
+    assert output.index("colorQuality").is_str("10bit_420")
+}
+
+test "embedded_macos_prepare_checks_negotiated_color_before_attachment" {
+    let template = r#"{"session":{"sessionId":"resume","status":2,"negotiatedStreamProfile":{"codec":"H265","colorQuality":"@color"}},"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}}"#
+    let settings = json(r#"{"codec":"auto","colorQuality":"8bit_420"}"#)
+    for color in ["8bit_444", "10bit_444"] {
+        assert prepare_refusal(filled(template, [("@color", color.clone())]), settings).code == "streamer_color_unavailable"
+    }
+    let prepared = StreamerService.prepare_embedded(filled(template, [("@color", "10bit_420")]), settings)?
+    assert member(prepared, "context", "settings").index("colorQuality").is_str("10bit_420")
+}
+
+test "embedded_prepare_resolves_auto_for_an_unreported_codec" {
+    let template = r#"{"session":{"sessionId":"auto-attach","status":2,"negotiatedStreamProfile":{"codec":null,"codecSource":"unreported","colorQuality":"@color","enableHdr":@hdr}},"runtimeCapabilities":{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420","10bit_444"],"hdrColorQualities":["10bit_420","10bit_444"]},{"codec":"av1","available":false}]}]}}"#
+    let colors: [str; 3] = ["10bit_420", "10bit_444", "8bit_420"]
+    for color in colors { for hdr in [false, true] {
+        if hdr && color == "8bit_420" { continue }
+        for codec in ["\"auto\"", "null"] {
+            let params = filled(template, [("@color", color.clone()), ("@hdr", if hdr { ON } else { OFF })])
+            let settings = filled(r#"{"codec":@codec,"colorQuality":"8bit_420","enableHdr":false}"#, [("@codec", codec.clone())])
+            let prepared = StreamerService.prepare_embedded(params, settings)?
+            let output = member(prepared, "context", "settings")
+            assert output.index("codec").is_str("H265")
+            assert output.index("colorQuality").is_str(color)
+            assert output.index("enableHdr").as_bool() == .Some(hdr)
+            assert output.index("nativeHdrSupported").is_true()
+            assert member(prepared, "context", "session") == params.index("session").to_value()
+            assert settings.index("codec").to_value() == json(codec)
+        }
+    } }
+}
+
+test "embedded_prepare_does_not_replace_an_explicit_codec" {
+    let params = json(r#"{"session":{"sessionId":"explicit-attach","status":2,"negotiatedStreamProfile":{"codec":null,"codecSource":"unreported","colorQuality":"10bit_420","enableHdr":false}},"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["10bit_420"]}]}]}}"#)
+    let error = prepare_refusal(params, json(r#"{"codec":"h264"}"#))
+    assert error.code == "streamer_color_unavailable"
+    assert error.message.contains("accepted 10bit_420 stream profile")
+}
+
+test "embedded_prepare_rejects_an_incompatible_resumed_session" {
+    let params = json(r#"{"session":{"sessionId":"resume","status":2,"negotiatedStreamProfile":{"codec":"AV1"}},"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h264","available":true}]}]}}"#)
+    assert prepare_refusal(params, json(r#"{"codec":"auto"}"#)).code == "streamer_codec_unavailable"
+}
+
+test "context_resolves_auto_to_concrete_h264" {
+    let context = streamer_context(json(r#"{"sessionId":"one","status":2,"signalingUrl":"wss://server.nvidiagrid.net/nvst/"}"#), json(r#"{"codec":"auto","transportMode":"webrtc","resolution":"1920x1080"}"#))
+    assert context.index("settings").index("codec").is_str("H264")
+    assert context.index("settings").index("transportMode").is_str("nvst")
+    assert context_resolution(context) == (1920, 1080)
+}
+
+test "embedded_prepare_returns_nvst_context_without_a_native_surface" {
+    let prepared = StreamerService.prepare_embedded(
+        json(r#"{"session":{"sessionId":"session-one","status":2,"signalingUrl":"wss://server.nvidiagrid.net/nvst/","negotiatedStreamProfile":{"codec":"H264","dynamicStreamingMode":1}}}"#),
+        json(r#"{"codec":"auto","transportMode":"webrtc","resolution":"1920x1080","maxBitrateMbps":200}"#),
+    )?
+    assert prepared.index("protocolVersion").as_u64() == .Some(PROTOCOL_VERSION)
+    let session = member(prepared, "context", "session")
+    let settings = member(prepared, "context", "settings")
+    assert session.index("sessionId").is_str("session-one")
+    assert settings.index("codec").is_str("H264")
+    assert settings.index("transportMode").is_str("nvst")
+    assert settings.index("maxBitrateMbps").as_u64() == .Some(200)
+    assert session.index("negotiatedStreamProfile").index("dynamicStreamingMode").as_u64() == .Some(1)
+    assert prepared.index("context").index("surface").get() == .Some(core_app.json.null())
+}
+
+test "embedded_prepare_preserves_replay_opt_in_and_capture_bindings" {
+    let bindings: [(str, str); 2] = [("F12", "Alt+F9"), ("", "")]
+    for enabled in [false, true] { for (recording, clip) in bindings {
+        let settings = filled(r#"{"codec":"h264","replayBufferEnabled":@on,"replayBufferSeconds":60,"replayBufferMemoryMiB":128,"shortcutToggleRecording":"@recording","shortcutSaveClip":"@clip"}"#, [("@on", if enabled { ON } else { OFF }), ("@recording", recording.clone()), ("@clip", clip.clone())])
+        let prepared = StreamerService.prepare_embedded(json(r#"{"session":{"sessionId":"replay-test","status":2}}"#), settings)?
+        let output = member(prepared, "context", "settings")
+        assert output.index("replayBufferEnabled").as_bool() == .Some(enabled)
+        assert output.index("replayBufferSeconds").as_u64() == .Some(60)
+        assert output.index("replayBufferMemoryMiB").as_u64() == .Some(128)
+        let shortcuts = member(prepared, "context", "shortcuts")
+        assert shortcuts.index("toggleRecording").is_str(recording)
+        assert shortcuts.index("saveClip").is_str(clip)
+    } }
+}
+
+test "embedded_prepare_preserves_selected_audio_output" {
+    let devices: [str; 4] = ["", "pipewire:alsa_output.usb-headphones", "coreaudio:BuiltInSpeakerDevice", "USB Headphones"]
+    for device in devices {
+        let settings = filled(r#"{"codec":"h264","audioOutputDevice":"@device"}"#, [("@device", device.clone())])
+        let prepared = StreamerService.prepare_embedded(json(r#"{"session":{"sessionId":"audio-test","status":2}}"#), settings)?
+        assert member(prepared, "context", "settings").index("audioOutputDevice").is_str(device)
+    }
+}
+
+test "microphone_child_state_is_exposed_without_losing_the_message" {
+    let report = Snapshot {}
+    apply_microphone(mut report, json(r#"{"type":"microphone-state","state":"ready","enabled":true,"message":"Microphone is streaming"}"#))
+    let value = status_value(report).index("streamer").to_value()
+    assert value.index("microphoneState").is_str("ready")
+    assert value.index("microphoneEnabled").is_true()
+    assert value.index("microphoneMessage").is_str("Microphone is streaming")
+}
+
+test "native_shell_shortcuts_are_forwarded_to_qt_and_counted_once" {
+    let report = Snapshot {}
+    apply_event(mut report, json(r#"{"type":"shortcut-action","action":"toggle-stats"}"#))?
+    let stats = status_value(report).index("streamer").to_value()
+    assert stats.index("shortcutAction").is_str("toggle-stats")
+    assert stats.index("shortcutActionGeneration").as_u64() == .Some(1)
+    assert stats.index("statsToggleCount").as_u64() == .Some(1)
+    apply_event(mut report, json(r#"{"type":"shortcut-action","action":"toggle-fullscreen"}"#))?
+    let full = status_value(report).index("streamer").to_value()
+    assert full.index("shortcutAction").is_str("toggle-fullscreen")
+    assert full.index("shortcutActionGeneration").as_u64() == .Some(2)
+    assert full.index("fullscreenToggleCount").as_u64() == .Some(1)
+    let refused = try apply_event(mut report, json(r#"{"type":"shortcut-action","action":"launch-command"}"#))
+    assert refused is .Err(_)
+    if refused is .Err(error) { assert error.code == "streamer_protocol_error" }
+    assert report.shortcut_action_generation == 2
+}
+
+test "structured_child_events_accumulate_redacted_acceptance_evidence" {
+    let report = Snapshot { started_at: .Some(std.perf.now_ns() - 25_000_000) }
+    let events: [str; 7] = [
+        r#"{"type":"input-ready","protocolVersion":1}"#,
+        r#"{"type":"log","event":"backend-fallback","fromBackend":"hardware","toBackend":"software"}"#,
+        r#"{"type":"log","event":"queue-dropped","media":"video","count":3}"#,
+        r#"{"type":"log","event":"device-state","subsystem":"video","recovered":false}"#,
+        r#"{"type":"log","event":"device-state","subsystem":"video","recovered":true}"#,
+        r#"{"type":"status","event":"first-frame","backend":"ffmpeg","status":"streaming"}"#,
+        r#"{"type":"telemetry","framesPerSecond":59.8,"bitrateMbps":42.5,"peakBitrateMbps":51.0}"#,
+    ]
+    for event in events { apply_telemetry(mut report, json(event)) }
+    let value = acceptance_value(report)
+    assert value.index("kind").is_str("opennow.stream.acceptance")
+    assert value.index("mediaBackend").is_str("ffmpeg")
+    assert (value.index("firstFrameLatencyMs").as_u64() ?? 0) >= 25
+    assert value.index("backendFallbackCount").as_u64() == .Some(1)
+    assert value.index("queueDropCount").as_u64() == .Some(3)
+    assert value.index("deviceLossCount").as_u64() == .Some(1)
+    assert value.index("deviceRecoveryCount").as_u64() == .Some(1)
+    assert value.index("inputReady").is_true()
+    assert value.index("framesPerSecond").as_f64() == .Some(59.8)
+    assert value.index("bitrateMbps").as_f64() == .Some(42.5)
+    assert value.index("peakBitrateMbps").as_f64() == .Some(51.0)
+    assert value.get("sessionId").is_none()
+    assert value.get("executable").is_none()
+    assert value.get("processId").is_none()
+}
+
+test "dynamic_surface_preserves_embedding_handle_and_normalizes_geometry" {
+    let raw = json(r#"{"rect":{"x":32,"y":64,"width":1600,"height":900},"screenRect":{"x":-120,"y":48,"width":1600,"height":900},"visible":true,"deviceScaleFactor":1.5,"windowHandle":"0x1234"}"#)
+    let surface = normalize_surface(.Some(raw), (1280, 720))?
+    assert surface.index("rect").to_value() == json(r#"{"x":32,"y":64,"width":1600,"height":900}"#)
+    assert surface.index("screenRect").index("x").as_i64() == .Some(-120)
+    assert surface.index("deviceScaleFactor").as_f64() == .Some(1.5)
+    assert surface.index("windowHandle").is_str("0x1234")
+    let narrow = json(r#"{"screenRect":{"width":32,"height":900}}"#)
+    assert (try normalize_surface(.Some(narrow), (1280, 720))) is .Err(_)
+}
+
+test "nvst_context_preserves_explicit_transport" {
+    let context = streamer_context(json(r#"{"sessionId":"one","status":2,"rtspsEndpoints":["rtsps://203.0.113.20:322/session"]}"#), json(r#"{"codec":"H264","transportMode":"nvst","resolution":"1920x1080"}"#))
+    assert context.index("settings").index("transportMode").is_str("nvst")
+}

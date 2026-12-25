@@ -1,0 +1,129 @@
+/// Resolution and frame rate limits, ported from the tests of `streamer.rs`.
+namespace core_gfn.streamer
+
+/// The size in `key` of every quoted `WIDTHxHEIGHT` in `text`.
+priv fn quoted_modes(text: str) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    for part in std.text.split(text, "\"") {
+        if parse_resolution(part) is .Some(size) { found.push(size) }
+    }
+    found
+}
+
+priv const MODE_REQUEST: str = r#"{"codec":"@codec","resolution":"@size","fps":@fps}"#
+
+test "embedded_resolution_fallbacks_match_the_qt_supported_mode_catalog" {
+    provide { std.sys.SystemFs } {
+        let qml = std.sys.Fs.read_text("../../opennow-qt/qml/state/settings/SettingsState.qml")?
+        let begin = std.text.split(qml, "function resolutionItems()")
+        assert begin.len() >= 2
+        let listed = std.text.split(begin[1], "const items = []")
+        assert listed.len() >= 2
+        let choices = quoted_modes(listed[0])
+        assert !choices.is_empty()
+        for (width, height) in choices {
+            let known = false
+            for mode in EMBEDDED_RESOLUTIONS { if mode.width == width && mode.height == height { known = true } }
+            assert known
+        }
+        for mode in EMBEDDED_RESOLUTIONS { assert choices.contains((mode.width, mode.height)) }
+    }
+}
+
+test "embedded_codec_caps_and_decode_dimensions_are_session_local" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"av1","available":@on,"colorQualities":["8bit_420"]},{"codec":"h265","available":@on,"colorQualities":["8bit_420"],"maxDecodeDimensions":{"width":4096,"height":2304}}]}]}"#
+    let caps = filled(template, [("@on", ON)])
+    let cases: [(str, str, u64, str, u64); 14] = [
+        ("h264", "3440x1440", 120, "2560x1080", 120),
+        ("h264", "1920x1080", 240, "1920x1080", 120),
+        ("h264", "3840x2160", 360, "2560x1440", 120),
+        ("h264", "5120x1440", 165, "3840x1080", 120),
+        ("h264", "3640x1080", 165, "3640x1080", 120),
+        ("h264", "2560x1600", 90, "2560x1600", 90),
+        ("av1", "1920x1080", 240, "1920x1080", 120),
+        ("av1", "1920x1080", 360, "1920x1080", 120),
+        ("h265", "5120x2880", 165, "3840x2160", 165),
+        ("h265", "5120x2160", 165, "2560x1080", 165),
+        ("h265", "5120x1440", 165, "3840x1080", 165),
+        ("h265", "3840x2400", 165, "3456x2160", 165),
+        ("h265", "4096x2304", 165, "4096x2304", 165),
+        ("h265", "3640x1080", 165, "3640x1080", 165),
+    ]
+    for (codec, size, fps, expected, expected_fps) in cases {
+        let settings = filled(MODE_REQUEST, [("@codec", codec.clone()), ("@size", size.clone()), ("@fps", "$fps")])
+        let saved = settings.clone()
+        let (resolved, fallbacks) = StreamerService.resolve_embedded_session(settings, caps)?
+        assert resolved.index("resolution").is_str(expected)
+        assert resolved.index("fps").as_u64() == .Some(expected_fps)
+        assert settings == saved
+        assert fallbacks.is_empty() == (size == expected && fps == expected_fps)
+    }
+    let (resolved, fallbacks) = StreamerService.resolve_embedded_session(json(r#"{"codec":"auto","resolution":"3440x1440","fps":240}"#), filled(template, [("@on", OFF)]))?
+    assert resolved.index("codec").is_str("h264")
+    assert resolved.index("resolution").is_str("2560x1080")
+    assert resolved.index("fps").as_u64() == .Some(120)
+    assert fallbacks.len() == 2
+}
+
+test "embedded_added_resolution_presets_respect_decoder_limits" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"hardware","available":true,"codecs":[{"codec":"@codec","available":true,"colorQualities":["8bit_420"]@limit}]}]}"#
+    let cases: [(str, str, u64, u64); 8] = [
+        ("1024x768", "1600x1200", 1024, 768),
+        ("1112x834", "1600x1200", 1112, 834),
+        ("1366x768", "2732x1536", 1366, 768),
+        ("1280x1024", "2560x2048", 1280, 1024),
+        ("1680x720", "3360x1440", 1680, 720),
+        ("1600x1200", "2048x1536", 1600, 1200),
+        ("3456x2160", "3840x2400", 4096, 2304),
+        ("3640x1080", "7280x2160", 3640, 1080),
+    ]
+    for (preset, requested, width, height) in cases {
+        let open = filled(template, [("@codec", "h265"), ("@limit", "")])
+        let (kept, none) = StreamerService.resolve_embedded_session(filled(MODE_REQUEST, [("@codec", "h265"), ("@size", preset.clone()), ("@fps", "120")]), open)?
+        assert kept.index("resolution").is_str(preset)
+        assert none.is_empty()
+        let limited = filled(template, [("@codec", "h265"), ("@limit", ",\"maxDecodeDimensions\":{\"width\":$width,\"height\":$height}")])
+        let settings = filled(MODE_REQUEST, [("@codec", "h265"), ("@size", requested.clone()), ("@fps", "120")])
+        let saved = settings.clone()
+        let (resolved, fallbacks) = StreamerService.resolve_embedded_session(settings, limited)?
+        assert resolved.index("resolution").is_str(preset)
+        assert resolved.index("fps").as_u64() == .Some(120)
+        assert settings == saved
+        assert fallbacks.len() == 1
+        let (chosen_width, chosen_height) = parse_resolution(resolved.index("resolution").str_or("")) ?? (std.u64.MAX, std.u64.MAX)
+        assert chosen_width <= width
+        assert chosen_height <= height
+    }
+    let settings = json(r#"{"codec":"h264","resolution":"3456x2160","fps":120}"#)
+    let (kept, none) = StreamerService.resolve_embedded_session(settings, filled(template, [("@codec", "h264"), ("@limit", "")]))?
+    assert kept.index("resolution").is_str("3456x2160")
+    assert none.is_empty()
+    let (reduced, one) = StreamerService.resolve_embedded_session(settings, filled(template, [("@codec", "h264"), ("@limit", r#","maxDecodeDimensions":{"width":2560,"height":1600}"#)]))?
+    assert reduced.index("resolution").is_str("2560x1600")
+    assert one.len() == 1
+}
+
+test "embedded_v4l2_request_h264_steps_down_to_the_hantro_limit" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"v4l2","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"],"maxDecodeDimensions":{"width":1920,"height":1088}},{"codec":"av1","available":true,"colorQualities":["8bit_420"]}]}]}"#)
+    let cases: [(str, str, str); 4] = [
+        ("h264", "2560x1440", "1920x1080"),
+        ("h264", "3440x1440", "1680x720"),
+        ("h264", "1920x1080", "1920x1080"),
+        ("av1", "2560x1440", "2560x1440"),
+    ]
+    for (codec, size, expected) in cases {
+        let resolved = settle(filled(MODE_REQUEST, [("@codec", codec.clone()), ("@size", size.clone()), ("@fps", "60")]), caps)?
+        assert resolved.index("resolution").is_str(expected)
+    }
+}
+
+test "embedded_dimension_preflight_rejects_invalid_limits_and_oversized_resumes" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"maxDecodeDimensions":@limit}]}]}"#
+    let params = json(r#"{"session":{"status":2,"sessionId":"resize","negotiatedStreamProfile":{"codec":"H265","resolution":"5120x2880","fps":60,"colorQuality":"8bit_420","enableHdr":false}}}"#)
+    params.set("runtimeCapabilities", filled(template, [("@limit", r#"{"width":4096,"height":2304}"#)]))
+    assert prepare_refusal(params, json(r#"{"codec":"h265","resolution":"1920x1080","fps":60}"#)).code == "streamer_mode_unavailable"
+    let limits: [str; 3] = [r#"{"width":0,"height":2304}"#, r#"{"width":4096}"#, "null"]
+    for limit in limits { assert !accepts(json(r#"{"codec":"h265"}"#), filled(template, [("@limit", limit.clone())])) }
+    let small = filled(template, [("@limit", r#"{"width":640,"height":480}"#)])
+    assert refusal(json(r#"{"codec":"h265","resolution":"5120x2880"}"#), small).code == "streamer_mode_unavailable"
+}
