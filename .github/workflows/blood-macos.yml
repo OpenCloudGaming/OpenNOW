@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: blood-macos-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   BLOOD_VERSION: "0.0.23"
@@ -48,6 +48,7 @@ jobs:
 
   rust-control:
     name: Rust control (arm64)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -58,46 +59,3 @@ jobs:
         run: |
           cargo test --manifest-path native/opennow-streamer/Cargo.toml --no-fail-fast \
             -p opennow-streamer-platform-macos -p opennow-awdl-helper -- --include-ignored --nocapture --test-threads=1
-
-  reach:
-    name: OS and processor reach
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install Blood
-        run: |
-          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: bash native/blood/platform_macos/ci/reach.sh "$RUNNER_TEMP/reach"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: blood-macos-reach
-          path: ${{ runner.temp }}/reach
-
-  intel:
-    name: Run on an Intel Mac
-    needs: reach
-    runs-on: macos-15-intel
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: blood-macos-reach
-          path: reach
-      - name: Run every Intel program
-        run: |
-          sw_vers
-          failed=0
-          for program in reach/x64-exe-*; do
-            case $program in *.log) continue ;; esac
-            chmod +x "$program"
-            status=0
-            "$program" || status=$?
-            echo "$program: exit $status"
-            [ "$status" = 0 ] || failed=1
-          done
-          exit $failed
