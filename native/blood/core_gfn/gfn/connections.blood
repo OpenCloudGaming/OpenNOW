@@ -1,0 +1,117 @@
+/// Linked store accounts, their library syncs, and the account's persistent storage.
+namespace core_gfn.gfn
+
+/// Refuses to go on once the account of `view` is no longer the signed-in one.
+priv layer SignedIn(accounts: view Accounts, owner: view AccountView): core_app.account_connections.Account needs { core_app.requests.Current } {
+    fn check() -> () fails { ServiceError } { accounts.check_scope(owner)? }
+}
+
+/// Runs `operation` for `view` with the store definitions that decide what each store supports.
+@inline
+priv fn with_account_context(s: GfnService, view: AccountView, settings: core_app.json.Value, operation: (core_app.account_connections.AccountContext) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let definitions = s.definitions_for(view, core_app.json.empty_object(), settings)?
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    s.accounts.check_scope(view)?
+    let done = operation(core_app.account_connections.AccountContext {
+        client: client
+        auth: view.session
+        generation: view.generation
+        graphql: s.endpoints.graphql
+        als: s.endpoints.account_linking
+        definitions: definitions
+        requests: s.requests
+    })
+    match move done { .Ok(value) => value, .Err(e) => fail e }
+}
+
+/// Runs `change` for the account `params` name while no other account change runs.
+priv fn changed_account(s: GfnService, params: core_app.json.Value, change: (AccountView) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let done = core_gfn.store_requests.lock(s.accounts.operation, { _ =>
+        match move (try mutation_view_locked(s.accounts, params)) {
+            .Ok(view) => match move change(view) {
+                .Ok(value) => Result<core_app.json.Value, ServiceError>.Ok(scoped_result(value, view.session, view.generation))
+                .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e)
+            }
+            .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e)
+        }
+    })?
+    match move done { .Ok(value) => value, .Err(e) => fail e }
+}
+
+pub fn GfnService.account_connections(s: GfnService, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try connections_of(s, view, settings) })?
+}
+
+priv fn connections_of(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.list(context) } })?
+}
+
+/// Asks a store to sync the account's library. `account_sync_status` follows it.
+pub fn GfnService.sync_account_connection(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let _ = s.accounts.providers()?
+    changed_account(s, params, { view => try sync_as(s, view, params, settings) })?
+}
+
+priv fn sync_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.sync(params, context) } })?
+    s.accounts.check_scope(view)?
+    result
+}
+
+/// How far a sync is. The first time the store has finished, the catalog read so far becomes stale.
+pub fn GfnService.account_sync_status(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try sync_status_as(s, view, params, settings) })?
+}
+
+priv fn sync_status_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.sync_status(params, context) } })?
+    if result.index("phase").is_str("refreshing_library") {
+        let _ = s.connections.invalidate_sync(result.index("operationId").str_or(""), { => try s.invalidate_catalog() })?
+        result.set("catalogRevision", core_app.json.u64(s.catalog_revision.load(.Acquire)))
+    }
+    result
+}
+
+pub fn GfnService.unlink_account_connection(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let _ = s.accounts.providers()?
+    changed_account(s, params, { view => try unlink_as(s, view, params, settings) })?
+}
+
+priv fn unlink_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.unlink(params, context) } })?
+    s.accounts.check_scope(view)?
+    s.invalidate_catalog()?
+    result
+}
+
+/// Starts waiting for the browser to come back from a store's sign-in page, whose address it returns.
+pub fn GfnService.start_account_link(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork, std.sys.Threads } fails { ServiceError } {
+    let _ = s.accounts.providers()?
+    changed_account(s, params, { view => try start_link_as(s, view, params, settings) })?
+}
+
+priv fn start_link_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork, std.sys.Threads } fails { ServiceError } {
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.start_link(params, context) } })?
+    s.accounts.check_scope(view)?
+    result
+}
+
+pub fn GfnService.poll_account_link(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try poll_link_as(s, view, params, settings) })?
+}
+
+priv fn poll_link_as(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let result = with_account_context(s, view, settings, { context => provide { SignedIn(s.accounts, view) } { try s.connections.poll_link(params, context) } })?
+    if result.index("status").is_str("complete") { s.invalidate_catalog()? }
+    result
+}
+
+pub fn GfnService.persistent_storage_locations(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try s.storage.locations(params, view.session) })?
+}
+
+/// Erases the account's persistent storage.
+pub fn GfnService.reset_persistent_storage(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    changed_account(s, params, { view => try s.storage.reset(params, view.session) })?
+}

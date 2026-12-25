@@ -335,7 +335,6 @@ test "authenticated client does not follow redirects with credentials" {
         defer base.fixture.Server.release(move target)
         let s = GfnService.new(temp.path())?
         defer GfnService.release(move s)
-        let elsewhere = target.url()
         let (sent, status) = redirected(rig.server, s, target.url())
         assert sent.len() == 1 && sent[0].contains("GFNJWT secret-for-test")
         assert status == 302

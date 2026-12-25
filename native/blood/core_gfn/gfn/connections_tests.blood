@@ -1,0 +1,105 @@
+namespace core_gfn.gfn
+
+/// What the account services answer to `request`.
+priv fn remote_answer(request: str) -> str {
+    let body = if request.contains("/graphql ") {
+        if request.contains("appStoreDefinitions") { r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[{"__typename":"AccountLinkingSso","supported":true},{"__typename":"AccountGamesSyncing","supported":true}]}]}}"# }
+        else if request.contains("genreDefinitions") { r#"{"data":{"genreDefinitions":[]}}"# }
+        else if request.contains("subscriptionDefinitions") { r#"{"data":{"subscriptionDefinitions":[]}}"# }
+        else { r#"{"data":{"userAccount":{"storesData":[],"subscriptions":[]}}}"# }
+    } else { r#"{"ok":true,"login_url":"https://login.example.invalid/"}"# }
+    answered(if request.starts_with("POST /als/sync/") { 202 } else { 200 }, body)
+}
+
+priv fn change_account(s: GfnService, name: str, params: core_app.json.Value) -> Result<core_app.json.Value, ServiceError> needs { ServiceWork, std.sys.Threads } {
+    match name {
+        "storage.reset" => try s.reset_persistent_storage(params)
+        "connections.unlink" => try s.unlink_account_connection(params, js("{}"))
+        "connections.sync" => try s.sync_account_connection(params, js("{}"))
+        _ => try s.start_account_link(params, js("{}"))
+    }
+}
+
+/// The requests `name` sent, all answered by [[remote_answer]], and its result.
+priv fn changed_remotely(server: base.fixture.Server, count: u64, s: GfnService, name: str, params: core_app.json.Value) -> (Vec<str>, core_app.json.Value) needs { ServiceWork, std.sys.Threads, std.tasks.Tasks } {
+    scope {
+        let serving = fork { server.answer(count, remote_answer) }
+        let result = settled(change_account(s, name, params))
+        (std.tasks.Task.join_ok(move serving), move result)
+    }
+}
+
+/// A confirmed change to the Steam account of "account-a".
+priv fn confirmed() -> core_app.json.Value needs { std.sys.Clock } {
+    let params = js(r#"{"confirmed":true,"provider":"STEAM"}"#)
+    params.set("scope", account_scope(auth_fixture("account-a"), 7))
+    params
+}
+
+test "stale account mutations never reach the remote" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for name in ["storage.reset", "connections.unlink", "connections.sync", "connections.link.start"] {
+            for change in ["account", "provider", "generation", "missing"] {
+                let rig = open_rig()?
+                defer close_rig(move rig)
+                let params = confirmed()
+                match change {
+                    "account" => sign_in_as(rig.s, "account-b")
+                    "provider" => {
+                        let moved = auth_fixture("account-a")
+                        moved.provider.idp_id = "another-provider"
+                        rig.s.accounts.state.with { a => a.providers = [moved.provider.clone()] }
+                        put_session(rig.s.accounts, moved)
+                    }
+                    "generation" => rig.s.accounts.state.with { a => a.generation += 1 }
+                    _ => { let _ = params.remove("scope") }
+                }
+                let (sent, results) = serve(rig.server, []) { => [settled(change_account(rig.s, name, params))] }
+                assert sent.is_empty()
+                assert failed_with(results[0], "stale_account")
+            }
+        }
+    }
+}
+
+test "current account mutations reach only the mock remote" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (name, count, mutation) in [("connections.unlink", 5u64, "DELETE /als/linking/STEAM "), ("connections.sync", 5, "POST /als/sync/STEAM "), ("connections.link.start", 4, "GET /als/login_url?platform=STEAM&")] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let params = confirmed()
+            let (sent, result) = changed_remotely(rig.server, count, rig.s, name, params)
+            assert sent.len() == count
+            let mutations = sent.filter { request => !request.contains("/graphql ") }
+            assert mutations.len() == 1 && mutations[0].starts_with(mutation)
+            assert result.index("code").is_null()
+            assert result.index("scope").to_value() == params.index("scope").to_value()
+        }
+    }
+}
+
+test "optional definition failure does not hide server disabled store actions" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [
+            (200, r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[{"__typename":"AccountGamesSyncing","supported":false}]}]}}"#)
+            (503, "{}")
+            (200, r#"{"data":{"subscriptionDefinitions":[{"subscription":"GAMEPASS","label":"Game Pass","primaryStore":"XBOX"}]}}"#)
+            (200, r#"{"data":{"userAccount":{"subscriptions":[{"id":"GAMEPASS"}],"storesData":[]}}}"#)
+        ]
+        let (sent, results) = serve(rig.server, replies) { => [settled(try rig.s.account_connections(js("{}")))] }
+        assert sent.len() == 4
+        let result = results[0].clone()
+        assert result.index("accounts").index_at(0).index("supportsSync").as_bool() == .Some(false)
+        assert result.index("accounts").index_at(0).index("capabilitySource").is_str("success")
+        assert result.index("definitions").index("genres").index("status").is_str("error")
+        assert result.index("subscriptions").index_at(0).index("id").is_str("GAMEPASS")
+    }
+}
