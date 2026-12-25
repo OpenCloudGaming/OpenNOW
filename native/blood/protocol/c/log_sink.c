@@ -28,6 +28,7 @@ static void cond_wake(cond_t *c) { WakeConditionVariable(c); }
 #else
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -414,10 +415,47 @@ void on_log_queue(const uint8_t *rest, size_t len) {
     unlock(&queue_lock);
 }
 
+#ifdef _WIN32
 void on_log_stderr(const uint8_t *text, size_t len) {
     fwrite(text, 1, len, stderr);
     fputc('\n', stderr);
 }
+#else
+static void write_stderr(const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t wrote = write(STDERR_FILENO, data, len);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) return;
+        data += wrote;
+        len -= (size_t)wrote;
+    }
+}
+
+/* The app that loads us may leave SIGPIPE deadly, and losing a log reader must not end it. The signal
+ * goes to the writing thread, so it is held there and taken back; one that was already waiting stays. */
+void on_log_stderr(const uint8_t *text, size_t len) {
+    sigset_t broken, before, waiting;
+    sigemptyset(&broken);
+    sigaddset(&broken, SIGPIPE);
+    sigemptyset(&waiting);
+    sigpending(&waiting);
+    bool already = sigismember(&waiting, SIGPIPE) == 1;
+    if (pthread_sigmask(SIG_BLOCK, &broken, &before) != 0) return;
+    char *line = copy_text(text, len);
+    if (line) {
+        line[len] = '\n';
+        write_stderr(line, len + 1);
+        free(line);
+    }
+    sigemptyset(&waiting);
+    sigpending(&waiting);
+    if (!already && sigismember(&waiting, SIGPIPE) == 1) {
+        int taken;
+        sigwait(&broken, &taken);
+    }
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+}
+#endif
 
 /* How often `key` has now been seen. Keys are fixed names in the code; past MAX_KEYS a new one
  * reads as a first hit. */
