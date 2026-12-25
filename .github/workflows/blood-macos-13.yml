@@ -1,6 +1,7 @@
 name: blood-macos-13
 
-# Builds Blood for macOS 13.0 on both kinds of Mac with platform_macos/build.sh, then runs it on each.
+# Builds Blood for macOS 13.0 with platform_macos/build.sh, then runs it on both kinds of Mac and, for Intel,
+# on macOS 13 itself.
 on:
   push:
     branches:
@@ -97,6 +98,31 @@ jobs:
               python3 native/blood/awdl_helper/ci/compare.py "$interface" "$RUNNER_TEMP/rust-$interface" "programs/awdl_helper-$interface-$calls"
             done
           done
+
+  macos-13:
+    name: Run on macOS 13 (x86_64)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-13-x86_64
+      - name: Install QEMU
+        run: bash native/blood/platform_macos/ci/install_qemu.sh
+      - name: Compare macOS 13 in a virtual machine with this Mac
+        run: PATH="/opt/local/bin:$PATH" python3 native/blood/platform_macos/ci/macos_13.py programs packages "$RUNNER_TEMP/work"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-13-machine
+          path: |
+            ${{ runner.temp }}/work/got
+            ${{ runner.temp }}/work/screen.png
 
   intel-blood:
     name: Blood compiler for Intel

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Runs the Intel programs that build_packages.sh and build_programs.sh built on macOS 13 and compares their
+answers with the ones this Mac gives.
+
+usage: macos_13.py PROGRAMS_DIR PACKAGES_DIR WORK_DIR, on an Intel Mac with QEMU on PATH.
+
+No hosted Mac offers macOS 13 any more. This starts Apple's macOS 13 recovery system in a virtual machine,
+opens its Terminal with the keyboard, and runs macos_13_guest.sh from a second disk, which then powers the
+machine off. Recovery has no GPU, so video and Metal stay untested."""
+import pathlib, re, shutil, socket, subprocess, sys, time
+
+LOADER = "https://github.com/kholia/OSX-KVM"
+LOADER_COMMIT = "4c378a4b5e0b219783683012bec680325eb40719"
+HERE = pathlib.Path(__file__).resolve().parent
+BLOOD = HERE.parents[1]
+MONITOR = 4444
+KEYS = {" ": "spc", "/": "slash", ".": "dot", "_": "shift-minus"}
+SCRIPTED = ("hid", "protocol", "platform")
+
+
+def run(*command, **options):
+    return subprocess.run([str(part) for part in command], check=True, **options)
+
+
+def server(work):
+    """The HTTP server base's comparison uses, and its port."""
+    process = subprocess.Popen([sys.executable, "-I", BLOOD / "base/parity/server.py", work / "requests.log"], stdout=subprocess.PIPE, text=True)
+    return process, process.stdout.readline().strip()
+
+
+def make_disk(programs, packages, work, port):
+    """A disk with the programs, their input, and what they answer here."""
+    disk = work / "TEST"
+    for name in ("in", "want", "tmp"):
+        (disk / name).mkdir(parents=True)
+    shutil.copytree(programs, disk / "programs")
+    shutil.copytree(packages, disk / "packages")
+    for program in [*disk.glob("programs/*"), *disk.glob("packages/*")]:
+        program.chmod(0o755)
+    for name in SCRIPTED:
+        # The comparison script makes the input; this stand-in for the Rust program keeps it.
+        keep = work / f"keep-{name}"
+        keep.write_text(f'#!/bin/bash\ntee "{disk}/in/{name}" | "{disk}/packages/{name}"\n')
+        keep.chmod(0o755)
+        subprocess.run([sys.executable, BLOOD / name / "parity/compare.py", keep, disk / "packages" / name], stdout=subprocess.DEVNULL)
+    sys.path.insert(0, str(HERE))
+    from compare_core import lines
+    (disk / "in/core").write_text("".join(line + "\n" for line in lines()))
+    (disk / "in/url").write_text(f"http://10.0.2.2:{port}\n")
+    shutil.copy(HERE / "macos_13_guest.sh", disk / "run.sh")
+    run("bash", disk / "run.sh", f"http://127.0.0.1:{port}", cwd=disk)
+    (disk / "want").rmdir()
+    (disk / "got").rename(disk / "want")
+    run("hdiutil", "create", "-quiet", "-srcfolder", disk, "-fs", "HFS+", "-volname", "TEST", "-format", "UDRW", "-size", "400m", "-layout", "GPTSPUD", work / "test.dmg")
+    run("hdiutil", "convert", "-quiet", work / "test.dmg", "-format", "UDTO", "-o", work / "test")
+
+
+def start(work):
+    vm = work / "vm"
+    run("git", "clone", "--quiet", LOADER, vm)
+    run("git", "checkout", "--quiet", LOADER_COMMIT, cwd=vm)
+    run(sys.executable, "fetch-macOS-v2.py", "-s", "ventura", cwd=vm, stdout=subprocess.DEVNULL)
+    run("hdiutil", "convert", "-quiet", "BaseSystem.dmg", "-format", "UDTO", "-o", "BaseSystem", cwd=vm)
+    key = re.search(r'osk="([^"]+)"', (vm / "OpenCore-Boot.sh").read_text()).group(1)
+    disks = [("loader", "qcow2", "OpenCore/OpenCore.qcow2", "on"), ("system", "raw", "BaseSystem.cdr", "on"), ("test", "raw", "../test.cdr", "off")]
+    arguments = ["-accel", "hvf", "-m", "6144", "-smp", "4,cores=4,sockets=1", "-machine", "q35", "-cpu", "host,vendor=GenuineIntel,vmware-cpuid-freq=on",
+                 "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0",
+                 "-device", f"isa-applesmc,osk={key}", "-smbios", "type=2", "-device", "ich9-ahci,id=sata",
+                 "-drive", "if=pflash,format=raw,readonly=on,file=OVMF_CODE_4M.fd", "-drive", "if=pflash,format=raw,file=OVMF_VARS-1920x1080.fd",
+                 "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0", "-device", "vmware-svga", "-display", "none",
+                 "-no-reboot", "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait"]
+    for slot, (name, form, file, snapshot) in enumerate(disks, 2):
+        arguments += ["-drive", f"id={name},if=none,format={form},snapshot={snapshot},file={file}", "-device", f"ide-hd,bus=sata.{slot},drive={name}"]
+    return subprocess.Popen(["qemu-system-x86_64", *arguments], cwd=vm)
+
+
+def tell(*commands):
+    for command in commands:
+        with socket.create_connection(("127.0.0.1", MONITOR), 10) as monitor:
+            monitor.sendall(command.encode() + b"\n")
+            time.sleep(0.15)
+
+
+def picture(work):
+    tell(f"screendump {work}/screen.ppm")
+    time.sleep(1.5)
+    subprocess.run(["sips", "-s", "format", "png", work / "screen.ppm", "--out", work / "screen.png"], stdout=subprocess.DEVNULL)
+
+
+def drive(machine, work):
+    """Picks macOS in the boot menu, then asks for a Terminal until the machine powers itself off."""
+    begin = time.time()
+    time.sleep(45)
+    tell("sendkey 2")
+    time.sleep(3)
+    tell("sendkey ret")
+    time.sleep(240)
+    while time.time() - begin < 30 * 60:
+        picture(work)
+        tell("sendkey shift-meta_l-t")
+        time.sleep(25)
+        tell(*(f"sendkey {KEYS.get(letter, letter if letter.islower() else f'shift-{letter.lower()}')}" for letter in "bash /Volumes/TEST/run.sh"), "sendkey ret")
+        for _ in range(12):
+            time.sleep(5)
+            if machine.poll() is not None:
+                print(f"macOS 13 finished after {time.time() - begin:.0f} s")
+                return True
+    machine.kill()
+    return False
+
+
+def compare(work):
+    mount = work / "mounted"
+    mount.mkdir()
+    run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage", "-mountpoint", mount, work / "test.cdr")
+    shutil.copytree(mount / "got", work / "got")
+    print((work / "got/log").read_text())
+    same = True
+    for want in sorted((work / "TEST/want").iterdir()):
+        if want.name == "log":
+            continue
+        ours, theirs = want.read_text(errors="replace").splitlines(), (work / "got" / want.name).read_text(errors="replace").replace("10.0.2.2", "127.0.0.1").splitlines()
+        different = [pair for pair in zip(ours, theirs) if pair[0] != pair[1]]
+        print(f"{want.name}: {len(ours)} lines here, {len(theirs)} on macOS 13, {len(different)} differ")
+        for mine, other in different[:12]:
+            print(f"  here     {mine[:300]}\n  macOS 13 {other[:300]}")
+        same &= not different and len(ours) == len(theirs)
+    return same
+
+
+def main():
+    programs, packages, work = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
+    work.mkdir(parents=True)
+    http, port = server(work)
+    try:
+        make_disk(programs, packages, work, port)
+        machine = start(work)
+        if not drive(machine, work):
+            sys.exit(f"macOS 13 did not finish; {work}/screen.png shows where it was")
+    finally:
+        http.kill()
+    sys.exit(not compare(work))
+
+
+main()
