@@ -5,6 +5,7 @@ usage: compare.py RUST_PROGRAM BLOOD_PROGRAM [--seed N] [--cases N] [--only OPER
 """
 import argparse
 import base64
+import faulthandler
 import hashlib
 import json
 import os
@@ -352,7 +353,9 @@ def run(program, requests):
     work = WORK / str(threading.get_ident())
     work.mkdir(parents=True)
     try:
-        done = subprocess.run([program], input=data, capture_output=True, cwd=work)
+        done = subprocess.run([program], input=data, capture_output=True, cwd=work, timeout=300)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{program} did not finish: {(error.stderr or b'').decode()[-2000:]}") from None
     finally:
         shutil.rmtree(work)
     if done.returncode != 0:
@@ -430,6 +433,8 @@ def main():
     parser.add_argument("--cases", type=int, default=50000)
     parser.add_argument("--only")
     options = parser.parse_args()
+    # Says where a comparison hangs, instead of leaving that to the time limit of a CI job.
+    faulthandler.dump_traceback_later(1500, exit=True)
     requests = [case for case in cases(random.Random(options.seed), options.cases) if options.only in (None, case[0])]
     failures, broken = {}, False
     for operation in dict.fromkeys(operation for operation, _ in requests):

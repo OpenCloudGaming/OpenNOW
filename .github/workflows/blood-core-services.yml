@@ -19,6 +19,7 @@ env:
   BLOOD_CPU: generic
   # The comparison prints and exchanges UTF-8, which Python on Windows does not default to.
   PYTHONUTF8: "1"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   core-services:

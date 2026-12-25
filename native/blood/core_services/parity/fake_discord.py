@@ -139,11 +139,13 @@ class Server:
 
     def stop(self):
         self.running = False
-        if os.name == "nt":
+        while os.name == "nt" and self.thread.is_alive():
+            # The thread may only now be starting to wait for a client.
             try:
                 open(PIPE, "r+b", buffering=0).close()
             except OSError:
                 pass
+            self.thread.join(0.05)
         self.thread.join()
         if os.name != "nt":
             self.listener.close()
