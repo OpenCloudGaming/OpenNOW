@@ -63,6 +63,14 @@ jobs:
           export DYLD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-libraries/lib" SDL_AUDIODRIVER=dummy
           blood pkg fetch
           blood test platform --show-output
+      - name: Play a clip in the streamer's own window
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        working-directory: native/blood
+        run: |
+          export DYLD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-libraries/lib" SDL_AUDIODRIVER=dummy OPENNOW_NATIVE_EXTERNAL_RENDERER=1
+          blood build platform.parity.main -o "$RUNNER_TEMP/window-check"
+          "$RUNNER_TEMP/window-check" window
       - name: Compare the Rust and Blood AWDL helpers as root
         if: ${{ !cancelled() }}
         env:
