@@ -1260,9 +1260,34 @@ final class NativeStreamInputBridge {
         return batch.characterCount
     }
 
+    /// Presses a key with modifiers held, in order with the text being typed.
+    func pressKey(virtualKey: UInt16, modifiers: Set<NativeStreamKeyModifier> = []) {
+        var flags: UInt16 = 0
+        var keys: [(down: () -> Data, up: () -> Data)] = []
+        for modifier in NativeStreamKeyModifier.allCases where modifiers.contains(modifier) {
+            let mapping = NativeStreamKeyboardMapper.mapping(forVirtualKey: modifier.virtualKey)
+            let before = flags
+            flags |= modifier.flag
+            let after = flags
+            keys.append((down: { [encoder] in encoder.encodeKeyDown(mapping: mapping, modifiers: after) },
+                         up: { [encoder] in encoder.encodeKeyUp(mapping: mapping, modifiers: before) }))
+        }
+        let mapping = NativeStreamKeyboardMapper.mapping(forVirtualKey: virtualKey)
+        let held = flags
+        keys.append((down: { [encoder] in encoder.encodeKeyDown(mapping: mapping, modifiers: held) },
+                     up: { [encoder] in encoder.encodeKeyUp(mapping: mapping, modifiers: held) }))
+        textTypist.press(keys)
+    }
+
     /// Drops text not yet typed, such as the rest of a long paste.
     func cancelPendingText() {
         textTypist.cancel()
+    }
+
+    /// Drops text not yet typed, and returns the packets that let go of keys still down, for a
+    /// connection about to close: the sink would send them too late.
+    func drainHeldKeys() -> [Data] {
+        textTypist.drain()
     }
 
     func advertiseHaptics(
@@ -2319,6 +2344,7 @@ final class NativeStreamInputBridge {
     func sendUnicodeText(_ text: String) -> Int { 0 }
     func pasteUnicodeText(_ text: String) -> Int { 0 }
     func cancelPendingText() {}
+    func drainHeldKeys() -> [Data] { [] }
     func advertiseHaptics(force: Bool = false, now: TimeInterval = 0) {}
     func applyRumble(controllerId: Int, weakMagnitude: Int, strongMagnitude: Int) {}
     func setVirtualControllerEnabled(_ enabled: Bool) {}
