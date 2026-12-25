@@ -1,0 +1,34 @@
+/// What the media threads and the audio device share, for the life of the runtime rather than one session.
+namespace platform
+
+priv const PLAYOUT_SAMPLES: u64 = 48_000 * 2 * 120 / 1_000
+
+/// A handle: `share` it with each thread, and release every share.
+linear struct OutputBuffers {
+    audio: Shared<std.sync.Mutex<AudioPlayoutBuffer>>
+    muted: Shared<std.sync.Atomic<bool>>
+    captured_input: CapturedInputQueue
+}
+
+fn OutputBuffers.new(move captured_input: CapturedInputQueue) -> OutputBuffers {
+    OutputBuffers {
+        audio: Shared.new_mutex(AudioPlayoutBuffer.new(PLAYOUT_SAMPLES)), muted: Shared.new_atomic<bool>(false)
+        captured_input: move captured_input
+    }
+}
+
+fn OutputBuffers.share(o: OutputBuffers) -> OutputBuffers {
+    OutputBuffers { audio: o.audio.share(), muted: o.muted.share(), captured_input: o.captured_input.share() }
+}
+
+fn OutputBuffers.release(move o: OutputBuffers) {
+    let OutputBuffers { audio, muted, captured_input } = move o
+    Shared.release_mutex(move audio)
+    Shared.release_atomic(move muted)
+    captured_input.release()
+}
+
+/// Queues samples for the device, and answers how many were dropped to keep the delay down.
+fn OutputBuffers.push_audio(o: OutputBuffers, samples: [f32]) -> u64 { o.audio.with_mutex { mut audio => audio.push(samples) } }
+
+fn OutputBuffers.clear(o: OutputBuffers) { o.audio.with_mutex { mut audio => audio.clear() } }

@@ -1,0 +1,448 @@
+/// The Linux decoder inside Qt's process: one thread feeds it video, one feeds it audio, and one hands its
+/// frames and events on.
+namespace platform
+
+/// How long a keyframe request may go unanswered before it is made again.
+priv const KEYFRAME_RETRY_NS: u64 = 250_000_000
+priv const DECODE_REPORT_NS: u64 = 1_000_000_000
+
+linear struct LinuxMedia {
+    /// Empty once the session has stopped.
+    session: Shared<std.sync.Mutex<Vec<platform_linux.LinuxSession>>>
+    /// The stream the last video frame belonged to, which keyframe requests name.
+    mid: Shared<std.sync.Mutex<str>>
+}
+
+fn LinuxMedia.new(move session: Vec<platform_linux.LinuxSession>) -> LinuxMedia {
+    LinuxMedia { session: Shared.new_mutex(move session), mid: Shared.new_mutex("") }
+}
+
+fn LinuxMedia.share(m: LinuxMedia) -> LinuxMedia { LinuxMedia { session: m.session.share(), mid: m.mid.share() } }
+
+fn LinuxMedia.release(move m: LinuxMedia) needs { MediaHost } {
+    let LinuxMedia { session, mid } = move m
+    Shared.release_mutex(move mid)
+    Shared.release_mutex_with(move session) { move last => stop_session(move last) }
+}
+
+priv fn stop_session(move session: Vec<platform_linux.LinuxSession>) needs { MediaHost } {
+    session.drain_with { move running => if std.os.target() is .Linux { let _ = try running.stop() } else { foreign(move running) } }
+}
+
+fn LinuxMedia.stop(m: LinuxMedia) needs { MediaHost } {
+    stop_session(m.session.with_mutex { mut session => std.mem.replace(mut session, Vec.new_linear<platform_linux.LinuxSession>()) })
+}
+
+/// Wakes the frame thread so that it sees the session has stopped.
+fn LinuxMedia.wake(m: LinuxMedia) { m.session.with_mutex { session => if session.len() != 0 { session[0].notify_output() } } }
+
+fn LinuxMedia.set_paused(m: LinuxMedia, paused: bool) needs { MediaHost } {
+    if !(std.os.target() is .Linux) { return }
+    m.session.with_mutex { session => if session.len() != 0 { let _ = try session[0].set_paused(paused) } }
+}
+
+priv fn LinuxMedia.submit_video(m: LinuxMedia, move frame: platform_linux.EncodedVideoFrame) -> platform_linux.PushOutcome needs { MediaHost } fails { platform_linux.Error } {
+    let pushed = m.session.with_mutex { session => if session.len() == 0 { stopped() } else { try session[0].submit_video(move frame) } }
+    pushed?
+}
+
+priv fn LinuxMedia.submit_audio(m: LinuxMedia, move packet: platform_linux.AudioPacket) -> platform_linux.PushOutcome needs { MediaHost } fails { platform_linux.Error } {
+    let pushed = m.session.with_mutex { session => if session.len() == 0 { stopped() } else { try session[0].submit_audio(move packet) } }
+    pushed?
+}
+
+priv fn stopped() -> Result<platform_linux.PushOutcome, platform_linux.Error> { .Err(.NotRunning) }
+
+priv fn MediaColorQuality.linux_pixel_format(q: MediaColorQuality) -> platform_linux.PixelFormat {
+    match q { .EightBit420 => .Nv12, .TenBit420 => .P010, .EightBit444 => .Nv24, .TenBit444 => .P410 }
+}
+
+priv fn color_quality_of(format: platform_linux.PixelFormat) -> Option<MediaColorQuality> {
+    match format {
+        .Nv12 | .I420 => .Some(.EightBit420),
+        .P010 => .Some(.TenBit420),
+        .Nv24 => .Some(.EightBit444),
+        .P410 => .Some(.TenBit444),
+        .Bgra8 | .Rgba8 => .None,
+    }
+}
+
+fn media_timestamp_us(timestamp: u64, clock_rate_hz: u32) -> u64 {
+    if clock_rate_hz == 0 { 0 } else { timestamp.saturating_mul(1_000_000) / clock_rate_hz.to_u64() }
+}
+
+/// Whether to ask for a keyframe again, while frames are dropped waiting for one.
+fn keyframe_retry_due(mut waiting_since: Option<std.time.Instant>, now: std.time.Instant) -> bool {
+    if waiting_since is .Some(since) { if now.ns.saturating_sub(since.ns) < KEYFRAME_RETRY_NS { return false } }
+    let due = waiting_since.is_some()
+    waiting_since = .Some(now)
+    due
+}
+
+fn MediaPipeline.request_linux_keyframe(p: MediaPipeline, media: LinuxMedia, move reason: str) {
+    if !p.claim_keyframe_request() { return }
+    let mid = media.mid.with_mutex { mid => mid.clone() }
+    if !mid.is_empty() { p.report(.RequestKeyframe { mid, reason }) }
+}
+
+/// One thread's hold on the session.
+linear struct LinuxFeed {
+    pipeline: MediaPipeline
+    media: LinuxMedia
+}
+
+fn LinuxFeed.release(move f: LinuxFeed) needs { MediaHost } {
+    let LinuxFeed { pipeline, media } = move f
+    pipeline.release()
+    media.release()
+}
+
+fn LinuxFeed.run_video(f: LinuxFeed) needs { MediaHost } {
+    let p = f.pipeline
+    let keyframe_wait: Option<std.time.Instant> = .None
+    while p.video.pop() is .Some(frame) {
+        if p.is_paused() { continue }
+        f.media.mid.with_mutex { mut mid => mid = frame.mid.clone() }
+        let accepted = frame.accepted()
+        let keyframe = frame.keyframe
+        let EncodedFrame { data, timestamp, clock_rate_hz, .. } = move frame
+        let encoded = match try platform_linux.EncodedVideoFrame.new(move data, media_timestamp_us(timestamp, clock_rate_hz), keyframe) {
+            .Ok(encoded) => encoded,
+            .Err(e) => {
+                p.report(.DecoderError { codec: p.stream.codec.label(), message: e.message() })
+                p.request_linux_keyframe(f.media, "Linux decoder rejected encoded video framing")
+                continue
+            }
+        }
+        match try f.media.submit_video(move encoded) {
+            .Ok(.Queued) => {
+                p.report(accepted)
+                if keyframe {
+                    p.allow_keyframe_request()
+                    keyframe_wait = .None
+                }
+            }
+            .Ok(.DroppedOldest) => {
+                if keyframe_retry_due(mut keyframe_wait, std.time.Instant { ns: std.sys.Clock.now() }) { p.allow_keyframe_request() }
+                p.request_linux_keyframe(f.media, "embedded Linux decoder queue overflow")
+            }
+            .Ok(.Paused | .AudioDisabled) => (),
+            .Err(e) => {
+                p.report(.DecoderError { codec: p.stream.codec.label(), message: e.message() })
+                p.request_linux_keyframe(f.media, "embedded Linux video submission failed")
+            }
+        }
+    }
+}
+
+/// The decoder's packet for `frame`, or why it cannot have one.
+fn linux_audio_packet(move frame: EncodedFrame) -> Result<platform_linux.AudioPacket, str> {
+    let EncodedFrame { data, timestamp, clock_rate_hz, ssrc, .. } = move frame
+    let .Some(source) = ssrc else { return .Err("embedded Linux audio frame carries no sender source identifier") }
+    if timestamp > 0xffff_ffff { return .Err("embedded Linux audio frame carries an out-of-range RTP timestamp") }
+    match try platform_linux.AudioPacket.new(move data, timestamp.to_u32(), clock_rate_hz, source) { .Ok(packet) => .Ok(packet), .Err(e) => .Err(e.message()) }
+}
+
+fn LinuxFeed.run_audio(f: LinuxFeed) needs { MediaHost } {
+    let p = f.pipeline
+    while p.audio.pop() is .Some(frame) {
+        if p.is_paused() { continue }
+        match linux_audio_packet(move frame) {
+            .Err(message) => p.report(.DecoderError { codec: "opus", message }),
+            .Ok(packet) => match try f.media.submit_audio(move packet) {
+                .Ok(.DroppedOldest) => p.report(.QueueDropped { media: "linux-audio", count: 1 }),
+                .Ok(_) => (),
+                .Err(e) => p.report(.DecoderError { codec: "opus", message: e.message() }),
+            },
+        }
+    }
+}
+
+/// The thread that hands decoded frames to Qt.
+linear struct LinuxMonitor {
+    feed: LinuxFeed
+    frames: GraphicsFramePublisher
+    producer: platform_linux.LinuxGpuFrameProducer
+    output_ready: std.sync.Channel<()>
+    backend: str
+}
+
+fn LinuxMonitor.release(move m: LinuxMonitor) needs { MediaHost } {
+    let LinuxMonitor { feed, frames, producer, output_ready, .. } = move m
+    feed.media.stop()
+    feed.release()
+    frames.release()
+    if std.os.target() is .Linux { producer.release() } else { foreign(move producer) }
+    output_ready.release()
+}
+
+/// What one look at the session found.
+priv linear struct LinuxOutput {
+    frame: Option<(platform_linux.DecodedVideoFrame, u64)>
+    events: Vec<platform_linux.BackendEvent>
+    timings: Option<platform_linux.DecodeTimings>
+}
+
+priv fn collect(session: platform_linux.LinuxSession, with_timings: bool) -> LinuxOutput needs { MediaHost } {
+    let frame = session.try_recv_latest_frame()
+    let events: Vec<platform_linux.BackendEvent> = []
+    while session.try_recv_event() is .Some(event) { events.push(event) }
+    LinuxOutput { frame: move frame, events, timings: if with_timings { .Some(session.decode_timings()) } else { .None } }
+}
+
+fn LinuxMonitor.run(m: LinuxMonitor) needs { MediaHost } {
+    let p = m.feed.pipeline
+    let playing = false
+    let reported: Option<MediaColorQuality> = .None
+    let last_report = std.sys.Clock.now()
+    loop {
+        let waited = std.sys.Clock.now().saturating_sub(last_report)
+        if m.output_ready.recv_timeout(DECODE_REPORT_NS.saturating_sub(waited)) is .Err(.Closed) { return }
+        if p.is_stopped() { return }
+        let due = std.sys.Clock.now().saturating_sub(last_report) >= DECODE_REPORT_NS
+        let .Some(output) = m.feed.media.session.with_mutex({ session => if session.len() == 0 { Option<LinuxOutput>.None } else { Option<LinuxOutput>.Some(collect(session[0], due)) } }) else { return }
+        let LinuxOutput { frame, events, timings } = move output
+        if timings is .Some(t) {
+            last_report = std.sys.Clock.now()
+            if t.has_observable_state() { p.report(.DecodeTimings(timings_report(t))) }
+        }
+        match move frame {
+            .Some((decoded, skipped)) => if p.is_paused() { decoded.release() } else {
+                if skipped != 0 { p.report(.QueueDropped { media: "decoded-video", count: skipped }) }
+                m.show(move decoded, mut playing)
+            },
+            .None => (),
+        }
+        for event in events {
+            if !m.feed.handle_event(event.clone(), mut reported) { return }
+        }
+    }
+}
+
+priv fn LinuxMonitor.show(m: LinuxMonitor, move decoded: platform_linux.DecodedVideoFrame, mut playing: bool) needs { MediaHost } {
+    let p = m.feed.pipeline
+    let .Some(lease) = m.frames.context() else {
+        decoded.release()
+        return
+    }
+    match try m.producer.frame(move decoded) {
+        .Ok(frame) => match try m.frames.publish(lease, GraphicsFrame.linux(move frame)) {
+            .Ok(_) => if !playing {
+                playing = true
+                p.report(.PlaybackStarted { backend: m.backend.clone() })
+            },
+            .Err(e) => p.report(.OutputError { message: e.message() }),
+        },
+        .Err(e) => p.report(.OutputError { message: e.message() }),
+    }
+}
+
+/// Passes one event on. False when it ends the session.
+fn LinuxFeed.handle_event(f: LinuxFeed, move event: platform_linux.BackendEvent, mut reported: Option<MediaColorQuality>) -> bool needs { MediaHost } {
+    let p = f.pipeline
+    match move event {
+        .DecoderChanged { from, to, reason } => p.report(.BackendFallback { from: decoder_name(from), to: decoder_name(to), reason }),
+        .NeedKeyframe => p.request_linux_keyframe(f.media, "Linux decoder requires a fresh keyframe"),
+        .QueueOverflow { media, count } => p.report(.QueueDropped { media, count }),
+        .DeviceLost { subsystem, reason } => {
+            p.report(.DeviceLost { subsystem: subsystem_name(subsystem), recovered: false, message: .Some(reason) })
+            p.request_linux_keyframe(f.media, "Linux decoder device was lost")
+        }
+        .Error { message } => return f.fail_session(message),
+        .StateChanged { state: .Failed } => return f.fail_session("embedded Linux media session failed"),
+        .AudioDecodeError { message, consecutive } => p.report(.AudioDecoderError { message, consecutive }),
+        .AudioOutputError { backend, message } => p.report(.DeviceLost { subsystem: audio_name(backend), recovered: false, message: .Some(message) }),
+        .AudioOutputRecovered { from, to } => p.report(.DeviceLost {
+            subsystem: audio_name(from), recovered: true
+            message: .Some("${audio_name(to)} accepted audio output after the ${audio_name(from)} sink failed")
+        }),
+        .AudioUnavailable { backend, reason, rejected } => p.report(.AudioUnavailable { backend: audio_name(backend), reason, rejected }),
+        .FormatChanged { format } => if color_quality_of(format.pixel_format) is .Some(actual) {
+            if reported != .Some(actual) {
+                reported = .Some(actual)
+                p.report(.ColorFormatChanged { requested: p.stream.color_quality, actual })
+            }
+        },
+        .StateChanged { .. } | .DecoderSelected { .. } | .AudioSelected { .. } => (),
+    }
+    true
+}
+
+priv fn LinuxFeed.fail_session(f: LinuxFeed, move message: str) -> bool needs { MediaHost } {
+    f.pipeline.report(.DecoderError { codec: f.pipeline.stream.codec.label(), message })
+    let _ = f.pipeline.close()
+    f.media.stop()
+    false
+}
+
+priv fn timings_report(t: platform_linux.DecodeTimings) -> DecodeTimingsReport {
+    DecodeTimingsReport {
+        call: stage(t.call), residence: stage(t.residence)
+        call_window_samples: t.call_window_samples, residence_window_samples: t.residence_window_samples
+        submissions_total: t.submissions_total, outputs_total: t.outputs_total, output_calls_total: t.output_calls_total
+        last_submission_at: t.last_submission_at, last_output_at: t.last_output_at
+        in_flight: t.in_flight, oldest_in_flight_at: t.oldest_in_flight_at, epoch: t.epoch, epoch_started_at: t.epoch_started_at
+        unmatched_outputs: t.unmatched_outputs, unmatched_submissions: t.unmatched_submissions
+    }
+}
+
+priv fn stage(s: Option<platform_linux.DecodeStagePercentiles>) -> Option<DecodeStageTimings> {
+    s.map({ move s => DecodeStageTimings { p50_us: s.p50_us, p95_us: s.p95_us, max_us: s.max_us } })
+}
+
+priv fn decoder_name(backend: platform_linux.DecoderBackend) -> str {
+    match backend {
+        .Vulkan => "Vulkan Video/Vulkan",
+        .Cuda => "CUDA/NVDEC (CPU transfer)/Vulkan",
+        .VaApi => "VA-API/Vulkan",
+        .V4l2 => "V4L2/Vulkan",
+        .Ffmpeg => "FFmpeg software/Vulkan",
+        .MediaCodec => "Android MediaCodec hardware (CPU NV12 transfer)/Vulkan",
+    }
+}
+
+priv fn embedded_backend_name(preference: platform_linux.DecoderPreference) -> str {
+    match preference { .MediaCodecOnly => decoder_name(.MediaCodec), .SoftwareOnly => decoder_name(.Ffmpeg), _ => "Linux decoder/embedded Vulkan" }
+}
+
+priv fn audio_name(backend: platform_linux.AudioBackend) -> str { match backend { .PipeWire => "PipeWire", .Alsa => "ALSA" } }
+
+priv fn subsystem_name(subsystem: platform_linux.Subsystem) -> str {
+    match subsystem {
+        .VaApi => "VA-API", .V4l2 => "V4L2", .Vulkan => "Vulkan", .Ffmpeg => "FFmpeg", .MediaCodec => "Android MediaCodec bridge"
+        .Opus => "Opus", .PipeWire => "PipeWire", .Alsa => "ALSA", .Session => "Linux media session",
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum LinuxVideoPath {
+    Hardware(platform_linux.DecoderPreference)
+    Software
+}
+
+@derive(Eq, Show)
+struct LinuxVideoSelection {
+    path: LinuxVideoPath
+    use_vulkan_output: bool
+    fallback_reason: Option<str>
+}
+
+/// Why a session could not start.
+@derive(Eq, Show)
+pub struct MediaError { pub message: str }
+
+/// The decoder settings for `stream`, or why this machine cannot decode it inside Qt.
+fn linux_session_config(stream: MediaStreamConfig, audio_device: str, preference: platform_linux.DecoderPreference, vulkan: Option<platform_linux.SharedVulkanDevice>) -> platform_linux.SessionConfig needs { MediaHost } fails { MediaError } {
+    if preference is .SoftwareOnly && (stream.hdr || stream.color_quality != .EightBit420) {
+        fail MediaError { message: "Software decoding presents 8-bit 4:2:0 SDR only. Select 8-bit 4:2:0, or disable HDR, or select a hardware backend." }
+    }
+    let format = platform_linux.StreamFormat.video_default(stream.width, stream.height) catch { e => fail MediaError { message: e.message() } }
+    format.pixel_format = stream.color_quality.linux_pixel_format()
+    if stream.hdr {
+        format.color_transfer = .Pq
+        format.color_primaries = .Bt2020
+        format.color_matrix = .Bt2020
+    }
+    let codec: platform_linux.VideoCodec = match stream.codec { .H264 => .H264, .H265 => .H265, .Av1 => .Av1 }
+    let decodes = match vulkan { .Some(device) => Option<bool>.Some(device.supports_format(codec, format.pixel_format, stream.width, stream.height)), .None => Option<bool>.None }
+    if stream.color_quality.is_444() && (preference != .VulkanOnly || decodes != .Some(true)) {
+        fail MediaError { message: "embedded Linux decode does not support negotiated 4:4:4 color" }
+    }
+    if preference is .VulkanOnly {
+        let supported = decodes ?? fail MediaError { message: "embedded Vulkan decode requires an attached shared device" }
+        if !supported { fail MediaError { message: "the attached Vulkan device does not support the negotiated codec, color depth, or dimensions" } }
+    } else if stream.color_quality.bit_depth() == 10 && preference != .VaApiOnly {
+        fail MediaError { message: "negotiated 10-bit embedded Linux decode requires Vulkan Video or VAAPI P010 import" }
+    }
+    let config = platform_linux.SessionConfig.new(format)
+    config.codec = codec
+    config.decoder_preference = preference
+    config.embedded_presentation = true
+    // 200 ms at 120 fps, for a brief stall. The session drops a backlog that does not drain.
+    config.encoded_queue_depth = 24
+    if config.audio is .Some(audio) { config.audio = .Some(platform_linux.AudioConfig { output_device: audio_device.clone(), ..audio.clone() }) }
+    config
+}
+
+/// Starts the decoder and its threads. `frames` is where Qt takes pictures from.
+fn MediaSession.start_embedded_linux(
+    output: OutputBuffers, feedback: std.sync.Sink<MediaFeedback>, commands: std.sync.Sink<HostCommand>, replay_bytes: Shared<std.sync.Atomic<u64>>
+    stream: MediaStreamConfig, audio_device: str, frames: GraphicsFramePublisher, selection: LinuxVideoSelection, vulkan: Option<platform_linux.SharedVulkanDevice>,
+) -> MediaSession needs { MediaHost } fails { MediaError } {
+    let .Hardware(preference) = selection.path else {
+        fail MediaError { message: selection.fallback_reason.clone() ?? "embedded Linux output requires a native NV12 decoder" }
+    }
+    let config = linux_session_config(stream, audio_device, preference, vulkan)?
+    let producer = platform_linux.LinuxGpuFrameProducer.new(8) catch { e => fail MediaError { message: e.message() } }
+    let device = match vulkan { .Some(shared) => Option<platform_linux.SharedVulkanDevice>.Some(shared.share()), .None => Option<platform_linux.SharedVulkanDevice>.None }
+    let started = try platform_linux.LinuxSession.start_with_output_notifications(move config, move device, .Some(output.muted.share()))
+    let pair = match move started {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            producer.release()
+            fail MediaError { message: e.message() }
+        }
+    }
+    let (session, output_ready) = move pair
+    let running = Vec.new_linear<platform_linux.LinuxSession>()
+    running.push_linear(move session)
+    let media = LinuxMedia.new(move running)
+    let pipeline = MediaPipeline.new(output.share(), feedback.share(), commands.share(), replay_bytes.share(), stream.clone(), .Linux(media.share()))
+    let result = MediaSession { pipeline: move pipeline, frames: frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
+    let monitor = LinuxMonitor {
+        feed: LinuxFeed { pipeline: result.pipeline.share(), media: media.share() }, frames: frames.share(), producer: move producer
+        output_ready: move output_ready, backend: embedded_backend_name(preference)
+    }
+    let failed: Option<str> = .None
+    failed = result.start_feed("opennow-embedded-linux-video-submit", LinuxFeed { pipeline: result.pipeline.share(), media: media.share() }, true)
+    if failed.is_none() {
+        failed = result.start_feed("opennow-embedded-linux-audio-submit", LinuxFeed { pipeline: result.pipeline.share(), media: move media }, false)
+    } else { media.release() }
+    if failed.is_none() { failed = result.start_monitor(move monitor) } else { monitor.release() }
+    if failed is .Some(message) {
+        result.stop()
+        fail MediaError { message }
+    }
+    result
+}
+
+/// Starts one feeding thread, or answers why it could not start.
+priv fn MediaSession.start_feed(mut s: MediaSession, name: str, move feeding: LinuxFeed, for_video: bool) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let spawned = std.sys.Thread.spawn<(LinuxFeed, bool), ()>((move feeding, for_video), options) { move job =>
+        let (feed, video) = move job
+        if video { feed.run_video() } else { feed.run_audio() }
+        feed.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (feed, _) = move arg
+            feed.release()
+            .Some("failed to start $name: $error")
+        }
+    }
+}
+
+priv fn MediaSession.start_monitor(mut s: MediaSession, move monitor: LinuxMonitor) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some("opennow-embedded-linux-frame-publisher") }
+    let spawned = std.sys.Thread.spawn<LinuxMonitor, ()>(move monitor, options) { move m =>
+        m.run()
+        m.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            .Some("failed to start embedded Linux frame publisher: $error")
+        }
+    }
+}

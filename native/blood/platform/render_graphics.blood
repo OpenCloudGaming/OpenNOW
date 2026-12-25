@@ -60,7 +60,7 @@ pub fn GraphicsFrame.release(move f: GraphicsFrame) needs { GraphicsHost } {
 
 /// Takes a value whose system this build is not for, so it cannot exist. Its own release would link that
 /// system's libraries.
-priv fn foreign<T: std.Storable + ?Discard>(move value: T) {
+fn foreign<T: std.Storable + ?Discard>(move value: T) {
     match move std.hot.try_box_new(move value) { .Ok(_) => (), .Err(refused) => foreign(move refused) }
 }
 
