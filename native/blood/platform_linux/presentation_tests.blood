@@ -266,7 +266,7 @@ test "decoded pictures reach a window with the right colors" {
 }
 
 /// A decoder-owned picture made of the plane images `from` last uploaded, on its device.
-priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, move owner: FrameOwner) -> DecodedVideoFrame {
+priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, queue_lock: QueueLock, move owner: FrameOwner) -> DecodedVideoFrame {
     let images: Vec<VulkanImage> = []
     if from.nv12 is .Some(nv12) {
         for plane in [(nv12.luma, vk.FORMAT_R8_UNORM), (nv12.chroma, vk.FORMAT_R8G8_UNORM)] {
@@ -280,9 +280,32 @@ priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, move owner: Fr
     let shared = VulkanVideoFrame {
         instance: from.instance.handle, physical_device: from.physical_device, device: from.device.handle
         queue_families: [from.queue_family], image_usage: vk.IMAGE_USAGE_SAMPLED_BIT, image_flags: 0, images
-        queue_lock: QueueLock {}, owner
+        queue_lock, owner
     }
     DecodedVideoFrame { format, planes: [], dmabuf: .None, vulkan: .Some(move shared), timestamp_us: 2 }
+}
+
+/// Counts as FFmpeg's `lock_queue`: `context` holds how often it locked, how often it unlocked, and the most held at once.
+@target(os: "linux")
+@c_fn("opennow_linux_test_queue_lock")
+priv fn count_lock(context: u64, family: u32, index: u32) {
+    provide { sys.C } {
+        sys.store_u64(context, sys.load_u64(context) + 1)
+        sys.store_u64(context + 16, std.num.max(sys.load_u64(context + 16), sys.load_u64(context) - sys.load_u64(context + 8)))
+    }
+}
+
+@target(os: "linux")
+@c_fn("opennow_linux_test_queue_unlock")
+priv fn count_unlock(context: u64, family: u32, index: u32) {
+    provide { sys.C } { sys.store_u64(context + 8, sys.load_u64(context + 8) + 1) }
+}
+
+priv extern service QueueTestSymbols {
+    @c_symbol("opennow_linux_test_queue_lock")
+    fn count_lock() -> std.ffi.CFn<fn(u64, u32, u32)>;
+    @c_symbol("opennow_linux_test_queue_unlock")
+    fn count_unlock() -> std.ffi.CFn<fn(u64, u32, u32)>;
 }
 
 /// Shows `frame` twice in a window of its own through the frame's device, and says what went wrong.
@@ -319,7 +342,7 @@ test "a picture on the decoder's own device is shown without a copy and given ba
         let s = sys.Scratch.new()
         defer s.release()
         let released = s.put_u64s([0])
-        let frame = shared_frame(decoder, format, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
+        let frame = shared_frame(decoder, format, QueueLock {}, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
         let wrong = shared_wrong(target, frame)
         let early = sys.load_u64(released)
         frame.release()
@@ -335,5 +358,40 @@ test "a Vulkan probe names the window systems" {
             .Ok(found) => assert found.0.len() > 0 && found.1.contains("Vulkan physical device(s)"),
             .Err(reason) => assert reason.len() > 0,
         }
+    } }
+}
+
+test "a presenter on the decoder's device keeps it alive and locks the queue it waits for" {
+    provide { std.Unsafe } { provide { Host, Xlib, OwnerTestSymbols, QueueTestSymbols } {
+        let Some(source) = TestWindow.open_at(600, 300, 64, 64) else {
+            assert sys.env(c"DISPLAY") is .None
+            return
+        }
+        defer source.close()
+        let Some(target) = TestWindow.open_at(300, 300, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
+        defer target.close()
+        let format = StreamFormat.video_default(128, 64)?
+        let .Some(decoder) = test_presenter(source, 64, 64)? else { return }
+        defer decoder.release()
+        assert shown_wrong(mut decoder, source, format, 0) == ""
+
+        let s = sys.Scratch.new()
+        defer s.release()
+        let released = s.put_u64s([0])
+        let locks = s.put_u64s([0, 0, 0])
+        let queue_lock = QueueLock { context: locks, lock: QueueTestSymbols.count_lock().raw(), unlock: QueueTestSymbols.count_unlock().raw() }
+        let frame = shared_frame(decoder, format, queue_lock, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
+        let opened = try VulkanPresenter.new_for_vulkan_video(target.surface(), target.width, target.height, frame)
+        frame.release()
+        let presenter = opened?
+        let early = sys.load_u64(released)
+        let resized = try presenter.reconfigure(180, 140)
+        let after_resize = (sys.load_u64(locks), sys.load_u64(locks + 8))
+        presenter.release()
+        assert early == 0
+        assert resized is .Ok(_)
+        assert after_resize == (1, 1)
+        assert sys.load_u64(locks) == 2 && sys.load_u64(locks + 8) == 2 && sys.load_u64(locks + 16) == 1
+        assert sys.load_u64(released) == 1
     } }
 }

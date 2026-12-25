@@ -70,6 +70,9 @@ keeps its Rust name, arguments and error cases.
 - The cache of imported DMA-BUFs is the set of imports the frame slots hold, which is what Rust's `Weak` map kept.
 - When building a pipeline or importing a buffer fails half way, the frame producer destroys what it had made. Rust
   leaked some of it.
+- On the decoder's device, the presenter waits for its own queue, under FFmpeg's lock, before it rebuilds the swapchain.
+  Rust waits for the whole device while the decoder may be submitting, which Vulkan forbids; an NVIDIA GPU was lost
+  that way under load. The presenter also holds the device from the start, where Rust does so from its first picture.
 - `VulkanVideoFrame.with_cpu_nv12_fallback` is the `cpu_nv12_fallback` field, and `download_nv12` is on
   `DecodedVideoFrame`.
 - A Vulkan copy the GPU has not confirmed is waited for on a thread that starts when the decoder closes,

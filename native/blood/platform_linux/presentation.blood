@@ -121,8 +121,10 @@ pub linear struct VulkanPresenter {
     priv dmabuf_import_reported: bool
     priv imported: Vec<ImportedDmaBufImage>
     priv direct_views: Vec<DirectVulkanViews>
-    /// Keeps the decoder's device alive while this presenter uses it.
+    /// Keeps the decoder's device alive while this presenter exists.
     priv shared_device: FrameOwner
+    /// Shares the queue with the decoder, which submits from its own thread.
+    priv queue_lock: QueueLock
     priv in_flight_dmabuf: FrameOwner
     priv in_flight_vulkan: FrameOwner
     priv commands: Commands
@@ -165,7 +167,9 @@ pub fn VulkanPresenter.new_for_vulkan_video(target: NativeSurface, width: u32, h
     match try select_shared_queue(instance, surface, shared) {
         .Ok(family) => {
             let device = instance.device(shared.device)
-            open_presenter(instance, surface, shared.physical_device, device, family, false, width, height)?
+            let presenter = open_presenter(instance, surface, shared.physical_device, device, family, shared.queue_lock, false, width, height)?
+            std.mem.replace(mut presenter.shared_device, shared.owner.share()).release()
+            presenter
         },
         .Err(e) => {
             instance.destroy_surface_khr(surface)
@@ -215,7 +219,7 @@ priv fn open_own_device(instance: vk.Instance, target: NativeSurface, width: u32
         pp_enabled_extension_names: s.put_strs(extensions)
     }
     match try instance.create_device(physical_device, info) {
-        .Ok(handle) => open_presenter(instance, surface, physical_device, instance.device(handle), family, true, width, height)?,
+        .Ok(handle) => open_presenter(instance, surface, physical_device, instance.device(handle), family, QueueLock {}, true, width, height)?,
         .Err(failure) => {
             instance.destroy_surface_khr(surface)
             fail vk_error("create logical device", failure.code)
@@ -227,7 +231,7 @@ priv fn open_own_device(instance: vk.Instance, target: NativeSurface, width: u32
 /// the instance until this succeeds.
 priv fn open_presenter(
     instance: vk.Instance, surface: u64, physical_device: u64, move device: vk.Device, queue_family: u32,
-    owns_device: bool, width: u32, height: u32,
+    queue_lock: QueueLock, owns_device: bool, width: u32, height: u32,
 ) -> VulkanPresenter needs { Host } fails { Error } {
     let commands = match try create_commands(device, queue_family) {
         .Ok(commands) => commands,
@@ -247,6 +251,7 @@ priv fn open_presenter(
         imported: []
         direct_views: []
         shared_device: .Nothing
+        queue_lock
         in_flight_dmabuf: .Nothing
         in_flight_vulkan: .Nothing
         commands
@@ -271,13 +276,23 @@ pub fn VulkanPresenter.matches_vulkan_video_device(p: VulkanPresenter, frame: De
 pub fn VulkanPresenter.reconfigure(mut p: VulkanPresenter, width: u32, height: u32) needs { Host } fails { Error } {
     validate_presentation_extent(width, height)?
     p.needs_reconfigure = true
-    done("wait before swapchain rebuild", try p.device.device_wait_idle())?
+    done("wait before swapchain rebuild", try p.wait_idle())?
     p.destroy_swapchain()
     p.create_swapchain(width, height)?
     destroy_commands(p.device, p.commands)
     p.commands = Commands {}
     p.commands = create_commands(p.device, p.queue_family)?
     p.needs_reconfigure = false
+}
+
+/// Waits until the GPU is done with everything this presenter submitted. All of it is on one queue, and
+/// waiting for the whole device would need the decoder to stop using its other queues.
+priv fn VulkanPresenter.wait_idle(p: VulkanPresenter) needs { Host } fails { vk.Failure } {
+    let lock = p.queue_lock
+    if lock.lock != 0 { sys.Callback.queue(lock.lock, lock.context, p.queue_family, 0) }
+    let waited = try p.device.queue_wait_idle(p.queue)
+    if lock.unlock != 0 { sys.Callback.queue(lock.unlock, lock.context, p.queue_family, 0) }
+    waited?
 }
 
 /// Where the shader reads this frame from.
@@ -544,10 +559,7 @@ priv fn VulkanPresenter.submit(mut p: VulkanPresenter, frame: DecodedVideoFrame,
     done("submit presentation command buffer", move submitted)?
 
     if frame.dmabuf is .Some(dmabuf) { std.mem.replace(mut p.in_flight_dmabuf, dmabuf.owner.share()).release() }
-    if frame.vulkan is .Some(vulkan) {
-        if p.shared_device is .Nothing { std.mem.replace(mut p.shared_device, vulkan.owner.share()).release() }
-        std.mem.replace(mut p.in_flight_vulkan, vulkan.owner.share()).release()
-    }
+    if frame.vulkan is .Some(vulkan) { std.mem.replace(mut p.in_flight_vulkan, vulkan.owner.share()).release() }
 }
 
 priv fn VulkanPresenter.queue_present(p: VulkanPresenter, frame: DecodedVideoFrame, index: u32) needs { Host } fails { Error } {
@@ -811,7 +823,7 @@ priv fn VulkanPresenter.destroy_imported(mut p: VulkanPresenter) needs { Host } 
 
 priv fn VulkanPresenter.ensure_staging(mut p: VulkanPresenter, required: u64) needs { Host } fails { Error } {
     if required <= p.staging.capacity { return }
-    done("wait before staging resize", try p.device.device_wait_idle())?
+    done("wait before staging resize", try p.wait_idle())?
     p.destroy_staging()
     let buffer = done("create staging buffer", try p.device.create_buffer(vk.BufferCreateInfo {
         size: required, usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT, sharing_mode: vk.SHARING_MODE_EXCLUSIVE
@@ -869,7 +881,7 @@ pub fn VulkanPresenter.release(move p: VulkanPresenter) needs { Host } {
 
 /// Frees everything but the instance, which it returns.
 priv fn VulkanPresenter.close(move p: VulkanPresenter) -> vk.Instance needs { Host } {
-    let _ = try p.device.device_wait_idle()
+    let _ = try p.wait_idle()
     p.drop_in_flight()
     p.destroy_swapchain()
     p.destroy_direct_views()
