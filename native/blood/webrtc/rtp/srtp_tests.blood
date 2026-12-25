@@ -88,7 +88,7 @@ test "rfc 7714 protects rtp" {
             defer c.free()
             let plain = hex(PLAIN_RTP)
             let .Some(header) = RtpHeader.parse(plain[..12], ExtensionMap.empty()) else { assert false; return }
-            assert c.protect_rtp(plain, header, 0)? == hex(v.rtp)
+            assert c.protect_rtp(plain, header, 0) == hex(v.rtp)
         }
     }
 }
@@ -113,7 +113,7 @@ test "rfc 7714 rtp there and back" {
             defer c.free()
             let plain = hex(PLAIN_RTP)
             let .Some(header) = RtpHeader.parse(plain[..12], ExtensionMap.empty()) else { assert false; return }
-            let sealed = c.protect_rtp(plain, header, 0)?
+            let sealed = c.protect_rtp(plain, header, 0)
             let .Some(again) = RtpHeader.parse(sealed[..12], ExtensionMap.empty()) else { assert false; return }
             assert c.unprotect_rtp(sealed, again, 0)
             assert c.plain() == plain[12..]

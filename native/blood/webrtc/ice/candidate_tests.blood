@@ -95,11 +95,11 @@ test "srflx candidate disallows mixed ip versions" {
 
 test "credentials have rust's lengths and alphabet" {
     provide { Native } {
-        let a = IceCreds.new()?
+        let a = IceCreds.new()
         assert a.ufrag.len() == 16
         assert a.pass.len() == 22
         let alphabet: view str = "abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789"
         for i in 0..22 { assert alphabet.contains(a.pass[i..i + 1]) }
-        assert a.pass != IceCreds.new()?.pass
+        assert a.pass != IceCreds.new().pass
     }
 }

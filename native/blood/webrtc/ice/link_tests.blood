@@ -88,7 +88,7 @@ priv fn Peer.saw_state(p: Peer, s: webrtc.IceConnectionState) -> bool {
 priv fn Peer.assert_timed_out(p: Peer) {
     let (at, e) = p.events[p.events.len() - 1]
     assert e == .IceConnectionStateChange(.Disconnected)
-    assert at > p.agent.ice_timeout()
+    assert at > p.agent.timing.timeout()
 }
 
 /// The addresses of every nomination so far.
@@ -258,8 +258,8 @@ test "migrates to new candidates after invalidation without timeout" {
         let forth = (addr("8.8.8.8:1000"), addr("2.2.2.2:1000"))
         let back = (addr("2.2.2.2:1000"), addr("8.8.8.8:1000"))
         while !(l.nominations().contains(forth) && r.nominations().contains(back)) { progress(mut l, mut r)? }
-        assert l.time - l_time < l.agent.ice_timeout()
-        assert r.time - r_time < r.agent.ice_timeout()
+        assert l.time - l_time < l.agent.timing.timeout()
+        assert r.time - r_time < r.agent.timing.timeout()
     }
 }
 
@@ -378,7 +378,7 @@ priv struct Sent { transmit: webrtc.net.Transmit, request: bool, success: bool, 
 priv fn take_message(mut p: Peer) -> Sent fails { StunError } {
     let .Some(transmit) = p.agent.poll_transmit() else { fail .Parse("agent should emit a transmit") }
     let m = StunMessage.parse(transmit.contents)?
-    let (request, success, use_candidate) = (m.is_binding_request(), m.is_successful_binding_response(), m.attrs.use_candidate)
+    let (request, success, use_candidate) = (is_binding_request(m), is_binding_success(m), m.attrs.use_candidate)
     Sent { transmit: move transmit, request, success, use_candidate }
 }
 

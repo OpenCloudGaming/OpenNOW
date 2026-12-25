@@ -203,7 +203,7 @@ test "parse channel bind request" {
 
 test "build stun binding request with attrs" {
     let m = StunMessage.binding_request(b"test:user", id(), true, 1234567890, 9876, true)
-    assert m.is_binding_request()
+    assert is_binding_request(m)
     assert m.trans_id == id()
     assert m.attrs.username == .Some(b"test:user"[..])
     assert m.attrs.priority == .Some(9876)
@@ -214,7 +214,7 @@ test "build stun binding request with attrs" {
 
 test "build stun binding success with attrs" {
     let m = StunMessage.binding_reply(id(), at("1.2.3.4:5678"))
-    assert m.is_successful_binding_response()
+    assert is_binding_success(m)
     assert m.trans_id == id()
     assert m.attrs.xor_mapped_address == .Some(at("1.2.3.4:5678"))
 }
@@ -266,3 +266,6 @@ test "a signature that covers no attribute does not verify" {
         assert !p.verify(b"password")
     }
 }
+
+priv fn is_binding_request(m: StunMessage) -> bool { m.method is .Binding && m.class is .Request }
+priv fn is_binding_success(m: StunMessage) -> bool { m.method is .Binding && m.class is .Success }

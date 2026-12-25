@@ -102,8 +102,6 @@ pub fn IceAgent.set_mtu(mut a: IceAgent, mtu: u64, warn: u64) {
     a.mtu = mtu
     a.mtu_warn = warn
 }
-pub fn IceAgent.mtu(a: IceAgent) -> u64 { a.mtu }
-pub fn IceAgent.mtu_warn(a: IceAgent) -> u64 { a.mtu_warn }
 pub fn IceAgent.set_control_tie_breaker(mut a: IceAgent, tie_breaker: u64) { a.control_tie_breaker = tie_breaker }
 pub fn IceAgent.set_max_candidate_pairs(mut a: IceAgent, max: u64) { a.max_candidate_pairs = max }
 pub fn IceAgent.ice_lite(a: IceAgent) -> bool { a.ice_lite }
@@ -135,9 +133,6 @@ pub fn IceAgent.set_local_preference(mut a: IceAgent, f: fn(webrtc.Candidate, u6
 priv fn IceAgent.forget_next_attempts(mut a: IceAgent) {
     for p in mut a.candidate_pairs { p.next_attempt = .None }
 }
-
-/// How long a peer can stay silent before the agent gives up on it.
-pub fn IceAgent.ice_timeout(a: IceAgent) -> u64 { a.timing.timeout() }
 
 pub fn IceAgent.controlling(a: IceAgent) -> bool { a.controlling }
 pub fn IceAgent.set_controlling(mut a: IceAgent, v: bool) { a.controlling = v }

@@ -1,8 +1,8 @@
 /// Building candidates, their priority and foundation, and their SDP text.
 namespace webrtc
 
-pub fn IceCreds.new() -> IceCreds needs { Native } fails { webrtc.crypto.DtlsError } {
-    IceCreds { ufrag: webrtc.ice.random_id(16)?, pass: webrtc.ice.random_id(22)? }
+pub fn IceCreds.new() -> IceCreds needs { Native } {
+    IceCreds { ufrag: webrtc.ice.random_id(16), pass: webrtc.ice.random_id(22) }
 }
 
 impl std.Show for CandidateKind {
@@ -77,7 +77,7 @@ namespace webrtc.ice
 priv const ID_CHARS: [u8; 60] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789"
 
 /// `len` characters that are safe in an ICE credential, from OpenSSL's generator.
-pub fn random_id(len: u64) -> str needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+pub fn random_id(len: u64) -> str needs { webrtc.Native } {
     let out = ""
     let pool: [u8; 32] = [0; 32]
     while out.len() < len {

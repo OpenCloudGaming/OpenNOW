@@ -5,7 +5,7 @@ priv fn sample(data: Vec<u8>, talk_spurt: bool) -> ToPayload {
         pt: webrtc.media.Pt { value: 96 }
         rid: .None
         wallclock: 7
-        rtp_time: webrtc.media.MediaTime.from_millis(1_000)
+        rtp_time: webrtc.media.MediaTime.new(1_000, webrtc.media.Frequency.MILLIS)
         start_of_talk_spurt: talk_spurt
         data: data.clone()
         ext_vals: webrtc.rtp.ExtensionValues {

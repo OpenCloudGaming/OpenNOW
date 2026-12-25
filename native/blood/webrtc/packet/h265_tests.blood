@@ -663,3 +663,37 @@ test "h265 packetize respects mtu" {
         for p in pkts { assert p.len() <= mtu }
     }
 }
+
+priv fn H265NALUHeader.new_with_type(kind: u8, layer_id: u8, tid: u8) -> H265NALUHeader {
+    H265NALUHeader { raw: (kind.to_u16() << 9) | (layer_id.to_u16() << 3) | tid.to_u16() }
+}
+
+priv fn H265NALUHeader.layer_id(h: H265NALUHeader) -> u8 { ((h.raw >> 3) & 0x3F).to_u8() }
+
+priv fn H265NALUHeader.tid(h: H265NALUHeader) -> u8 { (h.raw & 7).to_u8() }
+
+priv fn H265NALUHeader.is_type_vcl_unit(h: H265NALUHeader) -> bool { h.nalu_type() < 32 }
+
+priv fn H265NALUHeader.is_idr_picture(h: H265NALUHeader) -> bool { h.nalu_type() is 19 | 20 }
+
+/// The F bit of the unit inside.
+priv fn H265PACIPacket.a(p: H265PACIPacket) -> bool { p.fields & 0x8000 != 0 }
+
+/// The type of the unit inside.
+priv fn H265PACIPacket.ctype(p: H265PACIPacket) -> u8 { ((p.fields >> 9) & 0x3F).to_u8() }
+
+/// Whether the extra header holds temporal scalability information.
+priv fn H265PACIPacket.f0(p: H265PACIPacket) -> bool { p.fields & 8 != 0 }
+
+/// Wraps `nalu`, which must hold its two-byte header, behind the extra header `phes`.
+priv fn packetize_paci(nalu: [u8], phes: [u8]) -> Vec<u8> fails { PacketError } {
+    if phes.len() > PACI_MAX_PHES { fail .ErrH265PACIPHESTooLong }
+    let inner = H265NALUHeader.read(nalu)
+    let fields = (inner.raw & 0xFE00) | (phes.len().to_u16() << 4) | (if phes.len() >= 3 { 8 } else { 0 })
+    let packet = Vec.with_capacity<u8>(2 + nalu.len() + phes.len())
+    push_be16(mut packet, H265NALUHeader.new_with_type(H265_PACI, inner.layer_id(), inner.tid()).raw)
+    push_be16(mut packet, fields)
+    packet.push_bytes(phes)
+    packet.push_bytes(nalu[NALU_HEADER..])
+    packet
+}

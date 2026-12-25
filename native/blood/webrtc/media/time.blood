@@ -32,7 +32,6 @@ pub fn MediaTime.new(numer: u64, denom: Frequency) -> MediaTime { MediaTime { ti
 pub fn MediaTime.from_micros(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.MICROS } }
 pub fn MediaTime.from_fixed_point_6_18(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.FIXED_POINT_6_18 } }
 pub fn MediaTime.from_90khz(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.NINETY_KHZ } }
-pub fn MediaTime.from_millis(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.MILLIS } }
 pub fn MediaTime.from_hundredths(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.HUNDREDTHS } }
 pub fn MediaTime.from_secs(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.SECONDS } }
 
@@ -68,7 +67,7 @@ pub fn MediaTime.add(a: MediaTime, b: MediaTime) -> MediaTime {
     MediaTime { ticks: x.ticks + y.ticks, rate: x.rate }
 }
 
-pub fn MediaTime.checked_sub(a: MediaTime, b: MediaTime) -> Option<MediaTime> {
+fn MediaTime.checked_sub(a: MediaTime, b: MediaTime) -> Option<MediaTime> {
     let (x, y) = same_base(a, b)
     if x.ticks < y.ticks { .None } else { .Some(MediaTime { ticks: x.ticks - y.ticks, rate: x.rate }) }
 }

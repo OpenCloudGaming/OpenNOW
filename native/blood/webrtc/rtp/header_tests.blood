@@ -115,14 +115,6 @@ test "rtp headers with csrc" {
     assert RtpHeader.parse(wire2, exts) == .Some(full)
 }
 
-test "generate one length padding packet" {
-    let buf: Vec<u8> = Vec.filled(255, 6)
-    assert RtpHeader.create_padding_packet(mut buf, 10, 1, 16) == 16
-    assert buf[10..26] == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16][..]
-    assert RtpHeader.create_padding_packet(mut buf, 10, 255, 16) == 240
-    assert RtpHeader.create_padding_packet(mut buf, 10, 0, 16) == 0
-}
-
 priv fn unpadded(b: [u8]) -> Option<Vec<u8>> {
     if RtpHeader.unpad_payload(b) is .Some(d) { .Some(d.to_vec()) } else { .None }
 }

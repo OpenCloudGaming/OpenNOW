@@ -377,7 +377,7 @@ priv fn answer(mut s: State, line: str) -> str needs { webrtc.Native } fails { w
         "R" => {
             let buf = hex(a[2])
             let .Some(h) = webrtc.rtp.RtpHeader.parse(buf, webrtc.rtp.ExtensionMap.standard()) else { return "none" }
-            text(s.tx.protect_rtp(buf, h, num(a[1]))?)
+            text(s.tx.protect_rtp(buf, h, num(a[1])))
         }
         "U" => {
             let buf = hex(a[2])

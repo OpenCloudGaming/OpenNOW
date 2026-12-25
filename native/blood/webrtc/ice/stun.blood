@@ -178,8 +178,6 @@ pub fn StunMessage.binding_role_conflict_reply(trans_id: TransId) -> StunMessage
     m
 }
 
-pub fn StunMessage.is_binding_request(m: StunMessage) -> bool { m.method is .Binding && m.class is .Request }
-pub fn StunMessage.is_successful_binding_response(m: StunMessage) -> bool { m.method is .Binding && m.class is .Success }
 pub fn StunMessage.is_failed_binding_response(m: StunMessage) -> bool { m.method is .Binding && m.class is .Failure }
 
 /// The receiver's and the sender's ufrag.

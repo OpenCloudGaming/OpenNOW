@@ -237,7 +237,7 @@ test "queues stun binding before remote creds" {
         a.set_remote_credentials(remote_creds())
         a.handle_timeout(START)
         let .Some(reply) = a.poll_transmit() else { fail StunError.Parse("no reply") }
-        assert StunMessage.parse(reply.contents)?.is_successful_binding_response()
+        assert is_binding_success(StunMessage.parse(reply.contents)?)
     }
 }
 
@@ -286,11 +286,11 @@ test "discarded candidates are not returned" {
 
 test "set mtu updates mtu" {
     let a = test_agent()
-    assert a.mtu() == webrtc.net.DATAGRAM_MTU_TARGET
-    assert a.mtu_warn() == webrtc.net.DATAGRAM_MTU_WARN
+    assert a.mtu == webrtc.net.DATAGRAM_MTU_TARGET
+    assert a.mtu_warn == webrtc.net.DATAGRAM_MTU_WARN
     a.set_mtu(900, 1280)
-    assert a.mtu() == 900
-    assert a.mtu_warn() == 1280
+    assert a.mtu == 900
+    assert a.mtu_warn == 1280
 }
 
 test "an error response that starts with its signature is refused" {

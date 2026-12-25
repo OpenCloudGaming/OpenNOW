@@ -114,7 +114,7 @@ priv fn Rtc.add_ice_details(mut r: Rtc, sdp: webrtc.sdp.Sdp, is_offer: bool) nee
     let restart = if r.ice.remote_credentials() is .Some(old) { old != creds } else { false }
     if restart {
         if !is_offer { fail .RemoteSdp("Ice restart in answer without one in the preceeding offer") }
-        let fresh = try { IceCreds.new()? } catch { e => { fail .Dtls(e) } }
+        let fresh = IceCreds.new()
         r.ice.ice_restart(move fresh, true)
     }
     r.ice.set_remote_credentials(move creds)

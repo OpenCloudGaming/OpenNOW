@@ -1,9 +1,6 @@
 /// The RTP header (RFC 3550, section 5.1), its padding and the RTX sequence number.
 namespace webrtc.rtp
 
-/// The largest padding packet, a multiple of the AES block as libwebrtc has it.
-pub const MAX_BLANK_PADDING_PAYLOAD_SIZE: u64 = 240
-
 /// Reads the header at the front of a packet. `.None` when it is cut short or not RTP.
 pub fn RtpHeader.parse(buf: [u8], exts: ExtensionMap) -> Option<RtpHeader> {
     let len = buf.len()
@@ -58,17 +55,6 @@ pub fn RtpHeader.write_to(h: RtpHeader, mut buf: [u8], exts: ExtensionMap) -> u6
     }
     put_u16(mut buf, start + 2, ((end - start - 4) / 4).to_u16())
     end
-}
-
-/// Turns the packet behind a written header into pure padding, `pad_len` rounded up to
-/// `block_size` and capped, and returns the padding length. Zero stays zero.
-pub fn RtpHeader.create_padding_packet(mut buf: [u8], header_len: u64, pad_len: u8, block_size: u64) -> u64 {
-    if pad_len == 0 { return 0 }
-    let pad = std.num.min((pad_len.to_u64() + block_size - 1) / block_size * block_size, MAX_BLANK_PADDING_PAYLOAD_SIZE)
-    buf[0] |= 32
-    for i in 0..pad - 1 { buf[header_len + i] = 0 }
-    buf[header_len + pad - 1] = pad.to_u8()
-    pad
 }
 
 /// The payload without its padding, or `.None` when the padding claims more than there is.

@@ -73,7 +73,7 @@ priv fn RtcConfig.secrets(mut c: RtcConfig) -> (u64, IceCreds, webrtc.sctp.RtcSc
     base.crypto.random(mut raw)
     let seed = c.rng_seed ?? std.bytes.load_u64_be(raw, 0)
     let given = std.mem.take(mut c.local_ice_credentials)
-    let creds = match move given { .Some(x) => move x, .None => IceCreds.new()? }
+    let creds = match move given { .Some(x) => move x, .None => IceCreds.new() }
     let sctp = webrtc.sctp.RtcSctp.new(c.mtu)
     (seed, creds, sctp, Dtls.new(c.mtu)?)
 }

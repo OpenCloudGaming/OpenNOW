@@ -316,7 +316,7 @@ fn Session.poll_datagram(mut s: Session, now: u64) -> Option<Vec<u8>> needs { Na
         let has_twcc = s.medias[m].remote_exts.id_of(.TransportSequenceNumber).is_some()
         let twcc: Option<u16> = if has_twcc { .Some(s.twcc.to_u16()) } else { .None }
         let .Some(r) = s.streams.tx[at].poll_packet(now, now + s.wall_offset, s.medias[m].remote_exts, twcc, s.codec_config.params, mut s.packet_buf) else { continue }
-        let out = s.srtp[0].tx.protect_rtp(s.packet_buf[..r.len], r.header, r.seq_no.value)?
+        let out = s.srtp[0].tx.protect_rtp(s.packet_buf[..r.len], r.header, r.seq_no.value)
         if has_twcc {
             s.twcc_tx.register_seq(s.twcc, now)
             s.twcc += 1

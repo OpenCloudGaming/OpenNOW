@@ -170,7 +170,7 @@ priv fn gcm_rtcp_iv(salt: [u8; 14], ssrc: u32, index: u32) -> [u8; 12] { gcm_iv(
 
 /// Seals a whole RTP packet, whose header `header` describes. `index` is the widened sequence number.
 pub fn SrtpContext.protect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeader, index: u64) -> Vec<u8>
-    needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    needs { webrtc.Native } {
     let hlen = header.header_len
     let n = buf.len()
     let roc = (index >> 16).to_u32()
