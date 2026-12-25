@@ -44,6 +44,11 @@ elseif(NOT APPLE)
         DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     install(PROGRAMS "${OPENNOW_STREAMER_BIN_ARTIFACT}"
         DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    if(OPENNOW_BLOOD_BACKEND)
+        # The Blood streamer opens FFmpeg from its own folder; the library and the program each have one.
+        install(FILES ${OPENNOW_BLOOD_FFMPEG_LIBRARIES} DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+        install(FILES ${OPENNOW_BLOOD_FFMPEG_LIBRARIES} DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    endif()
 else()
     install(PROGRAMS
         "${OPENNOW_CORE_ARTIFACT_ROOT}/${OPENNOW_CORE_PROFILE}/opennow-core${OPENNOW_CORE_SUFFIX}"

@@ -1,5 +1,7 @@
+option(OPENNOW_BLOOD_BACKEND "Build and bundle the Blood port of the core and streamer instead of Rust" OFF)
 set(OPENNOW_CORE_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-target")
 set(OPENNOW_CORE_PROFILE "$<IF:$<CONFIG:Release>,release,debug>")
+set(OPENNOW_LICENSE_PROFILE "${OPENNOW_CORE_PROFILE}")
 set(OPENNOW_CORE_SUFFIX "$<IF:$<PLATFORM_ID:Windows>,.exe,>")
 if(APPLE)
     if(OPENNOW_PACKAGE_ARCH STREQUAL "arm64")
@@ -19,6 +21,9 @@ if(OPENNOW_RUST_TARGET)
     set(OPENNOW_CORE_ARTIFACT_ROOT
         "${OPENNOW_CORE_TARGET_DIR}/${OPENNOW_RUST_TARGET}")
 endif()
+if(OPENNOW_BLOOD_BACKEND)
+    include("${CMAKE_CURRENT_LIST_DIR}/BloodRuntime.cmake")
+else()
 add_custom_target(opennow-core ALL
     COMMAND "${CMAKE_COMMAND}" -E env
             "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=${OPENNOW_UPDATE_ED25519_PUBLIC_KEY}"
@@ -41,6 +46,7 @@ add_custom_target(opennow-core ALL
     COMMAND_EXPAND_LISTS
     VERBATIM
 )
+endif()
 add_dependencies(opennow-qt opennow-core)
 
 find_program(OPENNOW_LICENSE_RUSTC_EXECUTABLE rustc REQUIRED)
@@ -68,7 +74,7 @@ add_custom_target(opennow-license-notices ALL
             --bin opennow-license-report
             $<$<CONFIG:Release>:--release>
     COMMAND
-        "${OPENNOW_CORE_TARGET_DIR}/${OPENNOW_LICENSE_RUST_HOST}/${OPENNOW_CORE_PROFILE}/opennow-license-report${OPENNOW_LICENSE_HOST_SUFFIX}"
+        "${OPENNOW_CORE_TARGET_DIR}/${OPENNOW_LICENSE_RUST_HOST}/${OPENNOW_LICENSE_PROFILE}/opennow-license-report${OPENNOW_LICENSE_HOST_SUFFIX}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES"
         "${OPENNOW_GENERATED_NOTICES}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
@@ -99,10 +105,13 @@ if(OPENNOW_RUST_TARGET)
     set(OPENNOW_STREAMER_ARTIFACT_ROOT
         "${OPENNOW_STREAMER_TARGET_DIR}/${OPENNOW_RUST_TARGET}")
 endif()
+if(OPENNOW_BLOOD_BACKEND)
+    set(OPENNOW_STREAMER_ARTIFACT_ROOT "${OPENNOW_BLOOD_ARTIFACT_ROOT}")
+endif()
 if(APPLE)
     set(OPENNOW_AWDL_HELPER_ARTIFACT
         "${OPENNOW_STREAMER_ARTIFACT_ROOT}/${OPENNOW_CORE_PROFILE}/opennow-awdl-helper")
-    add_custom_target(opennow-awdl-helper-build ALL
+    set(OPENNOW_AWDL_HELPER_BUILD_COMMAND
         COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
                 "${CARGO_EXECUTABLE}" build
                 --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
@@ -110,7 +119,12 @@ if(APPLE)
                 --package opennow-awdl-helper
                 --bin opennow-awdl-helper
                 ${OPENNOW_RUST_TARGET_ARGS}
-                $<$<CONFIG:Release>:--release>
+                $<$<CONFIG:Release>:--release>)
+    if(OPENNOW_BLOOD_BACKEND)
+        set(OPENNOW_AWDL_HELPER_BUILD_COMMAND)
+    endif()
+    add_custom_target(opennow-awdl-helper-build ALL
+        ${OPENNOW_AWDL_HELPER_BUILD_COMMAND}
         COMMAND "${CMAKE_COMMAND}" -E make_directory
                 "$<TARGET_FILE_DIR:opennow-qt>/../Helpers"
                 "$<TARGET_FILE_DIR:opennow-qt>/../Resources"
@@ -126,6 +140,9 @@ if(APPLE)
         VERBATIM
     )
     add_dependencies(opennow-qt opennow-awdl-helper-build)
+    if(OPENNOW_BLOOD_BACKEND)
+        add_dependencies(opennow-awdl-helper-build opennow-blood-build)
+    endif()
 endif()
 # The embedded streamer decodes and publishes GPU frames in process. A debug
 # Rust build is too slow for real-time playback, so link its release library
@@ -186,6 +203,7 @@ if(WIN32)
     set(OPENNOW_UPDATE_HELPER_ENV --unset=CARGO_ENCODED_RUSTFLAGS
         "RUSTFLAGS=-C target-feature=+crt-static")
 endif()
+if(NOT OPENNOW_BLOOD_BACKEND)
 add_custom_target(opennow-update-helper-build ALL
     COMMAND "${CMAKE_COMMAND}" -E env ${OPENNOW_UPDATE_HELPER_ENV}
             "OPENNOW_UPDATE_ED25519_PUBLIC_KEY=${OPENNOW_UPDATE_ED25519_PUBLIC_KEY}"
@@ -207,6 +225,7 @@ if(NOT WIN32)
     add_dependencies(opennow-update-helper-build opennow-core)
 endif()
 add_dependencies(opennow-qt opennow-update-helper-build)
+endif()
 
 # The Rust target determines its import-library format, not the Qt compiler.
 # MinGW can consume the MSVC COFF import library for our C-only FFI.
@@ -275,6 +294,9 @@ list(REMOVE_DUPLICATES OPENNOW_STREAMER_FFI_ARTIFACTS)
 file(GLOB_RECURSE OPENNOW_STREAMER_RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*/Cargo.toml")
+if(OPENNOW_BLOOD_BACKEND)
+    add_custom_target(opennow-streamer-ffi-build DEPENDS opennow-blood-build)
+else()
 add_custom_command(
     OUTPUT ${OPENNOW_STREAMER_FFI_ARTIFACTS}
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
@@ -302,6 +324,7 @@ add_custom_command(
 )
 add_custom_target(opennow-streamer-ffi-build
     DEPENDS ${OPENNOW_STREAMER_FFI_ARTIFACTS})
+endif()
 
 set(OPENNOW_STREAMER_PEER_PROBE_NAME "nvst-peer-probe")
 set(OPENNOW_STREAMER_PEER_PROBE_TARGET_DIR "${CMAKE_BINARY_DIR}/peer-probe-rust-target")
@@ -347,6 +370,9 @@ else()
 endif()
 set(OPENNOW_STREAMER_BIN_ARTIFACT
     "${OPENNOW_STREAMER_ARTIFACT_ROOT}/${OPENNOW_STREAMER_PROFILE}/${OPENNOW_STREAMER_BIN_NAME}")
+if(OPENNOW_BLOOD_BACKEND)
+    add_custom_target(opennow-streamer-bin-build DEPENDS opennow-blood-build)
+else()
 add_custom_command(
     OUTPUT "${OPENNOW_STREAMER_BIN_ARTIFACT}"
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
@@ -371,6 +397,7 @@ add_custom_command(
 )
 add_custom_target(opennow-streamer-bin-build ALL
     DEPENDS "${OPENNOW_STREAMER_BIN_ARTIFACT}")
+endif()
 add_dependencies(opennow-qt opennow-streamer-bin-build)
 add_custom_command(TARGET opennow-qt POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -382,8 +409,10 @@ if(WIN32)
         IMPORTED_IMPLIB "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}"
         IMPORTED_LOCATION "${OPENNOW_STREAMER_FFI_RUNTIME}")
 else()
+    # Blood cannot set a soname, so CMake must link its library by name.
     set_target_properties(opennow-streamer-ffi PROPERTIES
-        IMPORTED_LOCATION "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}")
+        IMPORTED_LOCATION "${OPENNOW_STREAMER_FFI_LINK_LIBRARY}"
+        IMPORTED_NO_SONAME "${OPENNOW_BLOOD_BACKEND}")
 endif()
 set_target_properties(opennow-streamer-ffi PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES
