@@ -392,7 +392,7 @@ priv fn query_profile(instance: vk.Instance, physical: u64, codec: VideoCodec, p
     let (operation, details, codec_capabilities) = match codec {
         .H264 => (
             vk.VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
-            vk.VideoDecodeH264ProfileInfoKHR { std_profile_idc: H264_PROFILE_HIGH, picture_layout: vk.VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR.to_u32() }.put(mut s),
+            vk.VideoDecodeH264ProfileInfoKHR { std_profile_idc: H264_PROFILE_HIGH, picture_layout: vk.VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR }.put(mut s),
             vk.VideoDecodeH264CapabilitiesKHR {}.put(mut s),
         ),
         .H265 => (
