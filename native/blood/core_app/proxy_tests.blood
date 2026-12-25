@@ -33,3 +33,66 @@ test "a refused proxy URL never quotes its credentials" {
         }
     }
 }
+
+priv bundle Machine = { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty }
+
+priv fn settings(url: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("sessionProxyEnabled", core_app.json.bool(true)).with("sessionProxyUrl", core_app.json.string(url)).into_value()
+}
+
+test "unconfigured clients keep the base without applying explicit configuration" {
+    provide { Machine } {
+        let base_client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move base_client)
+        for text in [r#"{}"#, r#"{"sessionProxyEnabled":false,"sessionProxyUrl":"invalid"}"#] {
+            let configured = 0u64
+            match move try client_for_settings_with(base_client, core_app.json.literal(text), { mut _ => configured += 1 }) {
+                .Ok(client) => base.http.Client.release(move client)
+                .Err(_) => assert false
+            }
+            assert configured == 0
+        }
+        let configured = 0u64
+        match move try client_for_settings_with(base_client, settings("invalid"), { mut _ => configured += 1 }) {
+            .Ok(client) => {
+                base.http.Client.release(move client)
+                assert false
+            }
+            .Err(error) => assert error.message == INVALID_PROXY
+        }
+        assert configured == 0
+    }
+}
+
+test "a session proxy gets the requests with its credentials and errors stay free of them" {
+    provide { Machine } {
+        let base_client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move base_client)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = client_for_settings(base_client, settings("http://private-user:private-secret@127.0.0.1:${server.port}"))?
+        defer base.http.Client.release(move client)
+        scope {
+            let worker = fork { server.answer(2) { request =>
+                if request.contains("/redirect") { base.fixture.response(302, "location: http://origin.invalid/next\r\n", "") } else { "" }
+            } }
+            let status: u16 = 0
+            if move (try client.send(base.http.Request.get("http://origin.invalid/redirect"))) is .Ok(response) {
+                status = response.status
+                base.http.Response.release(move response)
+            }
+            let message = ""
+            match move try client.send(base.http.Request.get("http://origin.invalid/refused")) {
+                .Ok(response) => base.http.Response.release(move response)
+                .Err(error) => message = "${error.message()} $error"
+            }
+            let requests = std.tasks.Task.join_ok(move worker)
+            assert status == 302
+            assert requests.len() == 2
+            assert requests[0].starts_with("GET http://origin.invalid/redirect HTTP/1.1\r\n")
+            assert requests[0].contains("proxy-authorization: Basic cHJpdmF0ZS11c2VyOnByaXZhdGUtc2VjcmV0\r\n")
+            assert message.contains("error sending request")
+            assert !message.contains("private") && !message.contains("origin.invalid")
+        }
+    }
+}

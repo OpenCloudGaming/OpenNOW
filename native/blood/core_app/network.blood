@@ -135,7 +135,7 @@ priv fn receive_addresses(answer: std.sync.Channel<Vec<std.sys.SocketAddr>>, dea
 /// The mean of two TCP connect times in milliseconds, after one that only warms up the route.
 pub fn measure_queue_region(region_url: str) -> Option<u64> needs { Names, core_app.requests.Current, std.sys.Net, std.sys.Clock } {
     if core_app.requests.Current.cancelled() { return .None }
-    let .Ok(url) = try std.url.parse(region_url) else { return .None }
+    let .Ok(url) = try parse_url(region_url) else { return .None }
     if url.host.is_empty() { return .None }
     let .Some(port) = port_or_known_default(url) else { return .None }
     let .Some(addresses) = resolve_bounded(url.host, port) else { return .None }
@@ -170,7 +170,7 @@ priv fn bounded_tcp_ping(addresses: Vec<std.sys.SocketAddr>) -> Option<u64> need
 
 priv fn region_endpoint(region_url: str) -> () needs { core_app.requests.Current } fails { core_app.Failure } {
     if core_app.requests.Current.cancelled() { fail core_app.Failure.new("Request cancelled") }
-    let url = std.url.parse(region_url) catch { std.Malformed { .. } => fail core_app.Failure.new("Invalid region URL") }
+    let url = parse_url(region_url) catch { std.Malformed { .. } => fail core_app.Failure.new("Invalid region URL") }
     if url.scheme != "https" && url.scheme != "http" { fail core_app.Failure.new("Unsupported region URL scheme") }
     if url.host.is_empty() { fail core_app.Failure.new("Region URL has no host") }
 }

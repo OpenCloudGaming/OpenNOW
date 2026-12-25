@@ -1,5 +1,17 @@
 namespace core_app.network
 
+/// `Url::parse` of Rust's `url` crate. `std.url.parse` keeps a malformed `xn--` label that Rust
+/// refuses, which this fixes. Rust also refuses hosts that break the right-to-left and joiner rules of
+/// IDNA; Blood has no tables for those, so they pass here and fail at the lookup instead.
+pub fn parse_url(text: str) -> std.url.Url fails { std.Malformed } {
+    let url = std.url.parse(text)?
+    let named = url.scheme == "https" || url.scheme == "http" || url.scheme == "wss" || url.scheme == "ws" || url.scheme == "ftp" || url.scheme == "file"
+    if named && url.host.contains("xn--") {
+        let _ = std.url.domain_to_ascii_with(url.host, std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false })?
+    }
+    url
+}
+
 /// `url.query_pairs_mut().append_pair(key, value)` of Rust's `url` crate.
 pub fn append_pair(mut url: std.url.Url, key: str, value: str) {
     let head = url.text.len()
