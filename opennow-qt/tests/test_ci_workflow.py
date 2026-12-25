@@ -334,6 +334,10 @@ class CIWorkflowTest(unittest.TestCase):
                             self.assertIn("    needs: application\n    if: ${{ !cancelled() }}\n    runs-on: windows-11-arm\n", source)
                             self.assertEqual(source.count("windows-11-arm"), 2)
                             continue
+                        if workflow.name == "blood-engine.yml":
+                            self.assertIn("          - label: windows-arm64\n            os: windows-11-arm\n", source)
+                            self.assertEqual(source.count("windows-11-arm"), 1)
+                            continue
                         self.assertEqual(workflow.name, "blood-windows.yml")
                         self.assertIn("          - arch: arm64\n            runner: windows-11-arm\n", source)
                         self.assertEqual(source.count("windows-11-arm"), 1)

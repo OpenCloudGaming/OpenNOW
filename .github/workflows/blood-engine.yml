@@ -32,6 +32,11 @@ jobs:
             os: blacksmith-6vcpu-macos-15
           - label: windows-x64
             os: blacksmith-8vcpu-windows-2025
+          - label: windows-arm64
+            os: windows-11-arm
+            windows-arch: arm64
+            # The x64 Blood runs emulated and builds ARM64 tests with this.
+            blood-target: aarch64-pc-windows-msvc
     env:
       BLOOD_CPU: generic
       MACOSX_DEPLOYMENT_TARGET: "14.4"
@@ -43,6 +48,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
+        with:
+          windows-arch: ${{ matrix.windows-arch || 'x64' }}
+      - name: Build Blood's tests for this processor
+        if: matrix.blood-target
+        shell: bash
+        run: |
+          echo "BLOOD_NATIVE_TARGET=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+          echo "CCC_OVERRIDE_OPTIONS=#^--target=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
       - name: Build the vendored Opus
         if: runner.os == 'macOS'
         run: native/blood/platform_macos/opus/build_opus.sh
@@ -56,7 +69,8 @@ jobs:
           blood test streamer_ffi --slowest 5 --timeout=120 || failed=1
           exit $failed
       - name: Use the library from C, with and without faults in it
-        if: ${{ !cancelled() }}
+        # Blood on Windows ARM64 is the x64 one, whose library an ARM64 program cannot load.
+        if: ${{ !cancelled() && !matrix.blood-target }}
         shell: bash
         run: |
           work=$RUNNER_TEMP/ffi-host
