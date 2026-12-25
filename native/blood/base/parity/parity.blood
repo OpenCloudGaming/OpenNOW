@@ -3,7 +3,7 @@
 namespace base.parity
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, base.crypto.Native, base.tls.Native } {
+    provide { std.sys.Host, base.crypto.Native, base.tls.Native, base.net.Detach, std.sys.Threads.Live } {
         let args = std.os.args()
         if args.is_empty() {
             std.sys.Stdio.eprintln("usage: parity BASE_URL")

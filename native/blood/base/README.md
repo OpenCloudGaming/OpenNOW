@@ -62,7 +62,6 @@ each read of the body, as reqwest's blocking client does.
 
 Known differences from Rust:
 
-- A DNS lookup that hangs can outlast the timeout, because Blood has no detached threads to leave it on.
 - The proxies set in Windows and macOS system settings are not read yet. Only the environment is.
 
 `python3 base/parity/compare.py` compares the requests and results of both clients; see the file.
@@ -70,7 +69,10 @@ Known differences from Rust:
 ## base.net and base.tls
 
 `base.net.Stream` is a TCP connection, plain or TLS, on which every wait has a `Deadline` and a cancel
-check. `base.tls.Conn` is the TLS part without a socket, for a caller with its own transport.
+check. That includes DNS: `base.net.resolve` leaves a stuck lookup behind on its own thread. A program's root
+provides `base.net.Live`, or `base.net.Detach` and `std.sys.Threads.Live` next to `std.sys.Host`.
+
+`base.tls.Conn` is the TLS part without a socket, for a caller with its own transport.
 
 ## base.ws
 

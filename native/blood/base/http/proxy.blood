@@ -169,11 +169,15 @@ priv fn proxy_take(mut s: base.net.Stream, n: u64, deadline: base.net.Deadline, 
 /// `socks5h` leave a name to the proxy.
 priv enum Target { Address(std.sys.IpAddr), Name(str) }
 
-priv fn socks_target(hop: Hop, host: str, port: u16) -> Target needs { std.sys.Dns } fails { Error } {
+priv fn socks_target(hop: Hop, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> Target needs { base.net.Online } fails { Error } {
     let bare = base.net.strip_brackets(host)
     if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { return .Address(ip) }
     if hop.scheme == "socks4a" || hop.scheme == "socks5h" { return .Name(bare) }
-    let found = base.net.resolve(bare, port) catch { _ => fail refused("error resolving for socks proxy") }
+    let found = base.net.resolve(bare, port, deadline, cancelled) catch {
+        base.net.Error.TimedOut => fail Error { stage: .Request, cause: .TimedOut }
+        base.net.Error.Cancelled => fail Error { stage: .Request, cause: .Cancelled }
+        _ => fail refused("error resolving for socks proxy")
+    }
     for a in found {
         // SOCKS 4 has no IPv6 addresses.
         if a is .V4 { ip, .. } { return .Address(.V4(ip)) }
@@ -183,7 +187,7 @@ priv fn socks_target(hop: Hop, host: str, port: u16) -> Target needs { std.sys.D
 }
 
 priv fn open_socks(mut s: base.net.Stream, hop: Hop, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
-    let target = socks_target(hop, host, port)?
+    let target = socks_target(hop, host, port, deadline, cancelled)?
     if hop.scheme.starts_with("socks4") {
         open_socks4(mut s, target, port, deadline, cancelled)?
     } else {

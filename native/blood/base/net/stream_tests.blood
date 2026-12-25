@@ -101,8 +101,8 @@ test "a refused port, an unknown host and an expired deadline fail as themselves
             .Ok(s) => { Stream.close(move s); assert false }
             .Err(e) => assert e == Error.TimedOut
         }
-        assert (try resolve("does-not-exist.invalid", 443)) is .Err(.Dns)
-        assert resolve("[::1]", 443)?[0].is_v6() && resolve("127.0.0.1", 80)?.len() == 1
+        assert (try resolve("does-not-exist.invalid", 443, soon(), never)) is .Err(.Dns)
+        assert resolve("[::1]", 443, soon(), never)?[0].is_v6() && resolve("127.0.0.1", 80, soon(), never)?.len() == 1
     }
 }
 
@@ -118,5 +118,24 @@ test "the compiled-in and system roots load" {
             .Ok(c) => { base.tls.Config.release(move c); assert false }
             .Err(e) => assert e.reason == "no trusted root certificates"
         }
+    }
+}
+
+priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.time.sleep(std.time.millis(if host == "slow.test" { 300 } else { 40 }))
+        ["192.0.2.7"]
+    }
+}
+
+test "a lookup that hangs ends at the deadline or when cancelled" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live, Detach, SlowDns } {
+        let start = std.sys.Clock.now()
+        for _ in 0..20 { assert (try resolve("slow.test", 1, Deadline.after(std.time.millis(5)), never)) is .Err(.TimedOut) }
+        assert (try resolve("slow.test", 1, soon(), { => true })) is .Err(.Cancelled)
+        assert std.sys.Clock.now() - start < 290_000_000
+        assert resolve("quick.test", 1, soon(), never)?.len() == 1
+        // The threads left behind find their caller gone.
+        std.time.sleep(std.time.millis(350))
     }
 }

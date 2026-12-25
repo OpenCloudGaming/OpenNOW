@@ -96,7 +96,7 @@ pub fn Socket.connect(url: str, options: Options, tls: base.tls.Config, deadline
     let to = std.url.parse(url) catch { std.Malformed { .. } => fail .Url }
     if (to.scheme != "ws" && to.scheme != "wss") || to.host.is_empty() { fail .Url }
     let secure = to.scheme == "wss"
-    let addresses = base.net.resolve(to.host, to.port ?? (if secure { 443 } else { 80 })) catch { e => fail .Net(e.clone()) }
+    let addresses = base.net.resolve(to.host, to.port ?? (if secure { 443 } else { 80 }), deadline, cancelled) catch { e => fail .Net(e.clone()) }
     if addresses.len() > 8 { addresses.truncate(8) }
     let stream = base.net.Stream.connect(addresses, deadline, cancelled) catch { e => fail .Net(e.clone()) }
     let rest = std.bytes.Bytes.new()

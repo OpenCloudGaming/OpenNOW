@@ -307,7 +307,7 @@ priv fn dial(c: Client, url: std.url.Url, hop: Option<Hop>, deadline: base.net.D
 }
 
 priv fn connect(host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
-    base.net.Stream.connect(base.net.resolve(host, port)?, deadline, cancelled)?
+    base.net.Stream.connect(base.net.resolve(host, port, deadline, cancelled)?, deadline, cancelled)?
 }
 
 /// Everything between the TCP connection and the request: the proxy, then TLS to the server.

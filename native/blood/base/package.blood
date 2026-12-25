@@ -20,6 +20,8 @@ Package {
             "SSL_*"
             "TLS_*"
             "X509_*"
+            "pthread_self"
+            "pthread_detach"
         ]
         linux: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
         macos: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
