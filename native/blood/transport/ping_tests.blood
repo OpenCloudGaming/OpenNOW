@@ -1,0 +1,195 @@
+/// Tests from `nvst_ping_tests.rs` and the STUN tests of `nvst.rs`.
+namespace transport
+
+priv const START: u64 = 1_000 * webrtc.NS_PER_SEC
+
+fn stun_credentials() -> NvstStunCredentials {
+    NvstStunCredentials {
+        local_username_fragment: "loc1"
+        local_password: "local-password-value-01"
+        remote_username_fragment: "remote01"
+        remote_password: "remote-password-with-36-byte-value-001"
+    }
+}
+
+fn repeated(byte: u8) -> [u8; 12] { [byte; 12] }
+
+fn stun_success(id: u8) -> Vec<u8> needs { base.crypto.Native } { stun_success_to(repeated(id)) }
+
+fn stun_success_to(id: [u8; 12]) -> Vec<u8> needs { base.crypto.Native } {
+    build_authenticated_stun_packet(STUN_BINDING_SUCCESS_RESPONSE, id, stun_credentials().remote_password, .None)
+}
+
+priv fn sender() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 20]), 5004) }
+
+fn flip_last(mut packet: Vec<u8>) { packet[packet.len() - 1] ^= 1 }
+
+fn stun_text(packet: [u8], kind: u16) -> Option<str> {
+    let .Some(found) = find_stun_attribute(packet, kind) else { return .None }
+    .Some(std.text.from_utf8_lossy(packet[found.start..found.end]))
+}
+
+fn username_of(packet: [u8]) -> Option<str> { stun_text(packet, STUN_ATTR_USERNAME) }
+
+test "stream ping matches authenticated transactions once and handles reordering" {
+    provide { base.crypto.Native } {
+        let t = StreamPingTracker {}
+        let c = stun_credentials()
+        t.sent(repeated(1), START)
+        t.sent(repeated(2), START + 100 * NS_PER_MS)
+        let received = START + 125_500 * webrtc.NS_PER_US
+        assert t.receive(stun_success(3), sender(), c, received) == .None
+        assert t.receive(stun_success(2), sender(), c, received) == .Some(25_500 * webrtc.NS_PER_US)
+        assert t.receive(stun_success(2), sender(), c, received) == .None
+        assert t.receive(stun_success(1), sender(), c, received) == .Some(125_500 * webrtc.NS_PER_US)
+        assert t.pending.is_empty()
+    }
+}
+
+test "stream ping rejects invalid packets without consuming the request" {
+    provide { base.crypto.Native } {
+        let t = StreamPingTracker {}
+        let c = stun_credentials()
+        t.sent(repeated(1), START)
+        let bad_fingerprint = stun_success(1)
+        flip_last(mut bad_fingerprint)
+        let packets: Vec<Vec<u8>> = [
+            [],
+            Vec.filled<u8>(19, 1),
+            move bad_fingerprint,
+            build_authenticated_stun_packet(STUN_BINDING_SUCCESS_RESPONSE, repeated(1), "wrong-key", .None),
+            build_stun_binding_request(c, repeated(1)),
+            build_authenticated_stun_packet(0x0111, repeated(1), c.remote_password, .None),
+        ]
+        for packet in packets {
+            assert t.receive(packet, sender(), c, START) == .None
+            assert t.pending.len() == 1
+        }
+        assert t.receive(stun_success(1), sender(), c, START) == .Some(0)
+    }
+}
+
+test "stream ping bounds pending requests and expires late replies" {
+    provide { base.crypto.Native } {
+        let t = StreamPingTracker {}
+        let c = stun_credentials()
+        for id in 0u8..65 { t.sent(repeated(id), START) }
+        assert t.pending.len() == 64
+        assert t.receive(stun_success(0), sender(), c, START) == .None
+        assert t.receive(stun_success(1), sender(), c, START + STREAM_PING_TIMEOUT_NS) == .None
+        t.sent(repeated(99), START + STREAM_PING_TIMEOUT_NS)
+        assert t.pending.len() == 1 && t.pending[0].transaction == repeated(99)
+    }
+}
+
+test "ice response tracking ignores only authenticated duplicates of sent requests" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let request = build_stun_binding_request(c, repeated(1))
+        let response = stun_success(1)
+        let t = IceResponseTracker {}
+        assert t.accept(response, c.remote_password)
+        t.sent(request)
+        let bad_fingerprint = response.clone()
+        flip_last(mut bad_fingerprint)
+        let packets: Vec<Vec<u8>> = [
+            [], request.clone(), build_authenticated_stun_packet(STUN_BINDING_SUCCESS_RESPONSE, repeated(1), "wrong-password", .None), move bad_fingerprint,
+        ]
+        for packet in packets { assert t.accept(packet, c.remote_password) && !t.requests[0].answered }
+        assert t.accept(response, c.remote_password)
+        assert !t.accept(response, c.remote_password)
+        t.sent(request)
+        assert !t.accept(response, c.remote_password)
+        assert t.requests.len() == 1
+        assert t.accept(stun_success(2), c.remote_password)
+    }
+}
+
+test "ice response tracking handles optional fingerprints and resets per session" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let t = IceResponseTracker {}
+        t.sent(build_stun_binding_request(c, repeated(1)))
+        let response = stun_success(1)
+        response.truncate(response.len() - 8)
+        response.put_u16_be(2, (response.len() - STUN_HEADER_LEN).to_u16())
+        assert t.accept(response, c.remote_password)
+        assert !t.accept(response, c.remote_password)
+        let restarted = IceResponseTracker {}
+        restarted.sent(build_stun_binding_request(c, repeated(1)))
+        assert restarted.accept(response, c.remote_password)
+    }
+}
+
+test "ice response tracking is bounded without tracking non ice traffic" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let t = IceResponseTracker {}
+        t.sent([])
+        t.sent(b"PING")
+        t.sent(stun_success(0))
+        assert t.requests.is_empty()
+        for id in 0u8..65 { t.sent(build_stun_binding_request(c, repeated(id))) }
+        assert t.requests.len() == 64 && t.requests[0].transaction == repeated(1)
+        assert t.accept(stun_success(1), c.remote_password)
+        assert !t.accept(stun_success(1), c.remote_password)
+    }
+}
+
+test "ice response tracking preserves reordering and genuinely slow first replies" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let ice = IceResponseTracker {}
+        let ping = StreamPingTracker {}
+        for id in [1u8, 2] {
+            ice.sent(build_stun_binding_request(c, repeated(id)))
+            ping.sent(repeated(id), START)
+        }
+        for (id, elapsed) in [(2u8, 5 * NS_PER_MS), (1, 2 * webrtc.NS_PER_SEC)] {
+            let response = stun_success(id)
+            assert ice.accept(response, c.remote_password)
+            assert ping.receive(response, sender(), c, START + elapsed) == .Some(elapsed)
+            assert !ice.accept(response, c.remote_password)
+        }
+    }
+}
+
+priv const COUNTING: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+test "natt hole punch uses setup ping payload not v2 ufrag" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let packet = build_natt_hole_punch_request(c, b"srv1", COUNTING)
+        assert username_of(packet) == .Some("srv1:loc1")
+        assert valid_stun_fingerprint(packet) && valid_stun_message_integrity(packet, c.remote_password)
+    }
+}
+
+test "version six binding request matches known answer" {
+    provide { base.crypto.Native } {
+        let packet = build_stun_binding_request(stun_credentials(), COUNTING)
+        assert packet == hex("000100342112A442000102030405060708090A0B0006000D72656D6F746530313A6C6F633100000000080014B276DC1C7949494C7EF7EB226BE8BB5E0EE5AABD802800045A8349EF")
+        assert valid_stun_fingerprint(packet) && valid_stun_message_integrity(packet, "remote-password-with-36-byte-value-001")
+    }
+}
+
+test "version six validates requests and builds authenticated responses" {
+    provide { base.crypto.Native } {
+        let c = stun_credentials()
+        let request = build_authenticated_stun_packet(STUN_BINDING_REQUEST, repeated(0x11), c.local_password, .Some((STUN_ATTR_USERNAME, std.bytes.of_str("loc1:remote01"))))
+        let answer = handle_stun_datagram(request, sender(), c)
+        assert answer is .Handled { response: .Some(response) } && std.bytes.load_u16_be(response, 0) == STUN_BINDING_SUCCESS_RESPONSE
+            && transaction_of(response) == repeated(0x11) && valid_stun_fingerprint(response) && valid_stun_message_integrity(response, c.local_password)
+            && find_stun_attribute(response, STUN_ATTR_XOR_MAPPED_ADDRESS) is .Some(mapped) && response[mapped.start + 1] == 1
+            && std.bytes.load_u16_be(response, mapped.start + 2) ^ 0x2112 == 5004
+        request[24] ^= 1
+        assert handle_stun_datagram(request, sender(), c) is .Invalid
+        assert handle_stun_datagram(b"PING", sender(), c) is .NotStun
+    }
+}
+
+test "a mapped ipv6 address is masked with the transaction too" {
+    let source = std.sys.SocketAddr.parse_ip("2001:db8::1", 5004)?
+    let value = xor_mapped_address(source, repeated(0xff))
+    assert value == hex("0002329E0113A9FAFFFFFFFFFFFFFFFFFFFFFFFE")
+}

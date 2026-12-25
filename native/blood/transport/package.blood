@@ -8,4 +8,20 @@ Package {
         Dep { name: "protocol", allow_ffi: true }
         Dep { name: "webrtc", allow_ffi: true }
     ]
+    test_caps: [.Net, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "socket"
+            "ioctl"
+            "if_indextoname"
+            "getpid"
+            "connect"
+            "getsockname"
+            "closesocket"
+            "GetBestInterfaceEx"
+            "GetIpInterfaceEntry"
+            "GetIfEntry2"
+        ]
+        windows: Link { libs: ["iphlpapi", "ws2_32"] }
+    }
 }

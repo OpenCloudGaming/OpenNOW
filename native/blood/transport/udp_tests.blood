@@ -1,0 +1,169 @@
+/// Socket, port pair and packet size tests from `nvst.rs`.
+namespace transport
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+priv fn ip_of(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.SocketAddr.parse_ip(text, 0)?.ip() }
+
+/// A free port that nothing listens on.
+priv fn closed_port() -> u16 needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    let probe = bind_nvst_udp_socket(loopback(0))?
+    let port = probe.port_or_zero()
+    probe.release()
+    port
+}
+
+/// Whether `port` was free just now.
+priv fn can_bind(port: u16) -> bool needs { std.os.Libc, protocol.log.LogSink } {
+    match move try bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(port)) {
+        .Ok(socket) => { socket.release(); true }
+        .Err(error) => { assert error.kind == "AddrInUse"; false }
+    }
+}
+
+test "a socket receives datagrams with their sender and gives up after its timeout" {
+    provide { std.os.Libc, std.sys.Poll.Live, protocol.log.LogSink } {
+        let server = bind_nvst_udp_socket(loopback(0))?
+        defer server.release()
+        let from = server.port_or_zero()
+        let reader = UdpReader.new(bind_nvst_udp_socket(loopback(0))?)?
+        defer reader.release()
+        let to = loopback(reader.socket.port_or_zero())
+        let largest = Vec.filled<u8>(65_507, 7)
+        for payload in [b"ping".to_vec(), Vec.new<u8>(), largest] {
+            assert (try server.send_to(payload, to)).is_ok()
+            assert (try reader.receive(webrtc.NS_PER_SEC)) == .Ok(.Some(loopback(from)))
+            assert reader.datagram.view_of().eq(payload)
+        }
+        let start = std.perf.now_ns()
+        assert (try reader.receive(5 * NS_PER_MS)) == .Ok(.None)
+        let waited = std.perf.now_ns() - start
+        assert waited >= 4 * NS_PER_MS && waited < 500 * NS_PER_MS
+        assert (try reader.receive(0)) == .Ok(.None)
+        assert (try server.send_to(Vec.filled<u8>(70_000, 0), to)) is .Err(error) && error.os_code == .Some(std.os.EMSGSIZE)
+    }
+}
+
+test "a shared socket stays open until its last handle is released" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        let first = bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(0))?
+        let port = first.port_or_zero()
+        let second = first.share()
+        first.release()
+        assert !can_bind(port)
+        assert (try second.send_to(b"still open", loopback(port))).is_ok()
+        second.release()
+        assert can_bind(port)
+    }
+}
+
+test "nvst udp socket survives a ping to a closed peer" {
+    provide { std.os.Libc, std.sys.Poll.Live, protocol.log.LogSink } {
+        let closed = closed_port()?
+        let reader = UdpReader.new(bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(0))?)?
+        defer reader.release()
+        assert (try reader.socket.send_to(b"ping", loopback(closed))).is_ok()
+        assert (try reader.receive(50 * NS_PER_MS)) == .Ok(.None)
+    }
+}
+
+test "udp receive keeps timeouts and windows port unreachable alive" {
+    for code in [std.os.ETIMEDOUT, std.os.EINTR, std.os.ECONNRESET, std.os.EAGAIN] { assert udp_error(std.os.Errno { code }).is_idle() }
+    for code in [std.os.ECONNREFUSED, std.os.ECONNABORTED, std.os.EBADF] { assert !udp_error(std.os.Errno { code }).is_idle() }
+    assert udp_error(std.os.Errno { code: std.os.ECONNRESET }).is_port_unreachable()
+    assert !udp_error(std.os.Errno { code: std.os.ETIMEDOUT }).is_port_unreachable()
+}
+
+test "nvst unicast socket cannot share an existing port" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        let owner = reserve_nvst_mjolnir_udp_socket()?
+        defer owner.release()
+        assert !can_bind(owner.port_or_zero())
+    }
+}
+
+/// Whether asking for a pair at `preferred` gives another one, still adjacent.
+priv fn falls_back_from(preferred: u16) -> bool needs { std.os.Libc, protocol.log.LogSink } {
+    let .Ok(other) = move try reserve_nvst_socket_pair_preferred(preferred, preferred + 1) else { return false }
+    let port = other.video.port_or_zero()
+    let adjacent = other.bundle.port_or_zero() == port + 1
+    other.release()
+    port != preferred && adjacent
+}
+
+test "nvst pair falls back when either preferred port is occupied" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        let NvstSocketPair { bundle, video } = reserve_nvst_socket_pair()?
+        defer bundle.release()
+        let preferred = video.port_or_zero()
+        assert bundle.port_or_zero() == preferred + 1
+        assert falls_back_from(preferred)
+        video.release()
+        assert falls_back_from(preferred)
+        // A failed attempt must let go of the socket it had already bound.
+        assert can_bind(preferred)
+    }
+}
+
+test "the route to loopback is known without sending anything" {
+    provide { Native, std.os.Libc, protocol.log.LogSink } {
+        assert (try routed_address(loopback(5004))) == .Ok(loopback(0).ip())
+        let route = interface_and_mtu(loopback(0).ip())?
+        assert route.name.len() > 0 && route.mtu >= 1_280 && !is_vpn_interface(route.name)
+        assert nvst_video_packet_size(loopback(0).ip())? == 1_280
+        let local = routed_host_addr(loopback(5004), 49_006)
+        assert local == std.sys.SocketAddr.unspecified(49_006)
+    }
+}
+
+test "netlink replies are read message by message" {
+    let ack: Vec<u8> = []
+    for value in [20u32, 2, 1, 0, 0] { ack.push_u32_le(value) }
+    let route: Vec<u8> = []
+    for value in [44u32, 24, 1, 0, 2, 0, 0] { route.push_u32_le(value) }
+    for value in [8u16, 15, 254, 0, 8, 4, 7, 0] { route.push_u16_le(value) }
+    let both = ack.clone()
+    both.push_bytes(route)
+    assert route_reply(route) == .Index(7) && route_reply(both) == .Index(7) && route_reply(ack) == .None
+    for cut in 0..route.len() { assert route_reply(route[..cut]) == .None }
+    ack.put_u32_le(16, 0xffff_ff9b)
+    assert route_reply(ack) == .Failed(101)
+}
+
+test "video packet sizing reserves wire overhead on tunnel routes" {
+    for (address, mtu, expected) in [
+        ("192.0.2.1", 1500u64, 1280u64), ("192.0.2.1", 1280, 1216), ("192.0.2.1", 1200, 1136), ("2001:db8::1", 1280, 1200), ("127.0.0.1", 65_536, 1280),
+    ] {
+        let peer = ip_of(address)?
+        assert video_packet_size_for_vpn_mtu(peer, .Some(mtu))? == expected
+        assert expected + 40 + ip_header_bytes(peer) <= mtu
+        assert video_packet_size_for_vpn_mtu(peer, .None)? == 1280
+    }
+    for mtu in [0u64, 59, 60, 300] { assert (try video_packet_size_for_vpn_mtu(ip_of("192.0.2.1")?, .Some(mtu))).is_err() }
+}
+
+test "measured datagram sizes map to wire budget packet sizes" {
+    for (address, datagram, expected) in [
+        ("192.0.2.1", 1_340u64, 1_280u64), ("192.0.2.1", 1_300, 1_264), ("192.0.2.1", 1_216, 1_184), ("2001:db8::1", 1_340, 1_280)
+        ("2001:db8::1", 1_300, 1_264), ("192.0.2.1", 300, 256), ("192.0.2.1", 65_535, 1_280),
+    ] { assert measured_video_packet_size(datagram, ip_of(address)?) == .Some(expected) }
+    for address in ["192.0.2.1", "2001:db8::1"] {
+        let peer = ip_of(address)?
+        assert measured_video_packet_size(0, peer) is .None
+        let widest = video_packet_size_for_vpn_mtu(peer, .Some(1_500))?
+        for datagram in [320u64, 700, 1_000, 1_216, 1_300, 1_340, 1_400] {
+            let measured = measured_video_packet_size(datagram, peer)
+            assert measured == .Some(std.num.min((datagram - 32) / 16 * 16, 1_280)) && measured is .Some(size) && size <= widest
+        }
+    }
+}
+
+test "link local interfaces use distinct logical ice addresses" {
+    let local = std.sys.SocketAddr.parse_ip("169.254.0.21", 49_000)?
+    let remote = std.sys.SocketAddr.parse_ip("169.254.0.22", 5_006)?
+    assert logical_ice_addr(local, 1) == std.sys.SocketAddr.parse_ip("127.0.0.1", 49_000)?
+    assert logical_ice_addr(remote, 2) == std.sys.SocketAddr.parse_ip("127.0.0.2", 5_006)?
+    for address in [local, remote] { assert (try webrtc.Candidate.host(logical_ice_addr(address, 1), .Udp)).is_ok() }
+    let routable = std.sys.SocketAddr.parse_ip("198.51.100.20", 5_006)?
+    assert logical_ice_addr(routable, 1) == routable
+}
