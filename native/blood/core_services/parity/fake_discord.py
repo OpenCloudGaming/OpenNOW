@@ -178,6 +178,7 @@ SCENARIOS = {
     "invalid parameters": ([GOOD], [{"enabled": True}, {"enabled": "true"}, {"enabled": True, "gameName": "x", "kind": "y"}]),
     "pieces and other events": ([{"handshake": [EVENT, READY[:3], 0.05, READY[3:]], "activity": [refusal({"code": 1}, "f" * 24), EVENT + DONE[:11], 0.05, DONE[11:]]}],
                                 [PLAY, OFF]),
+    "a flood of events": ([{"handshake": [READY], "activity": [EVENT * 500, DONE, EVENT * 500]}], [PLAY, QUEUE, PLAY, OFF]),
     "pings": ([{"handshake": [frame(PING, {"a": [1]}), READY, frame(PONG, {})], "activity": [frame(PING, {"b": 2}), DONE, frame(PING, {"c": 3})]}],
               [PLAY, PAUSE, OFF]),
     "handshake refused": ([{"handshake": [frame(FRAME, {"evt": "ERROR", "data": {"code": 4000, "message": "Invalid Client ID"}})]}], [PLAY, OFF]),

@@ -8,5 +8,5 @@ Package {
         Dep { name: "core_gfn", allow_ffi: true }
         Dep { name: "regex", source: .Blood }
     ]
-    ffi: Ffi { symbols: ["CloseHandle", "CreateFileW", "GetFileAttributesExW", "GetFullPathNameW", "GetLastError", "PeekNamedPipe", "ReadFile", "SetNamedPipeHandleState", "WriteFile", "statx"] }
+    ffi: Ffi { symbols: ["CloseHandle", "CreateFileW", "GetFileAttributesExW", "GetFullPathNameW", "GetLastError", "PeekNamedPipe", "ReadFile", "SetNamedPipeHandleState", "WriteFile", "mkfifo", "statx"] }
 }

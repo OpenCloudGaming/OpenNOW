@@ -188,3 +188,38 @@ test "opening removes strangers and the least recently used files" {
         }?
     }
 }
+
+test "a download makes room by removing the least recently used file" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        std.r#test.with_temp_dir("opennow-artwork") { dir =>
+            let (used, unused, fresh) = ("${s.url()}/used", "${s.url()}/unused", "${s.url()}/fresh")
+            let objects = "$dir/artwork-cache/v1/objects"
+            std.sys.Fs.make_dir_all(objects)?
+            for url in [used.clone(), unused] {
+                let path = "$objects/${base.crypto.sha256_hex(url)}.gif"
+                core_services.files.write(path, gif(80))?
+                std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+            }
+            let events: std.sync.Channel<core_app.json.Value> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move events)
+            let cache = with_limits(dir, test_limits(200, 100))
+            defer ArtworkCache.release(move cache)
+            assert cache.resolve(request(used), .Null)?.index("status").is_str("ready")
+            assert cache.resolve(request(fresh), .Null)?.index("status").is_str("pending")
+            let kept = scope {
+                let server = fork { s.answer(1) { _ => picture(80) } }
+                let worker = fork { work_into(cache, events) }
+                let kept = next_event(events)
+                cache.close()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move server)
+                kept
+            }
+            assert kept.index("cached").is_true()
+            assert std.sys.Fs.list(objects)?.len() == 2
+            for url in [used, fresh] { assert core_services.files.is_file("$objects/${base.crypto.sha256_hex(url)}.gif") }
+        }?
+    }
+}

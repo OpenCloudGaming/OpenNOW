@@ -268,3 +268,128 @@ test "shutdown ends a wait for a silent server at once" {
         }?
     }
 }
+
+/// Sends a change every few milliseconds until the client leaves.
+priv fn World.serve_steadily(w: World, keys: Keys) needs { base.net.Online } {
+    let .Ok(stream) = move try w.messages.accept() else { return }
+    let seen = std.bytes.Bytes.new()
+    let deadline = base.net.Deadline.after(std.time.seconds(10))
+    let _ = try stream.read(mut seen, READ_BYTES, deadline, { => false })
+    let _ = try stream.write_all([MCS_VERSION], deadline, { => false })
+    let _ = try stream.write_all(login_answer(0).view_of(), deadline, { => false })
+    let sent: u64 = 0
+    while !deadline.passed() {
+        let change: Option<std.bytes.Bytes> = try library_change(keys, "$sent")
+        let .Some(bytes) = change else { break }
+        if (try stream.write_all(bytes.view_of(), deadline, { => false })).is_err() { break }
+        sent += 1
+        match try stream.read(mut seen, READ_BYTES, base.net.Deadline.after(std.time.millis(5)), { => false }) {
+            .Ok(.Data(_)) | .Err(.TimedOut) => {}
+            _ => break
+        }
+    }
+    base.net.Stream.close(move stream)
+}
+
+/// The changed ids of the next event.
+priv fn World.next_ids(w: World) -> core_app.json.Value {
+    match w.events.recv_timeout(8_000_000_000) { .Ok(event) => event.index("payload").index("changedIds").to_value(), .Err(_) => .Null }
+}
+
+test "changes that keep coming do not hold an event back" {
+    provide { Real } {
+        with_world { w =>
+            let saved = w.save_registration()
+            scope {
+                let messages = fork { w.serve_steadily(saved.keys) }
+                let worker = fork { w.work() }
+                let (first, second) = (w.next_ids(), w.next_ids())
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                std.tasks.Task.join_ok(move messages)
+                assert first.index_at(0).is_str("0") && second.index_at(0).is_str("${first.len()}")
+            }
+        }?
+    }
+}
+
+/// Answers as [[accept]] does, except that the first two device registrations are too large to read.
+priv fn accept_after_large(request: str, asked: std.sync.Atomic<u64>) -> str {
+    if !request.starts_with("POST /c2dm ") { return accept(request) }
+    let token = "token=${std.text.repeat("x", MAXIMUM_RESPONSE_BYTES)}"
+    match asked.fetch_add(1, .Relaxed) {
+        0 => "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n$token"
+        1 => "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n${std.text.fmt_hex_u64(token.len(), 1)}\r\n$token\r\n0\r\n\r\n"
+        _ => accept(request)
+    }
+}
+
+test "an answer of unknown length is given up once it is too large" {
+    provide { Real } {
+        with_world { w =>
+            let asked = std.sync.Atomic.new(0u64)
+            scope {
+                let web = fork { w.web.answer(9) { request => accept_after_large(request, asked) } }
+                let messages = fork { w.serve_messages([login_answer(0), frame_bytes(HEARTBEAT_PING, "")]) }
+                let worker = fork { w.work() }
+                let requests = std.tasks.Task.join_ok(move web)
+                let answered = w.has_heard("01021002")
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move messages)
+                assert answered && requests.len() == 9
+                for at in [0u64, 2, 4] { assert requests[at].starts_with("POST /checkin ") && requests[at + 1].starts_with("POST /c2dm ") }
+                assert requests[8].starts_with("POST /pns/")
+            }
+        }?
+    }
+}
+
+test "a server that never finishes the handshake is given up and tried again" {
+    provide { Real } {
+        with_world { w =>
+            let _ = w.save_registration()
+            let config = w.config()
+            // This server does not speak TLS.
+            config.endpoints.messages_port = w.web.port
+            config.timing.connect_ms = 200
+            w.registry.want(.Some(config))
+            scope {
+                let worker = fork { w.work() }
+                let first = try w.web.accept()
+                let second = try w.web.accept()
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let reached = first.is_ok() && second.is_ok()
+                if move first is .Ok(stream) { base.net.Stream.close(move stream) }
+                if move second is .Ok(stream) { base.net.Stream.close(move stream) }
+                assert reached
+            }
+        }?
+    }
+}
+
+priv fn PushRegistry.wants(p: PushRegistry) -> str {
+    p.wanted.with { mut wanted => match wanted { .Some(config) => "${config.provider_id} ${config.device_id} ${config.identity.project_id}", .None => "nothing" } }
+}
+
+test "what to listen for follows the account and the file" {
+    provide { Real } {
+        std.r#test.with_temp_dir("opennow-push") { dir =>
+            let p = PushRegistry.new(dir)?
+            defer PushRegistry.release(move p)
+            let bundled = bundled_config("", "").identity.project_id
+            p.reconcile(.None, "device")
+            assert p.wants() == "nothing"
+            p.reconcile(.Some(who("user")), "device")
+            assert p.wants() == "nvidia device $bundled"
+            p.reconcile(.Some(core_gfn.gfn.AccountIdentity { provider_idp_id: "alliance", ..who("user") }), "device")
+            assert p.wants() == "alliance device $bundled"
+            p.reconcile(.None, "device")
+            assert p.wants() == "nothing"
+            core_services.files.write(core_services.files.join(dir, FILE_NAME), "{\"enabled\":false}")?
+            p.reconcile(.Some(who("user")), "device")
+            assert p.wants() == "nothing"
+        }?
+    }
+}

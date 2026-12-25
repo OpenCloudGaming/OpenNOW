@@ -16,6 +16,10 @@ test "the pictures directory on Windows is absolute and in the profile" {
         assert pictures_directory(.Some("C:\\captures\\.\\today"), .None) == .Some("C:\\captures\\today")
         let relative = pictures_directory(.Some("relative\\captures"), .None) ?? ""
         assert relative.byte(1) == ':' && relative.ends_with("\\relative\\captures")
+        for partial in ["C:Pictures", "\\Pictures"] {
+            let whole = pictures_directory(.Some(partial.clone()), .None) ?? ""
+            assert whole != partial && whole.byte(1) == ':' && whole.byte(2) == '\\' && whole.ends_with("\\Pictures")
+        }
         assert pictures_directory(.None, .Some("C:\\Users\\player")) == .Some("C:\\Users\\player\\Pictures")
         assert pictures_directory(.Some(""), .Some("C:\\Users\\player")).is_none()
         assert pictures_directory(.None, .Some("home\\user")).is_none()

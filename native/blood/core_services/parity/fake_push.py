@@ -100,7 +100,9 @@ class Servers:
                 outer.web_log.append(outer.described(self.path, self.headers, body))
                 served = sum(line.startswith(self.path + " ") for line in outer.web_log)
                 plan = outer.answers[self.path]
-                status, answer = plan[min(served, len(plan)) - 1]
+                status, answer, *wait = plan[min(served, len(plan)) - 1]
+                if wait:
+                    time.sleep(wait[0])
                 if status == 0:
                     time.sleep(answer)
                     self.close_connection = True
@@ -108,9 +110,12 @@ class Servers:
                 self.send_response(status)
                 if status != 204:
                     self.send_header("content-length", str(len(answer)))
-                self.end_headers()
-                if status != 204:
-                    self.wfile.write(answer)
+                try:
+                    self.end_headers()
+                    if status != 204:
+                        self.wfile.write(answer)
+                except OSError:
+                    self.close_connection = True
 
             def log_message(self, *_):
                 pass
@@ -154,11 +159,15 @@ class Servers:
             stream.settimeout(5)
             number += 1
             self.log.append("connection")
+            plan = self.connections[min(number, len(self.connections)) - 1]
+            if plan == ["refuse"]:
+                stream.close()
+                continue
             try:
                 # The Rust comparison program speaks without TLS, since its roots are built in.
                 if stream.recv(1, socket.MSG_PEEK) == b"\x16":
                     stream = self.context.wrap_socket(stream, server_side=True)
-                self.serve(stream, self.connections[min(number, len(self.connections)) - 1])
+                self.serve(stream, plan)
             except OSError as error:
                 self.log.append(f"broken {type(error).__name__}")
             stream.close()
@@ -276,6 +285,9 @@ SCENARIOS = {
     "no vapid key and no sender": ({}, [[WELCOME]], None, {**CONFIG, "identity": {**IDENTITY, "senderId": "", "vapidKey": ""}}, [500]),
     "no token for the account": ({}, [[WELCOME]], None, CONFIG, [{"token": False}, 300, {"token": True}, 700]),
     "a refused login": ({}, [[LOGIN_REFUSED], [WELCOME, LIBRARY]], saved(), CONFIG, [900]),
+    "a login refused three times": ({}, [[LOGIN_REFUSED], [LOGIN_REFUSED], [LOGIN_REFUSED], [WELCOME, LIBRARY]], saved(), CONFIG, [2500]),
+    "a login answer with the error code 0": ({}, [[HELLO + frame(LOGIN_ANSWER, text(3, number(1, 0))), LIBRARY]], saved(), CONFIG, [500]),
+    "a ping before the login answer": ({}, [[HELLO + frame(PING), 0.1, frame(LOGIN_ANSWER, text(1, "login-id")), frame(PING)]], saved(), CONFIG, [500]),
     "a login without an answer": ({}, [[HELLO]], saved(), timed(login=300), [550]),
     "an old version of the protocol": ({}, [[bytes([40]) + WELCOME[1:]], [bytes([38]) + WELCOME[1:], LIBRARY]], saved(), CONFIG, [700]),
     "a frame that is too large": ({}, [[WELCOME + bytes([DATA]) + varint(65537)], [WELCOME, LIBRARY]], saved(), CONFIG, [700]),
@@ -295,7 +307,9 @@ SCENARIOS = {
     "messages that cannot be read": ({}, [[WELCOME, Message("LIBRARY_CHANGE", broken=True), frame(DATA, text(9, "x")), Message("KV_STORE_CHANGE"),
                                            Message("FAVORITES_CHANGE", scheme="aes128gcm", accountLinkedInfo="{"), LIBRARY]], saved(), CONFIG, [600]),
     "a close by the server": ({}, [[WELCOME, frame(CLOSE)], [WELCOME, LIBRARY]], saved(), CONFIG, [900]),
+    "a refused connection": ({}, [["refuse"], ["refuse"], [WELCOME, LIBRARY]], saved(), CONFIG, [1200]),
     "a lost connection": ({}, [[WELCOME, "leave"], ["leave"], ["leave"], [WELCOME, LIBRARY]], saved(), CONFIG, [1500]),
+    "signed out during a registration": (refused("/checkin", (200, CHECKIN, 0.4)), [[WELCOME]], None, CONFIG, [150, {"account": None}, 800]),
     "signed out and in again": ({}, [[WELCOME, LIBRARY], [WELCOME, LIBRARY]], saved(), CONFIG, [60, {"account": None}, 700, {"account": USER}, 700]),
     "another account": ({}, [[WELCOME]], saved(), CONFIG, [200, {"account": {**USER, "user": "other", "generation": 8}}, 700]),
     "a new generation of the same account": ({}, [[WELCOME, 0.4, LIBRARY]], saved(), CONFIG, [200, {"account": {**USER, "generation": 8}}, 700]),

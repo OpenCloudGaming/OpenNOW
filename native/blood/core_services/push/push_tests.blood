@@ -172,3 +172,27 @@ test "the saved registration has the fields the Rust core reads" {
 test "only requests that may change the account are followed by a reconcile" {
     assert is_reconciled_after("auth.session.get") && is_reconciled_after("settings.set") && !is_reconciled_after("catalog.games")
 }
+
+@target(os = "linux", os = "macos")
+priv extern service Pipes {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+}
+
+@target(os = "linux", os = "macos")
+test "a broken link or a pipe switches push off, and a link to a file is followed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, base.crypto.Native, std.sys.Env.Snapshot, Pipes } {
+        std.r#test.with_temp_dir("opennow-push") { dir =>
+            let path = core_services.files.join(dir, FILE_NAME)
+            let target = core_services.files.join(dir, "target.json")
+            std.sys.Fs.symlink(target, path)?
+            assert load_config(dir, "nvidia", "device").is_none()
+            core_services.files.write(target, CONFIG)?
+            let config = load_config(dir, "nvidia", "device") ?? bundled_config("none", "")
+            assert config.identity.api_key == "api-key"
+            std.sys.Fs.remove(path)?
+            assert load_config(dir, "nvidia", "device") == .Some(bundled_config("nvidia", "device"))
+            provide { std.mem.Arena } { let _ = Pipes.mkfifo(std.ffi.CStr.from_str(path)?, 0o600)? }
+            assert load_config(dir, "nvidia", "device").is_none()
+        }?
+    }
+}

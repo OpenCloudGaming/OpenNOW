@@ -268,6 +268,21 @@ test "the activity stays while OpenNOW holds the connection, and goes when it st
 }
 
 @target(os = "linux", os = "macos")
+test "a stopped worker closes the connection, which removes the activity" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        let (shown, gone) = with_discord(f) { d =>
+            let _ = synced(d, json(STREAMING))
+            let shown = until(f, shows_game)
+            d.shutdown()
+            (shown, until(f, { state => !state.open && state.applied.is_null() }))
+        }?
+        assert shown && gone
+    }
+}
+
+@target(os = "linux", os = "macos")
 test "a switched off presence never connects" {
     provide { Real } {
         let f = new_fake()
