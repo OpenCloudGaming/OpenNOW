@@ -24,8 +24,10 @@ keeps its Rust name, arguments and error cases.
   `@repr(C)` struct. Every field needs a default.
 - Vulkan, VA-API, ALSA, PipeWire, Opus, CUDA and FFmpeg are opened with `dlopen` and called through
   `@indirect` extern services, which belong in `Host`.
+- FFmpeg is the build OpenNOW ships, as a shared library beside the streamer. Its struct layouts are
+  generated from that version's headers, so loading checks the major version first.
 - Anything C must free is a `linear struct` with a `release`. A decoded frame holds its native memory
-  through `FrameOwner`.
+  through `FrameOwner`, which has one variant per kind of memory.
 - Queue calls that can discard an item take a `drop` function for it.
 
 ## Differences from the Rust crate

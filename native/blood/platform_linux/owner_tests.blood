@@ -17,14 +17,14 @@ test "a shared owner is released once, by its last holder" {
         let s = sys.Scratch.new()
         defer s.release()
         let counter = s.put_u64s([0])
-        let first = FrameOwner.new(counter, OwnerTestSymbols.count_release())
+        let first = FrameOwner.native(counter, OwnerTestSymbols.count_release().raw())
         let second = first.share()
         first.release()
         assert sys.load_u64(counter) == 0
         assert second.context() == counter
         second.release()
         assert sys.load_u64(counter) == 1
-        FrameOwner.none().release()
+        FrameOwner.Nothing.release()
     } }
 }
 

@@ -128,7 +128,7 @@ test "a GPU frame needs real handles and describes itself" {
             format: StreamFormat.video_default(4, 4)?
             planes: []
             dmabuf: .None
-            vulkan: .Some(VulkanVideoFrame { instance: 1, physical_device: 2, device: 3, queue_families: [0], image_usage: 0, image_flags: 0, images: [image], queue_lock: QueueLock {}, owner: FrameOwner.none() })
+            vulkan: .Some(VulkanVideoFrame { instance: 1, physical_device: 2, device: 3, queue_families: [0], image_usage: 0, image_flags: 0, images: [image], queue_lock: QueueLock {}, owner: .Nothing })
             timestamp_us: 9
         }
         let valid = (try frame.validate()) is .Ok(_)
