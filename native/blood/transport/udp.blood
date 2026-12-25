@@ -83,6 +83,30 @@ priv fn send_waiting(fd: std.os.Fd, payload: [u8], to: std.sys.SocketAddr) needs
     let _ = std.os.send_to(fd, to, payload)?
 }
 
+/// As [[UdpSocket.send_to]], but fails when there is still no room after `timeout` nanoseconds.
+fn UdpSocket.send_within(s: UdpSocket, payload: [u8], to: std.sys.SocketAddr, timeout: u64) needs { std.os.Libc, std.sys.Clock } fails { UdpError } {
+    let deadline = std.perf.now_ns() + timeout
+    loop {
+        match s.fd.with({ fd => try std.os.send_to(fd, to, payload) }) {
+            .Ok(_) => return
+            .Err(e) => { if e.code != std.os.EAGAIN || std.perf.now_ns() >= deadline { fail udp_error(e) } }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// A plain socket with the system's own buffer sizes.
+fn bind_udp_socket(address: std.sys.SocketAddr) -> UdpSocket needs { std.os.Libc } fails { UdpError } {
+    let raw = try { if address.is_v4() { std.os.socket_of(std.os.SOCK_DGRAM)? } else { std.os.socket_of_v6(std.os.SOCK_DGRAM)? } } catch { e => fail udp_error(e) }
+    let fd = std.os.from_raw(raw)
+    let bound = try {
+        std.os.bind(fd, address)?
+        std.os.set_nonblocking(fd)?
+        std.os.port_of(fd)?
+    } catch { e => { std.os.close_quiet(move fd); fail udp_error(e) } }
+    UdpSocket { fd: Shared.new(move fd), address: std.sys.SocketAddr.from_ip(address.ip(), bound) }
+}
+
 /// Binds `address`, port 0 for any. The port is ours alone from here on, so nothing probes, closes and
 /// binds it again.
 pub fn bind_nvst_udp_socket(address: std.sys.SocketAddr) -> UdpSocket needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {

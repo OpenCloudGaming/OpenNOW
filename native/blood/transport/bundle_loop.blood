@@ -15,7 +15,7 @@ struct BundleLiveness {
     channels_closed: u64 = 0
 }
 
-priv fn ice_state_name(state: webrtc.IceConnectionState) -> str {
+fn ice_state_name(state: webrtc.IceConnectionState) -> str {
     match state { .New => "New", .Checking => "Checking", .Connected => "Connected", .Completed => "Completed", .Disconnected => "Disconnected" }
 }
 

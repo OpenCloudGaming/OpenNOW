@@ -1,0 +1,402 @@
+/// From `webrtc/tests.rs`: whole sessions against a local server.
+namespace transport.peer
+
+test "delayed duplicate ice response does not become ping" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4 })?
+        defer peer.release()
+        assert peer.until({ p => p.last_ice_response.is_some() })?
+        let answer = peer.last_ice_response.clone()
+        peer.drop_ice_responses = true
+        let replay_at = std.perf.now_ns() + webrtc.NS_PER_SEC
+        while std.perf.now_ns() < replay_at { peer.tick()? }
+        if answer is .Some((bytes, to)) { peer.reader.socket.send_to(bytes, to)? }
+        let samples: u64 = 0
+        let deadline = std.perf.now_ns() + 1500 * webrtc.NS_PER_MS
+        while std.perf.now_ns() < deadline {
+            peer.tick()?
+            let latest = peer.stats.take()
+            if latest is .Some(stats) && stats.ping_ms is .Some(ping) {
+                samples += 1
+                assert ping < 500.0
+            }
+        }
+        assert samples > 0
+    }
+}
+
+test "local hevc main10 peer produces transport stats" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4, codec: .H265Main10 })?
+        defer peer.release()
+        let _ = peer.write(true, 90_123, [0, 0, 0, 1, 0x26, 0x01, 0xaf])?
+        assert peer.frame()?.codec == "H265"
+        assert peer.until({ p => if p.stats is .Some(s) { s.ping_ms.is_some() && s.jitter_ms.is_some() && s.packet_loss_percent.is_some() && (s.socket_receive_bytes ?? 0) > 0 } else { false } })?
+        let stats = peer.stats ?? TransportStats {}
+        assert stats.packet_loss_percent == .Some(0.0)
+        assert (stats.ping_ms ?? -1.0) >= 0.0 && (stats.jitter_ms ?? -1.0) >= 0.0
+    }
+}
+
+test "local peer delivers h264 opus and versioned input" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions {})?
+        defer peer.release()
+        let video_ssrc = peer.write(true, 900_123, KEY_FRAME)?
+        let video = peer.frame()?
+        assert video.codec == "H264" && video.payload == KEY_FRAME
+        assert video.frame_index == .None && video.rtp_timestamp == 900_123 && video.clock_rate_hz == 90_000
+        assert video.ssrc == .Some(video_ssrc) && video.keyframe
+        let audio_ssrc = peer.write(false, 48_321, OPUS)?
+        let audio = peer.frame()?
+        assert audio.codec == "Opus" && audio.payload == OPUS
+        assert audio.rtp_timestamp == 48_321 && audio.clock_rate_hz == 48_000 && audio.channels == .Some(2)
+        assert audio.ssrc == .Some(audio_ssrc)
+        let key = input_packet(3, 18)
+        key[5] = 65
+        peer.control.send_input(key.clone(), false)?
+        assert peer.until({ p => p.got(key) })?
+        let .Some(at) = peer.received.find_index({ m => !m.is_empty() && m[0] == 0x23 }) else { assert false; return }
+        let packet = peer.received[at].clone()
+        assert packet[9] == 0x22 && packet.len() == 28
+        assert std.bytes.load_u64_be(packet, 1) < 5_000_000
+        assert !peer.got([0x0e, 0x02, 3, 0])
+        let started = std.perf.now_ns()
+        peer.stop_session()
+        assert std.perf.now_ns() - started < webrtc.NS_PER_SEC
+        peer.take_events()
+        assert peer.disconnected == .Some("stopped")
+    }
+}
+
+test "media overload drops delta frames until reference and requests pli" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        let _ = peer.write(true, 90_000, KEY_FRAME)?
+        peer.pump()?
+        let _ = peer.write(true, 93_000, DELTA_FRAME)?
+        assert peer.until({ p => p.keyframe_requests > 0 })?
+        assert peer.frame()?.rtp_timestamp == 90_000
+        let _ = peer.write(true, 96_000, DELTA_FRAME)?
+        peer.pump()?
+        assert peer.has_no_frame()
+        let _ = peer.write(true, 99_000, KEY_FRAME)?
+        let recovered = peer.frame()?
+        assert recovered.rtp_timestamp == 99_000 && recovered.keyframe && !recovered.contiguous
+        let _ = peer.write(true, 102_000, DELTA_FRAME)?
+        assert peer.frame()?.rtp_timestamp == 102_000
+    }
+}
+
+test "local peer delivers signed relative mouse motion" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        let motion = input_packet(7, 22)
+        std.bytes.store_u16_be_slice(mut motion, 4, 0xfff4)
+        std.bytes.store_u16_be_slice(mut motion, 6, 34)
+        std.bytes.store_u64_be_slice(mut motion, 14, 1234)
+        peer.control.send_input(motion.clone(), false)?
+        assert peer.until({ p => p.got(motion) })?
+        let .Some(at) = peer.received.find_index({ m => m.len() > 12 && m[0] == 0x23 && m[9] == 0x21 }) else { assert false; return }
+        assert std.bytes.load_u16_be(peer.received[at], 10) == 22
+        assert peer.received[at].len() == 34
+    }
+}
+
+test "full event queue cannot block session drop or accept new input" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        peer.drain_events = false
+        peer.fill_events()
+        if peer.input_channel is .Some(id) { peer.rtc.close_data_channel(id) }
+        peer.pump()?
+        assert !is_set(peer.control.input_ready)
+        let started = std.perf.now_ns()
+        peer.stop_session()
+        assert std.perf.now_ns() - started < webrtc.NS_PER_SEC
+        assert (try peer.control.request_keyframe("video")) == .Err(.Closed)
+    }
+}
+
+test "terminal event survives event backpressure when consumer resumes" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        peer.drain_events = false
+        peer.fill_events()
+        if peer.input_channel is .Some(id) { peer.rtc.close_data_channel(id) }
+        peer.pump()?
+        for _ in 0..8 { assert peer.events.try_recv() is .Ok(.Log(_)) }
+        assert peer.events.recv_timeout(webrtc.NS_PER_SEC) is .Ok(.Disconnected(_))
+    }
+}
+
+test "sender rtp timestamp wraps without becoming a local frame counter" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4 })?
+        defer peer.release()
+        let first: u64 = 0xffff_ffff - 2999
+        let _ = peer.write(true, first, KEY_FRAME)?
+        assert peer.frame()?.rtp_timestamp == first
+        let _ = peer.write(true, first + 3000, DELTA_FRAME)?
+        assert peer.frame()?.rtp_timestamp == 0
+        let _ = peer.write(true, first + 6000, DELTA_FRAME)?
+        assert peer.frame()?.rtp_timestamp == 3000
+    }
+}
+
+test "audio rtp wrap preserves wire timestamps accepted by native audio" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4 })?
+        defer peer.release()
+        let first: u64 = 0xffff_ffff - 959
+        let source = peer.write(false, first, OPUS)?
+        let head = peer.frame()?
+        assert head.rtp_timestamp == first && head.ssrc == .Some(source)
+        for (sent, expected) in [(first + 960, 0u64), (first + 1920, 960u64)] {
+            let _ = peer.write(false, sent, OPUS)?
+            let frame = peer.frame()?
+            assert frame.rtp_timestamp == expected && frame.clock_rate_hz == 48_000 && frame.ssrc == .Some(source)
+        }
+    }
+}
+
+test "unsolicited udp cannot disconnect an authenticated media peer" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4 })?
+        defer peer.release()
+        let outsider = transport.bind_udp_socket(std.sys.SocketAddr.localhost(0))?
+        defer outsider.release()
+        outsider.send_to([0x80, 0x66, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], peer.client)?
+        outsider.send_to([0xff, 1, 2], peer.client)?
+        peer.pump()?
+        let _ = peer.write(true, 90_000, KEY_FRAME)?
+        assert peer.frame()?.payload == KEY_FRAME
+    }
+}
+
+test "flush sends queued neutral input before session teardown" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        let down = input_packet(3, 18)
+        down[5] = 65
+        for _ in 0..32 { peer.control.send_input(down.clone(), false)? }
+        let key_up = input_packet(4, 18)
+        key_up[5] = 65
+        let mouse_up = input_packet(9, 18)
+        mouse_up[4] = 1
+        let gamepad = input_packet(12, 38)
+        peer.control.send_input(key_up.clone(), false)?
+        peer.control.send_input(mouse_up.clone(), false)?
+        peer.control.send_input(gamepad.clone(), false)?
+        peer.control.flush_input(150 * webrtc.NS_PER_MS)?
+        peer.drain_events = false
+        peer.stop_session()
+        assert peer.until({ p => p.got(key_up) && p.got(mouse_up) && p.got(gamepad) })?
+    }
+}
+
+test "full event consumer cannot block input flush" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        peer.drain_events = false
+        peer.fill_events()
+        let start = std.perf.now_ns()
+        peer.control.flush_input(150 * webrtc.NS_PER_MS)?
+        assert std.perf.now_ns() - start < 500 * webrtc.NS_PER_MS
+    }
+}
+
+test "an empty trickled candidate changes nothing" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 1 })?
+        defer peer.release()
+        if peer.session is .Some(session) { session.add_remote_candidate(IceCandidate { candidate: "" })? }
+        peer.control.flush_input(150 * webrtc.NS_PER_MS)?
+    }
+}
+
+/// Rust checks this on Windows alone, where the error comes from an earlier send.
+test "a closed udp port does not poison later receives" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let closed = transport.bind_udp_socket(std.sys.SocketAddr.localhost(0))?
+        let nobody = closed.address
+        closed.release()
+        let reader = transport.UdpReader.new(bind_routed_socket(nobody.ip())?)?
+        defer reader.release()
+        reader.socket.send_to(std.bytes.of_str("probe"), nobody)?
+        std.sys.Clock.sleep(std.time.millis(50))
+        let sender = transport.bind_udp_socket(std.sys.SocketAddr.localhost(0))?
+        defer sender.release()
+        sender.send_to(std.bytes.of_str("valid"), reader.socket.address)?
+        let deadline = std.perf.now_ns() + webrtc.NS_PER_SEC
+        let got = ""
+        while got.is_empty() && std.perf.now_ns() < deadline {
+            let source = reader.receive(10 * webrtc.NS_PER_MS) catch { e => { assert is_transient(e); continue } }
+            if source.is_some() { got = std.text.from_utf8(reader.datagram.view_of().to_vec())? }
+        }
+        assert got == "valid"
+    }
+}
+
+test "ice lite server waiting for client hello connects and delivers media" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4, ice_lite: true })?
+        defer peer.release()
+        assert peer.controlling_checks && !peer.controlled_checks
+        check_media_and_input(mut peer)?
+    }
+}
+
+priv fn check_media_and_input(mut peer: Peer) needs { Live } fails { webrtc.RtcError, transport.UdpError, TransportError } {
+    let _ = peer.write(true, 90_000, KEY_FRAME)?
+    assert peer.frame()?.payload == KEY_FRAME
+    let _ = peer.write(false, 48_000, OPUS)?
+    assert peer.frame()?.codec == "Opus"
+    let key = input_packet(3, 18)
+    peer.control.send_input(key.clone(), false)?
+    assert peer.until({ p => p.got(key) })?
+}
+
+test "extra microphone section does not block media or input" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4, extra: .Some((.Audio, .RecvOnly)) })?
+        defer peer.release()
+        check_media_and_input(mut peer)?
+    }
+}
+
+test "inactive video section does not replace the receiving video mid" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4, extra: .Some((.Video, .Inactive)) })?
+        defer peer.release()
+        let _ = peer.write(true, 90_000, KEY_FRAME)?
+        assert peer.frame()?.payload == KEY_FRAME
+    }
+}
+
+test "hevc profiles negotiate exactly and deliver fragmented reference" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        for (codec, profile) in [(NegotiatedVideoCodec.H265Main, 1u8), (NegotiatedVideoCodec.H265Main10, 2u8)] {
+            let peer = Peer.connect(PeerOptions { capacity: 4, codec })?
+            defer peer.release()
+            assert !peer.answer_sdp.contains("H264/90000")
+            let answer = webrtc.change.SdpAnswer.from_sdp_string(peer.answer_sdp)?
+            let offered: u64 = 0
+            for line in answer.sdp.media_lines {
+                if line.mid() != peer.video { continue }
+                for params in line.rtp_params() {
+                    offered += 1
+                    assert codec.matches(params)
+                    let ptl = params.spec.format.h265_profile_tier_level
+                    assert ptl is .Some(_)
+                    if ptl is .Some(p) { assert p.profile_id() == profile }
+                }
+            }
+            assert offered > 0
+            let unit: Vec<u8> = [0, 0, 0, 1, 0x26, 0x01, 0xaf]
+            unit.push_bytes(Vec.filled<u8>(6000, 0x55))
+            let ssrc = peer.write(true, 90_123, unit)?
+            let frame = peer.frame()?
+            assert frame.codec == "H265" && frame.keyframe && frame.payload == unit && frame.ssrc == .Some(ssrc)
+            assert frame.rtp_timestamp == 90_123 && frame.clock_rate_hz == 90_000 && frame.frame_index == .None
+            assert peer.rtp_transmits > 2
+            let delta: [u8; 7] = [0, 0, 0, 1, 0x02, 0x01, 0x55]
+            let _ = peer.write(true, 93_123, delta)?
+            let next = peer.frame()?
+            assert !next.keyframe && next.contiguous && next.payload == delta
+        }
+    }
+}
+
+test "high profile h264 offer negotiates and delivers fragmented reference" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4, profile: .Some(0x640032) })?
+        defer peer.release()
+        let named = false
+        for line in std.text.lines(peer.answer_sdp) {
+            if line.starts_with("a=fmtp:") && line.contains("profile-level-id=64002a") && line.contains("packetization-mode=1") { named = true }
+        }
+        assert named
+        let unit: Vec<u8> = [0, 0, 0, 1, 0x67, 0x64, 0, 0x2a, 0xac, 0xd9, 0x40, 0, 0, 0, 1, 0x68, 0xeb, 0xec, 0xb2, 0x2c, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+        unit.push_bytes(Vec.filled<u8>(6000, 0x55))
+        let _ = peer.write(true, 90_000, unit)?
+        let frame = peer.frame()?
+        assert frame.keyframe && frame.payload == unit
+        assert peer.rtp_transmits > 2
+    }
+}
+
+test "lost idr fragment is retransmitted before complete reference delivery" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 4 })?
+        defer peer.release()
+        let unit: Vec<u8> = [0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0xac, 0xd9, 0x40, 0, 0, 0, 1, 0x68, 0xce, 0x06, 0xe2, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+        unit.push_bytes(Vec.filled<u8>(6000, 0x55))
+        peer.drop_rtp_number = .Some(3)
+        let _ = peer.write(true, 90_000, unit)?
+        let frame = peer.frame()?
+        assert peer.dropped_rtp == 1
+        assert frame.keyframe && frame.payload == unit
+        assert peer.has_no_frame()
+    }
+}
+
+test "unrecoverable delta loss releases the next keyframe once nack can no longer repair it" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 64 })?
+        defer peer.release()
+        peer.drop_payload_types = peer.retransmission_payload_types()
+        assert !peer.drop_payload_types.is_empty()
+        let _ = peer.write(true, 90_000, KEY_FRAME)?
+        assert peer.frame()?.rtp_timestamp == 90_000
+        peer.drop_rtp_number = .Some(peer.rtp_transmits + 1)
+        let timestamp: u64 = 93_000
+        for _ in 0..NACK_REPAIRABLE_FRAMES {
+            let _ = peer.write(true, timestamp, DELTA_FRAME)?
+            peer.tick()?
+            timestamp += 1500
+        }
+        peer.pump()?
+        assert peer.dropped_rtp >= 2
+        assert peer.has_no_frame()
+        let _ = peer.write(true, timestamp, KEY_FRAME)?
+        let recovered = peer.frame()?
+        assert recovered.rtp_timestamp == timestamp && recovered.keyframe && !recovered.contiguous
+        peer.pump()?
+        assert peer.has_no_frame()
+        assert peer.keyframe_requests > 0
+    }
+}
+
+test "repairable delta loss waits for retransmission and stays contiguous" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let peer = Peer.connect(PeerOptions { capacity: 64 })?
+        defer peer.release()
+        peer.drop_payload_types = peer.retransmission_payload_types()
+        let _ = peer.write(true, 90_000, KEY_FRAME)?
+        assert peer.frame()?.rtp_timestamp == 90_000
+        peer.hold_rtp_number = .Some(peer.rtp_transmits + 1)
+        for index in 1..21u8 {
+            let _ = peer.write(true, 90_000 + index.to_u64() * 1500, [0, 0, 0, 1, 0x41, 0x88, 0x84, index])?
+            peer.tick()?
+        }
+        peer.pump()?
+        assert peer.held_rtp.is_some()
+        assert peer.has_no_frame()
+        peer.release_held_rtp()?
+        for index in 1..21u8 {
+            let frame = peer.frame()?
+            assert frame.rtp_timestamp == 90_000 + index.to_u64() * 1500
+            assert frame.payload[frame.payload.len() - 1] == index && frame.contiguous
+        }
+        peer.pump()?
+        assert peer.has_no_frame()
+        assert peer.keyframe_requests == 0
+    }
+}

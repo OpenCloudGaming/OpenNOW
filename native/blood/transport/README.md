@@ -1,7 +1,7 @@
 # transport
 
-The session transport: a port of `opennow-streamer-transport`. NVST sessions are complete. The WebRTC
-compatibility session (`src/webrtc/` in Rust) and `bin/nvst_peer_probe.rs` are not ported yet.
+The session transport: a port of `opennow-streamer-transport`. The files here run NVST sessions; `peer/`
+runs the WebRTC compatibility session (`src/webrtc/` in Rust). `bin/nvst_peer_probe.rs` is not ported yet.
 
 `spawn_nvst_udp_receiver_with_socket` and `spawn_nvst_mjolnir_receiver` in `session.blood` start the two
 receive threads. They take everything handed to them, also when they fail. A root that starts one
@@ -23,6 +23,16 @@ provides `webrtc.Native`, `transport.Native`, the rest of the bundle `Receiving`
 | `OPENNOW_NVST_VIDEO_UDP_FD` | left out | a legacy parent process used it to hand over its socket; ours runs inside the app |
 | a dropped reply sender tells the caller the worker is gone | `InputReply` is linear and is always answered | no reply can be forgotten |
 | `eprintln!` in the assembler and FEC queue | collected in `notes`, written by the receiver | those types stay free of services |
+
+`peer/` is the namespace `transport.peer`, because `transport.webrtc` would hide the package `webrtc`:
+
+| Rust, in `webrtc` | Blood, in `transport.peer` | Why |
+|---|---|---|
+| `NegotiatedTransport` with public fields | also `into_parts()` | the session inside is linear |
+| dropping `TransportSession` | `stop()`, enforced by the compiler | Blood has no destructor for a thread |
+| `TransportControl: Clone` | `share()` and `release()` | same |
+| `IceCandidate` derives serde | a plain struct | only `engine` reads it from JSON |
+| `flush_input(Duration)` | nanoseconds | as above |
 
 A derived `Show` prints `NvstFrameType.I`, not `I`. Enums that reach a log line or an error message
 have their own `Show`.

@@ -1,0 +1,140 @@
+/// Steers a running WebRTC session from other threads.
+namespace transport.peer
+
+const COMMAND_CAPACITY: u64 = 64
+const MAX_INPUT_BYTES: u64 = 4096
+const POLL_INTERVAL_NS: u64 = 10 * webrtc.NS_PER_MS
+priv const MAX_FLUSH_NS: u64 = 150 * webrtc.NS_PER_MS
+
+linear enum TransportCommand {
+    AddRemoteCandidate { candidate: webrtc.Candidate }
+    SendInput { bytes: Vec<u8> }
+    RequestKeyframe { mid: webrtc.media.Mid }
+    /// Answered when everything before it has been handed to the system.
+    FlushInput { acknowledge: std.sync.Sink<Result<(), TransportError>> }
+}
+
+fn TransportCommand.release(move c: TransportCommand) {
+    match move c {
+        .FlushInput { acknowledge } => acknowledge.release()
+        .AddRemoteCandidate { .. } | .SendInput { .. } | .RequestKeyframe { .. } => {}
+    }
+}
+
+/// A handle on the session. Every one needs a `release`.
+pub linear struct TransportControl {
+    commands: std.sync.Sink<TransportCommand>
+    cancelled: Shared<std.sync.Atomic<bool>>
+    input_ready: Shared<std.sync.Atomic<bool>>
+}
+
+pub fn TransportControl.share(c: TransportControl) -> TransportControl {
+    TransportControl { commands: c.commands.share(), cancelled: c.cancelled.share(), input_ready: c.input_ready.share() }
+}
+
+pub fn TransportControl.release(move c: TransportControl) {
+    let TransportControl { commands, cancelled, input_ready } = move c
+    commands.release()
+    Shared.release_atomic(move cancelled)
+    Shared.release_atomic(move input_ready)
+}
+
+fn is_set(flag: Shared<std.sync.Atomic<bool>>) -> bool { flag.with({ f => f.load(.Acquire) }) }
+fn set(flag: Shared<std.sync.Atomic<bool>>, value: bool) { flag.with({ f => f.store(value, .Release) }) }
+
+/// Hands the command back when the queue is full.
+priv fn TransportControl.offer(c: TransportControl, move command: TransportCommand) -> Option<TransportCommand> fails { TransportError } {
+    if is_set(c.cancelled) {
+        command.release()
+        fail .Closed
+    }
+    match move c.commands.try_send(move command) {
+        .Ok(_) => .None
+        .Err(refused) => match move refused {
+            .Full { item } => .Some(move item)
+            .Closed { item } => {
+                item.release()
+                fail .Closed
+            }
+        }
+    }
+}
+
+fn TransportControl.enqueue(c: TransportControl, move command: TransportCommand) fails { TransportError } {
+    if move c.offer(move command)? is .Some(refused) {
+        refused.release()
+        fail .Backpressured
+    }
+}
+
+pub fn TransportControl.send_input(c: TransportControl, move bytes: Vec<u8>, partially_reliable: bool) fails { TransportError } {
+    if partially_reliable { fail .UnsupportedInput }
+    if bytes.len() > MAX_INPUT_BYTES { fail .OversizedCommand }
+    let _ = validate_packet(bytes)?
+    if !is_set(c.input_ready) { fail .InputNotReady }
+    c.enqueue(.SendInput { bytes: move bytes })?
+}
+
+pub fn TransportControl.request_keyframe(c: TransportControl, mid: str) fails { TransportError } {
+    if mid.is_empty() || mid.len() > 16 || !std.text.is_ascii(mid) { fail .OversizedCommand }
+    c.enqueue(.RequestKeyframe { mid: webrtc.media.Mid.from_str(mid) })?
+}
+
+/// Waits until all input queued so far has been sent, `timeout` nanoseconds or 150 ms at most.
+pub fn TransportControl.flush_input(c: TransportControl, timeout: u64) needs { std.sys.Clock } fails { TransportError } {
+    let deadline = std.perf.now_ns() + std.num.min(timeout, MAX_FLUSH_NS)
+    let completed = std.sync.Channel.new<Result<(), TransportError>>(1)
+    defer std.sync.Channel.release(move completed)
+    let command: TransportCommand = .FlushInput { acknowledge: completed.sink() }
+    loop {
+        if std.perf.now_ns() >= deadline {
+            command.release()
+            fail if is_set(c.cancelled) { TransportError.Closed } else { TransportError.FlushTimeout }
+        }
+        match move c.offer(move command)? {
+            .None => break
+            .Some(refused) => command = move refused
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    loop {
+        if is_set(c.cancelled) { fail .Closed }
+        let remaining = webrtc.since(deadline, std.perf.now_ns())
+        if remaining == 0 { fail .FlushTimeout }
+        match move completed.recv_timeout(std.num.min(remaining, POLL_INTERVAL_NS)) {
+            .Ok(.Ok(_)) => return
+            .Ok(.Err(error)) => { fail error.clone() }
+            .Err(.Closed) => { fail .Closed }
+            .Err(.Timeout) => {}
+        }
+    }
+}
+
+/// Asks the session to end and refuses everything from here on. Does not wait.
+pub fn TransportControl.stop(c: TransportControl) {
+    set(c.input_ready, false)
+    set(c.cancelled, true)
+}
+
+pub linear struct TransportSession {
+    control: TransportControl
+    worker: std.sys.Thread<()>
+    media_endpoint: Option<std.sys.SocketAddr>
+}
+
+pub fn TransportSession.control(s: TransportSession) -> TransportControl { s.control.share() }
+
+/// Adds a candidate that arrived after the offer.
+pub fn TransportSession.add_remote_candidate(s: TransportSession, candidate: IceCandidate) needs { protocol.log.LogSink } fails { TransportError } {
+    if move parse_candidate(candidate.candidate, s.media_endpoint)? is .Some(parsed) {
+        s.control.enqueue(.AddRemoteCandidate { candidate: move parsed })?
+    }
+}
+
+/// Ends the session and waits for its thread.
+pub fn TransportSession.stop(move s: TransportSession) {
+    let TransportSession { control, worker, .. } = move s
+    control.stop()
+    worker.join()
+    control.release()
+}

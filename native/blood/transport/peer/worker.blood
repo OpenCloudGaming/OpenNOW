@@ -1,0 +1,340 @@
+/// The session thread: runs the connection, hands frames to the decoder and sends input.
+namespace transport.peer
+
+priv const MAX_VIDEO_BYTES: u64 = 16 * 1024 * 1024
+priv const CONNECT_TIMEOUT_NS: u64 = 15 * webrtc.NS_PER_SEC
+priv const INPUT_TIMEOUT_NS: u64 = 5 * webrtc.NS_PER_SEC
+priv const HEARTBEAT_INTERVAL_NS: u64 = 2 * webrtc.NS_PER_SEC
+priv const KEYFRAME_INTERVAL_NS: u64 = 500 * webrtc.NS_PER_MS
+
+/// Why the session is over, as [[TransportEvent.Disconnected]] will say it.
+@derive(Eq)
+struct Ended { reason: str }
+
+fn ended(reason: str) -> Ended { Ended { reason: reason.clone() } }
+
+struct VideoRecovery {
+    mid: Option<webrtc.media.Mid> = .None
+    ssrc: Option<u32> = .None
+    /// Whether the decoder has a keyframe and everything since.
+    reference_ready: bool = false
+    last_request: Option<u64> = .None
+}
+
+linear struct TransportWorker {
+    rtc: webrtc.Rtc
+    reader: transport.UdpReader
+    commands: std.sync.Channel<TransportCommand>
+    events: std.sync.Sink<TransportEvent>
+    media: std.sync.Sink<transport.EncodedMediaFrame>
+    cancelled: Shared<std.sync.Atomic<bool>>
+    input_ready: Shared<std.sync.Atomic<bool>>
+    /// Answered after the next round of sending.
+    flush: Option<std.sync.Sink<Result<(), TransportError>>>
+    video_codec: NegotiatedVideoCodec
+    stats: Stats
+    ice_responses: transport.IceResponseTracker = transport.IceResponseTracker {}
+    remote_ice_password: str
+    channels: InputChannels
+    input: InputChannelState = InputChannelState {}
+    origin: u64
+    connected_at: Option<u64> = .None
+    next_heartbeat: u64
+    video: VideoRecovery = VideoRecovery {}
+    remote_candidates: u64
+    video_drops: u64 = 0
+    audio_drops: u64 = 0
+    last_drop_report: u64
+    traffic: Traffic = Traffic {}
+    peer: std.sys.IpAddr
+    last_connection_trace: u64
+    /// The datagram being given to `rtc`, whose buffer is used again for the next one.
+    packet: webrtc.net.Receive
+}
+
+/// Gives back a worker that never ran.
+fn TransportWorker.release(move w: TransportWorker) needs { transport.Receiving } { w.close().release() }
+
+/// What outlives the connection, to report its end.
+linear struct Farewell { events: std.sync.Sink<TransportEvent>, cancelled: Shared<std.sync.Atomic<bool>> }
+
+fn Farewell.release(move f: Farewell) {
+    let Farewell { events, cancelled } = move f
+    events.release()
+    Shared.release_atomic(move cancelled)
+}
+
+priv fn TransportWorker.close(move w: TransportWorker) -> Farewell needs { transport.Receiving } {
+    set(w.input_ready, false)
+    let TransportWorker { rtc, reader, commands, events, media, cancelled, input_ready, flush, .. } = move w
+    if move flush is .Some(waiting) { waiting.release() }
+    commands.close_drain({ move command => command.release() })
+    reader.release()
+    rtc.free()
+    media.release()
+    Shared.release_atomic(move input_ready)
+    Farewell { events: move events, cancelled: move cancelled }
+}
+
+fn run_worker(move w: TransportWorker) needs { transport.Receiving } {
+    let now = std.perf.now_ns()
+    w.origin = now
+    w.next_heartbeat = now + HEARTBEAT_INTERVAL_NS
+    w.last_drop_report = now
+    w.last_connection_trace = now
+    let reason = match try w.run() { .Ok(_) => "stopped", .Err(end) => end.reason }
+    w.trace_connection("finished")
+    w.rtc.disconnect()
+    let farewell = w.close()
+    defer farewell.release()
+    let event: TransportEvent = .Disconnected(reason)
+    loop {
+        match move farewell.events.try_send(move event) {
+            .Err(.Full { item }) => event = move item
+            _ => return
+        }
+        if is_set(farewell.cancelled) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn TransportWorker.trace_connection(w: TransportWorker, phase: str) needs { protocol.log.LogSink } {
+    let out = std.json.object()
+    out.push("elapsedMs", number(webrtc.since(std.perf.now_ns(), w.origin) / webrtc.NS_PER_MS))
+    out.push("iceAndDtlsConnected", boolean(w.connected_at.is_some()))
+    out.push("phase", text(phase))
+    out.push("remoteCandidates", number(w.remote_candidates))
+    out.push("traffic", w.traffic.to_value())
+    protocol.log.log_line("INFO", "webrtc-connection", std.json.encode(out.finish()))
+}
+
+priv fn TransportWorker.emit(w: TransportWorker, move event: TransportEvent) fails { Ended } {
+    if (move w.events.try_send(move event)) is .Err(_) { fail ended("WebRTC event consumer is unavailable or backpressured") }
+}
+
+priv fn TransportWorker.request_keyframe(mut w: TransportWorker, mid: webrtc.media.Mid) {
+    let now = std.perf.now_ns()
+    if w.video.last_request is .Some(last) && webrtc.since(now, last) < KEYFRAME_INTERVAL_NS { return }
+    let kind: webrtc.media.KeyframeRequestKind = if w.rtc.is_request_keyframe_possible(mid, .Pli) { .Pli } else { .Fir }
+    if (try w.rtc.request_keyframe(mid, .None, kind)) is .Ok(_) {
+        w.traffic.video.keyframe_requests += 1
+        w.video.last_request = .Some(now)
+    }
+}
+
+/// Hands one frame to the decoder. Video waits for a keyframe after anything went missing.
+priv fn TransportWorker.receive_media(mut w: TransportWorker, move data: webrtc.media.MediaData) fails { Ended } {
+    let codec = data.params.spec.codec
+    let is_video = w.video_codec.matches(data.params)
+    if !is_video && !(codec is .Opus) { fail ended("received an unnegotiated media codec") }
+    let keyframe = data.is_keyframe()
+    let ssrc: Option<u32> = if w.rtc.stream_rx_ssrc(data.mid, data.rid) is .Some(source) { .Some(source.value) } else { .None }
+    if is_video {
+        w.traffic.video.assembled(keyframe, data.contiguous)
+        if w.video.mid is .Some(mid) && mid != data.mid { fail ended("multiple video tracks are unsupported") }
+        w.video.mid = .Some(data.mid)
+        let oversized = data.data.len() > MAX_VIDEO_BYTES
+        if w.video.ssrc != ssrc || !data.contiguous || oversized { w.video.reference_ready = false }
+        w.video.ssrc = ssrc
+        if oversized || (!w.video.reference_ready && !keyframe) {
+            w.traffic.video.awaiting_reference += 1
+            w.video_drops += 1
+            w.request_keyframe(data.mid)
+            return
+        }
+    }
+    let mid = data.mid
+    let frame = transport.EncodedMediaFrame {
+        mid: mid.to_text()
+        codec: if is_video { "$codec" } else { "Opus" }
+        payload: std.mem.replace(mut data.data, [])
+        frame_index: .None
+        sender_timing: .None
+        rtp_timestamp: data.time.numer() & 0xffff_ffff
+        clock_rate_hz: data.time.denom()
+        channels: data.params.spec.channels
+        received_at_us: webrtc.since(data.network_time, w.origin) / webrtc.NS_PER_US
+        keyframe
+        contiguous: data.contiguous && (!is_video || w.video.reference_ready)
+        ssrc
+    }
+    transport.deliver_media_frame(w.media, move frame) catch { error => {
+        if error != .MediaConsumerBackpressured { fail ended("encoded media consumer closed") }
+        if !is_video {
+            w.audio_drops += 1
+            return
+        }
+        w.traffic.video.consumer_full += 1
+        w.video_drops += 1
+        w.video.reference_ready = false
+        w.request_keyframe(mid)
+        return
+    } }
+    if is_video {
+        w.traffic.video.delivered += 1
+        if keyframe { w.video.reference_ready = true }
+    }
+}
+
+priv fn TransportWorker.input_opened(mut w: TransportWorker, version: Option<u16>) fails { Ended } {
+    let .Some(ready) = version else { return }
+    set(w.input_ready, true)
+    w.emit(.InputReady(ready))?
+}
+
+priv fn TransportWorker.handle_event(mut w: TransportWorker, move event: webrtc.Event) needs { protocol.log.LogSink } fails { Ended } {
+    match move event {
+        .PeerStats(stats) => w.emit(.Stats(w.stats.peer(stats)))?
+        .MediaIngressStats(stats) => { if w.stats.media(stats) is .Some(latest) { w.emit(.Stats(latest))? } }
+        .Connected => {
+            w.connected_at = .Some(std.perf.now_ns())
+            w.trace_connection("connected")
+            w.emit(.Connected)?
+        }
+        .IceConnectionStateChange(state) => {
+            protocol.log.log_line("INFO", "webrtc-ice", "state=${transport.ice_state_name(state)}")
+            if state is .Disconnected { fail ended("ICE disconnected (direct UDP only; TURN relay gathering is unavailable)") }
+        }
+        .ChannelOpen { id, .. } => w.input_opened(w.input.channel_opened(w.channels, id))?
+        .ChannelData(data) => w.input_opened(w.input.channel_data(w.channels, data.id, data.data, std.perf.now_ns()))?
+        .ChannelClose(id) => {
+            if !w.input.channel_closed(w.channels, id) { return }
+            set(w.input_ready, false)
+            w.emit(.InputUnavailable("input data channel closed"))?
+            fail ended("input data channel closed")
+        }
+        .MediaData(data) => w.receive_media(move data)?
+        _ => {}
+    }
+}
+
+/// Ends without an error when it is told to stop.
+priv fn TransportWorker.run(mut w: TransportWorker) needs { transport.Receiving } fails { Ended } {
+    while !is_set(w.cancelled) {
+        let now = std.perf.now_ns()
+        w.check_deadlines(now)?
+        if !w.take_commands()? { return }
+        if w.input.is_ready() && now >= w.next_heartbeat {
+            if !w.channels.send(mut w.rtc, [2, 0, 0, 0], false) { fail ended("input heartbeat is backpressured") }
+            w.next_heartbeat = now + HEARTBEAT_INTERVAL_NS
+        }
+        if !w.video.reference_ready && w.video.mid is .Some(mid) { w.request_keyframe(mid) }
+        w.report_drops(now)
+        let .Some(next) = w.poll_rtc()? else { return }
+        w.wait_for_datagram(next)?
+    }
+}
+
+priv fn TransportWorker.check_deadlines(mut w: TransportWorker, now: u64) needs { protocol.log.LogSink } fails { Ended } {
+    if webrtc.since(now, w.last_connection_trace) >= 5 * webrtc.NS_PER_SEC && (w.connected_at.is_none() || webrtc.since(now, w.origin) < 20 * webrtc.NS_PER_SEC) {
+        w.trace_connection("progress")
+        w.last_connection_trace = now
+    }
+    if w.connected_at is .Some(connected) {
+        if !w.input.is_ready() && webrtc.since(now, connected) >= INPUT_TIMEOUT_NS { fail ended("WebRTC input handshake timed out") }
+    } else if webrtc.since(now, w.origin) >= CONNECT_TIMEOUT_NS {
+        fail ended("WebRTC connection timed out (direct UDP only; TURN relay gathering is unavailable)")
+    }
+}
+
+/// False when nobody can send commands any more. Stops at a flush, so that it covers only what came before.
+priv fn TransportWorker.take_commands(mut w: TransportWorker) -> bool needs { transport.Receiving } fails { Ended } {
+    for _ in 0..COMMAND_CAPACITY {
+        match move w.commands.try_recv() {
+            .Ok(command) => match move command {
+                .AddRemoteCandidate { candidate } => {
+                    w.remote_candidates += 1
+                    if w.remote_candidates > MAX_CANDIDATES { fail ended("too many trickled ICE candidates") }
+                    w.rtc.add_remote_candidate(move candidate)
+                }
+                .SendInput { bytes } => {
+                    let framed = w.input.encode(bytes, std.perf.now_ns())?
+                    if !w.input.is_ready() || !w.channels.send(mut w.rtc, framed, false) { fail ended("input channel is unavailable or backpressured") }
+                }
+                .RequestKeyframe { mid } => {
+                    w.video.reference_ready = false
+                    w.request_keyframe(mid)
+                }
+                .FlushInput { acknowledge } => {
+                    if move std.mem.replace(mut w.flush, .Some(move acknowledge)) is .Some(older) { older.release() }
+                    w.rtc.handle_timeout(std.perf.now_ns()) catch { e => fail ended("$e") }
+                    return true
+                }
+            }
+            .Err(.Empty) => return true
+            .Err(.Closed) => return false
+        }
+    }
+    true
+}
+
+priv fn TransportWorker.report_drops(mut w: TransportWorker, now: u64) {
+    if webrtc.since(now, w.last_drop_report) < webrtc.NS_PER_SEC || (w.video_drops == 0 && w.audio_drops == 0) { return }
+    let line = "WebRTC media dropped video=${w.video_drops} audio=${w.audio_drops} awaiting_keyframe=${!w.video.reference_ready}"
+    if (move w.events.try_send(.Log(line))) is .Ok(_) {
+        w.video_drops = 0
+        w.audio_drops = 0
+    }
+    w.last_drop_report = now
+}
+
+/// Sends and handles everything the connection has ready, answers a waiting flush, and answers when the
+/// connection next needs a call. `None` when told to stop.
+priv fn TransportWorker.poll_rtc(mut w: TransportWorker) -> Option<u64> needs { transport.Receiving } fails { Ended } {
+    let flush_error: Option<transport.UdpError> = .None
+    let next = loop {
+        if is_set(w.cancelled) { return .None }
+        let output = w.rtc.poll_output() catch { e => fail ended("$e") }
+        match move output {
+            .Timeout(at) => break at
+            .Transmit(packet) => {
+                w.traffic.transmitted.record(packet.contents)
+                w.ice_responses.sent(packet.contents)
+                w.traffic.last_tx_port = .Some(packet.destination.port())
+                if packet.destination.ip() == w.peer { w.traffic.tx_to_known_peer += 1 }
+                w.reader.socket.send_within(packet.contents, packet.destination, POLL_INTERVAL_NS) catch { error => {
+                    w.traffic.send_errors += 1
+                    if !is_transient(error) { fail ended("$error") }
+                    flush_error = .Some(error)
+                } }
+            }
+            .Event(event) => w.handle_event(move event)?
+        }
+    }
+    if move w.flush.take() is .Some(acknowledge) {
+        let _ = acknowledge.try_send(if flush_error is .Some(error) { .Err(.Io(error.clone())) } else { .Ok(()) })
+        acknowledge.release()
+    }
+    .Some(next)
+}
+
+/// An unreachable port or an interrupted call says nothing about the connection.
+fn is_transient(e: transport.UdpError) -> bool { match e.kind { "ConnectionReset" | "ConnectionRefused" | "Interrupted" => true, _ => false } }
+
+/// Waits for a datagram until `next`, ten milliseconds at most, and takes it in.
+priv fn TransportWorker.wait_for_datagram(mut w: TransportWorker, next: u64) needs { transport.Receiving } fails { Ended } {
+    let now = std.perf.now_ns()
+    let wait = std.num.min(webrtc.since(next, now), POLL_INTERVAL_NS)
+    if wait == 0 {
+        w.rtc.handle_timeout(now) catch { e => fail ended("$e") }
+        return
+    }
+    let received = w.reader.receive(wait) catch { error => {
+        if !is_transient(error) { fail ended("$error") }
+        Option<std.sys.SocketAddr>.None
+    } }
+    let .Some(source) = received else {
+        w.rtc.handle_timeout(std.perf.now_ns()) catch { e => fail ended("$e") }
+        return
+    }
+    let bytes: [u8] = w.reader.datagram.view_of()
+    w.traffic.received.record(bytes)
+    w.traffic.last_rx_port = .Some(source.port())
+    if source.ip() == w.peer { w.traffic.rx_from_known_peer += 1 }
+    w.packet.source = source
+    w.packet.contents.clear()
+    w.packet.contents.push_bytes(bytes)
+    if !w.rtc.accepts(w.packet) || !w.ice_responses.accept(w.packet.contents, w.remote_ice_password) { return }
+    w.traffic.routed.record(w.packet.contents)
+    w.rtc.handle_receive(std.perf.now_ns(), w.packet) catch { e => fail ended("$e") }
+}

@@ -1,0 +1,117 @@
+/// Reads the server's offer and ICE candidates.
+namespace transport.peer
+
+const MAX_MEDIA_SECTIONS: u64 = 8
+
+/// The address of `host`: a literal, or a name that starts with one as `192-0-2-10.example.com` does.
+/// Other names must be resolved before they get here.
+fn resolve_host(host: str) -> std.sys.IpAddr fails { TransportError } {
+    if host.is_empty() || host.len() > 253 { fail .Endpoint("invalid hostname length") }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return ip }
+    let label = std.text.split(host, ".")[0]
+    let octets: [u8; 4] = [0; 4]
+    let count: u64 = 0
+    for piece in std.text.split(label, "-") {
+        let octet = std.num.parse_u8(piece) catch { _ => { count = 5; break } }
+        if count < 4 { octets[count] = octet }
+        count += 1
+    }
+    if count == 4 { return .V4(std.sys.Ipv4Addr.from_octets(octets)) }
+    fail .Endpoint("caller must resolve media hostname before starting WebRTC")
+}
+
+fn media_endpoint(session: protocol.Session) -> Option<std.sys.SocketAddr> fails { TransportError } {
+    let .Some(endpoint) = session.media_connection_info else { return .None }
+    match endpoint.usage { .Some(2) | .Some(14) | .Some(15) | .Some(17) => {}, _ => return .None }
+    if endpoint.port == 0 || endpoint.port > 65_535 { fail .Endpoint("media port is outside 1..=65535") }
+    .Some(std.sys.SocketAddr.from_ip(resolve_host(endpoint.ip)?, endpoint.port.to_u16()))
+}
+
+/// The offer with usable candidates only, each pointing at `endpoint` where it named a private address.
+fn normalize_offer(sdp: str, endpoint: Option<std.sys.SocketAddr>) -> str needs { protocol.log.LogSink } fails { TransportError } {
+    let out = ""
+    let candidates: u64 = 0
+    let direct: u64 = 0
+    let relayed: u64 = 0
+    let sections: u64 = 0
+    for line in std.text.lines(sdp) {
+        if line.starts_with("a=candidate:") {
+            candidates += 1
+            if candidates > MAX_CANDIDATES { fail .Offer("too many ICE candidates") }
+            let .Some(candidate) = parse_candidate(line, endpoint)? else { continue }
+            let words = std.text.split_whitespace(line)
+            if words.len() > 7 && words[7] == "relay" { relayed += 1 } else { direct += 1 }
+            out.push("a=${candidate.to_sdp_string()}\r\n")
+        } else {
+            if line.starts_with("m=") {
+                sections += 1
+                if sections > MAX_MEDIA_SECTIONS { fail .Offer("too many SDP media sections") }
+            }
+            out.push(line)
+            out.push("\r\n")
+        }
+    }
+    if relayed > 0 && direct == 0 { fail .RelayUnsupported }
+    if out.is_empty() { "\r\n" } else { out }
+}
+
+/// `None` for the end of the list and for candidates we cannot use, which are the TCP ones.
+fn parse_candidate(raw: str, endpoint: Option<std.sys.SocketAddr>) -> Option<webrtc.Candidate> needs { protocol.log.LogSink } fails { TransportError } {
+    if raw.len() > MAX_CANDIDATE_BYTES { fail .OversizedCommand }
+    let line = "${std.text.trim_view(raw)}"
+    if line.starts_with("a=") { line = after(line, 2) }
+    if line.is_empty() || line == "end-of-candidates" { return .None }
+    let words = std.text.split_whitespace(line)
+    if words.len() < 8 || !words[0].starts_with("candidate:") { fail .RemoteCandidate("malformed candidate") }
+    if std.text.ascii_lower_str(words[2]) != "udp" {
+        protocol.log.log_line("INFO", "webrtc-candidate", candidate_summary(line, .None))
+        return .None
+    }
+    if endpoint is .Some(known) {
+        if words[7] == "host" && is_unreachable(words[4]) {
+            words[4] = known.ip().text()
+            words[5] = "${known.port()}"
+        }
+    }
+    let candidate = webrtc.Candidate.from_sdp_string(std.text.join(words, " ")) catch { e => fail .RemoteCandidate("$e") }
+    let accepted: Option<webrtc.Candidate> = .Some(move candidate)
+    protocol.log.log_line("INFO", "webrtc-candidate", candidate_summary(line, accepted))
+    accepted
+}
+
+/// Whether `address` means nothing outside the server's own network.
+priv fn is_unreachable(address: str) -> bool {
+    let ip = std.sys.IpAddr.parse(address) catch { _ => return true }
+    match address_class(ip) { "public" | "multicast" => false, _ => true }
+}
+
+@derive(Eq)
+struct CandidateTarget { mid: str, index: u16 }
+
+/// The media section our candidate belongs to: the first of the bundle, or the first one in use.
+fn candidate_target(sdp: str) -> CandidateTarget fails { TransportError } {
+    let bundled: Option<str> = .None
+    for line in std.text.lines(sdp) {
+        if !line.starts_with("a=group:BUNDLE ") { continue }
+        let mids = std.text.split_whitespace(after(line, 15))
+        if !mids.is_empty() { bundled = .Some(mids[0].clone()) }
+        break
+    }
+    let sections: u16 = 0
+    let active = false
+    let first: Option<CandidateTarget> = .None
+    for line in std.text.lines(sdp) {
+        if line.starts_with("m=") {
+            sections += 1
+            let words = std.text.split_whitespace(line)
+            active = words.len() < 2 || words[1] != "0"
+        } else if active && line.starts_with("a=mid:") {
+            let mid = after(line, 6)
+            let target = CandidateTarget { mid: mid.clone(), index: sections - 1 }
+            if bundled is .Some(wanted) && wanted == mid { return target }
+            if first.is_none() { first = .Some(move target) }
+        }
+    }
+    let .Some(target) = move first else { fail .Offer("answer has no active media id") }
+    target
+}
