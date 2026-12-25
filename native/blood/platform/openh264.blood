@@ -1,0 +1,232 @@
+/// H.264 in software through OpenH264, for the `opennow-streamer` program's own window. Only that program's main
+/// thread leads here, so the library inside Qt neither holds nor loads any of it.
+namespace platform
+
+/// `SBufferInfo`.
+@repr(C) @derive(Copy)
+struct OpenH264Output {
+    ready: i32 = 0
+    padding: i32 = 0
+    input_time: u64 = 0
+    output_time: u64 = 0
+    width: i32 = 0
+    height: i32 = 0
+    format: i32 = 0
+    luma_stride: i32 = 0
+    chroma_stride: i32 = 0
+    padding_2: i32 = 0
+    planes: [u64; 3] = [0; 3]
+}
+
+/// Each call but the first two takes its function from the decoder's own table.
+shareable extern service OpenH264Calls {
+    @indirect fn create(fp: u64, mut decoder: u64) -> i32;
+    @indirect fn destroy(fp: u64, decoder: u64);
+    @indirect fn initialize(fp: u64, decoder: u64, @ptr settings: [u64]) -> i32;
+    @indirect fn uninitialize(fp: u64, decoder: u64) -> i32;
+    @indirect fn option(fp: u64, decoder: u64, option: i32, mut value: i32) -> i32;
+    @indirect fn decode(fp: u64, decoder: u64, @ptr data: [u8], bytes: i32, @ptr mut planes: [u64], mut output: OpenH264Output) -> i32;
+    @indirect fn flush(fp: u64, decoder: u64, @ptr mut planes: [u64], mut output: OpenH264Output) -> i32;
+}
+
+/// Where the decoder's table keeps each function.
+priv const INITIALIZE: u64 = 0
+priv const UNINITIALIZE: u64 = 1
+priv const DECODE_NO_DELAY: u64 = 3
+priv const FLUSH_FRAME: u64 = 5
+priv const SET_OPTION: u64 = 8
+priv const GET_OPTION: u64 = 9
+priv const OPTION_ERROR_CONCEALMENT: i32 = 8
+priv const OPTION_TRACE_LEVEL: i32 = 9
+priv const OPTION_FRAMES_HELD: i32 = 18
+
+/// A decoded picture: all of Y, then U, then V, without padding.
+struct SoftwarePicture { width: u32, height: u32, planes: Vec<u8> }
+
+/// The newest picture the window has not shown yet.
+linear struct PictureSlot { priv slot: Shared<std.sync.Mutex<Option<SoftwarePicture>>> }
+
+fn PictureSlot.new() -> PictureSlot { PictureSlot { slot: Shared.new_mutex(Option<SoftwarePicture>.None) } }
+fn PictureSlot.share(s: PictureSlot) -> PictureSlot { PictureSlot { slot: s.slot.share() } }
+fn PictureSlot.release(move s: PictureSlot) {
+    let PictureSlot { slot } = move s
+    Shared.release_mutex(move slot)
+}
+/// True when this replaced a picture that was never shown.
+fn PictureSlot.put(s: PictureSlot, move picture: SoftwarePicture) -> bool {
+    let next = Option<SoftwarePicture>.Some(picture)
+    let old = s.slot.with_mutex { mut held => std.mem.replace(mut held, move next) }
+    old.is_some()
+}
+fn PictureSlot.take(s: PictureSlot) -> Option<SoftwarePicture> { s.slot.with_mutex { mut held => std.mem.replace(mut held, Option<SoftwarePicture>.None) } }
+
+@derive(Copy)
+struct OpenH264Library { create: u64, destroy: u64 }
+
+fn OpenH264Library.open() -> OpenH264Library needs { NativeLoader } fails { MediaError } {
+    if platform_linux.HARDWARE_ONLY { fail MediaError { message: HARDWARE_ONLY_ERROR.clone() } }
+    let library = open_native("opennow-openh264", []) catch { e => fail MediaError { message: "OpenH264 decoder initialization failed: ${e.message}" } }
+    let at = native_symbols(library, [c"WelsCreateDecoder", c"WelsDestroyDecoder"])?
+    OpenH264Library { create: at[0], destroy: at[1] }
+}
+
+linear struct SoftwareDecoder {
+    library: OpenH264Library
+    decoder: u64
+    calls: Vec<u64>
+    parameter_sets: H264ParameterSets
+}
+
+bundle OpenH264Host = { NativeLoader, OpenH264Calls }
+
+fn SoftwareDecoder.open(library: OpenH264Library) -> SoftwareDecoder needs { OpenH264Host } fails { MediaError } {
+    let decoder: u64 = 0
+    let status = OpenH264Calls.create(library.create, mut decoder)
+    if status != 0 || decoder == 0 { fail MediaError { message: "OpenH264 decoder initialization failed: error $status" } }
+    let calls: Vec<u64> = Vec.filled(10, 0u64)
+    let table = [0u64]
+    NativeLoader.copy_words(mut table, decoder, 8)
+    NativeLoader.copy_words(mut calls.view_of_mut(), table[0], 80)
+    let d = SoftwareDecoder { library, decoder, calls, parameter_sets: H264ParameterSets {} }
+    status = d.configure()
+    if status != 0 {
+        d.release()
+        fail MediaError { message: "OpenH264 decoder initialization failed: error $status" }
+    }
+    d
+}
+
+/// Turns off its log and its guesses at damaged pictures: a damaged stream asks for a keyframe instead.
+priv fn SoftwareDecoder.configure(d: SoftwareDecoder) -> i32 needs { OpenH264Calls } {
+    let settings = [0u64; 4]
+    let status = OpenH264Calls.initialize(d.calls[INITIALIZE], d.decoder, settings)
+    if status != 0 { return status }
+    for option in [OPTION_TRACE_LEVEL, OPTION_ERROR_CONCEALMENT] {
+        let off = 0i32
+        status = OpenH264Calls.option(d.calls[SET_OPTION], d.decoder, option, mut off)
+        if status != 0 { return status }
+    }
+    0
+}
+
+fn SoftwareDecoder.release(move d: SoftwareDecoder) needs { OpenH264Calls } {
+    let SoftwareDecoder { library, decoder, calls, .. } = move d
+    let _ = OpenH264Calls.uninitialize(calls[UNINITIALIZE], decoder)
+    OpenH264Calls.destroy(library.destroy, decoder)
+}
+
+/// A decoder that starts afresh but knows the stream's parameter sets, which a keyframe need not repeat.
+fn SoftwareDecoder.successor(d: SoftwareDecoder) -> SoftwareDecoder needs { OpenH264Host } fails { MediaError } {
+    let sets = d.parameter_sets.replay()
+    let next = SoftwareDecoder.open(d.library)?
+    next.parameter_sets = d.parameter_sets.clone()
+    if !sets.is_empty() {
+        if (try next.decode_unit(sets)) is .Err(e) {
+            next.release()
+            fail MediaError { message: "H.264 parameter-set replay failed: ${e.message}" }
+        }
+    }
+    next
+}
+
+fn SoftwareDecoder.decode(mut d: SoftwareDecoder, access_unit: [u8]) -> Option<SoftwarePicture> needs { OpenH264Host } fails { MediaError } {
+    let picture = d.decode_unit(access_unit)?
+    d.parameter_sets.retain(access_unit) catch { e => fail MediaError { message: e.message } }
+    picture
+}
+
+priv fn SoftwareDecoder.decode_unit(d: SoftwareDecoder, access_unit: [u8]) -> Option<SoftwarePicture> needs { OpenH264Host } fails { MediaError } {
+    let planes = [0u64; 3]
+    let output = OpenH264Output {}
+    let state = OpenH264Calls.decode(d.calls[DECODE_NO_DELAY], d.decoder, access_unit, access_unit.len().to_i32(), mut planes, mut output)
+    if state != 0 { fail refused_unit(state) }
+    if output.ready == 0 {
+        let held = 0i32
+        if OpenH264Calls.option(d.calls[GET_OPTION], d.decoder, OPTION_FRAMES_HELD, mut held) != 0 || held <= 0 { return .None }
+        state = OpenH264Calls.flush(d.calls[FLUSH_FRAME], d.decoder, mut planes, mut output)
+        if state != 0 { fail refused_unit(state) }
+        if output.ready == 0 { fail MediaError { message: "OpenH264 holds a picture that it does not give out" } }
+    }
+    if planes[0] == 0 || planes[1] == 0 || planes[2] == 0 { return .None }
+    .Some(copy_picture(planes, output))
+}
+
+priv fn refused_unit(state: i32) -> MediaError { MediaError { message: "OpenH264 refused the access unit: decoding state $state" } }
+
+/// The decoder reuses its own memory for the next picture.
+priv fn copy_picture(planes: [u64; 3], output: OpenH264Output) -> SoftwarePicture needs { NativeLoader } {
+    let width = output.width.to_u64()
+    let height = output.height.to_u64()
+    let across = width / 2
+    let down = height / 2
+    let bytes: Vec<u8> = Vec.filled(width * height + across * down * 2, 0u8)
+    let at: u64 = 0
+    for (plane, stride, row, rows) in [(planes[0], output.luma_stride, width, height), (planes[1], output.chroma_stride, across, down), (planes[2], output.chroma_stride, across, down)] {
+        for line in 0..rows {
+            let _ = NativeLoader.copy_bytes(mut bytes[at..at + row], plane + line * stride.to_u64(), row)
+            at += row
+        }
+    }
+    SoftwarePicture { width: output.width.to_u32(), height: output.height.to_u32(), planes: bytes }
+}
+
+/// What the decoding thread owns. It starts, and starts again after a gap, at a keyframe.
+linear struct SoftwareWorker {
+    /// Always one. It is replaced to start again.
+    decoder: Vec<SoftwareDecoder>
+    pictures: PictureSlot
+    desynced: bool = true
+}
+
+fn SoftwareWorker.new(move decoder: SoftwareDecoder, move pictures: PictureSlot) -> SoftwareWorker {
+    let only = Vec.new_linear<SoftwareDecoder>()
+    only.push_linear(move decoder)
+    SoftwareWorker { decoder: move only, pictures: move pictures }
+}
+
+fn SoftwareWorker.release(move w: SoftwareWorker) needs { OpenH264Calls } {
+    let SoftwareWorker { decoder, pictures, .. } = move w
+    decoder.drain_with { move last => last.release() }
+    pictures.release()
+}
+
+/// Decodes until the queue closes.
+fn SoftwareWorker.run(mut w: SoftwareWorker, p: MediaPipeline) needs { OpenH264Host, std.sys.Clock } {
+    while p.video.pop() is .Some(frame) { if !p.is_paused() { w.decode(p, frame) } }
+}
+
+fn SoftwareWorker.decode(mut w: SoftwareWorker, p: MediaPipeline, frame: EncodedFrame) needs { OpenH264Host, std.sys.Clock } {
+    if !frame.contiguous { w.desynced = true }
+    if w.desynced {
+        if !frame.keyframe { return }
+        match move (try w.decoder[0].successor()) {
+            .Ok(next) => {
+                std.mem.replace(mut w.decoder, Vec.new_linear<SoftwareDecoder>()).drain_with { move old => old.release() }
+                w.decoder.push_linear(move next)
+            }
+            .Err(e) => {
+                p.refuse_software_frame(frame, e.message)
+                return
+            }
+        }
+    }
+    match try w.decoder[0].decode(frame.data) {
+        .Ok(shown) => {
+            if frame.keyframe { w.desynced = false }
+            if shown is .Some(picture) {
+                p.allow_keyframe_request()
+                p.report(frame.accepted())
+                if w.pictures.put(picture) { p.report(.QueueDropped { media: "present", count: 1 }) }
+            }
+        }
+        .Err(e) => {
+            w.desynced = true
+            p.refuse_software_frame(frame, e.message)
+        }
+    }
+}
+
+priv fn MediaPipeline.refuse_software_frame(p: MediaPipeline, frame: EncodedFrame, move message: str) {
+    p.report(.DecoderError { codec: "h264", message })
+    if p.claim_keyframe_request() { p.report(.RequestKeyframe { mid: frame.mid.clone(), reason: "H.264 decoder rejected an access unit" }) }
+}

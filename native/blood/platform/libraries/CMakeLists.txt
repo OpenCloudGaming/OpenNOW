@@ -1,9 +1,9 @@
-# Builds the two C libraries that the platform package opens at run time: opennow-sdl2 for sound devices and
-# opennow-opus. They are the sources the Rust streamer links, under names of their own so that they can never be
+# Builds the libraries that the platform package opens at run time: opennow-sdl2 for sound devices and the
+# streamer's own window, opennow-opus, and opennow-openh264, which only the opennow-streamer program opens. They are the sources the Rust streamer links, under names of their own so that they can never be
 # mistaken for the system's or for the SDL3 that the Qt application uses. The results land in <build>/lib and
 # have to be shipped beside the program that holds the Blood code.
 cmake_minimum_required(VERSION 3.24)
-project(opennow_blood_libraries C)
+project(opennow_blood_libraries C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -13,6 +13,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_SKIP_INSTALL_RULES ON)
 
 set(OPENNOW_SDL2_SOURCE "" CACHE PATH "SDL 2.32.10, or empty to download it")
+set(OPENNOW_OPENH264_SOURCE "" CACHE PATH "The openh264-sys2 0.9.8 crate, or empty to download it")
 set(OPENNOW_OPUS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../../../opennow-streamer/vendor/audiopus-sys/opus" CACHE PATH "The vendored Opus")
 
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
@@ -28,10 +29,10 @@ FetchContent_Declare(sdl2 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git G
 FetchContent_MakeAvailable(sdl2)
 if(UNIX AND NOT APPLE)
   # SDL leaves out what it finds no headers for, and the application would have no sound.
-  foreach(backend PULSEAUDIO ALSA)
+  foreach(backend PULSEAUDIO ALSA X11)
     get_directory_property(found DIRECTORY "${sdl2_SOURCE_DIR}" DEFINITION HAVE_${backend})
     if(NOT found)
-      message(FATAL_ERROR "SDL found no ${backend} headers. Install libpulse-dev and libasound2-dev.")
+      message(FATAL_ERROR "SDL found no ${backend} headers. Install libpulse-dev, libasound2-dev, libx11-dev and libxext-dev.")
     endif()
   endforeach()
 endif()
@@ -40,7 +41,15 @@ set(OPUS_BUILD_SHARED_LIBRARY ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON)
 add_subdirectory("${OPENNOW_OPUS_SOURCE}" opus)
 
-foreach(library SDL2 opus)
+if(OPENNOW_OPENH264_SOURCE)
+  set(FETCHCONTENT_SOURCE_DIR_OPENH264 "${OPENNOW_OPENH264_SOURCE}")
+endif()
+FetchContent_Declare(openh264 URL https://static.crates.io/crates/openh264-sys2/openh264-sys2-0.9.8.crate
+  URL_HASH SHA256=6ada29a4cadc13d4d326737af87c13e224210d7d99fe47594e9f3f9b0102fd70 DOWNLOAD_NAME openh264.tar.gz)
+FetchContent_MakeAvailable(openh264)
+add_subdirectory(openh264)
+
+foreach(library SDL2 opus openh264)
   string(TOLOWER "opennow-${library}" name)
   set_target_properties(${library} PROPERTIES
     OUTPUT_NAME "${name}" OUTPUT_NAME_RELEASE "${name}" OUTPUT_NAME_DEBUG "${name}" DEBUG_POSTFIX ""

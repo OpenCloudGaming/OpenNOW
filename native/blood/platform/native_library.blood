@@ -13,6 +13,7 @@ shareable extern service NativeLoader {
     fn last_error() -> u32 = "GetLastError";
     fn strlen(text: u64) -> u64 = "strlen";
     fn copy_bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_words(@ptr mut to: [u64], from: u64, bytes: u64) -> u64 = "memcpy";
 }
 
 priv const RTLD_NOW: i32 = 2

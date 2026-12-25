@@ -7,7 +7,8 @@ starting a session in it fails with a message.
 
 ## Libraries to ship
 
-The microphone everywhere, and the stream's sound on Windows, go through SDL2 and Opus. Both are opened
+The microphone everywhere, and the stream's sound on Windows, go through SDL2 and Opus. The
+`opennow-streamer` program also decodes H.264 with OpenH264 where the hardware cannot. All three are opened
 when they are first needed, so the package itself builds and links without them:
 
 ```sh
@@ -23,9 +24,13 @@ The results in `build-libraries/lib` belong beside the program or library that h
 | macOS | `libopennow-sdl2.dylib`, `libopennow-opus.dylib` |
 | Linux | `libopennow-sdl2.so`, `libopennow-opus.so` |
 
-They are the SDL2 and Opus sources that Rust links, so sound devices keep the names that settings hold.
-The build downloads SDL2 unless `OPENNOW_SDL2_SOURCE` names a copy. On Linux it needs the PulseAudio and
-ALSA headers. Without these files a Windows session and the microphone fail with a message that names the
+`opennow-openh264`, named the same way, belongs beside `opennow-streamer` only. The library inside Qt never
+opens it.
+
+They are the SDL2, Opus and OpenH264 sources that Rust links, so sound devices keep the names that settings hold.
+The build downloads SDL2 and OpenH264 unless `OPENNOW_SDL2_SOURCE` and `OPENNOW_OPENH264_SOURCE` name copies.
+On Linux it needs the PulseAudio, ALSA and X11 headers. On x86 it needs NASM, or H.264 decodes much slower.
+Without these files a Windows session and the microphone fail with a message that names the
 missing one, except that Linux then tries the system's own SDL2 and Opus.
 
 ## What callers need to know
