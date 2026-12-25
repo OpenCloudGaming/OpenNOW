@@ -175,7 +175,7 @@ pub fn sign_in_url(session: protocol.Session, peer: str) -> str fails { Failure 
 }
 
 /// Only a test passes `loopback`, to reach a plaintext server on this machine.
-priv fn signed_in_url(session: protocol.Session, peer: str, loopback: bool) -> str fails { Failure } {
+fn signed_in_url(session: protocol.Session, peer: str, loopback: bool) -> str fails { Failure } {
     let base = match session.extra.get("signalingUrl") { .Some(v) => v.as_str() ?? "", .None => "" }
     if engine.text.trim(base).is_empty() { fail Failure.signaling("WebRTC requires an explicit signalingUrl") }
     let .Some(uri) = engine.uri.parse(base) else { fail Failure.signaling("Invalid signalingUrl") }

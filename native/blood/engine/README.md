@@ -14,12 +14,14 @@ Port of `opennow-streamer-core`.
 | `telemetry.blood`, `queue_drops.blood`, `decode_progress.blood`, `startup.blood` | the Rust files of the same names |
 | `rtsp/diagnostics.blood` | `nvst_rtsp_transport_diagnostics.rs` |
 | `webrtc/protocol.blood` | the messages and sign-in URL in `webrtc/signaling.rs` |
+| `webrtc/signaling.blood` | the connection in `webrtc/signaling.rs` |
+| `webrtc/input.blood` | `InputState` from `webrtc/input.rs` |
 | `webrtc/answer.blood`, `webrtc/progress.blood` | `webrtc/sdp.rs`, and `Progress` from `webrtc/mod.rs` |
 | `uri.blood` | the `http` crate's URI rules |
 | `time.blood` | `Instant` arithmetic |
 | `parity/` | runs the ported code and the Rust source on the same generated inputs: `parity/rust/run.sh` |
 
-Not ported yet: the signaling connection, WebRTC input and the session worker, the microphone, and the
+Not ported yet: the WebRTC session worker, the microphone, and the
 engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
 
 ## Interface changes
@@ -39,3 +41,4 @@ engine itself. The two tests in `startup.rs` that drive `Engine` come with it.
   settings, and `route`, which gives our address towards the media peer and the video packet size.
 - `RtspClient`, `NvstControlPing`, `PreparedNvstRtspSession` and `ActiveNvstRtspSession` are linear. Where Rust
   drops them, call `release`, or `shutdown` for the active session.
+- `Signaling.connect` takes the TLS settings, and `cancelled` as a function. Release the `Signaling` when done.

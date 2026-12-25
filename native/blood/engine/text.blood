@@ -130,3 +130,12 @@ pub fn parse_hex_u32(s: str) -> Option<u32> {
     }
     .Some(value.to_u32())
 }
+
+/// Whether `HeaderValue::from_str` takes it: visible ASCII, spaces and tabs.
+pub fn is_header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if (c < 32 && c != '\t') || c > 126 { return false }
+    }
+    true
+}

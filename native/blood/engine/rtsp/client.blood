@@ -53,10 +53,7 @@ priv fn open(endpoint: str, session_id: str, tls: base.tls.Config, startup: Star
     startup.check()?
     let deadline = earlier(startup.deadline, engine.time.after(engine.time.now(), CONNECT_TIMEOUT))
     let urls = rtsp_endpoint_urls(endpoint)?
-    for i in 0..session_id.len() {
-        let c = std.text.byte(session_id, i)
-        if (c < 32 && c != '\t') || c > 126 { fail NvstRtspError.new("invalid-session", "Invalid NVST session identity") }
-    }
+    if !engine.text.is_header_value(session_id) { fail NvstRtspError.new("invalid-session", "Invalid NVST session identity") }
     match move try connect_with_retry({ => try follow(urls.websocket, session_id, tls, deadline, startup) }) {
         .Ok(socket) => Opened { socket: move socket, target: urls.target }
         .Err(e) => {

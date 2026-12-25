@@ -1,0 +1,46 @@
+/// What the player holds down in a WebRTC session, so that a pause or the end can let go of it.
+namespace engine.webrtc
+
+const MAX_HELD_KEYS: u64 = 256
+
+pub struct InputState {
+    pub paused: bool
+    priv keys: std.BTreeSet<u16>
+    priv buttons: std.BTreeSet<u8>
+    priv gamepads: [Option<u16>; 4]
+}
+
+pub fn InputState.new() -> InputState { InputState { paused: false, keys: std.BTreeSet.new(), buttons: std.BTreeSet.new(), gamepads: [.None; 4] } }
+
+/// Records an input on its way to the seat.
+pub fn InputState.sent(mut s: InputState, input: platform.CapturedInput) fails { Failure } {
+    match input {
+        .Key { virtual_key, pressed, .. } => {
+            if !pressed {
+                let _ = s.keys.remove(virtual_key)
+                return
+            }
+            if s.keys.len() >= MAX_HELD_KEYS && !s.keys.contains(virtual_key) {
+                fail Failure { code: "webrtc-input-overflow", message: "Too many concurrently held keys" }
+            }
+            let _ = s.keys.insert(virtual_key)
+        }
+        .MouseButton { button, pressed } => { let _ = if pressed { s.buttons.insert(button) } else { s.buttons.remove(button) } }
+        .Gamepad { controller_id, bitmap, .. } => s.gamepads[(controller_id & 3).to_u64()] = .Some(bitmap)
+        _ => {}
+    }
+}
+
+/// Pausing returns the inputs that let go of everything held. Resuming presses nothing again.
+pub fn InputState.set_paused(mut s: InputState, paused: bool) -> Vec<platform.CapturedInput> {
+    s.paused = paused
+    let neutral: Vec<platform.CapturedInput> = []
+    if !paused { return neutral }
+    while s.keys.pop_first() is .Some(key) { neutral.push(.Key { virtual_key: key, modifiers: 0, pressed: false }) }
+    while s.buttons.pop_first() is .Some(button) { neutral.push(.MouseButton { button, pressed: false }) }
+    for id in 0..4 {
+        if s.gamepads[id] is .Some(bitmap) { neutral.push(platform.CapturedInput.neutral(id.to_u8(), bitmap)) }
+        s.gamepads[id] = .None
+    }
+    neutral
+}

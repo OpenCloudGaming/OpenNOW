@@ -1,0 +1,114 @@
+/// The WebSocket to the session's signaling server, polled from the session's own thread.
+namespace engine.webrtc
+
+const CONNECT_TIMEOUT: std.time.Duration = std.time.seconds(5)
+const HEARTBEAT_INTERVAL: std.time.Duration = std.time.seconds(5)
+const WRITE_TIMEOUT: std.time.Duration = std.time.millis(250)
+const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"
+
+pub linear struct Signaling {
+    socket: base.ws.Socket
+    pub protocol: Protocol
+    heartbeat_at: std.time.Instant
+    /// Since when the connection has not taken everything we sent.
+    write_pending_since: Option<std.time.Instant>
+}
+
+priv fn never() -> bool { false }
+
+priv fn socket_failure(context: str, e: base.ws.Error) -> Failure needs { protocol.log.LogSink } {
+    let detail = engine.socket_error_detail(e)
+    protocol.log.log_line("WARN", "webrtc-signaling", "$context $detail")
+    Failure.signaling("$context ($detail)")
+}
+
+fn socket_options(headers: Vec<base.http.Header>) -> base.ws.Options {
+    base.ws.Options { headers: headers.clone(), max_message: MAX_SIGNALING_BYTES, max_queue: MAX_SIGNALING_BYTES * 2 }
+}
+
+/// Signs in within five seconds, under a random peer name.
+pub fn Signaling.connect(session: protocol.Session, tls: base.tls.Config, cancelled: () -> bool) -> Signaling needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    let peer = new_peer()
+    Signaling.open(sign_in_url(session, peer)?, session.session_id, peer, tls, cancelled)?
+}
+
+priv fn new_peer() -> str needs { base.crypto.Native } {
+    let peer = "peer-"
+    for byte in base.crypto.random_bytes(12) { std.text.push_hex_u64(mut peer, byte.to_u64(), 2) }
+    peer
+}
+
+fn Signaling.open(url: str, session_id: str, peer: str, tls: base.tls.Config, cancelled: () -> bool) -> Signaling needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    if !engine.text.is_header_value(session_id) { fail Failure.signaling("Invalid signaling session ID") }
+    let headers: Vec<base.http.Header> = [
+        base.http.Header { name: "Origin", value: "https://play.geforcenow.com" },
+        base.http.Header { name: "User-Agent", value: USER_AGENT },
+        base.http.Header { name: "Sec-WebSocket-Protocol", value: "x-nv-sessionid.$session_id" },
+    ]
+    match move try base.ws.Socket.connect(url, socket_options(headers), tls, base.net.Deadline.after(CONNECT_TIMEOUT), cancelled) {
+        .Ok(socket) => Signaling { socket: move socket, protocol: Protocol.new(peer), heartbeat_at: engine.time.now(), write_pending_since: .None }
+        .Err(e) => fail socket_failure("Signaling connection failed", e)
+    }
+}
+
+pub fn Signaling.release(move s: Signaling) needs { base.net.Online } {
+    let Signaling { socket, .. } = move s
+    base.ws.Socket.release(move socket)
+}
+
+/// Keeps the time since when a write has been waiting, and gives up on one that waits too long.
+priv fn Signaling.wrote(mut s: Signaling, result: Result<bool, base.ws.Error>) needs { std.sys.Clock, protocol.log.LogSink } fails { Failure } {
+    match result {
+        .Ok(true) => s.write_pending_since = .None
+        .Ok(false) => {
+            let since = s.write_pending_since ?? engine.time.now()
+            s.write_pending_since = .Some(since)
+            if engine.time.since(since, engine.time.now()) >= WRITE_TIMEOUT { fail Failure.signaling("Signaling pending write timed out") }
+        }
+        .Err(.WriteBufferFull) => fail Failure.signaling("Signaling write buffer exceeds size limit")
+        .Err(e) => fail socket_failure("Signaling write failed", e)
+    }
+}
+
+fn Signaling.flush(mut s: Signaling) needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    if s.write_pending_since is .Some(since) {
+        if engine.time.since(since, engine.time.now()) >= WRITE_TIMEOUT { fail Failure.signaling("Signaling pending write timed out") }
+    }
+    let result = try s.socket.flush_now()
+    s.wrote(result)?
+}
+
+pub fn Signaling.send(mut s: Signaling, payload: std.json.Value) needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    let text = std.json.encode(payload)
+    if text.len() > MAX_SIGNALING_BYTES { fail Failure.signaling("Outgoing signaling message exceeds size limit") }
+    let result = try s.socket.send(.Text(text))
+    s.wrote(result)?
+}
+
+pub fn Signaling.send_peer(mut s: Signaling, payload: std.json.Value) needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    let packet = s.protocol.peer_message(payload)
+    s.send(packet)?
+}
+
+/// Takes at most one message, without waiting for it.
+pub fn Signaling.poll(mut s: Signaling) -> Option<Incoming> needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    s.flush()?
+    if engine.time.since(s.heartbeat_at, engine.time.now()) >= HEARTBEAT_INTERVAL {
+        s.send(heartbeat())?
+        s.heartbeat_at = engine.time.now()
+    }
+    let text = match try s.socket.read(base.net.Deadline.after(std.time.nanos(0)), never) {
+        .Ok(.Text(text)) => text
+        .Ok(.Binary(data)) => (try std.text.from_utf8(data)).ok() ?? (fail Failure.signaling("Invalid signaling UTF-8"))
+        .Ok(.Close(frame)) => {
+            let detail = match frame { .Some(f) => "close_code=${f.code}", .None => "close_code=none" }
+            protocol.log.log_line("WARN", "webrtc-signaling", "peer-close $detail")
+            return .Some(.Closed { detail })
+        }
+        .Ok(_) | .Err(.Net(.TimedOut)) => return .None
+        .Err(e) => fail socket_failure("Signaling connection closed", e)
+    }
+    let received = s.protocol.receive(text)?
+    for reply in received.replies { s.send(reply)? }
+    received.incoming
+}

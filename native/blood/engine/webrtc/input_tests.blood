@@ -1,0 +1,32 @@
+namespace engine.webrtc
+
+priv fn held_pad() -> platform.CapturedInput {
+    .Gamepad { controller_id: 2, bitmap: 0x0404, buttons: 0xffff, left_trigger: 255, right_trigger: 255, left_stick_x: 32767, left_stick_y: 32767, right_stick_x: 32767, right_stick_y: 32767 }
+}
+
+test "pausing lets go of keys, buttons and controllers, and resuming presses nothing" {
+    let s = InputState.new()
+    s.sent(.Key { virtual_key: 66, modifiers: 0, pressed: true })?
+    s.sent(.Key { virtual_key: 65, modifiers: 1, pressed: true })?
+    s.sent(.Key { virtual_key: 67, modifiers: 0, pressed: true })?
+    s.sent(.Key { virtual_key: 67, modifiers: 0, pressed: false })?
+    s.sent(.MouseButton { button: 1, pressed: true })?
+    s.sent(held_pad())?
+    let released: Vec<platform.CapturedInput> = [
+        .Key { virtual_key: 65, modifiers: 0, pressed: false }, .Key { virtual_key: 66, modifiers: 0, pressed: false }, .MouseButton { button: 1, pressed: false },
+        .Gamepad { controller_id: 2, bitmap: 0x0404, buttons: 0, left_trigger: 0, right_trigger: 0, left_stick_x: 0, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0 },
+    ]
+    assert s.set_paused(true) == released
+    assert s.paused && s.set_paused(true).is_empty()
+    assert s.set_paused(false).is_empty() && !s.paused
+}
+
+test "at most 256 keys can be held" {
+    let s = InputState.new()
+    for key in 0..256 { s.sent(.Key { virtual_key: key.to_u16(), modifiers: 0, pressed: true })? }
+    s.sent(.Key { virtual_key: 7, modifiers: 0, pressed: true })?
+    match try s.sent(.Key { virtual_key: 256, modifiers: 0, pressed: true }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.code == "webrtc-input-overflow"
+    }
+}
