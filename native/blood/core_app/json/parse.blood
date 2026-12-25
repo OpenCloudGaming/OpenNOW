@@ -264,10 +264,29 @@ priv fn plain_end(bytes: [u8], from: u64) -> u64 {
     at
 }
 
+/// `text` as a string. The error points at its first bad byte, counted back from the closing quote,
+/// so it is approximate after an escape, as in serde_json.
 priv fn utf8(bytes: [u8], text: [u8], at: u64) -> str fails { Error } {
     try { std.text.from_utf8_slice(text)? } catch {
-        std.Malformed { .. } => fail error_at(bytes, at, .InvalidUnicodeCodePoint)
+        std.Malformed { .. } => {
+            let e = error_at(bytes, at, .InvalidUnicodeCodePoint)
+            let back = text.len() - valid_up_to(text)
+            e.column = if back < e.column { e.column - back } else { 0 }
+            fail e
+        }
     }
+}
+
+/// How many leading bytes of `text` are whole, valid characters.
+priv fn valid_up_to(text: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if at + size > text.len() || (try std.text.from_utf8_slice(text[at..at + size])).is_err() { return at }
+        at += size
+    }
+    at
 }
 
 priv fn parse_escape(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) -> () fails { Error } {

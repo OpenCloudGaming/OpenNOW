@@ -128,6 +128,9 @@ pub fn Object.insert(mut o: Object, key: str, move value: Value) -> Option<Value
     .None
 }
 
+/// `insert` when the replaced value does not matter.
+pub fn Object.put(mut o: Object, key: str, move value: Value) { let _ = o.insert(key, move value) }
+
 /// `insert` that chains, for literals: `Object.new().with("ok", json.bool(true))`.
 pub fn Object.with(move o: Object, key: str, move value: Value) -> Object {
     let _ = o.insert(key, move value)

@@ -82,3 +82,12 @@ test "pointers follow RFC 6901" {
     assert v.pointer("/a~1b/0/m~0n") == .Some(u64(7))
     assert v.pointer("") == .Some(v) && v.pointer("/a~1b/01").is_none() && v.pointer("a").is_none()
 }
+
+test "a bad byte in a string is reported where it starts" {
+    for (hex, column) in [("22d322", 2u64), ("5b2261e2829cff62225d", 7), ("5b2261e282225d", 4), ("225c6ec02c22", 4), ("22f09f9822", 2)] {
+        match try parse(std.enc.hex_decode_vec(hex)?) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.column == column
+        }
+    }
+}

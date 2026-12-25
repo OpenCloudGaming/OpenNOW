@@ -1,0 +1,450 @@
+/// Bounds and repairs for settings, applied on every load and change.
+namespace core_app.settings
+
+const MAXIMUM_CONTROLLER_PROFILES: u64 = 32
+const MAXIMUM_CONTROLLER_PROFILE_KEY_CHARS: u64 = 160
+const MAXIMUM_CONTROLLER_PROFILE_NAME_CHARS: u64 = 80
+const FRAME_GENERATION_PROFILES: str = "frameGenerationProfiles"
+const MAXIMUM_FRAME_GENERATION_PROFILES: u64 = 64
+const MAXIMUM_FRAME_GENERATION_PROFILE_KEY_BYTES: u64 = 192
+const MAXIMUM_FRAME_GENERATION_TEXT_BYTES: u64 = 128
+
+
+priv fn normalize_values(mut values: core_app.json.Object) {
+    normalize_types(mut values)
+    normalize_recent_ids(mut values, HDR_NOTICE_SHOWN, MAXIMUM_HDR_NOTICE_SHOWN)
+    clear_oversized(mut values, "audioOutputDevice", 1024)
+    clear_oversized(mut values, WINDOWS_GPU_DEVICE_ID, MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES)
+    normalize_resolution(mut values)
+    choice(mut values, "desktopBackground", ["art", "gradient", "solid", "custom"], "art")
+    clamp_integer(mut values, "desktopBackgroundOpacity", 0, 100, 30)
+    let image = values.index("desktopBackgroundImage").str_or("")
+    if !image.is_empty() && (image.len() > 8192 || !is_local_file_url(image)) {
+        values.put("desktopBackgroundImage", core_app.json.string(""))
+    }
+    choice(mut values, "aspectRatio", ["16:9", "16:10", "21:9", "32:9", "4:3"], "16:9")
+    choice(mut values, "recordingResolution", ["720p", "1080p", "1440p"], "720p")
+    choice(mut values, "streamClientMode", ["native"], "native")
+    choice(mut values, "nativeVideoBackend", ["auto", "d3d11", "d3d12", "nvdec", "cuda", "vaapi", "v4l2", "vulkan", "videotoolbox", "software"], "auto")
+    choice(mut values, "nativeCloudGsyncMode", ["auto", "disabled", "forced"], "auto")
+    choice(mut values, "nativeD3dFullscreenMode", ["auto", "disabled", "forced"], "auto")
+    values.put("transportMode", core_app.json.string(NATIVE_TRANSPORT))
+    choice(mut values, "webrtcCompatibilityMode", ["auto", "on", "off"], "auto")
+    values.put("allianceWebrtcCompatibility", core_app.json.bool(values.index("webrtcCompatibilityMode").is_str("on")))
+    choice(mut values, "codec", ["auto", "av1", "h264", "h265"], "auto")
+    choice(mut values, "fallbackCodec", ["auto", "h264", "h265"], "auto")
+    choice(mut values, "colorQuality", ["8bit_420", "10bit_420", "8bit_444", "10bit_444"], "8bit_420")
+    // H.264 is 8-bit 4:2:0 only and AV1 is 4:2:0 only, as the official settings gate them.
+    // Repairing toward Auto keeps the saved quality choice.
+    let color = values.index("colorQuality").str_or("8bit_420")
+    for key in ["codec", "fallbackCodec"] {
+        if !core_gfn.streamer.codec_supports_color_quality(values.index(key).str_or("auto"), color) {
+            values.put(key, core_app.json.string("auto"))
+        }
+    }
+    choice(mut values, "frameGeneration", ["off", "2x", "3x", "4x"], "off")
+    normalize_frame_generation_profiles(mut values)
+    // Profiles saved before the mode existed carry only the level, so a level means multiplier mode.
+    choice(mut values, "frameGenerationMode", ["off", "multiplier", "target", "display"], "off")
+    if values.index("frameGenerationMode").is_str("off") && !values.index("frameGeneration").is_str("off") {
+        values.put("frameGenerationMode", core_app.json.string("multiplier"))
+    }
+    // 0 follows the level; anything else is the requested displayed frame rate.
+    clamp_integer(mut values, "frameGenerationTargetFps", 0, 1000, 0)
+    // 0 detects the refresh from the display; anything else overrides it.
+    clamp_integer(mut values, "frameGenerationDisplayHz", 0, 1000, 0)
+    values.put(core_gfn.dlss.SETTING, core_gfn.dlss.normalize(values.index(core_gfn.dlss.SETTING)))
+    choice(mut values, "upscaling", ["off", "metalfx", "fsr1"], "off")
+    clamp_integer(mut values, "upscalingSharpness", 0, 15, 10)
+    clamp_integer(mut values, "upscalingDenoise", 0, 20, 0)
+    choice(mut values, "decoderPreference", ["auto", "hardware", "software"], "auto")
+    choice(mut values, "encoderPreference", ["auto", "hardware", "software"], "auto")
+    choice(mut values, "automaticBugReports", ["unset", "enabled", "disabled"], "unset")
+    if values.index("errorReportingConsent").is_str("denied") && values.index("automaticBugReports").is_str("unset") {
+        values.put("automaticBugReports", core_app.json.string("disabled"))
+    }
+    choice(mut values, "microphoneMode", ["disabled", "voice-activity"], "disabled")
+    choice(mut values, "statsOverlayPosition", ["bottom-left", "bottom-right", "top-left", "top-right"], "bottom-left")
+    choice(mut values, "appTheme", ["light", "dark", "auto"], "auto")
+    choice(mut values, "appLanguage", ["system", "de", "en", "es", "fr", "ja", "ko", "nl", "pl", "ro", "ru", "tr", "zh"], "system")
+    choice(mut values, "themePack", ["default", "nocturne", "aurora", "kraft", "phosphor", "bone", "cobalt", "hibiscus", "chapel"], "nocturne")
+    choice(mut values, "appAccentColor", ["green", "blue", "violet", "amber", "rose", "coral", "white"], "green")
+    choice(mut values, "updateChannel", ["stable", "nightly"], core_app.version.update_channel(core_app.version.APPLICATION_VERSION))
+    clamp_integer(mut values, "mouseAcceleration", 1, 150, 1)
+    clamp_integer(mut values, "controllerLeftStickDeadzone", 0, 50, 5)
+    clamp_integer(mut values, "controllerRightStickDeadzone", 0, 50, 5)
+    clamp_integer(mut values, "controllerVibrationIntensity", 0, 100, 100)
+    clamp_integer(mut values, "fps", 30, 360, 60)
+    clamp_bitrate_mbps(mut values)
+    clamp_integer(mut values, "windowWidth", 960, 7680, 1400)
+    clamp_integer(mut values, "windowHeight", 540, 4320, 900)
+    clamp_integer(mut values, "recordingFps", 30, 60, 30)
+    clamp_integer(mut values, "replayBufferSeconds", 15, 120, 30)
+    clamp_integer(mut values, "replayBufferMemoryMiB", 64, 512, 256)
+    clamp_integer(mut values, "antiAfkReminderEveryMinutes", 1, 120, 15)
+    clamp_integer(mut values, "antiAfkReminderDurationSeconds", 1, 60, 5)
+    clamp_integer(mut values, "sessionClockShowEveryMinutes", 1, 240, 60)
+    clamp_integer(mut values, "sessionClockShowDurationSeconds", 1, 120, 30)
+    clamp_number(mut values, "posterSizeScale", 0.75, 1.5, 1.05)
+    clamp_number(mut values, "mouseSensitivity", 0.1, 3.0, 1.0)
+    clamp_number(mut values, "desktopUiScale", 0.85, 1.25, 1.0)
+    clamp_number(mut values, "statsOverlayScale", 0.85, 1.5, 1.0)
+    clamp_number(mut values, "statsOverlayOpacity", 40.0, 100.0, 85.0)
+    normalize_optional_integer(mut values, "recordingBitrateMbps", 1, 12)
+    normalize_optional_integer(mut values, "windowX", -32768, 32767)
+    normalize_optional_integer(mut values, "windowY", -32768, 32767)
+    normalize_bounded_strings(mut values)
+    normalize_nested_settings(mut values)
+}
+
+priv fn clear_oversized(mut values: core_app.json.Object, key: str, maximum: u64) {
+    let text = values.index(key).str_or("")
+    if text.len() > maximum || text.contains("\0") { values.put(key, core_app.json.string("")) }
+}
+
+/// A `file:` URL that names a path on this machine, with no query or fragment.
+priv fn is_local_file_url(text: str) -> bool {
+    if text.contains("?") || text.contains("#") { return false }
+    match try std.url.parse(text) {
+        .Ok(url) => {
+            if url.scheme != "file" || !(url.host.is_empty() || url.host == "localhost") { return false }
+            !std.os.windows() || has_drive(url.path)
+        }
+        .Err(_) => false
+    }
+}
+
+/// Whether a URL path starts with a drive, as `/C:/`; Windows has no path without one.
+priv fn has_drive(path: str) -> bool {
+    let bytes: [u8] = path
+    if bytes.len() < 3 || bytes[0] != '/' || !std.text.is_ascii_alpha(bytes[1]) { return false }
+    bytes[2] == ':' && (bytes.len() == 3 || bytes[3] == '/')
+}
+
+priv fn normalize_resolution(mut values: core_app.json.Object) {
+    if !is_valid_resolution(values.index("resolution").str_or("")) {
+        values.put("resolution", core_app.json.string("1920x1080"))
+    }
+}
+
+priv fn is_valid_resolution(text: str) -> bool {
+    let Result.Ok(pair) = (try std.text.split_once(text, "x")) else { return false }
+    let .Some(width) = core_app.text.parse_u32(pair.before) else { return false }
+    let .Some(height) = core_app.text.parse_u32(pair.after) else { return false }
+    width >= 640 && width <= 7680 && height >= 480 && height <= 4320 && width % 2 == 0 && height % 2 == 0
+}
+
+priv fn choice(mut values: core_app.json.Object, key: str, choices: [str], fallback: str) {
+    if values.index(key).as_str() is .Some(value) {
+        for allowed in choices { if allowed == value { return } }
+    }
+    values.put(key, core_app.json.string(fallback))
+}
+
+priv fn clamp_integer(mut values: core_app.json.Object, key: str, minimum: i64, maximum: i64, fallback: i64) {
+    let value = values.index(key).as_i64() ?? fallback
+    values.put(key, core_app.json.i64(std.num.clamp(value, minimum, maximum)))
+}
+
+/// 0.22 Mbps is 220 kbps. Whole numbers stay integers, so existing files and the 10 to 200 Mbps
+/// slider keep their JSON shape.
+priv fn clamp_bitrate_mbps(mut values: core_app.json.Object) {
+    let raw = values.index("maxBitrateMbps").as_f64() ?? 75.0
+    let value: f64 = (std.num.clamp(raw, 0.22, 200.0) * 100.0).round() / 100.0
+    let whole = value.round()
+    let stored = if (value - whole).abs() < 1e-9 { core_app.json.i64(whole.to_i64()) } else { core_app.json.f64(value) }
+    values.put("maxBitrateMbps", move stored)
+}
+
+priv fn clamp_number(mut values: core_app.json.Object, key: str, minimum: f64, maximum: f64, fallback: f64) {
+    let value = values.index(key).as_f64() ?? fallback
+    values.put(key, core_app.json.f64(std.num.clamp(value, minimum, maximum)))
+}
+
+/// Puts the default back wherever a saved value has the wrong JSON type.
+priv fn normalize_types(mut values: core_app.json.Object) {
+    let expected = defaults()
+    for i in 0..expected.len() {
+        let key: str = expected.key_at(i).to_owned()
+        let default: core_app.json.Value = expected.value_at(i).to_owned()
+        let valid = match values.get(key) {
+            .Some(value) => match default {
+                .Bool(_) => value.is_bool()
+                .String(_) => value.is_string()
+                .Number(_) => value.is_number()
+                .Array(_) => value.is_array()
+                .Object(_) => value.is_object()
+                .Null => value.is_null() || value.is_number()
+            }
+            .None => false
+        }
+        if !valid { values.put(key, move default) }
+    }
+}
+
+/// Keeps the last `limit` distinct ids, oldest first.
+priv fn normalize_recent_ids(mut values: core_app.json.Object, key: str, limit: u64) {
+    let ids: Vec<str> = []
+    if values.index(key).as_array() is .Some(saved) {
+        for back in 1..=saved.len() {
+            if ids.len() == limit { break }
+            if saved[saved.len() - back].as_str() is .Some(id) {
+                if !id.is_empty() && id.len() <= 256 && !ids.contains(id) { ids.push(id.to_owned()) }
+            }
+        }
+    }
+    ids.reverse()
+    values.put(key, core_app.json.strings(ids))
+}
+
+priv fn normalize_optional_integer(mut values: core_app.json.Object, key: str, minimum: i64, maximum: i64) {
+    if values.index(key).is_null() { return }
+    let normalized = match values.index(key).as_i64() {
+        .Some(value) => core_app.json.i64(std.num.clamp(value, minimum, maximum))
+        .None => core_app.json.null()
+    }
+    values.put(key, move normalized)
+}
+
+/// One spelling for equal chords: lower case, `ctrl` for `control`, modifiers sorted once each,
+/// the key last.
+priv fn canonical_shortcut(chord: str) -> str {
+    let parts: Vec<str> = []
+    for part in chord.split("+") {
+        let name = std.text.ascii_lower_str(core_app.text.trimmed(part))
+        parts.push(if name == "control" { "ctrl" } else { name.clone() })
+    }
+    let key: str = parts.pop() ?? ""
+    parts.sort()
+    parts.dedup()
+    parts.push(key)
+    std.text.join(parts, "+")
+}
+
+priv fn truncate_text(mut values: core_app.json.Object, key: str, maximum: u64) {
+    let text = values.index(key).str_or("")
+    values.put(key, core_app.json.string(core_app.text.take_chars(text, maximum)))
+}
+
+priv fn normalize_bounded_strings(mut values: core_app.json.Object) {
+    truncate_text(mut values, "region", 256)
+    truncate_text(mut values, "regionProviderIdpId", 256)
+    truncate_text(mut values, "sessionProxyUrl", 2048)
+    truncate_text(mut values, "nativeStreamerExecutablePath", 2048)
+    truncate_text(mut values, "microphoneDeviceId", 512)
+    truncate_text(mut values, "telemetryInstallId", 128)
+    truncate_text(mut values, "lastSeenReleaseHighlightsVersion", 128)
+    for key in SHORTCUT_KEYS { truncate_text(mut values, key, 80) }
+    normalize_game_ids(mut values, "favoriteGameIds")
+    normalize_game_ids(mut values, "hiddenGameIds")
+    normalize_tile_sizes(mut values)
+    let profiles = normalize_controller_profiles(values.index("controllerProfiles"))
+    values.put("controllerProfiles", profiles.into_value())
+}
+
+priv fn normalize_game_ids(mut values: core_app.json.Object, key: str) {
+    let ids: Vec<str> = []
+    if values.index(key).as_array() is .Some(saved) {
+        for i in 0..saved.len() {
+            if ids.len() == 500 { break }
+            let id = core_app.text.take_chars(saved[i].str_or(""), 128)
+            if !id.is_empty() { ids.push(id) }
+        }
+    }
+    values.put(key, core_app.json.strings(ids))
+}
+
+priv fn normalize_tile_sizes(mut values: core_app.json.Object) {
+    let sizes = core_app.json.Object.new()
+    let kept: u64 = 0
+    if values.index("homeTileSizes").as_object() is .Some(saved) {
+        for i in 0..saved.len() {
+            if kept == 500 { break }
+            let id = core_app.text.take_chars(saved.key_at(i).to_owned(), 128)
+            let size = saved.value_at(i).str_or("")
+            if !id.is_empty() && (size == "square" || size == "wide") {
+                sizes.put(id, core_app.json.string(size))
+                kept += 1
+            }
+        }
+    }
+    values.put("homeTileSizes", sizes.into_value())
+}
+
+priv struct ControllerProfile {
+    key: str
+    profile: core_app.json.Object
+    last_seen: i64
+}
+
+/// Keeps the most recently seen controllers, each with at least one tuning value.
+priv fn normalize_controller_profiles(value: core_app.json.Ref) -> core_app.json.Object {
+    let profiles: Vec<ControllerProfile> = []
+    if value.as_object() is .Some(saved) {
+        for i in 0..saved.len() {
+            let raw: str = saved.key_at(i).to_owned()
+            let key: str = core_app.text.trimmed(raw)
+            if key.is_empty() || core_app.text.char_count(key) > MAXIMUM_CONTROLLER_PROFILE_KEY_CHARS { continue }
+            if saved.value_at(i).as_object() is .Some(profile) {
+                if normalize_controller_profile(key, profile) is .Some(kept) { profiles.push(kept.clone()) }
+            }
+        }
+    }
+    profiles.sort_by { left, right =>
+        match right.last_seen.cmp(left.last_seen) { .Equal => left.key.cmp(right.key), other => other }
+    }
+    let out = core_app.json.Object.new()
+    for i in 0..std.num.min(profiles.len(), MAXIMUM_CONTROLLER_PROFILES) {
+        out.put(profiles[i].key, profiles[i].profile.clone().into_value())
+    }
+    out
+}
+
+priv fn normalize_controller_profile(key: str, profile: core_app.json.Object) -> Option<ControllerProfile> {
+    let out = core_app.json.Object.new()
+    copy_tuning(mut out, profile, "leftStickDeadzone", 50)
+    copy_tuning(mut out, profile, "rightStickDeadzone", 50)
+    copy_tuning(mut out, profile, "vibrationIntensity", 100)
+    if out.is_empty() { return .None }
+    let given = profile.index("name").str_or("")
+    let name = core_app.text.take_chars(core_app.text.trimmed(given), MAXIMUM_CONTROLLER_PROFILE_NAME_CHARS)
+    if !name.is_empty() { out.put("name", core_app.json.string(name)) }
+    let last_seen = std.num.max(profile.index("lastSeen").as_i64() ?? 0, 0)
+    out.put("lastSeen", core_app.json.i64(last_seen))
+    .Some(ControllerProfile { key: key.clone(), profile: move out, last_seen })
+}
+
+priv fn copy_tuning(mut out: core_app.json.Object, profile: core_app.json.Object, field: str, maximum: i64) {
+    if profile.index(field).as_i64() is .Some(value) {
+        out.put(field, core_app.json.i64(std.num.clamp(value, 0, maximum)))
+    }
+}
+
+/// Measured frame-generation capability per preset. The shell composes the keys (engine, GPU,
+/// resolution and frame rate); a malformed profile is dropped.
+priv fn normalize_frame_generation_profiles(mut values: core_app.json.Object) {
+    let normalized = core_app.json.Object.new()
+    if values.index(FRAME_GENERATION_PROFILES).as_object() is .Some(profiles) {
+        for i in 0..profiles.len() {
+            if normalized.len() >= MAXIMUM_FRAME_GENERATION_PROFILES { break }
+            let key: str = profiles.key_at(i).to_owned()
+            if key.is_empty() || key.len() > MAXIMUM_FRAME_GENERATION_PROFILE_KEY_BYTES || key.contains("\0") { continue }
+            if profiles.value_at(i).as_object() is .Some(profile) {
+                match move normalize_frame_generation_profile(profile) {
+                    .Some(kept) => normalized.put(key, kept.into_value())
+                    .None => ()
+                }
+            }
+        }
+    }
+    values.put(FRAME_GENERATION_PROFILES, normalized.into_value())
+}
+
+priv fn normalize_frame_generation_profile(profile: core_app.json.Object) -> Option<core_app.json.Object> {
+    let .Some(width) = profile.index("width").as_i64() else { return .None }
+    let .Some(height) = profile.index("height").as_i64() else { return .None }
+    if width < 16 || width > 16384 || height < 16 || height > 16384 { return .None }
+    let factors: Vec<i64> = []
+    if profile.index("allowed").as_array() is .Some(saved) {
+        for i in 0..saved.len() {
+            if saved[i].as_i64() is .Some(factor) { if factor >= 2 && factor <= 4 { factors.push(factor) } }
+        }
+    }
+    factors.sort()
+    factors.dedup()
+    let allowed = core_app.json.empty_array()
+    for factor in factors { let _ = allowed.push(core_app.json.i64(factor)) }
+    let out = core_app.json.Object.new()
+    out.put("engine", bounded_text(profile, "engine"))
+    out.put("gpu", bounded_text(profile, "gpu"))
+    out.put("width", core_app.json.i64(width))
+    out.put("height", core_app.json.i64(height))
+    out.put("fps", core_app.json.i64(std.num.clamp(profile.index("fps").as_i64() ?? 0, 0, 360)))
+    out.put("refreshHz", core_app.json.f64(bounded_number(profile, "refreshHz", 1000.0)))
+    out.put("p50Ms", core_app.json.f64(bounded_number(profile, "p50Ms", 10000.0)))
+    out.put("p95Ms", core_app.json.f64(bounded_number(profile, "p95Ms", 10000.0)))
+    out.put("p95Ms3", core_app.json.f64(bounded_number(profile, "p95Ms3", 10000.0)))
+    out.put("p95Ms4", core_app.json.f64(bounded_number(profile, "p95Ms4", 10000.0)))
+    out.put("maxMs", core_app.json.f64(bounded_number(profile, "maxMs", 10000.0)))
+    out.put("frames", core_app.json.i64(bounded_number(profile, "frames", 1000000.0).to_i64()))
+    out.put("gpuTimed", core_app.json.bool(profile.index("gpuTimed").as_bool() ?? false))
+    out.put("engineMaxFactor", core_app.json.i64(std.num.clamp(profile.index("engineMaxFactor").as_i64() ?? 2, 2, 4)))
+    out.put("allowed", move allowed)
+    out.put("testedAt", bounded_text(profile, "testedAt"))
+    out.put("version", core_app.json.i64(std.num.clamp(profile.index("version").as_i64() ?? 1, 1, 1000)))
+    .Some(move out)
+}
+
+priv fn bounded_text(profile: core_app.json.Object, field: str) -> core_app.json.Value {
+    let text = profile.index(field).str_or("")
+    core_app.json.string(if text.len() <= MAXIMUM_FRAME_GENERATION_TEXT_BYTES && !text.contains("\0") { text } else { "" })
+}
+
+priv fn bounded_number(profile: core_app.json.Object, field: str, maximum: f64) -> f64 {
+    std.num.clamp(profile.index(field).as_f64() ?? 0.0, 0.0, maximum)
+}
+
+priv fn normalize_nested_settings(mut values: core_app.json.Object) {
+    let saved = object_or_empty(values.index("frameInterpolation"))
+    let interpolation = core_app.json.Object.new()
+    interpolation.put("enabled", core_app.json.bool(saved.index("enabled").as_bool() ?? false))
+    interpolation.put("factor", core_app.json.i64(std.num.clamp(saved.index("factor").as_i64() ?? 2, 2, 4)))
+    interpolation.put("quality", core_app.json.i64(std.num.clamp(saved.index("quality").as_i64() ?? 480, 120, 1080)))
+    values.put("frameInterpolation", interpolation.into_value())
+    let shader = object_or_empty(values.index("videoShader"))
+    shader.put("enabled", core_app.json.bool(shader.index("enabled").as_bool() ?? false))
+    let normalized = core_app.json.Object.new().with("enabled", shader.index("enabled").to_value())
+    shader_level(mut normalized, shader, "sharpen", 40, 0, 100)
+    shader_level(mut normalized, shader, "saturation", 100, 0, 200)
+    shader_level(mut normalized, shader, "contrast", 100, 0, 200)
+    shader_level(mut normalized, shader, "brightness", 100, 0, 200)
+    shader_level(mut normalized, shader, "vibrance", 0, -100, 100)
+    shader_level(mut normalized, shader, "filmGrain", 0, 0, 100)
+    values.put("videoShader", normalized.into_value())
+}
+
+priv fn shader_level(mut out: core_app.json.Object, shader: core_app.json.Object, key: str, fallback: i64, minimum: i64, maximum: i64) {
+    out.put(key, core_app.json.i64(std.num.clamp(shader.index(key).as_i64() ?? fallback, minimum, maximum)))
+}
+
+/// Checks a whole collection list and trims its names, or names the first entry that is wrong.
+priv fn normalize_game_collections(value: core_app.json.Value) -> core_app.json.Value fails { core_app.Failure } {
+    let .Some(collections) = value.as_array() else { fail core_app.Failure.new("gameCollections must be an array") }
+    if collections.len() > 100 { fail core_app.Failure.new("gameCollections must contain at most 100 collections") }
+    let ids: Set<str> = Set.new()
+    let out: Vec<core_app.json.Value> = Vec.with_capacity(collections.len())
+    for i in 0..collections.len() {
+        let at: str = "gameCollections[$i]"
+        let invalid = core_app.Failure.new("$at must contain id, name and gameIds")
+        let .Some(collection) = collections[i].as_object() else { fail invalid }
+        if collection.len() != 3 { fail core_app.Failure.new("$at must contain only id, name and gameIds") }
+        let .Some(id) = collection.index("id").as_str() else { fail invalid }
+        if core_app.text.trim(id).is_empty() || core_app.text.char_count(id) > 128 {
+            fail core_app.Failure.new("$at.id must be nonempty and at most 128 characters")
+        }
+        if !ids.insert(id.to_owned()) { fail core_app.Failure.new("$at.id must be unique") }
+        let .Some(given) = collection.index("name").as_str() else { fail invalid }
+        let name: str = core_app.text.trimmed(given)
+        if name.is_empty() || core_app.text.char_count(name) > 80 {
+            fail core_app.Failure.new("$at.name must be nonempty and at most 80 characters after trimming")
+        }
+        let .Some(game_ids) = collection.index("gameIds").as_array() else { fail invalid }
+        check_collection_games(at, game_ids)?
+        let kept = collection.to_owned()
+        kept.put("name", core_app.json.string(name))
+        out.push(kept.into_value())
+    }
+    core_app.json.array(move out)
+}
+
+priv fn check_collection_games(at: str, game_ids: Vec<core_app.json.Value>) -> () fails { core_app.Failure } {
+    if game_ids.len() > 10000 { fail core_app.Failure.new("$at.gameIds must contain at most 10000 IDs") }
+    let seen: Set<str> = Set.new()
+    for i in 0..game_ids.len() {
+        let .Some(id) = game_ids[i].as_str() else { fail core_app.Failure.new("$at.gameIds must contain strings") }
+        if core_app.text.trim(id).is_empty() || core_app.text.char_count(id) > 128 {
+            fail core_app.Failure.new("$at.gameIds must contain nonempty IDs of at most 128 characters")
+        }
+        if !seen.insert(id.to_owned()) { fail core_app.Failure.new("$at.gameIds must contain unique IDs") }
+    }
+}
