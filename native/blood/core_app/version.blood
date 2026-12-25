@@ -1,0 +1,19 @@
+namespace core_app.version
+
+pub const APPLICATION_VERSION: str = core_app.build_identity.VERSION
+
+/// Rust's `CARGO_PKG_VERSION`: the version of the source tree, whatever the build is stamped with.
+pub const PACKAGE_VERSION: str = "1.0.0"
+
+pub fn update_channel(version: str) -> str {
+    match try semver.Version.parse(version) {
+        .Ok(v) => if first_identifier(v.pre) == "nightly" { "nightly" } else { "stable" }
+        .Err(_) => "stable"
+    }
+}
+
+priv fn first_identifier(pre: semver.Prerelease) -> str {
+    let text = "$pre"
+    let end = text.find(".") ?? text.len()
+    text[0..end].clone()
+}

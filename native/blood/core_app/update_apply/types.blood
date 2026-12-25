@@ -1,0 +1,77 @@
+/// Verifies, stages and applies a signed update, and recovers one that was interrupted.
+///
+/// The running core prepares a transaction directory (`plan.json`, `outcome.json`, the package, a copy
+/// of the helper) beside the installation, starts the helper from there and exits. The helper replaces
+/// the installation, starts it, and rolls back unless the new core writes `ack.json`.
+namespace core_app.update_apply
+
+/// Everything the public functions reach. Callers write `needs { core_app.update_apply.Host }`.
+pub bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, base.crypto.Native, Sys }
+
+@derive(Copy, Eq)
+pub enum InstallKind {
+    AppImage
+    WindowsPortable
+    MacBundle
+    WindowsMsi
+    DebianPackage
+}
+
+pub struct PrepareRequest {
+    pub package: str
+    pub expected_version: str
+    pub application_executable: str
+    pub application_pid: u32
+    pub core_pid: u32
+    pub kind: InstallKind
+    pub data_dir: str
+}
+
+@derive(Eq)
+pub struct PreparedUpdate {
+    pub plan_path: str
+    pub outcome_path: str
+    pub version: str
+}
+
+@derive(Copy, Eq)
+pub enum OutcomeStatus {
+    Prepared
+    WaitingForExit
+    BackingUp
+    Installing
+    AwaitingStartup
+    Completed
+    RolledBack
+    Failed
+    ManagedPending
+    RebootRequired
+}
+
+/// One process, told apart from a later one with the same pid by its start time and boot.
+@derive(Eq)
+pub struct ProcessIdentity {
+    pub pid: u32
+    pub started: u64
+    pub executable: str
+    pub group: u32
+    pub boot_id: str
+}
+
+@derive(Eq)
+pub struct UpdateOutcome {
+    pub schema_version: u32
+    pub version: str
+    pub status: OutcomeStatus
+    pub message: str
+    pub installed_version: Option<str>
+    pub restarted_process: Option<ProcessIdentity>
+}
+
+pub enum ManagedRecovery {
+    Pending(str)
+    RebootRequired(str)
+    Finished(UpdateOutcome)
+}
+
+pub const WINDOWS_INSTALLER_REPLACEMENT_MESSAGE: str = "This OpenNOW installation is registered with Windows Installer. Replace it once with setup.exe. In-app updates do not run Windows Installer."

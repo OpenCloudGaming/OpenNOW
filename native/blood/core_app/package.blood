@@ -5,5 +5,11 @@ Package {
         Dep { name: "base", allow_ffi: true }
         Dep { name: "core_gfn", allow_ffi: true }
         Dep { name: "core_services", allow_ffi: true }
+        Dep { name: "semver", source: .Blood }
     ]
+    ffi: Ffi {
+        symbols: [
+            "kill"
+        ]
+    }
 }

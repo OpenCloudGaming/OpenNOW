@@ -1,0 +1,7 @@
+namespace core_app.update_apply
+
+/// The operating system calls `std` does not offer.
+pub shareable extern service Sys {
+    @target(os = "linux", os = "macos")
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+}

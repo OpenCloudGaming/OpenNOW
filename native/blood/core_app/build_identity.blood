@@ -1,0 +1,10 @@
+/// What a release build stamps into the program. The build replaces this file in its own copy of the
+/// workspace; see "Version and update key" in README.md. The values here are a development build's.
+namespace core_app.build_identity
+
+/// `OPENNOW_BUILD_VERSION`, or the version of the source tree.
+pub const VERSION: str = "1.0.0"
+
+/// `OPENNOW_UPDATE_ED25519_PUBLIC_KEY`: the base64 key that signs updates. While it is empty the
+/// program refuses every update.
+pub const UPDATE_PUBLIC_KEY: str = ""
