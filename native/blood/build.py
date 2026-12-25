@@ -25,7 +25,7 @@ SYSTEM = platform.system()
 
 
 def architecture(name):
-    return {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}[name.lower()]
+    return {"amd64": "x86_64", "x64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}[name.lower()]
 
 
 def mirror(source, target):
