@@ -1,4 +1,5 @@
-/// The journal, the directories and the control socket, on a real file system.
+/// The journal, the directories and the control socket, on a real file system. They live in /tmp
+/// because a macOS socket path may hold only 103 bytes and TMPDIR there uses most of them.
 namespace awdl_helper
 
 priv fn my_paths(root: str) -> Paths needs { std.os.Libc } fails { std.os.Errno, Refused } {
@@ -17,7 +18,7 @@ priv fn pending(paths: Paths) -> Option<bool> needs { std.os.Libc } {
 
 test "the journal survives until it is cleared" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         assert pending(paths) == .Some(false)
@@ -36,7 +37,7 @@ test "the journal survives until it is cleared" {
 
 test "a journal that is not ours is an error, never a clean start" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         for (text, mode) in [("1", 0o644u32), ("0", 0o600), ("11", 0o600), ("", 0o600)] {
@@ -57,7 +58,7 @@ test "a journal that is not ours is an error, never a clean start" {
 
 test "a directory with another mode, owner or kind is refused" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         secure_directory(paths.state_dir, 0o700, paths.owner)?
@@ -108,7 +109,7 @@ priv fn replies(client: std.os.Fd) -> str needs { std.os.Libc } {
 
 test "requests are answered one per turn and hanging up restores the interface" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         let w = world(true)
@@ -140,7 +141,7 @@ test "requests are answered one per turn and hanging up restores the interface" 
 
 test "an unknown request is refused and ends the connection and its lease" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         let w = world(true)
@@ -162,7 +163,7 @@ test "an unknown request is refused and ends the connection and its lease" {
 
 test "leaving the console ends a lease and nobody else may connect" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         let w = world(true)
@@ -191,7 +192,7 @@ test "leaving the console ends a lease and nobody else may connect" {
 
 test "at most 32 clients stay connected" {
     provide { Real } {
-        let dir = std.r#test.TempDir.with_prefix("awdl")?
+        let dir = std.r#test.TempDir.new_in("/tmp", "awdl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let paths = my_paths(dir.path())?
         let w = world(true)
