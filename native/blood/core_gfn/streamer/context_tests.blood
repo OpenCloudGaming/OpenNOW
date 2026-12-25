@@ -62,7 +62,7 @@ test "alliance_webrtc_preparation_uses_owned_profile_not_current_preferences" {
     let endpoints: [(str, str, str, bool); 3] = [
         (url.clone(), "4", r#","reportedNativeTransport":true"#, false),
         (url.clone(), "6", r#","reportedNativeTransport":false"#, false),
-        (plain.clone(), "6", r#","reportedNativeTransport":false"#, true),
+        (plain, "6", r#","reportedNativeTransport":false"#, true),
     ]
     for (address, level, more, accepted) in endpoints {
         assert prepares(filled(template, [("@url", address.clone()), ("@level", level.clone()), ("@codec", "H264"), ("@color", "8bit_420"), ("@hdr", OFF), ("@more", more.clone())]), settings) == accepted
