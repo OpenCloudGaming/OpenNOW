@@ -2,7 +2,8 @@
 """Connects the whole Blood stack to OpenNOW's str0m in both roles, with SDP and without it as NVST does,
 on clean links and on lossy, reordering ones. Media, both kinds of data channel, reports, keyframe
 requests, a renegotiation and the close go both ways. Rust connected to itself on the same links shows how
-much of what is missing at the end is normal. Argument: seeds per link, 5 when left out."""
+much of what is missing at the end is normal; when that fails it is listed but does not fail the run, because
+no Blood took part. Argument: seeds per link, 5 when left out."""
 import concurrent.futures
 import pathlib
 import re
@@ -69,12 +70,13 @@ def compare(case):
         texts = finish(a), finish(b)
     results = [judge(text, mode, place, loss) for text, place in zip(texts, ("first", "second"))]
     good = not any(wrong for wrong, *_ in results)
-    line = f"{'ok  ' if good else 'FAIL'} {mode} {first} to {second}, loss {loss}%, seed {seed}"
+    baseline = first == second == "rust"
+    line = f"{'ok  ' if good else 'rust' if baseline else 'FAIL'} {mode} {first} to {second}, loss {loss}%, seed {seed}"
     if not good:
         line += "".join(f"\n{kind} {wrong}\n{text}" for kind, (wrong, *_), text in zip((first, second), results, texts))
     seen = [((mode, loss, f"{sender} to {receiver}"), result[1:]) for sender, receiver, result in
                ((second, first, results[0]), (first, second, results[1]))]
-    return good, line, seen
+    return good, baseline, line, seen
 
 
 SEEDS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
@@ -85,7 +87,7 @@ cases = [(43000 + 2 * i, mode, *pair, *link)
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
     results = list(pool.map(compare, cases))
 totals = {}
-for _, line, seen in results:
+for _, _, line, seen in results:
     print(line)
     for key, one in seen:
         totals.setdefault(key, []).append(one)
@@ -95,4 +97,4 @@ for (mode, loss, way), ones in sorted(totals.items()):
     print(f"{mode:6} {loss:2}% {way:14} {sum(gone for gone, *_ in ones):4} of {COUNT * len(ones)}; "
           f"{times[len(times) // 2]} ms, {times[-1]} ms, {sum(not took for *_, took in ones)} of {len(ones)}")
 print(f"{sum(good for good, *_ in results)} of {len(results)} connections match")
-sys.exit(0 if all(good for good, *_ in results) else 1)
+sys.exit(0 if all(good or baseline for good, baseline, *_ in results) else 1)
