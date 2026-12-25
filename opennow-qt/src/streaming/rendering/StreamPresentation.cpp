@@ -160,10 +160,8 @@ struct StreamPresentation::State
         if (device) {
             ComPtr<IDXGIAdapter> adapter;
             ComPtr<IDXGIFactory5> factory;
-            DXGI_ADAPTER_DESC desc{};
             BOOL tearing = FALSE;
             if (SUCCEEDED(device->GetAdapter(&adapter))
-                    && SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10de
                     && SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))
                     && SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
                         &tearing, sizeof(tearing))))
@@ -347,10 +345,10 @@ void StreamPresentation::updateOutput()
         d->reportedEligibility.reset();
     }
     bool noVsync = streamPresentationNoVsync(mode, d->baselineNoVsync);
-    if (mode == StreamPresentationMode::Vrr && !d->limitDevice()) {
+    if (noVsync && streaming && !d->limitDevice()) {
         d->vrrFailed = true;
         noVsync = false;
-        qWarning("Cloud G-Sync requires a bounded DXGI device queue; retaining VSync.");
+        qWarning("Tearing presentation requires a bounded DXGI device queue; retaining VSync.");
     }
     if (!d->recreationFailed && sc->flags().testFlag(QRhiSwapChain::NoVSync) != noVsync) {
         d->restoreSwapChainLimit(native);

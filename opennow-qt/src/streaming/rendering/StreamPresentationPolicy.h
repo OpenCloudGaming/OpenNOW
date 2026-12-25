@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-enum class StreamPresentationMode { Baseline, FixedRefresh, Vrr };
+enum class StreamPresentationMode { Baseline, FixedRefresh, Immediate, Vrr };
 
 struct StreamPresentationInputs
 {
@@ -19,14 +19,16 @@ struct StreamPresentationInputs
 constexpr StreamPresentationMode streamPresentationMode(const StreamPresentationInputs &input)
 {
     if (!input.streaming) return StreamPresentationMode::Baseline;
-    return input.cloudGsync && input.active && input.exposed && input.fullscreen
-            && input.tearingSupported && input.vrrPossible && input.vrrRequested
-        ? StreamPresentationMode::Vrr : StreamPresentationMode::FixedRefresh;
+    // Waiting for the display refresh holds every frame back by up to a whole refresh.
+    if (!input.active || !input.exposed || !input.fullscreen || !input.tearingSupported)
+        return StreamPresentationMode::FixedRefresh;
+    return input.cloudGsync && input.vrrPossible && input.vrrRequested
+        ? StreamPresentationMode::Vrr : StreamPresentationMode::Immediate;
 }
 
 constexpr bool streamPresentationNoVsync(StreamPresentationMode mode, bool baselineNoVsync)
 {
-    return mode == StreamPresentationMode::Vrr
+    return mode == StreamPresentationMode::Vrr || mode == StreamPresentationMode::Immediate
         || (mode == StreamPresentationMode::Baseline && baselineNoVsync);
 }
 
