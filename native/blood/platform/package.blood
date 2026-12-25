@@ -7,4 +7,5 @@ Package {
         Dep { name: "platform_windows", allow_ffi: true }
         Dep { name: "protocol", allow_ffi: true }
     ]
+    ffi: Ffi { symbols: ["GetLastError", "MoveFileExW", "renameat2", "renamex_np"] }
 }

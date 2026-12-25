@@ -1,0 +1,70 @@
+/// The file operations a recording needs, apart from the disk so that a test can make each one fail.
+namespace platform
+
+shareable service RecordingFiles default DiskFiles {
+    /// Creates `path`, which must not exist.
+    fn create(path: str) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn append(file: std.os.Fd, bytes: [u8]) fails { std.sys.IoError }
+    fn overwrite(file: std.os.Fd, at: u64, bytes: [u8]) fails { std.sys.IoError }
+    fn close(move file: std.os.Fd)
+    /// Gives a finished file its name, and fails when that name is taken.
+    fn publish(part: str, output: str) fails { std.sys.IoError }
+    /// Like [[RecordingFiles.publish]], but the old name stays too.
+    fn publish_link(part: str, output: str) fails { std.sys.IoError }
+}
+
+layer DiskFiles: RecordingFiles needs { std.sys.Fs, std.os.Libc, Rename } {
+    fn create(path: str) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, .CreateNew)? }
+    fn append(file: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(file, bytes)? }
+    fn overwrite(file: std.os.Fd, at: u64, bytes: [u8]) fails { std.sys.IoError } { overwrite_all(file, at, bytes)? }
+    fn close(move file: std.os.Fd) { std.os.close_quiet(move file) }
+    fn publish(part: str, output: str) fails { std.sys.IoError } {
+        try { rename_new(part, output)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, output) }
+    }
+    fn publish_link(part: str, output: str) fails { std.sys.IoError } {
+        try { std.os.link(part, output)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, output) }
+    }
+}
+
+fn overwrite_all(file: std.os.Fd, at: u64, bytes: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len {
+        done += try { file.pwrite(bytes[done..], at + done)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+}
+
+shareable extern service Rename {
+    @target(os = "linux")
+    fn linux(from_dir: i32, from: std.ffi.CStr, to_dir: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os = "macos")
+    fn macos(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    @target(os = "windows")
+    fn windows(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    @target(os = "windows")
+    fn last_error() -> u32 = "GetLastError";
+}
+
+priv fn c_path(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_str(path) ?? fail std.os.Errno { code: std.os.EINVAL }
+}
+
+/// A path as Windows takes it, also when it is longer than 260 characters.
+priv fn wide(path: str) -> Vec<u16> fails { std.os.Errno } {
+    std.path.OsPath.from_str(path).to_win32_wide() ?? fail std.os.Errno { code: std.os.EINVAL }
+}
+
+/// Renames without ever replacing `to`.
+priv fn rename_new(from: str, to: str) needs { std.os.Libc, Rename } fails { std.os.Errno } {
+    match std.os.target() {
+        .Linux => { provide { std.mem.Arena } { let _ = Rename.linux(std.os.AT_FDCWD, c_path(from)?, std.os.AT_FDCWD, c_path(to)?, 1)? } }
+        .MacOs => { provide { std.mem.Arena } { let _ = Rename.macos(c_path(from)?, c_path(to)?, 4)? } }
+        .Windows => {
+            let moved = Rename.windows(wide(from)?, wide(to)?, 0)
+            if moved == 0 {
+                let error = Rename.last_error()
+                fail std.os.Errno { code: if error == 80 || error == 183 { std.os.EEXIST } else { error.to_i32() } }
+            }
+        }
+        _ => fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
