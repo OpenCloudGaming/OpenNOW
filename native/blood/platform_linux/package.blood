@@ -22,6 +22,7 @@ Package {
             "fstat"
             "getenv"
             "ioctl"
+            "kill"
             "malloc"
             "memcpy"
             "mmap"
@@ -29,12 +30,15 @@ Package {
             "open"
             "opendir"
             "opennow_linux_*"
+            "pipe2"
             "poll"
+            "posix_spawn*"
             "read"
             "readdir"
             "statx"
             "strerror_r"
             "strlen"
+            "waitpid"
             "write"
         ]
         common: Link { c_sources: ["ffmpeg/state.c"] }

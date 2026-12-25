@@ -1,0 +1,366 @@
+/// The audio thread: decodes queued packets, plays them, and recovers from decoder and output
+/// failures without ever failing the video session beside it.
+namespace platform_linux
+
+priv const AUDIO_DECODE_STRIKES_BEFORE_RESET: u32 = 8
+priv const AUDIO_DECODER_RESET_LIMIT: u32 = 2
+priv const AUDIO_REOPEN_LIMIT: u32 = 6
+priv const AUDIO_REOPEN_HEALTHY_AFTER_NS: u64 = 10_000_000_000
+priv const AUDIO_PACKET_WAIT_NS: u64 = 100_000_000
+
+/// Queues `packet` for the worker, dropping the oldest one when the queue is full.
+fn submit_audio_packet(packets: BoundedQueue<AudioPacket>, unavailable: Shared<std.sync.Atomic<bool>>, events: BoundedQueue<BackendEvent>, move packet: AudioPacket) -> PushOutcome fails { Error } {
+    if unavailable.with({ u => u.load(.Acquire) }) { return .AudioDisabled }
+    match (packets.push_latest(move packet) { move _ => () }) {
+        .Added => .Queued,
+        .DroppedOldest => {
+            emit(events, .QueueOverflow { media: "audio", count: 1 })
+            .DroppedOldest
+        },
+        .Full => {
+            assert false
+            fail .QueueClosed
+        },
+        .Closed => {
+            // The worker sets `unavailable` before it closes the queue, so read it again.
+            if !unavailable.with({ u => u.load(.Acquire) }) { fail .QueueClosed }
+            .AudioDisabled
+        },
+    }
+}
+
+/// The settings and handles the worker shares with its session.
+priv linear struct AudioLink {
+    config: AudioConfig
+    muted: Shared<std.sync.Atomic<bool>>
+    packets: BoundedQueue<AudioPacket>
+    events: BoundedQueue<BackendEvent>
+    unavailable: Shared<std.sync.Atomic<bool>>
+}
+
+priv fn AudioLink.release(move l: AudioLink) {
+    let AudioLink { muted, packets, events, unavailable, .. } = move l
+    muted.release_atomic()
+    packets.release({ move _ => () })
+    events.release({ move _ => () })
+    unavailable.release_atomic()
+}
+
+/// The body of the audio thread. It ends when `packets` closes or audio cannot continue, and gives
+/// up every handle first. `startup` gets one message: `.None` once the output is open, or why the
+/// decoder or the output did not open.
+fn run_audio_worker(move config: AudioConfig, move muted: Option<Shared<std.sync.Atomic<bool>>>, move packets: BoundedQueue<AudioPacket>, move events: BoundedQueue<BackendEvent>, move unavailable: Shared<std.sync.Atomic<bool>>, move startup: std.sync.Sink<Option<Error>>) needs { Host } {
+    let flag = match move muted { .Some(shared) => move shared, .None => Shared.new_atomic<bool>(false) }
+    let link = AudioLink { config, muted: move flag, packets, events, unavailable }
+    run_audio_link(move link, move startup) { config, muted => try open_audio_sink(config, muted) }
+}
+
+/// `run_audio_worker` with the way to open an output as an argument.
+fn run_audio_link(move link: AudioLink, move startup: std.sync.Sink<Option<Error>>, open: (AudioConfig, Shared<std.sync.Atomic<bool>>) -> Result<AudioSink, Error>) needs { Host } {
+    let started = try AudioWorker.start(link, open)
+    match move started {
+        .Err(e) => { let _ = startup.send(.Some(e.clone())) },
+        .Ok(worker) => {
+            let _ = startup.send(.None)
+            emit(link.events, .AudioSelected { backend: worker.output.backend })
+            loop {
+                match link.packets.wait_pop(AUDIO_PACKET_WAIT_NS) {
+                    .Item(packet) => if !worker.play(link, packet, open) { break },
+                    .TimedOut => {},
+                    .Closed => break,
+                }
+            }
+            worker.release()
+        },
+    }
+    startup.release()
+    link.release()
+}
+
+priv linear struct AudioWorker { opus: OpusDecoder, output: AudioOutput, recovery: AudioRecovery }
+
+priv fn AudioWorker.start(link: AudioLink, open: (AudioConfig, Shared<std.sync.Atomic<bool>>) -> Result<AudioSink, Error>) -> AudioWorker needs { Host } fails { Error } {
+    let opus = OpusDecoder.open(link.config)?
+    errdefer opus.release()
+    let sink = open(link.config, link.muted)?
+    AudioWorker { opus: move opus, output: AudioOutput.new(move sink), recovery: AudioRecovery {} }
+}
+
+priv fn AudioWorker.release(move w: AudioWorker) needs { Host } {
+    let AudioWorker { opus, output, .. } = move w
+    output.release()
+    opus.release()
+}
+
+/// Plays `packet` and what is missing before it. False means audio is over.
+priv fn AudioWorker.play(mut w: AudioWorker, link: AudioLink, packet: AudioPacket, open: (AudioConfig, Shared<std.sync.Atomic<bool>>) -> Result<AudioSink, Error>) -> bool needs { Host } {
+    let concealed = match try w.opus.conceal_before(packet) {
+        .Ok(samples) => samples,
+        .Err(e) => return w.reject(link, packet, e),
+    }
+    if concealed > 0 {
+        match try w.output.write_or_reopen(link, w.opus.pcm.view_of()[0..concealed], open) {
+            // The new output starts with fresh packets, not with this one.
+            .Ok(reopened) => if reopened { return true },
+            .Err(e) => return w.lose_output(link, e),
+        }
+    }
+    let decoded = match try w.opus.decode(packet) {
+        .Ok(samples) => samples,
+        .Err(e) => return w.reject(link, packet, e),
+    }
+    w.recovery.record_decoded()
+    match try w.output.write_or_reopen(link, w.opus.pcm.view_of()[0..decoded], open) {
+        .Ok(_) => true,
+        .Err(e) => w.lose_output(link, e),
+    }
+}
+
+/// Skips a packet the decoder refused, replaces the decoder after repeated refusals, and gives up
+/// when that did not help. False means audio is over.
+priv fn AudioWorker.reject(mut w: AudioWorker, link: AudioLink, packet: AudioPacket, error: Error) -> bool needs { Host } {
+    w.opus.record_dropped_packet(packet)
+    let action = w.recovery.record_rejection()
+    emit(link.events, .AudioDecodeError { message: error.message(), consecutive: w.recovery.consecutive_rejections })
+    match action {
+        .Skip => true,
+        .ResetDecoder => match move try OpusDecoder.open(link.config) {
+            .Ok(decoder) => {
+                let old = std.mem.replace(mut w.opus, move decoder)
+                old.release()
+                w.recovery.record_reset()
+                true
+            },
+            .Err(e) => w.end(link, w.output.backend, "the Opus decoder could not be rebuilt: $e"),
+        },
+        .GiveUp => w.end(link, w.output.backend, "the audio decoder rejected ${w.recovery.rejections} packets"),
+    }
+}
+
+priv fn AudioWorker.lose_output(w: AudioWorker, link: AudioLink, error: AudioWriteError) -> bool {
+    match error {
+        .Closed => false,
+        .Failed { backend, reason, .. } => w.end(link, backend, "audio output was lost and could not be replaced: $reason"),
+    }
+}
+
+/// Reports that audio is over for this session. Always false.
+priv fn AudioWorker.end(w: AudioWorker, link: AudioLink, backend: AudioBackend, reason: str) -> bool {
+    link.unavailable.with { u => u.store(true, .Release) }
+    link.packets.close({ move _ => () })
+    emit(link.events, .AudioUnavailable { backend, reason: reason.clone(), rejected: w.recovery.rejections })
+    false
+}
+
+/// Counts the packets the decoder refused.
+priv struct AudioRecovery {
+    consecutive_rejections: u32 = 0
+    rejections: u64 = 0
+    resets: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum AudioRecoveryAction { Skip, ResetDecoder, GiveUp }
+
+fn AudioRecovery.record_decoded(mut r: AudioRecovery) { r.consecutive_rejections = 0 }
+
+fn AudioRecovery.record_rejection(mut r: AudioRecovery) -> AudioRecoveryAction {
+    r.consecutive_rejections += 1
+    r.rejections += 1
+    if r.consecutive_rejections < AUDIO_DECODE_STRIKES_BEFORE_RESET { return .Skip }
+    if r.resets >= AUDIO_DECODER_RESET_LIMIT { .GiveUp } else { .ResetDecoder }
+}
+
+fn AudioRecovery.record_reset(mut r: AudioRecovery) {
+    r.consecutive_rejections = 0
+    r.resets += 1
+}
+
+@derive(Eq)
+priv enum AudioWriteError {
+    /// The session closed the packet queue.
+    Closed
+    Failed { backend: AudioBackend, reason: str, stalled: bool }
+}
+
+/// How often a stalled output may be reopened. Playing without a break for ten seconds restores
+/// the full budget.
+priv struct AudioOutputRetry {
+    attempts: u32 = 0
+    /// When the current run of accepted PCM began, and when it was last extended.
+    accepted: Option<(u64, u64)> = .None
+}
+
+/// How long to wait before the next attempt, or `.None` when none is left.
+fn AudioOutputRetry.next_delay_ns(mut r: AudioOutputRetry) -> Option<u64> {
+    r.accepted = .None
+    if r.attempts == AUDIO_REOPEN_LIMIT { return .None }
+    let delay_ms: u64 = 500 << std.num.min(r.attempts, 3).to_u64()
+    r.attempts += 1
+    .Some(delay_ms * 1_000_000)
+}
+
+fn AudioOutputRetry.record_accepted(mut r: AudioOutputRetry, now: u64) {
+    if r.attempts == 0 { return }
+    let (first, last) = r.accepted ?? (now, now)
+    let start = if now - last >= AUDIO_WRITE_TIMEOUT_NS { now } else { first }
+    r.accepted = .Some((start, now))
+    if now - start >= AUDIO_REOPEN_HEALTHY_AFTER_NS { r = AudioOutputRetry {} }
+}
+
+/// The open output and what replaces it when it fails.
+linear struct AudioOutput {
+    /// `.None` only while a new one is being opened, or after that failed.
+    priv sink: Option<AudioSink>
+    backend: AudioBackend
+    /// The backend that failed, until its replacement accepts PCM.
+    priv recovery_from: Option<AudioBackend>
+    priv retry: AudioOutputRetry
+}
+
+fn AudioOutput.new(move sink: AudioSink) -> AudioOutput {
+    let backend = sink.backend()
+    AudioOutput { sink: .Some(move sink), backend, recovery_from: .None, retry: AudioOutputRetry {} }
+}
+
+fn AudioOutput.release(move o: AudioOutput) needs { Host } {
+    let AudioOutput { sink, .. } = move o
+    if move sink is .Some(open) { open.release() }
+}
+
+priv fn AudioOutput.replace_sink(mut o: AudioOutput, move sink: Option<AudioSink>) needs { Host } {
+    let previous = std.mem.replace(mut o.sink, move sink)
+    if move previous is .Some(old) { old.release() }
+}
+
+/// Plays `pcm`. When the output stalled, opens a new one instead and returns true.
+priv fn AudioOutput.write_or_reopen(mut o: AudioOutput, link: AudioLink, pcm: [f32], open: (AudioConfig, Shared<std.sync.Atomic<bool>>) -> Result<AudioSink, Error>) -> bool needs { Host } fails { AudioWriteError } {
+    if pcm.is_empty() { return false }
+    match try o.write(link.config, link.muted, link.events, pcm, { => link.packets.is_closed() }) {
+        .Ok(status) => {
+            if status == .Accepted { o.retry.record_accepted(std.sys.Clock.now()) } else { o.retry.accepted = .None }
+            false
+        },
+        .Err(.Failed { backend, reason, stalled: true }) => {
+            o.reopen(link, open, backend, reason)?
+            true
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Closes the stalled output and opens a new one, waiting longer before each attempt.
+priv fn AudioOutput.reopen(mut o: AudioOutput, link: AudioLink, open: (AudioConfig, Shared<std.sync.Atomic<bool>>) -> Result<AudioSink, Error>, backend: AudioBackend, reason: str) needs { Host } fails { AudioWriteError } {
+    o.replace_sink(.None)
+    while o.retry.next_delay_ns() is .Some(delay_ns) {
+        if link.packets.wait_for_close(delay_ns) { fail .Closed }
+        let opened = open(link.config, link.muted)
+        match move opened {
+            .Ok(sink) => {
+                if link.packets.is_closed() {
+                    sink.release()
+                    fail .Closed
+                }
+                o.recovery_from = .Some(o.recovery_from ?? o.backend)
+                if o.backend != sink.backend() {
+                    o.backend = sink.backend()
+                    emit(link.events, .AudioSelected { backend: o.backend })
+                }
+                o.replace_sink(.Some(move sink))
+                // What queued up meanwhile would only be played late.
+                let count = link.packets.remove_where({ _ => true }, { move _ => () })
+                if count > 0 { emit(link.events, .QueueOverflow { media: "audio", count }) }
+                return
+            },
+            .Err(e) => {
+                if link.packets.is_closed() { fail .Closed }
+                emit(link.events, .AudioOutputError { backend, message: e.message() })
+            },
+        }
+    }
+    if link.packets.is_closed() { fail .Closed }
+    fail .Failed { backend, reason: "stalled output exhausted its reopen attempts: $reason", stalled: true }
+}
+
+/// Plays `pcm`. When that fails, restarts the output or falls back to the other backend, and plays
+/// it there.
+fn AudioOutput.write(mut o: AudioOutput, config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>, events: BoundedQueue<BackendEvent>, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { AudioWriteError } {
+    let taken = std.mem.take(mut o.sink)
+    // Only a failed `reopen` leaves no output, and the worker ends after that.
+    assert taken is .Some(_)
+    let .Some(sink) = move taken else { fail .Closed }
+    let written = try o.write_to(mut sink, config, muted, events, pcm, cancelled)
+    o.replace_sink(.Some(move sink))
+    written?
+}
+
+priv fn AudioOutput.write_to(mut o: AudioOutput, mut sink: AudioSink, config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>, events: BoundedQueue<BackendEvent>, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { AudioWriteError } {
+    if cancelled() { fail .Closed }
+    let written = try sink.write(pcm, cancelled)
+    if cancelled() { fail .Closed }
+    let lost = match written {
+        .Ok(status) => return o.confirm(events, status),
+        .Err(e) => e.clone(),
+    }
+    let stalled = lost is .OutputStalled { .. }
+    emit(events, .AudioOutputError { backend: o.backend, message: lost.message() })
+
+    let restarted = try restart_and_write(mut sink, pcm, cancelled)
+    if cancelled() { fail .Closed }
+    match restarted {
+        .Ok(.Some(status)) => {
+            o.recovery_from = .Some(o.recovery_from ?? o.backend)
+            return o.confirm(events, status)
+        },
+        .Ok(.None) => {},
+        .Err(e) => {
+            stalled = stalled || e is .OutputStalled { .. }
+            emit(events, .AudioOutputError { backend: o.backend, message: e.message() })
+        },
+    }
+
+    let opened = try open_audio_fallback(config, o.backend, muted)
+    match move opened {
+        .Ok(fallback) => {
+            let backend = fallback.backend()
+            let written = try fallback.write(pcm, cancelled)
+            let closed = cancelled()
+            let unused = if closed || written is .Err(_) { move fallback } else { std.mem.replace(mut sink, move fallback) }
+            unused.release()
+            if closed { fail .Closed }
+            match written {
+                .Ok(status) => {
+                    o.recovery_from = .Some(o.recovery_from ?? o.backend)
+                    o.backend = backend
+                    emit(events, .AudioSelected { backend })
+                    o.confirm(events, status)
+                },
+                .Err(e) => {
+                    emit(events, .AudioOutputError { backend, message: e.message() })
+                    fail .Failed { backend, reason: e.message(), stalled: stalled || e is .OutputStalled { .. } }
+                },
+            }
+        },
+        .Err(e) => {
+            emit(events, .AudioOutputError { backend: o.backend, message: e.message() })
+            fail .Failed { backend: o.backend, reason: lost.message(), stalled }
+        },
+    }
+}
+
+/// `.None` when this output cannot restart.
+priv fn restart_and_write(mut sink: AudioSink, pcm: [f32], cancelled: () -> bool) -> Option<AudioWriteStatus> needs { Host } fails { Error } {
+    if !sink.restart()? { return .None }
+    .Some(sink.write(pcm, cancelled)?)
+}
+
+/// Reports the recovery once the replacement has really accepted PCM.
+priv fn AudioOutput.confirm(mut o: AudioOutput, events: BoundedQueue<BackendEvent>, status: AudioWriteStatus) -> AudioWriteStatus {
+    if status == .Accepted {
+        if o.recovery_from is .Some(from) {
+            o.recovery_from = .None
+            emit(events, .AudioOutputRecovered { from, to: o.backend })
+        }
+    }
+    status
+}

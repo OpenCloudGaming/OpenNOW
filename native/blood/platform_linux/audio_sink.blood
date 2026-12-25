@@ -1,0 +1,162 @@
+/// Where decoded audio goes: the PipeWire or ALSA output, and which one to open.
+namespace platform_linux
+
+const AUDIO_WRITE_TIMEOUT_NS: u64 = 250_000_000
+
+@derive(Copy, Eq, Show)
+enum AudioWriteStatus {
+    Accepted
+    /// The output is too far behind, so the samples were dropped.
+    Trimmed
+}
+
+linear enum AudioSink {
+    PipeWire { sink: PipeWireSink }
+    Alsa { sink: AlsaSink }
+    /// Only tests build this one.
+    Scripted { backend: AudioBackend, script: Shared<Mutex<SinkScript>> }
+}
+
+/// What a scripted output answers, and what was asked of it.
+struct SinkScript {
+    outcome: Result<AudioWriteStatus, Error>
+    /// The outcome `restart` switches to. Without one the output cannot restart.
+    after_restart: Option<Result<AudioWriteStatus, Error>> = .None
+    writes: u64 = 0
+    restarts: u64 = 0
+    releases: u64 = 0
+}
+
+priv fn SinkScript.write(mut s: SinkScript) -> Result<AudioWriteStatus, Error> {
+    s.writes += 1
+    s.outcome.clone()
+}
+
+priv fn SinkScript.restart(mut s: SinkScript) -> bool {
+    if s.after_restart is .Some(outcome) {
+        s.outcome = outcome.clone()
+        s.restarts += 1
+        return true
+    }
+    false
+}
+
+fn AudioSink.backend(s: AudioSink) -> AudioBackend {
+    match s {
+        .PipeWire { .. } => .PipeWire,
+        .Alsa { .. } => .Alsa,
+        .Scripted { backend, .. } => backend,
+    }
+}
+
+/// Plays interleaved `pcm`, waiting up to 250 ms. It fails with `QueueClosed` once `cancelled` says so.
+fn AudioSink.write(mut s: AudioSink, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { Error } {
+    match move s {
+        .PipeWire { sink } => {
+            let written = try sink.write(pcm, cancelled)
+            s = .PipeWire { sink: move sink }
+            written?
+        },
+        .Alsa { sink } => {
+            let written = try sink.write(pcm, cancelled)
+            s = .Alsa { sink: move sink }
+            written?
+        },
+        .Scripted { backend, script } => {
+            let written = script.with_mutex { mut steps => steps.write() }
+            s = .Scripted { backend, script: move script }
+            written?
+        },
+    }
+}
+
+/// Starts the output again after a failure. False means this kind of output cannot.
+fn AudioSink.restart(mut s: AudioSink) -> bool needs { Host } fails { Error } {
+    match move s {
+        .PipeWire { sink } => {
+            let restarted = try sink.restart()
+            s = .PipeWire { sink: move sink }
+            restarted?
+            true
+        },
+        .Alsa { sink } => {
+            s = .Alsa { sink: move sink }
+            false
+        },
+        .Scripted { backend, script } => {
+            let restarted = script.with_mutex { mut steps => steps.restart() }
+            s = .Scripted { backend, script: move script }
+            restarted
+        },
+    }
+}
+
+fn AudioSink.release(move s: AudioSink) needs { Host } {
+    match move s {
+        .PipeWire { sink } => sink.release(),
+        .Alsa { sink } => sink.release(),
+        .Scripted { script, .. } => {
+            script.with_mutex { mut steps => steps.releases += 1 }
+            script.release_mutex()
+        },
+    }
+}
+
+fn is_muted(muted: Shared<std.sync.Atomic<bool>>) -> bool { muted.with { m => m.load(.Acquire) } }
+
+priv fn open_backend(backend: AudioBackend, config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>) -> AudioSink needs { Host } fails { Error } {
+    match backend {
+        .PipeWire => .PipeWire { sink: PipeWireSink.open(config, muted)? },
+        .Alsa => .Alsa { sink: AlsaSink.open(config, muted)? },
+    }
+}
+
+/// Opens the chosen device, or the first backend the preference allows that works.
+fn open_audio_sink(config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>) -> AudioSink needs { Host } fails { Error } {
+    config.validate()?
+    let preference: AudioBackendPreference = if config.output_device.starts_with("pipewire:") { .PipeWireOnly }
+        else if config.output_device.starts_with("alsa:") { .AlsaOnly }
+        else { config.preference }
+    let order: Vec<AudioBackend> = match preference {
+        .PipeWireThenAlsa => [.PipeWire, .Alsa],
+        .AlsaThenPipeWire => [.Alsa, .PipeWire],
+        .PipeWireOnly => [.PipeWire],
+        .AlsaOnly => [.Alsa],
+    }
+    let failures: Vec<str> = []
+    for backend in order {
+        let opened = try open_backend(backend, config, muted)
+        match move opened {
+            .Ok(sink) => return sink,
+            .Err(e) => failures.push(e.message()),
+        }
+    }
+    fail Error.unavailable(.Session, "no requested audio backend opened: ${std.text.join(failures, "; ")}")
+}
+
+/// Opens the other backend after `current` failed, when the config allows one.
+fn open_audio_fallback(config: AudioConfig, current: AudioBackend, muted: Shared<std.sync.Atomic<bool>>) -> AudioSink needs { Host } fails { Error } {
+    if !config.output_device.is_empty() {
+        fail Error.unavailable(.Session, "Fixed audio output device forbids fallback")
+    }
+    if config.preference is .PipeWireOnly | .AlsaOnly {
+        fail Error.unavailable(.Session, "audio preference forbids fallback")
+    }
+    let preference: AudioBackendPreference = if current == .PipeWire { .AlsaOnly } else { .PipeWireOnly }
+    open_audio_sink(AudioConfig { preference, ..config.clone() }, muted)?
+}
+
+/// Whether `backend` opens with the default settings, in the words the capability report shows.
+fn probe_audio_backend(backend: AudioBackend) -> str needs { Host } fails { ProbeError } {
+    let preference: AudioBackendPreference = if backend == .PipeWire { .PipeWireOnly } else { .AlsaOnly }
+    let muted = Shared.new_atomic<bool>(false)
+    defer muted.release_atomic()
+    match move try open_audio_sink(AudioConfig { preference, ..AudioConfig.default() }, muted) {
+        .Ok(sink) => {
+            let selected = sink.backend()
+            sink.release()
+            "$selected opened at 48kHz stereo"
+        },
+        .Err(e) => fail ProbeError { message: e.message() },
+    }
+}

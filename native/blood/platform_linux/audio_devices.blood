@@ -1,0 +1,245 @@
+/// The audio outputs a person can choose, from `pw-dump` and alsa-lib.
+namespace platform_linux
+
+@derive(Eq, Show)
+pub struct AudioOutputDevice { pub id: str, pub name: str }
+
+priv const MAX_DEVICES: u64 = 1024
+priv const MAX_ALSA_HINTS: u64 = 4096
+priv const MAX_QUERY_BYTES: u64 = 4 * 1024 * 1024
+priv const QUERY_POLL_MS: i64 = 5
+
+pub fn audio_output_devices() -> Vec<AudioOutputDevice> needs { Host } fails { Error } {
+    listed_output_devices(try pipewire_sinks(), { => try alsa_devices() })?
+}
+
+/// The devices to offer. Opening a saved device checks it against `pipewire_devices` and
+/// `alsa_devices` instead, which leave nothing out.
+fn listed_output_devices(move pipewire: Result<Vec<PipeWireDevice>, Error>, alsa: () -> Result<Vec<AudioOutputDevice>, Error>) -> Vec<AudioOutputDevice> fails { Error } {
+    let devices: Vec<AudioOutputDevice> = []
+    let failure: Option<Error> = .None
+    // A raw ALSA PCM opens the hardware underneath a running PipeWire graph, which then cannot use
+    // that device for any application, so ALSA is only offered when PipeWire has no sinks to list.
+    match move pipewire {
+        .Ok(sinks) => {
+            if !sinks.is_empty() {
+                for sink in sinks { if sink.port_available { devices.push(sink.device.clone()) } }
+                return unique_devices(devices)
+            }
+        },
+        .Err(e) => failure = .Some(e.clone()),
+    }
+    match alsa() {
+        .Ok(found) => unique_devices(found),
+        .Err(e) => {
+            let .Some(first) = failure else { return [] }
+            fail Error.unavailable(.Session, "Audio enumeration failed: $first; $e")
+        },
+    }
+}
+
+/// Leaves out every device whose id another one shares.
+fn unique_devices(devices: [AudioOutputDevice]) -> Vec<AudioOutputDevice> {
+    let counts: Map<str, u64> = Map.new()
+    for device in devices { counts.insert(device.id.clone(), (counts.lookup(device.id) ?? 0) + 1) }
+    let unique: Vec<AudioOutputDevice> = []
+    for device in devices { if counts.lookup(device.id) == .Some(1) { unique.push(device.clone()) } }
+    unique
+}
+
+fn require_device(id: str, devices: [AudioOutputDevice]) fails { Error } {
+    let matches: u64 = 0
+    for device in devices { if device.id == id { matches += 1 } }
+    if matches != 1 {
+        fail Error.unavailable(.Session, "The selected audio output device is unavailable or ambiguous. Select another device or System default.")
+    }
+}
+
+fn pipewire_devices() -> Vec<AudioOutputDevice> needs { Host } fails { Error } {
+    [sink.device.clone() for sink in pipewire_sinks()?]
+}
+
+priv fn pipewire_sinks() -> Vec<PipeWireDevice> needs { Host } fails { Error } {
+    parse_pipewire_sinks(command_output(sys.Command { program: std.bytes.of_str("pw-dump"), args: [] }, 1_500)?)?
+}
+
+@derive(Eq)
+struct PipeWireDevice {
+    device: AudioOutputDevice
+    /// False when the sink's card port reports `available: no`, such as an HDMI output with no
+    /// display attached. Sinks without a card port, and ports that cannot detect a connection,
+    /// count as available.
+    port_available: bool
+}
+
+/// What `command` prints, unless it fails, prints too much or outlasts `timeout_ms`.
+fn command_output(command: sys.Command, timeout_ms: u64) -> Vec<u8> needs { Host } fails { Error } {
+    let child = match command.spawn(.Output) {
+        .Ok(started) => started,
+        .Err(code) => fail Error.io(.PipeWire, code),
+    }
+    defer child.release()
+    if !sys.set_nonblocking(child.pipe) { fail Error.last_os(.PipeWire) }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let output = read_to_end(child.pipe, deadline)?
+    loop {
+        match child.try_wait() {
+            .Ok(.Some(status)) => {
+                if !status.success() { fail Error.unavailable(.PipeWire, "Audio query failed: $status") }
+                return output
+            },
+            .Ok(.None) => {},
+            .Err(code) => fail Error.io(.PipeWire, code),
+        }
+        if std.sys.Clock.now() >= deadline { fail Error.unavailable(.PipeWire, "Audio query timed out") }
+        std.sys.Clock.sleep(std.time.millis(QUERY_POLL_MS))
+    }
+}
+
+priv fn read_to_end(fd: i32, deadline: u64) -> Vec<u8> needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let buffer = s.reserve(8192)
+    let output: Vec<u8> = []
+    loop {
+        if std.sys.Clock.now() >= deadline { fail Error.unavailable(.PipeWire, "Audio query timed out") }
+        let count = sys.C.read(fd, buffer, 8192)
+        if count == 0 { return output }
+        if count > 0 {
+            if output.len() + count.to_u64() > MAX_QUERY_BYTES {
+                fail Error.unavailable(.PipeWire, "Audio query exceeded the 4 MiB limit")
+            }
+            output.append_copy(sys.load_bytes(buffer, count.to_u64()))
+            continue
+        }
+        let code = sys.errno()
+        if code == sys.EAGAIN { std.sys.Clock.sleep(std.time.millis(QUERY_POLL_MS)) }
+            else if code != sys.EINTR { fail Error.io(.PipeWire, code) }
+    }
+}
+
+fn parse_pipewire_sinks(bytes: [u8]) -> Vec<PipeWireDevice> fails { Error } {
+    let dump = protocol.parse_value(bytes) catch { e => fail Error.backend(.PipeWire, "Invalid pw-dump response: $e") }
+    let .List { items } = dump else { fail Error.backend(.PipeWire, "Invalid pw-dump response: expected a list") }
+    let objects = items.slice(0, items.len())
+    let sinks: Vec<PipeWireDevice> = []
+    for object in objects {
+        if !is_text(object.get_view("type"), "PipeWire:Interface:Node") { continue }
+        let .Some(props) = path(object, ["info", "props"]) else { continue }
+        if !is_text(props.get_view("media.class"), "Audio/Sink") { continue }
+        let .Some(node_name) = text(props, "node.name") else { continue }
+        let id = "pipewire:$node_name"
+        if node_name.is_empty() || node_name == "auto" || parse_whole(node_name) is .Some(_) || !valid_device_id(id) { continue }
+        let name = text(props, "node.description") ?? (text(props, "node.nick") ?? node_name)
+        sinks.push(PipeWireDevice {
+            device: AudioOutputDevice { id, name: first_chars(name, 1024) }
+            port_available: sink_port_available(objects, props)
+        })
+        if sinks.len() > MAX_DEVICES { fail Error.unavailable(.PipeWire, "Too many audio output devices") }
+    }
+    sinks
+}
+
+/// Whether the output port behind a card sink can currently play. The sink's
+/// `card.profile.device` is listed in the `devices` of its card's output routes.
+priv fn sink_port_available(objects: [std.json.Value], props: std.json.Value) -> bool {
+    let .Some(card) = whole_number(props.get_view("device.id")) else { return true }
+    let .Some(profile_device) = whole_number(props.get_view("card.profile.device")) else { return true }
+    for object in objects {
+        if !is_text(object.get_view("type"), "PipeWire:Interface:Device") || whole_number(object.get_view("id")) != .Some(card) { continue }
+        let .Some(params) = path(object, ["info", "params"]) else { return true }
+        for key in ["EnumRoute", "Route"] {
+            if params.get_view(key) is .Some(.List { items }) {
+                return !items.slice(0, items.len()).any({ route => is_unplugged_output(route, profile_device) })
+            }
+        }
+        return true
+    }
+    true
+}
+
+priv fn is_unplugged_output(route: std.json.Value, profile_device: u64) -> bool {
+    if !is_text(route.get_view("direction"), "Output") || !is_text(route.get_view("available"), "no") { return false }
+    if route.get_view("devices") is .Some(.List { items }) {
+        return items.slice(0, items.len()).any({ device => whole_number(.Some(device)) == .Some(profile_device) })
+    }
+    false
+}
+
+priv fn path(value: std.json.Value, keys: [str]) -> Option<view std.json.Value> {
+    let at: view std.json.Value = value
+    for key in keys {
+        let .Some(inner) = at.get_view(key) else { return .None }
+        at = inner
+    }
+    .Some(at)
+}
+
+priv fn is_text(value: Option<view std.json.Value>, wanted: str) -> bool {
+    if value is .Some(.Str { value: found }) { found == wanted } else { false }
+}
+
+priv fn text(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// The number as serde_json's `as_u64` reads it, so `80.0` is not one.
+priv fn whole_number(value: Option<view std.json.Value>) -> Option<u64> {
+    if value is .Some(.Number { value: number }) { parse_whole(number.text) } else { .None }
+}
+
+priv fn parse_whole(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let seen: u64 = 0
+    for at in 0..text.len() {
+        if text.byte(at) & 0xc0 == 0x80 { continue }
+        if seen == count { return text[0..at].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+fn alsa_devices() -> Vec<AudioOutputDevice> needs { Host } fails { Error } {
+    let library = open_alsa()?
+    defer library.release()
+    let fns = match library.symbols([c"snd_device_name_hint", c"snd_device_name_get_hint", c"snd_device_name_free_hint"]) {
+        .Ok(at) => HintFns { hint: at[0], get: at[1], free: at[2] },
+        .Err(reason) => fail Error.unavailable(.Alsa, reason.clone()),
+    }
+    let hints: u64 = 0
+    let status = sys.Alsa.device_name_hint(fns.hint, -1, c"pcm", mut hints)
+    if status < 0 { fail Error.unavailable(.Alsa, "ALSA device enumeration failed: $status") }
+    if hints == 0 { return [] }
+    defer { let _ = sys.Alsa.device_name_free_hint(fns.free, hints) }
+    let devices: Vec<AudioOutputDevice> = []
+    for index in 0..MAX_ALSA_HINTS {
+        let entry = sys.load_u64(hints + index * 8)
+        if entry == 0 { return devices }
+        if fns.read(entry, c"IOID") == .Some("Input") { continue }
+        let .Some(pcm) = fns.read(entry, c"NAME") else { continue }
+        if pcm is "null" | "default" | "sysdefault" | "pipewire" | "pulse" { continue }
+        let id = "alsa:$pcm"
+        if !valid_device_id(id) || pcm.is_empty() { continue }
+        let description = (fns.read(entry, c"DESC") ?? pcm).replace("\n", " — ")
+        devices.push(AudioOutputDevice { id, name: "${first_chars(description, 1000)} (ALSA)" })
+        if devices.len() > MAX_DEVICES { fail Error.unavailable(.Alsa, "Too many audio output devices") }
+    }
+    fail Error.unavailable(.Alsa, "Too many ALSA PCM hints")
+}
+
+/// The addresses of the alsa-lib functions enumeration calls.
+@derive(Copy)
+priv struct HintFns { hint: u64, get: u64, free: u64 }
+
+/// The hint's text, or `.None` when it is absent or not UTF-8.
+priv fn HintFns.read(f: HintFns, entry: u64, key: std.ffi.CStr) -> Option<str> needs { Host } {
+    let address = sys.Alsa.device_name_get_hint(f.get, entry, key)
+    if address == 0 { return .None }
+    let bytes = sys.load_bytes(address, sys.C.strlen(address))
+    sys.C.free(address)
+    (try std.bytes.to_str(bytes)).ok()
+}
