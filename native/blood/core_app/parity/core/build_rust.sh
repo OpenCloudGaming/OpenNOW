@@ -7,9 +7,13 @@ core=$(cd "$here/../../../../opennow-core" && pwd)
 rm -rf "$out/crate"
 mkdir -p "$out/crate/src"
 for entry in "$core"/src/*; do
-    case "${entry##*/}" in main.rs | bin) ;; *) ln -s "$entry" "$out/crate/src/${entry##*/}" ;; esac
+    case "${entry##*/}" in main.rs | bin | credential_vault.rs) ;; *) ln -s "$entry" "$out/crate/src/${entry##*/}" ;; esac
 done
 sed 's/^fn main() {/#[allow(dead_code)]\nfn core_main() {/' "$core/src/main.rs" > "$out/crate/src/main.rs"
+# The check opens the vault as each system does, whichever system it runs on.
+sed -e 's/^#\[cfg(any(windows, test))\]$//' -e '1,20s/^#\[cfg(windows)\]$//' \
+    -e "/^    pub fn new(data_dir: PathBuf) -> Self {/r $here/driver_vault.rs" \
+    "$core/src/credential_vault.rs" > "$out/crate/src/credential_vault.rs"
 cat "$here/driver.rs" >> "$out/crate/src/main.rs"
 cp "$core/Cargo.toml" "$core/Cargo.lock" "$out/crate/"
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \

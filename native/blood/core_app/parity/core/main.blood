@@ -3,9 +3,9 @@
 namespace core_app.parity.core
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, base.net.Live, core_app.dbus.Sockets } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, base.net.Live, core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain } {
         let bus = core_app.dbus.SessionBus.from_env()
-        try { provide { core_app.keyring.Keyring.SecretService(bus) } { run()? } } catch {
+        try { provide { core_app.keyring.Keyring.System(bus) } { run()? } } catch {
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("input or output failed: $path")
                 1
@@ -88,9 +88,18 @@ priv fn apply(mut store: core_app.settings.SettingsStore, op: str, request: core
     else { store.all() }
 }
 
-priv fn vault(line: str) -> str needs { std.sys.Stdio, std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } {
+priv fn vault(line: str) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } {
     let request = core_app.json.literal(line)
-    let store = core_app.credential_vault.CredentialVault.new(request.index("dir").str_or(""))
+    if !request.index("service").is_null() { return keyring(line) }
+    let dir: str = request.index("dir").str_or("")
+    if request.index("op").str_or("") == "device" {
+        let legacy: str = request.index("legacy").str_or("")
+        return match try core_app.device_identity.load(dir, { => legacy.clone() }) {
+            .Ok(id) => "ok ${core_app.json.string(id).to_text()} []"
+            .Err(e) => "err ${e.message} []"
+        }
+    }
+    let store = core_app.credential_vault.open_for_parity(dir)
     defer store.release()
     let answered: str = answer(try use_vault(store, request))
     "$answered ${core_app.json.strings(store.warnings()).to_text()}"

@@ -126,18 +126,22 @@ priv fn stalled_proxy_dns(scheme: str, cancel: bool) -> u64 needs { base.net.Onl
 }
 
 test "a stalled proxy lookup obeys the resolver deadline" {
-    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, base.net.Detach, std.sys.Env.Empty, SlowDns } {
-        for scheme in ["http", "https", "socks4", "socks5"] {
-            let elapsed = stalled_proxy_dns(scheme, false)?
-            assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
-            assert elapsed < QUEUE_PROBE_TIMEOUT_NS + 1000 * MS
+    provide { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty } {
+        provide { SlowDns } {
+            for scheme in ["http", "https", "socks4", "socks5"] {
+                let elapsed = stalled_proxy_dns(scheme, false)?
+                assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
+                assert elapsed < QUEUE_PROBE_TIMEOUT_NS + 1000 * MS
+            }
         }
     }
 }
 
 test "a cancelled proxy lookup does not wait for the resolution" {
-    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, base.net.Detach, std.sys.Env.Empty, SlowDns } {
-        for scheme in ["http", "https", "socks4", "socks5"] { assert stalled_proxy_dns(scheme, true)? < 500 * MS }
+    provide { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty } {
+        provide { SlowDns } {
+            for scheme in ["http", "https", "socks4", "socks5"] { assert stalled_proxy_dns(scheme, true)? < 500 * MS }
+        }
     }
 }
 

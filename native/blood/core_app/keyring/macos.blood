@@ -1,0 +1,73 @@
+/// The person's default macOS keychain, with the generic passwords of the Rust `keyring` crate 3.6.3.
+namespace core_app.keyring
+
+const USER_DOMAIN: i32 = 0
+const ITEM_NOT_FOUND: i32 = -25300
+
+@target(os: "macos")
+pub shareable extern service Keychain {
+    fn default_for(domain: i32, mut keychain: u64) -> i32 = "SecKeychainCopyDomainDefault";
+    fn find(keychain: u64, service_bytes: u32, @ptr service: [u8], account_bytes: u32, @ptr account: [u8], mut bytes: u32, mut data: u64, mut item: u64) -> i32 = "SecKeychainFindGenericPassword";
+    fn add(keychain: u64, service_bytes: u32, @ptr service: [u8], account_bytes: u32, @ptr account: [u8], bytes: u32, @ptr data: [u8], item: u64) -> i32 = "SecKeychainAddGenericPassword";
+    fn modify(item: u64, attributes: u64, bytes: u32, @ptr data: [u8]) -> i32 = "SecKeychainItemModifyAttributesAndData";
+    fn delete(item: u64) -> i32 = "SecKeychainItemDelete";
+    fn free_content(attributes: u64, data: u64) -> i32 = "SecKeychainItemFreeContent";
+    fn release(object: u64) = "CFRelease";
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+priv struct Password { item: u64, data: u64, bytes: u32 }
+
+priv fn default_keychain() -> u64 needs { Keychain } fails { Error } {
+    let keychain: u64 = 0
+    if Keychain.default_for(USER_DOMAIN, mut keychain) != 0 { fail .Unavailable }
+    keychain
+}
+
+/// The saved item, or `None`. Free it with `password_release`.
+priv fn find_password(keychain: u64, service: str, account: str) -> Option<Password> needs { Keychain } fails { Error } {
+    let p = Password { item: 0, data: 0, bytes: 0 }
+    let status = Keychain.find(keychain, service.len().to_u32(), service, account.len().to_u32(), account, mut p.bytes, mut p.data, mut p.item)
+    if status == ITEM_NOT_FOUND { return .None }
+    if status != 0 { fail .Unavailable }
+    .Some(p)
+}
+
+priv fn password_release(p: Password) needs { Keychain } {
+    let _ = Keychain.free_content(0, p.data)
+    Keychain.release(p.item)
+}
+
+priv fn keychain_get(service: str, account: str) -> Option<str> needs { Keychain } fails { Error } {
+    let keychain = default_keychain()?
+    defer Keychain.release(keychain)
+    let .Some(p) = find_password(keychain, service, account)? else { return .None }
+    defer password_release(p)
+    if p.bytes == 0 { return .Some("") }
+    let out = Vec.filled<u8>(p.bytes.to_u64(), 0)
+    let _ = Keychain.copy_out(mut out, p.data, p.bytes.to_u64())
+    .Some(std.bytes.Bytes.from_vec(out).into_str() catch { _ => fail .NotText })
+}
+
+priv fn keychain_set(service: str, account: str, secret: str) -> () needs { Keychain } fails { Error } {
+    let keychain = default_keychain()?
+    defer Keychain.release(keychain)
+    let bytes = secret.len().to_u32()
+    let status = match try find_password(keychain, service, account) {
+        .Ok(.Some(p)) => {
+            defer password_release(p)
+            Keychain.modify(p.item, 0, bytes, secret)
+        }
+        .Ok(.None) | .Err(_) => Keychain.add(keychain, service.len().to_u32(), service, account.len().to_u32(), account, bytes, secret, 0)
+    }
+    if status != 0 { fail .Unavailable }
+}
+
+priv fn keychain_delete(service: str, account: str) -> () needs { Keychain } fails { Error } {
+    let keychain = default_keychain()?
+    defer Keychain.release(keychain)
+    if find_password(keychain, service, account)? is .Some(p) {
+        defer password_release(p)
+        let _ = Keychain.delete(p.item)
+    }
+}

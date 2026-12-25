@@ -52,6 +52,9 @@ fn parity_settings(store: &mut Option<SettingsStore>, line: &str) -> String {
 
 fn parity_vault(line: &str) -> String {
     let request: Value = serde_json::from_str(line).unwrap();
+    if !request["service"].is_null() {
+        return parity_keyring(line);
+    }
     let directory = PathBuf::from(request["dir"].as_str().unwrap());
     let vault = credential_vault::CredentialVault::new(directory.clone());
     let user = request["user"].as_str().unwrap_or_default();
