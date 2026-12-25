@@ -1,0 +1,159 @@
+/// The search for sessions across an account's regions: four requests at a time, one retry, and a
+/// deadline over all of it.
+namespace core_gfn.cloudmatch
+
+const MILLISECOND: u64 = 1_000_000
+const DISCOVERY_TIMEOUT_NS: u64 = 12_000 * MILLISECOND
+const DISCOVERY_REQUEST_TIMEOUT_NS: u64 = 3_000 * MILLISECOND
+const MAX_DISCOVERY_REGIONS: u64 = 32
+const DISCOVERY_CONCURRENCY: u64 = 4
+/// Pause before a retry that includes a fast failure, such as a reset connection, so it can clear.
+const DISCOVERY_RETRY_DELAY_NS: u64 = 750 * MILLISECOND
+/// Per-request timeout of a retry; a region that answers normally replies well within it.
+const DISCOVERY_RETRY_REQUEST_TIMEOUT_NS: u64 = 1_500 * MILLISECOND
+
+/// How a failed discovery request bears on its retry.
+@derive(Copy, Eq, Show)
+priv enum FailureKind {
+    /// Waited out its timeout, so a retry of it alone needs no pause.
+    Timeout
+    /// A transient HTTP status or another transport failure, such as a body cut short.
+    Transient
+    /// Any other status, an invalid or rejected body, or a request never sent.
+    Final
+}
+
+priv fn is_transient(kind: FailureKind) -> bool { kind != .Final }
+
+priv fn http_failure_kind(status: u16) -> FailureKind { if is_transient_status(status) { .Transient } else { .Final } }
+
+/// A failed regional request: the error for the caller and whether it may be retried.
+priv struct RegionFailure {
+    error: core_gfn.gfn.ServiceError
+    kind: FailureKind
+}
+
+priv fn final_failure(move error: core_gfn.gfn.ServiceError) -> RegionFailure { RegionFailure { error: move error, kind: .Final } }
+
+/// Where a search asks one region for its sessions. A service, because Blood's worker threads cannot
+/// call a closure their caller was given.
+priv shareable service Regions {
+    fn fetch(base: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure>
+}
+
+/// What a search looks for, which decides whether finding nothing is worth a retry.
+@derive(Eq)
+priv enum DiscoveryRetry {
+    Disabled
+    Conflict
+    Seat(str)
+}
+
+priv fn found_session(retry: DiscoveryRetry, sessions: [core_app.json.Value]) -> bool {
+    match retry {
+        .Seat(id) => {
+            for session in sessions { if session.index("sessionId").is_str(id) { return true } }
+            false
+        }
+        .Disabled | .Conflict => sessions.len() > 0
+    }
+}
+
+priv fn discovery_failed() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("session_discovery_failed", "Could not check all GeForce NOW regions for an existing session. Try again.")
+}
+
+/// What is left until `deadline`, 0 once it has passed.
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if deadline > now { deadline - now } else { 0 }
+}
+
+priv fn has_retry_budget(deadline: u64, delay: u64) -> bool needs { std.sys.Clock } {
+    time_left(deadline) > delay + DISCOVERY_RETRY_REQUEST_TIMEOUT_NS
+}
+
+/// No pause when every retried request timed out: those have already waited.
+priv fn retry_delay(kinds: [FailureKind]) -> u64 {
+    for kind in kinds { if kind != .Timeout { return DISCOVERY_RETRY_DELAY_NS } }
+    0
+}
+
+/// Asks every region, then once more the ones that failed in passing if nothing was found. Answers
+/// the sessions, each ID once, and whether every region was checked.
+priv fn discover_sessions_with_status(
+    bases: [std.url.Url]
+    deadline: u64
+    already_incomplete: bool
+    retry: DiscoveryRetry
+) -> (Vec<core_app.json.Value>, bool) needs { Regions, core_app.requests.Current, std.sys.Clock, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+    let every: Vec<u64> = []
+    for i in 0..bases.len() { every.push(i) }
+    let results = fetch_regions(bases, every, deadline, DISCOVERY_REQUEST_TIMEOUT_NS)
+    core_app.requests.check()?
+    let found = false
+    let transient: Vec<u64> = []
+    let kinds: Vec<FailureKind> = []
+    for i in 0..results.len() {
+        match results[i] {
+            .Ok(sessions) => if found_session(retry, sessions) { found = true }
+            .Err(failure) => {
+                if is_auth_failure(failure.error) { fail failure.error.clone() }
+                if is_transient(failure.kind) {
+                    transient.push(i)
+                    kinds.push(failure.kind)
+                }
+            }
+        }
+    }
+    let delay = retry_delay(kinds)
+    if retry != .Disabled && !found && !transient.is_empty() && has_retry_budget(deadline, delay) {
+        core_app.requests.sleep(delay)?
+        let retried = fetch_regions(bases, transient, deadline, DISCOVERY_RETRY_REQUEST_TIMEOUT_NS)
+        core_app.requests.check()?
+        let position: u64 = 0
+        for result in move retried {
+            results[transient[position]] = move result
+            position += 1
+        }
+    }
+    let sessions: Vec<core_app.json.Value> = []
+    let incomplete = already_incomplete
+    for result in move results {
+        match move result {
+            .Ok(listed) => for session in move listed { if !lists_session(sessions, session) { sessions.push(move session) } }
+            .Err(failure) => {
+                if is_auth_failure(failure.error) { fail failure.error.clone() }
+                incomplete = true
+            }
+        }
+    }
+    if sessions.is_empty() && (incomplete || bases.len() == 0) { fail discovery_failed() }
+    (move sessions, !incomplete && bases.len() > 0)
+}
+
+priv fn lists_session(sessions: [core_app.json.Value], session: core_app.json.Value) -> bool {
+    let id = session.index("sessionId").to_value()
+    for known in sessions { if known.index("sessionId").to_value() == id { return true } }
+    false
+}
+
+/// Fetches `bases[index]` for each of `indices` with bounded concurrency, each request limited to
+/// `request_timeout` and the deadline. Results are in the order of `indices`.
+priv fn fetch_regions(
+    bases: [std.url.Url]
+    indices: [u64]
+    deadline: u64
+    request_timeout: u64
+) -> Vec<Result<Vec<core_app.json.Value>, RegionFailure>> needs { Regions, core_app.requests.Current, std.sys.Clock, std.tasks.Tasks } {
+    let request = core_app.requests.current()
+    let results = std.tasks.for_n_bounded(indices.len(), DISCOVERY_CONCURRENCY) { position =>
+        let remaining = time_left(deadline)
+        match move (try request.check()) {
+            .Err(error) => .Err(final_failure(move error))
+            .Ok(_) => if remaining == 0 { .Err(final_failure(discovery_failed())) } else { Regions.fetch(bases[indices[position]], std.num.min(remaining, request_timeout)) }
+        }
+    }
+    core_app.requests.Cancellation.release(move request)
+    results
+}
