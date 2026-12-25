@@ -1,14 +1,14 @@
 namespace core_app.network
 
-/// Looks names up as [[resolve_bounded]] does, so a stalled system resolver cannot hold an HTTP request
-/// past the lookup deadline or a cancellation: `provide { BoundedDns(core_app.requests.current()) }`.
-pub layer BoundedDns(move cancellation: core_app.requests.Cancellation): std.sys.Dns needs { Names, std.sys.Clock } {
-    defer core_app.requests.Cancellation.release(move cancellation)
+/// Ends every lookup after 750 ms. An HTTP client's own limit is its connect timeout.
+priv layer BoundedDns: std.sys.Dns needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, base.net.Detach } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        let addresses = resolve_until(host, 0, cancellation) ?? []
-        if addresses.is_empty() { fail std.sys.DnsError.NotFound { host: host.clone() } }
+        let found = base.net.resolve(host, 0, base.net.Deadline.after(std.time.millis(750)), { => false }) catch {
+            _ => fail std.sys.DnsError.NotFound { host: host.clone() }
+        }
+        found.truncate(MAX_ADDRESSES)
         let names: Vec<str> = []
-        for address in addresses { names.push("${address.ip()}") }
+        for address in found { names.push("${address.ip()}") }
         names
     }
 }
@@ -21,7 +21,7 @@ priv layer Measuring(move token: core_app.requests.Cancellation): core_app.reque
     fn token() -> core_app.requests.Cancellation { token.share() }
 }
 
-pub fn ping_regions(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.tasks.Tasks, Names, core_app.requests.Current } fails { core_app.Failure } {
+pub fn ping_regions(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { core_app.Failure } {
     if core_app.requests.Current.cancelled() { fail core_app.Failure.new("Request cancelled") }
     let regions = params.index("regions")
     if !regions.is_array() { fail core_app.Failure.new("network.regions.ping requires a regions array") }
@@ -55,7 +55,7 @@ priv struct ConnectionIdentity { remote: std.sys.SocketAddr, local_port: u16 }
 /// A local VPN or transparent proxy completes a TCP handshake itself, so only a response from the
 /// origin measures the region, and only on a connection that was open already. Redirects are not
 /// followed: a fast origin must not be charged for a slow target.
-priv fn measure_region(region_url: str, proxy: Option<core_app.proxy.ProxyConfig>) -> core_app.json.Value needs { base.net.Online, std.sys.Env, Names, core_app.requests.Current } {
+priv fn measure_region(region_url: str, proxy: Option<core_app.proxy.ProxyConfig>) -> core_app.json.Value needs { base.net.Online, std.sys.Env, core_app.requests.Current } {
     if core_app.requests.Current.cancelled() { return .Null }
     match try region_endpoint(region_url) {
         .Ok(_) => {}
@@ -69,7 +69,7 @@ priv fn measure_region(region_url: str, proxy: Option<core_app.proxy.ProxyConfig
     }, proxy)
     match move try base.http.Client.new(options) {
         .Ok(client) => {
-            let result = provide { BoundedDns(core_app.requests.current()) } { sample_region(client, region_url) }
+            let result = provide { BoundedDns } { sample_region(client, region_url) }
             base.http.Client.release(move client)
             result
         }

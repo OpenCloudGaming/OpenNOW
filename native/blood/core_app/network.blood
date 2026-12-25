@@ -1,145 +1,28 @@
 /// Region latency over HTTPS, queue latency over TCP, and host lookups with a deadline.
 namespace core_app.network
 
-const RESOLVER_WORKERS: u64 = 32
 const QUEUE_PROBE_TIMEOUT_NS: u64 = 750_000_000
-const CANCEL_CHECK_NS: u64 = 50_000_000
 const MAX_REGIONS: u64 = 32
 const MAX_ADDRESSES: u64 = 8
 
-pub struct ResolveJob {
-    priv host: str
-    priv port: u16
-    priv deadline_ns: u64
-    priv cancellation: core_app.requests.Cancellation
-    priv result: std.sync.Sink<Vec<std.sys.SocketAddr>>
-}
-
-priv fn job_release(move job: ResolveJob) {
-    let ResolveJob { cancellation, result, .. } = move job
-    cancellation.release()
-    std.sync.Sink.release(move result)
-}
-
-/// Threads that look up host names, so a stalled lookup holds one of them and never its caller.
-/// The program opens one at its root and provides [[Names.Pool]] over it.
-pub struct Resolver {
-    priv jobs: std.sync.Channel<ResolveJob>
-    priv workers: Vec<std.sys.Thread<()>>
-}
-
-pub fn Resolver.open() -> Resolver needs { std.sys.Threads, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError } {
-    let resolver = Resolver { jobs: std.sync.Channel.new<ResolveJob>(RESOLVER_WORKERS), workers: Vec.new_linear<std.sys.Thread<()>>() }
-    for i in 0..RESOLVER_WORKERS {
-        let jobs = resolver.jobs.with_receiver { r => std.sync.Receiver.share(r) }
-        match move std.sys.Thread.spawn(move jobs, std.sys.Thread.Options { name: .Some("queue-dns-$i") }, { move jobs => resolve_jobs(move jobs) }) {
-            .Ok(worker) => resolver.workers.push_linear(move worker)
-            .Err(refused) => {
-                let std.sys.Thread.SpawnError { arg, error } = move refused
-                std.sync.Receiver.release(move arg)
-                resolver.close()
-                fail error
-            }
+/// Looks up at most eight addresses within 750 ms. `None` after the deadline or a cancellation; an empty
+/// list when the host has no address.
+pub fn resolve_bounded(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, base.net.Detach, core_app.requests.Current } {
+    if core_app.requests.Current.cancelled() { return .None }
+    let deadline = base.net.Deadline.after(std.time.millis(750))
+    match try base.net.resolve(host, port, deadline, { => core_app.requests.Current.cancelled() }) {
+        .Ok(found) => {
+            let addresses = found.clone()
+            addresses.truncate(MAX_ADDRESSES)
+            .Some(addresses)
         }
-    }
-    resolver
-}
-
-/// A handle for [[Names.Pool]] to send lookups through.
-pub fn Resolver.lookups(resolver: Resolver) -> std.sync.Sink<ResolveJob> { resolver.jobs.sink() }
-
-/// Ends the threads. A lookup already inside the system resolver has to return first.
-pub fn Resolver.close(move resolver: Resolver) {
-    let Resolver { jobs, workers } = move resolver
-    std.sync.Channel.close(jobs)
-    Vec.drain_with(move workers) { move worker => std.sys.Thread.join(move worker) }
-    std.sync.Channel.close_drain(move jobs) { move job => job_release(move job) }
-}
-
-priv fn resolve_jobs(move jobs: std.sync.Receiver<ResolveJob>) needs { std.sys.Dns, std.sys.Clock } {
-    loop {
-        match move (try std.sync.Receiver.recv(jobs)) {
-            .Ok(job) => {
-                if !job.cancellation.cancelled() && std.sys.Clock.now() < job.deadline_ns {
-                    let _ = job.result.try_send(lookup(job.host, job.port))
-                }
-                job_release(move job)
-            }
-            .Err(_) => break
-        }
-    }
-    std.sync.Receiver.release(move jobs)
-}
-
-priv fn lookup(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
-    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(literal) { return [literal] }
-    let names = std.sys.Dns.resolve(host) ?? []
-    let found = std.sys.SocketAddr.from_dns(names, port) ?? []
-    found.truncate(MAX_ADDRESSES)
-    found
-}
-
-priv fn release_lookups(move lookups: std.sync.Sink<ResolveJob>) { std.sync.Sink.release(move lookups) }
-
-/// Where bounded lookups go.
-pub shareable service Names {
-    /// Hands `job` to a free thread; false when all of them are busy and the queue is full.
-    fn submit(move job: ResolveJob) -> bool
-}
-
-/// `provide { Names.Pool(resolver.lookups()) }`.
-pub layer Names.Pool(move lookups: std.sync.Sink<ResolveJob>): Names {
-    defer release_lookups(move lookups)
-    fn submit(move job: ResolveJob) -> bool {
-        match move lookups.try_send(move job) {
-            .Ok(_) => true
-            .Err(refused) => {
-                match move refused { .Full { item } => job_release(move item), .Closed { item } => job_release(move item) }
-                false
-            }
-        }
-    }
-}
-
-/// Looks up at most eight addresses within 750 ms. `None` after the deadline, a cancellation, or
-/// when every lookup thread is busy; an empty list when the host has no address.
-pub fn resolve_bounded(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { Names, core_app.requests.Current, std.sys.Clock } {
-    let cancellation = core_app.requests.current()
-    let addresses = resolve_until(host, port, cancellation)
-    cancellation.release()
-    addresses
-}
-
-priv fn resolve_until(host: str, port: u16, cancellation: core_app.requests.Cancellation) -> Option<Vec<std.sys.SocketAddr>> needs { Names, std.sys.Clock } {
-    if cancellation.cancelled() { return .None }
-    let answer = std.sync.Channel.new<Vec<std.sys.SocketAddr>>(1)
-    let deadline_ns = std.sys.Clock.now() + QUEUE_PROBE_TIMEOUT_NS
-    let accepted = Names.submit(ResolveJob {
-        host: host.clone()
-        port
-        deadline_ns
-        cancellation: cancellation.share()
-        result: answer.sink()
-    })
-    let addresses = if accepted { receive_addresses(answer, deadline_ns, cancellation) } else { Option<Vec<std.sys.SocketAddr>>.None }
-    std.sync.Channel.release(move answer)
-    addresses
-}
-
-priv fn receive_addresses(answer: std.sync.Channel<Vec<std.sys.SocketAddr>>, deadline_ns: u64, cancellation: core_app.requests.Cancellation) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Clock } {
-    loop {
-        let now = std.sys.Clock.now()
-        if now >= deadline_ns || cancellation.cancelled() { return .None }
-        match answer.recv_timeout(std.num.min<u64>(deadline_ns - now, CANCEL_CHECK_NS)) {
-            .Ok(addresses) => return .Some(addresses.clone())
-            .Err(.Closed) => return .None
-            .Err(.Timeout) => {}
-        }
+        .Err(.Dns) => .Some([])
+        .Err(_) => .None
     }
 }
 
 /// The mean of two TCP connect times in milliseconds, after one that only warms up the route.
-pub fn measure_queue_region(region_url: str) -> Option<u64> needs { Names, core_app.requests.Current, std.sys.Net, std.sys.Clock } {
+pub fn measure_queue_region(region_url: str) -> Option<u64> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, std.sys.Net, base.net.Detach, core_app.requests.Current } {
     if core_app.requests.Current.cancelled() { return .None }
     let .Ok(url) = try parse_url(region_url) else { return .None }
     if url.host.is_empty() { return .None }

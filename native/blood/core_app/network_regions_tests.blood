@@ -12,13 +12,11 @@ priv fn measure_loopback(limits: Vec<u64>) -> (core_app.json.Value, Vec<u64>) ne
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let resolver = Resolver.open()?
-    defer resolver.close()
     let finished = std.sync.WaitFlag.new()
     std.sys.Net.set_nonblocking(listener, true)?
     scope {
         let serving = fork { serve(listener, limits, finished) }
-        let measured = provide { Names.Pool(resolver.lookups()), core_app.requests.Current.Detached } { try ping_regions(regions_of("http://127.0.0.1:$port"), core_app.json.empty_object()) }
+        let measured = provide { core_app.requests.Current.Detached } { try ping_regions(regions_of("http://127.0.0.1:$port"), core_app.json.empty_object()) }
         finished.notify_all()
         let counts = std.tasks.Task.join_ok(move serving)
         (measured?.index("results").index_at(0).to_value(), counts)
@@ -108,8 +106,6 @@ priv fn stalled_proxy_dns(scheme: str, cancel: bool) -> u64 needs { base.net.Onl
     defer requests.release()
     let permit = admitted(requests, "dns", "network.regions.ping")?
     defer requests.finish(move permit)
-    let resolver = Resolver.open()?
-    defer resolver.close()
     let proxy = core_app.proxy.normalize_proxy_url("$scheme://proxy.invalid:8080")?
     let client = base.http.Client.new(core_app.proxy.builder_for_config(base.http.Options { timeout: .Some(std.time.seconds(3)), connect_timeout: .Some(std.time.seconds(3)) }, .Some(proxy)))?
     defer base.http.Client.release(move client)
@@ -121,7 +117,7 @@ priv fn stalled_proxy_dns(scheme: str, cancel: bool) -> u64 needs { base.net.Onl
             }
         }
         let started = std.sys.Clock.now()
-        let answered = provide { Names.Pool(resolver.lookups()), core_app.requests.Current.Of(permit.token), BoundedDns(permit.token.share()) } { https_round_trip(client, "http://127.0.0.1:80/probe") }
+        let answered = provide { core_app.requests.Current.Of(permit.token), BoundedDns } { https_round_trip(client, "http://127.0.0.1:80/probe") }
         let elapsed = std.sys.Clock.now() - started
         std.tasks.Task.join_ok(move cancelling)
         assert answered.is_none()
@@ -130,7 +126,7 @@ priv fn stalled_proxy_dns(scheme: str, cancel: bool) -> u64 needs { base.net.Onl
 }
 
 test "a stalled proxy lookup obeys the resolver deadline" {
-    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, std.sys.Env.Empty, SlowDns } {
+    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, base.net.Detach, std.sys.Env.Empty, SlowDns } {
         for scheme in ["http", "https", "socks4", "socks5"] {
             let elapsed = stalled_proxy_dns(scheme, false)?
             assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
@@ -140,21 +136,19 @@ test "a stalled proxy lookup obeys the resolver deadline" {
 }
 
 test "a cancelled proxy lookup does not wait for the resolution" {
-    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, std.sys.Env.Empty, SlowDns } {
+    provide { std.tasks.PoolTasks, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, base.net.Detach, std.sys.Env.Empty, SlowDns } {
         for scheme in ["http", "https", "socks4", "socks5"] { assert stalled_proxy_dns(scheme, true)? < 500 * MS }
     }
 }
 
 test "a cancelled region measurement does not start network work" {
     provide { Offline } {
-        let resolver = Resolver.open()?
-        defer resolver.close()
         let requests = core_app.requests.Requests.new()
         defer requests.release()
         let permit = admitted(requests, "ping", "network.regions.ping")?
         defer requests.finish(move permit)
         requests.cancel("ping")
-        provide { Names.Pool(resolver.lookups()), core_app.requests.Current.Of(permit.token) } {
+        provide { core_app.requests.Current.Of(permit.token) } {
             match try ping_regions(core_app.json.literal(r#"{"regions":[]}"#), core_app.json.empty_object()) {
                 .Ok(_) => assert false
                 .Err(error) => assert error.message == "Request cancelled"
@@ -166,9 +160,7 @@ test "a cancelled region measurement does not start network work" {
 
 /// `ping_regions` with nothing cancelled.
 priv fn ping(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, core_app.Failure } {
-    let resolver = Resolver.open()?
-    defer resolver.close()
-    provide { Names.Pool(resolver.lookups()), core_app.requests.Current.Detached } { ping_regions(params, settings)? }
+    provide { core_app.requests.Current.Detached } { ping_regions(params, settings)? }
 }
 
 test "region measurement bounds stalled responses and runs its regions side by side" {

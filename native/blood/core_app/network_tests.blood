@@ -22,40 +22,16 @@ priv fn accept_silent(listener: std.os.Fd, count: u64) -> u64 needs { std.sys.Ne
 
 test "queue tcp measurement warms up then takes two samples without http" {
     provide { Machine, core_app.requests.Current.Detached } {
-        let resolver = Resolver.open()?
-        defer resolver.close()
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         scope {
             let worker = fork { accept_silent(listener, 3)? }
-            let measured = provide { Names.Pool(resolver.lookups()) } { measure_queue_region("http://127.0.0.1:$port") }
+            let measured = measure_queue_region("http://127.0.0.1:$port")
             let received = worker.join()
             assert measured.is_some()
             assert received == .Ok(0)
         }
-    }
-}
-
-test "a stalled resolution obeys its deadline and cancellation" {
-    provide { Machine } {
-        let answer = std.sync.Channel.new<Vec<std.sys.SocketAddr>>(1)
-        defer std.sync.Channel.release(move answer)
-        let resolver = Resolver.open()?
-        defer resolver.close()
-        let requests = core_app.requests.Requests.new()
-        defer requests.release()
-        let permit = admitted(requests, "dns", "queue.servers.list")?
-        defer requests.finish(move permit)
-        let started = std.sys.Clock.now()
-        assert receive_addresses(answer, started + 20 * MS, permit.token).is_none()
-        assert std.sys.Clock.now() - started < 1000 * MS
-        requests.cancel("dns")
-        assert receive_addresses(answer, std.sys.Clock.now() + 60000 * MS, permit.token).is_none()
-        provide { core_app.requests.Current.Of(permit.token), Names.Pool(resolver.lookups()) } {
-            assert resolve_bounded("unresolvable.invalid", 443).is_none()
-        }
-        assert std.sys.Clock.now() - started < 1000 * MS
     }
 }
 
@@ -74,7 +50,7 @@ test "a cancelled region endpoint does not resolve numeric hosts" {
     }
 }
 
-/// Answers every lookup after `delay_ns`, as a stalled system resolver would.
+/// Answers every lookup late, as a stalled system resolver would.
 priv layer SlowDns: std.sys.Dns {
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } {
         let _ = std.sync.WaitFlag.new().wait_timeout(1500 * MS)
@@ -82,14 +58,33 @@ priv layer SlowDns: std.sys.Dns {
     }
 }
 
-test "a stalled system resolver holds a lookup thread and not the caller" {
-    provide { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, SlowDns, core_app.requests.Current.Detached } {
-        let resolver = Resolver.open()?
-        defer resolver.close()
-        let started = std.sys.Clock.now()
-        provide { Names.Pool(resolver.lookups()) } { assert resolve_bounded("stalled.invalid", 443).is_none() }
-        let elapsed = std.sys.Clock.now() - started
-        assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
-        assert elapsed < QUEUE_PROBE_TIMEOUT_NS + 500 * MS
+priv bundle Stalled = { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Clock.Live, base.net.Detach, SlowDns }
+
+test "a stalled resolution obeys its deadline and cancellation" {
+    provide { Stalled } {
+        let requests = core_app.requests.Requests.new()
+        defer requests.release()
+        let permit = admitted(requests, "dns", "queue.servers.list")?
+        defer requests.finish(move permit)
+        provide { core_app.requests.Current.Of(permit.token) } {
+            let started = std.sys.Clock.now()
+            assert resolve_bounded("stalled.invalid", 443).is_none()
+            let elapsed = std.sys.Clock.now() - started
+            assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
+            assert elapsed < QUEUE_PROBE_TIMEOUT_NS + 500 * MS
+            scope {
+                let cancelling = fork {
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    requests.cancel("dns")
+                }
+                let asked = std.sys.Clock.now()
+                let found = resolve_bounded("stalled.invalid", 443)
+                let waited = std.sys.Clock.now() - asked
+                std.tasks.Task.join_ok(move cancelling)
+                assert found.is_none()
+                assert waited < 500 * MS
+            }
+            assert resolve_bounded("unresolvable.invalid", 443).is_none()
+        }
     }
 }
