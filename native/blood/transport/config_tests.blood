@@ -195,3 +195,9 @@ test "stop causes report operation and os code without endpoints" {
     assert NvstStopCause.WebRtc { operation: "receive", error: "sdp" }.text() == "cause=webrtc operation=receive error=sdp"
     assert "${NvstStopCause.InputDeliveryFailed}" == "cause=input-delivery-failed"
 }
+
+test "parses all supported nvst video codec names" {
+    assert NvstVideoCodec.parse("AVC")? == .H264
+    assert NvstVideoCodec.parse("HEVC")? == .H265
+    assert NvstVideoCodec.parse("AV1")? == .Av1
+}

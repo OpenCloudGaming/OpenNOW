@@ -430,3 +430,11 @@ test "recovered tables keep their published sizes" {
     assert results == 195
     assert notifications == 24
 }
+
+test "control keepalive counters saturate" {
+    let health = ControlKeepaliveHealth { failures: 0xffff_ffff_ffff_ffff, consecutive_failures: 0xffff_ffff, recoveries: 0xffff_ffff_ffff_ffff }
+    health.record(false)
+    assert health.failures == 0xffff_ffff_ffff_ffff && health.consecutive_failures == 0xffff_ffff
+    health.record(true)
+    assert health.recoveries == 0xffff_ffff_ffff_ffff && health.consecutive_failures == 0
+}

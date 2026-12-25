@@ -792,3 +792,12 @@ test "the liveness line gives the idle time of each direction" {
     }
     assert liveness.snapshot(now) == "rx_idle_ms=2100 peer_rx_idle_ms=2100 tx_idle_ms=40 sctp_rx_idle_ms=9500 ice_state=Completed port_unreachable=3 channels_closed=2"
 }
+
+test "gfn local ice credentials match official lengths" {
+    provide { webrtc.Native } {
+        let rtc = create_nvst_bundle_rtc()?
+        let credentials = rtc.local_ice_credentials()
+        rtc.free()
+        assert credentials.ufrag.len() == 4 && credentials.pass.len() == 22
+    }
+}

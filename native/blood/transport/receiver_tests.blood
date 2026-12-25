@@ -647,3 +647,101 @@ test "the assembler notes only the first payload and access unit" {
         "NVST first H264 access unit: frame=1 bytes=6 frameType=None raw=0000000165aa"
     ]
 }
+
+test "video peer range preserves source authentication and replay checks" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""videoPeerPortEnd":5005"#)?
+        defer TestStream.release(move s)
+        let packet = s.seal(start_packet(1, 1, ALL_FLAGS))
+        for source in [address("192.0.2.20", 5003), address("192.0.2.20", 5006), address("192.0.2.21", 5005)] {
+            s.push_sealed(source, packet, 0)
+            assert s.dropped() is .Some(reason) && reason is .UnexpectedSource { .. }
+        }
+        let alternate = address("192.0.2.20", 5005)
+        let corrupted = packet.clone()
+        corrupted[corrupted.len() - 1] ^= 1
+        s.push_sealed(alternate, corrupted, 0)
+        assert s.dropped() == .Some(.AuthenticationFailed)
+        s.push_sealed(alternate, packet, 0)
+        assert s.delivered().len() == 1
+        s.push_sealed(peer(), packet, 0)
+        assert s.dropped() == .Some(.ReplayRejected)
+    }
+}
+
+test "reorder nack excludes packets already buffered after the gap" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        for sequence in [1u16, 3, 4] { s.push(start_packet(sequence, sequence.to_u32(), ALL_FLAGS), 0) }
+        assert s.take_nack(T0) == .Some(NackRange { first: 2, last: 2 })
+        assert s.take_nack(T0) is .None
+    }
+}
+
+test "tunnel packet size is preserved by the handoff and fec receiver" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let size = video_packet_size_for_vpn_mtu(peer().ip(), .Some(1_280))?
+        let s = stream("\"packetSize\":$size")?
+        defer TestStream.release(move s)
+        assert s.receiver.media.config.video_packet_size == size
+        assert s.receiver.media.fec_reorder.shard_len == size + 16
+        let media: Vec<u8> = Vec.filled(size - 16, 0)
+        let packet = build_plaintext_rtp(1, FLAG_SOF | FLAG_EOF, 1, media)
+        assert packet.len() == size + 16
+        assert s.seal(packet).len() + 20 + 8 <= 1_280
+    }
+}
+
+test "an incomplete first keyframe does not end the grace before a complete one" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        s.push(start_packet(900, 1, FLAG_SOF | FLAG_CONTAINS_PIC_DATA), 0)
+        assert s.events.is_empty() && s.receiver.poll_frame_progress(T0, POLICY) is .None
+        assert s.receiver.poll_frame_progress(T0 + 2 * SECOND, POLICY) == .Some(asked(2 * SECOND))
+        assert s.keyframe_pending()
+        let missing_middle = build_plaintext_rtp(901, FLAG_EOF, 1, [0xaa])
+        missing_middle.put_u32_le(16, 902 << 8)
+        s.push(missing_middle, 2_400 * MS)
+        assert s.events.len() == 1 && s.dropped() == .Some(.FrameDiscontinuity)
+        assert s.receiver.poll_frame_progress(T0 + 2_400 * MS, POLICY) is .None
+        assert s.receiver.frame_progress().stage == .KeyframePending && s.keyframe_pending()
+        s.deliver(start_packet(902, 2, ALL_FLAGS), 2_800 * MS)
+        assert s.events.len() == 2 && s.events[0] == .FrameProgressResumed
+        assert s.delivered() == [seen_frame(2, true, false)]
+        assert !s.keyframe_pending() && s.receiver.poll_frame_progress(T0 + 2_800 * MS, POLICY) is .None
+    }
+}
+
+test "resumed progress is reported once when an episode closes on assembly" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream("")?
+        defer TestStream.release(move s)
+        let closed_at: Vec<u64> = []
+        for index in 0u64..20 {
+            let packet = if index < 6 { partial_packet(index.to_u16(), 1) } else { plain_frame(8_000 + index.to_u16(), 1, 0x65) }
+            s.deliver(packet, index * 400 * MS)
+            if s.resumed() { closed_at.push(index) }
+            let _ = s.receiver.poll_frame_progress(T0 + index * 400 * MS, POLICY)
+            if index == 5 { assert s.receiver.frame_progress().stage == .KeyframePending }
+        }
+        assert closed_at == [6]
+        assert s.receiver.frame_progress().assembled_frames_total == 14
+        assert s.receiver.frame_progress().stage == .Tracking
+    }
+}
+
+test "qos warmup and new sessions keep independent baselines" {
+    let f = NvstFeedbackState {}
+    f.completed_frame_bytes = 500_000
+    let warmup = f.qos_report_at(QosReport {}, 0, T0)
+    assert word(warmup, 44) == 0 && warmup.bytes_received == 500_000
+    f.completed_frame_bytes = 1_000_000
+    let warmed_up = f.qos_report_at(warmup, 0, T0)
+    assert word(warmed_up, 48) == 0 && word(warmed_up, 44) == 0
+    let next = NvstFeedbackState {}
+    let report = next.qos_report_at(QosReport {}, 0, T0)
+    assert report.sequence == 1 && report.sender_frame_number == 0
+    for at in [16u64, 36, 44, 48] { assert word(report, at) == 0 }
+}

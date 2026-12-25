@@ -1,0 +1,156 @@
+/// Handing frames to the decoder's queue, from `lib.rs`, `nvst.rs` and `nvst_sender_timing_tests.rs`.
+namespace transport
+
+/// A worker without a thread, with the queues it fills.
+linear struct Delivery {
+    worker: ReceiverWorker
+    control: NvstUdpReceiverControl
+    frames: std.sync.Channel<EncodedMediaFrame>
+    events: std.sync.Channel<NvstReceiveEvent>
+    delivery: MediaDelivery
+}
+
+priv fn delivery(room: u64) -> Delivery needs { Live } fails { UdpError, std.json.Bad, NvstConfigError } {
+    let settings = config("")?
+    let feedback = settings.new_feedback(PresentationTimingState.new())
+    let reader = local_reader() catch { e => { (move feedback).release(); fail e } }
+    let frames = std.sync.Channel.new<EncodedMediaFrame>(room)
+    let events = std.sync.Channel.unbounded<NvstReceiveEvent>()
+    let setup = NvstReceiverSetup.new(move settings, move feedback, frames.sink(), events.sink())
+    let (control, worker) = receiver_worker(move reader, move setup, Connection { rtc: .None, hid: .None, upstream_ready: .None })
+    Delivery { worker: move worker, control: move control, frames: move frames, events: move events, delivery: MediaDelivery {} }
+}
+
+fn Delivery.release(move d: Delivery) needs { Live } {
+    let Delivery { worker, control, frames, events, .. } = move d
+    worker.finish()
+    control.release()
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move events)
+}
+
+fn Delivery.forward(mut d: Delivery, move frame: EncodedVideoAccessUnit) -> bool { d.delivery.forward(d.worker, std.perf.now_ns(), .Frame(move frame)) }
+
+fn Delivery.timings(d: Delivery) -> FrameStageTimings { d.worker.feedback.with({ mut f => f.frame_stage_timings() }) }
+
+priv fn keyframe(index: u32) -> EncodedVideoAccessUnit {
+    let frame = access_unit(index, .None)
+    frame.timestamp = index * 3_000
+    frame.keyframe = true
+    frame.bytes = [0, 0, 0, 1, 0x26]
+    frame
+}
+
+priv fn media_frame(byte: u8) -> EncodedMediaFrame {
+    EncodedMediaFrame {
+        mid: "video", codec: "H264", payload: [byte], frame_index: .None, sender_timing: .None, rtp_timestamp: 0, clock_rate_hz: 90_000
+        channels: .None, received_at_us: 0, keyframe: true, contiguous: true, ssrc: .None
+    }
+}
+
+test "media delivery preserves the payload and reports a full or closed queue" {
+    let queue = std.sync.Channel.new<EncodedMediaFrame>(1)
+    let sink = queue.sink()
+    assert (try deliver_media_frame(sink, media_frame(7))).is_ok()
+    assert (try deliver_media_frame(sink, media_frame(8))) == .Err(.MediaConsumerBackpressured)
+    assert queue.try_recv() is .Ok(delivered) && delivered.payload == [7]
+    std.sync.Channel.release(move queue)
+    assert (try deliver_media_frame(sink, media_frame(9))) == .Err(.MediaConsumerClosed)
+    std.sync.Sink.release(move sink)
+}
+
+test "video delivery preserves the server frame index for feedback" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let d = delivery(1)?
+        defer d.release()
+        assert d.forward(access_unit(2_417, .None))
+        let .Ok(delivered) = d.frames.try_recv() else { assert false; return }
+        assert delivered.frame_index == .Some(2_417)
+        assert d.timings().pending_deliveries == 1
+    }
+}
+
+priv linear struct Decoder { frames: std.sync.Channel<EncodedMediaFrame>, feedback: SharedNvstFeedback, count: u64, accepted: std.sync.Sink<u64> }
+
+/// Takes the frames and says so at once, like the engine's decode thread.
+priv fn Decoder.run(move d: Decoder) {
+    let Decoder { frames, feedback, count, accepted } = move d
+    let taken: u64 = 0
+    while taken < count {
+        let .Ok(frame) = frames.recv_timeout(2 * webrtc.NS_PER_SEC) else { break }
+        feedback.with({ mut f => f.publish_accepted_frame(frame.frame_index ?? 0, frame.payload.len().to_u32(), std.perf.now_ns()) })
+        taken += 1
+    }
+    let _ = accepted.try_send(taken)
+    std.sync.Sink.release(move accepted)
+    std.sync.Channel.release(move frames)
+    (move feedback).release()
+}
+
+test "consumer admission before the assembly call returns still matches" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let count: u64 = 64
+        let d = delivery(count)?
+        defer d.release()
+        let accepted = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move accepted)
+        let frames = move std.mem.replace(mut d.frames, std.sync.Channel.new<EncodedMediaFrame>(1))
+        let decoder = Decoder { frames: move frames, feedback: d.worker.feedback.share(), count, accepted: accepted.sink() }
+        match move std.sys.Thread.spawn(move decoder, std.sys.Thread.Options {}, { move c => c.run() }) {
+            .Ok(thread) => {
+                for index in 1..count + 1 { assert d.forward(keyframe(index.to_u32())) }
+                thread.join()
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.run()
+            }
+        }
+        assert accepted.try_recv() == .Ok(count)
+        let timings = d.timings()
+        assert timings.unmatched_admissions == 0
+        assert timings.admitted_frames_total == count
+        assert timings.pending_deliveries == 0
+        assert timings.delivery_to_admission is .Some(summary) && summary.max_ms >= 0.0
+    }
+}
+
+test "transient video consumer backpressure does not stop receiver" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let d = delivery(1)?
+        defer d.release()
+        assert d.forward(keyframe(1))
+        assert d.forward(keyframe(2))
+        assert d.events.try_recv() == .Ok(.Dropped { reason: .MediaConsumerBackpressured })
+        assert d.delivery.delivery_gap
+        assert d.frames.try_recv() is .Ok(first) && first.contiguous
+        let timings = d.timings()
+        assert timings.pending_deliveries == 1
+        assert timings.assembled_frames_total == 2
+        assert timings.undelivered_frames_total == 1
+        assert d.forward(keyframe(3))
+        assert d.frames.try_recv() is .Ok(third) && !third.contiguous
+        assert !d.delivery.delivery_gap
+        assert d.forward(keyframe(4))
+        assert d.frames.try_recv() is .Ok(fourth) && fourth.contiguous
+    }
+}
+
+test "synthetic sender metadata is forwarded with unchanged rtp timestamp" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let d = delivery(1)?
+        defer d.release()
+        let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+        for legacy in [false, true] {
+            let payload: Vec<u8> = if legacy { b"\x01\x00\x00\x02\x09\x00\x00\x00\x12" } else { extended(sender_prefix().view_of()[12..]) }
+            let frame = assembler.whole_frame(whole(1), payload)?
+            let expected = frame.sender_timing
+            assert expected is .None == legacy
+            assert d.forward(move frame)
+            let .Ok(delivered) = d.frames.try_recv() else { assert false; return }
+            assert delivered.sender_timing == expected
+            assert delivered.rtp_timestamp == 90_000 && delivered.clock_rate_hz == 90_000
+            assert delivered.frame_index == .Some(1)
+        }
+    }
+}

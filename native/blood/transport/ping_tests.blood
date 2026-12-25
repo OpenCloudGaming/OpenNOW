@@ -193,3 +193,41 @@ test "a mapped ipv6 address is masked with the transaction too" {
     let value = xor_mapped_address(source, repeated(0xff))
     assert value == hex("0002329E0113A9FAFFFFFFFFFFFFFFFFFFFFFFFE")
 }
+
+priv fn UdpKeepaliveState.fail_with(mut k: UdpKeepaliveState, kind: str, os_code: Option<i32>, id: u8, now: u64) -> bool needs { protocol.log.LogSink } {
+    let error = UdpError { kind: kind.clone(), os_code, message: "injected" }
+    (try k.record_send(.Err(move error), .Some(repeated(id)), now, MIN_TIMEOUT_MS * NS_PER_MS, "video-natt-send", 0)).is_ok()
+}
+
+test "video keepalive records only successful sends and resets failure budget" {
+    provide { protocol.log.LogSink } {
+        let budget = MIN_TIMEOUT_MS * NS_PER_MS
+        let k = UdpKeepaliveState {}
+        assert k.fail_with("Uncategorized", .Some(NO_BUFFERS), 0, START)
+        assert k.fail_with("Interrupted", .None, 1, START)
+        assert k.fail_with("WouldBlock", .None, 2, START)
+        assert k.fail_with("ConnectionReset", .None, 3, START)
+        assert k.pings_sent == 0 && k.ping_tracker.pending.is_empty()
+        assert k.first_failure == .Some(START) && k.failed_attempts == 4 && k.deferred_total == 3
+        let sent_at = START + budget - NS_PER_MS
+        k.record_send(.Ok(()), .Some(repeated(9)), sent_at, budget, "video-natt-send", 0)?
+        assert k.first_failure is .None && k.failed_attempts == 0 && k.pings_sent == 1
+        assert k.ping_tracker.pending.len() == 1 && k.ping_tracker.pending[0].at == sent_at
+        assert k.fail_with("Uncategorized", .Some(NO_BUFFERS), 10, START + budget)
+        assert k.first_failure == .Some(START + budget)
+        assert !k.fail_with("Uncategorized", .Some(NO_BUFFERS), 11, START + 2 * budget)
+        assert k.pings_sent == 1 && k.ping_tracker.pending.len() == 1
+    }
+}
+
+test "video keepalive icmp errors do not create tracking or extend resource deadline" {
+    provide { protocol.log.LogSink } {
+        let k = UdpKeepaliveState {}
+        assert k.fail_with("ConnectionReset", .None, 1, START)
+        assert k.first_failure is .None && k.failed_attempts == 0 && k.pings_sent == 0
+        assert k.ping_tracker.pending.is_empty()
+        assert k.fail_with("Uncategorized", .Some(NO_BUFFERS), 2, START)
+        assert !k.fail_with("ConnectionReset", .None, 3, START + MIN_TIMEOUT_MS * NS_PER_MS)
+        assert k.ping_tracker.pending.is_empty()
+    }
+}

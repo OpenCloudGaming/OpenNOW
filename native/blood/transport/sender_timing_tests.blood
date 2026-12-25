@@ -1,0 +1,459 @@
+/// The sender's frame header, from `nvst_sender_timing_tests.rs`. The one Rust test missing here, about
+/// handing the metadata on, is in `media_delivery_tests.blood`.
+namespace transport
+
+priv const SENDER_CODECS: [NvstVideoCodec; 3] = [.Av1, .H264, .H265]
+
+priv fn sender_prefix() -> Vec<u8> {
+    b"\x81\x08\x01\x02\x78\x56\x34\x12\x11\x00\x00\x00\x00\x02\x01\x00\x01\x01\x02\x08\x00\xd2\x02\x96\x49\x00\x00\x00\x00"
+}
+
+priv fn record(mut extensions: Vec<u8>, tag: u16, value: [u8]) {
+    extensions.push_u16_le(tag)
+    extensions.push_u16_le(value.len().to_u16())
+    extensions.push_bytes(value)
+}
+
+/// One length record.
+priv fn length_record(length: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    record(mut out, 0x202, le32(length))
+    out
+}
+
+priv fn le32(value: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(value)
+    out
+}
+
+priv fn le64(value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(value)
+    out
+}
+
+/// A frame that ends in the two coded bytes 0x12 0x00.
+priv fn extended(extensions: [u8]) -> Vec<u8> {
+    let payload = sender_prefix().slice(0, 8)
+    payload.push_u32_le(extensions.len().to_u32())
+    payload.push_bytes(extensions)
+    payload.push_bytes(b"\x12\x00")
+    payload
+}
+
+priv fn whole(frame_index: u32) -> NvVideoPacket { video_header(1, frame_index, FLAG_SOF | FLAG_EOF) }
+
+priv fn joined(first: [u8], second: [u8]) -> Vec<u8> {
+    let out = first.to_vec()
+    out.push_bytes(second)
+    out
+}
+
+/// What a push ends in: a frame, nothing yet, or a reason.
+@derive(Eq)
+priv enum Pushed {
+    Frame { frame: EncodedVideoAccessUnit }
+    Waiting
+    Refused { reason: NvstDropReason }
+}
+
+priv fn VideoAccessUnitAssembler.take(mut a: VideoAccessUnitAssembler, header: NvVideoPacket, payload: [u8]) -> Pushed {
+    try {
+        let unit = a.push(header, 90_000, payload)?
+        if move unit is .Some(frame) { .Frame(move frame) } else { .Waiting }
+    } catch { reason => .Refused(reason) }
+}
+
+fn VideoAccessUnitAssembler.whole_frame(mut a: VideoAccessUnitAssembler, header: NvVideoPacket, payload: [u8]) -> EncodedVideoAccessUnit fails { NvstDropReason } {
+    match move a.take(header, payload) {
+        .Frame(frame) => frame
+        .Waiting => fail .Stopped
+        .Refused { reason } => fail reason
+    }
+}
+
+priv fn VideoAccessUnitAssembler.is_empty(a: VideoAccessUnitAssembler) -> bool { a.bytes.is_empty() && a.current_frame is .None }
+
+priv fn header_refusal(codec: NvstVideoCodec, payload: [u8]) -> Option<NvstDropReason> {
+    try {
+        let _ = assembled_video_payload(codec, payload)?
+        .None
+    } catch { reason => .Some(reason) }
+}
+
+priv fn timing_of(capture_time_us: u32, sender_paced: Option<u8>, presentation_time_us: Option<u64>) -> Option<SenderFrameTiming> {
+    .Some(SenderFrameTiming { capture_time_us, sender_paced, presentation_time_us })
+}
+
+test "synthetic 29 byte sender prefix preserves codec boundary" {
+    assert sender_prefix().len() == 29
+    let codec: Vec<u8> = b"\x12\x00\x32\x01\xaa"
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    let frame = assembler.whole_frame(whole(9), joined(sender_prefix(), codec))?
+    assert frame.bytes == codec
+    assert frame.timestamp == 90_000
+    assert frame.frame_type == .Some(.I)
+    assert frame.sender_timing == timing_of(0x1234_5678, .Some(1), .Some(1_234_567_890))
+}
+
+test "synthetic sender fields preserve raw values without rtp conversion" {
+    let flags: [u8; 4] = [0, 1, 7, 255]
+    for flag in flags {
+        let extensions: Vec<u8> = []
+        record(mut extensions, 0x200, [flag, 0xaa])
+        record(mut extensions, 0x201, b"\x08\x07\x06\x05\x04\x03\x02\x01\xff")
+        let payload = extended(extensions)
+        payload[3] = 0xf2
+        payload.put_u32_le(4, 0xffff_ffff)
+        let parsed = assembled_video_payload(.Av1, payload)?
+        assert parsed.frame_type == .Some(.I)
+        assert payload.view_of()[parsed.offset..].eq(b"\x12\x00")
+        assert parsed.sender_timing == timing_of(0xffff_ffff, .Some(flag), .Some(0x0102_0304_0506_0708))
+    }
+}
+
+test "synthetic sender extensions accept any order unknowns and last complete duplicates" {
+    for reverse in [false, true] {
+        let records: Vec<Vec<u8>> = []
+        for i in 0..6 {
+            let one: Vec<u8> = []
+            match i {
+                0 => record(mut one, 0x200, [3])
+                1 => record(mut one, 0x201, le64(111))
+                2 => record(mut one, 0x777, b"\x00\x00\x01\x65")
+                3 => record(mut one, 0, [])
+                4 => record(mut one, 0x200, [9])
+                _ => record(mut one, 0x201, le64(222))
+            }
+            records.push(move one)
+        }
+        let extensions: Vec<u8> = []
+        for i in 0..6 { extensions.push_bytes(records[if reverse { 5 - i } else { i }]) }
+        let payload = extended(extensions)
+        let parsed = assembled_video_payload(.Av1, payload)?
+        assert payload.view_of()[parsed.offset..].eq(b"\x12\x00")
+        let paced: u8 = if reverse { 3 } else { 9 }
+        let shown: u64 = if reverse { 111 } else { 222 }
+        assert parsed.sender_timing == timing_of(0x1234_5678, .Some(paced), .Some(shown))
+    }
+}
+
+test "synthetic sender prefix without extensions and with empty extensions" {
+    let sizes: [u8; 3] = [8, 13, 255]
+    for has_extensions in [false, true] {
+        for size in sizes {
+            let payload: Vec<u8> = Vec.filled(size.to_u64(), 0xaa)
+            let start: [u8; 8] = [if has_extensions { 0x81 } else { 1 }, size, 255, 0xf2, 0, 0, 0, 0]
+            for i in 0..8 { payload[i] = start[i] }
+            if has_extensions { payload.push_u32_le(0) }
+            payload.push(0x12)
+            let parsed = assembled_video_payload(.Av1, payload)?
+            assert payload.view_of()[parsed.offset..].eq(b"\x12")
+            assert parsed.sender_timing == timing_of(0, .None, .None)
+            assert parsed.frame_type == .Some(.I)
+        }
+    }
+}
+
+test "synthetic optional metadata fields preserve absence and explicit zero" {
+    let paced: Vec<u8> = []
+    record(mut paced, 0x200, [0])
+    assert assembled_video_payload(.Av1, extended(paced))?.sender_timing == timing_of(0x1234_5678, .Some(0), .None)
+    let shown: Vec<u8> = []
+    record(mut shown, 0x201, le64(0))
+    assert assembled_video_payload(.Av1, extended(shown))?.sender_timing == timing_of(0x1234_5678, .None, .Some(0))
+}
+
+test "synthetic base capture is never interpreted as a legacy av1 length hint" {
+    let suffix: Vec<u8> = b"\x12\x00\x32\x01\xaa\xbb"
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    let frame = assembler.whole_frame(whole(1), joined(b"\x01\x08\x01\x02\x0b\x00\x00\x00", suffix))?
+    assert frame.bytes == suffix
+    assert frame.sender_timing == timing_of(11, .None, .None)
+}
+
+test "synthetic unidentified version retains legacy annex b without metadata" {
+    let payload: Vec<u8> = b"\x02\x08\x01\x02\x78\x56\x34\x12\x00\x00\x00\x01\x65"
+    let parsed = assembled_video_payload(.H264, payload)?
+    assert parsed.offset == 8
+    assert parsed.sender_timing is .None
+}
+
+test "synthetic sender prefix rejects every truncation and empty codec" {
+    let prefix = sender_prefix()
+    for codec in SENDER_CODECS {
+        for end in 0..prefix.len() + 1 { assert header_refusal(codec, prefix.view_of()[..end]) is .Some(_) }
+        for size in 1..8 {
+            let payload: Vec<u8> = b"\x01\x00\x00\x02\x00\x00\x01\x65\x00\x00\x00\x01\x65"
+            payload[1] = size.to_u8()
+            assert header_refusal(codec, payload) is .Some(_)
+        }
+    }
+}
+
+test "synthetic identified prefix never scans for annex b inside metadata" {
+    let payload = sender_prefix()
+    payload.put_u32_le(4, 0x6501_0000)
+    payload.put_u32_le(8, 1025)
+    payload.push_bytes(b"\x00\x00\x00\x01\x65")
+    for codec in SENDER_CODECS {
+        let assembler = VideoAccessUnitAssembler.new(codec, 4096)
+        assert assembler.take(whole(1), payload) is .Refused { .. }
+        assert assembler.is_empty()
+    }
+}
+
+test "synthetic truncated extended header rejects original picture flag fixture" {
+    let assembler = VideoAccessUnitAssembler.new(.H264, 4096)
+    assert assembler.take(whole(12), b"\x81\x08\x00\x00\x00\x01\x61\xaa") == .Refused(.MalformedFrameHeader)
+}
+
+test "synthetic sender extensions reject short tags incomplete records and oversize" {
+    let tags: [u16; 2] = [0x200, 0x201]
+    for tag in tags {
+        let minimum: u64 = if tag == 0x200 { 1 } else { 8 }
+        for length in 0..minimum {
+            let extensions: Vec<u8> = []
+            let value: Vec<u8> = Vec.filled(length, 0)
+            record(mut extensions, tag, value)
+            assert header_refusal(.Av1, extended(extensions)) is .Some(_)
+        }
+    }
+    for trailing in 1..4 {
+        let zeros: Vec<u8> = Vec.filled(trailing, 0)
+        assert header_refusal(.Av1, extended(zeros)) is .Some(_)
+    }
+    let cut: [u16; 3] = [0x200, 0x201, 0x777]
+    for tag in cut {
+        let extensions: Vec<u8> = []
+        extensions.push_u16_le(tag)
+        extensions.push_u16_le(0xffff)
+        assert header_refusal(.Av1, extended(extensions)) is .Some(_)
+    }
+    let lengths: [u32; 2] = [1025, 0xffff_ffff]
+    for length in lengths {
+        let payload = extended([])
+        payload.put_u32_le(8, length)
+        assert header_refusal(.Av1, payload) is .Some(_)
+    }
+    for kind in 0..3 {
+        let extensions: Vec<u8> = []
+        record(mut extensions, 0x200, [1])
+        record(mut extensions, 0x201, le64(99))
+        match kind {
+            0 => extensions.push_bytes(b"\x00\x02\x00\x00")
+            1 => extensions.push_bytes(b"\x01\x02\x07\x00\x00\x00\x00\x00\x00\x00\x00")
+            _ => extensions.push_bytes(b"\x00\x02\x01")
+        }
+        assert header_refusal(.Av1, extended(extensions)) is .Some(_)
+    }
+}
+
+priv fn coded_suffix(codec: NvstVideoCodec) -> Vec<u8> {
+    match codec {
+        .Av1 => b"\x12\x00\x32\x01\xaa"
+        .H264 => b"\x00\x00\x00\x01\x65\xaa"
+        .H265 => b"\x00\x00\x00\x01\x26\x01\xaa"
+    }
+}
+
+test "synthetic sender prefix splits at every packet boundary" {
+    for codec in SENDER_CODECS {
+        let suffix = coded_suffix(codec)
+        let payload = joined(sender_prefix(), suffix)
+        for split in 0..payload.len() + 1 {
+            let assembler = VideoAccessUnitAssembler.new(codec, 4096)
+            assert assembler.take(video_header(1, 9, FLAG_SOF), payload.view_of()[..split]) is .Waiting
+            let frame = assembler.whole_frame(video_header(1, 9, FLAG_EOF), payload.view_of()[split..])?
+            assert frame.bytes == suffix
+            assert frame.sender_timing == timing_of(0x1234_5678, .Some(1), .Some(1_234_567_890))
+            assert frame.frame_type == .Some(.I)
+        }
+        let assembler = VideoAccessUnitAssembler.new(codec, 4096)
+        for i in 0..payload.len() - 1 {
+            let flags = if i == 0 { FLAG_SOF } else { 0 }
+            assert assembler.take(video_header(1, 9, flags), [payload[i]]) is .Waiting
+        }
+        assert assembler.whole_frame(video_header(1, 9, FLAG_EOF), [payload[payload.len() - 1]])?.bytes == suffix
+    }
+}
+
+test "synthetic sender prefix retains codec and raw assembly limits" {
+    let extensions: Vec<u8> = []
+    let filler: Vec<u8> = Vec.filled(1020, 0)
+    record(mut extensions, 0x777, filler)
+    assert extensions.len() == MAX_SENDER_EXTENSION_BYTES
+    let payload: Vec<u8> = Vec.filled(255, 0)
+    let start: [u8; 8] = [0x81, 255, 1, 2, 0x78, 0x56, 0x34, 0x12]
+    for i in 0..8 { payload[i] = start[i] }
+    payload.push_u32_le(1024)
+    payload.push_bytes(extensions)
+    assert payload.len() == MAX_ASSEMBLED_FRAME_PREFIX_BYTES
+    payload.push(0x12)
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 1)
+    let frame = assembler.whole_frame(whole(1), payload)?
+    assert frame.bytes.view_of().eq(b"\x12")
+    assert frame.sender_timing == timing_of(0x1234_5678, .None, .None)
+    payload.push(0x34)
+    let too_large: Pushed = .Refused(.AccessUnitTooLarge { limit: 1 })
+    assert assembler.take(whole(2), payload) == too_large
+    assert assembler.take(whole(3), joined(extended([]), b"\x56")) == too_large
+    let most: Vec<u8> = Vec.filled(MAX_ASSEMBLED_FRAME_PREFIX_BYTES + 1, 0)
+    assert assembler.take(video_header(1, 4, FLAG_SOF), most) is .Waiting
+    assert assembler.take(video_header(1, 4, 0), [0]) == too_large
+    assert assembler.is_empty()
+}
+
+test "synthetic sender metadata does not leak across reset failure or legacy frames" {
+    let payload = joined(sender_prefix(), b"\x12")
+    let head = payload.slice(0, 25)
+    let tail = payload.view_of()[25..]
+    let lost: Pushed = .Refused(.AwaitingStartOfFrame)
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    assert assembler.whole_frame(whole(1), payload)?.sender_timing is .Some(_)
+    assert assembler.take(video_header(1, 2, FLAG_SOF), head) is .Waiting
+    assembler.reset()
+    assert assembler.take(video_header(1, 2, FLAG_EOF), tail) == lost
+    assert assembler.take(video_header(1, 3, FLAG_SOF), head) is .Waiting
+    assert assembler.take(video_header(1, 4, FLAG_EOF), tail) == lost
+    assert assembler.take(whole(5), payload.view_of()[..29]) is .Refused { .. }
+    assert assembler.take(video_header(1, 6, FLAG_SOF), head) is .Waiting
+    for index in 7..9 {
+        let frame = assembler.whole_frame(whole(index.to_u32()), b"\x01\x00\x00\x02\x09\x00\x00\x00\x12")?
+        assert frame.sender_timing is .None
+        assert frame.bytes.view_of().eq(b"\x12")
+    }
+    assert assembler.whole_frame(whole(9), payload)?.sender_timing == timing_of(0x1234_5678, .Some(1), .Some(1_234_567_890))
+}
+
+test "synthetic legacy av1 headers keep short and compact length hints without metadata" {
+    let compact = extended_av1(3, b"\x12\x34\x56\x00\x00\x00")
+    let short: Vec<u8> = b"\x01\x00\x00\x02\x0b\x00\x00\x00\x12\x34\x56\x00\x00\x00"
+    for use_compact in [true, false] {
+        let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+        let frame = assembler.whole_frame(whole(1), if use_compact { compact } else { short })?
+        assert frame.bytes.view_of().eq(b"\x12\x34\x56")
+        assert frame.sender_timing is .None
+    }
+    for split in 0..20 {
+        let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+        assert assembler.take(video_header(1, 1, FLAG_SOF), compact.view_of()[..split]) is .Waiting
+        let frame = assembler.whole_frame(video_header(1, 1, FLAG_EOF), compact.view_of()[split..])?
+        assert frame.bytes.view_of().eq(b"\x12\x34\x56")
+        assert frame.sender_timing is .None
+    }
+}
+
+test "synthetic legacy av1 padding keeps existing codec size limit semantics" {
+    let short: Vec<u8> = b"\x01\x00\x00\x02\x0b\x00\x00\x00\x12\x34\x56"
+    short.resize_u8(1500, 0)
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 3)
+    let frame = assembler.whole_frame(whole(1), short)?
+    assert frame.bytes.view_of().eq(b"\x12\x34\x56")
+    assert frame.sender_timing is .None
+    let too_large: Pushed = .Refused(.AccessUnitTooLarge { limit: 3 })
+    assert assembler.take(whole(2), extended_av1(3, b"\x12\x34\x56\x00")) == too_large
+    assert assembler.is_empty()
+    let zeros: Vec<u8> = Vec.filled(3 + MAX_ASSEMBLED_FRAME_PREFIX_BYTES + MAX_NVST_VIDEO_PACKET_SIZE + 1, 0)
+    assert assembler.take(whole(3), zeros) == too_large
+}
+
+test "synthetic av1 length tag uses shape observed in real hevc capture" {
+    let codec = coded_suffix(.Av1)
+    let payload = joined(b"\x81\x08\x01\x02\x44\x33\x22\x11\x08\x00\x00\x00\x02\x02\x04\x00\x05\x00\x00\x00", codec)
+    assert payload.len() == 25
+    payload.resize_u8(42, 0)
+    for split in 0..payload.len() + 1 {
+        let assembler = VideoAccessUnitAssembler.new(.Av1, codec.len())
+        assert assembler.take(video_header(1, 1, FLAG_SOF), payload.view_of()[..split]) is .Waiting
+        let frame = assembler.whole_frame(video_header(1, 1, FLAG_EOF), payload.view_of()[split..])?
+        assert frame.bytes == codec
+        assert frame.sender_timing == timing_of(0x1122_3344, .None, .None)
+    }
+}
+
+test "synthetic av1 length tag skips unknowns and uses last complete duplicate" {
+    let extensions = length_record(999)
+    record(mut extensions, 0x777, [0xaa])
+    record(mut extensions, 0x200, [7])
+    record(mut extensions, 0x778, [1, 2, 3])
+    record(mut extensions, 0x201, le64(123))
+    record(mut extensions, 0x202, b"\x02\x00\x00\x00\xff")
+    record(mut extensions, 0x779, [])
+    let payload = extended(extensions)
+    payload.resize_u8(payload.len() + 1500, 0)
+    assert assembled_video_payload(.Av1, payload)?.expected_access_unit_length == .Some(2)
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 2)
+    let frame = assembler.whole_frame(whole(1), payload)?
+    assert frame.bytes.view_of().eq(b"\x12\x00")
+    assert frame.sender_timing == timing_of(0x1234_5678, .Some(7), .Some(123))
+    let next = assembler.whole_frame(whole(2), extended([]))?
+    assert next.bytes.view_of().eq(b"\x12\x00")
+    assert next.sender_timing == timing_of(0x1234_5678, .None, .None)
+}
+
+test "synthetic av1 length tag rejects short or incomplete records even after valid length" {
+    for length in 0..4 {
+        let extensions = length_record(2)
+        let zeros: Vec<u8> = Vec.filled(length, 0)
+        record(mut extensions, 0x202, zeros)
+        assert header_refusal(.Av1, extended(extensions)) is .Some(_)
+    }
+    let cut: Vec<u8> = b"\x02\x02\x04\x00\x02\x00\x00"
+    let lengths: [u64; 3] = [2, 3, 7]
+    for length in lengths { assert header_refusal(.Av1, extended(joined(length_record(2), cut.view_of()[..length]))) is .Some(_) }
+}
+
+priv fn padded_with_length(length: u32) -> Vec<u8> { joined(extended(length_record(length)), b"\x00\x00") }
+
+test "synthetic av1 length tag rejects invalid sizes and resets without length leaks" {
+    let too_large: Pushed = .Refused(.AccessUnitTooLarge { limit: 2 })
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 2)
+    assert assembler.take(whole(1), padded_with_length(0)) == too_large
+    assert assembler.is_empty()
+    assert assembler.take(whole(1), padded_with_length(5)) == .Refused(.InvalidLastPacketPayloadLength { reported: 5, frame_header_size: 20, available: 4 })
+    assert assembler.is_empty()
+    assert assembler.take(whole(2), padded_with_length(3)) == too_large
+    let frame = assembler.whole_frame(whole(3), extended([]))?
+    assert frame.bytes.view_of().eq(b"\x12\x00")
+    assert frame.sender_timing == timing_of(0x1234_5678, .None, .None)
+}
+
+test "synthetic normal length tag trims all codecs before output size check" {
+    for codec in SENDER_CODECS {
+        let suffix: Vec<u8> = match codec {
+            .Av1 => b"\x12\x00"
+            .H264 => b"\x00\x00\x00\x01\x61\xaa"
+            .H265 => b"\x00\x00\x00\x01\x26\x01\xaa"
+        }
+        let payload = extended(length_record(suffix.len().to_u32()))
+        payload.truncate(payload.len() - 2)
+        payload.push_bytes(suffix)
+        payload.resize_u8(payload.len() + 17, 0)
+        for split in 0..payload.len() + 1 {
+            let assembler = VideoAccessUnitAssembler.new(codec, suffix.len())
+            assert assembler.take(video_header(1, 1, FLAG_SOF), payload.view_of()[..split]) is .Waiting
+            assert assembler.whole_frame(video_header(1, 1, FLAG_EOF), payload.view_of()[split..])?.bytes == suffix
+        }
+    }
+}
+
+test "synthetic normal zero length tag is ignored and last complete duplicate wins" {
+    let payload = extended(joined(length_record(1), length_record(0)))
+    for codec in SENDER_CODECS {
+        let assembler = VideoAccessUnitAssembler.new(codec, 2)
+        assert assembler.whole_frame(whole(1), payload)?.bytes.view_of().eq(b"\x12\x00")
+    }
+}
+
+test "synthetic normal length tag never increases available bytes for any codec" {
+    let lengths: [u32; 2] = [3, 0xffff_ffff]
+    for codec in SENDER_CODECS {
+        for length in lengths {
+            let assembler = VideoAccessUnitAssembler.new(codec, 4096)
+            assert assembler.take(whole(1), extended(length_record(length))) == .Refused(.InvalidLastPacketPayloadLength { reported: length.to_u64(), frame_header_size: 20, available: 2 })
+            assert assembler.is_empty()
+        }
+    }
+}

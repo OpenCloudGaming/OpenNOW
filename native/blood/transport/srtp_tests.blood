@@ -235,3 +235,12 @@ test "raw srtcp gcm8 matches the macforce pr66 layout" {
         assert sender.protect(report, 0x0123_4567) == hex("81C900074F4E4F57ECBBE4F812433B089B30BF8BA442E7BB3C3C706A5BC548980601CFF1E416E06F81234567")
     }
 }
+
+test "rtp classifier does not bind rtcp or dtls as media streams" {
+    let rtcp = build_rtcp_receiver_report(1, RtcpReportBlock { media_ssrc: 2, fraction_lost: 0, cumulative_lost: 0, highest_sequence: 3, jitter: 0 })
+    assert looks_like_rtcp(rtcp) && !looks_like_rtp(rtcp)
+    assert peek_rtp_ssrc(rtcp) is .None
+    let dtls: Vec<u8> = Vec.filled(12, 0)
+    dtls[0] = 23
+    assert looks_like_dtls(dtls) && !looks_like_rtp(dtls)
+}
