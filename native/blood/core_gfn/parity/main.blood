@@ -3,7 +3,7 @@
 namespace core_gfn.parity
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, base.crypto.Native, core_app.requests.Current.Detached } {
         try { run()? } catch {
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("input or output failed: $path")
@@ -17,7 +17,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, base.crypto.Native, core_app.requests.Current } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let name: str = if args.is_empty() { "" } else { args[0].clone() }
     let input = std.sys.Stdio.read_all_bytes(1024 * 1024 * 1024)?.to_str()?
@@ -29,6 +29,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         else if name == "dlss" { dlss(line, mut out) }
         else if name == "frame_rate" { frame_rate(line, mut out) }
         else if name == "catalog_types" { catalog_types(line, mut out) }
+        else if name == "store_index" { store_index(line, mut out) }
         else if name == "json" { json(line, mut out) }
         else if name == "page" { page(line, mut out) }
         else {
@@ -151,5 +152,39 @@ priv fn json(line: str, mut out: std.bytes.Bytes) {
     match try core_app.json.parse_str(line) {
         .Ok(value) => value.write_to(mut out)
         .Err(error) => out.push_str(error.message())
+    }
+}
+
+/// `{"pages":[page, ..], "panels":{"late":[game, ..], ..}, "queries":[params, ..]}` in. Each query runs
+/// on the pages, then again from its own cursor after the late games are indexed.
+priv fn store_index(line: str, mut out: std.bytes.Bytes) needs { base.crypto.Native, core_app.requests.Current } {
+    let document = core_app.json.parse_str(line) ?? core_app.json.null()
+    let index = core_gfn.store_index.StoreIndex.new()
+    let pages = document.index("pages")
+    for p in 0..pages.len() {
+        let games = pages.index_at(p).index("games")
+        for i in 0..games.len() { index.add(games.index_at(i).to_value(), core_app.json.u64(p), "/games/$i", .None) }
+        index.pages += 1
+    }
+    index.add_panels(document.index("panels").to_value(), core_app.json.string("panels"))
+    let queries = document.index("queries")
+    let cursors: Vec<str> = []
+    for round in 0..2u64 {
+        for i in 0..queries.len() {
+            let params = queries.index_at(i).to_value()
+            if round == 1 { params.set("cursor", core_app.json.string(cursors[i])) }
+            let answer = try index.query(params, { key =>
+                if key.is_str("panels") { document.index("panels").get().map({ move v => v.to_owned() }) }
+                else { pages.index_at(key.as_u64() ?? 0).get().map({ move v => v.to_owned() }) }
+            })
+            if round == 0 {
+                cursors.push(match answer { .Ok(page) => page.index("nextCursor").str_or("").clone(), .Err(_) => "" })
+            }
+            result(answer, mut out)
+        }
+        let late = document.index("panels").index("late")
+        for i in 0..late.len() { index.add(late.index_at(i).to_value(), core_app.json.string("panels"), "/late/$i", .None) }
+        index.complete = true
+        index.next_upstream = "after"
     }
 }
