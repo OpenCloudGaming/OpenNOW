@@ -3,13 +3,13 @@ namespace core_app.update_apply
 priv const MAX_COPY_ENTRIES: u64 = 100_000
 
 @derive(Copy, Eq)
-priv enum CopyPolicy {
+enum CopyPolicy {
     Bundle
     UserData
 }
 
 /// What one update may still copy, shared by every directory it preserves.
-priv struct CopyBudget {
+struct CopyBudget {
     remaining_entries: u64
     remaining_bytes: u64
 }

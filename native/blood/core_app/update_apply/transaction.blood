@@ -1,0 +1,424 @@
+namespace core_app.update_apply
+
+priv const MAX_METADATA_BYTES: u64 = 65_536
+priv const TEXT: str = "a string"
+priv const PATH: str = "path string"
+
+struct Plan {
+    schema_version: u32
+    version: str
+    kind: InstallKind
+    package: str
+    target: str
+    application_executable: str
+    data_dir: str
+    processes: Vec<ProcessIdentity>
+    nonce: str
+    managed_identity: Option<Identity>
+}
+
+/// What the new application writes to `ack.json` once its window and core are up.
+struct Acknowledgement {
+    nonce: str
+    version: str
+    application: ProcessIdentity
+}
+
+/// The native package an update installs, and the installed product it replaces.
+@derive(Eq)
+struct Identity {
+    package: str
+    version: str
+    architecture: str
+    installed_product: str
+}
+
+struct InstallBoot {
+    schema_version: u32
+    boot_id: str
+}
+
+priv const KINDS: [str; 5] = ["appImage", "windowsPortable", "macBundle", "windowsMsi", "debianPackage"]
+priv const STATUSES: [str; 10] = [
+    "prepared", "waitingForExit", "backingUp", "installing", "awaitingStartup"
+    "completed", "rolledBack", "failed", "managedPending", "rebootRequired"
+]
+priv const PLAN_FIELDS: [str; 10] = [
+    "schemaVersion", "version", "kind", "package", "target"
+    "applicationExecutable", "dataDir", "processes", "nonce", "managedIdentity"
+]
+priv const OUTCOME_FIELDS: [str; 6] = ["schemaVersion", "version", "status", "message", "installedVersion", "restartedProcess"]
+priv const PROCESS_FIELDS: [str; 5] = ["pid", "started", "executable", "group", "boot_id"]
+priv const ACKNOWLEDGEMENT_FIELDS: [str; 3] = ["nonce", "version", "application"]
+priv const IDENTITY_FIELDS: [str; 4] = ["package", "version", "architecture", "installed_product"]
+priv const BOOT_FIELDS: [str; 2] = ["schemaVersion", "bootId"]
+priv const PREPARED_FIELDS: [str; 3] = ["planPath", "outcomePath", "version"]
+
+priv fn kind_name(kind: InstallKind) -> str {
+    match kind {
+        .AppImage => KINDS[0]
+        .WindowsPortable => KINDS[1]
+        .MacBundle => KINDS[2]
+        .WindowsMsi => KINDS[3]
+        .DebianPackage => KINDS[4]
+    }
+}
+
+priv fn kind_at(index: u64) -> InstallKind {
+    match index { 0 => .AppImage, 1 => .WindowsPortable, 2 => .MacBundle, 3 => .WindowsMsi, _ => .DebianPackage }
+}
+
+priv fn status_name(status: OutcomeStatus) -> str {
+    match status {
+        .Prepared => STATUSES[0]
+        .WaitingForExit => STATUSES[1]
+        .BackingUp => STATUSES[2]
+        .Installing => STATUSES[3]
+        .AwaitingStartup => STATUSES[4]
+        .Completed => STATUSES[5]
+        .RolledBack => STATUSES[6]
+        .Failed => STATUSES[7]
+        .ManagedPending => STATUSES[8]
+        .RebootRequired => STATUSES[9]
+    }
+}
+
+priv fn status_at(index: u64) -> OutcomeStatus {
+    match index {
+        0 => .Prepared
+        1 => .WaitingForExit
+        2 => .BackingUp
+        3 => .Installing
+        4 => .AwaitingStartup
+        5 => .Completed
+        6 => .RolledBack
+        7 => .Failed
+        8 => .ManagedPending
+        _ => .RebootRequired
+    }
+}
+
+fn Plan.to_json(plan: Plan) -> core_app.json.Value {
+    let processes: Vec<core_app.json.Value> = []
+    for process in plan.processes { processes.push(process.to_json()) }
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(plan.schema_version.to_u64()))
+        .with("version", core_app.json.string(plan.version))
+        .with("kind", core_app.json.string(kind_name(plan.kind)))
+        .with("package", core_app.json.string(plan.package))
+        .with("target", core_app.json.string(plan.target))
+        .with("applicationExecutable", core_app.json.string(plan.application_executable))
+        .with("dataDir", core_app.json.string(plan.data_dir))
+        .with("processes", core_app.json.array(move processes))
+        .with("nonce", core_app.json.string(plan.nonce))
+        .with("managedIdentity", if plan.managed_identity is .Some(identity) { identity.to_json() } else { core_app.json.null() })
+        .into_value()
+}
+
+fn Identity.to_json(identity: Identity) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("package", core_app.json.string(identity.package))
+        .with("version", core_app.json.string(identity.version))
+        .with("architecture", core_app.json.string(identity.architecture))
+        .with("installed_product", core_app.json.string(identity.installed_product))
+        .into_value()
+}
+
+pub fn ProcessIdentity.to_json(process: ProcessIdentity) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("pid", core_app.json.u64(process.pid.to_u64()))
+        .with("started", core_app.json.u64(process.started))
+        .with("executable", core_app.json.string(process.executable))
+        .with("group", core_app.json.u64(process.group.to_u64()))
+        .with("boot_id", core_app.json.string(process.boot_id))
+        .into_value()
+}
+
+pub fn UpdateOutcome.to_json(outcome: UpdateOutcome) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(outcome.schema_version.to_u64()))
+        .with("version", core_app.json.string(outcome.version))
+        .with("status", core_app.json.string(status_name(outcome.status)))
+        .with("message", core_app.json.string(outcome.message))
+        .with("installedVersion", if outcome.installed_version is .Some(version) { core_app.json.string(version) } else { core_app.json.null() })
+        .with("restartedProcess", if outcome.restarted_process is .Some(process) { process.to_json() } else { core_app.json.null() })
+        .into_value()
+}
+
+fn Acknowledgement.to_json(ack: Acknowledgement) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("nonce", core_app.json.string(ack.nonce))
+        .with("version", core_app.json.string(ack.version))
+        .with("application", ack.application.to_json())
+        .into_value()
+}
+
+fn InstallBoot.to_json(boot: InstallBoot) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(boot.schema_version.to_u64()))
+        .with("bootId", core_app.json.string(boot.boot_id))
+        .into_value()
+}
+
+pub fn PreparedUpdate.to_json(prepared: PreparedUpdate) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("planPath", core_app.json.string(prepared.plan_path))
+        .with("outcomePath", core_app.json.string(prepared.outcome_path))
+        .with("version", core_app.json.string(prepared.version))
+        .into_value()
+}
+
+/// Reads one of these structs where it stands inside a larger document.
+pub fn read_process(bytes: [u8], mut at: u64) -> ProcessIdentity fails { core_app.json.TypedError } {
+    let out = ProcessIdentity { pid: 0, started: 0, executable: "", group: 0, boot_id: "" }
+    core_app.json.read_struct(bytes, mut at, "ProcessIdentity", PROCESS_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.pid = core_app.json.read_u32(bytes, mut at)?
+            1 => out.started = core_app.json.read_u64(bytes, mut at)?
+            2 => out.executable = core_app.json.read_string(bytes, mut at, PATH)?
+            3 => out.group = core_app.json.read_u32(bytes, mut at)?
+            _ => out.boot_id = core_app.json.read_string(bytes, mut at, TEXT)?
+        }
+    }?
+    out
+}
+
+pub fn read_prepared(bytes: [u8], mut at: u64) -> PreparedUpdate fails { core_app.json.TypedError } {
+    let out = PreparedUpdate { plan_path: "", outcome_path: "", version: "" }
+    core_app.json.read_struct(bytes, mut at, "PreparedUpdate", PREPARED_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.plan_path = core_app.json.read_string(bytes, mut at, PATH)?
+            1 => out.outcome_path = core_app.json.read_string(bytes, mut at, PATH)?
+            _ => out.version = core_app.json.read_string(bytes, mut at, TEXT)?
+        }
+    }?
+    out
+}
+
+pub fn read_outcome_value(bytes: [u8], mut at: u64) -> UpdateOutcome fails { core_app.json.TypedError } {
+    let out = UpdateOutcome {
+        schema_version: 0, version: "", status: .Prepared, message: "", installed_version: .None, restarted_process: .None
+    }
+    core_app.json.read_struct(bytes, mut at, "UpdateOutcome", OUTCOME_FIELDS, 0b110000) { at, field =>
+        match field {
+            0 => out.schema_version = core_app.json.read_u32(bytes, mut at)?
+            1 => out.version = core_app.json.read_string(bytes, mut at, TEXT)?
+            2 => out.status = status_at(core_app.json.read_variant(bytes, mut at, STATUSES)?)
+            3 => out.message = core_app.json.read_string(bytes, mut at, TEXT)?
+            4 => if !core_app.json.read_null(bytes, mut at)? {
+                out.installed_version = .Some(core_app.json.read_string(bytes, mut at, TEXT)?)
+            }
+            _ => if !core_app.json.read_null(bytes, mut at)? { out.restarted_process = .Some(read_process(bytes, mut at)?) }
+        }
+    }?
+    out
+}
+
+priv fn read_identity(bytes: [u8], mut at: u64) -> Identity fails { core_app.json.TypedError } {
+    let out = Identity { package: "", version: "", architecture: "", installed_product: "" }
+    core_app.json.read_struct(bytes, mut at, "Identity", IDENTITY_FIELDS, 0) { at, field =>
+        let text = core_app.json.read_string(bytes, mut at, TEXT)?
+        match field {
+            0 => out.package = move text
+            1 => out.version = move text
+            2 => out.architecture = move text
+            _ => out.installed_product = move text
+        }
+    }?
+    out
+}
+
+priv fn parse_plan(bytes: [u8]) -> Plan fails { core_app.json.TypedError } {
+    let out = Plan {
+        schema_version: 0, version: "", kind: .AppImage, package: "", target: "", application_executable: ""
+        data_dir: "", processes: [], nonce: "", managed_identity: .None
+    }
+    let at: u64 = 0
+    core_app.json.read_struct(bytes, mut at, "Plan", PLAN_FIELDS, 1 << 9) { at, field =>
+        match field {
+            0 => out.schema_version = core_app.json.read_u32(bytes, mut at)?
+            1 => out.version = core_app.json.read_string(bytes, mut at, TEXT)?
+            2 => out.kind = kind_at(core_app.json.read_variant(bytes, mut at, KINDS)?)
+            3 => out.package = core_app.json.read_string(bytes, mut at, PATH)?
+            4 => out.target = core_app.json.read_string(bytes, mut at, PATH)?
+            5 => out.application_executable = core_app.json.read_string(bytes, mut at, PATH)?
+            6 => out.data_dir = core_app.json.read_string(bytes, mut at, PATH)?
+            7 => core_app.json.read_array(bytes, mut at) { at => out.processes.push(read_process(bytes, mut at)?) }?
+            8 => out.nonce = core_app.json.read_string(bytes, mut at, TEXT)?
+            _ => if !core_app.json.read_null(bytes, mut at)? { out.managed_identity = .Some(read_identity(bytes, mut at)?) }
+        }
+    }?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+priv fn parse_outcome(bytes: [u8]) -> UpdateOutcome fails { core_app.json.TypedError } {
+    let at: u64 = 0
+    let out = read_outcome_value(bytes, mut at)?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+priv fn parse_acknowledgement(bytes: [u8]) -> Acknowledgement fails { core_app.json.TypedError } {
+    let out = Acknowledgement {
+        nonce: "", version: "", application: ProcessIdentity { pid: 0, started: 0, executable: "", group: 0, boot_id: "" }
+    }
+    let at: u64 = 0
+    core_app.json.read_struct(bytes, mut at, "Acknowledgement", ACKNOWLEDGEMENT_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.nonce = core_app.json.read_string(bytes, mut at, TEXT)?
+            1 => out.version = core_app.json.read_string(bytes, mut at, TEXT)?
+            _ => out.application = read_process(bytes, mut at)?
+        }
+    }?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+priv fn parse_install_boot(bytes: [u8]) -> InstallBoot fails { core_app.json.TypedError } {
+    let out = InstallBoot { schema_version: 0, boot_id: "" }
+    let at: u64 = 0
+    core_app.json.read_struct(bytes, mut at, "InstallBoot", BOOT_FIELDS, 0) { at, field =>
+        match field {
+            0 => out.schema_version = core_app.json.read_u32(bytes, mut at)?
+            _ => out.boot_id = core_app.json.read_string(bytes, mut at, TEXT)?
+        }
+    }?
+    core_app.json.read_end(bytes, at)?
+    out
+}
+
+/// A transaction file, refused before looking at it when it has more than `maximum` bytes.
+priv fn read_metadata(path: str, maximum: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { core_app.Failure } {
+    let found = core_app.files.read_bounded(path, maximum) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    let .Some(bytes) = move found else { fail core_app.Failure.new("Update transaction metadata exceeds its size limit") }
+    bytes
+}
+
+priv fn invalid_metadata(e: core_app.json.TypedError) -> core_app.Failure {
+    core_app.Failure.new("Invalid update transaction metadata: $e")
+}
+
+priv fn read_plan(path: str) -> Plan needs { std.sys.Fs } fails { core_app.Failure } {
+    let bytes = read_metadata(path, MAX_METADATA_BYTES)?
+    parse_plan(bytes) catch { e => fail invalid_metadata(e) }
+}
+
+pub fn read_outcome(path: str) -> Option<UpdateOutcome> needs { std.sys.Fs } fails { core_app.Failure } {
+    if !core_app.files.exists(path) { return .None }
+    let bytes = read_metadata(path, MAX_METADATA_BYTES)?
+    let outcome = parse_outcome(bytes) catch { e => fail invalid_metadata(e) }
+    if outcome.schema_version != 1 { fail core_app.Failure.new("Unsupported update outcome schema") }
+    .Some(outcome)
+}
+
+/// Replaces a transaction file in one step, so a reader sees the old text or the new and never a part.
+priv fn atomic_json(path: str, value: core_app.json.Value) needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    let temporary = with_extension(path, "${hex64(base.crypto.random_u64())}.tmp")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o666) catch { e =>
+        fail core_app.Failure.new(core_app.io_text(e))
+    }
+    errdefer remove_file_quietly(temporary)
+    let written = try {
+        std.sys.Fs.write_all(file, value.to_vec())?
+        core_app.files.sync_all(file)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    if written is .Err(e) { fail core_app.Failure.new(core_app.io_text(e)) }
+    publish(temporary, path)?
+    sync_directory(parent(path, "Metadata has no parent")?)?
+}
+
+/// Renames over `path`. Windows refuses while someone reads it, which is worth waiting out for a moment.
+priv fn publish(temporary: str, path: str) needs { std.sys.Fs, std.sys.Clock } fails { core_app.Failure } {
+    let started = std.sys.Clock.now()
+    loop {
+        let renamed = try std.sys.Fs.rename(temporary, path)
+        let .Err(e) = renamed else { return }
+        if !std.os.windows() { fail core_app.Failure.new(core_app.io_text(e)) }
+        if !(e.kind is .Denied) || elapsed_ms(started) >= 1000 {
+            fail core_app.Failure.new("Cannot publish update metadata at $path: ${core_app.io_text(e)}")
+        }
+        pause(10)
+        continue
+    }
+}
+
+priv fn write_outcome(
+    directory: str,
+    plan: Plan,
+    status: OutcomeStatus,
+    message: str,
+    installed_version: Option<str>,
+    restarted_process: Option<ProcessIdentity>,
+) needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    let outcome = UpdateOutcome {
+        schema_version: 1
+        version: plan.version.clone()
+        status
+        message: message.clone()
+        installed_version: installed_version.clone()
+        restarted_process: restarted_process.clone()
+    }
+    atomic_json(join(directory, "outcome.json"), outcome.to_json())?
+}
+
+/// Moves an entry to a name nothing has, durably.
+priv fn rename_synced(source: str, destination: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    if core_app.files.exists(destination) { fail core_app.Failure.new("Update rename destination already exists") }
+    std.sys.Fs.rename(source, destination) catch { e =>
+        fail core_app.Failure.new("Could not replace $source: ${core_app.io_text(e)}")
+    }
+    sync_directory(parent(source, "Missing source parent")?)?
+    sync_directory(parent(destination, "Missing destination parent")?)?
+}
+
+priv fn sync_directory(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    core_app.files.sync_dir(path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// Removes a file or a directory with everything in it. Nothing there is not a failure.
+priv fn remove_path(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    try {
+        if is_directory(path) { remove_dir_all(path)? } else if core_app.files.exists(path) { core_app.files.remove_file(path)? }
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// The lock a helper holds on `apply.lock` for as long as it runs.
+struct TransactionLock {
+    file: std.os.Fd
+}
+
+/// Takes the lock without waiting; `None` when someone else holds it.
+priv fn acquire_lock(move file: std.os.Fd) -> Option<TransactionLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lock(file, .ExclusiveNonBlocking) {
+        .Ok(_) => .Some(TransactionLock { file: move file })
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move file)
+            if e.kind is .WouldBlock { return .None }
+            fail e.clone()
+        }
+    }
+}
+
+fn TransactionLock.release(move lock: TransactionLock) needs { std.sys.Fs } {
+    let TransactionLock { file } = move lock
+    let _ = try std.sys.Fs.lock(file, .Unlock)
+    std.sys.Fs.close_quiet(move file)
+}
+
+priv fn hex64(value: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        let digit = (value >> (60 - i * 4)) & 15
+        out.push("0123456789abcdef"[digit..digit + 1])
+    }
+    out
+}
+
+/// `path.with_extension(extension)`.
+priv fn with_extension(path: str, extension_text: str) -> str {
+    let old = extension(path)
+    let stem: view str = if old.is_empty() { path[..] } else { path[..path.len() - old.len() - 1] }
+    "$stem.$extension_text"
+}

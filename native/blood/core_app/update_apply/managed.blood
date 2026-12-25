@@ -1,0 +1,174 @@
+namespace core_app.update_apply
+
+priv const PACKAGE_QUERY_MS: u64 = 120_000
+priv const INSTALL_MS: u64 = 900_000
+
+/// What the native package manager says about the package, or `None` for an update OpenNOW installs itself.
+priv fn native_identity(kind: InstallKind, package: str, target: str, version: str) -> Option<Identity> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    match kind {
+        .DebianPackage => .Some(deb_identity(package, target, version)?)
+        .WindowsMsi => fail core_app.Failure.new(if std.os.windows() { WINDOWS_INSTALLER_REPLACEMENT_MESSAGE } else { "MSI updates require Windows" })
+        _ => .None
+    }
+}
+
+priv fn verify_identity(plan: Plan) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    if native_identity(plan.kind, plan.package, plan.target, plan.version)? != plan.managed_identity {
+        fail core_app.Failure.new("Native package identity changed after preparation")
+    }
+}
+
+priv fn query(path: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let output = command_output(path, args, PACKAGE_QUERY_MS)?
+    if !output.success { fail core_app.Failure.new("Native package identity query failed") }
+    let text = output.stdout.to_str() catch { _ => fail core_app.Failure.new("Native package query is not valid UTF-8") }
+    core_app.text.trimmed(text)
+}
+
+priv fn deb_architecture() -> str { if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" } }
+
+priv fn deb_version(version: str) -> str {
+    without_v(version).replace("-nightly.", "~nightly.").replace("-supporter.", "~supporter.")
+}
+
+priv fn deb_identity(package: str, target: str, signed_version: str) -> Identity needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    if !std.os.linux() { fail core_app.Failure.new("DEB updates require Linux") }
+    if !is_file("/usr/bin/pkexec") {
+        fail core_app.Failure.new("DEB updates require PolicyKit's pkexec and an interactive authorization agent")
+    }
+    let name = deb_field(package, "Package")?
+    let architecture = deb_field(package, "Architecture")?
+    let expected = deb_architecture()
+    let version = deb_version(signed_version)
+    if name != "opennow" || architecture != expected || deb_field(package, "Version")? != version {
+        fail core_app.Failure.new("DEB package identity does not match OpenNOW, architecture, or signed version")
+    }
+    if !deb_owns_file(deb_file_owners(target)?, target) {
+        fail core_app.Failure.new("Running application is not owned by the installed OpenNOW DEB package")
+    }
+    let installed = query("/usr/bin/dpkg-query", ["--show", "--showformat=$${db:Status-Status}\t$${Architecture}", "opennow"])?
+    if installed != "installed\t$expected" {
+        fail core_app.Failure.new("Installed OpenNOW DEB is not configured for this architecture")
+    }
+    Identity { package: name, version, architecture, installed_product: "opennow" }
+}
+
+priv fn deb_field(package: str, field: str) -> str needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    query("/usr/bin/dpkg-deb", ["--field", package.clone(), field.clone()])?
+}
+
+priv fn deb_file_owners(target: str) -> str needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let name = file_name(target) ?? fail core_app.Failure.new("Application has no file name")
+    query("/usr/bin/dpkg-query", ["--search", "*$name"])?
+}
+
+/// Whether `dpkg-query --search` names OpenNOW as the owner of this very file. Links to directories
+/// are followed, as on systems where `/bin` is `/usr/bin`; a link to the file is not enough.
+priv fn deb_owns_file(owners: str, target: str) -> bool needs { std.sys.Fs } {
+    let .Ok(wanted) = try canonical_file(target) else { return false }
+    let prefix = "opennow: "
+    for line in std.text.lines(owners) {
+        if !line.starts_with(prefix) { continue }
+        let file = line[prefix.len()..].clone()
+        if is_absolute(file) && (try canonical_file(file)) is .Ok(found) && same_path(found, wanted) { return true }
+    }
+    false
+}
+
+/// Has the package manager install the package, then waits for the new application to come up.
+priv fn install(plan: Plan, directory: str) needs { Host } fails { core_app.Failure } {
+    let .Some(identity) = plan.managed_identity else { fail core_app.Failure.new("Missing prepared managed-package identity") }
+    if plan.kind != .DebianPackage { fail core_app.Failure.new("Not a managed package update") }
+    record_install_boot(directory)?
+    let program = Program {
+        path: "/usr/bin/pkexec"
+        args: ["/usr/bin/dpkg", "--install", plan.package.clone()]
+        directory: ""
+        environment: .None
+    }
+    let child = start(program, .SameGroup, .Null) catch { e =>
+        fail core_app.Failure.new("Cannot start native package manager: ${core_app.io_text(e)}")
+    }
+    let finished = try wait_for_installer(mut child, plan, directory)
+    let_go(move child)
+    let code = match finished { .Ok(code) => code, .Err(e) => fail e.clone() }
+    if code != 0 { fail failed_install(plan, directory, code)? }
+    verify_installed(plan.kind, identity, plan.target)?
+    restart_and_acknowledge(plan, directory, 90_000) catch { failure => {
+        let message = "Native package manager installed ${identity.version}; application restart failed: ${failure.message()}. No filesystem rollback was attempted for a managed installation."
+        write_outcome(directory, plan, .Failed, message, .Some(identity.version.clone()), .None)?
+        fail core_app.Failure.new(message)
+    } }
+    write_outcome(
+        directory, plan, .Completed
+        "Native package manager confirmed installation and the updated application acknowledged healthy startup"
+        .Some(plan.version.clone()), .None
+    )?
+    cleanup_completed(plan, directory)?
+}
+
+/// The installer's exit code, or -1 when it has none. It is never killed.
+priv fn wait_for_installer(mut child: std.sys.IoChild, plan: Plan, directory: str) -> i32 needs { Host } fails { core_app.Failure } {
+    let pid = child.pid()
+    let started = std.sys.Clock.now()
+    loop {
+        let status = child.try_wait() catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+        if status is .Some(exit) { return if exit is .Code { code } { code.to_i32() } else { -1 } }
+        if elapsed_ms(started) > INSTALL_MS {
+            write_outcome(
+                directory, plan, .ManagedPending
+                "Native package manager is still running; installation completion is not confirmed. Do not start another update."
+                .None, (try captured_identity(pid)).ok()
+            )?
+            fail core_app.Failure.new("Native installer exceeded the monitoring deadline; it was not killed or reported as successful")
+        }
+        pause(250)
+        continue
+    }
+}
+
+priv fn failed_install(plan: Plan, directory: str, code: i32) -> core_app.Failure needs { Host } fails { core_app.Failure } {
+    let message = installer_failure_message(plan.kind, code)
+    let usable = (try native_identity(plan.kind, plan.package, plan.target, plan.version)).is_ok()
+        && (try canonical_file(plan.application_executable)).is_ok()
+    if usable {
+        match try restart_previous(plan) {
+            .Ok(_) => message.push("; the surviving registered application was restarted")
+            .Err(e) => message.push("; the surviving application could not restart: $e")
+        }
+    } else {
+        message.push("; a usable registered installation could not be confirmed for restart")
+    }
+    write_outcome(directory, plan, .Failed, message, .None, .None)?
+    core_app.Failure.new(message)
+}
+
+priv fn installer_failure_message(kind: InstallKind, code: i32) -> str {
+    let reason = match (kind, code) {
+        (.DebianPackage, 126) => "Update authorization was cancelled. Try installing the update again and approve the authorization prompt"
+        (.DebianPackage, 127) => "Update authorization failed. Ensure a PolicyKit authentication agent is running, then try again and approve the authorization prompt"
+        (.WindowsMsi, 1602) => "Windows Installer was cancelled. Try installing the update again and complete the installer prompts"
+        (.WindowsMsi, 1639) => "Windows Installer rejected the update command line. Try installing the update again; the installer log beside the update outcome has details"
+        _ => "Native package manager failed"
+    }
+    "$reason (exit code $code); update completion is not confirmed"
+}
+
+/// Refuses unless the package manager has exactly this package installed and it owns the application.
+priv fn verify_installed(kind: InstallKind, identity: Identity, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    match kind {
+        .DebianPackage => {
+            let format = "--showformat=$${db:Status-Status}\t$${Version}\t$${Architecture}"
+            let output = command_output("/usr/bin/dpkg-query", ["--show", format, identity.package.clone()], 5_000)?
+            let expected = "installed\t${identity.version}\t${identity.architecture}"
+            if !output.success || (try output.stdout.to_str()).ok() != .Some(expected) {
+                fail core_app.Failure.new("The OpenNOW DEB is not configured at the expected version and architecture.")
+            }
+            if std.os.linux() && !deb_owns_file(deb_file_owners(target)?, target) {
+                fail core_app.Failure.new("Installed OpenNOW DEB does not own the application")
+            }
+        }
+        .WindowsMsi => fail core_app.Failure.new(if std.os.windows() { "Windows Installer updates are not ported to Blood yet" } else { "MSI updates require Windows" })
+        _ => fail core_app.Failure.new("Not a managed package")
+    }
+}

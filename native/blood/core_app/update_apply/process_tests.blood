@@ -1,0 +1,128 @@
+namespace core_app.update_apply
+
+/// A program that outlives its parent's interest in it, and can start a child of its own.
+priv const FIXTURE_SOURCE: str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char *path = getenv("OPENNOW_FIXTURE_CHILD_PID");
+    char *lifetime = getenv("OPENNOW_FIXTURE_LIFETIME_MS");
+    if (path && !fork()) { unsetenv("OPENNOW_FIXTURE_CHILD_PID"); execv(argv[0], argv); _exit(1); }
+    if (!path) {
+        char *report = getenv("OPENNOW_FIXTURE_REPORT");
+        if (report) {
+            char temporary[4096];
+            snprintf(temporary, sizeof temporary, "%s.tmp", report);
+            FILE *file = fopen(temporary, "w");
+            fprintf(file, "%d", getpid());
+            fclose(file);
+            rename(temporary, report);
+        }
+    }
+    usleep((lifetime ? atoi(lifetime) : 900) * 1000);
+    return 0;
+}
+"#
+
+/// Compiles the fixture to `directory/fixture`.
+priv fn build_fixture(directory: str) -> str needs { std.sys.Fs, std.sys.Process } fails { core_app.Failure, std.sys.IoError } {
+    let source = join(directory, "fixture.c")
+    std.sys.write_text(source, FIXTURE_SOURCE)?
+    let program = join(directory, "fixture")
+    let command = std.sys.command("cc")
+    command.args = [source, "-o", program.clone()]
+    let output = std.sys.Process.run_status(command)?
+    if !(output.status is .Code { code: 0 }) { fail core_app.Failure.new("cc: ${output.stderr}") }
+    program
+}
+
+priv fn family_program(fixture: str, report: str) -> Program needs { std.sys.ProcSys } {
+    Program {
+        path: fixture.clone()
+        args: []
+        directory: ""
+        environment: .Some(environment_with([], [
+            ("OPENNOW_FIXTURE_CHILD_PID", "yes")
+            ("OPENNOW_FIXTURE_REPORT", report.clone())
+            ("OPENNOW_FIXTURE_LIFETIME_MS", "60000")
+        ]))
+    }
+}
+
+priv fn reported_child(report: str) -> ProcessIdentity needs { std.sys.Fs, std.sys.Clock, Sys } fails { core_app.Failure } {
+    let started = std.sys.Clock.now()
+    while !core_app.files.exists(report) {
+        if elapsed_ms(started) > 5000 { fail core_app.Failure.new("the fixture never reported its child") }
+        pause(10)
+    }
+    let pid = core_app.text.parse_u32(read_if_present(report)? ?? "") ?? fail core_app.Failure.new("not a pid")
+    captured_identity(pid)?
+}
+
+test "process ownership covers descendants and stopping ends the whole tree" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.sys.ProcSys, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("process")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let report = join(directory.path(), "child.pid")
+        let program = family_program(build_fixture(directory.path())?, report)
+        let started = try OwnedApplication.start(program)
+        let .Ok(application) = move started else { assert false }
+        let child = try reported_child(report)
+        let own = try captured_identity(std.sys.Process.pid())
+        let owns_child: Option<bool> = if child is .Ok(process) { (try application.owns(process)).ok() } else { .None }
+        let owns_self: Option<bool> = if own is .Ok(process) { (try application.owns(process)).ok() } else { .None }
+        let stopped = try application.stop()
+        let exited = (try has_exited(mut application.child)).ok() ?? false
+        OwnedApplication.release(move application)
+        assert owns_child == .Some(true)
+        assert owns_self == .Some(false)
+        assert stopped.is_ok()
+        assert exited
+        assert child is .Ok(process) && !process.is_running()?
+    }
+}
+
+test "process start that cannot be identified leaves nothing it forked running" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.sys.ProcSys, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("process")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let report = join(directory.path(), "child.pid")
+        let started = try start(family_program(build_fixture(directory.path())?, report), .OwnGroup, .Null)
+        let .Ok(child) = move started else { assert false }
+        let descendant = try reported_child(report)
+        let pid = child.pid()
+        let failure = failed_start(mut child, pid, "identity capture failed after fork")
+        let exited = (try has_exited(mut child)).ok() ?? false
+        let_go(move child)
+        assert failure is .RollbackSafe(text) && text == "identity capture failed after fork"
+        assert exited
+        assert descendant is .Ok(process) && !process.is_running()?
+    }
+}
+
+test "process identity of a running program has a bounded wait" {
+    provide { std.sys.Host, Sys } {
+        let own = captured_identity(std.sys.Process.pid())?
+        assert own.is_running()?
+        assert (try wait_for_exit([own.clone()], 20)) is .Err(e) && e.message.contains("Timed out")
+        let earlier = own.clone()
+        earlier.started -= 1
+        assert !earlier.is_running()?
+        assert (try own.matches_executable(std.sys.Process.self_path()?)).is_ok()
+    }
+}
+
+test "process command output is bounded in size and time" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let sh = "/bin/sh"
+        let output = command_output(sh, ["-c", "printf out; printf err >&2"], 5000)?
+        assert output.success && output.stdout.to_str()? == "out" && output.stderr.to_str()? == "err"
+        assert !command_output(sh, ["-c", "exit 3"], 5000)?.success
+        assert (try command_output(sh, ["-c", "yes >&2"], 5000)) is .Err(e) && e.message == "Native package command output exceeds its limit"
+        assert (try command_output(sh, ["-c", "sleep 30 & sleep 30"], 200)) is .Err(e) && e.message == "Native package command exceeded its deadline"
+    }
+}

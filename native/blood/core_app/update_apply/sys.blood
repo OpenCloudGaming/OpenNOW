@@ -16,6 +16,62 @@ pub shareable extern service Sys {
     fn removexattr(path: std.ffi.CStr, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "removexattr";
     @target(os = "macos")
     fn copyfile(from: std.ffi.CStr, to: std.ffi.CStr, state: u64, flags: u32) -> i32 fails { std.os.Errno } = "copyfile";
+    @target(os = "macos")
+    fn process_info(pid: i32, flavor: i32, arg: u64, mut info: MacProcess, size: i32) -> i32 = "proc_pidinfo";
+    @target(os = "macos")
+    fn process_path(pid: i32, @ptr mut path: [u8], size: u32) -> i32 = "proc_pidpath";
+    @target(os = "macos")
+    fn list_processes(kind: u32, info: u32, @ptr mut pids: [u32], size: i32) -> i32 = "proc_listpids";
+    @target(os = "macos")
+    fn error_slot() -> u64 = "__error";
+    @target(os = "macos")
+    fn copy_error(mut code: i32, slot: u64, bytes: u64) -> u64 = "memcpy";
+    @target(os = "windows")
+    fn last_error() -> u32 = "GetLastError";
+    @target(os = "windows")
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os = "windows")
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os = "windows")
+    fn process_times(process: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    @target(os = "windows")
+    fn image_name(process: u64, flags: u32, @ptr mut name: [u16], mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+    @target(os = "windows")
+    fn create_job(attributes: u64, name: u64) -> u64 = "CreateJobObjectW";
+    @target(os = "windows")
+    fn assign_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    @target(os = "windows")
+    fn is_in_job(process: u64, job: u64, mut member: i32) -> i32 = "IsProcessInJob";
+    @target(os = "windows")
+    fn end_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
+    @target(os = "windows")
+    fn query_job(job: u64, class: u32, mut info: WindowsJobAccounting, size: u32, returned: u64) -> i32 = "QueryInformationJobObject";
+}
+
+/// `struct proc_bsdinfo`.
+@repr(C)
+@derive(Copy)
+priv struct MacProcess {
+    flags: u32
+    status: u32
+    before_group: [u32; 23]
+    group: u32
+    after_group: [u32; 4]
+    started_seconds: u64
+    started_microseconds: u64
+}
+
+/// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
+@repr(C)
+@derive(Copy)
+priv struct WindowsJobAccounting {
+    times: [u64; 4]
+    page_faults: u32
+    total: u32
+    active: u32
+    terminated: u32
 }
 
 priv fn errno_text(e: std.os.Errno) -> str { core_app.io_text(std.sys.io_of(e.code, "")) }

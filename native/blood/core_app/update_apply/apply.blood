@@ -1,0 +1,454 @@
+namespace core_app.update_apply
+
+priv const STARTUP_MS: u64 = 90_000
+priv const HELPER_READY_MS: u64 = 300_000
+priv const RESTARTED_VARIABLES: [str; 5] = ["APPIMAGE", "APPDIR", "ARGV0", "OPENNOW_UPDATE_PLAN", "OPENNOW_UPDATE_NONCE"]
+
+/// How this package would be installed over this application.
+pub fn detect_install_kind(application: str, package: str) -> InstallKind needs { std.sys.Env, std.sys.Fs } fails { core_app.Failure } {
+    require_native_updates()?
+    let name = std.text.ascii_lower_str(extension(package))
+    match std.os.target() {
+        .Linux => {
+            if name == "appimage" { return .AppImage }
+            if name == "deb" { return .DebianPackage }
+        }
+        .Windows => {
+            if name == "msi" { return .WindowsMsi }
+            if name == "zip" { return .WindowsPortable }
+        }
+        .MacOs => if (name == "zip" || name == "dmg") && is_in_bundle(application) { return .MacBundle }
+        _ => ()
+    }
+    fail core_app.Failure.new("No safe native update mechanism exists for this package and installation")
+}
+
+priv fn is_in_bundle(application: str) -> bool {
+    let path = application.clone()
+    loop {
+        if extension(path) == "app" { return true }
+        path = parent(path, "") catch { _ => return false }
+        continue
+    }
+}
+
+/// Verifies a downloaded package and stages everything the helper needs, while the application still runs.
+pub fn prepare_update(request: PrepareRequest) -> PreparedUpdate needs { Host } fails { core_app.Failure } {
+    require_native_updates()?
+    if request.kind == .WindowsMsi { fail core_app.Failure.new(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) }
+    if std.os.linux() { validate_linux_install_kind(request.kind, is_set("APPIMAGE"))? }
+    let package = canonical_file(request.package)?
+    let manifest = read_manifest(package)?
+    if without_v(manifest.version) != without_v(request.expected_version) {
+        fail core_app.Failure.new("Signed update version does not match the selected release")
+    }
+    verify_package(package, manifest)?
+    let application = canonical_file(request.application_executable)?
+    if detect_install_kind(application, package)? != request.kind {
+        fail core_app.Failure.new("Update package does not match the installation type")
+    }
+    let application_process = captured_identity(request.application_pid)?
+    application_process.matches_executable(application)?
+    let core_process = captured_identity(request.core_pid)?
+    let core = std.sys.Process.self_path() catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    core_process.matches_executable(core)?
+    let target = installation_target(request.kind, application)?
+    if request.kind == .WindowsPortable && windows_managed(target)? {
+        fail core_app.Failure.new(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE)
+    }
+    let data_dir = canonical(request.data_dir)?
+    if (is_within(data_dir, target) && request.kind != .WindowsPortable) || is_within(target, data_dir) {
+        fail core_app.Failure.new("Application settings must be outside the installation being replaced")
+    }
+    let beside = if request.kind == .DebianPackage { join(data_dir, "updates") } else { parent(target, "Installation has no parent")? }
+    create_dir_all(beside)?
+    let directory = join(beside, ".opennow-update-${hex64(base.crypto.random_u64())}${hex64(base.crypto.random_u64())}")
+    create_private_directory(directory) catch { e => fail core_app.Failure.new("Cannot write beside the installed application: $e") }
+    errdefer remove_quietly(directory)
+    let private_package = join(directory, manifest.asset)
+    copy_synced(package, private_package)?
+    copy_synced(manifest_path(package)?, manifest_path(private_package)?)?
+    verify_package(private_package, manifest)?
+    let plan = Plan {
+        schema_version: 1
+        version: without_v(manifest.version)
+        kind: request.kind
+        managed_identity: native_identity(request.kind, private_package, target, manifest.version)?
+        package: private_package
+        target
+        application_executable: application
+        data_dir
+        processes: [application_process, core_process]
+        nonce: "${hex64(0)}${hex64(0)}${hex64(base.crypto.random_u64())}${hex64(base.crypto.random_u64())}"
+    }
+    let preflight = join(directory, "preflight")
+    let _ = preserve_portable_data(plan, prepare_payload(plan, preflight)?)?
+    remove_path(preflight)?
+    stage_helper(parent(core, "Core has no executable directory")?, directory)?
+    let plan_path = join(directory, "plan.json")
+    atomic_json(plan_path, plan.to_json())?
+    write_outcome(directory, plan, .Prepared, "Update verified and prepared; application is still running", .None, .None)?
+    PreparedUpdate { plan_path, outcome_path: join(directory, "outcome.json"), version: plan.version.clone() }
+}
+
+/// Copies the helper out of the installation, which it is about to replace.
+priv fn stage_helper(installed: str, directory: str) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let helper = join(directory, helper_name())
+    copy_synced(canonical_file(join(installed, helper_name()))?, helper)?
+    make_executable(helper)?
+    if !std.os.windows() { return }
+    for name in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
+        let runtime = join(installed, name)
+        if is_file(runtime) { copy_synced(canonical_file(runtime)?, join(directory, name))? }
+    }
+}
+
+priv fn validate_linux_install_kind(kind: InstallKind, is_appimage: bool) fails { core_app.Failure } {
+    if !((kind == .AppImage && is_appimage) || (kind == .DebianPackage && !is_appimage)) {
+        fail core_app.Failure.new("Update package does not match the running Linux installation format")
+    }
+}
+
+/// Starts the staged helper and waits until it has verified the update itself. Answers its process id.
+pub fn launch_prepared_update(prepared: PreparedUpdate) -> u32 needs { Host } fails { core_app.Failure } {
+    require_native_updates()?
+    let directory = parent(prepared.plan_path, "Update plan has no directory")?
+    let plan = read_plan(prepared.plan_path)?
+    let program = Program {
+        path: join(directory, helper_name())
+        args: ["--apply", prepared.plan_path.clone()]
+        directory: directory.clone()
+        environment: .None
+    }
+    let started = try start(program, .OwnSession, .Null)
+    let child = match move started {
+        .Ok(child) => move child
+        .Err(e) => {
+            let message = "Cannot start update helper: ${core_app.io_text(e)}"
+            write_outcome(directory, plan, .Failed, message, .None, .None)?
+            fail core_app.Failure.new(message)
+        }
+    }
+    let pid = child.pid()
+    match try wait_for_helper(mut child, prepared) {
+        .Ok(_) => {
+            let_go(move child)
+            pid
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            write_outcome(directory, plan, .Failed, e.message, .None, .None)?
+            fail e.clone()
+        }
+    }
+}
+
+priv fn wait_for_helper(mut child: std.sys.IoChild, prepared: PreparedUpdate) needs { std.sys.Fs, std.sys.Clock } fails { core_app.Failure } {
+    let started = std.sys.Clock.now()
+    loop {
+        let exited = has_exited(mut child)?
+        let outcome = read_outcome(prepared.outcome_path)?
+        if exited {
+            fail core_app.Failure.new(if outcome is .Some(last) { last.message.clone() } else { "Update helper stopped before it was ready" })
+        }
+        if outcome is .Some(last) && last.status == .WaitingForExit && helper_is_running(prepared)? { return }
+        if elapsed_ms(started) > HELPER_READY_MS {
+            fail core_app.Failure.new("Update helper preparation timed out; the application remains running")
+        }
+        pause(100)
+        continue
+    }
+}
+
+/// Whether a helper still holds this transaction, as against having ended without finishing it.
+pub fn helper_is_running(prepared: PreparedUpdate) -> bool needs { std.sys.Fs } fails { core_app.Failure } {
+    let path = join(parent(prepared.plan_path, "Invalid update plan directory")?, "apply.lock")
+    if !core_app.files.exists(path) { return false }
+    let acquired = try {
+        let file = std.sys.Fs.open(path, .WriteOnly)?
+        acquire_lock(move file)?
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    match move acquired {
+        .Some(lock) => {
+            TransactionLock.release(move lock)
+            false
+        }
+        .None => true
+    }
+}
+
+/// Tells a waiting helper that this newly started version is up. Answers false when no update is waiting.
+pub fn acknowledge_startup_from_env(application_version: str) -> bool needs { Host } fails { core_app.Failure } {
+    let .Some(plan_path) = environment_path("OPENNOW_UPDATE_PLAN")? else { return false }
+    let plan = read_plan(plan_path)?
+    let nonce = std.sys.Env.var("OPENNOW_UPDATE_NONCE") ?? fail core_app.Failure.new("Missing update startup nonce")
+    if plan.schema_version != 1 || plan.version != without_v(application_version) || nonce != plan.nonce {
+        fail core_app.Failure.new("Updated application startup identity does not match the update plan")
+    }
+    let pid_text = std.sys.Env.var("OPENNOW_APP_PID") ?? fail core_app.Failure.new("Missing trusted application PID")
+    let pid = core_app.text.parse_u32(pid_text) ?? fail core_app.Failure.new("Invalid trusted application PID")
+    let application = captured_identity(pid)?
+    if plan.kind == .AppImage {
+        let image = environment_path("APPIMAGE")? ?? fail core_app.Failure.new("Updated process is not running from an AppImage")
+        if !same_path(canonical_file(image)?, plan.target) {
+            fail core_app.Failure.new("Updated AppImage does not match the installation target")
+        }
+    } else {
+        application.matches_executable(plan.application_executable)?
+    }
+    let ack = Acknowledgement { nonce, version: plan.version.clone(), application }
+    atomic_json(join(parent(plan_path, "Invalid update plan path")?, "ack.json"), ack.to_json())?
+    true
+}
+
+/// The whole life of the helper program: verify again, wait for the application to end, replace it, start it.
+pub fn run_helper(path: str) needs { Host } fails { core_app.Failure } {
+    require_native_updates()?
+    let plan_path = canonical_file(path)?
+    let directory = parent(plan_path, "Invalid update plan path")?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(join(directory, "apply.lock")), .ReadWriteCreate, 0o666) catch { e =>
+        fail core_app.Failure.new(core_app.io_text(e))
+    }
+    let acquired = acquire_lock(move file) catch { _ => fail core_app.Failure.new("Another helper owns this update transaction") }
+    let .Some(lock) = move acquired else { fail core_app.Failure.new("Another helper owns this update transaction") }
+    defer TransactionLock.release(move lock)
+    let plan = read_plan(plan_path)?
+    let outcome_path = join(directory, "outcome.json")
+    if read_outcome(outcome_path)? is .Some(last) {
+        match last.status { .Completed | .RolledBack | .RebootRequired => return, _ => () }
+    }
+    let result = try {
+        validate_plan(plan, directory)?
+        apply(plan, directory)?
+    }
+    let .Err(error) = result else { return }
+    let outcome = read_outcome(outcome_path)?
+    if outcome is .Some(last) {
+        match last.status {
+            .RolledBack | .Failed | .ManagedPending | .RebootRequired => ()
+            _ => write_outcome(directory, plan, .Failed, error.message, last.installed_version, last.restarted_process)?
+        }
+    } else {
+        write_outcome(directory, plan, .Failed, error.message, .None, .None)?
+    }
+    fail error.clone()
+}
+
+/// Refuses a plan that was changed since it was prepared, before anything is touched.
+priv fn validate_plan(plan: Plan, directory: str) needs { Host } fails { core_app.Failure } {
+    if plan.schema_version != 1 || plan.nonce.len() != 64 || !is_hex(plan.nonce) || plan.processes.len() != 2 {
+        fail core_app.Failure.new("Invalid update plan schema or process identities")
+    }
+    let absolute = is_absolute(plan.target) && is_absolute(plan.application_executable) && is_absolute(plan.data_dir)
+    if !absolute || !is_directly_in(plan.package, directory)
+        || (plan.kind != .AppImage && !same_path(installation_target(plan.kind, plan.application_executable)?, plan.target))
+        || (is_within(plan.data_dir, plan.target) && plan.kind != .WindowsPortable) || is_within(plan.target, plan.data_dir) {
+        fail core_app.Failure.new("Invalid update installation paths")
+    }
+    let managed = plan.kind == .WindowsMsi || plan.kind == .DebianPackage
+    if !managed && !same_path(parent(plan.target, "Invalid update installation paths")?, parent(directory, "Invalid update installation paths")?) {
+        fail core_app.Failure.new("Update payload is not beside its installation")
+    }
+    if !same_path(plan.processes[0].executable, plan.application_executable) {
+        fail core_app.Failure.new("Update process identity does not match the application")
+    }
+    let manifest = read_manifest(plan.package)?
+    if without_v(manifest.version) != plan.version || detect_install_kind(plan.application_executable, plan.package)? != plan.kind {
+        fail core_app.Failure.new("Update plan does not match the signed manifest")
+    }
+    verify_package(plan.package, manifest)?
+}
+
+priv fn is_directly_in(path: str, directory: str) -> bool {
+    let found: Result<str, core_app.Failure> = try parent(path, "")
+    found is .Ok(inside) && same_path(inside, directory)
+}
+
+priv fn apply(plan: Plan, directory: str) needs { Host } fails { core_app.Failure } {
+    if plan.kind == .WindowsMsi { fail core_app.Failure.new(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) }
+    let previous = read_outcome(join(directory, "outcome.json"))? ?? fail core_app.Failure.new("Missing prepared update outcome")
+    if previous.status != .Prepared { return resume_interrupted(plan, directory, previous)? }
+    let payload = prepare_payload(plan, join(directory, "payload"))?
+    let preserved = preserve_portable_data(plan, payload)?
+    verify_identity(plan)?
+    write_outcome(
+        directory, plan, .WaitingForExit
+        "Helper independently verified the signed update and is waiting for application shutdown", .None, .None
+    )?
+    wait_for_exit(plan.processes, 90_000)?
+    let refreshed = try {
+        for copy in preserved { remove_path(copy.1)? }
+        let _ = preserve_portable_data(plan, payload)?
+    }
+    if refreshed is .Err(e) {
+        let _ = try restart_previous(plan)
+        fail e.clone()
+    }
+    if plan.kind == .DebianPackage {
+        write_outcome(directory, plan, .Installing, "Native package manager is installing the verified update", .None, .None)?
+        return install(plan, directory)?
+    }
+    replace_and_restart(plan, directory, payload, STARTUP_MS)?
+}
+
+/// Puts the previous installation back after a helper died halfway, unless something it started may still run.
+priv fn resume_interrupted(plan: Plan, directory: str, previous: UpdateOutcome) needs { Host } fails { core_app.Failure } {
+    let halfway = match previous.status { .BackingUp | .Installing | .AwaitingStartup | .Failed => true, _ => false }
+    if !halfway || plan.kind == .DebianPackage {
+        fail core_app.Failure.new("Update transaction has already started or completed")
+    }
+    let backed_up = core_app.files.exists(join(directory, "previous"))
+    if previous.restarted_process is .Some(application) {
+        if owned_tree_is_running(application)? {
+            fail core_app.Failure.new("Interrupted update still has a running application; close it before recovery")
+        }
+    } else if previous.status == .AwaitingStartup || (previous.status == .Failed && backed_up) {
+        fail core_app.Failure.new("Interrupted startup has no confirmed process identity; automatic rollback is unsafe")
+    }
+    rollback(plan, directory)?
+    let message = match try restart_previous(plan) {
+        .Ok(_) => "Recovered an interrupted replacement; previous installation restored and restart requested"
+        .Err(e) => "Recovered an interrupted replacement; previous installation restored but restart failed: $e"
+    }
+    write_outcome(directory, plan, .RolledBack, message, .None, .None)?
+}
+
+priv fn replace_and_restart(plan: Plan, directory: str, payload: str, startup_ms: u64) needs { Host } fails { core_app.Failure } {
+    write_outcome(directory, plan, .BackingUp, "Preserving the previous installation", .None, .None)?
+    let previous = join(directory, "previous")
+    let installed = try {
+        rename_synced(plan.target, previous)?
+        write_outcome(directory, plan, .Installing, "Replacing the complete installation", .None, .None)?
+        rename_synced(payload, plan.target)?
+        if plan.kind == .MacBundle { verify_bundle(plan.target, previous)? }
+    }
+    if installed is .Err(e) { return recover_replacement(plan, directory, .RollbackSafe(e.message.clone()))? }
+    restart_and_acknowledge(plan, directory, startup_ms) catch { failure => return recover_replacement(plan, directory, failure)? }
+    write_outcome(
+        directory, plan, .Completed, "Updated application acknowledged healthy startup", .Some(plan.version.clone()), .None
+    )?
+    cleanup_completed(plan, directory)?
+}
+
+/// Puts the previous installation back when that is safe. It always fails, with what happened.
+priv fn recover_replacement(plan: Plan, directory: str, failure: RestartFailure) needs { Host } fails { core_app.Failure } {
+    let error = match failure {
+        .ProcessesMayBeRunning(error) => fail core_app.Failure.new(error)
+        .RollbackSafe(error) => error.clone()
+    }
+    if (try rollback(plan, directory)) is .Err(e) {
+        let message = "$error; rollback failed: $e. Previous installation remains in ${join(directory, "previous")}"
+        write_outcome(directory, plan, .Failed, message, .None, .None)?
+        fail core_app.Failure.new(message)
+    }
+    let message = "$error; previous installation restored"
+    if (try restart_previous(plan)) is .Err(e) { message.push(" but restart failed: $e") }
+    write_outcome(directory, plan, .RolledBack, message, .None, .None)?
+    fail core_app.Failure.new(message)
+}
+
+/// Removes what a finished update no longer needs. Leaving some of it behind does not undo the update.
+priv fn cleanup_completed(plan: Plan, directory: str) needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    for path in [join(directory, "previous"), join(directory, "payload"), plan.package.clone(), manifest_path(plan.package)?] {
+        let .Err(e) = try remove_path(path) else { continue }
+        let message = "Updated application acknowledged healthy startup; cleanup of $path was deferred: $e"
+        return write_outcome(directory, plan, .Completed, message, .Some(plan.version.clone()), .None)?
+    }
+}
+
+priv fn rollback(plan: Plan, directory: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    let backup = join(directory, "previous")
+    let replaced = core_app.files.exists(plan.target)
+    if !core_app.files.exists(backup) {
+        if replaced { return }
+        fail core_app.Failure.new("Previous installation is missing")
+    }
+    if replaced { rename_synced(plan.target, join(directory, "failed"))? }
+    rename_synced(backup, plan.target)?
+}
+
+priv fn restarted_program(plan: Plan, added: [(str, str)]) -> Program needs { std.sys.ProcSys } fails { core_app.Failure } {
+    let executable = if plan.kind == .AppImage { plan.target.clone() } else { plan.application_executable.clone() }
+    let variables: Vec<(str, str)> = [("OPENNOW_DATA_DIR", plan.data_dir.clone())]
+    for pair in added { variables.push(pair.clone()) }
+    Program {
+        directory: parent(executable, "Application executable has no directory")?
+        path: executable
+        args: []
+        environment: .Some(environment_with(RESTARTED_VARIABLES, variables))
+    }
+}
+
+priv fn restart_previous(plan: Plan) needs { std.sys.Process, std.sys.ProcSys } fails { core_app.Failure } {
+    let program = restarted_program(plan, [])?
+    let child = start(program, .SameGroup, .Null) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    let_go(move child)
+}
+
+/// Starts the updated application and waits until it says it is up. On failure everything it started is stopped.
+priv fn restart_and_acknowledge(plan: Plan, directory: str, timeout_ms: u64) needs { Host } fails { RestartFailure } {
+    let program = restarted_program(plan, [
+        ("OPENNOW_UPDATE_PLAN", join(directory, "plan.json"))
+        ("OPENNOW_UPDATE_NONCE", plan.nonce.clone())
+    ]) catch { e => fail RestartFailure.RollbackSafe(e.message.clone()) }
+    write_outcome(
+        directory, plan, .AwaitingStartup, "Preparing to start the updated application", .Some(plan.version.clone()), .None
+    ) catch { e => fail RestartFailure.RollbackSafe(e.message.clone()) }
+    let application = OwnedApplication.start(program)?
+    let identity = application.identity.clone()
+    let acknowledged = try wait_for_acknowledgement(mut application, plan, directory, timeout_ms)
+    let .Err(error) = acknowledged else {
+        OwnedApplication.release(move application)
+        return
+    }
+    let stopped = try application.stop()
+    OwnedApplication.release(move application)
+    fail failed_restart(error.message, stopped) { message =>
+        try write_outcome(directory, plan, .Failed, message, .Some(plan.version.clone()), .Some(identity.clone()))
+    }
+}
+
+priv fn wait_for_acknowledgement(mut application: OwnedApplication, plan: Plan, directory: str, timeout_ms: u64) needs { Host } fails { core_app.Failure } {
+    write_outcome(
+        directory, plan, .AwaitingStartup
+        "Updated application started; waiting for healthy UI and core acknowledgement"
+        .Some(plan.version.clone()), .Some(application.identity.clone())
+    )?
+    let path = join(directory, "ack.json")
+    let started = std.sys.Clock.now()
+    loop {
+        if has_exited(mut application.child)? { fail core_app.Failure.new("Updated application exited before healthy startup") }
+        if core_app.files.exists(path) {
+            if is_valid_acknowledgement(application, plan, path)? { return }
+            fail core_app.Failure.new("Updated application returned an invalid startup acknowledgement")
+        }
+        if elapsed_ms(started) >= timeout_ms {
+            fail core_app.Failure.new("Updated application did not acknowledge healthy startup before the deadline")
+        }
+        pause(100)
+        continue
+    }
+}
+
+priv fn is_valid_acknowledgement(application: OwnedApplication, plan: Plan, path: str) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    let .Ok(bytes) = try read_metadata(path, MAX_METADATA_BYTES) else { return false }
+    let .Ok(ack) = try parse_acknowledgement(bytes) else { return false }
+    ack.nonce == plan.nonce && ack.version == plan.version && application.owns(ack.application)?
+        && (plan.kind == .AppImage || same_path(ack.application.executable, plan.application_executable))
+        && ack.application.is_running()?
+}
+
+/// A failed start is safe to roll back only when everything it started is known to have stopped.
+priv fn failed_restart(error: str, stopped: Result<(), core_app.Failure>, record: (str) -> Result<(), core_app.Failure>) -> RestartFailure {
+    let .Err(shutdown) = stopped else { return .RollbackSafe(error.clone()) }
+    let message = "$error; $shutdown; rollback was not attempted while updated processes may still be running"
+    let _ = record(message)
+    .ProcessesMayBeRunning(message)
+}
+
+/// Whether Windows Installer owns the installation at `target`.
+priv fn windows_managed(target: str) -> bool fails { core_app.Failure } {
+    if std.os.windows() { fail core_app.Failure.new("Windows updates are not ported to Blood yet") }
+    let _ = target
+    false
+}

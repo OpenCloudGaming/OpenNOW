@@ -1,0 +1,21 @@
+/// `opennow-update-helper`: replaces an installation after the application that prepared the update has ended.
+namespace core_app.update_helper
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, core_app.update_apply.Sys } { run()? }
+}
+
+fn run() -> u8 needs { core_app.update_apply.Host, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Err(e) = try apply() else { return 0 }
+    std.sys.Stdio.eprintln("opennow-update-helper: $e")
+    1
+}
+
+fn apply() needs { core_app.update_apply.Host } fails { core_app.Failure } {
+    let arguments = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2))
+    let (.Some(flag), .Some(path), .None) = arguments else { fail usage() }
+    if flag != "--apply" { fail usage() }
+    core_app.update_apply.run_helper(path)?
+}
+
+priv fn usage() -> core_app.Failure { core_app.Failure.new("Usage: opennow-update-helper --apply <prepared-plan.json>") }

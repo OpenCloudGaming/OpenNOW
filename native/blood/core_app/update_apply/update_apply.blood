@@ -15,7 +15,7 @@ priv fn is_set(name: str) -> bool needs { std.sys.Env } {
 }
 
 priv fn is_flatpak_installation(has_flatpak_id: bool, info_path: str) -> bool needs { std.sys.Fs } {
-    has_flatpak_id || (std.sys.Fs.exists(info_path) ?? false)
+    has_flatpak_id || core_app.files.exists(info_path)
 }
 
 priv fn require_native_updates() -> () needs { std.sys.Env, std.sys.Fs } fails { core_app.Failure } {

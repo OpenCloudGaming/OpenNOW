@@ -1,0 +1,379 @@
+namespace core_app.update_apply
+
+priv fn test_plan(directory: str, kind: InstallKind) -> Plan needs { std.sys.Fs } fails { core_app.Failure } {
+    let root = canonical(directory)?
+    let image = kind == .AppImage
+    let target = join(root, if image { "OpenNOW.AppImage" } else { "installed" })
+    Plan {
+        schema_version: 1
+        version: "1.2.3"
+        kind
+        package: join(root, "package.zip")
+        application_executable: if image { target.clone() } else { join(target, "bin/OpenNOW.exe") }
+        target
+        data_dir: join(root, "settings")
+        processes: []
+        nonce: "a".repeat(64)
+        managed_identity: .None
+    }
+}
+
+priv fn put_program(path: str, text: str) needs { std.sys.Fs, Sys } fails { core_app.Failure, std.sys.IoError } {
+    put(path, text)?
+    make_executable(path)?
+}
+
+priv fn stage_fixture(directory: str, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc, Sys } fails { core_app.Failure, std.sys.IoError } {
+    let fixture = build_fixture(directory)?
+    create_dir_all(parent(path, "no parent")?)?
+    copy_synced(fixture, path)?
+    make_executable(path)?
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    found ?? "<missing>"
+}
+
+priv fn failure_of(result: Result<(), core_app.Failure>) -> str {
+    match result { .Ok(_) => "succeeded", .Err(e) => e.message.clone() }
+}
+
+priv fn status_in(directory: str) -> Option<OutcomeStatus> needs { std.sys.Fs } fails { core_app.Failure } {
+    if read_outcome(join(directory, "outcome.json"))? is .Some(outcome) { .Some(outcome.status) } else { .None }
+}
+
+/// Answers the helper as the new application would, once the helper has recorded its process.
+priv fn acknowledge_when_started(directory: str, plan: Plan) -> Option<ProcessIdentity> needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } {
+    let started = std.sys.Clock.now()
+    loop {
+        if elapsed_ms(started) > 10_000 { return .None }
+        if (try read_outcome(join(directory, "outcome.json"))) is .Ok(.Some(outcome))
+            && outcome.status == .AwaitingStartup && outcome.restarted_process is .Some(process) {
+            let ack = Acknowledgement { nonce: plan.nonce.clone(), version: plan.version.clone(), application: process.clone() }
+            let written = try atomic_json(join(directory, "ack.json"), ack.to_json())
+            return if written.is_ok() { .Some(process.clone()) } else { .None }
+        }
+        pause(10)
+        continue
+    }
+}
+
+test "apply prepares only the format the running Linux installation has" {
+    assert (try validate_linux_install_kind(.AppImage, true)).is_ok()
+    assert (try validate_linux_install_kind(.DebianPackage, false)).is_ok()
+    assert (try validate_linux_install_kind(.AppImage, false)).is_err()
+    assert (try validate_linux_install_kind(.DebianPackage, true)).is_err()
+    assert (try validate_linux_install_kind(.WindowsMsi, false)).is_err()
+}
+
+test "apply never reaches Windows Installer" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let plan = test_plan(directory.path(), .WindowsMsi)?
+        assert failure_of(try apply(plan, directory.path())) == WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+        assert !core_app.files.exists(join(directory.path(), "install-boot.json"))
+        let request = PrepareRequest {
+            package: join(directory.path(), "package.msi")
+            expected_version: "1.2.3"
+            application_executable: plan.application_executable.clone()
+            application_pid: 1
+            core_pid: 1
+            kind: .WindowsMsi
+            data_dir: plan.data_dir.clone()
+        }
+        assert (try prepare_update(request)) is .Err(e) && e.message == WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+    }
+}
+
+test "apply swaps every program and restores them all without an acknowledgement" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        let names = ["OpenNOW.exe", "opennow-core.exe", "opennow-update-helper.exe"]
+        let old = ["#!/bin/sh\nexit 0\n", "old-opennow-core", "old-opennow-update-helper"]
+        let script = "#!/bin/sh\nbin=$$(CDPATH= cd -- \"$$(dirname \"$$0\")\" && pwd)\nmkdir -p \"$$OPENNOW_DATA_DIR\"\nfor name in OpenNOW.exe opennow-core.exe opennow-update-helper.exe; do cp \"$$bin/$$name\" \"$$OPENNOW_DATA_DIR/seen-$$name\"; done\nsleep 30\n"
+        let new = [script, "new-opennow-core", "new-opennow-update-helper"]
+        let payload = join(root, "payload")
+        for i in 0..names.len() {
+            put_program(join(plan.target, "bin/${names[i]}"), old[i])?
+            put_program(join(payload, "bin/${names[i]}"), new[i])?
+        }
+        let error = failure_of(try replace_and_restart(plan, root, payload, 1500))
+        assert error.contains("did not acknowledge healthy startup")
+        for i in 0..names.len() {
+            assert text_at(join(plan.target, "bin/${names[i]}")) == old[i]
+            assert text_at(join(root, "failed/bin/${names[i]}")) == new[i]
+            assert text_at(join(plan.data_dir, "seen-${names[i]}")) == new[i]
+        }
+        assert !core_app.files.exists(join(root, "previous"))
+        assert status_in(root)? == .Some(.RolledBack)
+    }
+}
+
+test "apply restores an AppImage that cannot start" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .AppImage)?
+        put(plan.target, "original appimage")?
+        let candidate = join(root, "candidate")
+        put_program(candidate, "not an executable")?
+        let error = failure_of(try replace_and_restart(plan, root, candidate, 100))
+        assert error.starts_with("Updated application could not start: ") && error.contains("(os error 8); previous installation restored")
+        assert text_at(plan.target) == "original appimage"
+        assert text_at(join(root, "failed")) == "not an executable"
+        assert status_in(root)? == .Some(.RolledBack)
+    }
+}
+
+test "apply restores every file and leaves settings alone when the payload is missing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        put(plan.application_executable, "original executable")?
+        put(join(plan.target, "original.dll"), "original dependency")?
+        put(join(plan.data_dir, "settings.json"), "keep settings")?
+        assert (try replace_and_restart(plan, root, join(root, "missing"), 100)).is_err()
+        assert text_at(plan.application_executable) == "original executable"
+        assert text_at(join(plan.target, "original.dll")) == "original dependency"
+        assert text_at(join(plan.data_dir, "settings.json")) == "keep settings"
+    }
+}
+
+test "apply never rolls back while a failed shutdown may leave processes running" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .AppImage)?
+        put(plan.target, "running candidate")?
+        put(join(root, "previous"), "previous application")?
+        write_outcome(root, plan, .AwaitingStartup, "candidate running", .None, .None)?
+        let before = text_at(join(root, "outcome.json"))
+        let attempted = false
+        let failure = failed_restart("startup failed", .Err(core_app.Failure.new("process shutdown failed"))) { _ =>
+            attempted = true
+            .Err(core_app.Failure.new("disk full"))
+        }
+        assert attempted
+        assert failure is .ProcessesMayBeRunning(_)
+        assert (try recover_replacement(plan, root, failure)).is_err()
+        assert text_at(plan.target) == "running candidate"
+        assert text_at(join(root, "previous")) == "previous application"
+        assert text_at(join(root, "outcome.json")) == before
+        assert !core_app.files.exists(join(root, "failed"))
+    }
+}
+
+test "apply does not roll back an interrupted startup whose process is unknown" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .AppImage)?
+        put(plan.target, "candidate")?
+        put(join(root, "previous"), "previous")?
+        for status in [OutcomeStatus.AwaitingStartup, OutcomeStatus.Failed] {
+            write_outcome(root, plan, status, "startup interrupted", .None, .None)?
+            assert failure_of(try apply(plan, root)).contains("unsafe")
+            assert text_at(plan.target) == "candidate"
+            assert text_at(join(root, "previous")) == "previous"
+        }
+    }
+}
+
+test "apply does not roll back under an interrupted application that still runs" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .AppImage)?
+        put(plan.target, "candidate")?
+        put(join(root, "previous"), "previous")?
+        let own = captured_identity(std.sys.Process.pid())?
+        write_outcome(root, plan, .AwaitingStartup, "startup interrupted", .None, .Some(own))?
+        assert failure_of(try apply(plan, root)) == "Interrupted update still has a running application; close it before recovery"
+        assert text_at(plan.target) == "candidate"
+    }
+}
+
+test "apply recovers an interrupted replacement whose target is gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .AppImage)?
+        put(join(root, "previous"), "original bytes")?
+        write_outcome(root, plan, .Installing, "interrupted", .None, .None)?
+        apply(plan, root)?
+        assert text_at(plan.target) == "original bytes"
+        assert status_in(root)? == .Some(.RolledBack)
+    }
+}
+
+test "apply rolls back the whole directory when a started application stays silent" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        put(plan.application_executable, "old executable")?
+        let payload = join(root, "payload")
+        stage_fixture(root, join(payload, "bin/OpenNOW.exe"))?
+        assert failure_of(try replace_and_restart(plan, root, payload, 30)).contains("acknowledge")
+        assert text_at(plan.application_executable) == "old executable"
+        assert is_file(join(root, "failed/bin/OpenNOW.exe"))
+    }
+}
+
+test "apply completes only with an acknowledgement and keeps settings" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        put(plan.application_executable, "old executable")?
+        put(join(plan.target, "old-only.dll"), "old dependency")?
+        put(join(plan.data_dir, "settings.json"), "unchanged")?
+        let payload = join(root, "payload")
+        stage_fixture(root, join(payload, "bin/OpenNOW.exe"))?
+        put(join(payload, "new-only.dll"), "new dependency")?
+        let acknowledged: Option<ProcessIdentity> = .None
+        let result = scope {
+            let worker = fork { acknowledge_when_started(root, plan) }
+            let applied = try replace_and_restart(plan, root, payload, 10_000)
+            acknowledged = std.tasks.Task.join_ok(move worker)
+            applied
+        }
+        assert failure_of(result) == "succeeded"
+        assert acknowledged is .Some(process) && process.is_running()?
+        assert !core_app.files.exists(join(plan.target, "old-only.dll"))
+        assert text_at(join(plan.target, "new-only.dll")) == "new dependency"
+        assert text_at(join(plan.data_dir, "settings.json")) == "unchanged"
+        assert !core_app.files.exists(join(root, "previous"))
+        assert status_in(root)? == .Some(.Completed)
+    }
+}
+
+test "apply refuses an acknowledgement that does not come from the updated application" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        stage_fixture(root, plan.application_executable)?
+        let own = captured_identity(std.sys.Process.pid())?
+        let ack = Acknowledgement { nonce: plan.nonce.clone(), version: plan.version.clone(), application: own }
+        for bytes in [ack.to_json().to_text(), "{}", "", "[" ] {
+            std.sys.write_text(join(root, "ack.json"), bytes)?
+            let started = try restart_and_acknowledge(plan, root, 5000)
+            assert started is .Err(e) && e is .RollbackSafe(text) && text == "Updated application returned an invalid startup acknowledgement"
+        }
+    }
+}
+
+test "apply treats a finished update as finished when the helper runs again" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        for status in [OutcomeStatus.Completed, OutcomeStatus.RolledBack] {
+            let directory = std.r#test.TempDir.with_prefix("apply")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let root = directory.path()
+            let plan = test_plan(root, .AppImage)?
+            let plan_path = join(root, "plan.json")
+            atomic_json(plan_path, plan.to_json())?
+            write_outcome(root, plan, status, "terminal result", .Some(plan.version.clone()), .None)?
+            let before = text_at(join(root, "outcome.json"))
+            run_helper(plan_path)?
+            run_helper(plan_path)?
+            assert text_at(join(root, "outcome.json")) == before
+        }
+    }
+}
+
+test "apply lock tells a live helper from a stale outcome" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let path = join(root, "apply.lock")
+        let prepared = PreparedUpdate { plan_path: join(root, "plan.json"), outcome_path: join(root, "outcome.json"), version: "1.2.3" }
+        assert !helper_is_running(prepared)?
+        let .Some(lock) = acquire_lock(std.sys.Fs.open(path, .CreateNew)?)? else { assert false }
+        let held = try helper_is_running(prepared)
+        TransactionLock.release(move lock)
+        assert held is .Ok(true)
+        assert !helper_is_running(prepared)?
+    }
+}
+
+test "apply replaces portable runtime directories without keeping stale libraries" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let plan = test_plan(directory.path(), .WindowsPortable)?
+        plan.data_dir = join(plan.target, "profile")
+        put(join(plan.data_dir, "settings.json"), "user settings")?
+        let payload = join(directory.path(), "payload")
+        let runtime = ["bin", "plugins", "qml", "share", "translations"]
+        for name in runtime {
+            put(join(plan.target, "$name/old-runtime"), "old")?
+            put(join(payload, "$name/new-runtime"), "new")?
+        }
+        assert preserve_portable_data(plan, payload)?.len() == 1
+        assert text_at(join(payload, "profile/settings.json")) == "user settings"
+        for name in runtime {
+            assert !core_app.files.exists(join(payload, "$name/old-runtime"))
+            assert text_at(join(payload, "$name/new-runtime")) == "new"
+        }
+    }
+}
+
+test "apply keeps a portable profile inside a runtime directory and refuses an overlap" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let plan = test_plan(directory.path(), .WindowsPortable)?
+        plan.data_dir = join(plan.target, "plugins/profile")
+        put(join(plan.data_dir, "settings.json"), "user settings")?
+        put(join(plan.target, "personal-notes.txt"), "user-owned notes")?
+        let payload = join(directory.path(), "payload")
+        create_dir_all(join(payload, "plugins"))?
+        assert preserve_portable_data(plan, payload)?.len() == 2
+        assert text_at(join(payload, "plugins/profile/settings.json")) == "user settings"
+        assert text_at(join(payload, "personal-notes.txt")) == "user-owned notes"
+        assert (try preserve_portable_data(plan, payload)) is .Err(e) && e.message.contains("overlaps preserved user data")
+        assert text_at(join(plan.data_dir, "settings.json")) == "user settings"
+    }
+}
+
+test "apply finds portable data again after shutdown" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("apply")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let plan = test_plan(directory.path(), .WindowsPortable)?
+        create_dir_all(join(plan.target, "bin"))?
+        put(join(plan.target, "first-profile"), "old")?
+        let payload = join(directory.path(), "payload")
+        create_dir(payload)?
+        let prepared = preserve_portable_data(plan, payload)?
+        put(join(plan.target, "first-profile"), "latest")?
+        put(join(plan.target, "created-during-shutdown"), "new")?
+        for copy in prepared { remove_path(copy.1)? }
+        assert preserve_portable_data(plan, payload)?.len() == 2
+        assert text_at(join(payload, "first-profile")) == "latest"
+        assert text_at(join(payload, "created-during-shutdown")) == "new"
+    }
+}

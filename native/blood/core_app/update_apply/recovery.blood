@@ -1,0 +1,99 @@
+namespace core_app.update_apply
+
+priv fn record_install_boot(directory: str) needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    let boot = InstallBoot { schema_version: 1, boot_id: current_boot_id()? }
+    atomic_json(join(directory, "install-boot.json"), boot.to_json())?
+}
+
+/// Works out how a package-manager update ended after OpenNOW starts again, and records it once that is certain.
+pub fn recover_managed_update(prepared: PreparedUpdate, outcome: UpdateOutcome, running_version: str) -> ManagedRecovery needs { Host } fails { core_app.Failure } {
+    match try helper_is_running(prepared) {
+        .Ok(true) => return .Pending("The update helper is still finishing the native installation.")
+        .Err(e) => return .Pending("Could not confirm that the update helper has finished: $e")
+        .Ok(false) => ()
+    }
+    let directory = parent(prepared.plan_path, "Missing update transaction directory.")?
+    let unknown_installer: Option<str> = match outcome.restarted_process {
+        .Some(installer) => match try installer.is_running() {
+            .Ok(true) => return .Pending("The native package manager is still running; update completion is not confirmed.")
+            .Err(e) => .Some(e.message.clone())
+            .Ok(false) => .None
+        }
+        .None => if outcome.status == .ManagedPending { .Some("The native installer process identity was not recorded.") } else { .None }
+    }
+    if unknown_installer is .Some(reason) {
+        match try reboot_completed(directory) {
+            .Ok(true) => ()
+            .Ok(false) => return .Pending("Native installer completion cannot be confirmed: $reason Restart your system before starting another update or session.")
+            .Err(e) => return .Pending("Native installer completion cannot be confirmed: $reason The restart boundary also could not be verified: $e")
+        }
+    }
+    let plan = read_plan(prepared.plan_path)?
+    let managed = plan.kind == .WindowsMsi || plan.kind == .DebianPackage
+    let unfinished = outcome.status == .ManagedPending || outcome.status == .RebootRequired
+    if plan.schema_version != 1 || plan.version != prepared.version || outcome.version != prepared.version || !managed || !unfinished
+        || (outcome.status == .RebootRequired && plan.kind != .WindowsMsi) {
+        fail core_app.Failure.new("Persisted managed update identity does not match its outcome.")
+    }
+    let .Some(identity) = plan.managed_identity else { fail core_app.Failure.new("Missing persisted native package identity.") }
+    let rebooted = true
+    if outcome.status == .RebootRequired {
+        rebooted = reboot_completed(directory) catch { e =>
+            return .RebootRequired("Windows Installer requires a restart; reboot completion could not be verified: $e")
+        }
+    }
+    let recovery = classify_recovery(outcome, running_version, rebooted) { => try verify_installed(plan.kind, identity, plan.target) }
+    if recovery is .Finished(result) { atomic_json(prepared.outcome_path, result.to_json())? }
+    recovery
+}
+
+priv fn classify_recovery(outcome: UpdateOutcome, running_version: str, rebooted: bool, verify: () -> Result<(), core_app.Failure>) -> ManagedRecovery {
+    if outcome.status == .RebootRequired && !rebooted {
+        return .RebootRequired("Windows Installer requires a system restart before all updated files can be confirmed. Sessions remain available, but restart before checking for another update.")
+    }
+    let result = outcome.clone()
+    result.restarted_process = .None
+    result.installed_version = .None
+    if verify() is .Err(e) {
+        result.status = .Failed
+        result.message = "The native installer has finished, but the expected installed package could not be verified: $e"
+    } else if without_v(running_version) != without_v(outcome.version) {
+        result.status = .Failed
+        result.message = "The native package is installed, but OpenNOW is running $running_version instead of ${outcome.version}. Restart OpenNOW before retrying the update."
+    } else {
+        result.status = .Completed
+        result.installed_version = .Some(outcome.version.clone())
+        result.message = "Native package identity and running OpenNOW ${outcome.version} were verified after installation."
+    }
+    .Finished(result)
+}
+
+/// Whether the system has restarted since the installation. Without a record, that starts counting now.
+priv fn reboot_completed(directory: str) -> bool needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    let path = join(directory, "install-boot.json")
+    let missing = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Err(e) && if e.kind is .NotFound { true } else { fail core_app.Failure.new(core_app.io_text(e)) }
+    if missing {
+        record_install_boot(directory)?
+        return false
+    }
+    let bytes = read_metadata(path, 1024)?
+    let previous = parse_install_boot(bytes) catch { e => fail invalid_metadata(e) }
+    if previous.schema_version != 1 || previous.boot_id.is_empty() {
+        fail core_app.Failure.new("The recorded installation boot identity is invalid.")
+    }
+    previous.boot_id != current_boot_id()?
+}
+
+priv fn current_boot_id() -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    match std.os.target() {
+        .Linux => {
+            let id = boot_id()?
+            let valid = id.len() == 36
+            for i in 0..id.len() { valid = valid && (id.byte(i) == '-' || std.text.is_ascii_hexdigit(id.byte(i))) }
+            if !valid { fail core_app.Failure.new("The operating system boot identifier is invalid.") }
+            id
+        }
+        .Windows => fail core_app.Failure.new("Windows restart detection is not ported to Blood yet")
+        _ => fail core_app.Failure.new("Managed reboot recovery is not supported on this platform.")
+    }
+}

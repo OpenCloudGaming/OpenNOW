@@ -8,11 +8,6 @@ priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { core_app.Failur
     } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
 }
 
-/// Whether anything is there once links are followed, as Rust's `Path::exists`.
-priv fn exists(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
-}
-
 priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) && stat.kind is .Dir
 }

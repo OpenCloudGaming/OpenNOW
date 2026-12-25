@@ -12,16 +12,32 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "__error"
+            "AssignProcessToJobObject"
             "chmod"
             "chown"
             "connect"
+            "CloseHandle"
             "copyfile"
+            "CreateJobObjectW"
+            "GetExitCodeProcess"
+            "GetLastError"
+            "GetProcessTimes"
             "getxattr"
+            "IsProcessInJob"
             "kill"
+            "memcpy"
+            "OpenProcess"
+            "proc_listpids"
+            "proc_pidinfo"
+            "proc_pidpath"
+            "QueryFullProcessImageNameW"
+            "QueryInformationJobObject"
             "removexattr"
             "setxattr"
             "socket"
             "symlink"
+            "TerminateJobObject"
             "umask"
         ]
     }
