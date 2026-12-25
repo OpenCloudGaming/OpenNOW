@@ -1,0 +1,166 @@
+namespace core_gfn.server_vpc_cache
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn vpc(name: str) -> Result<Option<str>, core_gfn.gfn.ServiceError> { .Ok(.Some(name.clone())) }
+
+/// `resolve` outside any request, as `Ok` text or the error's code after `!`.
+priv fn answer(
+    cache: ServerVpcCache
+    provider: str
+    account: str
+    token: str
+    fetch: () -> Result<Option<str>, core_gfn.gfn.ServiceError>
+) -> str needs { base.crypto.Native, std.sys.Clock } {
+    provide { core_app.requests.Current.Detached } {
+        match try cache.resolve(provider, account, token, fetch) { .Ok(found) => found, .Err(error) => "!${error.code}" }
+    }
+}
+
+test "unrelated provider lookup does not wait for an inflight scope" {
+    provide { base.crypto.Native, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cache = ServerVpcCache.new()
+        let entered = std.sync.WaitFlag.new()
+        let release = std.sync.WaitFlag.new()
+        scope {
+            let first = fork {
+                answer(cache, "provider-a", "account-a", "token-a", { =>
+                    entered.notify_all()
+                    assert release.wait_timeout(5 * SECOND)
+                    vpc("vpc-a")
+                })
+            }
+            assert entered.wait_timeout(5 * SECOND)
+            assert answer(cache, "provider-b", "account-b", "token-b", { => vpc("vpc-b") }) == "vpc-b"
+            release.notify_all()
+            assert first.join_ok() == "vpc-a"
+        }
+        cache.release()
+    }
+}
+
+priv fn shared_lookup(cache: ServerVpcCache, calls: Atomic<u64>) -> str needs { base.crypto.Native, std.sys.Clock } {
+    answer(cache, "provider", "account", "token", { =>
+        calls.fetch_add(1, .SeqCst)
+        std.sys.Clock.sleep(std.time.millis(100))
+        vpc("region-a")
+    })
+}
+
+test "concurrent lookups share one fetch" {
+    provide { base.crypto.Native, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cache = ServerVpcCache.new()
+        let calls = Atomic.new<u64>(0)
+        scope {
+            let first = fork { shared_lookup(cache, calls) }
+            let second = fork { shared_lookup(cache, calls) }
+            let third = fork { shared_lookup(cache, calls) }
+            assert shared_lookup(cache, calls) == "region-a"
+            assert first.join_ok() == "region-a"
+            assert second.join_ok() == "region-a"
+            assert third.join_ok() == "region-a"
+        }
+        assert calls.load(.SeqCst) == 1
+        assert answer(cache, "provider", "account", "token", { => vpc("refetched") }) == "region-a"
+        cache.release()
+    }
+}
+
+test "metadata is reused for five minutes" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        assert answer(cache, "provider", "account", "token", { => vpc("region-a") }) == "region-a"
+        std.sys.Clock.Test.advance(std.time.nanos(FRESHNESS_NS - 1))
+        assert answer(cache, "provider", "account", "token", { => vpc("region-b") }) == "region-a"
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert answer(cache, "provider", "account", "token", { => vpc("region-b") }) == "region-b"
+        cache.release()
+    }
+}
+
+test "providers accounts and refreshed tokens do not share metadata" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        let cases = [
+            ("provider-a", "account-a", "token-a")
+            ("provider-b", "account-a", "token-a")
+            ("provider-b", "account-b", "token-a")
+            ("provider-b", "account-b", "token-b")
+        ]
+        for (provider, account, token) in cases {
+            let expected = "$provider/$account/$token"
+            assert answer(cache, provider, account, token, { => vpc(expected) }) == expected
+        }
+        cache.release()
+    }
+}
+
+test "idle scopes make room for new ones" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        for i in 0..40u64 { assert answer(cache, "provider", "account-$i", "token", { => vpc("region-$i") }) == "region-$i" }
+        cache.release()
+    }
+}
+
+test "failures preserve known metadata with a short retry backoff" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        assert answer(cache, "p", "a", "t", { => .Ok(.None) }) == "!invalid_upstream_response"
+        std.sys.Clock.Test.advance(std.time.nanos(FAILURE_BACKOFF_NS - 1))
+        assert answer(cache, "p", "a", "t", { => vpc("retried early") }) == "!invalid_upstream_response"
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert answer(cache, "p", "a", "t", { => vpc("known") }) == "known"
+        std.sys.Clock.Test.advance(std.time.nanos(FRESHNESS_NS))
+        assert answer(cache, "p", "a", "t", { => .Ok(.None) }) == "!invalid_upstream_response"
+        assert answer(cache, "other", "a", "t", { => vpc("  ") }) == "!invalid_upstream_response"
+        cache.release()
+    }
+}
+
+test "rate limit errors are not cached as successful metadata" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        assert answer(cache, "p", "a", "t", { => .Err(core_gfn.gfn.ServiceError.new("rate_limited", "Try later")) }) == "!rate_limited"
+        assert answer(cache, "p", "a", "t", { => vpc("recovered") }) == "recovered"
+        cache.release()
+    }
+}
+
+test "cancelled lookups neither wait for the cache nor publish results" {
+    provide { base.crypto.Native, std.sys.Clock.Test } {
+        let cache = ServerVpcCache.new()
+        let requests = core_app.requests.Requests.new()
+        let ran = false
+        match move requests.admit("lookup", "catalog.store.local") {
+            .Some(permit) => {
+                provide { core_app.requests.Current.Of(permit.token) } {
+                    match try cache.resolve("p", "a", "t", { =>
+                        requests.cancel("lookup")
+                        vpc("cancelled")
+                    }) {
+                        .Ok(found) => assert found == "an error"
+                        .Err(error) => assert error.code == "cancelled"
+                    }
+                    cache.slots.with { mut slots =>
+                        for slot in slots {
+                            assert slot.entry.with_mutex({ mut cached => cached.is_none() })
+                        }
+                        match try cache.resolve("p", "a", "t", { =>
+                            ran = true
+                            vpc("started")
+                        }) {
+                            .Ok(found) => assert found == "an error"
+                            .Err(error) => assert error.code == "cancelled"
+                        }
+                    }
+                }
+                requests.finish(move permit)
+            }
+            .None => assert ran
+        }
+        assert !ran
+        requests.release()
+        cache.release()
+    }
+}

@@ -1,0 +1,431 @@
+/// Bounded, account/provider-scoped Store responses persisted across core restarts. Only successful
+/// bounded results are cached; credentials never enter files.
+namespace core_gfn.store_cache
+
+const MAX_BYTES: u64 = 67_108_864
+const MAX_ENTRIES: u64 = 512
+const PAGE_TTL_MS: u64 = 900_000
+const MAX_INDEXED_PAGES: u64 = 100
+const MAX_REVISION: u64 = 4_503_599_627_370_496
+
+@derive(Copy)
+pub struct CachePolicy {
+    pub ttl_ms: u64
+    /// Answer with the saved response, marked stale, when the fetch fails.
+    pub allow_stale: bool
+}
+
+/// The search index of one account's saved pages.
+priv struct CachedIndex {
+    scope: str
+    index: core_gfn.store_index.StoreIndex
+    expires: u64
+}
+
+/// The lock that makes callers missing the same file share one fetch.
+priv struct Fetch {
+    path: str
+    epoch: u64
+    lock: Shared<Mutex<()>>
+}
+
+pub struct StoreCache {
+    priv root: str
+    priv index: Mutex<Option<CachedIndex>>
+    /// File changes are serialized, but network work never holds the lock. Invalidation advances
+    /// the epoch so an older in-flight fetch cannot refill cleared data.
+    priv epoch: Mutex<u64>
+    priv fetches: Mutex<Vec<Fetch>>
+}
+
+pub fn StoreCache.new(data_dir: str) -> StoreCache {
+    StoreCache {
+        root: std.path.join(data_dir, "store-cache-v2")
+        index: Mutex.new<Option<CachedIndex>>(.None)
+        epoch: Mutex.new<u64>(0)
+        fetches: Mutex.new(Vec.new_linear<Fetch>())
+    }
+}
+
+pub fn StoreCache.release(move cache: StoreCache) {
+    let StoreCache { index, epoch, fetches, .. } = move cache
+    let _ = Mutex.into_inner(move index)
+    let _ = Mutex.into_inner(move epoch)
+    Vec.drain_with(Mutex.into_inner(move fetches)) { move fetch => fetch_release(move fetch) }
+}
+
+priv fn fetch_release(move fetch: Fetch) {
+    let Fetch { lock, .. } = move fetch
+    Shared.release_mutex(move lock)
+}
+
+priv fn digest(value: core_app.json.Value) -> str needs { base.crypto.Native } {
+    base.crypto.sha256_hex(value.to_vec())
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+}
+
+priv fn response_path(cache: StoreCache, scope_key: str, key: core_app.json.Value) -> str needs { base.crypto.Native } {
+    std.path.join(cache.root, "$scope_key-${digest(key)}.json")
+}
+
+pub fn StoreCache.load_or_fetch(
+    cache: StoreCache
+    scope_value: core_app.json.Value
+    key: core_app.json.Value
+    refresh: bool
+    fetch: () -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    cache.load_with_policy(scope_value, key, refresh, CachePolicy { ttl_ms: PAGE_TTL_MS, allow_stale: false }, fetch)?
+}
+
+/// The newest catalog revision seen by any run; the current time when it cannot be read, so pages
+/// saved under an unknown revision are never reused.
+pub fn StoreCache.catalog_revision(cache: StoreCache) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let path = std.path.join(cache.root, "revision")
+    match try read_prefix(path, 32) {
+        .Ok(found) => {
+            let .Some(bytes) = found else { return now_ms() }
+            let value = core_app.json.parse(bytes) ?? core_app.json.null()
+            match value.as_u64() {
+                .Some(revision) => if revision < MAX_REVISION { revision } else { now_ms() }
+                .None => now_ms()
+            }
+        }
+        .Err(error) => {
+            let absent = error.kind is .NotFound
+            if absent {
+                match try std.sys.Fs.lstat(path) {
+                    .Ok(_) => absent = false
+                    .Err(missing) => absent = missing.kind is .NotFound
+                }
+            }
+            if absent { 0 } else { now_ms() }
+        }
+    }
+}
+
+/// Makes every saved catalog page unusable by moving to a newer revision.
+pub fn StoreCache.invalidate(cache: StoreCache, revision: u64) -> () needs { base.crypto.Native, std.sys.Clock, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let saved = cache.epoch.with { mut epoch =>
+        epoch = epoch.wrapping_add(1)
+        cache.index.with { mut index => index = .None }
+        let newest = core_app.json.u64(std.num.max(revision, cache.catalog_revision()))
+        (try save(cache, std.path.join(cache.root, "revision"), newest)).is_ok()
+    }
+    if !saved {
+        fail core_gfn.gfn.ServiceError.new("catalog_cache_invalidation_failed", "The catalog cache revision could not be saved. Retry the refresh.")
+    }
+}
+
+pub fn StoreCache.invalidate_key(cache: StoreCache, scope_value: core_app.json.Value, key: core_app.json.Value) needs { base.crypto.Native, std.sys.Fs } {
+    let path = response_path(cache, digest(scope_value), key)
+    cache.epoch.with { mut epoch =>
+        epoch = epoch.wrapping_add(1)
+        let _ = try std.sys.Fs.remove(path)
+        cache.index.with { mut index => index = .None }
+    }
+}
+
+pub fn StoreCache.load_with_policy(
+    cache: StoreCache
+    scope_value: core_app.json.Value
+    key: core_app.json.Value
+    refresh: bool
+    policy: CachePolicy
+    fetch: () -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let scope_key = digest(scope_value)
+    let path = response_path(cache, scope_key, key)
+    let prior_fetch: Option<core_app.json.Value> = .None
+    if refresh && policy.allow_stale {
+        if read(path) is .Some(saved) { prior_fetch = .Some(saved.index("fetchedAt").to_value()) }
+    }
+    let hit: Option<core_app.json.Value> = .None
+    let started = cache.epoch.with { mut epoch =>
+        if refresh && !policy.allow_stale {
+            cache.index.with { mut index => index = .None }
+            epoch = epoch.wrapping_add(1)
+            cache.remove_scope(scope_key)
+        } else if !refresh { hit = read_fresh(path) }
+        epoch
+    }
+    if hit is .Some(saved) { return from_cache(saved.clone()) }
+
+    let lock = cache.fetches.with { mut fetches => fetch_lock(mut fetches, path, started) }
+    let outcome = lock.with { mutex =>
+        try core_gfn.store_requests.lock(mutex, { mut _ => try cache.load_locked(path, started, refresh, policy, prior_fetch, fetch) })
+    }
+    Shared.release_mutex(move lock)
+    match move outcome {
+        .Ok(result) => match move result { .Ok(value) => value, .Err(error) => fail error }
+        .Err(error) => fail error
+    }
+}
+
+/// The response another caller saved while this one waited for the lock, or a new one.
+priv fn StoreCache.load_locked(
+    cache: StoreCache
+    path: str
+    started: u64
+    refresh: bool
+    policy: CachePolicy
+    prior_fetch: Option<core_app.json.Value>
+    fetch: () -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    if read_fresh(path) is .Some(saved) {
+        let replaced = match prior_fetch { .Some(prior) => prior != saved.index("fetchedAt").to_value(), .None => true }
+        if !refresh || (policy.allow_stale && replaced) { return from_cache(saved.clone()) }
+    }
+    cache.fetch_and_save(path, started, policy, fetch)?
+}
+
+priv fn from_cache(move value: core_app.json.Value) -> core_app.json.Value {
+    value.set("cacheHit", core_app.json.bool(true))
+    value
+}
+
+/// Deletes every saved response of one scope. Only this cache's generated, flat response files
+/// are targets.
+priv fn StoreCache.remove_scope(cache: StoreCache, scope_key: str) needs { std.sys.Fs } {
+    let prefix = "$scope_key-"
+    match try std.sys.Fs.list_lossless(cache.root) {
+        .Ok(listing) => for entry in listing.entries {
+            if entry.name.starts_with(prefix) && entry.name.ends_with(".json") {
+                let _ = try std.sys.Fs.remove(std.path.join(cache.root, entry.name))
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+/// The lock for a file and epoch, shared with callers already fetching it.
+priv fn fetch_lock(mut fetches: Vec<Fetch>, path: str, epoch: u64) -> Shared<Mutex<()>> {
+    let i: u64 = 0
+    while i < fetches.len() {
+        if fetches[i].lock.strong_count() > 1 { i += 1; continue }
+        match move (try fetches.swap_remove(i)) { .Ok(idle) => fetch_release(move idle), .Err(_) => () }
+    }
+    for fetch in fetches { if fetch.path == path && fetch.epoch == epoch { return fetch.lock.share() } }
+    let lock = Shared.new_mutex<()>(())
+    fetches.push_linear(Fetch { path: path.clone(), epoch, lock: lock.share() })
+    lock
+}
+
+priv fn StoreCache.fetch_and_save(
+    cache: StoreCache
+    path: str
+    started: u64
+    policy: CachePolicy
+    fetch: () -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    let value = match move fetch() {
+        .Ok(fetched) => fetched
+        .Err(error) => {
+            if !policy.allow_stale || error.code == "cancelled" || error.code == "stale_account" || error.code == "http_unauthorized" { fail error }
+            return stale(path, error)
+        }
+    }
+    core_app.requests.check()?
+    let fetched_at = now_ms()
+    value.set("cacheHit", core_app.json.bool(false))
+    value.set("fetchedAt", core_app.json.u64(fetched_at))
+    value.set("expiresAt", core_app.json.u64(fetched_at.saturating_add(policy.ttl_ms)))
+    value.set("freshness", core_app.json.string("fresh"))
+    value.set("status", core_app.json.string("success"))
+    value.set("error", core_app.json.null())
+    let budget = if value.index("section").is_str("panels") { core_gfn.store_catalog_page.PANEL_CACHE_BUDGET } else { core_gfn.store_catalog_page.RESULT_BUDGET }
+    let bounded = core_gfn.store_catalog_page.bounded_value(move value, budget)?
+    cache.epoch.with { mut epoch =>
+        if epoch == started {
+            // A cache failure must not turn a successful catalog fetch into an unavailable Store
+            // (read-only disk, low space, interrupted writes).
+            if (try save(cache, path, bounded)).is_err() {
+                std.sys.Stdio.eprintln("store cache: response could not be persisted")
+            }
+            cache.index.with { mut index => index = .None }
+        }
+    }
+    bounded
+}
+
+/// The saved response, or an empty one, carrying the error of a failed fetch.
+priv fn stale(path: str, error: core_gfn.gfn.ServiceError) -> core_app.json.Value needs { std.sys.Fs } {
+    let value = read(path) ?? core_app.json.empty_object()
+    let status = if value.index("fetchedAt").is_number() { "stale" } else { "error" }
+    value.set("status", core_app.json.string(status))
+    value.set("freshness", core_app.json.string(status))
+    value.set("error", core_app.json.Object.new()
+        .with("code", core_app.json.string(error.code))
+        .with("message", core_app.json.string(error.message))
+        .into_value())
+    value
+}
+
+/// Searches the saved pages without any network work.
+pub fn StoreCache.local_query(cache: StoreCache, scope_value: core_app.json.Value, params: core_app.json.Value) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let scope_key = digest(scope_value)
+    match move cache.index.with({ mut cached => try cache.query_index(mut cached, scope_key, params) }) {
+        .Ok(found) => found
+        .Err(error) => fail error
+    }
+}
+
+priv fn StoreCache.query_index(cache: StoreCache, mut cached: Option<CachedIndex>, scope_key: str, params: core_app.json.Value) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let usable = false
+    if cached is .Some(found) { usable = found.scope == scope_key && found.expires > now_ms() }
+    if !usable || params.index("refresh").is_true() { cached = .Some(cache.build_index(scope_key)?) }
+    let .Some(current) = cached else { fail missing_catalog() }
+    if current.index.pages == 0 { fail missing_catalog() }
+    current.index.query(params, { key => read_fresh(response_path(cache, scope_key, key)) })?
+}
+
+priv fn missing_catalog() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("store_cache_missing", "No saved Store catalog yet. Load a catalog page first.")
+}
+
+/// Indexes the saved pages from the first one on, then the saved shelves.
+priv fn StoreCache.build_index(cache: StoreCache, scope_key: str) -> CachedIndex needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let index = core_gfn.store_index.StoreIndex.new()
+    let expires = std.u64.MAX
+    let cursor = ""
+    let seen: Set<str> = Set.new()
+    for _ in 0..MAX_INDEXED_PAGES {
+        core_app.requests.check()?
+        let key = page_key(cursor)
+        let .Some(page) = read_fresh(response_path(cache, scope_key, key)) else { break }
+        expires = std.num.min(expires, page.index("expiresAt").as_u64() ?? 0)
+        if page.index("games").as_array() is .Some(games) {
+            for at in 0..games.len() { index.add(games[at], key, "/games/$at", .None) }
+        }
+        index.pages += 1
+        if page.index("hasNextPage").as_bool() == .Some(false) {
+            index.complete = true
+            break
+        }
+        cursor = page.index("nextCursor").str_or("")
+        index.next_upstream = cursor.clone()
+        if cursor.is_empty() || !seen.insert(cursor.clone()) { break }
+    }
+    let panels_key = core_app.json.strings(["presentation", "panels"])
+    if read_fresh(response_path(cache, scope_key, panels_key)) is .Some(panels) {
+        expires = std.num.min(expires, panels.index("expiresAt").as_u64() ?? 0)
+        index.add_panels(panels, panels_key)
+    }
+    CachedIndex { scope: scope_key.clone(), index: move index, expires }
+}
+
+/// The cache key of a full catalog page: `["page", 100, cursor, ""]`.
+priv fn page_key(cursor: str) -> core_app.json.Value {
+    core_app.json.array([core_app.json.string("page"), core_app.json.u64(100), core_app.json.string(cursor), core_app.json.string("")])
+}
+
+/// Up to `limit` bytes from the start of a file; `None` when it opened but could not be read.
+priv fn read_prefix(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    let bytes = std.bytes.Bytes.new()
+    let readable = true
+    while bytes.len() < limit {
+        match try std.sys.Fs.read_some_max(file, mut bytes, limit - bytes.len()) {
+            .Ok(count) => if count == 0 { break }
+            .Err(_) => {
+                readable = false
+                break
+            }
+        }
+    }
+    let _ = try std.sys.Fs.close(move file)
+    if readable { .Some(move bytes) } else { .None }
+}
+
+/// A saved response of the shape this cache writes, however old.
+priv fn read(path: str) -> Option<core_app.json.Value> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => if stat.kind != .File { return .None }
+        .Err(_) => return .None
+    }
+    let found: Option<std.bytes.Bytes> = match move (try read_prefix(path, core_gfn.store_catalog_page.PANEL_CACHE_BUDGET + 1)) {
+        .Ok(bytes) => bytes
+        .Err(_) => .None
+    }
+    let .Some(bytes) = found else { return .None }
+    if bytes.len() > core_gfn.store_catalog_page.PANEL_CACHE_BUDGET { return .None }
+    let value = core_app.json.parse(bytes) ?? core_app.json.null()
+    let section = value.index("section").str_or("")
+    if bytes.len() > core_gfn.store_catalog_page.RESULT_BUDGET && section != "panels" { return .None }
+    let page = value.index("games").is_array() && value.index("hasNextPage").is_bool() && value.index("nextCursor").is_string()
+    let shelf = (section == "panels" || section == "marquee" || section == "filters") && value.index("items").is_array()
+    if page || shelf || value.index("metadataKind").is_string() { .Some(value) } else { .None }
+}
+
+priv fn read_fresh(path: str) -> Option<core_app.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(value) = read(path) else { return .None }
+    let .Some(expires) = value.index("expiresAt").as_u64() else { return .None }
+    if expires > now_ms() { .Some(value) } else { .None }
+}
+
+/// Replaces a file through a synced temporary one, then trims the directory to its limits.
+priv fn save(cache: StoreCache, path: str, value: core_app.json.Value) -> () needs { base.crypto.Native, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache.root)?
+    let stem = path.strip_suffix(".json") ?? path.clone()
+    let temp = "$stem.${base.crypto.random_u64()}.tmp"
+    match try replace(temp, path, value.to_vec()) {
+        .Ok(_) => prune(cache)
+        .Err(error) => {
+            let _ = try std.sys.Fs.remove(temp)
+            fail error
+        }
+    }
+}
+
+priv fn replace(temp: str, path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(temp, .CreateNew)?
+    let written = try write_synced(file, bytes)
+    let _ = try std.sys.Fs.close(move file)
+    if written is .Err(error) { fail error.clone() }
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn write_synced(file: std.os.Fd, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv struct SavedFile {
+    path: str
+    len: u64
+    modified: i64
+}
+
+/// Deletes the oldest files until the directory is within its count and size limits.
+priv fn prune(cache: StoreCache) needs { std.sys.Fs } {
+    let files: Vec<SavedFile> = []
+    let bytes: u64 = 0
+    match try std.sys.Fs.list_lossless(cache.root) {
+        .Ok(listing) => for entry in listing.entries {
+            if !entry.name.ends_with(".json") && !entry.name.ends_with(".tmp") { continue }
+            let path = std.path.join(cache.root, entry.name)
+            match try std.sys.Fs.lstat(path) {
+                .Ok(stat) => if stat.kind == .File {
+                    bytes += stat.len
+                    files.push(SavedFile { path: move path, len: stat.len, modified: stat.modified.ns })
+                }
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => return
+    }
+    files.sort_by { a, b => a.modified.cmp(b.modified) }
+    let count = files.len()
+    for file in files {
+        if count <= MAX_ENTRIES && bytes <= MAX_BYTES { break }
+        if (try std.sys.Fs.remove(file.path)).is_ok() {
+            count -= 1
+            bytes = bytes.saturating_sub(file.len)
+        }
+    }
+}
