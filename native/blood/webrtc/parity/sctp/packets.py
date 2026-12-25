@@ -3,8 +3,6 @@ import random
 import struct
 import subprocess
 
-import build
-
 TABLE = []
 for n in range(256):
     for _ in range(8):
@@ -105,6 +103,7 @@ class Gen:
 
 
 def compare(rust, blood, count, seed):
+    import build
     gen = Gen(random.Random(seed))
     path = build.TARGET / "packets.txt"
     inputs = [gen.packet().hex() for _ in range(count)]

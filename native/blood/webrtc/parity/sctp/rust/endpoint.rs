@@ -106,6 +106,8 @@ pub fn run(secrets: fn(u32, u32, &[u8], Instant)) {
                 sctp.handle_timeout(at(w[1]));
                 chan.handle_timeout(at(w[1]), &mut sctp);
             }
+            // `poll` prints zero where this underflows.
+            "available" => writeln!(out, "available {}", sctp.available()).unwrap(),
             // Gives the next batch of packets back once.
             "hold" => hold = true,
             "poll" => {

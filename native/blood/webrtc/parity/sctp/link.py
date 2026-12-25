@@ -1,6 +1,9 @@
 """Joins two endpoint processes with a simulated link in virtual time."""
 import random
+import struct
 import subprocess
+
+from packets import crc32c
 
 MS = 1_000_000
 
@@ -26,12 +29,38 @@ class Endpoint:
         self.process.wait()
 
 
+def forge(rng, packet):
+    """A packet as a hostile peer could send it: slightly wrong, with a good checksum."""
+    raw = bytearray.fromhex(packet)
+    for _ in range(rng.choice([1, 1, 2, 4])):
+        at = rng.randrange(3, len(raw) // 4 or 4) * 4
+        if at + 4 > len(raw):
+            continue
+        what = rng.random()
+        if what < 0.4:
+            word, = struct.unpack_from(">I", raw, at)
+            struct.pack_into(">I", raw, at, word + rng.choice([-1000, -3, -2, -1, 1, 2, 3, 1000, 1 << 31]) & 0xFFFFFFFF)
+        elif what < 0.7:
+            half = at + rng.choice([0, 2])
+            struct.pack_into(">H", raw, half, rng.choice([0, 1, 2, 3, 4, 20, 21, 65535]))
+        elif what < 0.8:
+            raw[12] = rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 64, 130, 192, 194])
+        elif what < 0.9:
+            raw[13] = rng.randrange(256)
+        else:
+            raw += raw[12:12 + rng.randrange(0, len(raw) - 8, 4)]
+    raw[8:12] = bytes(4)
+    raw[8:12] = struct.pack("<I", crc32c(raw))
+    return raw.hex()
+
+
 class Link:
     """Loses, repeats and delays packets as `rng` says. `log` keeps everything either side did."""
 
-    def __init__(self, sides, rng, loss=0.0, repeat=0.0, delay=(20, 20), corrupt=0.0):
+    def __init__(self, sides, rng, loss=0.0, repeat=0.0, delay=(20, 20), corrupt=0.0, forged=0.0):
         self.sides, self.rng = sides, rng
         self.loss, self.repeat, self.delay, self.corrupt = loss, repeat, delay, corrupt
+        self.forged = forged
         self.now, self.count, self.flight, self.log = 0, 0, [], []
         self.timeouts = [None, None]
         self.events = [[], []]
@@ -64,6 +93,12 @@ class Link:
         if rng.random() < self.corrupt:
             at = rng.randrange(len(packet))
             packet = packet[:at] + rng.choice("0123456789abcdef") + packet[at + 1:]
+        if self.forged and rng.random() < self.forged:
+            self.arrive(side, forge(rng, packet))
+        self.arrive(side, packet)
+
+    def arrive(self, side, packet):
+        rng = self.rng
         for _ in range(2 if rng.random() < self.repeat else 1):
             self.count += 1
             self.flight.append((self.now + rng.randint(*self.delay) * MS, self.count, 1 - side, packet))

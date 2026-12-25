@@ -100,6 +100,8 @@ priv fn command(mut e: Endpoint, line: str, mut out: std.bytes.Bytes) {
     } else if w[0] == "timeout" {
         e.sctp.handle_timeout(at(w[1]))
         e.chan.handle_timeout(mut e.sctp)
+    } else if w[0] == "available" {
+        out.push_str("available ${e.sctp.available()}\n")
     } else if w[0] == "hold" {
         e.hold = true
     } else if w[0] == "poll" {

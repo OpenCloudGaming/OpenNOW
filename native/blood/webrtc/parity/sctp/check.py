@@ -6,6 +6,7 @@
    TSNs and cookies, must send the same packets and report the same events at the same times.
 3. `mixed`: Rust with Blood in both roles, with fixed secrets and with the published crate, must
    deliver what each channel promises.
+4. `hostile`: as `replay`, with forged packets added whose checksums and tags are good.
 """
 import argparse
 import random
@@ -36,6 +37,7 @@ class Scenario:
         self.closing = rng.random() < 0.5
         self.shutdown = rng.random() < 0.3
         self.steps = rng.randint(5, 60)
+        self.final = None
 
     def play(self, sides):
         rng = random.Random(self.seed + 1)
@@ -92,7 +94,9 @@ class Scenario:
         if self.shutdown:
             link.do(self.shut, "close")
         # After a shutdown both Rust sides repeat themselves for ever; see the fault list in README.md.
-        link.run(1_000_000 if self.shutdown else 1_000_000_000)
+        # One side alone does the same once the other has lost the association.
+        ends = self.shutdown or any(line == "lost" for side in (0, 1) for _, line in link.events[side])
+        link.run(self.final or (1_000_000 if ends else 1_000_000_000))
         return link
 
 
@@ -139,6 +143,21 @@ def problems(scenario, link):
     return found
 
 
+def has_bad_gap_block(packet):
+    """Whether a SACK in the packet has a gap block that starts at its own cumulative TSN."""
+    raw, at = bytes.fromhex(packet), 12
+    while at + 4 <= len(raw):
+        length = int.from_bytes(raw[at + 2:at + 4], "big")
+        if raw[at] == 3 and any(raw[i:i + 2] == bytes(2) for i in range(at + 16, at + 16 + 4 * int.from_bytes(raw[at + 12:at + 14], "big"), 4)):
+            return True
+        at += max(length + 3 & ~3, 4)
+    return False
+
+
+def sent_bad_gap_block(link, side):
+    return any(line.startswith("tx ") and has_bad_gap_block(line[3:]) for s, _, answer in link.log if s == side for line in answer)
+
+
 def brief(line):
     return line if len(line) < 200 else f"{line[:120]}... ({len(line)})"
 
@@ -158,17 +177,10 @@ def replay(rust, blood, seeds, wrap):
             for text in problems(scenario, links[-1]):
                 print(f"seed {seed} {'rust' if pair is pairs[0] else 'blood'}: {text}")
                 bad += 1
-        a, b = (link.log for link in links)
-        if a != b:
+        text = differs(*(link.log for link in links))
+        if text:
             bad += 1
-            at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-            print(f"seed {seed} differs at {at}:")
-            x, y = (log[at] if at < len(log) else (0, "nothing", []) for log in (a, b))
-            print(f"  side {x[0]} after {x[1]}")
-            for i in range(max(len(x[2]), len(y[2]))):
-                r, g = (z[2][i] if i < len(z[2]) else "nothing" for z in (x, y))
-                if r != g:
-                    print(f"  line {i} rust  {brief(r)}\n  line {i} blood {brief(g)}")
+            print(f"seed {seed}\n{text}")
         n, m = totals(links[0])
         packets_seen, messages = packets_seen + n, messages + m
         if bad > 5:
@@ -177,18 +189,74 @@ def replay(rust, blood, seeds, wrap):
     return bad
 
 
-def mixed(name, client, server, seeds, wrap):
+def differs(a, b):
+    """The first place where two logs part, or none."""
+    if a == b:
+        return None
+    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    x, y = (log[at] if at < len(log) else (0, "nothing", []) for log in (a, b))
+    lines = [f"  differs at {at}, side {x[0]} after {x[1]}"]
+    for i in range(max(len(x[2]), len(y[2]))):
+        r, g = (z[2][i] if i < len(z[2]) else "nothing" for z in (x, y))
+        if r != g:
+            lines.append(f"  line {i} rust  {brief(r)}\n  line {i} blood {brief(g)}")
+    return "\n".join(lines[:4])
+
+
+def hostile(rust, blood, seeds):
+    packets_seen = lost = bad = died = 0
+    for seed in seeds:
+        logs = []
+        for program in (rust, blood):
+            pair = [Endpoint(program), Endpoint(program)]
+            scenario = Scenario(seed, False)
+            scenario.net["forged"] = 0.1
+            scenario.final = 100_000
+            try:
+                link = scenario.play(pair)
+                logs.append(link.log)
+            except RuntimeError as e:
+                logs.append(str(e))
+            for side in pair:
+                side.process.kill()
+                side.process.wait()
+        if isinstance(logs[0], str) or isinstance(logs[1], str):
+            if isinstance(logs[1], str) or "died" not in logs[0]:
+                print(f"seed {seed}: rust {logs[0] if isinstance(logs[0], str) else 'ran'}; blood {logs[1] if isinstance(logs[1], str) else 'ran'}")
+                bad += logs[0] != logs[1]
+            else:
+                died += 1
+            continue
+        text = differs(*logs)
+        if text:
+            print(f"seed {seed}\n{text}")
+            bad += 1
+        packets_seen += sum(link.sent)
+        lost += any(line == "lost" for side in (0, 1) for _, line in link.events[side])
+    print(f"hostile: {len(seeds)} connections, {packets_seen} packets, {lost} closed, {died} crashed only Rust, {bad} differences")
+    return bad
+
+
+def mixed(name, client, server, seeds, wrap, rust_side):
     pair = [Endpoint(client), Endpoint(server)]
-    packets_seen = messages = bad = 0
+    packets_seen = messages = bad = excused = 0
     for seed in seeds:
         scenario = Scenario(seed, wrap)
         link = scenario.play(pair)
-        for text in problems(scenario, link):
+        if sent_bad_gap_block(link, 1 - rust_side):
+            print(f"{name} seed {seed}: Blood sent a bad gap block")
+            bad += 1
+        found = problems(scenario, link)
+        if found and wrap and sent_bad_gap_block(link, rust_side):
+            excused += 1
+            found = []
+        for text in found:
             print(f"{name} seed {seed}: {text}")
             bad += 1
         n, m = totals(link)
         packets_seen, messages = packets_seen + n, messages + m
-    print(f"{name}{' across 2^32' if wrap else ''}: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} faults")
+    print(f"{name}{' across 2^32' if wrap else ''}: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} faults"
+          + (f", {excused} connections lost to Rust's bad gap blocks" if wrap else ""))
     return bad
 
 
@@ -198,7 +266,7 @@ def main():
     args.add_argument("--packets", type=int, default=100_000)
     args.add_argument("--seed", type=int, default=1)
     args.add_argument("--wrap", action="store_true", help="replay across a TSN wrap, where Rust is known to differ")
-    args.add_argument("--only", choices=["packets", "replay", "mixed"])
+    args.add_argument("--only", choices=["packets", "replay", "mixed", "hostile"])
     args.add_argument("--built", action="store_true", help="use what is in target/")
     o = args.parse_args()
     if o.built:
@@ -216,8 +284,10 @@ def main():
             for name, rust in (("fixed", fixed), ("published", published)):
                 if wrap and rust is published:
                     continue
-                bad += mixed(f"{name} Rust client, Blood server", rust, blood, seeds, wrap)
-                bad += mixed(f"Blood client, {name} Rust server", blood, rust, seeds, wrap)
+                bad += mixed(f"{name} Rust client, Blood server", rust, blood, seeds, wrap, 0)
+                bad += mixed(f"Blood client, {name} Rust server", blood, rust, seeds, wrap, 1)
+    if o.only in (None, "hostile"):
+        bad += hostile(fixed, blood, seeds)
     sys.exit(1 if bad else 0)
 
 
