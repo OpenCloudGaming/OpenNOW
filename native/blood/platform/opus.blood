@@ -1,0 +1,159 @@
+/// Opus through libopus: the stream's sound where the system has no decoder of its own, and the microphone's.
+namespace platform
+
+shareable extern service OpusCalls {
+    @indirect fn decoder_create(fp: u64, rate: i32, channels: i32, mut status: i32) -> u64;
+    /// No `data` conceals a lost packet.
+    @indirect fn decode(fp: u64, decoder: u64, @ptr data: Option<[u8]>, bytes: i32, @ptr mut pcm: [f32], frame: i32, fec: i32) -> i32;
+    @indirect fn encoder_create(fp: u64, rate: i32, channels: i32, application: i32, mut status: i32) -> u64;
+    @indirect fn encode(fp: u64, encoder: u64, @ptr pcm: [i16], frame: i32, @ptr mut packet: [u8], room: i32) -> i32;
+    @indirect fn destroy(fp: u64, state: u64);
+    @indirect fn strerror(fp: u64, code: i32) -> u64;
+    /// `opus_encoder_ctl`, which takes its value as a C variadic argument. Every system passes that in the third
+    /// place, except Apple's on ARM: there it is the first one on the stack, which is the ninth place.
+    @indirect fn encoder_set(fp: u64, encoder: u64, request: i32, value: i32, _4: u64, _5: u64, _6: u64, _7: u64, _8: u64, on_stack: i32) -> i32;
+}
+
+priv const OPUS_RATE: i32 = 48_000
+/// 120 ms, the longest packet Opus has.
+priv const MAX_OPUS_FRAME: u64 = 5_760
+/// 20 ms, which GFN sends. A gap can come before the first packet has shown its length.
+priv const USUAL_OPUS_FRAME: u64 = 960
+priv const OPUS_VOIP: i32 = 2048
+priv const OPUS_SET_BITRATE: i32 = 4002
+priv const MICROPHONE_BITRATE: i32 = 16_000
+priv const MAX_OPUS_PACKET: u64 = 1275
+
+@derive(Copy)
+struct OpusLibrary { decoder_create: u64, decode: u64, decoder_destroy: u64, encoder_create: u64, encode: u64, encoder_ctl: u64, encoder_destroy: u64, strerror: u64 }
+
+fn OpusLibrary.open() -> OpusLibrary needs { NativeLoader } fails { MediaError } {
+    let system: Vec<str> = if std.os.target() is .Linux { ["libopus.so.0", "libopus.so"] } else { [] }
+    let library = open_native("opennow-opus", system)?
+    let at = native_symbols(library, [
+        c"opus_decoder_create", c"opus_decode_float", c"opus_decoder_destroy", c"opus_encoder_create", c"opus_encode", c"opus_encoder_ctl"
+        c"opus_encoder_destroy", c"opus_strerror"
+    ])?
+    OpusLibrary { decoder_create: at[0], decode: at[1], decoder_destroy: at[2], encoder_create: at[3], encode: at[4], encoder_ctl: at[5], encoder_destroy: at[6], strerror: at[7] }
+}
+
+priv fn OpusLibrary.error(o: OpusLibrary, call: str, code: i32) -> MediaError needs { NativeLoader, OpusCalls } {
+    MediaError { message: "$call: ${c_text(OpusCalls.strerror(o.strerror, code))}" }
+}
+
+linear struct OpusDecoder {
+    opus: OpusLibrary
+    state: u64
+    channels: u64
+    pcm: Vec<f32>
+    last_frame: u64 = USUAL_OPUS_FRAME
+}
+
+fn OpusDecoder.open(opus: OpusLibrary, channels: u8) -> OpusDecoder needs { NativeLoader, OpusCalls } fails { MediaError } {
+    let status: i32 = 0
+    let state = OpusCalls.decoder_create(opus.decoder_create, OPUS_RATE, channels.to_i32(), mut status)
+    if status != 0 || state == 0 { fail MediaError { message: "Opus decoder initialization failed: ${opus.error("opus_decoder_create", status).message}" } }
+    OpusDecoder { opus, state, channels: channels.to_u64(), pcm: Vec.filled(MAX_OPUS_FRAME * channels.to_u64(), 0.0f32) }
+}
+
+fn OpusDecoder.release(move d: OpusDecoder) needs { OpusCalls } {
+    let OpusDecoder { opus, state, .. } = move d
+    OpusCalls.destroy(opus.decoder_destroy, state)
+}
+
+/// Decodes into `pcm`, and answers how many samples it holds.
+fn OpusDecoder.decode(mut d: OpusDecoder, packet: [u8]) -> u64 needs { NativeLoader, OpusCalls } fails { MediaError } {
+    let frames = OpusCalls.decode(d.opus.decode, d.state, .Some(packet), packet.len().to_i32(), mut d.pcm.view_of_mut(), MAX_OPUS_FRAME.to_i32(), 0)
+    if frames < 0 { fail d.opus.error("opus_decode_float", frames) }
+    if packet.len() != 0 { d.last_frame = frames.to_u64() }
+    frames.to_u64() * d.channels
+}
+
+/// Makes up for one lost packet. It is as long as the packet before: more would be heard as a delay.
+fn OpusDecoder.conceal(mut d: OpusDecoder) -> u64 needs { NativeLoader, OpusCalls } fails { MediaError } {
+    let frames = OpusCalls.decode(d.opus.decode, d.state, .None, 0, mut d.pcm.view_of_mut(), d.last_frame.to_i32(), 0)
+    if frames < 0 { fail d.opus.error("opus_decode_float", frames) }
+    frames.to_u64() * d.channels
+}
+
+/// The microphone's encoder: mono speech at 16 kbit/s.
+linear struct OpusEncoder { opus: OpusLibrary, state: u64 }
+
+fn OpusEncoder.open(opus: OpusLibrary) -> OpusEncoder needs { NativeLoader, OpusCalls } fails { MediaError } {
+    let status: i32 = 0
+    let state = OpusCalls.encoder_create(opus.encoder_create, OPUS_RATE, 1, OPUS_VOIP, mut status)
+    if status != 0 || state == 0 { fail MediaError { message: "microphone Opus encoder initialization failed: ${opus.error("opus_encoder_create", status).message}" } }
+    let encoder = OpusEncoder { opus, state }
+    status = OpusCalls.encoder_set(opus.encoder_ctl, state, OPUS_SET_BITRATE, MICROPHONE_BITRATE, 0, 0, 0, 0, 0, MICROPHONE_BITRATE)
+    if status != 0 {
+        encoder.release()
+        fail MediaError { message: "microphone Opus bitrate configuration failed: ${opus.error("opus_encoder_ctl", status).message}" }
+    }
+    encoder
+}
+
+fn OpusEncoder.release(move e: OpusEncoder) needs { OpusCalls } {
+    let OpusEncoder { opus, state } = move e
+    OpusCalls.destroy(opus.encoder_destroy, state)
+}
+
+fn OpusEncoder.encode(e: OpusEncoder, samples: [i16]) -> Vec<u8> needs { NativeLoader, OpusCalls } fails { MediaError } {
+    let packet: Vec<u8> = Vec.filled(MAX_OPUS_PACKET, 0u8)
+    let size = OpusCalls.encode(e.opus.encode, e.state, samples, samples.len().to_i32(), mut packet.view_of_mut(), MAX_OPUS_PACKET.to_i32())
+    if size < 0 { fail e.opus.error("opus_encode", size) }
+    packet.truncate(size.to_u64())
+    packet
+}
+
+/// Decodes the stream's sound into the buffer the sound device plays from.
+fn MediaPipeline.run_opus(p: MediaPipeline, opus: OpusLibrary, move first: OpusDecoder) needs { NativeLoader, OpusCalls } {
+    let decoder = Vec.new_linear<OpusDecoder>()
+    decoder.push_linear(move first)
+    defer decoder.drain_with { move last => last.release() }
+    while p.audio.pop() is .Some(frame) {
+        let .Opus { channels: sent } = frame.codec else { continue }
+        if p.is_paused() || !p.set_channels(opus, mut decoder, std.num.clamp(sent, 1, 2)) { continue }
+        if !frame.contiguous {
+            let concealed = try decoder[0].conceal()
+            p.play(decoder[0], "opus-plc", concealed)
+        }
+        let decoded = try decoder[0].decode(frame.data)
+        p.play(decoder[0], "opus", decoded)
+    }
+}
+
+/// False when there is no decoder for `channels`; the one before it then stays.
+priv fn MediaPipeline.set_channels(p: MediaPipeline, opus: OpusLibrary, mut decoder: Vec<OpusDecoder>, channels: u8) -> bool needs { NativeLoader, OpusCalls } {
+    if channels.to_u64() == decoder[0].channels { return true }
+    match move (try OpusDecoder.open(opus, channels)) {
+        .Ok(next) => {
+            std.mem.replace(mut decoder, Vec.new_linear<OpusDecoder>()).drain_with { move old => old.release() }
+            decoder.push_linear(move next)
+            true
+        }
+        .Err(e) => {
+            p.report(.DecoderError { codec: "opus", message: e.message })
+            false
+        }
+    }
+}
+
+priv fn MediaPipeline.play(p: MediaPipeline, decoder: OpusDecoder, step: str, decoded: Result<u64, MediaError>) {
+    let count = match decoded {
+        .Ok(count) => count,
+        .Err(e) => {
+            p.report(.DecoderError { codec: step.clone(), message: e.message })
+            return
+        }
+    }
+    let samples = decoder.pcm[..count]
+    let dropped = if decoder.channels == 2 { p.output.push_audio(samples) } else {
+        let both: Vec<f32> = Vec.with_capacity(count * 2)
+        for sample in samples {
+            both.push(sample)
+            both.push(sample)
+        }
+        p.output.push_audio(both)
+    }
+    if dropped != 0 { p.report(.QueueDropped { media: "audio-output", count: dropped }) }
+}

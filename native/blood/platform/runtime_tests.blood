@@ -1,7 +1,7 @@
 /// The runtime between the engine and the sessions, without a decoder except where a test says so.
 namespace platform
 
-priv linear struct Bench {
+linear struct Bench {
     host: MediaRuntimeHost
     runtime: MediaRuntime
     graphics: RenderThreadGraphics
@@ -11,7 +11,7 @@ priv linear struct Bench {
     to_feedback: std.sync.Sink<MediaFeedback>
 }
 
-priv fn Bench.new(embedded: bool) -> Bench needs { Host, std.sys.Env } {
+fn Bench.new(embedded: bool) -> Bench needs { Host, std.sys.Env } {
     let cursors = std.sync.Channel.unbounded<CursorUpdate>()
     let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
     let (host, runtime) = move if embedded {
@@ -25,7 +25,7 @@ priv fn Bench.new(embedded: bool) -> Bench needs { Host, std.sys.Env } {
     Bench { host: move host, runtime: move runtime, graphics: move graphics, cursors: move cursors, feedback: move feedback, to_feedback: move to_feedback }
 }
 
-priv fn Bench.release(move b: Bench) needs { Host } {
+fn Bench.release(move b: Bench) needs { Host } {
     let Bench { host, runtime, graphics, cursors, feedback, to_feedback } = move b
     std.sync.Sink.release(move to_feedback)
     runtime.shutdown()
@@ -36,17 +36,17 @@ priv fn Bench.release(move b: Bench) needs { Host } {
     feedback.release()
 }
 
-priv fn Bench.start(b: Bench, stream: MediaStreamConfig) -> MediaSession needs { Host } fails { MediaError } {
+fn Bench.start(b: Bench, stream: MediaStreamConfig) -> MediaSession needs { Host } fails { MediaError } {
     b.start_on(stream, "auto")?
 }
 
-priv fn Bench.start_on(b: Bench, stream: MediaStreamConfig, requested: str) -> MediaSession needs { Host } fails { MediaError } {
+fn Bench.start_on(b: Bench, stream: MediaStreamConfig, requested: str) -> MediaSession needs { Host } fails { MediaError } {
     let device = protocol.AudioOutputDevice.new("") catch { e => fail MediaError { message: e.message } }
     b.runtime.start_with_audio_device(b.to_feedback, stream, requested, device)?
 }
 
 /// Why `stream` is refused, or an empty text when it starts.
-priv fn Bench.refusal(b: Bench, stream: MediaStreamConfig) -> str needs { Host } {
+fn Bench.refusal(b: Bench, stream: MediaStreamConfig) -> str needs { Host } {
     match move (try b.start(stream)) {
         .Err(e) => e.message.clone(),
         .Ok(session) => {
@@ -232,7 +232,7 @@ test "one unanswered list of sound outputs blocks the next, and an ended host sa
     provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let b = Bench.new(false)
         let Bench { host, runtime, graphics, cursors, feedback, to_feedback } = move b
-    std.sync.Sink.release(move to_feedback)
+        std.sync.Sink.release(move to_feedback)
         runtime.shutdown()
         host.join()
         assert (try runtime.audio_devices()) == .Err(MediaError { message: "native media host is no longer running" })

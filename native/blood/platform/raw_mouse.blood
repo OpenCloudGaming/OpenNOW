@@ -32,7 +32,7 @@ fn RawMouse.set_enabled(m: RawMouse, enabled: bool) -> bool { m.enabled.with { e
 
 fn RawMouse.holds_any(m: RawMouse) -> bool { m.held.with_mutex { held => held != 0 } }
 
-priv fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
 
 /// Sends a button only when it changes what the stream believes is held.
 fn RawMouse.button(m: RawMouse, button: u8, pressed: bool) needs { std.sys.Clock } {

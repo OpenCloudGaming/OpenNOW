@@ -201,6 +201,11 @@ fn MicrophoneLink.push_encoded(l: MicrophoneLink, move frame: EncodedMicrophoneF
     if !kept { l.counters.with { c => { let _ = c.dropped_encoded.fetch_add(1, .Relaxed) } } }
 }
 
+/// Starts the wait for sound over.
+fn MicrophoneLink.heard_at(l: MicrophoneLink, now: std.time.Instant) { l.state.with_mutex { mut s => s.last_pcm = now } }
+
+fn MicrophoneLink.failure(l: MicrophoneLink) -> Option<str> { l.state.with_mutex { s => s.error.clone() } }
+
 /// Drops everything recorded before the device was opened again.
 fn MicrophoneLink.flush_for_reopen(l: MicrophoneLink, now: std.time.Instant) {
     let (pcm, encoded) = l.state.with_mutex { mut s =>

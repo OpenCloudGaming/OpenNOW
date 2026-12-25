@@ -4,11 +4,28 @@ Port of `native/opennow-streamer/crates/opennow-streamer-platform`. Names, limit
 the Rust crate. It covers what the Qt application uses inside its own process. The separate
 `opennow-streamer` program and its SDL window are not ported yet.
 
-## Still missing
+## Libraries to ship
 
-- Embedded sessions on Windows. `start_with_audio_device` fails with a message there.
-- Opening the microphone. `start_microphone` fails with a message, and stops the previous session.
-- Listing sound outputs on Windows. `audio_devices` fails with a message there.
+The microphone everywhere, and the stream's sound on Windows, go through SDL2 and Opus. Both are opened
+when they are first needed, so the package itself builds and links without them:
+
+```sh
+cmake -S platform/libraries -B build-libraries -DCMAKE_BUILD_TYPE=Release
+cmake --build build-libraries --config Release
+```
+
+The results in `build-libraries/lib` belong beside the program or library that holds the Blood code:
+
+| System | Files |
+| --- | --- |
+| Windows | `opennow-sdl2.dll`, `opennow-opus.dll`, beside the program's `.exe` |
+| macOS | `libopennow-sdl2.dylib`, `libopennow-opus.dylib` |
+| Linux | `libopennow-sdl2.so`, `libopennow-opus.so` |
+
+They are the SDL2 and Opus sources that Rust links, so sound devices keep the names that settings hold.
+The build downloads SDL2 unless `OPENNOW_SDL2_SOURCE` names a copy. On Linux it needs the PulseAudio and
+ALSA headers. Without these files a Windows session and the microphone fail with a message that names the
+missing one, except that Linux then tries the system's own SDL2 and Opus.
 
 ## What callers need to know
 
@@ -44,6 +61,8 @@ Some tests need more than the package, and say `SKIPPED` without it:
 
 - The live Linux sessions need FFmpeg 9 and a sound output. See `platform_linux/README.md`.
 - The live macOS session needs a Mac with a hardware H.264 decoder. Its decisions are tested on every system.
+- The sound tests need the libraries above where the system finds libraries, and `SDL_AUDIODRIVER=dummy`
+  on a machine without sound devices.
 - The X11 mouse test needs an X server, for example through `xvfb-run`.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust

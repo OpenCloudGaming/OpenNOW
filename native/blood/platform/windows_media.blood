@@ -137,3 +137,78 @@ fn D3d11Publisher.run(m: D3d11Publisher) needs { MediaHost } {
         m.notifier.publish(true)
     }
 }
+
+/// Starts the session's threads. The decoder itself starts when Qt first draws.
+fn MediaSession.start_embedded_windows(
+    output: OutputBuffers, feedback: std.sync.Sink<MediaFeedback>, commands: std.sync.Sink<HostCommand>, replay_bytes: Shared<std.sync.Atomic<u64>>
+    stream: MediaStreamConfig, frames: GraphicsFramePublisher,
+) -> MediaSession needs { MediaHost } fails { MediaError } {
+    let opus = OpusLibrary.open()?
+    let decoder = OpusDecoder.open(opus, 2)?
+    let ready = std.sync.Channel.new<()>(1)
+    let core = D3d11Core.new(stream, ready.sink())
+    let media = WindowsMedia { core: core.share(), wake: ready.sink() }
+    let pipeline = MediaPipeline.new(output.share(), feedback.share(), commands.share(), replay_bytes.share(), stream.clone(), .Windows(move media))
+    let notifier = D3d11Notifier { pipeline: pipeline.share(), core: move core, frames: frames.share(), label: Shared.new_mutex(D3d11Label {}) }
+    let session = MediaSession { pipeline: move pipeline, frames: frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
+    let failed = session.start_windows_worker("opennow-embedded-d3d11-publish", .Publish(D3d11Publisher { notifier: notifier.share(), ready: move ready }))
+    if failed.is_none() { failed = session.start_windows_worker("opennow-embedded-d3d11-submit", .Submit(notifier.share())) }
+    if failed.is_none() { failed = session.start_windows_worker("opennow-embedded-opus-decode", .Sound { pipeline: session.pipeline.share(), opus, decoder: move decoder }) } else { decoder.release() }
+    notifier.release()
+    if failed is .Some(message) {
+        session.stop()
+        fail MediaError { message }
+    }
+    session
+}
+
+linear enum WindowsWork {
+    Publish(D3d11Publisher)
+    Submit(D3d11Notifier)
+    Sound { pipeline: MediaPipeline, opus: OpusLibrary, decoder: OpusDecoder }
+}
+
+priv fn WindowsWork.release(move w: WindowsWork) needs { MediaHost } {
+    match move w {
+        .Publish(publisher) => publisher.release(),
+        .Submit(notifier) => notifier.release(),
+        .Sound { pipeline, decoder, .. } => {
+            pipeline.release()
+            decoder.release()
+        }
+    }
+}
+
+priv fn WindowsWork.run(move w: WindowsWork) needs { MediaHost } {
+    match move w {
+        .Publish(publisher) => {
+            publisher.run()
+            publisher.release()
+        }
+        .Submit(notifier) => {
+            notifier.run_video()
+            notifier.release()
+        }
+        .Sound { pipeline, opus, decoder } => {
+            pipeline.run_opus(opus, move decoder)
+            pipeline.release()
+        }
+    }
+}
+
+/// Answers why the thread could not start.
+fn MediaSession.start_windows_worker(mut s: MediaSession, name: str, move work: WindowsWork) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let spawned = std.sys.Thread.spawn<WindowsWork, ()>(move work, options) { move w => w.run() }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            .Some("failed to start $name: $error")
+        }
+    }
+}

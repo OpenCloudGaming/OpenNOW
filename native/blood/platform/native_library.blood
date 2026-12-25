@@ -1,0 +1,72 @@
+/// The C libraries OpenNOW ships beside itself, opened when they are first needed.
+namespace platform
+
+shareable extern service NativeLoader {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlerror() -> u64 = "dlerror";
+    @target(os: "windows")
+    fn load_library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    @target(os: "windows")
+    fn proc_address(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @target(os: "windows")
+    fn last_error() -> u32 = "GetLastError";
+    fn strlen(text: u64) -> u64 = "strlen";
+    fn copy_bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+priv const RTLD_NOW: i32 = 2
+/// The application's folder and the system's, never the current directory.
+priv const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000
+
+/// The text at a C address, or "" for none.
+fn c_text(address: u64) -> str needs { NativeLoader } {
+    if address == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(NativeLoader.strlen(address), 0u8)
+    let size = bytes.len()
+    if size != 0 { let _ = NativeLoader.copy_bytes(mut bytes.view_of_mut(), address, size) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Opens `stem` from beside this program, then from the system. It stays open: SDL's threads may outlast their use.
+/// `system` names what to use when OpenNOW's own build is missing.
+fn open_native(stem: str, system: [str]) -> u64 needs { NativeLoader } fails { MediaError } {
+    let names: Vec<str> = match std.os.target() {
+        .Windows => ["$stem.dll"],
+        .MacOs => ["@loader_path/lib$stem.dylib", "@rpath/lib$stem.dylib", "lib$stem.dylib"],
+        _ => ["$$ORIGIN/lib$stem.so", "lib$stem.so"],
+    }
+    for name in system { names.push(name.clone()) }
+    let reason = ""
+    for name in names {
+        match try open_named(name) { .Ok(library) => return library, .Err(e) => if reason.is_empty() { reason = e.message } }
+    }
+    fail MediaError { message: "$stem could not be loaded: $reason" }
+}
+
+priv fn open_named(name: str) -> u64 needs { NativeLoader } fails { MediaError } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(name)
+        let library = NativeLoader.load_library(wide, 0, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        if library == 0 { fail MediaError { message: "Windows error ${NativeLoader.last_error()}" } }
+        return library
+    }
+    let library: u64 = 0
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(name) catch { _ => fail MediaError { message: "the name holds a zero byte" } }
+        library = NativeLoader.dlopen(path, RTLD_NOW)
+    }
+    if library == 0 { fail MediaError { message: c_text(NativeLoader.dlerror()) } }
+    library
+}
+
+/// The addresses of `names`, all or none.
+fn native_symbols(library: u64, names: [std.ffi.CStr]) -> Vec<u64> needs { NativeLoader } fails { MediaError } {
+    let found: Vec<u64> = []
+    for name in names {
+        let address = if std.os.target() is .Windows { NativeLoader.proc_address(library, name) } else { NativeLoader.dlsym(library, name) }
+        if address == 0 { fail MediaError { message: "${name.to_str() ?? "a function"} is missing from the library" } }
+        found.push(address)
+    }
+    found
+}

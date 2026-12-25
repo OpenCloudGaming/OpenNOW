@@ -1,0 +1,174 @@
+/// Sound through the real SDL2 and Opus. Run it with SDL_AUDIODRIVER=dummy, which plays and records without a device,
+/// and with platform/libraries built where the system finds libraries.
+namespace platform
+
+priv fn device_named(id: str) -> protocol.AudioDevice { protocol.AudioDevice { id: id.clone(), name: id.clone() } }
+
+/// Says why a sound test did not run.
+priv fn skipped(reason: str) needs { platform_linux.sys.C } { platform_linux.sys.log("SKIPPED a sound test: $reason") }
+
+priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..400 {
+        if done() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn OutputBuffers.has_played(o: OutputBuffers) -> bool { o.audio.with_mutex { audio => audio.is_empty() } }
+
+/// 10 ms of a 440 Hz tone.
+priv fn hum(start: u64) -> Vec<i16> {
+    let samples: Vec<i16> = []
+    for at in start..start + 480 { samples.push(((at.to_f64() * 0.0576).sin() * 8000.0).to_i16()) }
+    samples
+}
+
+test "a sound output is offered only when its name says which one it is" {
+    assert unique_devices([device_named("A"), device_named("B"), device_named("A")]) == [device_named("B")]
+    let devices: Vec<protocol.AudioDevice> = [device_named("USB Speakers")]
+    assert names_one(devices, "USB Speakers") && !names_one(devices, "usb speakers") && !names_one([], "USB Speakers")
+}
+
+test "Opus carries a tone from the microphone's encoder to stereo sound, and hides a lost packet" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let opus = match try OpusLibrary.open() {
+            .Ok(found) => found
+            .Err(e) => {
+            skipped(e.message)
+            return
+        } }
+        let encoder = OpusEncoder.open(opus)?
+        defer encoder.release()
+        let decoder = OpusDecoder.open(opus, 2)?
+        defer decoder.release()
+        let loudest = 0.0f32
+        let bytes = 0u64
+        for index in 0..10u64 {
+            let packet = encoder.encode(hum(index * 480))?
+            bytes += packet.len()
+            let count = decoder.decode(packet)?
+            assert count == 960
+            for sample in decoder.pcm[..count] { loudest = std.num.max(loudest, sample) }
+        }
+        assert loudest > 0.1 && loudest < 0.5
+        // 16 kbit/s is 200 bytes in 100 ms. An encoder left to itself takes several times that.
+        assert bytes > 100 && bytes < 300
+        assert decoder.conceal()? == 960
+        assert (try decoder.decode([0xff, 0xff])) == .Err(MediaError { message: "opus_decode_float: corrupted stream" })
+        assert (try encoder.encode([0, 0, 0])) == .Err(MediaError { message: "opus_encode: invalid argument" })
+        assert decoder.decode(encoder.encode(hum(0))?)? == 960
+    } }
+}
+
+test "the decoding thread plays mono on both sides, fills gaps and leaves nothing behind when it stops" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        let opus = match try OpusLibrary.open() {
+            .Ok(found) => found
+            .Err(e) => {
+            skipped(e.message)
+            return
+        } }
+        let encoder = OpusEncoder.open(opus)?
+        let packet = try encoder.encode(hum(0))
+        encoder.release()
+        let mono = packet?
+        let output = b.runtime.output.share()
+        defer output.release()
+        let session = MediaSession {
+            pipeline: MediaPipeline.new(output.share(), b.to_feedback.share(), b.runtime.commands.share(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Absent)
+            frames: b.runtime.frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>()
+        }
+        defer session.stop()
+        assert session.start_windows_worker("sound-test", .Sound { pipeline: session.pipeline.share(), opus, decoder: OpusDecoder.open(opus, 2)? }).is_none()
+        for (channels, contiguous, plays) in [(1u8, true, 960u64), (1, false, 1920), (2, true, 960), (2, false, 1920)] {
+            output.clear()
+            assert session.pipeline.audio.push(EncodedFrame { contiguous, ..frame_of(.Opus { channels }, 1, mono, false) }) == .Queued
+            assert eventually(|| output.audio.with_mutex({ audio => audio.len }) == plays)
+        }
+        let heard: [f32; 1920] = [0.0; 1920]
+        output.audio.with_mutex { mut audio => audio.fill(mut heard) }
+        let loudest = 0.0f32
+        for sample in heard { loudest = std.num.max(loudest, sample) }
+        assert loudest > 0.05
+        assert session.pipeline.audio.push(frame_of(.Opus { channels: 2 }, 1, [0xff, 0xff], false)) == .Queued
+        assert next_of(b.feedback, { f => f is .DecoderError { .. } }) == .Some(.DecoderError { codec: "opus", message: "opus_decode_float: corrupted stream" })
+    } }
+}
+
+test "a chosen sound output plays, goes on while outputs are listed, and a missing one is refused" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let output = OutputBuffers.new(CapturedInputQueue.new())
+        defer output.release()
+        let devices = match try sdl_audio_devices() { .Ok(found) => found, .Err(e) => {
+            skipped(e.message)
+            return
+        } }
+        if devices.is_empty() {
+            skipped("this machine has no sound output; set SDL_AUDIODRIVER=dummy")
+            return
+        }
+        let playback = SdlPlayback.start(output, devices[0].id)?
+        defer playback.release()
+        let _ = output.push_audio(Vec.filled(4800, 0.0f32))
+        assert eventually(|| output.has_played())
+        assert sdl_audio_devices()? == devices
+        assert (match move (try SdlPlayback.start(output, "opennow-test-missing-output")) {
+            .Err(e) => e.message == unavailable_device().message,
+            .Ok(wrong) => {
+                wrong.release()
+                false
+            }
+        })
+        assert playback.audio.status(playback.device) == SDL_PLAYING
+        playback.set_paused(true)
+        assert playback.audio.status(playback.device) == SDL_PAUSED
+        let _ = output.push_audio(Vec.filled(4800, 0.0f32))
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert !output.has_played()
+        output.muted.with { flag => flag.store(true, .Release) }
+        playback.set_paused(false)
+        assert eventually(|| output.has_played())
+    } }
+}
+
+test "the runtime's microphone delivers Opus with a running clock until it is stopped" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        assert (match move (try b.runtime.start_microphone("USB Microphone")) {
+            .Err(e) => e.message == "microphone device selection is not supported; select the default input device",
+            .Ok(wrong) => {
+                wrong.release()
+                false
+            }
+        })
+        let session = match move (try b.runtime.start_microphone("")) {
+            .Ok(open) => open,
+            .Err(e) => {
+                skipped(e.message)
+                return
+            }
+        }
+        let receiver = session.receiver()
+        defer receiver.release()
+        let stamps: Vec<u32> = []
+        while stamps.len() < 5 {
+            let found: Option<EncodedMicrophoneFrame> = .None
+            assert eventually(|| {
+                found = receiver.try_recv() catch { _ => .None }
+                found.is_some()
+            })
+            if found is .Some(frame) {
+                assert !frame.opus.is_empty()
+                stamps.push(frame.timestamp)
+            }
+        }
+        for at in 1..5u64 { assert stamps[at].wrapping_sub(stamps[at - 1]) % 480 == 0 && stamps[at] != stamps[at - 1] }
+        assert receiver.status().enabled
+        session.release()
+        assert !receiver.status().enabled && receiver.status().error.is_none()
+    } }
+}

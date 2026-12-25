@@ -3,6 +3,7 @@ namespace platform
 
 priv const START_TIMEOUT_NS: u64 = 10_000_000_000
 priv const CONTROL_TIMEOUT_NS: u64 = 2_000_000_000
+priv const MICROPHONE_POLL_NS: u64 = 20_000_000
 
 /// A cursor the server sent, with the session it belongs to.
 @derive(Eq, Show)
@@ -13,6 +14,8 @@ pub struct CursorUpdate {
 
 /// What the runtime and its sessions ask of the host thread.
 linear enum HostCommand {
+    /// Only on Windows. The other systems' decoders open the sound device themselves.
+    StartPlayback { device_name: str, reply: std.sync.Sink<Result<(), MediaError>> }
     StartMicrophone { device_id: str, link: MicrophoneLink, reply: std.sync.Sink<Result<(), MediaError>> }
     AudioDevices { reply: std.sync.Sink<Result<Vec<protocol.AudioDevice>, MediaError>>, pending: Shared<std.sync.Atomic<bool>> }
     Pause { paused: bool }
@@ -23,6 +26,7 @@ linear enum HostCommand {
 
 fn HostCommand.release(move c: HostCommand) {
     match move c {
+        .StartPlayback { reply, .. } => std.sync.Sink.release(move reply),
         .StartMicrophone { link, reply, .. } => {
             link.release()
             std.sync.Sink.release(move reply)
@@ -89,34 +93,63 @@ priv fn HostLoop.release(move h: HostLoop) {
     match move cursors { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
 }
 
-priv fn HostLoop.run(h: HostLoop) needs { Host } {
-    loop {
-        match move (try h.commands.recv()) {
-            .Err(_) => return,
-            .Ok(command) => match move command {
-                .Shutdown => return,
-                .Cursor(update) => match h.cursors { .Some(sink) => { let _ = sink.try_send(update) }, .None => () },
-                .StartMicrophone { device_id, link, reply } => {
-                    let message = if h.mode == .Test { "test media runtime has no microphone capture device" } else { microphone_refusal(device_id) }
-                    link.close(.None)
-                    link.release()
-                    let _ = reply.try_send(.Err(MediaError { message }))
-                    std.sync.Sink.release(move reply)
-                }
-                .AudioDevices { reply, pending } => {
-                    let _ = reply.try_send(if h.mode == .Test { .Ok([]) } else { try list_audio_devices() })
-                    finish_query(move reply, move pending)
-                }
-                .Stop => h.output.stop_microphone(),
-                .Pause { .. } => (),
-            },
-        }
+priv linear enum HostStep { Command(HostCommand), Idle, Closed }
+
+/// Waits for the next command, or only until an open microphone needs another look.
+priv fn HostLoop.next(h: HostLoop, polling: bool) -> HostStep {
+    if !polling { return match move (try h.commands.recv()) { .Ok(command) => .Command(move command), .Err(_) => .Closed } }
+    match move h.commands.recv_timeout(MICROPHONE_POLL_NS) {
+        .Ok(command) => .Command(move command),
+        .Err(why) => if why == .Timeout { .Idle } else { .Closed },
     }
 }
 
-priv fn microphone_refusal(device_id: str) -> str {
-    if !device_id.is_empty() { return "microphone device selection is not supported; select the default input device" }
-    "microphone capture is not available in the Blood backend yet"
+priv fn HostLoop.run(h: HostLoop) needs { Host } {
+    let devices = HostDevices.new()
+    loop {
+        match move h.next(devices.microphone.len() != 0) {
+            .Closed => break,
+            .Idle => (),
+            .Command(command) => if !h.apply(mut devices, move command) { break },
+        }
+        devices.poll()
+    }
+    h.output.stop_microphone()
+    devices.release()
+}
+
+/// False when the thread should end.
+priv fn HostLoop.apply(h: HostLoop, mut devices: HostDevices, move command: HostCommand) -> bool needs { Host } {
+    match move command {
+        .Shutdown => return false,
+        .Cursor(update) => match h.cursors { .Some(sink) => { let _ = sink.try_send(update) }, .None => () },
+        .StartPlayback { device_name, reply } => {
+            let started = try devices.open_playback(h.output, device_name)
+            // Nobody waits any more, so nobody would close it.
+            if reply.try_send(started).is_err() { devices.close_playback() }
+            std.sync.Sink.release(move reply)
+        }
+        .StartMicrophone { device_id, link, reply } => {
+            let started: Result<(), MediaError> = if h.mode == .Test { .Err(MediaError { message: "test media runtime has no microphone capture device" }) } else {
+                try devices.open_microphone(device_id, link, h.output.microphone_clock())
+            }
+            if started.is_err() { link.close(.None) }
+            link.release()
+            if reply.try_send(started).is_err() { devices.close_microphone() }
+            std.sync.Sink.release(move reply)
+        }
+        .AudioDevices { reply, pending } => {
+            let _ = reply.try_send(if h.mode == .Test { .Ok([]) } else { try list_audio_devices() })
+            finish_query(move reply, move pending)
+        }
+        .Stop => {
+            h.output.stop_microphone()
+            devices.close_microphone()
+            devices.close_playback()
+        }
+        .Pause { paused } => if devices.playback.len() != 0 { devices.playback[0].set_paused(paused) },
+    }
+    true
 }
 
 priv fn list_audio_devices() -> Vec<protocol.AudioDevice> needs { Host } fails { MediaError } {
@@ -130,6 +163,7 @@ priv fn list_audio_devices() -> Vec<protocol.AudioDevice> needs { Host } fails {
             let devices = platform_macos.audio_output_devices() catch { e => fail MediaError { message: e.message() } }
             for device in devices { found.push(protocol.AudioDevice { id: device.id.clone(), name: device.name.clone() }) }
         }
+        .Windows => { found = sdl_audio_devices()? }
         _ => fail MediaError { message: "Native audio device enumeration is unavailable" }
     }
     found
@@ -314,7 +348,23 @@ priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaF
         return MediaSession.start_embedded_linux(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames, selection, r.vulkan)?
     }
     if std.os.target() is .MacOs { return MediaSession.start_embedded_macos(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames)? }
-    fail MediaError { message: "embedded video is not available in the Blood backend on this system yet" }
+    if std.os.target() is .Windows {
+        r.start_playback(device)?
+        return MediaSession.start_embedded_windows(r.output, feedback, r.commands, r.replay_bytes, stream, r.frames)?
+    }
+    fail MediaError { message: "embedded video is not available on this system" }
+}
+
+/// Opens the sound device on the host thread. It plays until `.Stop`.
+priv fn MediaRuntime.start_playback(r: MediaRuntime, device_name: str) fails { MediaError } {
+    let reply = std.sync.Channel.new<Result<(), MediaError>>(1)
+    defer reply.release()
+    if !ask_host(r.commands, .StartPlayback { device_name: device_name.clone(), reply: reply.sink() }) { fail MediaError { message: "native media host is no longer running" } }
+    match reply.recv_timeout(START_TIMEOUT_NS) {
+        .Ok(.Ok(_)) => (),
+        .Ok(.Err(e)) => fail e,
+        .Err(_) => fail MediaError { message: "native media host did not start on the UI thread" },
+    }
 }
 
 priv fn MediaRuntime.start_test(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig) -> MediaSession needs { Host } fails { MediaError } {

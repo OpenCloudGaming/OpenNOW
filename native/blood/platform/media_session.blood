@@ -6,8 +6,7 @@ priv const AUDIO_QUEUE_CAPACITY: u64 = 10
 /// A quarter of a second of video, which a recovery burst can fill.
 priv fn video_queue_capacity(fps: u32) -> u64 { std.num.clamp((std.num.max(fps, 1).to_u64() + 3) / 4, 2, 60) }
 
-pub bundle MediaHost = { GraphicsHost }
-
+pub bundle MediaHost = { GraphicsHost, SoundHost }
 
 /// What the network, decoder and control threads of a session share. Release every share.
 linear struct MediaPipeline {
