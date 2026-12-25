@@ -88,6 +88,47 @@ mod diagnostics {
     }
 }
 
+mod console_profiles {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/console_profiles.rs"));
+
+    /// Runs the steps on a store in the working directory; ends with the file they left.
+    pub fn parity(input: &str) -> String {
+        let input: Value = serde_json::from_str(input).unwrap();
+        let root = PathBuf::from(input["root"].as_str().unwrap());
+        let path = root.join("console-profiles-qt.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&path, input["file"].as_str().unwrap()).unwrap();
+        let profiles = ConsoleProfiles::load(&root);
+        let mut output = String::new();
+        for step in input["steps"].as_array().unwrap() {
+            let user = step["user"].as_str().unwrap();
+            let pin = step["pin"].as_str().unwrap_or_default();
+            let mut answer = match step["do"].as_str().unwrap() {
+                "set" => profiles.set_pin(user, pin, step["current"].as_str()).unwrap(),
+                "clear" => profiles.clear_pin(user, pin).unwrap(),
+                "verify" => profiles.verify(user, pin).unwrap(),
+                "status" => profiles.status(user),
+                "forget" => json!(profiles.forget(user).is_ok()),
+                "forget-all" => json!(profiles.forget_all().is_ok()),
+                other => panic!("unknown step {other}"),
+            };
+            if let Some(until) = answer["lockedUntilMs"].as_u64() {
+                answer["lockedUntilMs"] = relative(until);
+            }
+            output.push_str(&answer.to_string());
+            output.push('\n');
+        }
+        output.push_str(&fs::read_to_string(path).unwrap());
+        output
+    }
+
+    /// A time close to now, as the tens of seconds until it.
+    fn relative(until: u64) -> Value {
+        let left = until.saturating_sub(now_ms());
+        if left < 1_000_000 { json!(format!("+{}", left.div_ceil(10_000))) } else { json!(until) }
+    }
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     (0..text.len() / 2)
         .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
@@ -100,7 +141,10 @@ fn main() {
     for line in input.lines() {
         let (operation, hex) = line.split_once(' ').unwrap();
         let text = String::from_utf8(unhex(hex)).unwrap();
-        let answer = diagnostics::parity(operation, &text).expect("unknown operation");
+        let answer = match operation {
+            "profiles" => console_profiles::parity(&text),
+            _ => diagnostics::parity(operation, &text).expect("unknown operation"),
+        };
         for byte in answer.bytes() {
             output.push_str(&format!("{byte:02x}"));
         }

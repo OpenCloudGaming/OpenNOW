@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Compares the Rust and Blood parity programs on generated and malformed inputs.
 
-usage: compare.py RUST_PROGRAM BLOOD_PROGRAM [--seed N] [--cases N]
+usage: compare.py RUST_PROGRAM BLOOD_PROGRAM [--seed N] [--cases N] [--only OPERATION]
 """
 import argparse
+import base64
+import hashlib
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -147,7 +150,87 @@ def large_logs():
                     {"do": "append", "name": name, "hex": b"13 more\n".hex()}, {"do": "refresh"}]}
 
 
+def pin_record(rng, pin):
+    log_n, r, p, size = rng.choice([(1, 1, 1, 32), (4, 8, 1, 32), (4, 1, 2, 64), (3, 2, 1, 10), (4, 8, 1, 9)])
+    salt = rng.randbytes(rng.choice([0, 8, 16]))
+    key = hashlib.scrypt(pin.encode(), salt=salt, n=2**log_n, r=r, p=p, dklen=size)
+    record = {"version": 1, "algorithm": "scrypt", "logN": log_n, "r": r, "p": p, "keyLength": size,
+              "salt": base64.b64encode(salt).decode(), "hash": base64.b64encode(key).decode()}
+    if rng.random() < 0.25:
+        field = rng.choice(list(record))
+        record[field] = {"version": 2, "algorithm": "argon", "logN": rng.choice([64, 255, 256]), "r": 0, "p": 0, "keyLength": 33,
+                         "salt": rng.choice([record["salt"].rstrip("="), "????", "AB=="]), "hash": record["hash"] + "="}[field]
+    return record
+
+
+USERS = ["user", "b", "", "\u00e9\n\"", "User"]
+
+
+def profiles(rng, number):
+    """Steps on a saved file."""
+    stored = []
+    for user in rng.choices(USERS, k=rng.randint(0, 4)):
+        attempts = {"failedAttempts": rng.choice([0, 1, 3, 4, 4, 5, 9]), "lockoutLevel": rng.choice([0, 1, 3, 4, 99]),
+                    "lockedUntilMs": rng.choice([None, None, None, 0, 1, 2**62, 2**64 - 1])}
+        profile = {"userId": user, "pin": rng.choice([None, pin_record(rng, "1234"), pin_record(rng, "1234")]),
+                   "attempts": attempts, "updatedAtMs": rng.randint(0, 9)}
+        if rng.random() < 0.06:
+            owner = rng.choice([profile, attempts])
+            field = rng.choice(list(owner))
+            owner.update({field: rng.choice([-1, 2**32, 1.0, "1", [], None])}) if rng.random() < 0.6 else owner.pop(field)
+        stored.append(profile)
+    file = json.dumps({"version": rng.choice([1, 1, 1, 7]), "profiles": stored, **({"other": 1} if rng.random() < 0.2 else {})})
+    if rng.random() < 0.05:
+        file = rng.choice(["", "{}", "[]", file[:-1], '{"version":1}', '{"version":null,"profiles":[]}'])
+    steps = []
+    for _ in range(rng.randint(1, 9)):
+        action = rng.choice(["verify", "verify", "verify", "verify", "status", "status", "clear", "set", "forget", "forget-all"])
+        if action == "forget-all" and rng.random() < 0.7:
+            continue
+        pin = rng.choice(["1234", "1234", "0000", "0000", "0000", "12345", "", "\uff11234", "12a4"])
+        step = {"do": action, "user": rng.choice(USERS), "pin": pin}
+        if action == "set":
+            step.update(pin=rng.choice(["4321x", "", "4321", "4321"]), current=rng.choice([None, "0000", "123", "1234"]))
+        steps.append(step)
+        steps.append({"do": "status", "user": step["user"]})
+    return {"root": f"profiles-{number}", "file": file, "steps": steps}
+
+
+def run(program, requests):
+    data = "".join(f"{operation} {text.encode().hex()}\n" for operation, text in requests).encode()
+    with tempfile.TemporaryDirectory() as folder:
+        done = subprocess.run([program], input=data, capture_output=True, cwd=folder)
+    if done.returncode != 0:
+        sys.exit(f"{program} exited {done.returncode}: {done.stderr.decode()[:2000]}")
+    return [bytes.fromhex(line).decode() for line in done.stdout.decode().split("\n")[:-1]]
+
+
+def settled(request, answer):
+    """The answer without new salts, hashes and times, which `cross_checks` covers."""
+    def new(match):
+        return match[0] if json.dumps(match[2]) in request else match[1] + "new"
+    answer = re.sub(r'("(?:salt|hash)": )"([^"]*)"', new, answer)
+    return re.sub(r'("(?:updatedAtMs|lockedUntilMs)": )\d{13}\b', r"\1now", answer)
+
+
+def cross_checks(rust, blood):
+    """Each program opens a PIN file the other wrote."""
+    for writer, reader in ((rust, blood), (blood, rust)):
+        steps = [{"do": "set", "user": "user", "pin": "4321"}, {"do": "verify", "user": "user", "pin": "0000"}]
+        written = run(writer, [("profiles", json.dumps({"root": "new", "file": "", "steps": steps}))])[0]
+        file = written[written.index("{\n"):]
+        steps = [{"do": "status", "user": "user"}, {"do": "verify", "user": "user", "pin": "4321"}]
+        read = run(reader, [("profiles", json.dumps({"root": "new", "file": file, "steps": steps}))])[0]
+        expected = ['{"hasPin":true,"lockedUntilMs":null,"remainingAttempts":4,"userId":"user"}',
+                    '{"lockedUntilMs":null,"ok":true,"remainingAttempts":5}']
+        assert read.split("\n")[:2] == expected, read
+        assert read[read.index("{\n"):] == file.replace('"failedAttempts": 1', '"failedAttempts": 0'), read
+    print("new PINs: each program reads the other's file")
+
+
 def cases(rng, count):
+    for number in range(count // 4):
+        yield "profiles", json.dumps(profiles(rng, number))
     for operation, fields in FIELDS.items():
         for _ in range(count // 4):
             yield operation, json.dumps(document(rng, fields))
@@ -171,32 +254,27 @@ def main():
     parser.add_argument("blood")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--cases", type=int, default=50000)
+    parser.add_argument("--only")
     options = parser.parse_args()
-    requests = list(cases(random.Random(options.seed), options.cases))
-    data = "".join(f"{operation} {text.encode().hex()}\n" for operation, text in requests).encode()
-    answers = []
-    for program in (options.rust, options.blood):
-        with tempfile.TemporaryDirectory() as folder:
-            run = subprocess.run([program], input=data, capture_output=True, cwd=folder)
-        if run.returncode != 0:
-            sys.exit(f"{program} exited {run.returncode}: {run.stderr.decode()[:2000]}")
-        answers.append(run.stdout.decode().split("\n")[:-1])
-    rust, blood = answers
+    requests = [case for case in cases(random.Random(options.seed), options.cases) if options.only in (None, case[0])]
+    rust, blood = (run(program, requests) for program in (options.rust, options.blood))
     if not len(rust) == len(blood) == len(requests):
         sys.exit(f"{len(requests)} requests, {len(rust)} Rust answers, {len(blood)} Blood answers")
     totals, failures = {}, {}
     for (operation, text), expected, actual in zip(requests, rust, blood):
         totals[operation] = totals.get(operation, 0) + 1
+        if operation == "profiles":
+            expected, actual = settled(text, expected), settled(text, actual)
         if expected != actual:
             failures.setdefault(operation, []).append((text, expected, actual))
     for operation, total in totals.items():
         print(f"{operation}: {total - len(failures.get(operation, []))}/{total} equal")
     for operation, found in failures.items():
         for text, expected, actual in sorted(found, key=lambda item: len(item[0]))[:4]:
-            expected, actual = bytes.fromhex(expected).decode(), bytes.fromhex(actual).decode()
             at = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]), 0)
             show = slice(max(at - 80, 0), at + 200)
             print(f"{operation} {text[:1500]!r}\n  differs at {at}\n  rust  {expected[show]!r}\n  blood {actual[show]!r}")
+    cross_checks(options.rust, options.blood)
     sys.exit(1 if failures else 0)
 
 

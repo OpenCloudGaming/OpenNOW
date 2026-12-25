@@ -115,7 +115,7 @@ priv fn keep_tail(current: str, previous: str, start: u64) needs { std.sys.Fs } 
 
 /// Adds one redacted event to memory and to `current.log`. A disk failure loses only the disk copy.
 pub fn DiagnosticsService.record(d: DiagnosticsService, area: str, event: str, detail: str) needs { std.sys.Fs, std.sys.Clock } {
-    let at_ms = now_ms()
+    let at_ms = core_services.now_ms()
     d.journal.with { mut j =>
         let full = j.redactor.redact_trace(detail, ENTRY_LOG_BYTES)
         if j.entries.len() == ENTRY_LIMIT { let _ = j.entries.pop_front() }
@@ -238,7 +238,7 @@ pub fn DiagnosticsService.export_with_runtime(d: DiagnosticsService, runtime: Op
     // complete snapshot, including any source appends since the last tick.
     d.master.with { mut m =>
         let master_path = m.log.refresh(d.directory, mut m.redactor)?
-        let timestamp = now_ms()
+        let timestamp = core_services.now_ms()
         while !claim_export(d.directory, timestamp)? { timestamp += 1 }
         let path = export_path(d.directory, timestamp)
         let temporary = "$path.tmp"
@@ -301,7 +301,7 @@ pub fn DiagnosticsService.export_acceptance(d: DiagnosticsService, manifest: cor
         fail core_app.Failure.new("Acceptance manifest is invalid or contains sensitive values")
     }
     std.sys.Fs.make_dir_all(d.directory)?
-    let path = core_services.files.join(d.directory, "opennow-live-acceptance-${now_ms()}.json")
+    let path = core_services.files.join(d.directory, "opennow-live-acceptance-${core_services.now_ms()}.json")
     let temporary = "$path.tmp"
     let bytes = manifest.to_vec_pretty()
     bytes.push('\n')
@@ -313,11 +313,6 @@ pub fn DiagnosticsService.export_acceptance(d: DiagnosticsService, manifest: cor
         .with("redacted", core_app.json.bool(true))
         .with("schemaVersion", core_app.json.u64(1))
         .into_value()
-}
-
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
-    let wall = std.sys.Clock.wall().ns
-    if wall < 0 { 0 } else { (wall / 1_000_000).to_u64() }
 }
 
 /// A copy of `value` with every text redacted and every member with a sensitive name hidden.

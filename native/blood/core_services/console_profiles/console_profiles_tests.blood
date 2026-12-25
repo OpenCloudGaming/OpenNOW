@@ -1,0 +1,106 @@
+namespace core_services.console_profiles
+
+bundle Real = {
+    std.sys.SystemFs,
+    std.sys.Env.Snapshot,
+    std.sys.Clock.Live,
+    base.crypto.Native,
+}
+
+priv fn with_store(body: (ConsoleProfiles, str) -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    std.r#test.with_temp_dir("opennow-profiles") { dir =>
+        let profiles = ConsoleProfiles.load(dir)
+        defer profiles.release()
+        body(profiles, dir)?
+    }?
+}
+
+priv fn remaining(dir: str, user_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let loaded = ConsoleProfiles.load(dir)
+    defer loaded.release()
+    loaded.status(user_id).index("remainingAttempts").as_u64()
+}
+
+test "overlapping PIN writes keep every acknowledged account" {
+    provide { Real, std.tasks.PoolTasks } {
+        with_store { profiles, dir =>
+            let users: Vec<u64> = [0, 1, 2, 3]
+            let answers = std.tasks.par_map(users) { user => (try profiles.set_pin("user-$user", "1234", .None)).is_ok() }
+            let loaded = ConsoleProfiles.load(dir)
+            defer loaded.release()
+            for user in users {
+                assert answers[user]
+                assert profiles.has_pin("user-$user") && loaded.has_pin("user-$user")
+            }
+        }?
+    }
+}
+
+test "overlapping PIN failures all count toward the lockout" {
+    provide { Real, std.tasks.PoolTasks } {
+        with_store { profiles, dir =>
+            let _ = profiles.set_pin("user", "1234", .None)?
+            let tries: Vec<u64> = [0, 1, 2, 3, 4]
+            let refused = std.tasks.par_map(tries) { _ =>
+                match try profiles.verify("user", "0000") { .Ok(answer) => answer.index("ok").as_bool() == .Some(false), .Err(_) => false }
+            }
+            for one in refused { assert one }
+            assert profiles.status("user").index("remainingAttempts").as_u64() == .Some(0)
+            assert remaining(dir, "user") == .Some(0)
+        }?
+    }
+}
+
+test "a failed write keeps the committed state" {
+    provide { Real } {
+        with_store { profiles, dir =>
+            let _ = profiles.set_pin("user", "1234", .None)?
+            let path = core_services.files.join(dir, "console-profiles-qt.json")
+            let persisted = std.sys.Fs.read(path)?
+            std.sys.Fs.create_dir("$path.tmp")?
+            assert (try profiles.clear_pin("user", "1234")).is_err()
+            assert (try profiles.forget_all()).is_err()
+            assert profiles.has_pin("user")
+            assert std.sys.Fs.read(path)? == persisted
+            if !std.os.windows() { assert core_services.files.metadata(path)?.mode & 0o777 == 0o600 }
+        }?
+    }
+}
+
+test "a PIN round trip and its lockout are persisted" {
+    provide { Real } {
+        with_store { profiles, dir =>
+            assert profiles.set_pin("user", "1234", .None)?.index("ok").is_true()
+            assert profiles.has_pin("user")
+            assert profiles.verify("user", "1234")?.index("ok").is_true()
+            for _ in 0..5 { let _ = profiles.verify("user", "0000")? }
+            assert profiles.status("user").index("remainingAttempts").as_u64() == .Some(0)
+            assert remaining(dir, "user") == .Some(0)
+            assert profiles.verify("user", "1234")?.index("reason").is_str("locked_out")
+            profiles.forget("user")?
+            assert !profiles.has_pin("user")
+        }?
+    }
+}
+
+test "a malformed PIN does not use an attempt" {
+    provide { Real } {
+        with_store { profiles, _ =>
+            let _ = profiles.set_pin("user", "1234", .None)?
+            let answer = profiles.verify("user", "１２３４")?
+            assert answer.index("reason").is_str("invalid_format")
+            assert answer.index("remainingAttempts").as_u64() == .Some(5)
+        }?
+    }
+}
+
+test "each lockout lasts longer than the one before, up to fifteen minutes" {
+    let state = AttemptState {}
+    for (level, wait) in [(1u64, 30_000u64), (2, 60_000), (3, 300_000), (4, 900_000), (4, 900_000)] {
+        for _ in 0..5 { register_failure(mut state, 1000) }
+        assert state.lockout_level == level
+        assert gate_at(state, 999 + wait).allowed == false
+        assert gate_at(state, 1000 + wait).remaining_attempts == 5
+        state.locked_until_ms = .None
+    }
+}

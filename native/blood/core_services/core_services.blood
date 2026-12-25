@@ -1,2 +1,5 @@
 /// Push, Discord, diagnostics, analytics, reports and community services for opennow-core.
 namespace core_services
+
+/// Milliseconds since the Unix epoch, or zero while the clock is set before it.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }

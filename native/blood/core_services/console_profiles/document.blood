@@ -1,0 +1,113 @@
+/// `console-profiles-qt.json`, read and written as Rust's serde types do.
+namespace core_services.console_profiles
+
+pub struct PinRecord {
+    pub version: u32
+    pub algorithm: str
+    pub log_n: u8
+    pub r: u32
+    pub p: u32
+    pub key_length: u64
+    pub salt: str
+    pub hash: str
+}
+
+pub struct AttemptState {
+    pub failed_attempts: u32 = 0
+    pub lockout_level: u64 = 0
+    pub locked_until_ms: Option<u64> = .None
+}
+
+pub struct Profile {
+    pub user_id: str
+    pub pin: Option<PinRecord>
+    pub attempts: AttemptState
+    pub updated_at_ms: u64
+}
+
+/// The profiles in user order, or `.None` when the file is missing or any part of it is malformed.
+pub fn read_profiles(path: str) -> Option<Vec<Profile>> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Ok(file) = try core_app.json.parse(bytes) else { return .None }
+    let _ = number(file.index("version"), std.u32.MAX.to_u64())?
+    let stored = file.index("profiles")
+    if !stored.is_array() { return .None }
+    let profiles: Vec<Profile> = []
+    for i in 0..stored.len() {
+        let profile = read_profile(stored.index_at(i))?
+        if profile.user_id.is_empty() { continue }
+        match find(profiles, profile.user_id) {
+            .Ok(at) => profiles[at] = move profile
+            .Err(at) => { let _ = try profiles.insert(at, move profile) }
+        }
+    }
+    .Some(move profiles)
+}
+
+priv fn read_profile(value: core_app.json.Ref) -> Option<Profile> {
+    let pin = value.index("pin")
+    let record: Option<PinRecord> = .None
+    if !pin.is_null() {
+        record = .Some(PinRecord {
+            version: number(pin.index("version"), std.u32.MAX.to_u64())?.to_u32()
+            algorithm: pin.index("algorithm").as_str()?.to_owned()
+            log_n: number(pin.index("logN"), 255)?.to_u8()
+            r: number(pin.index("r"), std.u32.MAX.to_u64())?.to_u32()
+            p: number(pin.index("p"), std.u32.MAX.to_u64())?.to_u32()
+            key_length: number(pin.index("keyLength"), std.u64.MAX)?
+            salt: pin.index("salt").as_str()?.to_owned()
+            hash: pin.index("hash").as_str()?.to_owned()
+        })
+    }
+    let attempts = value.index("attempts")
+    let locked = attempts.index("lockedUntilMs")
+    .Some(Profile {
+        user_id: value.index("userId").as_str()?.to_owned()
+        pin: move record
+        attempts: AttemptState {
+            failed_attempts: number(attempts.index("failedAttempts"), std.u32.MAX.to_u64())?.to_u32()
+            lockout_level: number(attempts.index("lockoutLevel"), std.u64.MAX)?
+            locked_until_ms: if locked.is_null() { .None } else { .Some(number(locked, std.u64.MAX)?) }
+        }
+        updated_at_ms: number(value.index("updatedAtMs"), std.u64.MAX)?
+    })
+}
+
+priv fn number(value: core_app.json.Ref, limit: u64) -> Option<u64> {
+    let n = value.as_u64()?
+    if n > limit { .None } else { .Some(n) }
+}
+
+/// The file's text, with the members in Rust's order.
+pub fn document(profiles: Vec<Profile>) -> str {
+    if profiles.is_empty() { return "{\n  \"version\": 1,\n  \"profiles\": []\n}" }
+    let out = "{\n  \"version\": 1,\n  \"profiles\": ["
+    for i in 0..profiles.len() {
+        let profile: view Profile = profiles[i]
+        if i > 0 { out.push(",") }
+        out.push("\n    {\n      \"userId\": ${quoted(profile.user_id)},\n      \"pin\": ")
+        match profile.pin {
+            .Some(pin) => out.push("{\n        \"version\": ${pin.version},\n        \"algorithm\": ${quoted(pin.algorithm)},\n        \"logN\": ${pin.log_n},\n        \"r\": ${pin.r},\n        \"p\": ${pin.p},\n        \"keyLength\": ${pin.key_length},\n        \"salt\": ${quoted(pin.salt)},\n        \"hash\": ${quoted(pin.hash)}\n      }")
+            .None => out.push("null")
+        }
+        let attempts: view AttemptState = profile.attempts
+        let locked = match attempts.locked_until_ms { .Some(until) => "$until", .None => "null" }
+        out.push(",\n      \"attempts\": {\n        \"failedAttempts\": ${attempts.failed_attempts},\n        \"lockoutLevel\": ${attempts.lockout_level},\n        \"lockedUntilMs\": $locked\n      },\n      \"updatedAtMs\": ${profile.updated_at_ms}\n    }")
+    }
+    out.push("\n  ]\n}")
+    out
+}
+
+priv fn quoted(text: str) -> str { core_app.json.string(text).to_text() }
+
+/// The place of `user_id`, or the place to insert it.
+pub fn find(profiles: Vec<Profile>, user_id: str) -> Result<u64, u64> {
+    for i in 0..profiles.len() {
+        match profiles[i].user_id.cmp(user_id) {
+            .Less => {}
+            .Equal => return .Ok(i)
+            .Greater => return .Err(i)
+        }
+    }
+    .Err(profiles.len())
+}

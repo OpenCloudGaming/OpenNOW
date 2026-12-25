@@ -2,7 +2,9 @@
 /// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
 namespace core_services.parity
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } { provide { base.crypto.Native } { run() } }
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, base.crypto.Native } {
     try {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let redactor = core_services.diagnostics.Redactor.new()
@@ -23,11 +25,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
         std.sys.IoError { .. } => 2
         std.Malformed { .. } => 3
         NotFound { .. } => 4
+        core_app.Failure { .. } => 5
     }
 }
 
 priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+    needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -45,6 +48,7 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "runtime-evidence" { return .Some(core_services.diagnostics.native_runtime_evidence(value).to_text()) }
     if operation == "drop-evidence" { return .Some(core_services.diagnostics.embedded_drop_evidence(value).to_text()) }
     if operation == "log-files" { return .Some(log_files(value)?) }
+    if operation == "profiles" { return .Some(profiles(value)?) }
     .None
 }
 
@@ -107,4 +111,39 @@ priv fn push_export(mut out: str, exported: core_app.json.Value) needs { std.sys
     let shown = exported.clone()
     shown.set("path", .Null)
     out.push(shown.to_text())
+}
+
+/// Runs the steps on a store in the working directory; ends with the file they left.
+priv fn profiles(input: core_app.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { std.sys.IoError, std.Malformed, core_app.Failure } {
+    let root = input.index("root").str_or("")
+    let path = "$root/console-profiles-qt.json"
+    std.sys.Fs.make_dir_all(root)?
+    core_services.files.write(path, std.bytes.of_str(input.index("file").str_or("")).view_of())?
+    let profiles = core_services.console_profiles.ConsoleProfiles.load(root)
+    defer profiles.release()
+    let out = ""
+    let steps = input.index("steps")
+    for i in 0..steps.len() {
+        let step = steps.index_at(i)
+        let user = step.index("user").str_or("")
+        let pin = step.index("pin").str_or("")
+        let action = step.index("do").str_or("")
+        let current: Option<str> = if step.index("current").is_string() { .Some(step.index("current").str_or("")) } else { .None }
+        let answer = core_app.json.bool(true)
+        if action == "set" { answer = profiles.set_pin(user, pin, current)? }
+        if action == "clear" { answer = profiles.clear_pin(user, pin)? }
+        if action == "verify" { answer = profiles.verify(user, pin)? }
+        if action == "status" { answer = profiles.status(user) }
+        if action == "forget" { profiles.forget(user)? }
+        if action == "forget-all" { profiles.forget_all()? }
+        if answer.index("lockedUntilMs").as_u64() is .Some(until) {
+            let now = core_services.now_ms()
+            let left = if until > now { until - now } else { 0 }
+            if left < 1_000_000 { answer.set("lockedUntilMs", core_app.json.string("+${(left + 9_999) / 10_000}")) }
+        }
+        out.push("${answer.to_text()}\n")
+    }
+    out.push(std.sys.Fs.read_text(path)?)
+    out
 }
