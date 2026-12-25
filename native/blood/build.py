@@ -91,6 +91,9 @@ def main():
         settings = ["-DCMAKE_BUILD_TYPE=Release", *(f"-D{name}={os.environ.get(name, '')}" for name in ("OPENNOW_SDL2_SOURCE", "OPENNOW_OPENH264_SOURCE"))]
         if SYSTEM == "Darwin":
             settings += [f"-DCMAKE_OSX_ARCHITECTURES={options.arch}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
+        if SYSTEM == "Windows":
+            # Visual Studio's own generator mixes up the settings of C++ and NASM files.
+            settings += ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
         run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
         run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
         for name in "opennow-sdl2", "opennow-opus", "opennow-openh264":

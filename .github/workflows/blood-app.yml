@@ -47,7 +47,8 @@ jobs:
             parallel: 8
             generator: DEB
             options: -DNO_SOFT_RENDERING=ON
-            tests: ""
+            # The other tests open windows or streams, which this build refuses without a real GPU.
+            tests: -L ci-unit -E sonychain
           - label: windows-x64
             os: blacksmith-8vcpu-windows-2025
             qt-host: windows
