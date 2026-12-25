@@ -256,16 +256,13 @@ jobs:
         run: .github/scripts/map-windows-workspace.ps1
       - name: Test
         shell: bash
+        env:
+          # One test starts copies of itself from other folders, which find Qt's plugins only through this.
+          QT_PLUGIN_PATH: O:\build\app\Release
         run: |
           cd /o
           python .github/scripts/windows-test-bundle.py unpack --archive windows-arm64-tests.zip --build build/app --revision "$GITHUB_SHA"
-          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit -E flyhighpolicy
-      # It starts ten programs that each open a software GPU, which takes this machine longer than CTest allows.
-      - name: Test the FlyHigh policy without CTest's time limit
-        if: ${{ !cancelled() }}
-        shell: bash
-        timeout-minutes: 5
-        run: QT_QPA_PLATFORM=offscreen /o/build/app/Release/opennow-flyhighpolicy-tests.exe -o -,txt
+          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit
 
   # The other systems run these tests in the workflows of each package, and Intel Macs in blood-macos-13.yml.
   core:
