@@ -109,17 +109,17 @@ test "a stale publisher cannot end or enter the next session" {
     assert ended == .Some(.Complete)
 }
 
-/// Counts frames until the session ends, and returns the count with how it ended.
-priv fn count_frames(move receiver: RecordingReceiver) -> (u64, protocol.RecordingCompletion) {
+/// Counts frames until the session ends, and returns the count with how it ended. `seen` follows the count.
+priv fn count_frames(move receiver: RecordingReceiver, move seen: Shared<std.sync.Atomic<u64>>) -> (u64, protocol.RecordingCompletion) {
     let count: u64 = 0
     loop {
-        match try index_of(receiver) {
-            .Ok(_) => { count += 1 }
-            .Err(ended) => {
-                receiver.release()
-                return (count, ended)
-            }
+        if (try index_of(receiver)) is .Err(ended) {
+            receiver.release()
+            Shared.release_atomic(move seen)
+            return (count, ended)
         }
+        let _ = seen.with { n => n.fetch_add(1, .AcqRel) }
+        count += 1
     }
 }
 
@@ -131,17 +131,26 @@ test "a waiting recorder wakes for frames, for every ending and for a dropped ta
                 tap.release()
                 fail why
             } }
-            let worker = match move std.sys.Thread.spawn(move receiver, { move r => count_frames(move r) }) {
+            let seen = Shared.new_atomic<u64>(0)
+            let worker = match move std.sys.Thread.spawn((move receiver, seen.share()), { move job =>
+                let (r, counter) = move job
+                count_frames(move r, move counter)
+            }) {
                 .Ok(worker) => worker
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
-                    arg.release()
+                    let (unused, counter) = move arg
+                    unused.release()
+                    Shared.release_atomic(move counter)
+                    Shared.release_atomic(move seen)
                     tap.release()
                     fail error
                 }
             }
             for index in 0..100u32 { tap.publish(t_tapped(index)) }
-            std.time.sleep(std.time.millis(5))
+            // A cut drops what is still queued, so it must come after the last frame was read.
+            for _ in 0..2000 { if seen.with({ n => n.load(.Acquire) }) < 100 { std.time.sleep(std.time.millis(5)) } }
+            Shared.release_atomic(move seen)
             if case < 4 { tap.close(COMPLETIONS[case]) }
             tap.release()
             let (count, ended) = std.sys.Thread.join(move worker)
