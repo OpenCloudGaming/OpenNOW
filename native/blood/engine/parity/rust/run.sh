@@ -31,7 +31,7 @@ for index, line in enumerate(sys.stdin):
     if index < 3000: print(json.dumps(json.loads(line)[0]))' > "$work/announces.jsonl"
 corpus "$work/announces.jsonl" > "$work/cases.jsonl"
 python3 "$here/session_corpus.py" >> "$work/cases.jsonl"
-(cd "$blood_root" && BLOOD_CPU=generic blood build engine.parity.rtsp.main -o "$work/blood-rtsp")
+(cd "$blood_root" && BLOOD_CPU=generic blood build engine.parity.main -o "$work/blood-rtsp")
 "$rust" < "$work/cases.jsonl" > "$work/rust.out"
 "$work/blood-rtsp" < "$work/cases.jsonl" > "$work/blood.out"
 python3 "$here/compare.py" "$work/cases.jsonl" "$work/rust.out" "$work/blood.out"

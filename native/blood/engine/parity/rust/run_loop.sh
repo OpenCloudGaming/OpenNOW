@@ -14,9 +14,9 @@ echo 'pub use nvst::RtpParseError;' >> "$crates/opennow-streamer-transport/src/l
 mkdir -p "$crates/opennow-streamer-core/src/bin"
 echo 'fn main() { opennow_streamer_core::parity::run() }' > "$crates/opennow-streamer-core/src/bin/parity-loop.rs"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
-(cd "$work/workspace" && cargo build --release --quiet -p opennow-streamer-core --bin parity-loop)
+(cd "$work/workspace" && cargo build --release --quiet -p opennow-streamer-core --features opennow-streamer-platform/test-runtime --bin parity-loop)
 python3 "$here/loop_corpus.py" > "$work/loop.jsonl"
-(cd "$blood_root" && BLOOD_CPU=generic blood build engine.parity.session_loop.main -o "$work/blood-loop")
+(cd "$blood_root" && BLOOD_CPU=generic blood build engine.parity.main -o "$work/blood-loop")
 "$CARGO_TARGET_DIR/release/parity-loop" < "$work/loop.jsonl" > "$work/loop.rust" 2> "$work/loop.rust.log"
-"$work/blood-loop" < "$work/loop.jsonl" > "$work/loop.blood" 2> "$work/loop.blood.log"
+"$work/blood-loop" loop < "$work/loop.jsonl" > "$work/loop.blood" 2> "$work/loop.blood.log"
 python3 "$here/compare.py" "$work/loop.jsonl" "$work/loop.rust" "$work/loop.blood"

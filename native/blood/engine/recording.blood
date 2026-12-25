@@ -1,8 +1,6 @@
 /// Recordings and saved clips, each written by its own thread.
 namespace engine
 
-pub bundle RecordingHost = { platform.MediaHost, std.sys.SystemFs, std.os.Libc, platform.Rename, platform.DiskFiles }
-
 priv linear struct RecordingWorker {
     request_id: str
     thread: std.sys.Thread<Result<platform.ManualRecordingSummary, platform.RecordingError>>
@@ -75,7 +73,10 @@ priv fn matroska_path(path: Option<str>) -> Option<str> {
     let .Some(p) = path else { return .None }
     let flavor = std.path.host_flavor()
     let absolute = if flavor is .Windows { std.path.is_fully_qualified_win(p) } else { std.path.is_abs_in(flavor, p) }
-    if absolute && std.path.extension_view_in(flavor, p) == .Some("mkv") { .Some(p.clone()) } else { .None }
+    // Rust reads `a.mkv/.` as `a.mkv`.
+    let named = engine.text.cut(p, 0, p.len())
+    while named.ends_with("/.") || (flavor is .Windows && named.ends_with("\\.")) { named = engine.text.cut(named, 0, named.len() - 2) }
+    if absolute && std.path.extension_view_in(flavor, named) == .Some("mkv") { .Some(p.clone()) } else { .None }
 }
 
 priv linear struct RecordingJob {
@@ -105,7 +106,7 @@ priv fn RecordingJob.run(move j: RecordingJob) -> Result<platform.ManualRecordin
 }
 
 /// Starts writing what `media` receives, and gives the reply.
-fn Recorder.start(mut r: Recorder, id: str, path: Option<str>, media: Option<platform.MediaControl>, events: EventSender) -> std.json.Value needs { RecordingHost } fails { Refused } {
+fn Recorder.start(mut r: Recorder, id: str, path: Option<str>, media: Option<platform.MediaControl>, events: EventSender) -> std.json.Value needs { Host } fails { Refused } {
     let over = match r.worker { .Some(w) => w.completed.with({ c => c.load(.Acquire) }) || w.thread.is_finished(), .None => false }
     if over { let _ = r.stop(media) }
     if r.worker.is_some() { fail refused(id, "recording-already-active", "A native stream recording is already active") }
@@ -217,7 +218,7 @@ priv fn ClipJob.run(move j: ClipJob) needs { platform.RecordingFiles, std.sys.Fs
 /// Starts saving the replay buffer to `path`, and gives the reply.
 fn Recorder.save_clip(
     mut r: Recorder, id: str, path: Option<str>, media: Option<platform.MediaControl>, move scope: engine.session.SessionScope,
-) -> std.json.Value needs { RecordingHost } fails { Refused } {
+) -> std.json.Value needs { Host } fails { Refused } {
     let busy = match r.clip { .Some(thread) => !thread.is_finished(), .None => false }
     let source = if busy { Result<ClipSource, Refused>.Err(refused(id, "clip-already-saving", "A clip export is already in progress")) } else {
         if std.mem.replace(mut r.clip, .None) is .Some(thread) { std.sys.Thread.join(move thread) }

@@ -98,6 +98,34 @@ def packet():
 def millis(): return R.choice([None, [R.choice([0.0, 0.001, 1.5, 16.667, R.randint(0, 10**7) / 1000]) for _ in range(3)]])
 
 
+def command(live):
+    path = R.choice(["/tmp/none/a.mkv", "a.mkv", "/tmp/a.mp4", "/tmp/a.MKV", "/tmp/.mkv", "/tmp/a.mkv/", "/tmp/a.b.mkv", "", None, 5, "/", "/tmp/a.mkv/..", "/tmp/a.mkv/.", "/tmp//.a.mkv"])
+    value = {"id": R.choice(["a", "", "é", 5] + ["b"] * 12), "type": R.choice([
+        "hello", "audioDevices", "setAudioMuted", "nvst-unbind", "nvst-send", "nvst-send", "start", "start", "input-paused", "surface", "stats-toggle", "fullscreen-toggle", "anti-afk-pulse",
+        "recording-start", "recording-start", "recording-stop", "clip-save", "clip-save", "replay-stop", "microphone-set", "microphone-toggle", "bitrate", "update-shortcuts", "stop", "shutdown", "Hello", "", "offer"])}
+    value.update(maybe({
+        "protocolVersion": [8, 8, 7, 0, U64, -1, "8", None], "muted": [True, False, None, 1], "paused": [True, False, None, "x"], "enabled": [True, False, None, 1],
+        "surface": [{}, {"visible": True, "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}, None, 5], "reason": ["done", "", None, 5], "recovery": [True, False, True, 1],
+        "host": ["host", "", None], "port": [1, 65535, 65536, None], "outputPath": [path], "maxBitrateKbps": [1, None],
+        "payloadBase64": ["", "AA==", "AAA=", "AAAA", "AA", "AB==", "AAB=", "A", "AA=A", "AAAA====", "A A=", "AA==\n", "-_==", "é", "=", "AAAAA===", None]}, 0.5))
+    if value["type"] == "start":
+        # A start that every check lets through would reach the network, so an idle engine never gets one.
+        value["context"] = context() if live else R.choice([None, {}, {"session": {"sessionId": "", "serverIp": "host"}, "settings": {}, "shortcuts": {}}])
+    return value
+
+
+def commands():
+    media, live, out = flag(), flag(), []
+    connected = live
+    for _ in range(R.randint(1, 8)):
+        value = command(live)
+        out.append(json.dumps(value))
+        live = live and value["type"] not in ("stop", "shutdown")
+    return media, connected, out
+
+
+for _ in range(6000):
+    emit("commands", *commands())
 for _ in range(60000):
     emit("session", R.choice([None, "start-1"]), R.choice([None, None, None, word()]), [step() for _ in range(R.randint(1, 12))])
     emit("context", context())

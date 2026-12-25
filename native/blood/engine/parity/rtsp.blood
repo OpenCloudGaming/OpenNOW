@@ -153,7 +153,7 @@ priv fn answer_line(line: str) -> str fails { std.json.Bad } {
     list([move value, list(move logs)]).encode()
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let input = std.sys.Stdio.read_all_bytes(1_000_000_000)?
     let all: str = input.to_str()?
     let out = std.bytes.Bytes.new()

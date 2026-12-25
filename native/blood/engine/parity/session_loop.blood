@@ -298,8 +298,62 @@ priv fn context(move value: std.json.Value) -> std.json.Value {
 
 priv const INVALID: str = "Invalid session context: "
 
-priv fn answer(c: Row) -> std.json.Value needs { std.sys.Clock, protocol.log.LogSink } fails { std.json.Bad, std.Malformed } {
+priv const NOT_BASE64: str = "nvst-send payload is not valid base64: "
+
+/// The commands of one engine, which has a media runtime without a decoder or none at all.
+priv fn commands(c: Row) -> std.json.Value needs { engine.Host, std.sys.Env } fails { std.json.Bad } {
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    defer events.release()
+    let sent: Vec<std.json.Value> = []
+    if c.flag(1) {
+        let (host, runtime) = platform.create_test_runtime()
+        let e = engine.Engine.with_media_runtime(engine.EventSender.new(events.sink()), runtime.share())
+        let result = try replies(mut e, c)
+        e.release()
+        runtime.shutdown()
+        host.join()
+        runtime.release()
+        sent = result?
+    } else {
+        let e = engine.Engine.new(engine.EventSender.new(events.sink()))
+        let result = try replies(mut e, c)
+        e.release()
+        sent = result?
+    }
+    while events.try_recv() is .Ok(value) { sent.push(move value) }
+    list(move sent)
+}
+
+priv fn replies(mut e: engine.Engine, c: Row) -> Vec<std.json.Value> needs { engine.Host } fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    if c.flag(2) { e.lifecycle.with { mut current => current.state = .Connected } }
+    let given = c.row(3)
+    for i in 0..given.len() {
+        match try protocol.Command.parse(std.bytes.of_str(given.text(i))) {
+            .Err(_) => out.push(engine.json.text("unreadable"))
+            .Ok(command) => {
+                let handled = e.handle(command)
+                for reply in handled.replies { out.push(plain(reply.clone())) }
+                out.push(engine.json.boolean(handled.running))
+            }
+        }
+    }
+    out
+}
+
+/// Leaves out the process id, and the words of a parser's error, which are the library's own.
+priv fn plain(move reply: std.json.Value) -> std.json.Value {
+    let message = engine.json.str_at(reply, "message") ?? ""
+    for start in [INVALID, NOT_BASE64] { if message.starts_with(start) { return engine.json.with_member(move reply, "message", engine.json.text(start)) } }
+    let .Some(capabilities) = reply.get_view("capabilities") else { return reply }
+    // Rust is built without FFmpeg here, so only the rest of the greeting can match.
+    let rest = engine.json.with_member(capabilities.to_owned(), "videoBackends", .Null)
+    engine.json.with_member(engine.json.with_member(move reply, "capabilities", engine.json.with_member(move rest, "graphicsAdapters", .Null)), "processId", count(0))
+}
+
+priv fn answer(c: Row) -> std.json.Value needs { engine.Host, std.sys.Env } fails { std.json.Bad, std.Malformed } {
     match c.text(0) {
+        "commands" => commands(c)?
         "session" => session(c)?
         "context" => context(c.at(1))
         "packet" => hex(engine.session.captured_input_packet(input(c.row(1)), c.number(2), engine.session.InputTuning {}))
@@ -318,13 +372,13 @@ priv fn answer(c: Row) -> std.json.Value needs { std.sys.Clock, protocol.log.Log
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn run() needs { engine.Host, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let input = std.sys.Stdio.read_all_bytes(1_000_000_000)?
     let all: str = input.to_str()?
     let out = std.bytes.Bytes.new()
     for line in std.text.lines(all) {
         let case = Row { items: std.json.Value.parse(line)? }
-        provide { protocol.log.LogSink } { out.push_str(answer(case)?.encode()) }
+        out.push_str(answer(case)?.encode())
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out)?

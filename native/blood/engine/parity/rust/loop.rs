@@ -196,8 +196,36 @@ fn context(v: &Value) -> Value {
     }
 }
 
+fn commands(c: &Value) -> Value {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let runtime = (c[1] == true).then(opennow_streamer_platform::create_test_runtime);
+    let mut engine = match &runtime { Some((_, runtime)) => Engine::with_media_runtime(sender, runtime.clone()), None => Engine::new(sender) };
+    if c[2] == true { engine.lifecycle.lock().unwrap().state = State::Connected; }
+    let mut out = Vec::new();
+    for text in c[3].as_array().unwrap() {
+        let Ok(command) = serde_json::from_str::<Command>(text.as_str().unwrap()) else { out.push(json!("unreadable")); continue };
+        let (replies, running) = engine.handle(command);
+        out.extend(replies.into_iter().map(plain));
+        out.push(json!(running));
+    }
+    drop(engine);
+    if let Some((host, runtime)) = runtime { runtime.shutdown(); host.join().unwrap(); }
+    out.extend(receiver.try_iter());
+    json!(out)
+}
+
+/// Leaves out the process id, and the words of a parser's error, which are the library's own.
+fn plain(mut reply: Value) -> Value {
+    let message = reply["message"].as_str().unwrap_or_default().to_owned();
+    for start in ["Invalid session context: ", "nvst-send payload is not valid base64: "] { if message.starts_with(start) { reply["message"] = json!(start); } }
+    // This build has no FFmpeg, so only the rest of the greeting can match.
+    if reply.get("capabilities").is_some() { reply["processId"] = json!(0); reply["capabilities"]["videoBackends"] = Value::Null; reply["capabilities"]["graphicsAdapters"] = Value::Null; }
+    reply
+}
+
 fn answer(c: &Value) -> Value {
     match c[0].as_str().unwrap() {
+        "commands" => commands(c),
         "session" => session(c),
         "context" => context(&c[1]),
         "packet" => hex(&captured_input_packet(input(&c[1]), n(&c[2]))),

@@ -3,7 +3,7 @@ namespace engine
 priv fn code_of(r: Result<std.json.Value, Refused>) -> str { match r { .Ok(_) => "accepted", .Err(e) => engine.json.str_at(e.reply, "code") ?? "" } }
 
 test "recordings and clips need an absolute mkv path, and then a session" {
-    provide { std.Unsafe } { provide { RecordingHost } {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let r = Recorder.new()
         defer r.release()
         let events = std.sync.Channel.unbounded<std.json.Value>()
