@@ -38,27 +38,3 @@ jobs:
         with:
           name: blood-macos-reach
           path: ${{ runner.temp }}/reach
-
-  intel:
-    name: Run on an Intel Mac
-    needs: reach
-    runs-on: macos-15-intel
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: blood-macos-reach
-          path: reach
-      - name: Run every Intel program
-        run: |
-          sw_vers
-          failed=0
-          for program in reach/x64-exe-*; do
-            case $program in *.log) continue ;; esac
-            chmod +x "$program"
-            status=0
-            "$program" || status=$?
-            echo "$program: exit $status"
-            [ "$status" = 0 ] || failed=1
-          done
-          exit $failed

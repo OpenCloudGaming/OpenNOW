@@ -1,0 +1,75 @@
+name: blood-macos-intel
+
+on:
+  push:
+    branches:
+      - capy/blood-backend
+    paths:
+      - "native/blood/platform_macos/ci/**"
+      - "native/blood/awdl_helper/**"
+      - ".github/workflows/blood-macos-intel.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-macos-intel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  objects:
+    name: Intel objects (built on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: bash native/blood/platform_macos/ci/intel_objects.sh "$RUNNER_TEMP/objects"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-objects
+          path: ${{ runner.temp }}/objects
+
+  run:
+    name: Link and run (Intel Mac)
+    needs: objects
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-objects
+          path: objects
+      - name: Link for macOS 13 and run
+        working-directory: objects
+        run: |
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          clang reach.o os_sync.c -o reach
+          clang reach.o os_sync.c -dynamiclib -install_name @rpath/libreach.dylib -Wl,-exported_symbol,_reach_total -o libreach.dylib
+          clang host.c libreach.dylib -Wl,-rpath,@executable_path -o host
+          clang awdl_helper.o os_sync.c -o awdl_helper
+          for file in reach libreach.dylib host awdl_helper; do
+            echo "$file: $(lipo -archs "$file"), minos $(otool -l "$file" | awk '/minos/ {print $2}')"
+          done
+          ./reach
+          ./host
+      - name: Compare the Rust and Blood AWDL helpers as root
+        run: |
+          cargo build --release --manifest-path native/opennow-streamer/Cargo.toml --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
+          python3 native/blood/awdl_helper/ci/compare.py "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" objects/awdl_helper

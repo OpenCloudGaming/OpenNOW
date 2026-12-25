@@ -106,7 +106,7 @@ pub fn Server.turn(mut server: Server, signal_fd: i32, timeout_ms: i32, paths: P
     set.items[0] = watch(server.listener.borrow().raw_fd())
     set.items[1] = watch(server.route.borrow().raw_fd())
     set.items[2] = watch(signal_fd)
-    let waiting = server.clients.len()
+    let waiting = server.client_count()
     for i in 0..waiting { set.items[FIRST_CLIENT + i] = watch(server.clients[i].stream.borrow().raw_fd()) }
     let ready = try { PollSys.poll(mut set, std.ffi.CNfds.from_u64(FIRST_CLIENT + waiting), timeout_ms)? } catch {
         std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail std.os.Errno { code } }
