@@ -1,0 +1,308 @@
+namespace webrtc.rtp
+
+priv const T0: u64 = 1_000_000_000_000_000
+priv const MS: u64 = webrtc.NS_PER_MS
+priv const US: u64 = webrtc.NS_PER_US
+
+/// A register that saw each packet at `T0` plus its microseconds.
+priv fn register(packets: [(u64, u64)]) -> TwccRecvRegister {
+    let r = TwccRecvRegister.new(100)
+    for (seq, at_us) in packets { r.update_seq(seq, T0 + at_us * US) }
+    r
+}
+
+/// The next report. Without one, an empty report that no test expects.
+priv fn built(mut r: TwccRecvRegister, max: u64) -> Twcc { r.build_report(max) ?? Twcc {} }
+
+priv fn twcc_bytes(t: Twcc) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(1500, 0)
+    let n = t.length_words() * 4
+    Rtcp.Twcc(t.clone()).write(mut buf, 0)
+    buf.truncate(n)
+    buf
+}
+
+/// Whether the next report reads back as it was, both on its own and as a datagram.
+priv fn survives(mut r: TwccRecvRegister, max: u64) -> bool {
+    let .Some(report) = r.build_report(max) else { return false }
+    let buf = twcc_bytes(report)
+    if buf.len() % 4 != 0 { return false }
+    let q: std.VecDeque<Rtcp> = std.VecDeque.new()
+    Rtcp.read_packet(buf, mut q)
+    Twcc.parse(buf[4..]) == .Some(report.clone()) && q.pop_front() == .Some(.Twcc(report)) && q.is_empty()
+}
+
+test "register, write and parse small deltas" {
+    let r = register([(10, 0), (11, 12_000), (12, 23_000), (13, 43_000)])
+    assert survives(mut r, 1000)
+}
+
+test "register, write and parse with a missing packet" {
+    let r = register([(10, 0), (11, 12_000), (12, 23_000), (14, 43_000)])
+    assert survives(mut r, 1000)
+}
+
+test "register, write and parse large deltas" {
+    let r = register([(10, 0), (11, 70_000), (12, 140_000), (13, 210_000)])
+    assert survives(mut r, 1000)
+}
+
+test "register, write and parse mixed deltas" {
+    let r = register([(10, 0), (11, 12_000), (12, 140_000), (13, 152_000)])
+    assert survives(mut r, 1000)
+}
+
+test "too big a time gap requires two reports" {
+    let r = register([(10, 0), (11, 12_000), (12, 9_000_000)])
+    assert r.build_report(1000).is_some()
+    let second = built(mut r, 1000)
+    assert second.reference_time == 140
+    assert second.delta[0] == .Small(160)
+}
+
+test "a report is padded to a whole word" {
+    let r = register([(10, 0)])
+    assert twcc_bytes(built(mut r, 1000)).len() % 4 == 0
+}
+
+test "a report is cut to the size asked for" {
+    let r = register([(10, 0), (11, 12_000), (12, 140_000), (13, 152_000)])
+    let a = built(mut r, 28)
+    assert a.status_count == 2
+    assert a.chunks == [.Run { status: .ReceivedSmallDelta, count: 2 }]
+    assert a.delta == [.Small(0), .Small(48)]
+    let b = built(mut r, 28)
+    assert b.status_count == 2
+    assert b.chunks == [.Run { status: .ReceivedSmallDelta, count: 2 }]
+    assert b.delta == [.Small(48), .Small(48)]
+}
+
+test "a cut report counts gaps correctly" {
+    let r = register([(10, 0), (13, 12_000), (14, 140_000), (15, 152_000)])
+    let a = built(mut r, 32)
+    assert a.status_count == 4
+    assert a.chunks == [
+        .Run { status: .ReceivedSmallDelta, count: 1 }, .Run { status: .NotReceived, count: 2 }, .Run { status: .ReceivedSmallDelta, count: 1 },
+    ]
+    assert a.delta == [.Small(0), .Small(48)]
+}
+
+test "run max is 8192" {
+    let r = register([(0, 0), (8194, 10_000)])
+    let a = built(mut r, 1000)
+    assert a.status_count == 8195
+    assert a.chunks == [
+        .VectorSingle { bits: 8192, filled: 14 }, .Run { status: .NotReceived, count: 8180 }, .Run { status: .ReceivedSmallDelta, count: 1 },
+    ]
+}
+
+test "single followed by missing" {
+    let r = register([(10, 0), (12, 10_000), (100, 20_000)])
+    let a = built(mut r, 2016)
+    assert a.status_count == 91
+    assert a.chunks == [
+        .VectorSingle { bits: 10240, filled: 14 }, .Run { status: .NotReceived, count: 76 }, .Run { status: .ReceivedSmallDelta, count: 1 },
+    ]
+    assert a.delta == [.Small(0), .Small(40), .Small(40)]
+}
+
+test "small time jump back for the second report" {
+    let r = register([(10, 8_000_000)])
+    assert r.build_report(2016).is_some()
+    r.update_seq(9, T0)
+    let a = built(mut r, 2016)
+    assert a.status_count == 2
+    assert a.chunks == [.Run { status: .ReceivedLargeOrNegativeDelta, count: 2 }]
+    assert a.delta == [.Large(-32000), .Large(32000)]
+}
+
+test "large time jump back for the second report" {
+    let r = register([(10, 9_000_000)])
+    assert r.build_report(2016).is_some()
+    r.update_seq(9, T0)
+    assert r.build_report(2016).is_none()
+    assert r.queue.len() == 1
+}
+
+test "empty twcc" {
+    let t = Twcc {}
+    let buf = twcc_bytes(t)
+    assert buf.len() == 20
+    assert Twcc.parse(buf[4..]) == .Some(t)
+}
+
+/// Every status of `t` with its arrival time, for a sender whose time zero is `T0`.
+priv fn statuses(t: Twcc, seq: u64) -> Vec<(u64, Option<u64>)> {
+    let r = TwccReader { seq, left: t.status_count, time: T0 + t.reference_time.to_u64() * 64 * MS }
+    let out: Vec<(u64, Option<u64>)> = []
+    while next_status(mut r, t) is .Some(x) { out.push(x) }
+    out
+}
+
+test "negative deltas" {
+    let r = register([(10, 12_000), (11, 0), (12, 23_000)])
+    let a = built(mut r, 1000)
+    assert a.status_count == 3
+    assert a.base_seq == 10
+    assert a.reference_time == 0
+    assert a.chunks == [.VectorDouble { bits: 6400, filled: 7 }]
+    assert a.delta == [.Small(0), .Large(-48), .Small(92)]
+    assert statuses(a, 10) == [(10, .Some(T0)), (11, .Some(T0 - 12 * MS)), (12, .Some(T0 + 11 * MS))]
+}
+
+test "twcc fuzz fail" {
+    let r = register([(4542, 2_373_281_424_000), (15918, 2_373_862_820_000), (8405, 2_379_074_367_000)])
+    let report = built(mut r, 43)
+    if Twcc.parse(twcc_bytes(report)[4..]) is .Some(parsed) { assert parsed == report }
+}
+
+test "large time delta edges" {
+    let r = register([(0, 8_192_000), (1, 0), (2, 8_191_750)])
+    let a = built(mut r, 1000)
+    assert a.status_count == 3
+    assert a.delta == [.Small(0), .Large(-32768), .Large(32767)]
+}
+
+test "crazy negative time delta" {
+    let r = register([(0, 4_294_967_547), (1, 0)])
+    let a = built(mut r, 1000)
+    assert a.status_count == 1
+    assert a.delta == [.Small(0)]
+}
+
+test "crazy positive time delta" {
+    let r = register([(0, 0), (1, 4_294_967_547)])
+    let a = built(mut r, 1000)
+    assert a.status_count == 1
+    assert a.delta == [.Small(0)]
+}
+
+priv fn tens(n: u64) -> Vec<Delta> { Vec.filled(n, Delta.Small(10)) }
+
+/// The packets the latest report settled, or only those of them that arrived.
+priv fn settled(r: TwccSendRegister, only_arrived: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rec in r.records() {
+        if rec.report is .Some(x) { if x.report_no == r.report_no && (!only_arrived || x.remote_time.is_some()) { out.push(rec.seq) } }
+    }
+    out
+}
+
+test "send register applies a report for old sequence numbers" {
+    let r = TwccSendRegister.new(25)
+    let now = T0
+    for i in 0..50 {
+        r.register_seq(i, now)
+        now += 15 * US
+    }
+    assert r.records().len() == 25 && r.records()[0].seq == 25
+    let _ = r.apply_report(Twcc {}, now)
+    now += 35 * MS
+    assert r.apply_report(Twcc { base_seq: 20, status_count: 8, reference_time: 35, chunks: [.Run { status: .ReceivedSmallDelta, count: 8 }], delta: tens(8) }, now)
+    assert settled(r, false) == [25, 26, 27]
+}
+
+test "twcc iter correct deltas" {
+    let t = Twcc {
+        base_seq: 1, status_count: 12, reference_time: 1337
+        chunks: [
+            .Run { status: .ReceivedSmallDelta, count: 2 }, .VectorDouble { bits: 0b1101_0010_0101_0000, filled: 7 }
+            .Run { status: .ReceivedLargeOrNegativeDelta, count: 3 },
+        ]
+        delta: [.Small(10), .Small(15), .Small(7), .Large(280), .Small(3), .Small(13), .Large(-37), .Large(32), .Large(89)]
+    }
+    let base = T0 + 1337 * 64 * MS
+    let steps: Vec<Option<u64>> = [.Some(10), .Some(25), .Some(32), .None, .Some(312), .Some(315), .Some(328), .None, .None, .Some(291), .Some(323), .Some(412)]
+    let want: Vec<(u64, Option<u64>)> = []
+    for i in 0..steps.len() { want.push((i + 1, match steps[i] { .Some(s) => .Some(base + s * 250 * US), .None => .None })) }
+    assert statuses(t, 1) == want
+}
+
+test "twcc iter limited with status count" {
+    let t = Twcc { base_seq: 1, status_count: 3, reference_time: 406753, chunks: [.VectorDouble { bits: 0b01_01_00_00_00_00, filled: 7 }], delta: [.Small(236), .Small(1)] }
+    assert statuses(t, 1).len() == 3
+}
+
+test "register send records" {
+    let r = TwccSendRegister.new(25)
+    let now = T0
+    for i in 0..25 {
+        r.register_seq(i, now)
+        now += 15 * US
+    }
+    assert r.apply_report(Twcc { status_count: 8, reference_time: 35, chunks: [.Run { status: .ReceivedSmallDelta, count: 8 }], delta: tens(8) }, now)
+    assert settled(r, false) == [0, 1, 2, 3, 4, 5, 6, 7]
+}
+
+test "send register loss" {
+    let r = TwccSendRegister.new(25)
+    let now = T0
+    for i in 0..9 {
+        r.register_seq(i, now)
+        now += 15 * MS
+    }
+    now += 5 * MS
+    assert r.apply_report(Twcc {
+        status_count: 9, reference_time: 35
+        chunks: [.VectorDouble { bits: 0b11_01_01_01_00_01_00_01, filled: 7 }, .Run { status: .ReceivedSmallDelta, count: 2 }], delta: tens(7)
+    }, now)
+    assert r.rtt() == .Some(20 * MS)
+    now += 20 * MS
+    let loss = r.loss(150 * MS, now) ?? 0.0
+    assert (loss * 100.0).to_u32() == 25
+}
+
+test "recv register loss" {
+    let r = TwccRecvRegister.new(25)
+    let now = T0
+    for i in 0..10u64 {
+        if i == 3 || i == 7 { continue }
+        r.update_seq(i, now)
+        now += 50 * MS
+    }
+    assert r.loss() == .Some(2.0f32 / 10.0)
+    for i in 10..20u64 {
+        if i == 11 || i == 13 || i == 15 || i == 17 { continue }
+        r.update_seq(i, now)
+        now += 50 * MS
+    }
+    assert r.loss() == .Some(4.0f32 / 10.0)
+}
+
+test "no packet is acknowledged twice when reordered" {
+    let receiver = TwccRecvRegister.new(1000)
+    let sender = TwccSendRegister.new(1000)
+    for i in 1..=4u64 { sender.register_seq(i, T0 + i * MS) }
+    receiver.update_seq(1, T0 + 5 * MS)
+    receiver.update_seq(2, T0 + 6 * MS)
+    receiver.update_seq(4, T0 + 7 * MS)
+    assert sender.apply_report(built(mut receiver, 10_000), T0 + 8 * MS)
+    assert settled(sender, true) == [1, 2, 4]
+    for i in 5..=7u64 { sender.register_seq(i, T0 + (i + 4) * MS) }
+    receiver.update_seq(3, T0 + 12 * MS)
+    receiver.update_seq(7, T0 + 13 * MS)
+    assert sender.apply_report(built(mut receiver, 10_000), T0 + 14 * MS)
+    assert settled(sender, true) == [3, 7]
+}
+
+test "recv register with a high first sequence number" {
+    for first in [32767u16, 32768, 65434, 65535] {
+        let r = TwccRecvRegister.new(100)
+        assert r.max_seq() == .None
+        let extended = extend_u16(r.max_seq(), first)
+        r.update_seq(extended, T0)
+        assert r.max_seq() == .Some(extended)
+        for i in 1..5u64 { r.update_seq(extend_u16(r.max_seq(), ((first.to_u64() + i) % 65536).to_u16()), T0 + i * 10 * MS) }
+        if first >= 65533 { assert (r.max_seq() ?? 0) > 65536 }
+        let report = built(mut r, 1000)
+        assert report.status_count > 0
+        assert !report.chunks.is_empty() && report.chunks.len() < 10
+    }
+}
+
+test "packets nobody reports on do not pile up" {
+    let r = TwccRecvRegister.new(100)
+    for i in 0..70_000u64 { r.update_seq(i, T0 + i * US) }
+    assert r.queue.len() <= MAX_UNREPORTED
+    assert r.max_seq() == .Some(69_999)
+}

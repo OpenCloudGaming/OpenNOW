@@ -1,0 +1,209 @@
+namespace webrtc.rtp
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let v = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+        if i % 2 == 0 { high = v << 4 } else { out.push(high | v) }
+    }
+    out
+}
+
+priv const CM_MATERIAL: str = "2cb02346b42276a672cfd143aec2d5eeddde55f0ad7bcac22666f1c6386173ed6eb25cb7d26a61a1ee2c210adae760aaa2fd67b672c41aed105f9d36"
+priv const CM_SRTCP: str = "80c800063cd7cc13b7c831dcb776cd8dc26fda1d9bfc8ee6589a1a8a49289caeb264200c37d2d0a4afac6385ffc60dec7d06d4873dd3a8cc80000001b7bb526521d1e73c0fc0"
+priv const CM_PLAIN: str = "80c800063cd7cc13e2ee35c8604e618c26f32734000000430000140781ca00063cd7cc130110386e467532685766724d44724766346f0000"
+
+priv const RFC7714_SALT: str = "517569642070726f2071756f"
+priv const RFC7714_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const PLAIN_RTP: str = "8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573"
+priv const PLAIN_RTCP: str = "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+
+/// The RFC 7714 packets under one key size.
+priv struct Vectors { profile: SrtpProfile, key_len: u64, rtp: str, rtcp: str, tagged_rtcp: str }
+
+priv fn vectors() -> Vec<Vectors> {
+    [
+        Vectors {
+            profile: .AeadAes128Gcm, key_len: 16
+            rtp: "8040f17b8041f8d35501a0b2f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce"
+            rtcp: "81c8000d4d61727363e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32dc676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4"
+            tagged_rtcp: "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef841dd9683dd78ec92ae58790125f62b3000005d4"
+        },
+        Vectors {
+            profile: .AeadAes256Gcm, key_len: 32
+            rtp: "8040f17b8041f8d35501a0b232b1de78a822fe12ef9f78fa332e33aab18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13"
+            rtcp: "81c8000d4d617273d50ae4d1f5ce5d304ba297e47d470c282c3ece5dbffe0a50a2eaa5c1110555be8415f658c61de0476f1b6fad1d1eb30c4446839f57ff6f6cb26ac3be800005d4"
+            tagged_rtcp: "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef91db4afbfeee5a978fab4393ed2615fe000005d4"
+        },
+    ]
+}
+
+priv fn context(v: Vectors, srtcp_index: u32) -> SrtpContext needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let salt: [u8; 14] = [0; 14]
+    let bytes = hex(RFC7714_SALT)
+    for i in 0..12 { salt[i] = bytes[i] }
+    let key = hex(RFC7714_KEY)
+    let rtp = SrtpKeys.from_session(v.profile, key[..v.key_len], salt, [0; 20])?
+    errdefer rtp.free()
+    let rtcp = SrtpKeys.from_session(v.profile, key[..v.key_len], salt, [0; 20])?
+    SrtpContext { profile: v.profile, rtp, rtcp, srtcp_index, scratch: [] }
+}
+
+test "derive key" {
+    provide { webrtc.Native } {
+        let master = hex("e1f97a0d3e018be0d64fa32c06de4139")
+        let salt = hex("0ec675ad498afeebb6960b3aabe6")
+        let key: [u8; 16] = [0; 16]
+        derive_key(master, salt, 0, mut key)?
+        assert key[..] == hex("c61e7a93744f39ee10734afe3ff7a087")[..]
+        let auth: [u8; 20] = [0; 20]
+        derive_key(master, salt, 1, mut auth)?
+        assert auth[..] == hex("cebe321f6ff7716b6fd4ab49af256a156d38baa4")[..]
+        let session_salt: [u8; 14] = [0; 14]
+        derive_key(master, salt, 2, mut session_salt)?
+        assert session_salt[..] == hex("30cbbc08863d8c85d49db34a9ae1")[..]
+    }
+}
+
+test "aes cm unprotects and protects rtcp" {
+    provide { webrtc.Native } {
+        let c = SrtpContext.new(.Aes128CmSha1_80, hex(CM_MATERIAL), true)?
+        defer c.free()
+        c.srtcp_index = 1
+        let sealed = hex(CM_SRTCP)
+        let .Some(plain) = c.unprotect_rtcp(sealed) else { assert false; return }
+        assert c.srtcp_index == 1
+        assert get_u32(sealed, sealed.len() - 14) == 0x8000_0001
+        assert plain == hex(CM_PLAIN)
+        assert c.protect_rtcp(plain)? == sealed
+    }
+}
+
+test "rfc 7714 protects rtp" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let plain = hex(PLAIN_RTP)
+            let .Some(header) = RtpHeader.parse(plain[..12], ExtensionMap.empty()) else { assert false; return }
+            assert c.protect_rtp(plain, header, 0)? == hex(v.rtp)
+        }
+    }
+}
+
+test "rfc 7714 unprotects rtp" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let sealed = hex(v.rtp)
+            let .Some(header) = RtpHeader.parse(sealed[..12], ExtensionMap.empty()) else { assert false; return }
+            assert c.unprotect_rtp(sealed, header, 0)
+            assert c.plain() == hex(PLAIN_RTP)[12..]
+        }
+    }
+}
+
+test "rfc 7714 rtp there and back" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let plain = hex(PLAIN_RTP)
+            let .Some(header) = RtpHeader.parse(plain[..12], ExtensionMap.empty()) else { assert false; return }
+            let sealed = c.protect_rtp(plain, header, 0)?
+            let .Some(again) = RtpHeader.parse(sealed[..12], ExtensionMap.empty()) else { assert false; return }
+            assert c.unprotect_rtp(sealed, again, 0)
+            assert c.plain() == plain[12..]
+        }
+    }
+}
+
+test "rtp with another sequence number in the header does not open" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let sealed = hex(v.rtp)
+            let changed = sealed[..12].to_vec()
+            changed[3] ^= 0xFF
+            let .Some(header) = RtpHeader.parse(changed, ExtensionMap.empty()) else { assert false; return }
+            assert !c.unprotect_rtp(sealed, header, 0)
+            assert c.plain().is_empty()
+        }
+    }
+}
+
+test "rtp with a zeroed tag does not open" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let sealed = hex(v.rtp)
+            for i in sealed.len() - 16..sealed.len() { sealed[i] = 0 }
+            let .Some(header) = RtpHeader.parse(sealed[..12], ExtensionMap.empty()) else { assert false; return }
+            assert !c.unprotect_rtp(sealed, header, 0)
+        }
+    }
+}
+
+test "rfc 7714 protects rtcp" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0x5d4)?
+            defer c.free()
+            assert c.protect_rtcp(hex(PLAIN_RTCP))? == hex(v.rtcp)
+        }
+    }
+}
+
+test "rfc 7714 opens rtcp that is only authenticated" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0x5d4)?
+            defer c.free()
+            assert c.unprotect_rtcp(hex(v.tagged_rtcp)) == .Some(hex(PLAIN_RTCP))
+        }
+    }
+}
+
+test "every cut off packet is dropped" {
+    provide { webrtc.Native } {
+        for v in vectors() {
+            let c = context(v, 0)?
+            defer c.free()
+            let sealed = hex(v.rtp)
+            let .Some(header) = RtpHeader.parse(sealed[..12], ExtensionMap.empty()) else { assert false; return }
+            for n in 0..sealed.len() { assert !c.unprotect_rtp(sealed[..n], header, 0) }
+            let rtcp = hex(v.rtcp)
+            for n in 0..rtcp.len() { assert c.unprotect_rtcp(rtcp[..n]).is_none() }
+        }
+        let c = SrtpContext.new(.Aes128CmSha1_80, hex(CM_MATERIAL), true)?
+        defer c.free()
+        let rtcp = hex(CM_SRTCP)
+        for n in 0..rtcp.len() { assert c.unprotect_rtcp(rtcp[..n]).is_none() }
+    }
+}
+
+priv fn refused(p: SrtpProfile, len: u64) -> bool needs { webrtc.Native } {
+    let material: Vec<u8> = Vec.filled(len, 0)
+    match move try SrtpContext.new(p, material, true) {
+        .Ok(c) => {
+            c.free()
+            false
+        }
+        .Err(_) => true,
+    }
+}
+
+test "keying material of the wrong length is refused" {
+    provide { webrtc.Native } {
+        for p in [SrtpProfile.Aes128CmSha1_80, .AeadAes128Gcm, .AeadAes256Gcm] {
+            assert refused(p, p.keying_material_len() - 1)
+            assert refused(p, 0)
+            assert !refused(p, p.keying_material_len())
+        }
+    }
+}

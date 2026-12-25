@@ -1,0 +1,163 @@
+/// What became of the packets we sent, from the peer's transport-wide feedback. The connection's
+/// loss and round trip statistics come from here.
+namespace webrtc.rtp
+
+/// One packet we sent. `seq` is its widened transport-wide counter.
+@derive(Copy, Eq)
+pub struct TwccSendRecord {
+    pub seq: u64
+    pub sent_at: u64
+    pub report: Option<TwccSendReport> = .None
+}
+
+/// What the peer said about a packet. `remote_time` is `.None` when it did not arrive.
+@derive(Copy, Eq)
+pub struct TwccSendReport {
+    pub received_at: u64
+    pub remote_time: Option<u64>
+    /// The number of the report that first settled this packet.
+    pub report_no: u64
+}
+
+/// The last `keep` packets sent, oldest first.
+pub struct TwccSendRegister {
+    priv keep: u64
+    priv records: Vec<TwccSendRecord> = []
+    /// Index of the oldest record; those before it are waiting to be overwritten.
+    priv start: u64 = 0
+    priv time_zero: Option<u64> = .None
+    priv report_no: u64 = 0
+    priv last_seq: u64 = 0
+}
+
+pub fn TwccSendRegister.new(keep: u64) -> TwccSendRegister { TwccSendRegister { keep } }
+
+/// The records held, oldest first.
+pub fn TwccSendRegister.records(r: TwccSendRegister) -> [TwccSendRecord] { r.records[r.start..] }
+
+/// Notes a sent packet. Call it with rising counters that leave no gaps.
+pub fn TwccSendRegister.register_seq(mut r: TwccSendRegister, seq: u64, now: u64) {
+    r.last_seq = seq
+    r.records.push(TwccSendRecord { seq, sent_at: now })
+    if r.records.len() - r.start > r.keep { r.start += 1 }
+    if r.start > r.keep {
+        let left = r.records.len() - r.start
+        r.records.copy_within(0, r.start, left)
+        r.records.truncate(left)
+        r.start = 0
+    }
+}
+
+/// Reads the statuses and times of a feedback packet one after the other.
+priv struct TwccReader {
+    seq: u64
+    left: u16
+    time: u64
+    chunk: u64 = 0
+    /// Statuses taken from the current chunk.
+    used: u16 = 0
+    delta: u64 = 0
+}
+
+/// The next status and arrival time, or `.None` at the end. What does not add up ends the report;
+/// Rust panics on some of it.
+@overflow(wrap)
+priv fn next_status(mut r: TwccReader, t: Twcc) -> Option<(u64, Option<u64>)> {
+    if r.left == 0 || r.chunk == t.chunks.len() { return .None }
+    let (status, amount) = match t.chunks[r.chunk] {
+        .Run { status, count } => (status, count),
+        .VectorSingle { bits, .. } => (PacketStatus.from_bits((bits >> (13 - r.used)) & 1), 14u16),
+        .VectorDouble { bits, .. } => (PacketStatus.from_bits(bits >> (12 - r.used * 2)), 7u16),
+    }
+    let time: Option<u64> = .None
+    if status is .ReceivedSmallDelta | .ReceivedLargeOrNegativeDelta {
+        if r.delta == t.delta.len() { return .None }
+        match t.delta[r.delta] {
+            .Small(v) => { r.time += v.to_u64() * 250 * webrtc.NS_PER_US }
+            .Large(v) => {
+                let steps = v.to_i64()
+                if steps >= 0 {
+                    r.time += steps.to_u64() * 250 * webrtc.NS_PER_US
+                } else {
+                    r.time = webrtc.since(r.time, (0 - steps).to_u64() * 250 * webrtc.NS_PER_US)
+                }
+            }
+        }
+        r.delta += 1
+        time = .Some(r.time)
+    }
+    let seq = r.seq
+    r.seq += 1
+    r.left -= 1
+    // A run of zero never ends, as in Rust.
+    r.used = if amount == 0 { 0 } else { r.used + 1 }
+    if amount > 0 && r.used == amount {
+        r.chunk += 1
+        r.used = 0
+    }
+    .Some((seq, time))
+}
+
+/// Marks the packets `t` talks about. False when it names none that are still held.
+@overflow(wrap)
+pub fn TwccSendRegister.apply_report(mut r: TwccSendRegister, t: Twcc, now: u64) -> bool {
+    let zero = r.time_zero ?? now
+    r.time_zero = .Some(zero)
+    r.report_no += 1
+    if r.records.len() == r.start { return false }
+    let oldest = r.records[r.start].seq
+    let reader = TwccReader {
+        seq: extend_u16(.Some(r.last_seq), t.base_seq), left: t.status_count
+        time: zero + t.reference_time.to_u64() * 64 * webrtc.NS_PER_MS
+    }
+    let at: Option<u64> = .None
+    while next_status(mut reader, t) is .Some((seq, time)) {
+        if at.is_none() {
+            if seq < oldest { continue }
+            if seq - oldest >= r.records.len() - r.start { return false }
+            at = .Some(r.start + (seq - oldest))
+        }
+        let i = at ?? 0
+        if i >= r.records.len() || r.records[i].seq != seq { return i > r.start }
+        let report_no = r.report_no
+        let remote_time = time
+        if r.records[i].report is .Some(old) {
+            if old.remote_time.is_some() {
+                report_no = old.report_no
+                remote_time = old.remote_time
+            }
+        }
+        r.records[i].report = .Some(TwccSendReport { received_at: now, remote_time, report_no })
+        at = .Some(i + 1)
+    }
+    at.is_some()
+}
+
+/// The share of packets sent since `now - duration` that a report calls lost. `.None` when no
+/// report covers any.
+pub fn TwccSendRegister.loss(r: TwccSendRegister, duration: u64, now: u64) -> Option<f32> {
+    let from = webrtc.since(now, duration)
+    let total: u64 = 0
+    let lost: u64 = 0
+    let i = r.records.len()
+    while i > r.start {
+        i -= 1
+        let rec = r.records[i]
+        if rec.report is .Some(report) {
+            if rec.sent_at < from { break }
+            total += 1
+            if report.remote_time.is_none() { lost += 1 }
+        }
+    }
+    if total == 0 { .None } else { .Some(lost.to_f32() / total.to_f32()) }
+}
+
+/// The time from sending to being told of it, for the latest packet a report covers.
+pub fn TwccSendRegister.rtt(r: TwccSendRegister) -> Option<u64> {
+    let i = r.records.len()
+    while i > r.start {
+        i -= 1
+        if r.records[i].report is .Some(report) { return .Some(webrtc.since(report.received_at, r.records[i].sent_at)) }
+    }
+    .None
+}
