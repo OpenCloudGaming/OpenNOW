@@ -14,6 +14,7 @@ impl std.Show for Failure {
 
 /// A file error as `std::io::Error` prints it: `Permission denied (os error 13)`.
 pub fn io_text(e: std.sys.IoError) -> str {
+    if std.os.target() is .Windows && windows_text(e.kind) is .Some(text) { return text }
     let code: i32 = match e.kind {
         .NotFound => std.os.ENOENT
         .Denied => std.os.EACCES
@@ -29,4 +30,19 @@ pub fn io_text(e: std.sys.IoError) -> str {
         .Other { code } => code
     }
     "${e.kind.message()} (os error $code)"
+}
+
+/// What Windows says about an error. `std` keeps no Win32 code, so where Windows has several for one kind
+/// this is the common one.
+priv fn windows_text(kind: std.sys.IoKind) -> Option<str> {
+    match kind {
+        .NotFound => .Some("The system cannot find the file specified. (os error 2)")
+        .Denied | .IsDir => .Some("Access is denied. (os error 5)")
+        .Exists => .Some("Cannot create a file when that file already exists. (os error 183)")
+        .NotDir => .Some("The directory name is invalid. (os error 267)")
+        .NotEmpty => .Some("The directory is not empty. (os error 145)")
+        .Invalid => .Some("The parameter is incorrect. (os error 87)")
+        .BrokenPipe => .Some("The pipe is being closed. (os error 232)")
+        _ => .None
+    }
 }

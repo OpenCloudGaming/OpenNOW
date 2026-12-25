@@ -48,9 +48,10 @@ test "listing is bounded to media files and deletion to their directories" {
                 request.set("outputPath", core_app.json.string("$dir/OpenNOW-escape.mkv"))
                 assert (try service.validate_recording_target(request)) is .Err(outside)
                     && outside.message == "Recording output is outside the OpenNOW recordings directory"
+                let nothing = if std.os.target() is .Windows { "The system cannot find the file specified." } else { "No such file or directory" }
                 request.set("outputPath", core_app.json.string("$dir/missing/OpenNOW-new.mkv"))
                 assert (try service.validate_recording_target(request)) is .Err(missing)
-                    && missing.message == "Could not validate recording output directory: No such file or directory (os error 2)"
+                    && missing.message == "Could not validate recording output directory: $nothing (os error 2)"
                 write("$root/Screenshots/shot.png", "png")?
                 write("$root/Screenshots/nope.txt", "no")?
                 write("$root/Recordings/OpenNOW-test.mkv", "mkv")?

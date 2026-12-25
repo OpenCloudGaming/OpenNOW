@@ -16,6 +16,8 @@ CASES = int(sys.argv[4]) if len(sys.argv) > 4 else 300
 rng = random.Random(int(sys.argv[5]) if len(sys.argv) > 5 else 1)
 DATA = os.path.join(WORK, "data")
 SESSIONS, KEYS = "app.opennow.auth", "app.opennow.auth.session-keys"
+# Credential Manager takes no longer secret, in either build.
+WINDOWS_LIMIT = 2560
 USERS = ["u1", "U1", "a/b", "a_b", "é漢", "x y", "9" * 80]
 
 
@@ -111,6 +113,8 @@ def starting_items():
     if rng.random() < 0.2:
         key = base64.b64encode(bytes(rng.randrange(256) for _ in range(32))).decode()
         out[(KEYS, rng.choice(USERS))] = rng.choice([key, key[:-1], "short", "!" * 44, key.rstrip("=") + "A"])
+    if sys.platform == "win32":
+        out = {name: secret for name, secret in out.items() if len(secret.encode("utf-16-le")) <= WINDOWS_LIMIT}
     return out
 
 

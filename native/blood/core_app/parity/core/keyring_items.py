@@ -65,7 +65,7 @@ def item(account):
 accounts = ["session:plain", "session:é漢🎮", "registration:a b=c;d", "session:" + "x" * 300]
 secrets = ["", "a", "two words", "é漢🎮", "a\0b", "\0", "\ufeffmark", "line\r\nline\n", json.dumps({"accessToken": "t" * 900})]
 if WINDOWS:
-    accounts.append("session:" + "x" * 505)
+    accounts.append("session:" + "x" * 504)
     secrets += ["x" * 1280, "漢" * 1280, "🎮" * 640]
 else:
     secrets += ["x" * 2561, "漢" * 70000]
@@ -103,9 +103,12 @@ for writer, reader in ((RUST, BLOOD), (BLOOD, RUST)):
         expect("secret after a refusal", secret_of(ask(writer, "get", account)), "kept")
     ask(RUST, "delete", account)
 if WINDOWS:
-    long = "session:" + "x" * 506
-    for op in ("get", "set", "delete"):
-        expect(f"{op} with an account name that is too long", ask(BLOOD, op, long, secret="x"), ask(RUST, op, long, secret="x"))
+    # Windows itself refuses 513 characters, and both builds refuse more before asking it.
+    for size in (505, 506):
+        for op in ("get", "set", "delete"):
+            long = "session:" + "x" * size
+            expect(f"{op} with an account name that is too long", ask(BLOOD, op, long, secret="x"), ask(RUST, op, long, secret="x"))
+        expect("save with an account name that is too long", ask(BLOOD, "set", long, secret="x"), "err failed")
 
 for data in not_text:
     expect(f"save bytes {data}", ask(RUST, "set_bytes", account, secret=data), "ok null")
