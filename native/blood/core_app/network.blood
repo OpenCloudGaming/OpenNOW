@@ -4,6 +4,7 @@ namespace core_app.network
 const RESOLVER_WORKERS: u64 = 32
 const QUEUE_PROBE_TIMEOUT_NS: u64 = 750_000_000
 const CANCEL_CHECK_NS: u64 = 50_000_000
+const MAX_REGIONS: u64 = 32
 const MAX_ADDRESSES: u64 = 8
 
 pub struct ResolveJob {
@@ -103,8 +104,14 @@ pub layer Names.Pool(move lookups: std.sync.Sink<ResolveJob>): Names {
 /// Looks up at most eight addresses within 750 ms. `None` after the deadline, a cancellation, or
 /// when every lookup thread is busy; an empty list when the host has no address.
 pub fn resolve_bounded(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { Names, core_app.requests.Current, std.sys.Clock } {
-    if core_app.requests.Current.cancelled() { return .None }
     let cancellation = core_app.requests.current()
+    let addresses = resolve_until(host, port, cancellation)
+    cancellation.release()
+    addresses
+}
+
+priv fn resolve_until(host: str, port: u16, cancellation: core_app.requests.Cancellation) -> Option<Vec<std.sys.SocketAddr>> needs { Names, std.sys.Clock } {
+    if cancellation.cancelled() { return .None }
     let answer = std.sync.Channel.new<Vec<std.sys.SocketAddr>>(1)
     let deadline_ns = std.sys.Clock.now() + QUEUE_PROBE_TIMEOUT_NS
     let accepted = Names.submit(ResolveJob {
@@ -115,7 +122,6 @@ pub fn resolve_bounded(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> 
         result: answer.sink()
     })
     let addresses = if accepted { receive_addresses(answer, deadline_ns, cancellation) } else { Option<Vec<std.sys.SocketAddr>>.None }
-    cancellation.release()
     std.sync.Channel.release(move answer)
     addresses
 }
