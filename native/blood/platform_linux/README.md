@@ -12,6 +12,8 @@ keeps its Rust name, arguments and error cases.
 | `error`, `format`, `queue`, `timing`, `owner`, `host` | Types and services every part shares |
 | `sys/` | C calls, C memory helpers, runtime library loading |
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
+| `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
+| `build_options.blood` | Packager choices, such as the hardware-only build |
 | `**/memory.blood` | Copies between `@repr(C)` structs and C memory, from `tools/memgen.py` |
 
 ## Conventions

@@ -1,0 +1,7 @@
+/// Choices the packager makes at build time.
+namespace platform_linux
+
+/// Whether this build refuses software video decoding and software Vulkan devices. Rust calls it
+/// the `hardware-only` feature and CMake calls it `NO_SOFT_RENDERING`. Blood has no build switches,
+/// so a hardware-only package is built from a copy of the source with this line changed to `true`.
+pub const HARDWARE_ONLY: bool = false

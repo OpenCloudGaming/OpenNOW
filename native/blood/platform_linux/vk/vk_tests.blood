@@ -23,3 +23,10 @@ test "the loader lists devices and their queues" {
         }
     } }
 }
+
+test "result codes read like ash's" {
+    assert result_name(ERROR_DEVICE_LOST) == "ERROR_DEVICE_LOST"
+    assert result_name(-1234567) == "-1234567"
+    assert result_text(ERROR_DEVICE_LOST).starts_with("The logical device has been lost.")
+    assert result_text(ERROR_OUT_OF_DATE_KHR) == "ERROR_OUT_OF_DATE_KHR"
+}
